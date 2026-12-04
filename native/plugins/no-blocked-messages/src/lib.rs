@@ -345,7 +345,7 @@ impl State {
             SettingsItem::Switch {
                 id: "hideBlockedUserReplies",
                 title: "Hide replies to blocked users",
-                subtitle: "",
+                subtitle: "Off: they show as ordinary messages",
                 checked: config.hide_blocked_user_replies,
             },
             SettingsItem::Switch {

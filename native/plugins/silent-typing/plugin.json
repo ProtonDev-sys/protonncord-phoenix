@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.silent-typing",
+  "name": "SilentTyping",
+  "version": "0.1.0",
+  "library": "protonncord_silent_typing_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["requests", "settings", "storage"],
+  "permissions": { "discord": ["requests"] },
+  "description": "Hides that you are typing.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "SilentTyping",
+    "description": "Hides that you are typing.",
+    "items": [
+      {"kind": "section", "title": "Typing"},
+      {"kind": "switch", "id": "hide", "title": "Hide that you are typing", "subtitle": "Nobody sees you typing", "checked": true},
+      {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns hiding on and off", "checked": true}
+    ]
+  }
+}

@@ -21,5 +21,20 @@
     "environment": ["OPENAI_API_KEY", "DEEPL_API_KEY", "KAGI_SESSION_TOKEN", "GOOGLE_TRANSLATE_API_KEY"]
   },
   "description": "Translate messages in place with OpenAI, DeepL, Kagi or Google Cloud Translation.",
-  "authors": ["ProtonnCord", "Vencord contributors"]
+  "authors": ["ProtonnCord", "Vencord contributors"],
+  "settings": {
+    "title": "Translate",
+    "description": "Right-click a message, then Translate.",
+    "items": [
+      {"kind": "section", "title": "Provider"},
+      {"kind": "switch", "id": "google-free", "title": "Google Translate", "subtitle": "Free, no key", "checked": true},
+      {"kind": "switch", "id": "openai", "title": "OpenAI", "subtitle": "Your OpenAI key", "checked": false},
+      {"kind": "switch", "id": "deepl-free", "title": "DeepL Free", "subtitle": "Your DeepL Free key", "checked": false},
+      {"kind": "switch", "id": "deepl-pro", "title": "DeepL Pro", "subtitle": "Your DeepL Pro key", "checked": false},
+      {"kind": "switch", "id": "kagi", "title": "Kagi", "subtitle": "Your Kagi session", "checked": false},
+      {"kind": "switch", "id": "google", "title": "Google Cloud Translation", "subtitle": "Your Google Cloud key", "checked": false},
+      {"kind": "section", "title": "Options"},
+      {"kind": "button", "id": "config", "title": "Languages", "label": "Edit settings file"}
+    ]
+  }
 }

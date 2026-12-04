@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.write-upper-case",
+  "name": "WriteUpperCase",
+  "version": "0.1.0",
+  "library": "protonncord_write_upper_case_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["send", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
+  "description": "Starts each sentence you send with a capital letter.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "WriteUpperCase",
+    "description": "Starts each sentence you send with a capital letter.",
+    "items": [
+      {"kind": "section", "title": "Capitals"},
+      {"kind": "button", "id": "blocked.change", "title": "Left as they are", "subtitle": "Sentences starting with these, separated by commas", "label": "Change"}
+    ]
+  }
+}

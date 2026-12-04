@@ -1,0 +1,26 @@
+{
+  "id": "protonncord.polish-wording",
+  "name": "PolishWording",
+  "version": "0.1.0",
+  "library": "protonncord_polish_wording_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["send", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
+  "description": "Fixes apostrophes, capitals and full stops in the messages you send.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "PolishWording",
+    "description": "Fixes apostrophes, capitals and full stops in the messages you send.",
+    "items": [
+      {"kind": "section", "title": "Contractions"},
+      {"kind": "switch", "id": "fixApostrophes", "title": "Add apostrophes", "subtitle": "dont becomes don't", "checked": true},
+      {"kind": "switch", "id": "expandContractions", "title": "Expand contractions", "subtitle": "don't becomes do not", "checked": false},
+      {"kind": "section", "title": "Capitals"},
+      {"kind": "switch", "id": "fixCapitalization", "title": "Capitalize sentences", "subtitle": "And i becomes I", "checked": false},
+      {"kind": "section", "title": "Full stops"},
+      {"kind": "switch", "id": "fixPunctuation", "title": "Add full stops", "subtitle": "At the end of each line", "checked": false}
+    ]
+  }
+}

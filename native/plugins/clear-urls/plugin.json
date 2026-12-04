@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.clear-urls",
+  "name": "ClearURLs",
+  "version": "0.1.0",
+  "library": "protonncord_clear_urls_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["send", "net", "tasks", "storage", "settings"],
+  "permissions": { "messages": ["rewrite"], "net": ["raw.githubusercontent.com"] },
+  "description": "Removes tracking from links in the messages you send.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ClearURLs",
+    "description": "Removes tracking from links in the messages you send.",
+    "items": [
+      {"kind": "section", "title": "Cleaning"},
+      {"kind": "switch", "id": "edits", "title": "Clean edits", "subtitle": "As well as new messages", "checked": true},
+      {"kind": "text", "title": "Rules", "subtitle": "From ClearURLs, updated daily"}
+    ]
+  }
+}
