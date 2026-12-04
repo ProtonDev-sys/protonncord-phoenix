@@ -242,6 +242,20 @@ fn pe(bytes: &[u8]) -> Result<Layout, String> {
         Layout { format: Format::Pe, arch, size, sections, functions, identity, relocations };
     // Keep file lengths exact: copying reads `len` bytes, so cap it at the raw size.
     clamp_to_file(&mut layout, &raw_lens, bytes.len());
+    // The loader maps the headers too, and `Image::find_import` reads them.
+    let headers = (u32le(bytes, optional + 0x3c)? as usize).min(bytes.len()).min(size);
+    layout.sections.insert(
+        0,
+        FileSection {
+            name: String::new(),
+            rva: 0,
+            len: headers,
+            file: Some(0),
+            read: false,
+            executable: false,
+            writable: false,
+        },
+    );
     Ok(layout)
 }
 

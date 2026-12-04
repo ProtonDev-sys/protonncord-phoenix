@@ -2,8 +2,8 @@
 //!
 //! Phoenix's keybindings are a static table of entries: the action's name,
 //! the function that makes the action, the keys on Windows, the keys on a
-//! Mac, then the context. `TOGGLE_HELP` has `mod+shift+h` and `f1`, and no
-//! other entry has F1, so F1 does nothing in Phoenix but open the help
+//! Mac, then the context. `TOGGLE_HELP` (listed once or twice, by context)
+//! has `mod+shift+h` and `f1`, and no other entry has F1, so F1 does nothing in Phoenix but open the help
 //! centre. The tweak checks that this is still so.
 //!
 //! GPUI's message loop hands each key press to the window's key handler
@@ -54,11 +54,8 @@ fn find(image: &Image) -> Vec<Site> {
         [test] => handler_after(image, test).ok_or_else(|| "the message loop calls no key handler after its key test".into()),
         ref found => Err(format!("found {} key tests in a message loop, not 1", found.len())),
     };
-    let entries = help_entries(image);
-    let help = match entries[..] {
-        [entry] => Ok(entry),
-        _ => Err(format!("found {} help keybindings with F1, not 1", entries.len())),
-    };
+    // Some builds list help twice (one per context); the first is checked.
+    let help = help_entries(image).first().copied().ok_or_else(|| "found no help keybinding with F1".into());
     vec![handler, help]
 }
 
