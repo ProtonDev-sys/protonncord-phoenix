@@ -1,9 +1,11 @@
 [package]
 name = "protoncord-diagnostics"
+description = "Test-only plugin for cargo xtask smoke, e2e and update-check; never bundled"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [lib]
 crate-type = ["cdylib"]

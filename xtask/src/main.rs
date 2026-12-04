@@ -1,6 +1,7 @@
 //! `cargo xtask <command>`: builds, installs and tests ProtonCord.
 
 mod backdrop;
+mod catalogue;
 mod e2e;
 mod files;
 mod headless;
@@ -44,8 +45,14 @@ Usage: cargo xtask <command>
   live-edit            Edit an encrypted message in the @Protonn test DM with
                        Phoenix's own editor and check what was saved
   live-menu            Open Secure Messaging's menu from the lock in the @Protonn
-                       test DM and close it again; sends nothing
+                       test DM: a dialog over the dimmed window that keeps the
+                       mouse from what is under it, and scrolls; sends nothing
   startup-time [runs]  Compare Phoenix's window time with and without ProtonnCord
+  plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
+                       separate Phoenix and check its log
+  run <seconds> [plugin=<name> ...] [NAME=value ...]
+                       Start a separate Phoenix with those bundled plugins on and
+                       that environment for a while
 
 Tests run a separate Phoenix on a desktop of its own that is never shown:
 nothing appears on your screen, and your mouse and keyboard are never used.
@@ -59,7 +66,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "live-messaging" | "live-image" | "live-edit" | "live-menu" | "startup-time"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "live-messaging" | "live-image" | "live-edit" | "live-menu" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -93,6 +100,8 @@ fn main() -> ExitCode {
         ["update-check"] => e2e::update(),
         ["shots"] => e2e::shots(),
         ["backdrop"] => backdrop::run(),
+        ["plugin-check", name] => catalogue::plugin_check(name),
+        ["run", seconds, environment @ ..] => catalogue::run(seconds, environment),
         ["startup-time"] => smoke::startup_time(5),
         ["startup-time", runs] => runs
             .parse()

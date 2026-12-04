@@ -1,0 +1,16 @@
+{
+  "id": "protoncord.menu-check",
+  "name": "Menu check",
+  "version": "0.1.0",
+  "library": "protoncord_menu_check.dll",
+  "abi_major": 1,
+  "min_abi_minor": 7,
+  "enabled": false,
+  "capabilities": [
+    "settings"
+  ],
+  "description": "Test only: a composer button whose menu is longer than a small window.",
+  "authors": [
+    "ProtonCord"
+  ]
+}

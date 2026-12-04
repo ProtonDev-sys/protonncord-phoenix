@@ -14,7 +14,7 @@
     "storage",
     "secrets"
   ],
-  "description": "Host API diagnostics and window border tint.",
+  "description": "A test's plugin: it uses the host APIs and tints the window border.",
   "authors": [
     "ProtonCord"
   ]

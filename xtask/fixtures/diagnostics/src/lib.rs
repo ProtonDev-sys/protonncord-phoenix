@@ -5,7 +5,10 @@ use protoncord_phoenix_api::{
 use std::{
     ffi::c_void,
     fs,
-    sync::Mutex,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,6 +23,11 @@ struct Diagnostics {
 struct Checks {
     host: Host,
     running: Mutex<()>,
+    /// The page's switch. It starts off each time the plugin starts, so a
+    /// test can tell that the host handed over what was switched meanwhile.
+    example: AtomicBool,
+    /// What the page last said of the checks.
+    result: Mutex<String>,
 }
 
 impl Checks {
@@ -120,21 +128,40 @@ impl Checks {
     }
 
     fn publish(&self, result: &str) -> Result<(), Status> {
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = result.to_owned();
         let settings = self.host.settings()?;
         settings.publish_page("Diagnostics", "Check the local plugin runtime.")?;
-        settings.set_items(&[SettingsItem::Button {
-            id: "check",
-            title: "Runtime checks",
-            label: "Run checks",
-            subtitle: result,
-        }])
+        settings.set_items(&[
+            SettingsItem::Button {
+                id: "check",
+                title: "Runtime checks",
+                label: "Run checks",
+                subtitle: result,
+            },
+            SettingsItem::Switch {
+                id: "example",
+                title: "Example switch",
+                subtitle: "Says in the log when it is changed",
+                checked: self.example.load(Ordering::Acquire),
+            },
+        ])
+    }
+
+    fn switched(&self, on: bool) {
+        self.example.store(on, Ordering::Release);
+        self.host.log(LogLevel::INFO, if on { "settings: example switched on" } else { "settings: example switched off" });
+        let result = self.result.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let _ = self.publish(&result);
     }
 }
 
-unsafe extern "C" fn on_event(context: *mut c_void, id: PcStr, _: u64, _: u8) {
+unsafe extern "C" fn on_event(context: *mut c_void, id: PcStr, _: u64, value: u8) {
     let _ = std::panic::catch_unwind(|| {
         // The plugin owns this stable allocation through host generation drain.
         let checks = unsafe { &*context.cast::<Checks>() };
+        if unsafe { id.as_str() } == Ok("example") {
+            checks.switched(value != 0);
+        }
         if unsafe { id.as_str() } == Ok("check")
             && let Err(status) = checks.run()
         {
@@ -178,6 +205,8 @@ impl Plugin for Diagnostics {
             checks: Box::new(Checks {
                 host,
                 running: Mutex::new(()),
+                example: AtomicBool::new(false),
+                result: Mutex::new(String::new()),
             }),
             window,
             startup_task: None,
