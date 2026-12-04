@@ -919,7 +919,9 @@ struct Stack {
 /// the first grows over it.
 ///
 /// `tokens` are the alphas an opaque surface colour comes with, as the
-/// palette has already lowered those: they count as opaque here.
+/// palette has already lowered those: they count as opaque here. Anything
+/// else in such a colour, a card or a layer over the panels, gets its
+/// opacity back: only the panels are see-through.
 fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, tokens: [f32; 2]) {
     /// What a panel spans of the window's width or height, at least.
     const SPAN: f32 = 0.4;
@@ -939,9 +941,10 @@ fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, to
         let [x, y, w, h] = [0, 1, 2, 3].map(|index| float(quad[at + index]));
         [x, y, x + w, y + h]
     };
+    let lowered = |alpha: f32| tokens.iter().any(|&token| token < 1.0 && (alpha - token).abs() < 0.002);
     let mut layers: Vec<Fill> = Vec::new();
-    for (index, quad) in quads.chunks_exact(QUAD_WORDS).enumerate() {
-        if quad[QUAD_ORDER] > 1 || quad[QUAD_TAG] > 1 {
+    for (index, quad) in quads.chunks_exact_mut(QUAD_WORDS).enumerate() {
+        if quad[QUAD_ORDER] == QUAD_UNUSED || quad[QUAD_TAG] > 1 {
             continue;
         }
         let (bounds, mask) = (rect(quad, QUAD_BOUNDS), rect(quad, QUAD_MASK));
@@ -954,10 +957,22 @@ fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, to
         let (w, h) = (covers[2] - covers[0], covers[3] - covers[1]);
         // A NaN fails every comparison.
         let thick = w >= THICK && h >= THICK;
-        if !(thick && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE)) {
+        let panel = thick && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE);
+        let gradient = quad[QUAD_TAG] == 1;
+        if quad[QUAD_ORDER] > 1 || !panel {
+            // Not a panel: a card, a control or a layer over the panels, in
+            // a surface colour the palette lowered for the panels' sake. It
+            // is solid again, as it was; left lowered it would stack over
+            // the see-through panel under it, more opaque than the panels
+            // around it and less than itself.
+            let colours: &[usize] = if gradient { &QUAD_STOPS } else { &[QUAD_SOLID] };
+            for at in colours.iter().map(|at| at + 3) {
+                if lowered(float(quad[at])) {
+                    quad[at] = 1.0f32.to_bits();
+                }
+            }
             continue;
         }
-        let gradient = quad[QUAD_TAG] == 1;
         let alpha = if gradient {
             QUAD_STOPS.map(|stop| float(quad[stop + 3]))
         } else {
@@ -966,10 +981,7 @@ fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, to
         if !alpha.iter().all(|alpha| alpha.is_finite()) {
             continue;
         }
-        let alpha = alpha.map(|alpha| {
-            let lowered = tokens.iter().any(|&token| token < 1.0 && (alpha - token).abs() < 0.002);
-            if lowered { 1.0 } else { alpha.clamp(0.0, 1.0) }
-        });
+        let alpha = alpha.map(|alpha| if lowered(alpha) { 1.0 } else { alpha.clamp(0.0, 1.0) });
         layers.push(Fill { start: index * QUAD_WORDS, rect: covers, alpha, gradient });
     }
 
@@ -2685,6 +2697,30 @@ mod tests {
         fade_base_layer(&mut quads, 1080.0, 1872.0, 0.5, NO_TOKENS);
         let alphas = [0, 1, 2, 3].map(|index| word(&quads, index, QUAD_SOLID + 3));
         assert_eq!(alphas, [0.5, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn cards_in_a_lowered_surface_colour_are_solid_again() {
+        // The chat, a card on it, the card's lower half in a second surface
+        // colour, a card drawn above the base layer, a gradient one, and a
+        // hover tint that is see-through of its own.
+        let tokens = [89.0 / 255.0, 91.0 / 255.0];
+        let card = [1500.0, 190.0, 385.0, 135.0];
+        let mut quads: Vec<u32> = [
+            quad(1, CHAT, tokens[0]),
+            quad(1, [10.0, 10.0, 140.0, 36.0], tokens[0]),
+            quad(1, [1500.0, 260.0, 385.0, 65.0], tokens[1]),
+            quad(3, card, tokens[0]),
+            gradient([10.0, 60.0, 140.0, 36.0], [tokens[0], tokens[1]]),
+            quad(3, card, 0.12),
+        ]
+        .concat();
+        fade_base_layer(&mut quads, 1904.0, 1064.0, 0.35, tokens);
+        assert!((word(&quads, 0, QUAD_SOLID + 3) - 0.35).abs() < 1e-4);
+        let alphas = [1, 2, 3, 5].map(|index| word(&quads, index, QUAD_SOLID + 3));
+        assert_eq!(alphas, [1.0, 1.0, 1.0, 0.12]);
+        let stops = QUAD_STOPS.map(|stop| word(&quads, 4, stop + 3));
+        assert_eq!(stops, [1.0, 1.0]);
     }
 
     #[test]
