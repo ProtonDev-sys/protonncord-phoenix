@@ -1,0 +1,65 @@
+# Bundled plugins
+
+The setup program installs these into `%APPDATA%\ProtonnCord\plugins`, switched off. Turn one on under **ProtonnCord → Plugins**; its page lists the permissions it asks for. To write your own, see [the plugin API](plugin-api.md).
+
+## Secure Messaging
+
+End-to-end encrypted DMs and group DMs, compatible with the Electron ProtonnCord client. See [Secure Messaging in Phoenix](secure-messaging.md).
+
+## Translate
+
+Open **ProtonnCord → Plugins → Translate → Settings** and save your OpenAI API key using **Save from clipboard**. The plugin encrypts saved credentials for your Windows account. `OPENAI_API_KEY` in the Phoenix process environment also works: it is one of the variables Translate's manifest asks to be started with.
+
+Right-click a text message and select **Translate** to display its translation in the message body. Select **Untranslate** to restore the original. Translations are session-local. The selected text goes to the configured provider. Secure Messaging conversations are excluded.
+
+Use **Edit settings file** to change the source language, target language, model, or provider. Defaults are automatic source detection, English output, and the OpenAI model from the original ProtonnCord plugin. Provider values are `openai`, `deepl-free`, `deepl-pro`, `kagi`, and `google`. Google uses your own Cloud Translation API key. Kagi uses a session token. Set `openai_reasoning_effort` to `null` to omit the parameter for models that do not accept it.
+
+## Questify
+
+**ProtonnCord → Plugins → Questify → Settings → Hide Quest Bar** hides the Quest and Bounty bars above the account panel. The preference is saved across launches. Quests remain accessible through Discord's Quest Home.
+
+## NoBlockedMessages
+
+Open **ProtonnCord → Plugins → NoBlockedMessages → Settings** to hide messages from blocked and ignored users completely instead of showing collapsed placeholders. It supports toggling ignored users, notification/unread suppression for collapsed users, AutoMod message exemptions, hiding replies to blocked/ignored users (when off, such a reply shows as an ordinary message, without the "Blocked message" header), default-hide vs. override-only mode, and configuring comma-separated override user IDs via the settings file or clipboard. Changes apply live without restarting Phoenix.
+
+## NoTrack
+
+Removes what Discord collects from the reports Phoenix sends. **Analytics** empties the events from Phoenix's analytics reports (what you click, open and use); the reports still go out, with nothing in them. **Performance metrics** stops Phoenix recording timings and error counts, so it sends no metrics reports. Both are on by default and apply at once.
+
+## SilentTyping
+
+Nobody sees you typing: Phoenix's typing requests never reach Discord. A button beside the message box turns hiding on and off; the switch for that button and for hiding itself are on its settings page.
+
+## Signature
+
+Ends each message you send with a line of your own: **Signature** sets it, and **Header** what comes before it (`>` quotes it). A button beside the message box turns it on and off. Edits keep the signature the message was sent with.
+
+## SilentMessageToggle
+
+A button beside the message box sends your messages without notifying anyone, as `@silent` does. By default it turns itself off after one message and each conversation has its own; the settings page can make it one setting for every conversation and keep it after a restart.
+
+## WriteUpperCase
+
+Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Left as they are** (`http, https, ok` to begin with) are not changed, and neither is code.
+
+## PolishWording
+
+Tidies what you send: puts apostrophes back into contractions (`dont` becomes `don't`), and, when switched on, expands contractions, starts sentences with capitals and ends lines with full stops (in the share of messages you choose). Words that are words without their apostrophe, such as "ill" and "wed", are left alone, and so is code.
+
+## ClearURLs
+
+Removes tracking parameters, such as `utm_source`, `si` and `fbclid`, from links in the messages you send. The rules come from the ClearURLs project and are fetched again each day; until they first load, a built-in set covers the common trackers. Links in code are left alone.
+
+## TextReplace
+
+Replaces text in the messages you send by your own rules, kept in `rules.json` in the plugin's data folder: **Edit rules** opens it. String rules replace every match; regex rules are written `/pattern/flags`, as in Vencord. Changes to the file apply within two seconds, and a rule that cannot be read is named on the settings page.
+
+## SendTimestamps
+
+Write a time in backticks, such as `` `18:30` `` or `` `6:30 pm` ``, and it is sent as a Discord timestamp for the next time it is that time where you are. Everyone sees it in their own time zone.
+
+## Checking the runtime
+
+**ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
+
+It replaces the Diagnostics plugin of earlier builds, which `cargo xtask install` removes from the plugins folder.

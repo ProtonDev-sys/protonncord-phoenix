@@ -37,7 +37,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.session` | Current account, readiness, account switch and logout, selected channel per window. | P0 |
 | `protoncord.channels` | Channels, DM and group DM participants with revisions, guilds, roles, permissions. | P0 |
 | `protoncord.messages` | Message lookup, history pages, ordered intake with checkpoints and acknowledgement. | P0 |
-| `protoncord.send` | Send and edit hooks (pass, patch, cancel, defer); programmatic send, edit, reply and delete with receipts. | P0 |
+| `protoncord.send` | Send and edit hooks that pass or replace the JSON body (live, v1). Next: cancel, defer, messages with files, and programmatic send, edit, reply and delete with receipts. | P0 |
 | `protoncord.policy` | Host-held protection policies enforced at the request serializer and the HTTP transport, independently. | P0 |
 | `protoncord.uploads` | Upload interception and streaming, authenticated attachment download. | P0 |
 | `protoncord.render` | Message content projections: replace, decorate or hide what a message shows, everywhere it is shown. | P0 |
@@ -50,6 +50,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.net` | Outgoing HTTPS to the hosts a plugin was approved for (live, v1). Next: WebSockets, streaming answers, quotas. | P1 |
 | `protoncord.desktop` | Clipboard text, dialogs, Save, approved file reads (live, v1). Next: file pickers, opening links, notifications, window state. | P1 |
 | `protoncord.devices` | Security keys (WebAuthn assertions) and approved WinUSB devices (live, v1). | P1 |
+| `protoncord.requests` | Empty or stop requests Phoenix sends to Discord's API by route; stop performance metrics (live, v1). Next: header and query changes. | P1 |
 | `protoncord.services` | Versioned services and topics between plugins. | P1 |
 | `protoncord.theme` | Semantic GPUI theme tokens, surface styles, fonts and assets, with layered precedence. | P2 |
 | `protoncord.navigation` | Server, channel, DM and member list decorations, ordering and badges; navigation and panes. | P2 |

@@ -1,17 +1,17 @@
-# ProtonnCord plugin API v1.7
+# ProtonnCord plugin API v1.8
 
 The runtime loads native 64-bit Windows plugins from `%APPDATA%\ProtonnCord\plugins`. Each plugin has its own folder, of any name, containing `plugin.json` and its DLLs. The host parses and validates the manifest before any of the plugin's code runs, and that code never runs inside Discord: every plugin gets a sandboxed process of its own (see [Sandbox and permissions](#sandbox-and-permissions)).
 
 ## ABI contract
 
 - The only required export is `protoncord_plugin_query_v1`.
-- All boundary structs are C-compatible, size-tagged, and append-only within ABI major 1. Host ABI 1.7 loads plugins built for ABI 1.0 through 1.7.
+- All boundary structs are C-compatible, size-tagged, and append-only within ABI major 1. Host ABI 1.8 loads plugins built for ABI 1.0 through 1.8.
 - Shared types: `pc_id` (Discord snowflake), `pc_handle` (opaque owner-scoped handle; `0` is invalid), `pc_op` (async operation or timer handle; `0` is invalid), `pc_str` (borrowed UTF-8 span, not NUL-terminated), `pc_bytes` (borrowed byte span), and `pc_drop_fn` (optional one-shot destructor).
 - Inputs are borrowed for the duration of a call; anything kept must be copied or retained. Plugins never free host memory and the host never frees plugin memory.
 - A panic, C++ exception, or SEH fault must never cross the ABI. The Rust SDK catches panics (including panics while dropping the caught payload) in lifecycle calls and all callback trampolines, returning `PC_PLUGIN_PANICKED`; panic recovery requires building plugin DLLs with `panic = "unwind"` (the workspace default). C and C++ plugins must provide their own guards.
 - `query`, `init`, `start`, `stop`, and `destroy` run in the plugin's own process, serialized for each plugin generation on one thread there, with bounded host timeouts. A plugin that does not answer in time, crashes, or goes over its memory limit (1 GiB) has its process ended: Phoenix carries on, every host call that was waiting on the plugin returns, and the plugin shows as `faulted` with the reason. A plugin can keep Phoenix's UI thread waiting for at most three seconds. Do no blocking work in `DllMain`. A failed `start` runs the same drain sequence followed by `stop`; only `PC_OK` from `stop` confirms plugin activity ended and allows `destroy`.
 
-The canonical C layout is [include/protoncord_plugin.h](../include/protoncord_plugin.h). Rust plugins should depend on `native/plugin-api` and use `Plugin` plus `export_plugin!`; [the diagnostics plugin](../native/plugins/diagnostics/src/lib.rs) exercises every ABI 1.2 interface.
+The canonical C layout is [include/protoncord_plugin.h](../include/protoncord_plugin.h). Rust plugins should depend on `native/plugin-api` and use `Plugin` plus `export_plugin!`; [the tests' diagnostics plugin](../xtask/fixtures/diagnostics/src/lib.rs) exercises every ABI 1.2 interface.
 
 ## Sandbox and permissions
 
@@ -63,6 +63,7 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `discord: interface` | Interface | Add to Discord's interface or take parts of it away. |
 | `discord: notifications` | Notifications | Show notifications and play sounds. |
 | `discord: connections` | Connections | Change how linked accounts work. |
+| `discord: requests` | Requests | Change or stop what Discord sends to its servers. |
 | `net` | Internet | HTTPS requests to exactly these hosts. Whole public names only: no wildcards, no addresses, no single-label names. |
 | `desktop: clipboard` | Clipboard | Read the clipboard's text, within five seconds of a click on something of the plugin's. |
 | `desktop: dialogs` | Windows | Show its own windows. |
@@ -108,7 +109,28 @@ Every registration a plugin makes (tasks, timers, open transactions, settings pa
 
 `description`, `authors` and `permissions` are optional (see [Sandbox and permissions](#sandbox-and-permissions) for the last): the description is shown on the plugin's row in **ProtonnCord → Plugins**, and the version and authors on its settings page. A plugin can live in a folder of any name under `plugins`; if two folders declare the same `id`, only the first, by folder name, loads. IDs use lowercase ASCII letters, digits, dots, and hyphens. The compiled descriptor must exactly match the manifest identity and capability list.
 
-ABI 1.6 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, and `devices`.
+### Declared settings
+
+A manifest may also declare the plugin's settings page, so it is there, with its switches changeable, before the plugin has ever run:
+
+```json
+"settings": {
+  "title": "Example Plugin",
+  "description": "Shown under the title.",
+  "items": [
+    { "kind": "section", "title": "Options" },
+    { "kind": "switch", "id": "loud", "title": "Be loud", "subtitle": "Optional.", "checked": true },
+    { "kind": "button", "id": "check", "title": "Check now", "label": "Check" },
+    { "kind": "text", "title": "A line of words" }
+  ]
+}
+```
+
+The rows are the ones `set_items` takes, and `checked` is what a switch shows until the plugin has run: give it the plugin's default. `description`, `items`, `subtitle` and `checked` are optional. At most 64 rows; IDs are 1 to 64 printable ASCII characters without spaces and unique on the page. Once the plugin has run, what it last published replaces the declared page, so declare the rows the plugin publishes in `start` and leave out what it only knows when running.
+
+A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
+
+ABI 1.8 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, and, since 1.8, `requests` and `send`.
 
 ## Host APIs
 
@@ -127,12 +149,13 @@ Sets or resets the Phoenix window border color (`set_border_color`, `reset_borde
 A plugin's settings page and its composer button. Available when the native Phoenix sidebar integration succeeded on this build; otherwise `get_interface` returns `PC_UNSUPPORTED`.
 
 - `publish_page(title, description)` publishes the page. It is not listed in the sidebar: the plugin's row on the **Plugins** page gets a **Settings** button that opens it.
-- `set_items(items, count)` replaces the rows below the description (at most 64): text, buttons, switches and section headings (`pc_settings_item_v1`). A section heading (`PC_SETTINGS_ITEM_SECTION`, since 1.6) starts a group: its title and optional subtitle are shown above a card holding the rows up to the next heading. Rows before the first heading are grouped by the host, controls and information apart. Call it again whenever their state changes; the page redraws when they differ. The host adds the plugin's state, its switch and its permissions to the page itself.
+- `set_items(items, count)` replaces the rows below the description (at most 64): text, buttons, switches and section headings (`pc_settings_item_v1`). A section heading (`PC_SETTINGS_ITEM_SECTION`, since 1.6) starts a group: its title and optional subtitle are shown above a card holding the rows up to the next heading. Rows before the first heading are grouped by the host, controls and information apart. Call it again whenever their state changes; the page redraws when they differ. The host adds the plugin's permissions to the page itself; the plugin's own switch is on the **Plugins** page.
 - `set_handler(handler, user)` receives events: a button's ID with value 0, a switch's ID with its new state, and `"composer"` with the conversation's channel ID when the plugin's composer button is clicked. Events run on a host worker thread, never Phoenix's UI thread, so the handler may block (for example on a hardware key); none are delivered once the plugin is draining.
 - `set_composer(channel, state, tooltip)` shows the plugin's button in the message composer of `channel`, or of every DM and group DM without a state of its own when `channel` is 0: `PC_COMPOSER_NEUTRAL`, `ACTIVE`, `WARNING` or `DANGER`, or `HIDDEN` to remove it.
-- `set_composer_menu(channel, title, subtitle, items, count)` sets what the button opens in `channel`: a dialog over the conversation with the title and subtitle beside **Close**, then the rows, grouped as on the settings page. The button opens and closes it, **Close** closes it, and so does leaving the conversation. Its buttons and switches send their IDs with the channel. Nothing in it scrolls: keep it to what fits a small window, and page long lists.
+- `set_composer_icon(icon)` (since 1.8) gives the plugin's composer buttons one of Phoenix's own icons by name, such as `Keyboard` or `EyeSlash`; an empty name restores the lock. `PC_NOT_FOUND` when this Phoenix has no icon of that name. The table ends before it on older hosts: check `struct_size` (the Rust SDK returns `UNSUPPORTED`). The state still sets the colour.
+- `set_composer_menu(channel, title, subtitle, items, count)` sets what the button opens in `channel`: a dialog with the title and subtitle beside **Close**, then the rows, grouped as on the settings page. It is drawn over the window, which is dimmed behind it and does not take the mouse while it is open, except for the title bar. The button opens it; **Close** closes it, and so does leaving the conversation. Its buttons and switches send their IDs with the channel. Rows that do not fit the window scroll under the title and **Close**; there is no scrollbar, so keep the rows that matter most first.
 
-The page, handler and composer buttons are removed when the plugin unloads. In Rust: `host.settings()?.publish_page(title, description)?`, `.set_items(&[SettingsItem::Section { .. }, SettingsItem::Button { .. }])?`, `unsafe { .set_handler(Some(on_event), user) }?` and `.set_composer(channel, COMPOSER_ACTIVE, "Encrypted")?`.
+The handler and composer buttons are removed when the plugin unloads. The page is not: the host remembers the page and rows a plugin last published (in `data\.pages`), and shows them while the plugin is off, starting or being restarted, so the page is the same whether or not the plugin runs. While it does not run, its switches can still be changed and its buttons, which only the plugin can answer, are left out. A switch changed then is delivered as an ordinary switch event once the plugin has published its rows and set its handler again, unless the plugin already publishes it that way. So publish the page and its rows in `start`, with each switch as the plugin has it saved, and handle switch events as at any other time. A plugin that has never run shows the page its manifest declares (see [Declared settings](#declared-settings)), or none if it declares none. In Rust: `host.settings()?.publish_page(title, description)?`, `.set_items(&[SettingsItem::Section { .. }, SettingsItem::Button { .. }])?`, `unsafe { .set_handler(Some(on_event), user) }?` and `.set_composer(channel, COMPOSER_ACTIVE, "Encrypted")?`.
 
 ### `protoncord.features` v1 (`features`)
 
@@ -220,7 +243,7 @@ In Rust, `host.spotify()?.configure(SPOTIFY_PREMIUM | SPOTIFY_NO_AUTO_PAUSE)?`.
 
 ### `protoncord.blocked_messages` v1 (`blocked_messages`)
 
-Filters blocked and ignored users' messages out of Phoenix's chat timeline and suppresses their unread indicators and notifications. `configure(flags, override_users)` replaces the plugin's filter configuration (`BLOCKED_ACTIVE`, `BLOCKED_HIDE_IGNORED`, `BLOCKED_DISABLE_NOTIFICATIONS`, `BLOCKED_ALLOW_AUTOMOD`, `BLOCKED_HIDE_REPLIES`, `BLOCKED_DEFAULT_HIDE`, plus optional user ID overrides). Passing `flags == 0` or unloading the plugin restores stock Phoenix behavior live without a restart.
+Filters blocked and ignored users' messages out of Phoenix's chat timeline and suppresses their unread indicators and notifications. A reply to a message the filter hides is drawn without its reply header, as an ordinary message, unless `BLOCKED_HIDE_REPLIES` hides the reply too. `configure(flags, override_users)` replaces the plugin's filter configuration (`BLOCKED_ACTIVE`, `BLOCKED_HIDE_IGNORED`, `BLOCKED_DISABLE_NOTIFICATIONS`, `BLOCKED_ALLOW_AUTOMOD`, `BLOCKED_HIDE_REPLIES`, `BLOCKED_DEFAULT_HIDE`, plus optional user ID overrides). Passing `flags == 0` or unloading the plugin restores stock Phoenix behavior live without a restart.
 
 Needs `messages: hide`.
 
@@ -256,6 +279,45 @@ In Rust: `host.desktop()?`, then `.clipboard_text()?`, `.edit_file("settings.jso
 - `usb_open(device, &handle, &os_error)` opens a WinUSB function by vendor, product, device interface GUID and interface number; the vendor and product must be listed under `permissions.usb`. `usb_describe` reports its class and endpoints; `usb_write` and `usb_read` transfer on an endpoint with a timeout of at most two minutes; `usb_reset` clears a stalled endpoint; `usb_close` closes it. Every function also stores Windows' own error code. `PC_NOT_FOUND` when no such device is plugged in, `PC_CONFLICT` when another program has it or the plugin already has eight devices open. Devices close when the plugin unloads.
 
 In Rust: `host.devices()?.security_key(&SecurityKeyRequest { .. })?` and `host.devices()?.usb(&UsbDevice { .. })?`, whose `Usb` closes on drop.
+
+### `protoncord.send` v1 (`send`, since 1.8)
+
+Changes what the user sends or edits before it leaves.
+
+`set_hook(hook, user)` sets, or with `NULL` removes, the plugin's send hook. It is called with each message the user sends or edits: the account, the channel, the edited message's ID (0 for a new message) and the JSON object Phoenix is about to send (`content`, `flags`, `allowed_mentions`, `message_reference`, `tts` and the rest). It returns `PC_SEND_PASS`, or `PC_SEND_REPLACE` having written the JSON object to send instead, at most `PC_MAX_SEND_BODY` (256 KiB). The host keeps `nonce` and `enforce_nonce` as Phoenix set them, so the message on screen still matches Discord's answer. Hooks from several plugins run in the order they were set, each given what the one before it answered.
+
+Phoenix waits for the hook to send, so it must be quick: a plugin that keeps it waiting more than three seconds is ended, and the message leaves as it was. Conversations Secure Messaging protects are not given to hooks, and neither are messages sent with files. The hook ends when the plugin unloads. Needs `messages: rewrite`.
+
+In Rust: `host.send_hooks()?.set(|outgoing| ...)` with `Outgoing { account, channel, message, body }`, returning `Option<String>`. The `protonncord-plugin-kit` crate in `native/plugins/kit` has `edit_content` and `edit_body` for changing the JSON.
+
+### `protoncord.requests` v1 (`requests`, since 1.8)
+
+Changes what Phoenix sends to Discord's API before it leaves.
+
+- `set_rules(rules, count)` replaces the plugin's rules (at most 64). A rule (`pc_request_rule_v1`) is a route and an action. The route is a path on Discord's API without the `/api/v9` prefix, such as `/science` or `/channels/*/typing`: a segment that is a lone asterisk matches any one segment, and the query is ignored. `PC_REQUEST_EMPTY` sends the request with every list in its JSON body emptied, so Discord still gets a well-formed request with nothing in it. `PC_REQUEST_STOP` keeps the request from reaching Discord: it goes to a route that does not exist and fails there. When rules from several plugins match, stopping wins. An empty list removes the plugin's rules.
+- `set_flags(flags)` switches on changes that are not about one route. `PC_REQUESTS_NO_METRICS` stops Phoenix recording performance metrics, so its reports to `/metrics/v2` stop. `PC_UNSUPPORTED` when this Phoenix build has no place to make the change: **ProtonnCord → Developer** says why.
+
+Rules and flags end when the plugin unloads. Needs `discord: requests`.
+
+In Rust: `host.requests()?.set_rules(&[("/science", REQUEST_EMPTY)])?` and `.set_flags(REQUESTS_NO_METRICS)?`.
+
+## Options in Rust
+
+Most plugins' settings are a few switches and lines of text. `protoncord_phoenix_api::options` keeps them in the plugin's storage and shows them on its page, so a plugin declares them once:
+
+```rust
+const OPTIONS: &[Opt] = &[
+    Opt::section("Signature", ""),
+    Opt::switch("on", "Sign messages", "Add the signature to what you send", true),
+    Opt::text("name", "Signature", "The line after your message", "a chronic discord user"),
+];
+let options = Options::load(host, OPTIONS)?; // in `new`
+options.publish("Signature", "Ends each message you send with a line of your own.")?; // in `start`
+// In the settings handler:
+options.handle(id, value)?;
+```
+
+`on(id)` and `text(id)` read the values. A text option is changed with a **Change** button that asks for the new line in a window of the host's, so it needs the `desktop` capability and `desktop: dialogs`. `set_extra(rows)` adds the plugin's own rows after the options, `set_switch(id, on)` changes a switch from the plugin's own code (such as its composer button), and `set_notice(text)` shows what went wrong at the foot of the page until it is cleared. Values live in the storage namespace `options`, keyed by ID.
 
 ## Lifecycle guidance
 

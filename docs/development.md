@@ -1,0 +1,76 @@
+# Developing ProtonnCord
+
+Windows 10 or 11, Rust 1.89 or newer with the MSVC toolchain. Everything is driven by `cargo xtask`.
+
+## Layout
+
+```text
+native/launcher         Windows launcher and test fixture
+native/installer        ProtonnCord-Setup.exe: install, update and uninstall
+native/host             the host DLL: settings pages, plugin manager, built-in changes
+native/hook             reads, patches and hooks the mapped Phoenix image
+native/plugin-api       the Rust plugin SDK (include/protoncord_plugin.h for C and C++)
+native/sandbox          protoncord-plugin.exe: the sandboxed process each plugin runs in
+native/plugins/*        bundled plugins
+native/secure-messaging-pcem the Secure Messaging (PCEM) protocol core
+xtask                   cargo xtask: build, install and test
+```
+
+How the host finds its way around Phoenix is written up in [Phoenix internals](phoenix-internals.md).
+
+## Build and install
+
+```text
+cargo xtask install
+cargo xtask plugin translate
+```
+
+`install` builds everything and installs it as the setup program does. `plugin <name>` builds `native/plugins/<name>` straight into the plugins folder; a running ProtonnCord reloads it.
+
+Every change to Phoenix finds its code by what the code does, validates it, and is skipped if a Phoenix update changes it. Where each change lives is cached per Phoenix build. On Phoenix `0.1.0.2208`, cached pre-entry preparation measured 9 to 11 ms; the first full search measured 380 to 480 ms. A new Phoenix build, host build or startup UI feature combination needs that initial search once.
+
+## What an install is
+
+- A runtime under `%LOCALAPPDATA%\ProtonnCord\runtime\<digest>`, with `runtime\current` naming the one in use and `runtime\route\protoncordw.exe`, a launcher that stays where it is.
+- The bundled plugins, in `%APPDATA%\ProtonnCord\plugins`. They start switched off; upgrades keep each installed plugin's switch setting.
+- An exact-path IFEO Debugger route for Phoenix that names that launcher. Every normal launch briefly starts it. It creates the original signed `Discord.exe` suspended as its debug child (which is the Windows-supported way to skip recursive IFEO debugger substitution), verifies the child's exact image path, queues the host load, detaches, resumes Phoenix, and exits. There is no resident launcher and no Application Verifier instrumentation.
+
+The route does not modify Phoenix, its Authenticode signature, or any shortcut. Replacing `Discord.exe` at the same path keeps the route across an update. Moving Phoenix to another directory requires reinstalling ProtonnCord so the exact-path filter can be updated. Setting and removing the route require elevation because IFEO is machine-wide. A second IFEO entry is rejected, and a redirected child is terminated before it can execute.
+
+## Releases
+
+An update is `update.json`, naming a version, a size and a SHA-256, signed with the release key; the host carries the public half ([release.pub](../release.pub)) and installs nothing whose signature, size or digest is off, or that is not newer than what is installed. A setup program that fails to install is not fetched again.
+
+To publish one, with the release key in `%USERPROFILE%\.protonncord\release.key` (`cargo xtask release-key` makes a new pair; the key never belongs in the repository):
+
+```text
+cargo xtask release
+```
+
+That builds `target\dist\ProtonnCord-Setup.exe`, `update.json` and `update.json.sig` and prints the `gh release create` command that uploads the three.
+
+## Tests
+
+```text
+cargo test --workspace
+cargo xtask smoke
+cargo xtask e2e
+cargo xtask setup-check
+cargo xtask update-check
+cargo xtask startup-time
+```
+
+`cargo test` includes a check that every locator still finds its code in the installed Phoenix, without running Phoenix, and the sandbox's own tests, in which a plugin tries every way out of it. The others start a separate Phoenix with a throwaway home under `target\protoncord-test`:
+
+- `smoke` checks startup and hot swapping through the log.
+- `e2e` drives the settings UI: it clicks through the pages and switches and drops in plugin and theme folders, checking each result from captures. It checks that a plugin's page keeps its settings while the plugin is off and that a switch changed then reaches the plugin when it starts, and that the Developer page lists every hook as installed and its runtime checks pass.
+- `setup-check` runs the packaged setup program against folders of its own and a stand-in for Discord: what each of its dialogs says, and that closing one changes nothing. It never installs for real.
+- `update-check` offers a Phoenix a newer release signed with a key of the test's own and checks that it is fetched, verified and offered in settings.
+- `cargo xtask backdrop` checks theme backgrounds from captures: an image and an animated GIF behind the interface, switching between them and clearing the theme, the image showing evenly through the interface at the default `surfaces`, and cards over see-through panels staying solid in a 1920x1080 window. It hovers and scrolls but clicks nothing.
+- `cargo xtask shots` saves captures of the Plugins, Themes and Developer pages, of plugins' settings pages on and off, and of Phoenix in the Christmas Cat theme to `target\protoncord-test\shots\captures`, for looking at a change to the settings UI. It checks one thing: that a plugin's page keeps its settings while a permission change restarts the plugin.
+- `cargo xtask live-menu` opens Secure Messaging's dialog from the lock in the test conversation and checks that it dims the whole window, keeps clicks and the wheel from what is under it, and leaves the title bar working; then, with a test plugin's longer menu in the smallest window, that the dialog scrolls. It sends nothing.
+- `live-messaging`, `live-image` and `live-edit` send and read real messages in the test conversation, and take its channel ID from `PROTONCORD_LIVE_CHANNEL` or the file `%USERPROFILE%/.protonncord/live-channel`. Like `live-menu`, they act only in that one conversation.
+- `cargo xtask plugin-check <folder>` installs one catalogue plugin alone, approved and on, does what its check does in the window, and waits for the log lines that show it working (the checks are in `xtask/src/catalogue.rs`). `silent-typing` types in the test conversation without sending; `requests-check`, a test plugin, stops the requests that send messages and checks that a line sent in the test conversation fails with Phoenix's "could not be delivered". `cargo xtask run <seconds> [plugin=<folder> ...] [NAME=value ...]` starts such a Phoenix for looking around.
+- `startup-time` compares how long Phoenix takes to show its window with and without ProtonnCord.
+
+These tests run their Phoenix on a desktop of its own that is never shown: nothing appears on your screen or takes focus, and your windows cannot cover it. They post mouse input to it and read it with `PrintWindow` and Windows OCR, so they never use your mouse or keyboard; set `PROTONCORD_TEST_VISIBLE=1` to watch one on your own desktop instead. Under a test the host (`test_input.rs`) keeps Phoenix treating the posted mouse as the real one. The machine's Discord account must be signed in to Phoenix.
