@@ -976,6 +976,18 @@ impl Inner {
                     (table.set_flags)(table.context, flags)
                 }));
             }
+            host::CLIENT_SET => {
+                let (tweak, value) = (call.str()?, call.str()?);
+                reply.i32(self.with(protocol::CLIENT, |table: &ClientApiV1| unsafe {
+                    (table.set)(table.context, PcStr::from_borrowed(tweak), PcStr::from_borrowed(value))
+                }));
+            }
+            host::CLIENT_CLEAR => {
+                let tweak = call.str()?;
+                reply.i32(self.with(protocol::CLIENT, |table: &ClientApiV1| unsafe {
+                    (table.clear)(table.context, PcStr::from_borrowed(tweak))
+                }));
+            }
             host::SEND_SET_HOOK => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {

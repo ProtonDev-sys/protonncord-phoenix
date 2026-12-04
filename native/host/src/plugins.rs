@@ -52,6 +52,7 @@ use protoncord_phoenix_api::{
     TranslationApiV1, UNSUPPORTED, UiEventFn, WINDOW_INTERFACE_VERSION, WindowApiV1,
     DESKTOP_INTERFACE_VERSION, DEVICES_INTERFACE_VERSION, DesktopApiV1, DevicesApiV1,
     NET_INTERFACE_VERSION, NetApiV1, REQUESTS_INTERFACE_VERSION, RequestsApiV1, SEND_INTERFACE_VERSION, SendApiV1,
+    CLIENT_INTERFACE_VERSION, ClientApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -320,6 +321,7 @@ struct PluginContext {
     devices: DevicesApiV1,
     requests: RequestsApiV1,
     send: SendApiV1,
+    client: ClientApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -523,6 +525,13 @@ impl PluginContext {
                 context: null_mut(),
                 set_hook: extensions::set_send_hook,
             },
+            client: ClientApiV1 {
+                struct_size: size_of::<ClientApiV1>() as u32,
+                version: CLIENT_INTERFACE_VERSION,
+                context: null_mut(),
+                set: extensions::client_set,
+                clear: extensions::client_clear,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -553,6 +562,7 @@ impl PluginContext {
             (&raw mut (*raw).devices.context).write(pointer);
             (&raw mut (*raw).requests.context).write(pointer);
             (&raw mut (*raw).send.context).write(pointer);
+            (&raw mut (*raw).client.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -2951,6 +2961,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Devices => (&raw const context.devices).cast(),
                     LiveInterface::Requests => (&raw const context.requests).cast(),
                     LiveInterface::Send => (&raw const context.send).cast(),
+                    LiveInterface::Client => (&raw const context.client).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

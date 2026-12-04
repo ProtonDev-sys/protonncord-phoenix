@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define PC_ABI_MAJOR 1u
-#define PC_ABI_MINOR 8u
+#define PC_ABI_MINOR 9u
 #define PC_ABI_VERSION ((PC_ABI_MAJOR << 16) | PC_ABI_MINOR)
 
 typedef int32_t pc_status;
@@ -498,6 +498,25 @@ typedef struct pc_send_api_v1 {
     pc_status (PC_CALL *set_hook)(void *context, pc_send_hook_fn hook, void *user);
 } pc_send_api_v1;
 
+/* Lookup "protoncord.client" (since 1.9) with the "client" capability: small
+ * changes to Discord's client, each named, that do nothing until a plugin
+ * asks. set turns the named tweak on for this plugin or changes its value
+ * (at most PC_MAX_TWEAK_VALUE bytes; tweaks without one take ""); clear
+ * turns it off, as unloading does for all of them. PC_NOT_FOUND for a name
+ * the host does not know, PC_UNSUPPORTED when this Phoenix build has no
+ * place to make it, PC_DENIED without the permission it needs,
+ * PC_INVALID_ARGUMENT for a value it does not take. */
+#define PC_MAX_TWEAK_VALUE 256u
+#define PC_TWEAK_NO_F1 "no-f1" /* F1 does not open help; discord: interface. */
+#define PC_TWEAK_TITLE "title" /* The window title says the value for "Discord"; discord: interface. */
+typedef struct pc_client_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set)(void *context, pc_str tweak, pc_str value);
+    pc_status (PC_CALL *clear)(void *context, pc_str tweak);
+} pc_client_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -754,6 +773,7 @@ static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 lay
 static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
 static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
 static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
+static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -788,6 +808,7 @@ _Static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 la
 _Static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
 _Static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
 _Static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
+_Static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

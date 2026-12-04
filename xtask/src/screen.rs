@@ -454,3 +454,22 @@ pub fn press_up(window: HWND) {
         let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_UP), up);
     }
 }
+
+/// Posts a press and release of the key `vk`, whose scan code is `scan`.
+pub fn press_key(window: HWND, vk: usize, scan: isize) {
+    let down = LPARAM(1 | (scan << 16));
+    let up = LPARAM(1 | (scan << 16) | (1 << 30) | (1 << 31));
+    // SAFETY: posted messages to a live window.
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(vk), down);
+        let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(vk), up);
+    }
+}
+
+/// The window's title.
+pub fn title(window: HWND) -> String {
+    let mut text = [0u16; 512];
+    // SAFETY: the buffer is writable for its length.
+    let length = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window, &mut text) };
+    String::from_utf16_lossy(&text[..length.max(0) as usize])
+}

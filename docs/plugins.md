@@ -58,6 +58,14 @@ Replaces text in the messages you send by your own rules, kept in `rules.json` i
 
 Write a time in backticks, such as `` `18:30` `` or `` `6:30 pm` ``, and it is sent as a Discord timestamp for the next time it is that time where you are. Everyone sees it in their own time zone.
 
+## NoF1
+
+F1 no longer opens Discord's help centre in your browser. Ctrl+Shift+H still does.
+
+## Title
+
+The window title says a name of your own where it says Discord, as in `#general | Server - ProtonnCord`. **Name** on its settings page sets it.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

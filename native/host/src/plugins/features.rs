@@ -24,6 +24,7 @@ use protoncord_phoenix_api::{
     DESKTOP_INTERFACE_NAME, DESKTOP_INTERFACE_VERSION, DEVICES_INTERFACE_NAME,
     DEVICES_INTERFACE_VERSION, NET_INTERFACE_NAME, NET_INTERFACE_VERSION,
     REQUESTS_INTERFACE_NAME, REQUESTS_INTERFACE_VERSION, SEND_INTERFACE_NAME, SEND_INTERFACE_VERSION,
+    CLIENT_INTERFACE_NAME, CLIENT_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -45,6 +46,7 @@ pub(crate) enum LiveInterface {
     Devices,
     Requests,
     Send,
+    Client,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +136,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         name: REQUESTS_INTERFACE_NAME,
         capability: "requests",
         live: Some((LiveInterface::Requests, REQUESTS_INTERFACE_VERSION)),
+    },
+    InterfaceSpec {
+        name: CLIENT_INTERFACE_NAME,
+        capability: "client",
+        live: Some((LiveInterface::Client, CLIENT_INTERFACE_VERSION)),
     },
     // Planned roadmap interfaces (see docs/plugin-api-roadmap.md).
     InterfaceSpec {
@@ -297,7 +304,9 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         | LiveInterface::Secrets
         | LiveInterface::Net
         | LiveInterface::Desktop
-        | LiveInterface::Devices => Ok(()),
+        | LiveInterface::Devices
+        // Each tweak says for itself whether this build has its sites.
+        | LiveInterface::Client => Ok(()),
         LiveInterface::Messaging | LiveInterface::Requests | LiveInterface::Send => {
             startup::site_status(SiteKind::SendGuard)
         }
@@ -395,6 +404,9 @@ fn snapshot(has_window: bool) -> Vec<FeatureRecord> {
         "phoenix.window_redraw",
         startup::site_status(SiteKind::WindowRedraw),
     ));
+    for tweak in crate::client::all() {
+        records.push(FeatureRecord::site(tweak.feature, crate::client::status(tweak)));
+    }
     records
 }
 

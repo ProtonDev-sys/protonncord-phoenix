@@ -6,7 +6,7 @@ use super::{
 use crate::{blocked_messages, quests, requests, spotify, translation};
 use protoncord_phoenix_api::{
     BLOCKED_KNOWN_FLAGS, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, OK, PcId, PcOp, PcStr,
-    Status, TextSinkV1, TranslateFn, RequestRuleV1, MAX_REQUEST_RULES, UNSUPPORTED,
+    Status, TextSinkV1, TranslateFn, RequestRuleV1, MAX_REQUEST_RULES, NOT_FOUND, UNSUPPORTED,
 };
 use std::{ffi::c_void, slice, sync::Arc};
 
@@ -21,6 +21,7 @@ pub(super) fn revoke(owner: u64) {
     crate::metrics::revoke(owner);
     crate::net::revoke(owner);
     crate::devices::revoke(owner);
+    crate::client::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -143,6 +144,48 @@ unsafe extern "C" fn write_text(context: *mut c_void, part: PcStr) {
     {
         output.push_str(part);
     }
+}
+
+pub(super) unsafe extern "C" fn client_set(context: *mut c_void, tweak: PcStr, value: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "client") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let (Ok(name), Ok(value)) = (pc_str(tweak, "tweak"), pc_str(value, "tweak value")) else {
+            return INVALID_ARGUMENT;
+        };
+        let Some(tweak) = crate::client::find(name) else { return NOT_FOUND };
+        if !context.granted().scopes.holds(tweak.permission) {
+            return DENIED;
+        }
+        if value.len() > protoncord_phoenix_api::MAX_TWEAK_VALUE || !(tweak.accepts)(value) {
+            return INVALID_ARGUMENT;
+        }
+        if crate::client::status(tweak).is_err() {
+            return UNSUPPORTED;
+        }
+        let owner = context.generation.id();
+        crate::client::set(owner, tweak, value);
+        if !context.generation.is_active() {
+            crate::client::clear(owner, tweak);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn client_clear(context: *mut c_void, tweak: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "client") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(name) = pc_str(tweak, "tweak") else { return INVALID_ARGUMENT };
+        let Some(tweak) = crate::client::find(name) else { return NOT_FOUND };
+        crate::client::clear(context.generation.id(), tweak);
+        OK
+    })
 }
 
 pub(super) unsafe extern "C" fn set_request_flags(context: *mut c_void, flags: u32) -> Status {

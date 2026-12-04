@@ -2,6 +2,7 @@
 
 mod backdrop;
 mod blocked_messages;
+mod client;
 mod code;
 mod composer;
 mod desktop;
