@@ -468,3 +468,84 @@ pub(crate) fn write(path: &Path, text: &str) {
         let _ = fs::remove_file(&partial);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{NAMES, Sites};
+    use protoncord_hook::Image;
+
+    /// Runs the whole search against the Phoenix of every target kept on disk
+    /// (see `protoncord_hook::builds`) and prints which sites each finds.
+    /// The Windows x64 build must find every one, which checks the offline
+    /// loader against what the Windows loader maps; the others are reported.
+    #[test]
+    fn locates_every_target_build() {
+        let builds = protoncord_hook::builds::all();
+        let mut rows: Vec<(String, Vec<Result<usize, String>>)> = Vec::new();
+        for (target, path) in &builds {
+            let image = Image::open(path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            let start = std::time::Instant::now();
+            let sites = Sites::find(
+                &image,
+                crate::startup::UiFeatures { messaging: true, translation: true, theme: true },
+            );
+            let found: Vec<_> = sites
+                .fields()
+                .into_iter()
+                .cloned()
+                .chain(sites.tweaks.iter().cloned())
+                .collect();
+            eprintln!(
+                "{target}: {} of {} sites in {:?}",
+                found.iter().filter(|site| site.is_ok()).count(),
+                found.len(),
+                start.elapsed()
+            );
+            rows.push((target.clone(), found));
+        }
+        let names: Vec<&str> = NAMES.iter().copied().chain(crate::tweaks::names()).collect();
+        for (index, name) in names.iter().enumerate() {
+            let cells: Vec<String> = rows
+                .iter()
+                .map(|(target, sites)| match sites.get(index) {
+                    Some(Ok(_)) => format!("{target}:ok"),
+                    Some(Err(why)) => format!("{target}:MISSING ({})", why.chars().take(70).collect::<String>()),
+                    None => format!("{target}:-"),
+                })
+                .collect();
+            eprintln!("{name:<28} {}", cells.join(" | "));
+        }
+        // Read offline, the Windows x64 build finds exactly what it does
+        // mapped by the Windows loader, at the same RVAs.
+        if let Some((_, path)) = builds.iter().find(|(target, _)| target == "win-x64") {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: maps and relocates the image without running any of it.
+            let base = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES) };
+            assert!(!base.is_null());
+            // SAFETY: the module stays mapped for the rest of the test.
+            let mapped = unsafe { Image::at(base as usize) }.unwrap();
+            let opened = Image::open(path, None).unwrap();
+            let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
+            let rvas = |image: &Image| -> Vec<Result<usize, String>> {
+                let sites = Sites::find(image, ui);
+                sites
+                    .fields()
+                    .into_iter()
+                    .cloned()
+                    .chain(sites.tweaks.iter().cloned())
+                    .map(|site| site.map(|address| address.wrapping_sub(image.base())))
+                    .collect()
+            };
+            let (mapped, opened) = (rvas(&mapped), rvas(&opened));
+            for ((name, mapped), opened) in names.iter().zip(&mapped).zip(&opened) {
+                assert_eq!(
+                    mapped.as_ref().ok(),
+                    opened.as_ref().ok(),
+                    "{name}: mapped {mapped:x?}, read offline {opened:x?}"
+                );
+            }
+        }
+    }
+}
