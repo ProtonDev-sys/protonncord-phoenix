@@ -9,5 +9,20 @@
   "capabilities": ["blocked_messages", "settings", "tasks", "desktop"],
   "permissions": { "messages": ["hide"], "desktop": ["clipboard", "edit"] },
   "description": "Hide all blocked/ignored messages from chat completely.",
-  "authors": ["ProtonnCord", "Vencord contributors", "Equicord contributors"]
+  "authors": ["ProtonnCord", "Vencord contributors", "Equicord contributors"],
+  "settings": {
+    "title": "NoBlockedMessages",
+    "description": "Hide messages from blocked and ignored users completely.",
+    "items": [
+      {"kind": "section", "title": "What is hidden"},
+      {"kind": "switch", "id": "alsoHideIgnoredUsers", "title": "Hide ignored users", "subtitle": "Not only blocked ones", "checked": true},
+      {"kind": "switch", "id": "disableNotifications", "title": "Disable notifications", "subtitle": "No unread badges or pings from hidden users", "checked": false},
+      {"kind": "switch", "id": "allowAutoModMessages", "title": "Allow AutoMod messages", "subtitle": "Even about hidden users", "checked": true},
+      {"kind": "switch", "id": "hideBlockedUserReplies", "title": "Hide replies to blocked users", "subtitle": "Off: they show as ordinary messages", "checked": false},
+      {"kind": "switch", "id": "defaultHideUsers", "title": "Hide users by default", "subtitle": "Off: hide only the override users", "checked": true},
+      {"kind": "section", "title": "Override users", "subtitle": "The exceptions to “Hide users by default”"},
+      {"kind": "button", "id": "edit-file", "title": "User IDs", "label": "Edit settings file"},
+      {"kind": "button", "id": "clipboard", "title": "Import override users", "label": "Paste from clipboard", "subtitle": "User IDs, separated by commas or lines"}
+    ]
+  }
 }

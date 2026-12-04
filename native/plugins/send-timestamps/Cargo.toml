@@ -1,0 +1,15 @@
+[package]
+name = "protonncord-send-timestamps-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+protoncord-phoenix-api.workspace = true
+protonncord-plugin-kit.workspace = true
+regex.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Time"] }

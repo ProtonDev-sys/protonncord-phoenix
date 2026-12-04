@@ -21,5 +21,19 @@
   "authors": [
     "ProtonnCord",
     "Questify contributors"
-  ]
+  ],
+  "settings": {
+    "title": "Questify",
+    "description": "Completes your Quests in the background.",
+    "items": [
+      {"kind": "section", "title": "Options"},
+      {"kind": "switch", "id": "hide-quest-bar", "title": "Hide the Quest Bar", "subtitle": "Above your account panel", "checked": false},
+      {"kind": "switch", "id": "auto-video", "title": "Video quests", "subtitle": "At real speed", "checked": true},
+      {"kind": "switch", "id": "auto-play", "title": "Play quests", "subtitle": "No game needed", "checked": true},
+      {"kind": "switch", "id": "auto-stream", "title": "Stream, activity and achievement quests", "subtitle": "No stream needed", "checked": true},
+      {"kind": "switch", "id": "notify", "title": "Notifications", "subtitle": "When a quest is ready to claim", "checked": true},
+      {"kind": "section", "title": "Quests"},
+      {"kind": "button", "id": "check", "title": "Check for quests", "label": "Check now", "subtitle": "Every 10 minutes"}
+    ]
+  }
 }

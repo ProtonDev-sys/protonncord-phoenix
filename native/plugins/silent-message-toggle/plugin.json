@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.silent-message-toggle",
+  "name": "SilentMessageToggle",
+  "version": "0.1.0",
+  "library": "protonncord_silent_message_toggle_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["send", "settings", "storage", "tasks"],
+  "permissions": { "messages": ["rewrite"] },
+  "description": "A button beside the message box sends your next messages without notifying anyone.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "SilentMessageToggle",
+    "description": "A button beside the message box sends your next messages without notifying anyone.",
+    "items": [
+      {"kind": "section", "title": "Silent messages"},
+      {"kind": "switch", "id": "once", "title": "Turn off after one message", "subtitle": "The button turns itself off once a silent message is sent", "checked": true},
+      {"kind": "switch", "id": "everywhere", "title": "One setting for every conversation", "subtitle": "Otherwise each conversation has its own", "checked": false},
+      {"kind": "switch", "id": "remember", "title": "Keep it after a restart", "subtitle": "", "checked": false}
+    ]
+  }
+}

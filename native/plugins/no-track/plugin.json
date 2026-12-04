@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.no-track",
+  "name": "NoTrack",
+  "version": "0.1.0",
+  "library": "protonncord_no_track_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["requests", "settings", "storage"],
+  "permissions": { "discord": ["requests"] },
+  "description": "Removes what Discord collects from its analytics and performance reports.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "NoTrack",
+    "description": "Removes what Discord collects from the reports it sends.",
+    "items": [
+      {"kind": "section", "title": "What is removed"},
+      {"kind": "switch", "id": "analytics", "title": "Analytics", "subtitle": "What you click, open and use", "checked": true},
+      {"kind": "switch", "id": "metrics", "title": "Performance metrics", "subtitle": "Timings and error counts", "checked": true}
+    ]
+  }
+}

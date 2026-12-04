@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.text-replace",
+  "name": "TextReplace",
+  "version": "0.1.0",
+  "library": "protonncord_text_replace_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["send", "settings", "storage", "desktop", "tasks"],
+  "permissions": { "messages": ["rewrite"], "desktop": ["edit"] },
+  "description": "Replaces text in the messages you send, by your own rules.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "TextReplace",
+    "description": "Replaces text in the messages you send, by your own rules.",
+    "items": [
+      {"kind": "section", "title": "Rules"},
+      {"kind": "switch", "id": "edits", "title": "Edited messages", "subtitle": "Apply the rules when you edit a message", "checked": true},
+      {"kind": "button", "id": "edit", "title": "rules.json", "label": "Edit rules"}
+    ]
+  }
+}

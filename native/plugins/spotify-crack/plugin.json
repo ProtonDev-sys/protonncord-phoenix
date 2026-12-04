@@ -9,5 +9,13 @@
   "capabilities": ["spotify", "settings", "storage"],
   "permissions": { "discord": ["connections"] },
   "description": "Listen along without Spotify Premium, and keep Spotify playing while you talk in voice.",
-  "authors": ["ProtonnCord", "Vencord contributors"]
+  "authors": ["ProtonnCord", "Vencord contributors"],
+  "settings": {
+    "title": "SpotifyCrack",
+    "description": "For your linked Spotify account.",
+    "items": [
+      {"kind": "switch", "id": "premium", "title": "Listen along without Premium", "subtitle": "Applies when Spotify next updates, such as when you play something.", "checked": true},
+      {"kind": "switch", "id": "no-auto-pause", "title": "Keep Spotify playing while you talk", "subtitle": "In voice channels.", "checked": true}
+    ]
+  }
 }
