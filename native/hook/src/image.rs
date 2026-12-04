@@ -5,13 +5,17 @@
 //! later changes. Searches only read code and read-only data, which nothing
 //! but [`Image::patch`] writes.
 
+use crate::formats::{self, Arch, Format, FunctionTable};
 use crate::pattern::Pattern;
 use memchr::memmem;
 use std::{
-    ffi::c_void,
+    path::Path,
     slice,
     sync::{Mutex, PoisonError},
 };
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
 use windows_sys::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
     LibraryLoader::GetModuleHandleW,
@@ -53,11 +57,20 @@ pub struct Image {
     /// The linker timestamp, checksum and image size, which identify a build.
     build: (u32, u32, u32),
     sections: Vec<Section>,
-    /// The exception directory: sorted, non-overlapping function ranges.
-    functions: (usize, usize),
+    arch: Arch,
+    format: Format,
+    /// Sorted, non-overlapping function ranges.
+    functions: Functions,
     /// Built by [`Image::index_calls`] for a search that asks for the callers
     /// of many functions.
     calls: Mutex<Option<CallIndex>>,
+}
+
+enum Functions {
+    /// A PE32+ x64 exception directory, mapped: its address and entry count.
+    Pdata(usize, usize),
+    /// `[begin, end)` RVAs.
+    Ranges(Vec<(u32, u32)>),
 }
 
 /// Every `call rel32` in the image's code whose target lies inside the
@@ -87,7 +100,55 @@ fn field<T: Copy>(bytes: &[u8], at: usize) -> Result<T, String> {
 }
 
 impl Image {
+    /// Reads the executable at `path` into memory laid out as the loader
+    /// would map it, without running or relocating any of it, for searching
+    /// a build of any platform offline. The memory is kept for the rest of
+    /// the process. `arch` picks a slice of a universal Mach-O binary.
+    pub fn open(path: &Path, arch: Option<Arch>) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let (layout, slice) = formats::parse(&bytes, arch)?;
+        let bytes = &bytes[slice..];
+        let mut memory = vec![0u8; layout.size.max(1)];
+        let mut sections = Vec::new();
+        for section in &layout.sections {
+            if let Some(offset) = section.file {
+                let available = bytes.len().saturating_sub(offset).min(section.len);
+                memory[section.rva..section.rva + available]
+                    .copy_from_slice(&bytes[offset..offset + available]);
+            }
+        }
+        let base = memory.as_ptr() as usize;
+        for &(site, target) in &layout.relocations {
+            if let Some(word) = memory.get_mut(site as usize..site as usize + 8) {
+                word.copy_from_slice(&(base as u64).wrapping_add(target).to_le_bytes());
+            }
+        }
+        let base = memory.leak().as_ptr() as usize;
+        for section in layout.sections.iter().filter(|section| section.read) {
+            sections.push(Section {
+                address: base + section.rva,
+                len: section.len,
+                executable: section.executable,
+                writable: section.writable,
+            });
+        }
+        let functions = match layout.functions {
+            FunctionTable::Pdata { rva, count } => Functions::Pdata(base + rva, count),
+            FunctionTable::Ranges(ranges) => Functions::Ranges(ranges),
+        };
+        Ok(Self {
+            base,
+            build: layout.identity,
+            arch: layout.arch,
+            format: layout.format,
+            sections,
+            functions,
+            calls: Mutex::new(None),
+        })
+    }
+
     /// The process's executable.
+    #[cfg(windows)]
     pub fn main_module() -> Result<Self, String> {
         // SAFETY: a null name returns the executable's base, which stays
         // mapped for the life of the process.
@@ -116,6 +177,9 @@ impl Image {
         let optional_size = field::<u16>(headers, nt + 0x14)? as usize;
         if field::<u16>(headers, optional)? != 0x20b || optional_size < OPTIONAL_DIRECTORIES {
             return Err("not a PE32+ image".into());
+        }
+        if field::<u16>(headers, nt + 4)? != 0x8664 {
+            return Err("only x64 images can be read in place".into());
         }
         let image_size = field::<u32>(headers, optional + OPTIONAL_SIZE_OF_IMAGE)? as usize;
         let directories = field::<u32>(headers, optional + OPTIONAL_DIRECTORY_COUNT)? as usize;
@@ -159,8 +223,10 @@ impl Image {
         let mut image = Self {
             base,
             build,
+            arch: Arch::X86_64,
+            format: Format::Pe,
             sections,
-            functions: (0, 0),
+            functions: Functions::Pdata(0, 0),
             calls: Mutex::new(None),
         };
         let entries = base + pdata.0;
@@ -173,15 +239,24 @@ impl Image {
         {
             return Err("the exception directory is malformed".into());
         }
-        image.functions = (entries, count);
+        image.functions = Functions::Pdata(entries, count);
         Ok(image)
+    }
+
+    pub fn arch(&self) -> Arch {
+        self.arch
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
     }
 
     pub fn base(&self) -> usize {
         self.base
     }
 
-    /// The PE timestamp, checksum and image size.
+    /// Identifies the build: the PE timestamp, checksum and image size, or
+    /// the start of an ELF build ID or Mach-O UUID and the image size.
     pub fn build(&self) -> (u32, u32, u32) {
         self.build
     }
@@ -203,9 +278,13 @@ impl Image {
     }
 
     fn runtime_functions(&self) -> &[RuntimeFunction] {
-        // SAFETY: `at` checked that the directory is aligned and mapped.
-        unsafe {
-            slice::from_raw_parts(self.functions.0 as *const RuntimeFunction, self.functions.1)
+        match self.functions {
+            // SAFETY: `at` and `open` checked that the directory is aligned
+            // and mapped.
+            Functions::Pdata(entries, count) if count > 0 => unsafe {
+                slice::from_raw_parts(entries as *const RuntimeFunction, count)
+            },
+            _ => &[],
         }
     }
 
@@ -233,6 +312,18 @@ impl Image {
         address.checked_add(4)?.checked_add_signed(delta as isize)
     }
 
+    /// Where the direct call at `site` goes: `E8 rel32` on x64, `BL` on arm64.
+    pub fn call_target(&self, site: usize) -> Option<usize> {
+        match self.arch {
+            Arch::X86_64 => (self.read(site, 1)? == [0xe8]).then(|| self.rel32(site + 1))?,
+            Arch::Aarch64 => {
+                let word = self.read_u32(site)?;
+                (word & 0xfc00_0000 == 0x9400_0000)
+                    .then(|| site.checked_add_signed(((word as i32) << 6 >> 6) as isize * 4))?
+            }
+        }
+    }
+
     pub fn is_code(&self, address: usize) -> bool {
         self.section(address)
             .is_some_and(|section| section.executable)
@@ -241,14 +332,16 @@ impl Image {
     /// The start and end of the unwind range containing `address`.
     pub fn function(&self, address: usize) -> Option<(usize, usize)> {
         let rva = u32::try_from(address.checked_sub(self.base)?).ok()?;
-        let functions = self.runtime_functions();
-        let function = functions.get(functions.partition_point(|function| function.end <= rva))?;
-        (function.begin <= rva).then(|| {
-            (
-                self.base + function.begin as usize,
-                self.base + function.end as usize,
-            )
-        })
+        let (begin, end) = match &self.functions {
+            Functions::Pdata(..) => {
+                let functions = self.runtime_functions();
+                let function =
+                    functions.get(functions.partition_point(|function| function.end <= rva))?;
+                (function.begin, function.end)
+            }
+            Functions::Ranges(ranges) => *ranges.get(ranges.partition_point(|range| range.1 <= rva))?,
+        };
+        (begin <= rva).then(|| (self.base + begin as usize, self.base + end as usize))
     }
 
     /// The code of the function starting at `address`.
@@ -320,6 +413,38 @@ impl Image {
         found
     }
 
+    /// Visits `(target, ADRP address)` of every `adrp xN, page` followed
+    /// within four instructions by `add xM, xN, #offset`: how arm64 code
+    /// forms the address of a nearby constant.
+    pub(crate) fn each_page_reference(&self, mut visit: impl FnMut(usize, usize)) {
+        for section in self.code_sections() {
+            let bytes = self.bytes(section);
+            let words = bytes.len() / 4;
+            let word = |index: usize| u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+            for index in 0..words {
+                let adrp = word(index);
+                if adrp & 0x9f00_0000 != 0x9000_0000 {
+                    continue;
+                }
+                let register = adrp & 31;
+                let immediate = (((adrp >> 5) & 0x7_ffff) << 2) | ((adrp >> 29) & 3);
+                let delta = ((immediate as i64) << 43 >> 43) << 12;
+                let site = section.address + index * 4;
+                let Some(page) = (site & !0xfff).checked_add_signed(delta as isize) else {
+                    continue;
+                };
+                for next in index + 1..(index + 5).min(words) {
+                    let add = word(next);
+                    // ADD (immediate), 64-bit, shift 0, from the ADRP's register.
+                    if add & 0xffc0_0000 == 0x9100_0000 && (add >> 5) & 31 == register {
+                        visit(page + ((add >> 10) & 0xfff) as usize, site);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Every `lea r64, [rip + disp32]` in code that loads one of `targets`,
     /// as `(target, instruction address)` sorted by target.
     pub fn lea_references(&self, targets: &[usize]) -> Vec<(usize, usize)> {
@@ -330,6 +455,15 @@ impl Image {
             return Vec::new();
         };
         let mut found = Vec::new();
+        if self.arch == Arch::Aarch64 {
+            self.each_page_reference(|target, site| {
+                if (low..=high).contains(&target) && sorted.binary_search(&target).is_ok() {
+                    found.push((target, site));
+                }
+            });
+            found.sort_unstable();
+            return found;
+        }
         // REX.W (48) or REX.WR (4C), LEA, then ModRM mod=00 rm=101.
         for section in self.code_sections() {
             let bytes = self.bytes(section);
@@ -360,6 +494,23 @@ impl Image {
     /// Visits `(target, instruction address)` of every `E8 rel32` in
     /// executable sections.
     fn each_call(&self, mut visit: impl FnMut(usize, usize)) {
+        if self.arch == Arch::Aarch64 {
+            for section in self.code_sections() {
+                let bytes = self.bytes(section);
+                for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes(chunk.try_into().unwrap());
+                    // BL imm26.
+                    if word & 0xfc00_0000 == 0x9400_0000 {
+                        let delta = ((word as i32) << 6 >> 6) as isize * 4;
+                        let site = section.address + index * 4;
+                        if let Some(target) = site.checked_add_signed(delta) {
+                            visit(target, site);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let finder = memmem::Finder::new(&[0xe8]);
         for section in self.code_sections() {
             let bytes = self.bytes(section);
@@ -430,7 +581,7 @@ impl Image {
                     let sites = &index.sites[index.starts[page] as usize..index.starts[page + 1] as usize];
                     for &rva in sites {
                         let site = self.base + rva as usize;
-                        if self.rel32(site + 1) == Some(target) {
+                        if self.call_target(site) == Some(target) {
                             found.push((target, site));
                         }
                     }
@@ -517,6 +668,7 @@ impl Image {
     /// # Safety
     /// No thread may execute or read the patched range during the write, and
     /// the new bytes must keep the program valid.
+    #[cfg(windows)]
     pub unsafe fn patch(&self, address: usize, bytes: &[u8]) -> Result<(), String> {
         let section = *self
             .read(address, bytes.len())
@@ -559,6 +711,7 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::Image;
+    use crate::Arch;
 
     /// Needles that begin alike, lie inside one another and overlap
     /// themselves are each found as a search for that one alone finds them.
@@ -578,5 +731,35 @@ mod tests {
         let each: Vec<Vec<usize>> = needles.iter().map(|needle| image.find_data(needle)).collect();
         assert!(each[0].len() >= 2 && each[3].len() >= 2 && each[0] == each[4]);
         assert_eq!(image.find_data_all(&needles), each);
+    }
+
+    /// Every build in `PROTONCORD_PHOENIX_BUILDS` (default
+    /// `~/.protonncord/phoenix-builds/<version>/<target>/<executable>`),
+    /// read offline: the request builder's header-name string is found, and
+    /// code (x64) or a relocated pointer table (arm64) refers to it.
+    #[test]
+    fn reads_every_target_build() {
+        for (target, path) in crate::builds::all() {
+            let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            let anchor = image.find_data(b"x-discord-mfa-authorization");
+            assert!(!anchor.is_empty(), "{target}: the string is missing");
+            match image.arch() {
+                Arch::X86_64 => {
+                    let _calls = image.index_calls();
+                    let (_, site) = *image.lea_references(&anchor).first().expect(&target);
+                    let (start, _) = image.function(site).expect(&target);
+                    assert!(!image.call_references(&[start]).is_empty(), "{target}: no callers");
+                }
+                Arch::Aarch64 => {
+                    let pointed = image.sections().iter().filter(|section| !section.executable).any(|section| {
+                        image.read(section.address, section.len).unwrap().chunks_exact(8).any(|word| {
+                            anchor.contains(&usize::from_le_bytes(word.try_into().unwrap()))
+                        })
+                    });
+                    assert!(pointed, "{target}: no relocated pointer to the string");
+                }
+            }
+            eprintln!("{target}: {:?} {:?}, {} sections", image.format(), image.arch(), image.sections().len());
+        }
     }
 }

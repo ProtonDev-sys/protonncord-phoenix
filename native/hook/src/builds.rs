@@ -1,0 +1,47 @@
+//! Phoenix builds of every target kept on disk for offline checks.
+
+use std::path::PathBuf;
+
+/// `PROTONCORD_PHOENIX_BUILDS`, or `~/.protonncord/phoenix-builds`, holds
+/// `<version>/<target>/<executable>`. Returns `(target, executable)` for the
+/// newest version, or nothing when there are no builds.
+pub fn all() -> Vec<(String, PathBuf)> {
+    let root = std::env::var_os("PROTONCORD_PHOENIX_BUILDS")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|home| PathBuf::from(home).join(".protonncord").join("phoenix-builds"))
+        });
+    let Some(version) = root
+        .and_then(|root| std::fs::read_dir(root).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .max_by_key(|path| version_key(path.file_name().and_then(|name| name.to_str()).unwrap_or("")))
+    else {
+        eprintln!("no Phoenix builds on disk; skipping");
+        return Vec::new();
+    };
+    let mut builds: Vec<(String, PathBuf)> = std::fs::read_dir(&version)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|target| {
+            let name = target.file_name().into_string().ok()?;
+            ["Discord.exe", "discord-phoenix", "Discord"]
+                .iter()
+                .map(|file| target.path().join(file))
+                .find(|path| path.is_file())
+                .map(|path| (name, path))
+        })
+        .collect();
+    builds.sort();
+    builds
+}
+
+fn version_key(name: &str) -> Vec<u64> {
+    name.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+}
