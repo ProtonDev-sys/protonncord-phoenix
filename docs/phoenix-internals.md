@@ -140,6 +140,15 @@ A composer menu is a dialog: drawn over the whole window, the mouse kept from wh
 - Each recorder is hooked with a naked stub that returns at once while a plugin asks for no metrics and otherwise jumps to the original with every register and stack argument untouched. Skipping a distribution leaks its small owned argument.
 - This is the first tweak in `native/host/src/tweaks.rs`: a tweak names its sites, finds and checks them, and installs before Phoenix's entry point; the site cache, the Developer page and the log pick it up from the `TWEAKS` list.
 
+## Client tweaks (implemented: native/host/src/client)
+
+`protoncord.client` names small tweaks, each a tweak in `tweaks.rs` that does nothing until a plugin asks.
+
+- **Window title.** Phoenix titles its windows with `SetWindowTextW`, as `#general | Server - Discord`, `Friends - Discord` or `Discord`, again on every change of view. The `title` tweak replaces the function's slot in Phoenix's import table, keeps the last title Phoenix gave each window, and retitles them when the text changes or the tweak ends.
+- **Keybindings.** The keybindings are a static table of 0x48-byte entries: the action's name (`&str`), the function that makes the action, the Windows keys and the Mac keys (each a slice of `&str`, such as `mod+shift+h`), then the context (`Workspace`). `TOGGLE_HELP` is `mod+shift+h` and `f1`, and no other entry has F1. The table (79 entries in build 678271) is read by functions that loop over it with `cmp r12, 0x1638`.
+- **Key presses.** GPUI's message loop gives each `WM_KEYDOWN` and `WM_SYSKEYDOWN` to the window's key handler before `TranslateMessage` and `DispatchMessageW`, so a key press never reaches the window procedure. Anchor: the only `mov eax, [rbp+message]; and eax, 0xfffffffb; cmp eax, 0x100; jne`, followed by `add rcx, 0x10; call handler`. The handler is `fn(window + 0x10, wparam, lparam)` and answers in `al` and `rdx`: `al == 1` with `rdx == 0` means it took the key and the loop drops the message. `no-f1` answers that for F1.
+- F1 opens the help centre with `ShellExecuteW` on `https://support.discord.com`; `cargo xtask plugin-check no-f1` presses F1 with `PROTONCORD_PROBE_OPEN`, which refuses and logs shell opens, so nothing reaches the browser.
+
 ## Still to find
 
 - Where the message-create body ends up in the request description the executor sends (offset and type, e.g. `Bytes` or a multipart form). The transport gate works without it by finding the body by content near the builder's output, so this would only remove that search.

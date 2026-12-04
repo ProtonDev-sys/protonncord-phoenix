@@ -1,11 +1,11 @@
-# ProtonnCord plugin API v1.8
+# ProtonnCord plugin API v1.9
 
 The runtime loads native 64-bit Windows plugins from `%APPDATA%\ProtonnCord\plugins`. Each plugin has its own folder, of any name, containing `plugin.json` and its DLLs. The host parses and validates the manifest before any of the plugin's code runs, and that code never runs inside Discord: every plugin gets a sandboxed process of its own (see [Sandbox and permissions](#sandbox-and-permissions)).
 
 ## ABI contract
 
 - The only required export is `protoncord_plugin_query_v1`.
-- All boundary structs are C-compatible, size-tagged, and append-only within ABI major 1. Host ABI 1.8 loads plugins built for ABI 1.0 through 1.8.
+- All boundary structs are C-compatible, size-tagged, and append-only within ABI major 1. Host ABI 1.9 loads plugins built for ABI 1.0 through 1.9.
 - Shared types: `pc_id` (Discord snowflake), `pc_handle` (opaque owner-scoped handle; `0` is invalid), `pc_op` (async operation or timer handle; `0` is invalid), `pc_str` (borrowed UTF-8 span, not NUL-terminated), `pc_bytes` (borrowed byte span), and `pc_drop_fn` (optional one-shot destructor).
 - Inputs are borrowed for the duration of a call; anything kept must be copied or retained. Plugins never free host memory and the host never frees plugin memory.
 - A panic, C++ exception, or SEH fault must never cross the ABI. The Rust SDK catches panics (including panics while dropping the caught payload) in lifecycle calls and all callback trampolines, returning `PC_PLUGIN_PANICKED`; panic recovery requires building plugin DLLs with `panic = "unwind"` (the workspace default). C and C++ plugins must provide their own guards.
@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.8 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, and, since 1.8, `requests` and `send`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`.
 
 ## Host APIs
 
@@ -300,6 +300,22 @@ Changes what Phoenix sends to Discord's API before it leaves.
 Rules and flags end when the plugin unloads. Needs `discord: requests`.
 
 In Rust: `host.requests()?.set_rules(&[("/science", REQUEST_EMPTY)])?` and `.set_flags(REQUESTS_NO_METRICS)?`.
+
+### `protoncord.client` v1 (`client`, since 1.9)
+
+Small changes to Discord's client, each with a name. A tweak does nothing until a plugin asks for it, and stops when the last plugin that asked turns it off or unloads.
+
+- `set(tweak, value)` turns the tweak on for the plugin, or changes its value: at most `PC_MAX_TWEAK_VALUE` (256) bytes, and `""` for a tweak that takes none. When several plugins ask for the same tweak, the latest value is used.
+- `clear(tweak)` turns it off for the plugin.
+
+`PC_NOT_FOUND` for a name the host does not know, `PC_UNSUPPORTED` when this Phoenix build has no place to make the change (**ProtonnCord → Developer** says why, and `protoncord.features` reports each tweak as the site `client.<name>`), `PC_DENIED` without the tweak's permission, `PC_INVALID_ARGUMENT` for a value it does not take.
+
+| Tweak | Value | Needs | What it does |
+|---|---|---|---|
+| `no-f1` | none | `discord: interface` | F1 does not open the help centre. Ctrl+Shift+H still does. |
+| `title` | text | `discord: interface` | The window title says the text where it says "Discord": `#general \| Server - Text`. |
+
+In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
 
 ## Options in Rust
 

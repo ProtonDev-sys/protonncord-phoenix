@@ -116,10 +116,13 @@ pub mod host {
     pub const REQUESTS_SET_FLAGS: u16 = 151;
     pub const SETTINGS_SET_COMPOSER_ICON: u16 = 152;
     pub const SEND_SET_HOOK: u16 = 153;
+
+    pub const CLIENT_SET: u16 = 320;
+    pub const CLIENT_CLEAR: u16 = 321;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 16] = [
+pub const INTERFACES: [&str; 21] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -136,6 +139,13 @@ pub const INTERFACES: [&str; 16] = [
     protoncord_phoenix_api::DEVICES_INTERFACE_NAME,
     protoncord_phoenix_api::REQUESTS_INTERFACE_NAME,
     protoncord_phoenix_api::SEND_INTERFACE_NAME,
+    // 16 to 19 are other interfaces' places in ABI 1.9; until they are
+    // merged here, names no plugin can ask for hold them.
+    "protoncord.reserved-16",
+    "protoncord.reserved-17",
+    "protoncord.reserved-18",
+    "protoncord.reserved-19",
+    protoncord_phoenix_api::CLIENT_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -154,3 +164,4 @@ pub const DESKTOP: usize = 12;
 pub const DEVICES: usize = 13;
 pub const REQUESTS: usize = 14;
 pub const SEND: usize = 15;
+pub const CLIENT: usize = 20;

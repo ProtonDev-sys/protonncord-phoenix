@@ -1,0 +1,83 @@
+//! `protoncord.client`: small changes to Discord's client, each named, that
+//! do nothing until a plugin asks for them and stop when it unloads.
+
+use super::*;
+
+pub const CLIENT_INTERFACE_NAME: &str = "protoncord.client";
+pub const CLIENT_INTERFACE_VERSION: u32 = 1;
+/// The longest value a tweak takes, in bytes.
+pub const MAX_TWEAK_VALUE: usize = 256;
+
+/// F1 does not open Discord's help. Needs `discord: interface`.
+pub const TWEAK_NO_F1: &str = "no-f1";
+/// The window's title says the value where it says "Discord". Needs
+/// `discord: interface`.
+pub const TWEAK_TITLE: &str = "title";
+
+pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
+pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
+
+#[repr(C)]
+pub struct ClientApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub context: *mut c_void,
+    /// Turns the named tweak on for this plugin, or changes its value (at
+    /// most `MAX_TWEAK_VALUE` bytes; tweaks without one take `""`).
+    /// `NOT_FOUND` for a name the host does not know, `UNSUPPORTED` when
+    /// this Phoenix build has no place to make it, `DENIED` without the
+    /// permission it needs, `INVALID_ARGUMENT` for a value it does not take.
+    pub set: ClientSetFn,
+    /// Turns the named tweak off for this plugin. Unloading turns off all
+    /// of them.
+    pub clear: ClientClearFn,
+}
+
+impl Host {
+    pub fn client(self) -> Result<Client, Status> {
+        let table = self.lookup::<ClientApiV1>(CLIENT_INTERFACE_NAME, CLIENT_INTERFACE_VERSION)?;
+        // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
+        let valid = unsafe {
+            (*table).struct_size as usize >= size_of::<ClientApiV1>()
+                && (*table).version >= CLIENT_INTERFACE_VERSION
+                && (&raw const (*table).set).cast::<Option<ClientSetFn>>().read().is_some()
+                && (&raw const (*table).clear).cast::<Option<ClientClearFn>>().read().is_some()
+        };
+        valid.then_some(Client { table }).ok_or(INCOMPATIBLE_ABI)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Client {
+    table: *const ClientApiV1,
+}
+
+// SAFETY: the host owns the immutable table for the plugin's lifetime.
+unsafe impl Send for Client {}
+unsafe impl Sync for Client {}
+
+impl Client {
+    /// Turns a tweak that takes no value on, such as `TWEAK_NO_F1`.
+    pub fn on(self, tweak: &str) -> Result<(), Status> {
+        self.set(tweak, "")
+    }
+
+    /// Turns a tweak on with a value, or changes its value.
+    pub fn set(self, tweak: &str, value: &str) -> Result<(), Status> {
+        let table = unsafe { &*self.table };
+        // SAFETY: both strings live for this call.
+        status_result(unsafe { (table.set)(table.context, PcStr::from_borrowed(tweak), PcStr::from_borrowed(value)) })
+    }
+
+    /// Turns a tweak off.
+    pub fn clear(self, tweak: &str) -> Result<(), Status> {
+        let table = unsafe { &*self.table };
+        // SAFETY: the name lives for this call.
+        status_result(unsafe { (table.clear)(table.context, PcStr::from_borrowed(tweak)) })
+    }
+
+    /// Turns a tweak on or off.
+    pub fn switch(self, tweak: &str, on: bool) -> Result<(), Status> {
+        if on { self.on(tweak) } else { self.clear(tweak) }
+    }
+}

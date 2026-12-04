@@ -1,0 +1,158 @@
+//! `no-f1`: F1 does not open Discord's help, as Vencord's NoF1 does.
+//!
+//! Phoenix's keybindings are a static table of entries: the action's name,
+//! the function that makes the action, the keys on Windows, the keys on a
+//! Mac, then the context. `TOGGLE_HELP` has `mod+shift+h` and `f1`, and no
+//! other entry has F1, so F1 does nothing in Phoenix but open the help
+//! centre. The tweak checks that this is still so.
+//!
+//! GPUI's message loop hands each key press to the window's key handler
+//! before translating or dispatching it: after `PeekMessageW`, a message
+//! that is `WM_KEYDOWN` or `WM_SYSKEYDOWN` (`and eax, !4; cmp eax, 0x100`)
+//! goes to `fn(window_state + 0x10, wparam, lparam)`, which answers in
+//! `al` and `rdx`; `al == 1` with `rdx == 0` means it took the key, and the
+//! loop drops the message. While a plugin asks, F1 is answered that way
+//! without reaching the handler. `mod+shift+h` still opens help.
+
+use super::ClientTweak;
+use crate::{sites::Site, tweaks::Tweak};
+use protoncord_hook::{Image, Pattern};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+/// The keybinding whose F1 is taken away.
+const HELP: &[u8] = b"TOGGLE_HELP";
+const F1: &[u8] = b"f1";
+/// `mov eax, [rbp + message]; and eax, !4; cmp eax, WM_KEYDOWN; jne`: the
+/// message loop's test for a key press.
+const KEY_TEST: Pattern = Pattern::new("8B 85 ?? ?? ?? ?? 83 E0 FB 3D 00 01 00 00 0F 85");
+/// `add rcx, 0x10; call`: the call of the key handler after the test.
+const HANDLER_CALL: Pattern = Pattern::new("48 83 C1 10 E8");
+
+pub(crate) const TWEAK: Tweak = Tweak {
+    title: "No F1",
+    sites: &["key_down_handler", "keybinding_help"],
+    find,
+    check,
+    install,
+};
+
+pub(super) const CLIENT: ClientTweak = ClientTweak {
+    name: protoncord_phoenix_api::TWEAK_NO_F1,
+    feature: "client.no-f1",
+    permission: "discord:interface",
+    tweak: &TWEAK,
+    accepts: super::no_value,
+    apply,
+};
+
+/// 1 while a plugin asks.
+static ON: AtomicU8 = AtomicU8::new(0);
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+fn find(image: &Image) -> Vec<Site> {
+    let handler = match image.scan(KEY_TEST)[..] {
+        [test] => handler_after(image, test).ok_or_else(|| "the message loop calls no key handler after its key test".into()),
+        ref found => Err(format!("found {} key tests in a message loop, not 1", found.len())),
+    };
+    let entries = help_entries(image);
+    let help = match entries[..] {
+        [entry] => Ok(entry),
+        _ => Err(format!("found {} help keybindings with F1, not 1", entries.len())),
+    };
+    vec![handler, help]
+}
+
+/// The function the first `add rcx, 0x10; call` after the key test calls.
+fn handler_after(image: &Image, test: usize) -> Option<usize> {
+    let after = test + KEY_TEST.span();
+    let call = HANDLER_CALL.find_in(image.read(after, 0x60)?).first().map(|at| after + at)?;
+    let target = image.rel32(call + HANDLER_CALL.span())?;
+    (image.function(target)?.0 == target).then_some(target)
+}
+
+/// The `&str` at `at`: a pointer, then a length.
+fn text(image: &Image, at: usize) -> Option<&[u8]> {
+    let (pointer, length) = (image.read_usize(at)?, image.read_usize(at + 8)?);
+    if length > 256 {
+        return None;
+    }
+    image.read(pointer, length)
+}
+
+/// Whether the keybinding entry at `entry` is help's, with F1 among its
+/// Windows keys.
+fn is_help_with_f1(image: &Image, entry: usize) -> bool {
+    if text(image, entry) != Some(HELP) {
+        return false;
+    }
+    // The name (two words) and the action's maker (one), then the keys: a
+    // slice of `&str`.
+    let (Some(keys), Some(count)) = (image.read_usize(entry + 0x18), image.read_usize(entry + 0x20)) else {
+        return false;
+    };
+    count <= 8 && (0..count).any(|index| text(image, keys + index * 16) == Some(F1))
+}
+
+fn help_entries(image: &Image) -> Vec<usize> {
+    let names: Vec<[u8; 8]> = image.find_data(HELP).into_iter().map(usize::to_le_bytes).collect();
+    let needles: Vec<&[u8]> = names.iter().map(|bytes| &bytes[..]).collect();
+    let mut entries: Vec<usize> = image
+        .find_data_all(&needles)
+        .into_iter()
+        .flatten()
+        .filter(|&entry| is_help_with_f1(image, entry))
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    entries
+}
+
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let tests = image.scan(KEY_TEST);
+    if tests.len() != 1 || handler_after(image, tests[0]) != Some(sites[0]) {
+        return Err("the message loop's key handler changed".into());
+    }
+    if !is_help_with_f1(image, sites[1]) {
+        return Err("F1 no longer opens help".into());
+    }
+    Ok(())
+}
+
+unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    // SAFETY: the caller guarantees no thread runs the handler; the stub
+    // keeps its arguments for the original.
+    let original = unsafe { protoncord_hook::hook(image, sites[0], key_down_entry as *const () as usize)? };
+    ORIGINAL.store(original, Ordering::Release);
+    Ok(())
+}
+
+/// Answers F1 as taken while a plugin asks, so the loop drops it;
+/// otherwise continues into the handler with its arguments untouched.
+#[unsafe(naked)]
+unsafe extern "C" fn key_down_entry() {
+    std::arch::naked_asm!(
+        "cmp byte ptr [rip + {on}], 0",
+        "je 2f",
+        "cmp rdx, 0x70",
+        "jne 2f",
+        "sub rsp, 0x28",
+        "call {kept}",
+        "add rsp, 0x28",
+        "mov eax, 1",
+        "xor edx, edx",
+        "ret",
+        "2:",
+        "jmp qword ptr [rip + {original}]",
+        on = sym ON,
+        kept = sym kept_f1,
+        original = sym ORIGINAL,
+    )
+}
+
+extern "C" fn kept_f1() {
+    let _ = std::panic::catch_unwind(|| crate::log("client", "INFO", "kept F1 from opening help"));
+}
+
+fn apply(value: Option<&str>) {
+    ON.store(u8::from(value.is_some()), Ordering::Relaxed);
+}

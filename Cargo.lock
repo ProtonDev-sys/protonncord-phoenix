@@ -846,6 +846,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-no-f1-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-no-track-plugin"
 version = "0.3.0"
 dependencies = [
@@ -963,6 +970,13 @@ dependencies = [
  "protonncord-plugin-kit",
  "regex",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-title-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
 ]
 
 [[package]]

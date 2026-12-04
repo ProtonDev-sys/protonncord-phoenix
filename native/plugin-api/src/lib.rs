@@ -24,13 +24,15 @@ use std::{
 };
 
 pub const ABI_MAJOR: u16 = 1;
+mod client;
+pub use client::*;
 mod extensions;
 pub use extensions::*;
 pub mod options;
 mod system;
 pub use system::*;
 
-pub const ABI_MINOR: u16 = 8;
+pub const ABI_MINOR: u16 = 9;
 pub const ABI_VERSION: u32 = ((ABI_MAJOR as u32) << 16) | ABI_MINOR as u32;
 pub const QUERY_SYMBOL: &[u8] = b"protoncord_plugin_query_v1\0";
 
@@ -2578,7 +2580,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_major_minor_packed() {
-        assert_eq!(ABI_VERSION, 0x0001_0008);
+        assert_eq!(ABI_VERSION, 0x0001_0009);
     }
 
     #[test]
@@ -2644,6 +2646,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RequestsApiV1, set_rules), 16);
         assert_eq!(std::mem::offset_of!(RequestsApiV1, set_flags), 24);
         assert_eq!(size_of::<RequestsApiV1>(), 32);
+        assert_eq!(std::mem::offset_of!(ClientApiV1, set), 16);
+        assert_eq!(std::mem::offset_of!(ClientApiV1, clear), 24);
+        assert_eq!(size_of::<ClientApiV1>(), 32);
         assert_eq!(size_of::<PluginDescriptorV1>(), 104);
     }
 

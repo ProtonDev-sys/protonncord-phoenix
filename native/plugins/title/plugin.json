@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.title",
+  "name": "Title",
+  "version": "0.1.0",
+  "library": "protonncord_title_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
+  "description": "Puts a name of your own in the window title where it says Discord.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "Title",
+    "description": "Puts a name of your own in the window title where it says Discord.",
+    "items": [
+      {"kind": "section", "title": "Title"}
+    ]
+  }
+}

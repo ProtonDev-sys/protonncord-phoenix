@@ -951,6 +951,22 @@ unsafe extern "C" fn requests_set_rules(_: *mut c_void, rules: *const RequestRul
     })
 }
 
+unsafe extern "C" fn client_set(_: *mut c_void, tweak: PcStr, value: PcStr) -> Status {
+    // SAFETY: the plugin lends both strings for this call.
+    let (tweak, value) = unsafe { (check!(text(tweak)), check!(text(value))) };
+    status(host::CLIENT_SET, |request| {
+        request.str(tweak).str(value);
+    })
+}
+
+unsafe extern "C" fn client_clear(_: *mut c_void, tweak: PcStr) -> Status {
+    // SAFETY: the plugin lends the name for this call.
+    let tweak = check!(unsafe { text(tweak) });
+    status(host::CLIENT_CLEAR, |request| {
+        request.str(tweak);
+    })
+}
+
 unsafe extern "C" fn send_set_hook(_: *mut c_void, hook: Option<SendHookFn>, user: *mut c_void) -> Status {
     register(host::SEND_SET_HOOK, hook.map(|call| call as usize), user)
 }
@@ -1395,6 +1411,7 @@ struct Tables {
     devices: DevicesApiV1,
     requests: RequestsApiV1,
     send: SendApiV1,
+    client: ClientApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1419,6 +1436,7 @@ impl Tables {
             protocol::DEVICES => (&raw const self.devices).cast(),
             protocol::REQUESTS => (&raw const self.requests).cast(),
             protocol::SEND => (&raw const self.send).cast(),
+            protocol::CLIENT => (&raw const self.client).cast(),
             _ => null(),
         }
     }
@@ -1581,6 +1599,13 @@ static TABLES: Tables = Tables {
         version: SEND_INTERFACE_VERSION,
         context: null_mut(),
         set_hook: send_set_hook,
+    },
+    client: ClientApiV1 {
+        struct_size: size_of::<ClientApiV1>() as u32,
+        version: CLIENT_INTERFACE_VERSION,
+        context: null_mut(),
+        set: client_set,
+        clear: client_clear,
     },
 };
 

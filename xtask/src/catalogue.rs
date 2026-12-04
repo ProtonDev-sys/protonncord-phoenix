@@ -124,6 +124,20 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_time),
 }, Check {
+    folder: "no-f1",
+    lines: &["[protonncord.no-f1] active", "no-f1 is on, as a plugin asked", "kept F1 from opening help", "no-f1 is off"],
+    // Phoenix's shell opens are refused and logged, so help never reaches
+    // the desktop's browser.
+    environment: &[("PROTONCORD_PROBE_OPEN", "1")],
+    within: Duration::from_secs(60),
+    action: Some(press_f1),
+}, Check {
+    folder: "title",
+    lines: &["[protonncord.title] active", "title is on, as a plugin asked", "title is off"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(read_the_title),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -131,6 +145,87 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_in_the_test_dm),
 }];
+
+/// The installed folder of the plugin whose manifest has `id`, in the
+/// test home the captures are in.
+fn installed_plugin(captures: &Path, id: &str) -> Result<std::path::PathBuf> {
+    let plugins = captures.parent().ok_or("the captures have no home")?.join("plugins");
+    let quoted = format!("\"{id}\"");
+    std::fs::read_dir(&plugins)
+        .map_err(|error| format!("{}: {error}", plugins.display()))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|folder| std::fs::read_to_string(folder.join("plugin.json")).is_ok_and(|manifest| manifest.contains(&quoted)))
+        .ok_or_else(|| format!("{id} is not installed"))
+}
+
+/// Switches the plugin off and waits until the host has turned its tweak
+/// off.
+fn switch_off(phoenix: &Phoenix, captures: &Path, id: &str, off: &str) -> Result {
+    set_enabled(&installed_plugin(captures, id)?, false)?;
+    phoenix.wait_for_log(off, 1, Duration::from_secs(30))
+}
+
+/// The help shell opens the probe refused so far.
+fn help_opens(phoenix: &Phoenix) -> usize {
+    phoenix.log().lines().filter(|line| line.contains("shell open refused") && line.contains("support.discord.com")).count()
+}
+
+/// Presses F1 with NoF1 on, which must open nothing, then switches the
+/// plugin off and presses it again, which must open help.
+fn press_f1(phoenix: &Phoenix, captures: &Path) -> Result {
+    const VK_F1: usize = 0x70;
+    const SCAN_F1: isize = 0x3B;
+    let window = screen::wait_for_window(phoenix.pid, STARTUP)?;
+    // Phoenix takes keys once it has drawn its window.
+    thread::sleep(Duration::from_secs(10));
+    screen::press_key(window, VK_F1, SCAN_F1);
+    phoenix.wait_for_log("kept F1 from opening help", 1, Duration::from_secs(10))?;
+    thread::sleep(Duration::from_secs(3));
+    screen::capture(window)?.save(&captures.join("no-f1-on.bmp"));
+    if help_opens(phoenix) != 0 {
+        return Err("F1 opened help with NoF1 on".into());
+    }
+    switch_off(phoenix, captures, "protonncord.no-f1", "no-f1 is off")?;
+    screen::press_key(window, VK_F1, SCAN_F1);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while help_opens(phoenix) == 0 {
+        if Instant::now() > deadline {
+            return Err("F1 did not open help once NoF1 was off, so the check proves nothing".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// Reads the window's title with Title on, which must end in the plugin's
+/// name, then switches the plugin off, after which it ends in Discord.
+fn read_the_title(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::wait_for_window(phoenix.pid, STARTUP)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut title = screen::title(window);
+    while !(title == "ProtonnCord" || title.ends_with(" - ProtonnCord")) {
+        if Instant::now() > deadline {
+            return Err(format!("the window title is \"{title}\" with Title on"));
+        }
+        thread::sleep(Duration::from_millis(250));
+        title = screen::title(window);
+    }
+    println!("title with Title on: {title}");
+    switch_off(phoenix, captures, "protonncord.title", "title is off")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let title = screen::title(window);
+        if title == "Discord" || title.ends_with(" - Discord") {
+            println!("title with Title off: {title}");
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the window title is \"{title}\" with Title off"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
 
 /// Sends a line in the @Protonn DM, which the requests check stops, and
 /// checks that Phoenix says it could not be delivered.

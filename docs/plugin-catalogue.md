@@ -18,13 +18,13 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | AlwaysTrust | No "untrusted link" popup | planned |
 | NoNitroUpsell | Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro | planned |
 | NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned |
-| NoF1 | Disables F1 help bind | planned |
+| NoF1 | F1 no longer opens the help centre | done |
 | NoPendingCount | Hide incoming friend requests count | planned |
 | NoSystemBadge | No unread badge on the taskbar or tray | planned |
 | UnreadBadgeCount | Unread counts on muted channels | planned |
 | StopAutoUnread | Stops Discord from automatically bumping a channels notification setting to "All Messages" | planned |
 | ColorSighted | Remove the colorblind status icons | planned |
-| Title | Custom window title | planned |
+| Title | A name of your own in the window title for Discord | done |
 | UnlimitedAccounts | More than five accounts in the switcher | planned |
 | LoginWithQR | Scan a QR code to log in another device | planned |
 | MiddleClickTweaks | Prevent middle clicking on these content types from opening them | planned |
