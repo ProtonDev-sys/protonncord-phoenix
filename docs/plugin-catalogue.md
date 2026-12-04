@@ -1,0 +1,456 @@
+# Plugin catalogue
+
+Every Vencord and Equicord plugin ProtonnCord Phoenix is bringing over, grouped by area, with where each stands. All are authored as ProtonnCord and live in `native/plugins/<name>`; each bundled plugin is described in [plugins.md](plugins.md). Plugins that did the same thing are folded into one entry.
+
+Status: **done** (bundled, with a passing `cargo xtask plugin-check`), **planned**, or **left out** with the reason.
+
+## Privacy and blocking annoyances
+
+Needs: the request hook Phoenix already has, plus small feature flags
+
+| Plugin | What it does | Status |
+|---|---|---|
+| NoTrack | Block Discord's telemetry requests | done |
+| NoRPC | Turn off Discord's local RPC server | planned |
+| PlatformSpoofer | Show as mobile, web or console | planned |
+| ClearURLs | Strip tracking parameters from links you send | done |
+| AnonymiseFileNames | Random file names on upload | planned |
+| AlwaysTrust | No "untrusted link" popup | planned |
+| NoNitroUpsell | Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro | planned |
+| NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned |
+| NoF1 | Disables F1 help bind | planned |
+| NoPendingCount | Hide incoming friend requests count | planned |
+| NoSystemBadge | No unread badge on the taskbar or tray | planned |
+| UnreadBadgeCount | Unread counts on muted channels | planned |
+| StopAutoUnread | Stops Discord from automatically bumping a channels notification setting to "All Messages" | planned |
+| ColorSighted | Remove the colorblind status icons | planned |
+| Title | Custom window title | planned |
+| UnlimitedAccounts | More than five accounts in the switcher | planned |
+| LoginWithQR | Scan a QR code to log in another device | planned |
+| MiddleClickTweaks | Prevent middle clicking on these content types from opening them | planned |
+
+## Sending and the composer
+
+Needs: the send hook and composer button Phoenix already has, plus local slash commands (`protoncord.commands`)
+
+| Plugin | What it does | Status |
+|---|---|---|
+| TextReplace | Find/replace and regex rules | done |
+| SendTimestamps | A time written in backticks is sent as a timestamp in everyone's own time zone | done |
+| SilentTyping | Toggle functionality of your own typing indicator globally | done |
+| SilentMessageToggle | A composer button that sends without notifying anyone | done |
+| NoReplyMention | List of user ids to allow or exempt pings for (separated by commas or spaces) | planned |
+| QuickReply | Keyboard reply and edit | planned |
+| ReplyPingControl | Always get pinged when someone replies to your messages | planned |
+| CharacterCounter | Enable yellow/red colouring as you get closer to the character limit | planned |
+| PreviewMessage | Lets you preview your message before sending it | planned |
+| Signature | Ends each message you send with a line of your own | done |
+| WriteUpperCase | Starts each sentence you send with a capital letter | done |
+| PolishWording | Tidies capitals, apostrophes and punctuation in what you send | done |
+| SedEnhanced | `s/a/b` edits your last message | planned |
+| GoogleThat | Send a search link for what you typed | planned |
+| SplitLargeMessages | Minimum delay between each chunk in seconds | planned |
+| AutoZipper | Comma-separated list of file extensions to auto-zip (e.g., .psd,.blend,.exe,.dmg) | planned |
+| FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned |
+| NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | planned |
+| ScheduledMessages | Max scheduled messages per channel that can fire in the same minute | planned |
+| MessageTags | Saved snippets | planned |
+| CustomCommands | Your own slash commands that send saved text | planned |
+| MoreCommands | Adds various fun and useful commands | planned |
+| BetterCommands | Fills in optional arguments too | planned |
+| SpotifyShareCommands | `/track`, `/album`, `/artist` | planned |
+| FriendInvites | Create and manage friend invite links via slash commands (/create friend invite, /view friend invites, /revoke friend invites) | planned |
+| AtSomeone | Mention someone randomly | planned |
+| UniversalMention | Mention users from any server | planned |
+| FullUserInChatbox | Makes the user mention in the chatbox have more functionalities, like left/right clicking | planned |
+| FakeNitro | Emojis and stickers as links, and stream quality | planned |
+| InvisibleChat | Hidden messages inside text | planned |
+| MessageCompression | Compress long messages so they fit, and expand them when shown | planned |
+| ForwardAnywhere | What should forwarded from be prefaced with | planned |
+| SelfForward | Adds the current channel to the forward list popup | planned |
+| BetterForwards | Retry failed forwards | planned |
+| BypassPinPrompt | Bypass the pin prompt when using the pin functions | planned |
+| RepeatMessages | Allows you to repeat messages quickly. If you hold shift while clicking the Repeat option, it will reply to the message | planned |
+| BetterUploadButton | Upload with a single click, open menu with right click | planned |
+| Dragify | Drag users and channels into the composer | planned |
+
+## Emojis, stickers and GIFs
+
+Needs: picker and composer sites
+
+| Plugin | What it does | Status |
+|---|---|---|
+| FavEmojiFirst | Favourite emojis first in autocomplete | planned |
+| DragFavoriteEmotes | Adds the ability to change the order of your favourite emotes | planned |
+| NoServerEmojis | Leave server emojis out of emoji autocomplete | planned |
+| WhitelistedEmojis | Only show emojis you allowed in the picker | planned |
+| CopyEmojiMarkdown | Copy the raw unicode character instead of :name: for default emojis (👽) | planned |
+| ExpressionCloner | Copy emojis and stickers to your own server | planned |
+| GuildPickerDumper | Download a server's emojis | planned |
+| MoreStickers | Sticker packs from LINE and elsewhere | planned |
+| StickerPaste | Makes picking a sticker in the sticker picker insert it into the chatbox instead of instantly sending | planned |
+| SekaiStickers | Auto close modal when done | planned |
+| GreetStickerPicker | Choose the greet mode | planned |
+| StickerBlocker | Hide chosen stickers | planned |
+| GifPaste | Makes picking a gif in the gif picker insert a link into the chatbox instead of instantly sending it | planned |
+| BetterGifPicker | Makes the gif picker open the favourite category by default | planned |
+| BetterGifAltText | Change GIF alt text from simply being 'GIF' to containing the gif tags / filename | planned |
+| TenorGifSearch | Restore Tenor GIF search | planned |
+| FavGifSearch | Search your favourite GIFs | planned |
+| GifCollections | Allows you to create collections of gifs | planned |
+| SaveFavoriteGIFs | Show 'Save Favorite GIFs' button in Protonn Cord Toolbox (Requires Reload) | planned |
+| GifMaker | Maximum auto-fit width | planned |
+| FavouriteAnything | Favourite any image, video or file | planned |
+| MoreQuickReactions | Number of reactions (0-42) | planned |
+| BetterPlusReacts | `+:emoji:` reacts | planned |
+| SuperReactionTweaks | Reaction picker will default to Super Reactions | planned |
+| Husk | Attempt to find emoji of same name in server before using ID in settings (useful if no nitro) | planned |
+
+## Messages in chat
+
+Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus`) and events (`protoncord.events`)
+
+| Plugin | What it does | Status |
+|---|---|---|
+| MessageLogger | Deleted and edited messages, edit history, ghost pings. Folds in MessageLoggerEnhanced | planned |
+| ViewRaw | Folds in the ViewRaw variant | planned |
+| BaseDecoder | Decode Base64 text in messages | planned |
+| MessageLinkEmbeds | Background color for messages in rich embeds | planned |
+| MessageLinkTooltip | Show tooltip when hovering over message links | planned |
+| NormalizeMessageLinks | Strip canary/ptb from message links | planned |
+| ReplyTimestamp | Shows a timestamp on replied-message previews | planned |
+| ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned |
+| ValidUser | Active Developer | planned |
+| FindReply | Will also search for messages that @ the author directly | planned |
+| RevealAllSpoilers | Reveal all spoilers in a message by Ctrl-clicking a spoiler, or in the chat with Ctrl+Shift-click | planned |
+| ContentWarning | Hide trigger words | planned |
+| HideAttachments | Hide a message's attachments and embeds | planned |
+| HideMessages | Hide the hide button in the message popover | planned |
+| ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned |
+| UnsuppressEmbeds | Allows you to unsuppress embeds in messages | planned |
+| ImageLink | Never hide image links in messages, even if it's the only content | planned |
+| MessageColors | Show hex codes as colour swatches | planned |
+| MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned |
+| Unindent | Trims leading indentation from codeblocks | planned |
+| AutoCodeblockLanguage | Detects languages for fenced code blocks that were sent without a language tag | planned |
+| Code highlighting | Replaces ShikiCodeblocks | planned |
+| CopyFileContents | Adds a button to text file attachments to copy their contents | planned |
+| ZipPreview | Previews ZIP contents inside file attachments | planned |
+| RichMagnetLinks | Renders magnet links like message links | planned |
+| UrlHighlighter | URL patterns to highlight using glob patterns | planned |
+| UnitConverter | Convert units in messages between metric and imperial | planned |
+| ToneIndicators | Prefix character(s) for tone indicators | planned |
+| PinIcon | Adds a pin icon to pinned messages | planned |
+| MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned |
+| MessageFetchTimer | Show fetch time icon in message bar | planned |
+| MessageClickActions | Double-click to edit or reply | planned |
+| ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | planned |
+| QuickMention | Adds a quick mention button to the message actions bar | planned |
+| JumpTo | Adds context menu options to jump to the start or bottom of a channel/DM | planned |
+| LastActive | A plugin to jump to last active message from yourself or another user in a channel/server | planned |
+| AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned |
+| NoUnblockToJump | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them | planned |
+| ILoveSpam | Show messages from likely spammers | planned |
+| SeeSummaries | Show conversation summaries | planned |
+| WhoReacted | Toggle clicking avatars in reactions | planned |
+| TypingIndicator | Show who is typing beside each channel | planned |
+| TypingTweaks | Show avatars in the typing indicator | planned |
+| HomeTyping | Changes the home button to a typing indicator if someone in your dms is typing | planned |
+| NoTypingAnimation | Disables the CPU-intensive typing dots animation | planned |
+| Declutter | Remove avatar decorations. This is/will be disabled if Decor is enabled | planned |
+| BlockKeywords | Comma-separated list of words to block | planned |
+| MessageBurst | Merge quick follow-up messages into the one before | planned |
+| Streaks | Shows a streak next to a user when you exchange DMs with them on consecutive days | planned |
+| ExportMessages | Open the exported file in the default file handler after export | planned |
+| MessageImage | Copy a message as a PNG | planned |
+| Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned |
+| CopyMessageTimestamp | Adds message context menu items to copy Discord timestamp markdown | planned |
+| CopyAttachmentLinks | Adds message context menu items to copy attachment URLs or Markdown links | planned |
+| DownloadAllAttachments | Adds a popover button to download all attachments in a message at once | planned |
+| ReverseImageSearch | Adds ImageSearch to image context menus | planned |
+| ReplaceGoogleSearch | Name of the custom search engine | planned |
+
+## Names, roles and tags in chat
+
+Needs: author-line decorations from `render` and `profiles`
+
+| Plugin | What it does | Status |
+|---|---|---|
+| RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | planned |
+| IrcColors | Lightness, in %. Change if the colors are too light or too dark | planned |
+| BetterRoleDot | Show both role dot and coloured names | planned |
+| CustomUserColors | Users with custom colors defined will have their name in the dm list colored | planned |
+| MentionAvatars | Avatars beside user mentions | planned |
+| ShowMeYourName | Display custom name format in messages | planned |
+| UserMessagesPronouns | Adds pronouns to chat user messages | planned |
+| ShowBadgesInChat | Shows the message author's badges beside their name in chat | planned |
+| ShowRolesInChat | Show people's highest role in chat | planned |
+| MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | planned |
+| FriendshipRanks | Show a friend icon on messages from friends | planned |
+| FriendTags | Tag friends and filter the friends list by tag | planned |
+| Timezones | Show your own timezone in profiles and message headers | planned |
+| CustomTimestamps | Customize the timestamp formats | planned |
+| DontRoundMyTimestamps | Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y | planned |
+| ForceOwnerCrown | Force the owner crown next to usernames even if the server is large | planned |
+
+## Notifications
+
+Needs: `events`, plus notifications from `desktop`
+
+| Plugin | What it does | Status |
+|---|---|---|
+| KeywordNotify | Ignore messages from bots | planned |
+| MessageNotifier | Comma separated list of user ids to get message toasts for | planned |
+| PingNotifications | Notify when friends send messages in servers | planned |
+| RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | planned |
+| BetterSessions | New sign-in alerts | planned |
+| BypassStatus | Pings through Do Not Disturb | planned |
+| OnePingPerDM | Select the type of DM for the plugin to affect | planned |
+| SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | planned |
+| NotificationTitle | Makes desktop notifications more informative | planned |
+| NotificationVolume | Notification volume | planned |
+| ToastNotifications | Show notifications as toasts inside the client | planned |
+| ReadAllNotificationsButton | Read all server notifications with a single button click! | planned |
+| Ghosted | Count the DMs you have left unanswered | planned |
+| VoiceJoinMessages | Notify when friends join or leave voice | planned |
+| IgnoreCalls | User IDs for direct messages, or DM/group channel IDs, whose calls should be permanently ignored (comma-separated) | planned |
+| MessagePeek | Hide message previews and timestamps for muted DMs and group chats | planned |
+| IRememberYou | Keeps a local record of everyone you've talked to | planned |
+
+## Servers, channels and navigation
+
+Needs: `protoncord.navigation` and `protoncord.channels`
+
+| Plugin | What it does | Status |
+|---|---|---|
+| ShowHiddenChannels | List channels you cannot view | planned |
+| ShowHiddenThings | Displays various hidden & moderator-only things regardless of permissions | planned |
+| ShowResourceChannels | Shows the channels hidden behind the server resources in the channel list | planned |
+| PermissionsViewer | See which roles grant someone each permission | planned |
+| AdvancedPermissions | What to do with Discord's simplified permissions card | planned |
+| PermissionFreeWill | Bypass the permission lockout prevention ("Pretty sure you don\ | planned |
+| BetterRoleContext | File format to use when viewing role icons | planned |
+| ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned |
+| InRole | Know who is in a role with the role context menu or /inrole command (read plugin info!) | planned |
+| AlwaysExpandRoles | Hide Arrow | planned |
+| NoRoleHeaders | We are all equal!! Removes the role headers in the member list | planned |
+| ServerInfo | Username or if applicable Display Name | planned |
+| MemberCount | Show member count on the server tooltip | planned |
+| BetterFolders | Display servers from folder on dedicated sidebar | planned |
+| PlainFolderIcon | Dont show the small guild icons in folders | planned |
+| CustomFolderIcons | Customize folder icons with any png | planned |
+| ClientsideGuildIcons | Change server icons locally from the server right-click menu | planned |
+| HideServers | Allows you to hide servers from the guild list and quick switcher by right clicking them | planned |
+| ServerReview | Review unused servers, keep favourites, and group servers you use for emojis, stickers, or sounds | planned |
+| ServerSearch | Navigate your servers better with a quick search button | planned |
+| ServerListIndicators | Mode | planned |
+| PinDMs | Which order should pinned DMs be displayed in? | planned |
+| ChannelTabs | Group your commonly visited channels in tabs, like a browser | planned |
+| SidebarChat | Open a second conversation beside the current one | planned |
+| CollapsibleUi | Native collapsible channel, member, chat button, and user area surfaces | planned |
+| CleanChannelName | Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel | planned |
+| CleanerChannelGroups | Hides all channels in collapsed categories, even if they have unread messages | planned |
+| ChannelBadges | Adds badges to channels based on their type | planned |
+| CopyChannelMention | Adds a context menu item to copy a channel or thread mention | planned |
+| CopyRoleMention | Adds context menu items to copy role mentions | planned |
+| FastDeleteChannels | Delete channels and categories without confirming | planned |
+| NewGuildSettings | Mute Guild automatically | planned |
+| OverrideForumDefaults | Which layout to use as default | planned |
+| InviteDefaults | Invite Duration | planned |
+| PauseInvitesForever | Brings back the option to pause invites indefinitely that Discord removed | planned |
+| BetterInvites | See invites expiration date, view inviter profile and preview servers before joining by clicking the name | planned |
+| BetterBanReasons | Your custom reasons | planned |
+| ShowTimeoutDuration | Show how long a timeout lasts | planned |
+| KeepCurrentChannel | Attempt to navigate to the channel you were in before switching accounts or loading Discord | planned |
+| FrequentQuickSwitcher | Rewrites and filters the quick switcher results to be your most frequent channels | planned |
+| RecentDMSwitcher | Switch between recent DMs with a shortcut | planned |
+| CommandPalette | Raycast style command palette for running actions anywhere in Discord | planned |
+| KeyboardNavigation | A command palette for moving around by keyboard | planned |
+| MutualGroupDMs | Shows mutual group dms in profiles | planned |
+| ImplicitRelationships | List people you talk to who are not friends | planned |
+| AccountPanelServerProfile | Prioritize Server Profile when left clicking your account panel | planned |
+
+## Users and profiles
+
+Needs: `protoncord.users` and `protoncord.profiles`
+
+| Plugin | What it does | Status |
+|---|---|---|
+| PlatformIndicators | Show indicators in the member list | planned |
+| ShowConnections | Icon size (px) | planned |
+| UserVoiceShow | Show a user's Voice Channel indicator in their profile next to the name | planned |
+| BetterActivities | Shows activity icons in the member list and allows showing all activities | planned |
+| IgnoreActivities | Change the mode of the filter list | planned |
+| ShowSongName | Shows song name instead of artist for Spotify activity | planned |
+| ViewIcons | Open avatars, banners and icons full size | planned |
+| UnlockedAvatarZoom | Zoom multiplier | planned |
+| AlwaysExpandProfiles | Always expands profile popouts to the full modal | planned |
+| BannersEverywhere | Animate banners | planned |
+| FakeProfileThemes | Default color source if both are present | planned |
+| NoProfileThemes | Completely removes Nitro profile themes from everyone but yourself | planned |
+| CopyUserURLs | Adds a 'Copy User URL' option to the user context menu | planned |
+| CopyUserMention | Adds a button to copy user's mention on the user context menu, works best with ValidUser | planned |
+| CopyUserMediaUrls | Adds user context menu items to copy avatar and profile banner URLs | planned |
+| CopyProfileColors | A plugin to copy people's profile gradient colors to clipboard | planned |
+| CopyStatusUrls | Copy the users status url when you right-click it | planned |
+| FriendsSince | Shows when you became friends with someone in the user popout | planned |
+| FriendCodes | Generate FriendCodes to easily add friends | planned |
+| SortFriendRequests | Sort friend requests by date | planned |
+| PendingFriendRequest | Show the friend requests you sent | planned |
+| BetterNotes | Notes on users that are easier to edit | planned |
+| BetterBlockedUsers | Allows you to search in blocked users list and makes names selectable in settings | planned |
+| VoiceStats | Shows how long you've spent in voice with each user in their profile | planned |
+| CustomStatusTimeouts | More choices for when a custom status clears | planned |
+| StatusPresets | Status Presets | planned |
+| ProfileSets | Avatar size in preset list | planned |
+| SongSpotlight | Show off songs on your profile | planned |
+| GithubRepos | Show repository stars | planned |
+| Decor | These last five use community servers | planned |
+| USRBG | Banner to use if both Nitro and USRBG banners are present | planned |
+| UserPFP | Override server avatars with custom avatars or the default user avatar if no custom avatar is set | planned |
+| GlobalBadges | Adds global badges from other client mods | planned |
+| ReviewDB | Review other users (Adds a new settings to profiles) | planned |
+
+## Voice, video and streaming
+
+Needs: voice and screenshare controls from `protoncord.media`, plus voice events
+
+| Plugin | What it does | Status |
+|---|---|---|
+| VolumeBooster | Volume Multiplier | planned |
+| VcNarrator | Folds in the custom and TikTok voices | planned |
+| CallTimer | Compact or human readable format: | planned |
+| FollowVoiceUser | Only follow the user when you are in a voice channel | planned |
+| VoiceChannelLog | Logs voice channel activity, retaining the latest 1,000 events in each of the 100 most recently active channels | planned |
+| VoiceButtons | Quickly DM, mute, or deafen any user right from the voice-call panel | planned |
+| VoiceChatUtils | Mute, move or disconnect everyone at once | planned |
+| VoiceRejoin | Set Delay before rejoining voice channel | planned |
+| WaitForSlot | Join the channel immediately instead of showing a notice | planned |
+| VcDoubleClick | Join voice channels with a double click | planned |
+| DisableCallIdle | Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel | planned |
+| DisableCameras | Disables cameras in a call by default | planned |
+| ToggleVideoBind | A keybind that turns your camera on and off | planned |
+| InstantScreenshare | Instantly screenshare when joining a voice channel with support for desktop sources, windows, and video input devices (cameras, capture cards) | planned |
+| LimitlessScreenshare | Adds a slider for screenshare resolution and fps | planned |
+| StreamingCodecDisabler | Make Discord not consider using AV1 for streaming | planned |
+| PrimaryStreamAudio | Only plays audio from the currently focused/big screenshare stream | planned |
+| WhosWatching | Show spectators under screenshare panel | planned |
+| NeverPausePreviews | Prevents in-call/PiP previews (screenshare, streams, etc) from pausing even if the client loses focus | planned |
+| BiggerStreamPreview | This plugin allows you to enlarge stream previews | planned |
+| FullVcPfp | Makes avatars take up the entire vc tile | planned |
+| AltKrispSwitch | Makes the Noise Suppression Popout switch between None and Krisp instead of Krisp and Standard | planned |
+| BlockKrisp | Prevent Krisp from loading | planned |
+| NoPushToTalk | Bypasses the push-to-talk requirement for voice activity in channels that enforce it | planned |
+| MicLoopbackTester | Adds mic loopback test icon to the user panel | planned |
+| RandomVoice | Join a random voice channel | planned |
+| StreamerModeOnStream | Streamer mode while you stream | planned |
+| AutoDndWhilePlaying | Status to set while playing a game | planned |
+| StatusWhileActive | Status to set while in a voice channel | planned |
+| CustomIdle | Minutes before Discord goes idle (0 to disable auto-idle) | planned |
+| ExitSounds | Select the server containing the sound | planned |
+| CustomSounds | Override for ${type.name} | planned |
+| ScreenRecorder | Adds an option to record your screen and upload the recording to the channel | planned |
+
+## Media
+
+Needs: media viewers and audio from `media`, plus `messaging` downloads
+
+| Plugin | What it does | Status |
+|---|---|---|
+| VoiceMessages | Record and send | planned |
+| VoiceDownload | Adds a download to voice messages. (Opens a new browser tab) | planned |
+| VoiceMessageTranscriber | Automatically transcribe voice messages when they appear in chat | planned |
+| MediaPlaybackSpeed | Voice messages | planned |
+| PersistentAudioPlayback | Keep voice messages playing after leaving their channel | planned |
+| BetterAudioPlayer | Allow the external cors.keiran0.workers.dev proxy if direct audio fetching fails. This shares the complete attachment URL, including private access parameters, with that service | planned |
+| PictureInPicture | Watch videos in a picture-in-picture window | planned |
+| NoMosaic | Play videos without carousel modal | planned |
+| ImageZoom | A lens to zoom into images | planned |
+| FixImagesQuality | Also load the original image in Chat. WARNING: Read the caveats above | planned |
+| ImageFilename | Show an image's file name on hover | planned |
+| BlurNsfw | Blur Amount (in pixels) | planned |
+| FileUpload | Zipline, S3, WebDAV | planned |
+| ClipUpload | Adds a button to upload a local video file as a Discord clip | planned |
+| ClipsEnhancements | When should clips be tagged with the current Rich Presence? | planned |
+| YoutubeAdblock | Block ads in YouTube embeds and the WatchTogether activity via AdGuard | planned |
+| Dearrow | Hides the Dearrow button from YouTube embeds | planned |
+| FixYoutubeEmbeds | Adds descriptions to youtube video embeds | planned |
+| FixSpotifyEmbeds | Turn Spotify embeds down to a sane volume | planned |
+| TidalEmbeds | Embeds TIDAL songs to make them playable in Discord | planned |
+| SongLink | Settings for services | planned |
+| OpenInApp | Open Spotify links in the Spotify app | planned |
+
+## Rich presence and integrations
+
+Needs: `protoncord.presence`, `net`, and the companion-process bridges in `capture`
+
+| Plugin | What it does | Status |
+|---|---|---|
+| MusicControls | With lyrics | planned |
+| CustomRPC | Add a fully customisable Rich Presence (Game status) to your Discord profile | planned |
+| RpcEditor | Edit the type and content of any Rich Presence | planned |
+| RichPresence hub | Folds in AppleMusic, LastFM and MusicRichPresence | planned |
+| SteamStatusSync | Steam status when on Online | planned |
+| RpcStats | Rich presence showing your message stats | planned |
+| SpotifyActivityToggle | Where to show the Spotify toggle button | planned |
+| GameActivityToggle | Use the old icon style before Discord icon redesign | planned |
+| XSOverlay | VR overlay | planned |
+| OrbolayBridge | Loopback port used by the authenticated Orbolay protocol | planned |
+| DiscordMCP | A local, fixed-surface MCP bridge for agent access to every channel visible to this authenticated Discord client | planned |
+| TriviaAI | A plugin that helps you answer trivia questions using AI | planned |
+
+## Appearance
+
+Needs: `protoncord.theme`
+
+| Plugin | What it does | Status |
+|---|---|---|
+| ClientTheme | One colour tints the client | planned |
+| ThemeLibrary | A library of themes for Vencord | planned |
+| QuickThemeSwitcher | Switch themes from a menu | planned |
+| FontLoader | Currently selected font | planned |
+| AlwaysAnimate | Always animate server icons, avatars, decor and more | planned |
+| Snowfall | Change the type of snow displayed (Affects performance) | planned |
+
+## Developer
+
+| Plugin | What it does | Status |
+|---|---|---|
+| Experiments | Change the Help (?) toolbar button (top right in chat) to Discord's developer menu | planned |
+| DiscordDevBanner | Enables the Discord developer banner, in which displays the build-ID | planned |
+| IconViewer | Adds a new tab to settings to preview all icons | planned |
+| StartupTimings | Adds Startup Timings to the Settings menu | planned |
+
+## Fun
+Small, but people install them:
+
+| Plugin | What it does | Status |
+|---|---|---|
+| Moyai | Volume of the 🗿🗿🗿 | planned |
+| Soggy | Volume of the song. 0 to disable | planned |
+| Animalese | Volume of the animalese sound | planned |
+| KeyboardSounds | Volume of the keyboard sounds | planned |
+| WigglyText | Animation intensity in px | planned |
+| PartyMode | Party intensity | planned |
+| CursorBuddy | Pick a cursor buddy | planned |
+| Ingtoninator | Show a button to toggle the Ingtoninator plugin | planned |
+| Jumpscare | Sets the image url of the jumpscare | planned |
+| Equissant | Amount of clicks to trigger crossant | planned |
+| SecretRingTone | Always play the secret ring tone | planned |
+| HopOn | Regex to trigger on | planned |
+| Petpet | Adds a /petpet slash command to create headpet gifs from any image | planned |
+| TalkInReverse | Reverses the message content before sending it | planned |
+| Remix | Edit images before you send them | planned |
+| LoadingQuotes | Should this plugin also apply during events with special event themed quotes? (e.g. Halloween) | planned |
+
+## Built into the host
+
+- **Plugin store and installer** (UserpluginInstaller), **new-plugin notice** (NewPluginsManager) and **toolbox menu** (EquicordToolbox, EquicordHelper) belong to the host, not to plugins.
+- Already in Phoenix: Secure Messaging, Translate (to take in MessageTranslate and TranslatePlus), Questify, SpotifyCrack, NoBlockedMessages (to take in ClientSideBlock).
+
+## Left out
+
+- Browser builds and Electron internals: the `.web` and `.browser` plugins (arRPC, NoDeepLinks, WebContextMenus, WebKeybinds, WebPWA, WebScreenShareFixes) and EquibopStreamFixes.
+- Electron DevTools and webpack internals: ConsoleJanitor, ConsoleShortcuts, NoDevtoolsWarning, F8Break, ReactErrorDecoder, DevCompanion, ElementHighlighter, WebpackTarball.
+- CSS and React fixes for web Discord's layout: ThemeAttributes, FixCodeblockGap, BetterSettings, SearchFix.
+- CrashHandler: a native crash ends the process, so there is nothing left to recover.

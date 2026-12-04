@@ -47,7 +47,7 @@ What the copy check does not cover: until a row's projection lands (normally wel
 
 The history worker additionally verifies the newest 50 records of the conversation whose lock menu was opened (and of conversations needing review), records replays and key changes, and registers your own messages as you send them.
 
-The lock in a DM or group DM opens Secure Messaging for that conversation, a dialog over it: the **Encrypt** switch (with the reason when sending is blocked), **Received files**, everyone in the conversation under **Recipients** with the fingerprint of the key each is known by, and your own fingerprint under **Your key** with **Share** to post your key again. A recipient whose key is new has **Verify** beside the fingerprint to compare; in a group each verified recipient has a switch for whether messages are encrypted to them. Four recipients are listed at a time. The lock or **Close** closes it.
+The lock in a DM or group DM opens Secure Messaging for that conversation, a dialog over it: the **Encrypt** switch (with the reason when sending is blocked), **Received files**, everyone in the conversation under **Recipients** with the fingerprint of the key each is known by, and your own fingerprint under **Your key** with **Share** to post your key again. A recipient whose key is new has **Verify** beside the fingerprint to compare; in a group each verified recipient has a switch for whether messages are encrypted to them. Four recipients are listed at a time. The rest of the window is dimmed and takes no clicks while the dialog is open; in a small window its rows scroll. **Close** closes it.
 
 Open the conversation’s lock menu and choose **Received files** → **Open** to follow the latest verified message. **Older** and **Find by message ID** keep the selected message in view as history changes. If that record disappears, the reader displays its availability status. An edit invalidates its previous text and any open attachment preview. Use **Open files** on the verified record to inspect its attachments.
 
@@ -95,3 +95,11 @@ The edit gate asks the plugin for the envelope before the request body is writte
 ## Interoperability checks
 
 The fixtures under `native/secure-messaging-pcem/tests/fixtures` contain public synthetic keys, TypeScript PCEK1 and PCEM1/2/3 messages, the old OneKey derivation result, and a Rust PCEK1/PCEM3 pair. Rust verifies the announcement byte for byte and decrypts all three TypeScript messages. The old TypeScript verifier accepted the Rust announcement and opened the Rust PCEM3 text and mentions. The fixture README provides the generator and verification instructions for the old checkout.
+
+## Protocol core
+
+The Rust [Secure Messaging core](../native/secure-messaging-pcem/src/lib.rs) ports public-key announcements, fingerprint verification and encrypted text from [ProtonnCord](https://github.com/ProtonDev-sys/ProtonnCord/tree/71b163eafdc345d9da769f219ad970b217aab431/src/equicordplugins/secureMessaging.desktop). It writes PCEM3 and reads PCEM1, PCEM2 and PCEM3.
+
+Verified history can render safe local link cards from authenticated plaintext and download encrypted attachment bundles from Discord's CDN. Downloads are bound to the expected channel, attachment ID, opaque filename, authenticated metadata, size and MIME limits before any preview or export. Partial, reordered, mixed-retry, tampered and cancelled transfers fail closed.
+
+The Rust PCEM crate contains a transport-agnostic outbound upload transaction with typed reserve, credential-free PUT and commit stages, operation binding, context revalidation, deadlines, cancellation and ambiguous-commit handling. Its fake transports cover stage failures and malformed reservations. The host's `post_file` runs it against Discord with the signed-in session; protected conversations never fall back to plaintext attachments.
