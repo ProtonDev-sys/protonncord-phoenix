@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     collections::VecDeque,
-    sync::{Mutex, OnceLock, PoisonError, RwLock},
+    sync::{Mutex, OnceLock, PoisonError, RwLock, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -811,30 +811,42 @@ fn path_at(pointer: usize, length: usize) -> Option<String> {
 /// just past the description is read too, in case the executor's future is
 /// not known.
 pub(crate) fn request_paths(request: usize) -> Vec<String> {
-    let mut paths = Vec::new();
+    let mut paths: Vec<String> = route_buffers(request).into_iter().map(|(_, path)| path).collect();
+    paths.dedup();
+    paths
+}
+
+/// The executor future being polled on this thread, or 0.
+pub(crate) fn polling_future() -> usize {
+    POLLING.try_with(Cell::get).unwrap_or(0)
+}
+
+/// Where each of [`request_paths`] is kept, with the path: the buffer the
+/// executor's future or the description points at.
+pub(crate) fn route_buffers(request: usize) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
     let future = POLLING.try_with(Cell::get).unwrap_or(0);
     if future != 0
         && let Some(bytes) = memory::read(future, FUTURE_WINDOW)
     {
         let pair = |offset: usize| {
             let word = |at: usize| usize::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            path_at(word(offset), word(offset + 8))
+            let pointer = word(offset);
+            path_at(pointer, word(offset + 8)).map(|path| (pointer, path))
         };
-        paths.extend(FUTURE_ROUTES.into_iter().filter_map(pair));
-        if paths.is_empty() {
+        found.extend(FUTURE_ROUTES.into_iter().filter_map(pair));
+        if found.is_empty() {
             // Another build's future: any route in it is checked.
-            paths.extend((0..=FUTURE_WINDOW - 16).step_by(8).filter_map(pair));
+            found.extend((0..=FUTURE_WINDOW - 16).step_by(8).filter_map(pair));
         }
     }
-    paths.extend(text_at(request + ROUTE).filter(|path| !path.is_empty()));
     if let (Some(pointer), Some(length)) = (
         memory::read_usize(request + ROUTE + 8),
         memory::read_usize(request + ROUTE + 16),
     ) {
-        paths.extend(path_at(pointer, length));
+        found.extend(path_at(pointer, length).map(|path| (pointer, path)));
     }
-    paths.dedup();
-    paths
+    found
 }
 
 /// The protected conversation a request sends content into, from any of
@@ -1060,9 +1072,13 @@ unsafe extern "C" fn transport_gate(
     if let Some(observers) = OBSERVERS.get() {
         let _ = std::panic::catch_unwind(|| (observers.before_request)(request));
     }
+    let changed = std::panic::catch_unwind(|| crate::requests::apply(request)).ok().flatten();
     let original = REST.get().expect("installed before use");
     // SAFETY: forwards the original arguments.
     let result = unsafe { original(out, client, request, flag) };
+    if let Some(changed) = changed {
+        let _ = std::panic::catch_unwind(|| crate::requests::after(out, changed));
+    }
     let _ = std::panic::catch_unwind(|| crate::session::observe(client));
     let _ = std::panic::catch_unwind(|| guard_request(out, request));
     if let Some(observers) = OBSERVERS.get() {
@@ -1153,7 +1169,146 @@ unsafe extern "C" fn serializer_gate(out: usize, value: usize, request: usize, d
     let _ = std::panic::catch_unwind(|| guard_edit(value, request));
     let original = SERIALIZER.get().expect("installed before use");
     // SAFETY: forwards the original arguments.
-    unsafe { original(out, value, request, d) }
+    let result = unsafe { original(out, value, request, d) };
+    let _ = std::panic::catch_unwind(|| run_send_hooks(out, request));
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Send hooks: plugins changing what the user sends or edits.
+
+/// A plugin's send hook: account, channel, edited message (0 for a new
+/// one), the JSON body. Returns the body to send instead, if any.
+pub(crate) type SendHook = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync>;
+
+static SEND_HOOKS: RwLock<Vec<(u64, SendHook)>> = RwLock::new(Vec::new());
+static SEND_HOOKS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The plugin generations whose changes have been logged once.
+static SEND_HOOKS_LOGGED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+const MAX_SEND_BODY: usize = protoncord_phoenix_api::MAX_SEND_BODY;
+
+/// Sets, or with `None` removes, one plugin generation's send hook. Hooks
+/// run in the order they were first set.
+pub(crate) fn set_send_hook(owner: u64, hook: Option<SendHook>) {
+    let mut hooks = SEND_HOOKS.write().unwrap_or_else(PoisonError::into_inner);
+    match (hooks.iter().position(|(id, _)| *id == owner), hook) {
+        (Some(at), Some(hook)) => hooks[at].1 = hook,
+        (None, Some(hook)) => hooks.push((owner, hook)),
+        (Some(at), None) => drop(hooks.remove(at)),
+        (None, None) => {}
+    }
+    SEND_HOOKS_ANY.store(!hooks.is_empty(), Ordering::Release);
+}
+
+/// The serialized body Phoenix built for a request: the JSON message
+/// object's pointer and length, and where in `out` they are.
+fn serialized_body(out: usize) -> Option<(usize, usize, usize)> {
+    let words = memory::read(out, 9 * 8)?;
+    let word = |i: usize| usize::from_le_bytes(words[i * 8..i * 8 + 8].try_into().unwrap());
+    (0..8).find_map(|i| {
+        let (pointer, length) = (word(i), word(i + 1));
+        (pointer >= 0x10000
+            && pointer >> 47 == 0
+            && (2..=MAX_SEND_BODY).contains(&length)
+            && memory::read(pointer, 1).is_some_and(|first| first[0] == b'{')
+            && memory::read(pointer, length).is_some_and(|body| is_message_json(&body)))
+        .then_some((out + i * 8, pointer, length))
+    })
+}
+
+/// Runs the plugins' send hooks on a message being created or edited,
+/// outside protected conversations, and puts what they answer in the body
+/// Phoenix sends.
+fn run_send_hooks(out: usize, request: usize) {
+    if !SEND_HOOKS_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(Route::Message(channel, message)) = request_paths(request).iter().find_map(|path| route(path)) else {
+        return;
+    };
+    let Some((at, pointer, length)) = serialized_body(out) else { return };
+    let account = crate::session::account().unwrap_or(0);
+    if policy::is_protected(account, channel) || policy::channel_protected(channel) {
+        return;
+    }
+    let Some(original) = memory::read(pointer, length).and_then(|bytes| String::from_utf8(bytes).ok()) else { return };
+    let mut body = original.clone();
+    let mut changed_by = Vec::new();
+    for (owner, hook) in SEND_HOOKS.read().unwrap_or_else(PoisonError::into_inner).iter() {
+        if let Some(answer) = hook(account, channel, message.unwrap_or(0), &body)
+            && let Some(answer) = keep_nonce(&original, &answer)
+        {
+            body = answer;
+            changed_by.push(*owner);
+        }
+    }
+    if body == original {
+        return;
+    }
+    match put_body(at, pointer, length, &body) {
+        Ok(()) => {
+            let mut logged = SEND_HOOKS_LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+            for owner in changed_by {
+                if !logged.contains(&owner) {
+                    logged.push(owner);
+                    log("send", "INFO", "a plugin changed a message before it was sent; later changes are not logged");
+                }
+            }
+        }
+        Err(why) => log("send", "WARN", &format!("cannot change a message as a plugin asked: {why}")),
+    }
+}
+
+/// A hook's answer, if it is a JSON object of a size that can be sent, with
+/// the `nonce` and `enforce_nonce` of the original: Phoenix matches its
+/// pending message to Discord's answer by them.
+fn keep_nonce(original: &str, answer: &str) -> Option<String> {
+    use serde_json::Value;
+    let Ok(Value::Object(original)) = serde_json::from_str::<Value>(original) else { return None };
+    let Ok(Value::Object(mut answer)) = serde_json::from_str::<Value>(answer) else { return None };
+    for key in ["nonce", "enforce_nonce"] {
+        match original.get(key) {
+            Some(value) => answer.insert(key.to_owned(), value.clone()),
+            None => answer.remove(key),
+        };
+    }
+    let answer = serde_json::to_string(&Value::Object(answer)).ok()?;
+    (answer.len() <= MAX_SEND_BODY).then_some(answer)
+}
+
+/// Puts `body` where Phoenix's serialized body is: the `Bytes` whose
+/// pointer and length are at `at`, with its data word after them. A body no
+/// longer than the old one is written over it, padded with spaces; a longer
+/// one goes in a new buffer from Phoenix's allocator.
+fn put_body(at: usize, pointer: usize, length: usize, body: &str) -> Result<(), String> {
+    if body.len() <= length {
+        let mut bytes = body.as_bytes().to_vec();
+        bytes.resize(length, b' ');
+        return crate::requests::write_heap(pointer, &bytes);
+    }
+    let data = memory::read_usize(at + 16).ok_or("its body cannot be read")?;
+    let buffer = settings::phoenix_alloc(body.len()).ok_or("Phoenix's allocator is not found")? as usize;
+    // SAFETY: the new buffer holds `body.len()` bytes; the old one is
+    // writable for its length.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), buffer as *mut u8, body.len());
+        if data & 1 == 1 {
+            // A `Bytes` made from a whole `Vec`: its data word is the buffer
+            // it frees, tagged, and its length the buffer's size, so the new
+            // buffer takes over and is freed in its place. The old one is
+            // erased and left.
+            if data != pointer | 1 {
+                return Err("its body is a part of a larger buffer".into());
+            }
+            *((at + 16) as *mut usize) = buffer | 1;
+        }
+        // Otherwise the data word owns the old buffer, which it still
+        // frees; the new one is left when the request ends.
+        std::ptr::write_bytes(pointer as *mut u8, b' ', length);
+        *(at as *mut usize) = buffer;
+        *((at + 8) as *mut usize) = body.len();
+    }
+    Ok(())
 }
 
 /// The `String` of field `key` of the JSON object at `value`, if it is a

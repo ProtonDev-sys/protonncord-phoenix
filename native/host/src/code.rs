@@ -162,6 +162,20 @@ pub(crate) fn function_loads(image: &Image, function: usize) -> Option<Vec<(usiz
     )
 }
 
+/// Whether the function starting at `function` loads a panic location in a
+/// source file whose path ends with `suffix`: a `core::panic::Location`
+/// starts with its file name's slice.
+pub(crate) fn names_source(image: &Image, function: usize, suffix: &[u8]) -> bool {
+    function_loads(image, function).is_some_and(|loads| {
+        loads.into_iter().any(|(_, location)| {
+            let (Some(file), Some(len)) = (image.read_usize(location), image.read_usize(location + 8)) else {
+                return false;
+            };
+            len < 512 && image.read(file, len).is_some_and(|file| file.ends_with(suffix))
+        })
+    })
+}
+
 /// The displacement of a memory operand, if it is `[base + disp]`.
 pub(crate) fn displacement(instruction: &Instruction, base: Register) -> Option<usize> {
     (instruction.memory_base() == base && instruction.memory_index() == Register::None)

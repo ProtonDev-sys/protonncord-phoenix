@@ -13,7 +13,7 @@ use std::collections::HashSet;
 /// The ProtonnCord page: Phoenix's internal "Phoenix" debug page.
 pub(crate) const PAGE: u8 = 24;
 
-fn unique<T: PartialEq + std::fmt::Debug>(mut found: Vec<T>, what: &str) -> Result<T, String> {
+pub(super) fn unique<T: PartialEq + std::fmt::Debug>(mut found: Vec<T>, what: &str) -> Result<T, String> {
     found.dedup();
     match found.len() {
         1 => Ok(found.pop().unwrap()),
@@ -94,6 +94,8 @@ const BLOCKED_MESSAGES: &[&[u8]] = &[
     crate::blocked_messages::USER_SERIALIZE_ANCHOR,
     crate::blocked_messages::USER_BOT_ANCHOR,
     crate::blocked_messages::SOUND_MESSAGE_ANCHOR,
+    crate::blocked_messages::REPLY_BLOCKED_ANCHOR,
+    crate::blocked_messages::REPLY_NOT_LOADED_ANCHOR,
 ];
 
 fn anchor_strings(ui: crate::startup::UiFeatures) -> impl Iterator<Item = &'static &'static [u8]> {
@@ -363,6 +365,7 @@ pub(crate) struct Gpui {
     pub(crate) corner_radii: usize,
     pub(crate) background: usize,
     pub(crate) border_color: usize,
+    pub(crate) overflow: Option<usize>,
     pub(crate) button_size: usize,
     pub(crate) button_variant: usize,
     pub(crate) secondary_variant: u8,
@@ -603,6 +606,9 @@ pub(crate) struct StyleFields {
     pub(crate) corner_radii: usize,
     pub(crate) background: usize,
     pub(crate) border_color: usize,
+    /// An `Option<Overflow>` for each axis, a byte each. Only a dialog
+    /// that scrolls needs it.
+    pub(crate) overflow: Option<usize>,
 }
 
 pub(crate) fn find_style_debug(anchors: &Anchors) -> Result<usize, String> {
@@ -659,6 +665,7 @@ pub(crate) fn style_fields(image: &Image, function: usize) -> Result<StyleFields
         corner_radii: sized("corner_radii", 0x20)?,
         background: sized("background", 0x48)?,
         border_color: sized("border_color", 0x14)?,
+        overflow: sized("overflow", 2).ok(),
         display: find("display")?.0,
         flex_direction: find("flex_direction")?.0,
         gap,
@@ -954,6 +961,7 @@ pub(crate) fn gpui_at(
         corner_radii: style.corner_radii,
         background: style.background,
         border_color: style.border_color,
+        overflow: style.overflow,
         button_size: click.size,
         button_variant,
         secondary_variant,
@@ -1096,6 +1104,21 @@ mod tests {
         .unwrap();
         let settings_plan = crate::settings::plan(&image, &sites).unwrap();
         let (div_new, div_size) = settings_plan.div_info();
+        // The Developer link's wrench, by name from Phoenix's table of icons.
+        let start = std::time::Instant::now();
+        let wrench = settings_plan.developer_icon(&image).unwrap();
+        eprintln!("developer icon: {wrench} in {:?}", start.elapsed());
+        assert!(wrench > 0);
+        // What a dialog over the window is made with.
+        let overlay = &settings_plan.overlay;
+        eprintln!(
+            "dialog: deferred {:#x} hitbox behavior {:#x} element id {:#x} overflow {:#x}",
+            rva(overlay.deferred.clone().unwrap()),
+            overlay.hitbox_behavior.clone().unwrap(),
+            overlay.element_id.clone().unwrap(),
+            gpui.overflow.unwrap(),
+        );
+        assert!(!settings_plan.overlay_changed(&sites));
         crate::composer::plan(
             &image,
             &sites.composer_render,
@@ -1166,8 +1189,11 @@ mod tests {
             &sites.blocked_should_notify,
             &sites.blocked_should_sound,
             &sites.blocked_user_serialize,
+            &sites.blocked_reply_quote,
+            &sites.blocked_reply_call,
         )
         .unwrap();
+        assert!(!blocked_messages.reply_changed([&sites.blocked_reply_quote, &sites.blocked_reply_call]));
         eprintln!(
             "spotify: auto pause {:#x} premium {:#x}",
             rva(sites.spotify_pause.clone().unwrap()),

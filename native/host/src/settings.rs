@@ -10,6 +10,8 @@ pub(crate) use gpui::{
 };
 pub(crate) use gpui::{empty_element, quest_home};
 mod locate;
+mod overlay;
+mod remembered;
 mod sidebar;
 
 use crate::plugins::{self, PluginReport};
@@ -104,35 +106,43 @@ impl Catalog {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ExtensionPage {
     pub(crate) title: String,
+    #[serde(default)]
     pub(crate) description: String,
+    #[serde(default)]
     pub(crate) items: Vec<PageItem>,
 }
 
 /// A row of a plugin's settings page.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum PageItem {
     Text {
         title: String,
+        #[serde(default)]
         subtitle: String,
     },
     /// A heading that starts a group of rows.
     Section {
         title: String,
+        #[serde(default)]
         subtitle: String,
     },
     Button {
         id: String,
         title: String,
+        #[serde(default)]
         subtitle: String,
         label: String,
     },
     Switch {
         id: String,
         title: String,
+        #[serde(default)]
         subtitle: String,
+        #[serde(default)]
         checked: bool,
     },
 }
@@ -152,17 +162,28 @@ static HANDLERS: LazyLock<RwLock<BTreeMap<String, UiHandler>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 static COMPOSERS: LazyLock<RwLock<BTreeMap<String, BTreeMap<u64, ComposerState>>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
+/// The icon each plugin's composer button shows, when it chose one: a path
+/// from Phoenix's own icons.
+static COMPOSER_ICONS: LazyLock<RwLock<BTreeMap<String, &'static str>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
 static COMPOSER_MENUS: LazyLock<RwLock<BTreeMap<(String, u64), ExtensionPage>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 static OPEN_COMPOSER_MENU: LazyLock<Mutex<Option<(String, u64)>>> =
     LazyLock::new(|| Mutex::new(None));
 
 pub(crate) fn set_handler(plugin: &str, handler: Option<UiHandler>) {
-    let mut handlers = HANDLERS.write().unwrap_or_else(PoisonError::into_inner);
-    match handler {
-        Some(handler) => handlers.insert(plugin.to_owned(), handler),
-        None => handlers.remove(plugin),
-    };
+    let heard = handler.is_some();
+    {
+        let mut handlers = HANDLERS.write().unwrap_or_else(PoisonError::into_inner);
+        match handler {
+            Some(handler) => handlers.insert(plugin.to_owned(), handler),
+            None => handlers.remove(plugin),
+        };
+    }
+    // It can now be told what was switched while it was away.
+    if heard {
+        page_changed(plugin);
+    }
 }
 
 /// Sends `plugin` a UI event, if it has a handler.
@@ -206,6 +227,24 @@ pub(crate) fn composer_buttons(channel: u64) -> Vec<(String, ComposerState)> {
             Some((plugin.clone(), state.clone()))
         })
         .collect()
+}
+
+/// Sets the icon of `plugin`'s composer buttons; `None` restores the lock.
+pub(crate) fn set_composer_icon(plugin: &str, icon: Option<&'static str>) {
+    let mut icons = COMPOSER_ICONS.write().unwrap_or_else(PoisonError::into_inner);
+    let changed = match icon {
+        Some(icon) => icons.insert(plugin.to_owned(), icon) != Some(icon),
+        None => icons.remove(plugin).is_some(),
+    };
+    drop(icons);
+    if changed {
+        crate::window::refresh();
+    }
+}
+
+/// The icon `plugin` chose for its composer buttons.
+pub(crate) fn composer_icon(plugin: &str) -> Option<&'static str> {
+    COMPOSER_ICONS.read().unwrap_or_else(PoisonError::into_inner).get(plugin).copied()
 }
 
 /// Sets or clears a plugin's interactive composer menu for `channel`.
@@ -307,10 +346,46 @@ pub(crate) fn register_provider(id: &str, provider: SettingsProvider) {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(id.to_owned(), provider);
+    page_changed(id);
+}
+
+/// A running plugin has published its page, changed its rows or set its
+/// handler: the page is remembered for when the plugin is not running, and
+/// the plugin is told of the switches changed while it was away.
+pub(crate) fn page_changed(id: &str) {
+    let Some(page) = extension_page(id) else {
+        return;
+    };
+    let heard = HANDLERS.read().unwrap_or_else(PoisonError::into_inner).contains_key(id);
+    for (item, value) in remembered::published(id, &page, heard) {
+        dispatch(id, &item, 0, u8::from(value));
+    }
+}
+
+/// The settings page a plugin's manifest declares, for before it has run.
+fn declared_page(id: &str) -> Option<ExtensionPage> {
+    let catalog = CATALOG.read().unwrap_or_else(PoisonError::into_inner);
+    catalog.plugins.iter().find(|plugin| plugin.id == id).and_then(|plugin| plugin.settings.clone())
+}
+
+/// A plugin's settings page as it is to be shown, and whether the plugin
+/// is there to act on it: its own while it runs, otherwise the one it last
+/// published, and before it has ever run the one its manifest declares.
+fn shown_page(id: &str) -> Option<(ExtensionPage, bool)> {
+    match extension_page(id) {
+        Some(page) => Some((page, true)),
+        None => remembered::page(id).or_else(|| declared_page(id)).map(|page| (page, false)),
+    }
+}
+
+/// Sets a switch of a page whose plugin is not running: the plugin is told
+/// when it next runs. `false` if the page has no such switch.
+fn switch_later(id: &str, item: &str, value: bool) -> bool {
+    remembered::switched(id, declared_page(id).as_ref(), item, value)
 }
 
 /// Removes an unloaded plugin's settings page, UI handler and composer
-/// buttons.
+/// buttons. What the page held stays remembered.
 pub(crate) fn unregister_provider(id: &str) {
     PAGES
         .write()
@@ -318,6 +393,10 @@ pub(crate) fn unregister_provider(id: &str) {
         .remove(id);
     set_handler(id, None);
     COMPOSERS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(id);
+    COMPOSER_ICONS
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(id);
@@ -418,27 +497,62 @@ pub(crate) struct Plan {
     visibility: locate::Visibility,
     section: locate::Section,
     gpui: locate::Gpui,
+    overlay: overlay::Overlay,
     sidebar: sidebar::Located,
 }
 
 impl Plan {
+    /// The Developer link's icon in `image`: a wrench.
+    #[cfg(test)]
+    pub(crate) fn developer_icon(&self, image: &Image) -> Result<u16, String> {
+        self.sidebar.developer_icon(image)
+    }
+
     pub(crate) fn div_info(&self) -> (usize, usize) {
         (self.gpui.div_new, self.gpui.div_size)
+    }
+
+    /// Whether what a dialog needs is no longer at its cached sites.
+    pub(crate) fn overlay_changed(&self, sites: &Sites) -> bool {
+        self.overlay.changed(&sites.deferred_any, &sites.hitbox_insert)
+    }
+}
+
+/// The page renderer and the builders read from it and its rows.
+fn builders_at(image: &Image, sites: &Sites) -> Result<(locate::Section, locate::Gpui), String> {
+    let section = locate::section_at(image, sites.section.clone()?)?;
+    let gpui = locate::gpui_at(
+        image,
+        &section,
+        (sites.upload_row.clone()?, sites.upload_id.clone()?),
+        (sites.switch_section.clone()?, sites.switch_id.clone()?),
+        sites.style_debug.clone()?,
+    )?;
+    Ok((section, gpui))
+}
+
+/// Where a dialog's deferred element is made and where a `Div`'s hitbox is
+/// inserted, searched for from the page builders at `sites`.
+pub(crate) fn find_overlay(image: &Image, sites: &Sites) -> (crate::sites::Site, crate::sites::Site) {
+    match builders_at(image, sites) {
+        Ok((_, gpui)) => (
+            overlay::find_deferred(image, gpui.into_any),
+            overlay::find_hitbox(image, gpui.into_any, gpui.div_new),
+        ),
+        Err(error) => {
+            let error = format!("page builders unavailable: {error}");
+            (Err(error.clone()), Err(error))
+        }
     }
 }
 
 pub(crate) fn plan(image: &Image, sites: &Sites) -> Result<Plan, String> {
-    let section = locate::section_at(image, sites.section.clone()?)?;
+    let (section, gpui) = builders_at(image, sites)?;
     Ok(Plan {
         label: sidebar_label(image, sites.label.clone()?)?,
         visibility: locate::visibility_at(image, sites.visibility.clone()?)?,
-        gpui: locate::gpui_at(
-            image,
-            &section,
-            (sites.upload_row.clone()?, sites.upload_id.clone()?),
-            (sites.switch_section.clone()?, sites.switch_id.clone()?),
-            sites.style_debug.clone()?,
-        )?,
+        overlay: overlay::overlay_at(image, gpui.into_any, gpui.div_new, &sites.deferred_any, &sites.hitbox_insert),
+        gpui,
         sidebar: sidebar::locate_at(image, sites.sidebar_call.clone()?)?,
         section,
     })
@@ -452,9 +566,10 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
         visibility,
         section,
         gpui: found,
+        overlay,
         sidebar,
     } = plan;
-    gpui::install(found)?;
+    gpui::install(found, overlay)?;
     PAGE_OFFSET.store(section.page_offset, Ordering::Release);
     let mut patches = Patches {
         image,
@@ -632,6 +747,21 @@ fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
         site,
         patch,
     })
+}
+
+/// Finds the sidebar icons that take a search of Phoenix's data, once the
+/// settings pages are installed. Run off the UI thread, after startup: the
+/// Developer link has the plugins' icon until this is done, and if it
+/// fails.
+pub(crate) fn find_icons() {
+    if !is_available() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    match sidebar::find_icons() {
+        Ok(()) => crate::log("settings", "INFO", &format!("found the Developer page's icon in {:.0?}", start.elapsed())),
+        Err(error) => crate::log("settings", "WARN", &format!("the Developer page has the plugins' icon: {error}")),
+    }
 }
 
 pub(crate) fn verify_sidebar_entries() -> bool {

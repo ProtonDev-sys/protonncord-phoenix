@@ -65,6 +65,8 @@ struct BackgroundManifest {
     dim: Option<f32>,
     #[serde(default)]
     surfaces: Option<f32>,
+    #[serde(default)]
+    panels: Option<String>,
 }
 
 /// Image types WIC decodes on every supported Windows.
@@ -96,12 +98,20 @@ fn background(folder: &Path, manifest: &BackgroundManifest) -> Result<backdrop::
         Some(fit) => backdrop::Fit::parse(fit).ok_or("background fit must be cover, contain, stretch or tile")?,
     };
     let unit = |value: Option<f32>, default: f32| value.unwrap_or(default).clamp(0.0, 1.0);
+    let panels = match manifest.panels.as_deref() {
+        None => None,
+        Some(colour) => {
+            let rgba = parse_color(colour).ok_or_else(|| format!("background panels is not a colour: {colour}"))?;
+            Some(backdrop::rgb_to_hsl([24, 16, 8].map(|shift| f32::from((rgba >> shift) as u8) / 255.0)))
+        }
+    };
     Ok(backdrop::Spec {
         path,
         fit,
         opacity: unit(manifest.opacity, 1.0),
         dim: unit(manifest.dim, 0.0),
         surfaces: unit(manifest.surfaces, 0.75),
+        panels,
     })
 }
 

@@ -206,21 +206,7 @@ fn viewer_at(image: &Image, function: usize) -> bool {
     if image.function(function).is_none_or(|(start, _)| start != function) {
         return false;
     }
-    let in_source = code::function_loads(image, function).is_some_and(|loads| {
-        loads.into_iter().any(|(_, location)| {
-            // A `core::panic::Location` starts with its file name's slice.
-            let (Some(file), Some(len)) =
-                (image.read_usize(location), image.read_usize(location + 8))
-            else {
-                return false;
-            };
-            len < 512
-                && image
-                    .read(file, len)
-                    .is_some_and(|file| file.ends_with(VIEWER_SOURCE))
-        })
-    });
-    if !in_source {
+    if !code::names_source(image, function, VIEWER_SOURCE) {
         return false;
     }
     let Some(body) = code::function(image, function) else {
@@ -1429,7 +1415,8 @@ unsafe extern "C" fn row_detour(
     i: Ptr,
 ) -> Ptr {
     let hooks = HOOKS.get().expect("row hooks installed");
-    let trans_force = crate::translation::should_force_row(this);
+    let trans_force = crate::translation::should_force_row(this)
+        || crate::blocked_messages::should_force_row(this);
     let (guard, proj_force) = if PROJECTION_ACTIVE.load(Ordering::Acquire) {
         if let Some(ops) = hooks.ops {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {

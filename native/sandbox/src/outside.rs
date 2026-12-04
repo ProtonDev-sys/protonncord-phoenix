@@ -570,6 +570,12 @@ impl Inner {
                     (table.set_composer)(table.context, channel, state, PcStr::from_borrowed(tooltip))
                 }));
             }
+            host::SETTINGS_SET_COMPOSER_ICON => {
+                let icon = call.str()?;
+                reply.i32(self.with(protocol::SETTINGS, |table: &SettingsApiV1| unsafe {
+                    (table.set_composer_icon)(table.context, PcStr::from_borrowed(icon))
+                }));
+            }
             host::SETTINGS_SET_COMPOSER_MENU => {
                 let (channel, title, subtitle) = (call.u64()?, call.str()?, call.str()?);
                 let items = read_items(call)?;
@@ -944,6 +950,38 @@ impl Inner {
                 let flags = call.u32()?;
                 reply.i32(self.with(protocol::SPOTIFY, |table: &SpotifyApiV1| unsafe {
                     (table.configure)(table.context, flags)
+                }));
+            }
+            host::REQUESTS_SET_RULES => {
+                let count = call.count(8)?;
+                let mut routes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    routes.push((call.u32()?, call.str()?));
+                }
+                let rules: Vec<RequestRuleV1> = routes
+                    .iter()
+                    .map(|&(action, route)| RequestRuleV1 {
+                        struct_size: size_of::<RequestRuleV1>() as u32,
+                        action,
+                        route: PcStr::from_borrowed(route),
+                    })
+                    .collect();
+                reply.i32(self.with(protocol::REQUESTS, |table: &RequestsApiV1| unsafe {
+                    (table.set_rules)(table.context, rules.as_ptr(), rules.len())
+                }));
+            }
+            host::REQUESTS_SET_FLAGS => {
+                let flags = call.u32()?;
+                reply.i32(self.with(protocol::REQUESTS, |table: &RequestsApiV1| unsafe {
+                    (table.set_flags)(table.context, flags)
+                }));
+            }
+            host::SEND_SET_HOOK => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_hook)(table.context, set.then_some(remote_send_hook as SendHookFn), user)
                 }));
             }
             host::BLOCKED_MESSAGES_CONFIGURE => {
@@ -1368,6 +1406,35 @@ unsafe extern "C" fn remote_rewrite(
 ) -> u8 {
     // SAFETY: as in `remote_encrypt`.
     unsafe { rewrite(0, user, [first, second, third], message, sink) }
+}
+
+/// A send hook. Phoenix waits on it to send, so a plugin that keeps it
+/// waiting longer than it may keep the UI thread is ended, and the message
+/// leaves as it was.
+unsafe extern "C" fn remote_send_hook(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: u64,
+    body: PcStr,
+    sink: *const TextSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_encrypt`.
+        unsafe {
+            let (Some(remote), Ok(body)) = (remote(user), body.as_str()) else {
+                return 0;
+            };
+            let Some(sandbox) = remote.sandbox.upgrade() else { return 0 };
+            let reply = sandbox
+                .ask(plugin::REWRITE, Some(UI_LIMIT), |request| {
+                    request.u64(remote.functions[0]).u64(remote.user);
+                    request.u64(account).u64(channel).u64(message).str(body);
+                })
+                .ok();
+            pass_text(reply, sink)
+        }
+    })
 }
 
 /// The hook that opens an edit: an editor registration's second function.

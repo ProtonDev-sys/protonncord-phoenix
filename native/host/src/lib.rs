@@ -10,6 +10,7 @@ mod drafts;
 mod editing;
 mod gate;
 mod media;
+mod metrics;
 mod net;
 mod palette;
 mod plugins;
@@ -18,6 +19,7 @@ mod probe;
 mod probe_open;
 mod projection;
 mod quests;
+mod requests;
 mod reveal;
 mod send;
 mod session;
@@ -28,6 +30,7 @@ mod startup;
 mod test_input;
 mod theme;
 mod translation;
+mod tweaks;
 mod unfurl;
 mod update;
 mod window;
@@ -223,6 +226,8 @@ fn run() -> io::Result<()> {
     );
     startup::log(&logger);
     startup::flush_cache();
+    // A search of all of Phoenix's data: nothing waits for it.
+    let _ = std::thread::Builder::new().name("protoncord-icons".into()).spawn(settings::find_icons);
     // Until this loads, the send gates treat every conversation as protected.
     policy::load(
         &home
@@ -256,7 +261,7 @@ fn run() -> io::Result<()> {
             logger.line(
                 "settings",
                 "INFO",
-                "verified native sidebar entries: ProtonnCord / Plugins / Themes",
+                "verified native sidebar entries: ProtonnCord / Plugins / Themes / Developer",
             );
         } else {
             logger.line(

@@ -6,6 +6,7 @@
 //! handlers, is allocated with Phoenix's allocator.
 
 use super::locate::Gpui;
+use super::overlay::{ELEMENT_NAME, ELEMENT_NAME_STRING, Overlay};
 use super::sidebar::{self, Page};
 use super::{action_error, catalog, set_action_error, set_plugin_enabled};
 use crate::plugins::PluginReport;
@@ -27,7 +28,7 @@ pub(crate) struct SharedString {
 }
 
 const STATIC_STR: u8 = 0x18;
-const ARC_STR: u8 = 0x19;
+pub(super) const ARC_STR: u8 = 0x19;
 
 impl SharedString {
     pub(crate) const fn from_static(value: &'static str) -> Self {
@@ -137,6 +138,19 @@ type SwitchNew = unsafe extern "C" fn(*mut Switch, *const u8, usize, bool) -> *m
 type SwitchRow = unsafe extern "C" fn(*mut Div, *mut Switch) -> *mut Div;
 type HeadingNew = unsafe extern "C" fn(*mut Heading, *mut SharedString) -> *mut Heading;
 type ChildHeading = unsafe extern "C" fn(*mut Div, *mut Div, *mut Heading) -> *mut Div;
+type DeferredAny = unsafe extern "C" fn(*mut RawAnyElement, *mut Deferred) -> *mut RawAnyElement;
+
+/// Room for one of Phoenix's `AnyElement`s.
+#[repr(C, align(16))]
+struct AnySlot([u8; 32]);
+
+/// GPUI's `Deferred`: its child, an `AnyElement`, then its place among
+/// the deferred.
+#[repr(C, align(16))]
+struct Deferred {
+    child: AnySlot,
+    priority: usize,
+}
 
 struct Builders {
     found: Gpui,
@@ -153,6 +167,13 @@ struct Builders {
     switch_row: SwitchRow,
     heading: HeadingNew,
     child_heading: ChildHeading,
+    /// What a dialog over the window is made with, each where Phoenix's
+    /// was found: `AnyElement::new::<Deferred>`, the offset of
+    /// `Interactivity::hitbox_behavior`, and the offsets of
+    /// `Interactivity::element_id` and `StyleRefinement::overflow`.
+    deferred: Option<DeferredAny>,
+    hitbox_behavior: Option<usize>,
+    scroll: Option<(usize, usize)>,
 }
 
 // SAFETY: immutable after install; only function pointers and offsets.
@@ -161,7 +182,7 @@ unsafe impl Sync for Builders {}
 
 static BUILDERS: OnceLock<Builders> = OnceLock::new();
 
-pub(super) fn install(found: Gpui) -> Result<(), String> {
+pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
     let fits = |offset: usize, len: usize, size: usize| {
         offset.checked_add(len).is_some_and(|end| end <= size)
     };
@@ -194,10 +215,29 @@ pub(super) fn install(found: Gpui) -> Result<(), String> {
     {
         return Err("Phoenix GPUI layouts exceed ProtonnCord's buffers".into());
     }
+    let missing = |what: &str, error: &String| {
+        crate::log("settings", "WARN", &format!("dialogs are drawn without {what}: {error}"));
+    };
+    let deferred = overlay.deferred.inspect_err(|error| missing("covering the window", error)).ok();
+    let hitbox_behavior = overlay.hitbox_behavior.inspect_err(|error| missing("taking the mouse", error)).ok();
+    let scroll = match (overlay.element_id, found.overflow) {
+        (Ok(element_id), Some(overflow)) if fits(overflow, 2, MAX_STYLE_SIZE) => Some((element_id, overflow)),
+        (Err(error), _) => {
+            missing("scrolling", &error);
+            None
+        }
+        _ => {
+            missing("scrolling", &"StyleRefinement has no overflow".to_owned());
+            None
+        }
+    };
     // SAFETY: the locator checked each function's role and argument order.
     let builders = unsafe {
         use std::mem::transmute as function;
         Builders {
+            deferred: deferred.map(|address| function::<usize, DeferredAny>(address)),
+            hitbox_behavior,
+            scroll,
             div_new: function::<usize, DivNew>(found.div_new),
             flex: function::<usize, DivMap>(found.flex),
             flex_col: function::<usize, DivMap>(found.flex_col),
@@ -240,26 +280,83 @@ impl Builders {
         output
     }
 
-    /// The `StyleRefinement` a new `Div` styles itself with, if it has one.
-    fn style(&self, div: &Div) -> Option<*mut u8> {
-        // SAFETY: install checked the interactivity pointer lies in the Div;
-        // a new Div's interactivity and style are live boxes when non-null.
-        unsafe {
-            let interactivity = div
-                .0
+    /// The `Interactivity` of a new `Div`, if it has one.
+    fn interactivity(&self, div: &Div) -> Option<*mut u8> {
+        // SAFETY: install checked the interactivity pointer lies in the Div.
+        let interactivity = unsafe {
+            div.0
                 .as_ptr()
                 .add(self.found.interactivity)
-                .cast::<*const u8>()
-                .read_unaligned();
-            if interactivity.is_null() {
-                return None;
-            }
-            let style = interactivity
+                .cast::<*mut u8>()
+                .read_unaligned()
+        };
+        (!interactivity.is_null()).then_some(interactivity)
+    }
+
+    /// The `StyleRefinement` a new `Div` styles itself with, if it has one.
+    fn style(&self, div: &Div) -> Option<*mut u8> {
+        let interactivity = self.interactivity(div)?;
+        // SAFETY: a new Div's interactivity and style are live boxes when
+        // non-null.
+        let style = unsafe {
+            interactivity
                 .add(self.found.base_style)
                 .cast::<*mut u8>()
-                .read_unaligned();
-            (!style.is_null()).then_some(style)
+                .read_unaligned()
+        };
+        (!style.is_null()).then_some(style)
+    }
+
+    /// Has `div` take the mouse from everything drawn before it, clicks,
+    /// hovering and the wheel: GPUI's `occlude()`. `false` where Phoenix's
+    /// was not found.
+    fn occlude(&self, div: &Div) -> bool {
+        // HitboxBehavior::BlockMouse.
+        const BLOCK_MOUSE: u8 = 1;
+        let (Some(offset), Some(interactivity)) = (self.hitbox_behavior, self.interactivity(div)) else {
+            return false;
+        };
+        // SAFETY: the locator checked the byte lies in the Interactivity.
+        unsafe { interactivity.add(offset).write(BLOCK_MOUSE) };
+        true
+    }
+
+    /// Lets `div` scroll what does not fit in it, keeping its place from
+    /// frame to frame under `id`: GPUI's `id(id).overflow_scroll()`.
+    /// `false` where Phoenix's was not found.
+    fn scroll(&self, div: &Div, id: &str) -> bool {
+        // Some(Overflow::Scroll), for each axis.
+        const SCROLL: u8 = 3;
+        let (Some((element_id, overflow)), Some(interactivity)) = (self.scroll, self.interactivity(div)) else {
+            return false;
+        };
+        // SAFETY: the locator checked the field lies in the Interactivity
+        // and holds an Option<ElementId>, which is None in a new Div, so
+        // nothing is overwritten that had to be dropped.
+        unsafe {
+            let slot = interactivity.add(element_id);
+            slot.add(ELEMENT_NAME_STRING)
+                .cast::<SharedString>()
+                .write_unaligned(SharedString::from_static(intern(id)));
+            slot.write(ELEMENT_NAME);
         }
+        self.set_style(div, overflow, [SCROLL; 2]);
+        true
+    }
+
+    /// `div` as an element drawn after everything else in the window,
+    /// outside what its parents clip to and over everything's hitboxes:
+    /// GPUI's `deferred(div)`, with Phoenix's `deferred_any`.
+    fn defer(&self, deferred_any: DeferredAny, mut div: Div) -> AnySlot {
+        let mut deferred = Deferred { child: AnySlot([0; 32]), priority: 0 };
+        let mut element = AnySlot([0; 32]);
+        // SAFETY: the Div is moved into the Deferred's child and the
+        // Deferred into the element.
+        unsafe {
+            (self.into_any)(deferred.child.0.as_mut_ptr().cast(), &raw mut div);
+            deferred_any(element.0.as_mut_ptr().cast(), &raw mut deferred);
+        }
+        element
     }
 
     /// Sets the gap between children to `gap` pixels in both directions.
@@ -626,6 +723,7 @@ pub(super) fn allocate<T>() -> *mut T {
 enum Folder {
     Plugins,
     Themes,
+    Logs,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -646,6 +744,8 @@ enum Action {
         key: &'static str,
     },
     OpenFolder(Folder),
+    /// "Run checks" on the Developer page.
+    RunChecks,
     /// The "Discord default" switch: on clears the active theme.
     DefaultTheme,
     /// A theme switch: on makes it the active theme, off clears it.
@@ -811,7 +911,12 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             item,
         }) => {
             let value = checked.map_or(0, u8::from);
-            if !super::dispatch(plugin, &item, channel, value) && channel == 0 {
+            // A switch of a plugin that is not running is kept for when it
+            // next is.
+            if !super::dispatch(plugin, &item, channel, value)
+                && channel == 0
+                && !checked.is_some_and(|checked| super::switch_later(plugin, &item, checked))
+            {
                 set_action_error(Some("The plugin is not responding to its settings.".into()));
             }
         }
@@ -842,10 +947,31 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 set_action_error(result.err());
             }
         }
+        Some(Action::RunChecks) => {
+            let found = crate::home_directory()
+                .map(|home| crate::plugins::run_checks(&home))
+                .map_err(|error| format!("ProtonnCord's folder cannot be found: {error}"));
+            if let Ok(checks) = &found {
+                for check in checks {
+                    match &check.result {
+                        Ok(found) => crate::log("developer", "INFO", &format!("{}: {found}", check.name)),
+                        Err(error) => crate::log("developer", "ERROR", &format!("{}: {error}", check.name)),
+                    }
+                }
+            }
+            match found {
+                Ok(checks) => {
+                    *CHECKS.lock().unwrap_or_else(PoisonError::into_inner) = Some(checks);
+                    set_action_error(None);
+                }
+                Err(error) => set_action_error(Some(error)),
+            }
+        }
         Some(Action::OpenFolder(folder)) => {
             let path = match folder {
                 Folder::Plugins => super::plugins_folder(),
                 Folder::Themes => super::themes_folder(),
+                Folder::Logs => crate::home_directory().ok().map(|home| home.join("logs")),
             };
             if let Some(path) = path {
                 let _ = std::fs::create_dir_all(&path);
@@ -951,15 +1077,16 @@ mod tests {
             permissions: vec![asks_for("messages:read_selected", "Read picked messages"), asks_for("net", "Internet")],
             requested: Default::default(),
             approved: false,
+            settings: None,
         };
         assert_eq!(plugin_line(&plugin), "Translates messages.");
         assert!(needs_review(&plugin) && asks(&plugin));
         assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Needs approval"));
-        assert_eq!(plugin_status(&plugin), ("Off", String::new()));
+        assert_eq!(plugin_problem(&plugin), None);
         plugin.approved = true;
         assert!(!needs_review(&plugin));
         (plugin.state, plugin.enabled) = ("active", true);
-        assert_eq!(plugin_status(&plugin), ("On", String::new()));
+        assert_eq!(plugin_problem(&plugin), None);
         assert_eq!(plugin_flag(&plugin), None);
         // One that asks for nothing is turned on by its switch alone, and
         // says nothing of waiting.
@@ -968,7 +1095,7 @@ mod tests {
         assert_eq!(plugin_flag(&plugin), None);
         (plugin.state, plugin.error) = ("failed", Some("It stopped.".into()));
         assert_eq!(plugin_line(&plugin), "It stopped.");
-        assert_eq!(plugin_status(&plugin), ("Stopped", "It stopped.".to_owned()));
+        assert_eq!(plugin_problem(&plugin).map(|(title, line, _)| (title, line)), Some(("Stopped", "It stopped.".to_owned())));
         assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Stopped"));
     }
 
@@ -1017,6 +1144,7 @@ mod tests {
             permissions: vec![],
             requested: Default::default(),
             approved: true,
+            settings: None,
         };
         let mut catalog = super::super::Catalog::default();
         catalog.plugins = vec![
@@ -1084,17 +1212,13 @@ fn tag_lines(labels: &[String], width: f32) -> Vec<usize> {
     tag_lines_of(labels.iter().map(String::as_str), width)
 }
 
-/// Colours for a row's status dot, a card's edge and the pages' accents.
+/// Colours for a card's edge and the pages' accents.
 mod tone {
     use super::hsla;
 
     /// Running.
     pub(super) fn active() -> [u32; 4] {
         hsla(0.39, 0.6, 0.5, 1.0)
-    }
-    /// Off.
-    pub(super) fn idle() -> [u32; 4] {
-        hsla(0.0, 0.0, 0.5, 0.45)
     }
     /// Needs a restart.
     pub(super) fn waiting() -> [u32; 4] {
@@ -1159,11 +1283,6 @@ impl Builders {
         self.fill(&text);
         let row = self.child(self.row(16.0), text);
         self.child(row, self.child_button(self.map(self.flex, self.div()), button))
-    }
-
-    /// A small round mark in `colour`.
-    fn dot(&self, colour: [u32; 4]) -> Div {
-        self.bar(8.0, 8.0, colour)
     }
 
     /// A button in Phoenix's own accent: the one a page is there for.
@@ -1302,16 +1421,6 @@ fn rgba_to_hsla(rgba: u32) -> [u32; 4] {
     hsla(hue, saturation, lightness, a)
 }
 
-/// A plugin's status dot: running, off, waiting or broken.
-fn plugin_tone(plugin: &PluginReport) -> [u32; 4] {
-    match plugin.state {
-        "active" => tone::active(),
-        "restart required" | "needs approval" => tone::waiting(),
-        "faulted" | "failed" => tone::problem(),
-        _ => tone::idle(),
-    }
-}
-
 /// Whether the plugin waits for the user to turn it on: they never have, or
 /// it asks for more than it did when they last did.
 fn needs_review(plugin: &PluginReport) -> bool {
@@ -1343,15 +1452,15 @@ fn plugin_flag(plugin: &PluginReport) -> Option<(&'static str, [u32; 4])> {
     }
 }
 
-/// A plugin's state in a word or two for its page, and what went wrong
-/// where something did.
-fn plugin_status(plugin: &PluginReport) -> (&'static str, String) {
+/// What keeps a plugin that is switched on from running, for its page: in
+/// a word or two, what went wrong where something did, and the colour it
+/// is said in. Nothing of one that is simply on or off: its switch, on the
+/// Plugins page, says that.
+fn plugin_problem(plugin: &PluginReport) -> Option<(&'static str, String, [u32; 4])> {
     match plugin.state {
-        "active" => ("On", String::new()),
-        "faulted" | "failed" => ("Stopped", plugin.error.clone().unwrap_or_default()),
-        "restart required" => ("Restart Discord to turn it on", String::new()),
-        _ if plugin.enabled => ("Starting", String::new()),
-        _ => ("Off", String::new()),
+        "faulted" | "failed" => Some(("Stopped", plugin.error.clone().unwrap_or_default(), tone::problem())),
+        "restart required" => Some(("Restart Discord to turn it on", String::new(), tone::waiting())),
+        _ => None,
     }
 }
 
@@ -1413,7 +1522,10 @@ fn soft(colour: [u32; 4]) -> [u32; 4] {
 }
 
 /// A row of plugin `plugin`'s settings page or composer menu.
-fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::PageItem) -> Div {
+/// A row of a plugin's page or menu. Where the plugin is not `running`, a
+/// row's button is left out: there is nothing to press it for. Its
+/// switches stay, and are kept for the plugin.
+fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::PageItem, running: bool) -> Div {
     use super::PageItem;
     let action = |id: &str| Action::PluginItem {
         plugin,
@@ -1427,6 +1539,7 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
     };
     match item {
         PageItem::Text { title, subtitle } | PageItem::Section { title, subtitle } => ui.words(title, subtitle),
+        PageItem::Button { title, subtitle, .. } if !running => ui.words(title, subtitle),
         PageItem::Button {
             id,
             title,
@@ -1676,33 +1789,24 @@ fn review_card(ui: &Builders, plugin: &PluginReport) -> Div {
     ui.child(card, ui.child(row, ui.child_button(ui.map(ui.flex, ui.div()), allow)))
 }
 
-/// A plugin's state beside its switch.
-fn status_card(ui: &Builders, plugin: &PluginReport) -> Div {
-    let (title, line) = plugin_status(plugin);
+/// What keeps a plugin from running, in a card outlined in its colour.
+fn problem_card(ui: &Builders, (title, line, colour): (&str, String, [u32; 4])) -> Div {
     let card = ui.card();
-    if matches!(plugin.state, "faulted" | "failed") {
-        ui.outline(&card, 1.0, tone::problem());
-    }
-    let row = ui.child(ui.row(14.0), ui.dot(plugin_tone(plugin)));
-    let text = ui.words(title, &line);
-    ui.fill(&text);
-    let row = ui.child(row, text);
-    let switch = ui.toggle(
-        &format!("protonncord-plugin-{}", plugin.id),
-        plugin.enabled,
-        Action::TogglePlugin {
-            id: plugin.id.clone(),
-        },
-    );
-    ui.child(card, ui.child(row, switch))
+    ui.outline(&card, 1.0, colour);
+    ui.child(card, ui.words(title, &line))
 }
 
-/// A plugin's own page: what it is beside the way back, its state and
-/// switch, its settings in groups, and its permissions, each with a
-/// switch. One that waits for the user has the way to turn it on in place
-/// of its state and settings.
+/// A plugin's own page: what it is beside the way back, its settings in
+/// groups, and its permissions, each with a switch. The settings are the
+/// ones it last published, whether or not it is running, so the page is
+/// the same either way. Its switch is on the Plugins page; here there is
+/// only the way to turn on one that waits for the user, and what stopped
+/// one that stopped.
 fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
-    let page = super::extension_page(id);
+    let (page, running) = match super::shown_page(id) {
+        Some((page, running)) => (Some(page), running),
+        None => (None, false),
+    };
     let catalog = super::catalog();
     let plugin = catalog.plugins.iter().find(|plugin| plugin.id == id && plugin.name.is_some());
     let name = plugin.map(plugin_name).unwrap_or_else(|| id.to_owned());
@@ -1734,13 +1838,13 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
     };
     if asks(plugin) {
         root = ui.child(root, review_card(ui, plugin));
-    } else {
-        root = ui.child(root, status_card(ui, plugin));
-        let items = page.map(|page| page.items).unwrap_or_default();
-        for (heading, rows) in groups(&items) {
-            let rows = rows.iter().map(|item| page_item(ui, id, 0, item)).collect();
-            root = ui.child(root, section(ui, heading, rows));
-        }
+    } else if let Some(problem) = plugin_problem(plugin) {
+        root = ui.child(root, problem_card(ui, problem));
+    }
+    let items = page.map(|page| page.items).unwrap_or_default();
+    for (heading, rows) in groups(&items) {
+        let rows = rows.iter().map(|item| page_item(ui, id, 0, item, running)).collect();
+        root = ui.child(root, section(ui, heading, rows));
     }
     if plugin.permissions.is_empty() {
         return root;
@@ -1757,6 +1861,90 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
         }
     }
     groups.into_iter().fold(root, |root, (group, rows)| ui.child(root, section(ui, Some((group, "")), rows)))
+}
+
+/// What "Run checks" last found, until Discord closes.
+static CHECKS: Mutex<Option<Vec<crate::plugins::Check>>> = Mutex::new(None);
+
+/// A row of the Developer page: what was tried over what was found, beside
+/// how it went in a word. A word for something wrong is in a tag.
+fn outcome_row(ui: &Builders, name: &str, line: &str, word: &str, wrong: bool) -> Div {
+    let words = ui.words(name, line);
+    ui.fill(&words);
+    let colour = if wrong { soft(tone::problem()) } else { hsla(0.0, 0.0, 0.0, 0.0) };
+    ui.child(ui.child(ui.row(16.0), words), ui.tag(word, colour))
+}
+
+/// Some of the things ProtonnCord changes in Phoenix that all went one
+/// way: how many, and each by name.
+fn hooks_row(ui: &Builders, what: &str, names: &[String]) -> Div {
+    let row = ui.child(ui.column(8.0), ui.words(&format!("{} {what}", names.len()), ""));
+    ui.child(row, ui.tags(names, TAGS_WIDTH))
+}
+
+/// The Developer page: this build, what it found in Phoenix, and the
+/// host's own checks of what it gives plugins.
+fn developer_page(ui: &Builders, root: Div) -> Div {
+    use protoncord_phoenix_api::{ABI_MAJOR, ABI_MINOR};
+    let root = ui.heading(root, "Developer");
+    let hooks = crate::startup::hooks();
+    let api = format!("Plugin API {ABI_MAJOR}.{ABI_MINOR}");
+    let detail = match &hooks {
+        Ok(found) => format!(
+            "{api} · Phoenix prepared in {:.1} ms, {}",
+            found.elapsed.as_secs_f64() * 1000.0,
+            if found.cached { "from the cache" } else { "by a full search" }
+        ),
+        Err(_) => api,
+    };
+    let logs = ui.button("protonncord-developer-logs", "Open logs", Action::OpenFolder(Folder::Logs));
+    let mut root = ui.child(root, ui.header(&format!("ProtonnCord {}", env!("CARGO_PKG_VERSION")), &detail, logs));
+
+    match hooks {
+        Ok(found) => {
+            let missing = found.hooks.iter().filter(|(_, state)| matches!(state, Some(Err(_)))).count();
+            let summary = match missing {
+                0 => "Everything ProtonnCord changes in this Phoenix build was found.".to_owned(),
+                count => format!(
+                    "{count} of {} could not be found in this Phoenix build. What depends on them is off; the rest runs.",
+                    found.hooks.len()
+                ),
+            };
+            let named = |wanted: fn(&Option<Result<(), String>>) -> bool| -> Vec<String> {
+                found.hooks.iter().filter(|(_, state)| wanted(state)).map(|(name, _)| (*name).to_owned()).collect()
+            };
+            // What went wrong first, each with its reason; the rest by name.
+            let mut rows: Vec<Div> = found
+                .hooks
+                .iter()
+                .filter_map(|(name, state)| match state {
+                    Some(Err(error)) => Some(outcome_row(ui, name, error, "Unavailable", true)),
+                    _ => None,
+                })
+                .collect();
+            for (what, names) in [
+                ("installed", named(|state| matches!(state, Some(Ok(()))))),
+                ("not asked for at startup", named(Option::is_none)),
+            ] {
+                if !names.is_empty() {
+                    rows.push(hooks_row(ui, what, &names));
+                }
+            }
+            root = ui.child(root, section(ui, Some(("Phoenix hooks", &summary)), rows));
+        }
+        Err(error) => root = ui.child(root, problem_card(ui, ("Phoenix was not prepared", error, tone::problem()))),
+    }
+
+    let run = ui.button("protonncord-developer-checks", "Run checks", Action::RunChecks);
+    let mut rows = vec![ui.header("Runtime checks", "Plugin storage, Windows encryption and the plugin sandbox", run)];
+    let checks = CHECKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for check in checks.iter().flatten() {
+        rows.push(match &check.result {
+            Ok(found) => outcome_row(ui, check.name, found, "Passed", false),
+            Err(error) => outcome_row(ui, check.name, error, "Failed", true),
+        });
+    }
+    ui.child(root, section(ui, Some(("Plugin runtime", "What the host gives every plugin, tried here without one.")), rows))
 }
 
 pub(crate) fn quest_home(output: *mut c_void, plugin: &str, view: &crate::quests::View) -> bool {
@@ -1856,6 +2044,7 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
         Page::Extension(id) => extension_page(ui, root, id),
         Page::Plugins => plugins_page(ui, root, catalog.plugins),
         Page::Themes => themes_page(ui, root, &catalog),
+        Page::Developer => developer_page(ui, root),
     };
 
     ui.finish(root, output);
@@ -1866,8 +2055,8 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
 /// How wide a composer menu's dialog is.
 const MENU_WIDTH: f32 = 440.0;
 
-/// About how tall `items` come out as a composer menu's dialog. Nothing
-/// here can measure or scroll, so this decides where the dialog goes.
+/// About how tall `items` come out as a composer menu's dialog: where it
+/// cannot scroll, this decides where the dialog goes.
 fn menu_height(items: &[super::PageItem]) -> f32 {
     use super::PageItem;
     /// A row, and a second line under it where its words run past one.
@@ -1898,9 +2087,10 @@ fn menu_height(items: &[super::PageItem]) -> f32 {
     height
 }
 
-/// Phoenix's composer with `plugin`'s menu for `channel` over the
-/// conversation: a dialog in the middle of it, the conversation dimmed
-/// behind it. `false` when there is nothing to draw.
+/// Phoenix's composer with `plugin`'s menu for `channel` as a dialog: over
+/// the middle of the conversation, the window dimmed behind it and the
+/// mouse kept from what is under it. Taller than the window, it scrolls.
+/// `false` when there is nothing to draw.
 pub(crate) fn wrap_composer_panel(
     plugin: &str,
     channel: u64,
@@ -1916,9 +2106,13 @@ pub(crate) fn wrap_composer_panel(
     const START: u8 = 2;
     /// Further than any window reaches from its composer.
     const FAR: f32 = 8192.0;
-    /// Kept clear above a dialog too tall for the window, so that its
-    /// heading and Close stay below Phoenix's title bar.
-    const TOP: f32 = 48.0;
+    /// Kept clear above and below the dialog, so that its heading and
+    /// Close stay below Phoenix's title bar.
+    const MARGIN: f32 = 48.0;
+    /// How far down the window Phoenix's title bar reaches.
+    const TITLE_BAR: f32 = 32.0;
+    /// The least a dialog is given, in a window hardly taller than that.
+    const SHORTEST: f32 = 160.0;
     let Some(ui) = BUILDERS.get() else {
         return false;
     };
@@ -1933,8 +2127,17 @@ pub(crate) fn wrap_composer_panel(
     // An `Edges` is top, right, bottom, left.
     let (right, bottom, left) = (ui.found.inset + 8, ui.found.inset + 16, ui.found.inset + 24);
 
+    let height = crate::window::client_height().unwrap_or(720.0);
     let panel = ui.column(16.0);
     ui.size(&panel, Some(MENU_WIDTH), None);
+    // The heading and Close stay; the rows under them scroll in what the
+    // window leaves the dialog.
+    let mut rows = ui.column(16.0);
+    let scrolls = ui.scroll(&rows, &format!("protonncord-composer-menu-{plugin}"));
+    if scrolls {
+        // A `SizeRefinement` is width, then height.
+        ui.set_style(&panel, ui.found.max_size + 8, px((height - 2.0 * MARGIN).max(SHORTEST)));
+    }
     ui.set_edges(&panel, ui.found.padding, 20.0);
     ui.set_edges(&panel, ui.found.corner_radii, 12.0);
     // Phoenix's raised surface, whole: a theme may have it let the
@@ -1947,11 +2150,12 @@ pub(crate) fn wrap_composer_panel(
         "Close",
         Action::CloseMenu { plugin: plugin_id, channel },
     );
-    let mut panel = ui.child(panel, ui.header(title, subtitle, close));
-    for (heading, rows) in groups(items) {
-        let rows = rows.iter().map(|item| page_item(ui, plugin_id, channel, item)).collect();
-        panel = ui.child(panel, section(ui, heading, rows));
+    let panel = ui.child(panel, ui.header(title, subtitle, close));
+    for (heading, group) in groups(items) {
+        let group = group.iter().map(|item| page_item(ui, plugin_id, channel, item, true)).collect();
+        rows = ui.child(rows, section(ui, heading, group));
     }
+    let panel = ui.child(panel, rows);
 
     let shade = ui.div();
     ui.set_style(&shade, ui.found.position, POSITION_ABSOLUTE);
@@ -1961,7 +2165,6 @@ pub(crate) fn wrap_composer_panel(
     // As tall as the window and standing on the composer's foot, so its
     // middle is the window's; as wide as the composer, so the dialog is
     // over the conversation.
-    let height = crate::window::client_height().unwrap_or(720.0);
     let holder = ui.column(0.0);
     ui.set_style(&holder, ui.found.position, POSITION_ABSOLUTE);
     ui.set_style(&holder, left, px(0.0));
@@ -1969,20 +2172,36 @@ pub(crate) fn wrap_composer_panel(
     ui.set_style(&holder, bottom, px(0.0));
     ui.size(&holder, None, Some(height));
     ui.align(&holder, CENTER);
-    if menu_height(items) + 2.0 * TOP <= height {
+    if scrolls || menu_height(items) + 2.0 * MARGIN <= height {
         ui.set_style(&holder, ui.found.justify_content, CENTER);
     } else {
         ui.set_style(&holder, ui.found.justify_content, START);
-        ui.set_style(&holder, ui.found.padding, [px(TOP), px(0.0), px(0.0), px(0.0)]);
+        ui.set_style(&holder, ui.found.padding, [px(MARGIN), px(0.0), px(0.0), px(0.0)]);
     }
-    let holder = ui.child(holder, panel);
+    // Under the dialog, the mouse is kept from the window: all of it but
+    // Phoenix's title bar, which goes on moving the window.
+    let guard = ui.div();
+    ui.set_style(&guard, ui.found.position, POSITION_ABSOLUTE);
+    ui.set_style(&guard, ui.found.inset, [px(TITLE_BAR), px(-FAR), px(-FAR), px(-FAR)]);
+    ui.occlude(&guard);
+    let holder = ui.child(ui.child(holder, guard), panel);
 
-    // The wrapper keeps Phoenix's composer where it was; what is added
-    // takes no room and is drawn after it, over the conversation.
+    // Both stand on the composer and take no room in it.
+    let dialog = ui.div();
+    ui.set_style(&dialog, ui.found.position, POSITION_ABSOLUTE);
+    ui.set_style(&dialog, ui.found.inset, [px(0.0); 4]);
+    let dialog = ui.child(ui.child(dialog, shade), holder);
+
+    // The wrapper keeps Phoenix's composer where it was. The dialog is
+    // drawn after the rest of the window; where Phoenix cannot be asked
+    // for that, after the composer, clipped to the conversation.
     let wrapper = ui.column(0.0);
     ui.set_style(&wrapper, ui.found.position, POSITION_RELATIVE);
     let wrapper = ui.child_any(div_child_any, wrapper, composer);
-    let wrapper = ui.child(ui.child(wrapper, shade), holder);
+    let wrapper = match ui.deferred {
+        Some(deferred_any) => ui.child_any(div_child_any, wrapper, &mut ui.defer(deferred_any, dialog).0),
+        None => ui.child(wrapper, dialog),
+    };
     ui.finish(wrapper, output);
     true
 }

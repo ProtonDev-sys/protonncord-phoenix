@@ -18,7 +18,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -45,6 +45,15 @@ pub(crate) const USER_SERIALIZE_ANCHOR: &[u8] = b"Useridusernamediscriminator";
 pub(crate) const USER_BOT_ANCHOR: &[u8] = b"botsystempublic_flags";
 /// Anchor inside the notification sound dispatcher (`message1` / `message3`).
 pub(crate) const SOUND_MESSAGE_ANCHOR: &[u8] = b"message1connection_open";
+/// The reply header above a chat message loads both of these; the other
+/// reply previews (channel list, notifications) load only the first.
+pub(crate) const REPLY_BLOCKED_ANCHOR: &[u8] = b"REPLY_QUOTE_MESSAGE_BLOCKED";
+pub(crate) const REPLY_NOT_LOADED_ANCHOR: &[u8] = b"REPLY_QUOTE_MESSAGE_NOT_LOADED";
+
+/// Message type of a reply.
+const MSG_TYPE_REPLY: u8 = 19; // 0x13
+/// Bytes the message row copies from the reply header builder's output.
+const REPLY_HEADER_SIZE: u64 = 0xe8;
 
 /// Message type constants from Discord's protocol.
 const MSG_TYPE_THREAD_STARTER: u8 = 21; // 0x15
@@ -65,6 +74,9 @@ const OFF_MSG_INTERACTION: usize = 0x238; // Option<Box<Interaction>>
 const OFF_MSG_INTERACTION_META: usize = 0x270; // Option<Box<InteractionMetadata>>
 const OFF_MSG_REFERENCE_TYPE: usize = 0x29b; // u8 (0 = Default/Reply, 1 = Forward)
 const OFF_MSG_KIND: usize = 0x29d; // u8
+const OFF_MSG_ID: usize = 0x1d8; // u64
+/// `Arc<Message>` inside the message row's `this` (see projection.rs).
+const OFF_ROW_MESSAGE: usize = 0x7c0;
 
 const OFF_ARC_USER_ID: usize = 0x50; // ArcInner<User> + 0x50 (User + 0x40)
 const OFF_INTERACTION_USER_ID: usize = 0x40;
@@ -126,6 +138,22 @@ struct Hooks {
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+/// The reply header builder's trampoline, and the return address of the
+/// message row's call to it. Read by `reply_quote_entry`'s assembly.
+static REPLY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static REPLY_RETURN: AtomicUsize = AtomicUsize::new(0);
+static REPLY_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
+
+type ReplyQuoteFn = unsafe extern "C" fn(
+    *mut u64,
+    *const u8,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+) -> *mut u64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Config {
@@ -197,6 +225,8 @@ pub(crate) struct Sites {
     pub(crate) should_notify: Site,
     pub(crate) should_sound: Site,
     pub(crate) user_serialize: Site,
+    pub(crate) reply_quote: Site,
+    pub(crate) reply_call: Site,
 }
 
 fn unique(candidates: impl IntoIterator<Item = usize>, what: &str) -> Site {
@@ -367,6 +397,147 @@ fn resolve_get_message(image: &Image, prepare_row: usize) -> Result<usize, Strin
         .find(|&t| fn_size(image, t).is_some_and(|sz| (200..800).contains(&sz)))
         .ok_or("MessageStore::get_message was not found in resolve_thread_starter")?;
     Ok(get_message)
+}
+
+/// `[rbp + disp]` with no index register.
+fn rbp_slot(ins: &Instruction, operand: u32) -> Option<i64> {
+    (ins.op_kind(operand) == OpKind::Memory
+        && ins.memory_base() == Register::RBP
+        && ins.memory_index() == Register::None)
+        .then(|| ins.memory_displacement64() as i64)
+}
+
+/// Checks that the `call` at `site` is the message row asking `quote` for a
+/// reply header, in the shape whose "no header" value this hook writes:
+///
+/// ```text
+///   cmp byte [rbp+kind], 0x13 ; jne none     (only replies get a header)
+///   lea rcx, [rbp+out] ... call quote
+///   lea rdi, [rbp+slot] ; lea rsi, [rbp+out] ; mov ecx, 0xe8 ; rep movsb
+/// none:
+///   or qword [rbp+slot], -1                  (the row's "no header")
+/// ```
+///
+/// So a first qword of -1 in `out` is what the row itself stores when a
+/// message has no reply header, and nothing else in `out` is read then.
+fn reply_call_at(image: &Image, site: usize, quote: usize) -> Option<()> {
+    let (start, _) = image.function(site)?;
+    let body = code::function(image, start)?;
+    let at = body.iter().position(|ins| ins.ip() as usize == site)?;
+    let call = &body[at];
+    if call.mnemonic() != Mnemonic::Call || call.near_branch_target() as usize != quote {
+        return None;
+    }
+    let out = body[at.saturating_sub(16)..at].iter().rev().find_map(|ins| {
+        (ins.mnemonic() == Mnemonic::Lea
+            && ins.op0_kind() == OpKind::Register
+            && ins.op0_register() == Register::RCX)
+            .then(|| rbp_slot(ins, 1))
+            .flatten()
+    })?;
+    // The reply-only branch and where it goes for other messages.
+    let window = &body[at.saturating_sub(24)..at];
+    let none = window.windows(2).find_map(|pair| {
+        let [cmp, jne] = pair else { return None };
+        (cmp.mnemonic() == Mnemonic::Cmp
+            && cmp.memory_size().size() == 1
+            && rbp_slot(cmp, 0).is_some()
+            && matches!(
+                cmp.op1_kind(),
+                OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+            )
+            && cmp.immediate(1) == u64::from(MSG_TYPE_REPLY)
+            && jne.mnemonic() == Mnemonic::Jne)
+            .then(|| jne.near_branch_target() as usize)
+    })?;
+    // The copy of the header into the row's slot.
+    let after = body.get(at + 1..at + 8)?;
+    let slot = after.iter().find_map(|ins| {
+        (ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == Register::RDI)
+            .then(|| rbp_slot(ins, 1))
+            .flatten()
+    })?;
+    let source = after.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Lea
+            && ins.op0_register() == Register::RSI
+            && rbp_slot(ins, 1) == Some(out)
+    });
+    let size = after.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Mov
+            && ins.op0_register() == Register::ECX
+            && ins.op1_kind() == OpKind::Immediate32
+            && ins.immediate(1) == REPLY_HEADER_SIZE
+    });
+    let copy = after
+        .iter()
+        .any(|ins| ins.mnemonic() == Mnemonic::Movsb && ins.has_rep_prefix());
+    // The branch for messages without a header marks the same slot empty.
+    let marks_none = body.iter().find(|ins| ins.ip() as usize == none).is_some_and(|ins| {
+        ins.mnemonic() == Mnemonic::Or
+            && ins.memory_size().size() == 8
+            && rbp_slot(ins, 0) == Some(slot)
+            && ins.immediate(1) == u64::MAX
+    });
+    (source && size && copy && marks_none).then_some(())
+}
+
+/// Checks that the reply header builder's sixth argument is the store that
+/// `is_message_blocked` and `is_message_ignored` take: the builder loads it
+/// from its frame and passes it on to the helper that calls those two.
+fn quote_takes_store(
+    image: &Image,
+    quote: usize,
+    is_msg_blocked: usize,
+    is_msg_ignored: usize,
+) -> Result<(), String> {
+    let body = code::function(image, quote).ok_or("reply header builder is unmapped")?;
+    // The frame: pushes, `sub rsp, size`, `lea rbp, [rsp + bias]`.
+    let (mut pushes, mut size, mut bias) = (0i64, None, None);
+    for ins in body.iter().take(16) {
+        match ins.mnemonic() {
+            Mnemonic::Push => pushes += 1,
+            Mnemonic::Sub
+                if ins.op0_register() == Register::RSP
+                    && matches!(ins.op1_kind(), OpKind::Immediate32to64 | OpKind::Immediate8to64) =>
+            {
+                size = Some(ins.immediate(1) as i64);
+            }
+            Mnemonic::Lea
+                if ins.op0_register() == Register::RBP && ins.memory_base() == Register::RSP =>
+            {
+                bias = Some(ins.memory_displacement64() as i64);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (size, bias) = size.zip(bias).ok_or("reply header builder frame changed")?;
+    // The sixth argument sits above the return address and the four
+    // register arguments' home slots and the fifth argument.
+    let sixth = 0x30 + 8 * pushes + size - bias;
+    let holders: Vec<Register> = body
+        .iter()
+        .filter(|ins| {
+            ins.mnemonic() == Mnemonic::Mov
+                && ins.op0_kind() == OpKind::Register
+                && rbp_slot(ins, 1) == Some(sixth)
+        })
+        .map(Instruction::op0_register)
+        .collect();
+    let relation = body.iter().enumerate().any(|(i, ins)| {
+        ins.mnemonic() == Mnemonic::Call
+            && body[i.saturating_sub(4)..i].iter().any(|arg| {
+                arg.mnemonic() == Mnemonic::Mov
+                    && arg.op0_register() == Register::RCX
+                    && arg.op1_kind() == OpKind::Register
+                    && holders.contains(&arg.op1_register())
+            })
+            && code::call_targets(image, ins.near_branch_target() as usize)
+                .is_some_and(|targets| targets.starts_with(&[is_msg_blocked, is_msg_ignored]))
+    });
+    relation
+        .then_some(())
+        .ok_or_else(|| "reply header builder no longer takes the store".into())
 }
 
 pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
@@ -619,7 +790,31 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         }
     };
 
+    let not_loaded_quotes: HashSet<usize> = anchors
+        .functions_loading(REPLY_NOT_LOADED_ANCHOR)
+        .into_iter()
+        .collect();
+    let reply_quote = unique(
+        anchors
+            .functions_loading(REPLY_BLOCKED_ANCHOR)
+            .into_iter()
+            .filter(|f| not_loaded_quotes.contains(f)),
+        "reply header builder",
+    );
+    let reply_call = reply_quote.clone().and_then(|quote| {
+        unique(
+            image
+                .call_references(&[quote])
+                .into_iter()
+                .map(|(_, site)| site)
+                .filter(|&site| reply_call_at(image, site, quote).is_some()),
+            "message row's reply header call",
+        )
+    });
+
     Sites {
+        reply_quote,
+        reply_call,
         spam_redaction: spam_pair,
         build_timeline,
         as_slices,
@@ -650,6 +845,37 @@ pub(crate) struct Plan {
     should_notify: usize,
     should_sound: usize,
     arc_user_bot_offset: usize,
+    /// The reply header builder and the return address of the one call that
+    /// draws a chat message's header, or why they cannot be hooked. Message
+    /// filtering works without them.
+    reply: Result<(usize, usize), String>,
+}
+
+impl Plan {
+    /// Whether the reply header hook was refused although both its sites
+    /// were found: the cached sites no longer match this build.
+    pub(crate) fn reply_changed(&self, sites: [&Site; 2]) -> bool {
+        self.reply.is_err() && sites.iter().all(|site| site.is_ok())
+    }
+}
+
+fn plan_reply(
+    image: &Image,
+    quote: &Site,
+    call: &Site,
+    is_msg_blocked: usize,
+    is_msg_ignored: usize,
+) -> Result<(usize, usize), String> {
+    let (quote, call) = (quote.clone()?, call.clone()?);
+    if code::loads_text(image, quote, REPLY_BLOCKED_ANCHOR).is_none()
+        || code::loads_text(image, quote, REPLY_NOT_LOADED_ANCHOR).is_none()
+    {
+        return Err("reply header builder changed".into());
+    }
+    reply_call_at(image, call, quote).ok_or("message row's reply header call changed")?;
+    quote_takes_store(image, quote, is_msg_blocked, is_msg_ignored)?;
+    // `call rel32` is five bytes.
+    Ok((quote, call + 5))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -668,6 +894,8 @@ pub(crate) fn plan(
     should_notify: &Site,
     should_sound: &Site,
     user_serialize: &Site,
+    reply_quote: &Site,
+    reply_call: &Site,
 ) -> Result<Plan, String> {
     let spam_redaction = spam_redaction.clone()?;
     let build_timeline = build_timeline.clone()?;
@@ -787,6 +1015,7 @@ pub(crate) fn plan(
         should_notify,
         should_sound,
         arc_user_bot_offset,
+        reply: plan_reply(image, reply_quote, reply_call, is_msg_blocked, is_msg_ignored),
     })
 }
 
@@ -862,7 +1091,24 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     };
     HOOKS
         .set(hooks)
-        .map_err(|_| "blocked messages hooks installed twice".to_owned())
+        .map_err(|_| "blocked messages hooks installed twice".to_owned())?;
+    let reply = plan.reply.and_then(|(quote, call_return)| {
+        // SAFETY: as above; `plan_reply` checked the builder's entry and the
+        // one call whose return address routes to the detour.
+        let original = unsafe {
+            protoncord_hook::hook(image, quote, reply_quote_entry as *const () as usize)?
+        };
+        REPLY_ORIGINAL.store(original, Ordering::Release);
+        REPLY_RETURN.store(call_return, Ordering::Release);
+        Ok(())
+    });
+    let _ = REPLY_STATUS.set(reply);
+    Ok(())
+}
+
+/// Whether replies to hidden messages are drawn without their header, or why not.
+pub(crate) fn reply_status() -> Option<&'static Result<(), String>> {
+    REPLY_STATUS.get()
 }
 
 /// Replaces `owner`'s blocked-message filter configuration.
@@ -1362,9 +1608,169 @@ unsafe extern "C" fn should_sound_detour(
     unsafe { original(store, msg, flag, channel_id) }
 }
 
+/// The reply header builder's entry. Phoenix calls it from several places;
+/// only the message row's call, recognised by its return address, goes to
+/// the detour. Every other call continues straight into the original, so
+/// reply previews elsewhere are untouched. `rax` holds no argument on entry
+/// to a Win64 function, so it is free to use here.
+#[unsafe(naked)]
+unsafe extern "C" fn reply_quote_entry() {
+    std::arch::naked_asm!(
+        "mov rax, qword ptr [rsp]",
+        "cmp rax, qword ptr [rip + {ret}]",
+        "jne 2f",
+        "jmp {detour}",
+        "2:",
+        "jmp qword ptr [rip + {orig}]",
+        ret = sym REPLY_RETURN,
+        orig = sym REPLY_ORIGINAL,
+        detour = sym reply_quote_detour,
+    )
+}
+
+/// Draws a reply as an ordinary message when the message it answers is one
+/// the filter hides, by giving the row the value it uses for "no header".
+/// Without this, the reply shows a "Blocked message" header pointing at a
+/// message that is not there.
+unsafe extern "C" fn reply_quote_detour(
+    out: *mut u64,
+    msg: *const u8,
+    c: *const c_void,
+    d: *const c_void,
+    e: *const c_void,
+    store: *const c_void,
+    g: *const c_void,
+) -> *mut u64 {
+    if !out.is_null()
+        && !msg.is_null()
+        && !store.is_null()
+        && let Some(cfg) = active_config()
+        && let Some(hooks) = HOOKS.get()
+    {
+        let hidden = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            resolve_referenced_message(hooks, store, msg)
+                .is_some_and(|target| !evaluate_message(hooks, store, &cfg, target).0)
+        }))
+        .unwrap_or(false);
+        if hidden {
+            // SAFETY: `out` is the row's header slot; -1 there is the row's
+            // own "no header" value (checked by `reply_call_at`).
+            unsafe { out.write(u64::MAX) };
+            return out;
+        }
+    }
+    // SAFETY: set before the entry hook could route here.
+    let original = unsafe {
+        std::mem::transmute::<usize, ReplyQuoteFn>(REPLY_ORIGINAL.load(Ordering::Acquire))
+    };
+    unsafe { original(out, msg, c, d, e, store, g) }
+}
+
+/// Message IDs of reply rows, with the filter configuration they were last
+/// drawn under.
+static REPLY_ROWS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Whether the message row `this` must be drawn again although its message
+/// is unchanged: it is a reply, and the filter changed since it was drawn,
+/// so its header may appear or go. Phoenix otherwise keeps a row's last
+/// drawing while the message stays the same.
+pub(crate) fn should_force_row(this: *const c_void) -> bool {
+    let epoch = CONFIG_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 || this.is_null() || REPLY_STATUS.get().is_none_or(Result::is_err) {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: the checked row builder reads this Arc<Message> from `this`.
+        let arc = unsafe { this.cast::<u8>().add(OFF_ROW_MESSAGE).cast::<*const u8>().read() };
+        if arc.is_null() {
+            return false;
+        }
+        let msg = unsafe { arc.add(ARC_INNER_HEADER) };
+        if unsafe { msg.add(OFF_MSG_KIND).read() } != MSG_TYPE_REPLY {
+            return false;
+        }
+        let id = unsafe { msg.add(OFF_MSG_ID).cast::<u64>().read() };
+        let mut rows = REPLY_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+        if rows.len() > 4096 {
+            rows.clear();
+        }
+        rows.insert(id, epoch) != Some(epoch)
+    })
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the locators and plan on the installed Phoenix, mapped without
+    /// running any of its code. Skipped where Phoenix is not installed.
+    #[test]
+    fn plans_the_reply_header_hook_on_installed_phoenix() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{
+            DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW,
+        };
+        let path = std::env::var_os("PROTONCORD_PHOENIX")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|local| {
+                    std::path::PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe")
+                })
+            });
+        let Some(path) = path.filter(|path| path.is_file()) else {
+            eprintln!("Phoenix is not installed; skipping");
+            return;
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: maps and relocates the image without running its code.
+        let base = unsafe {
+            LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES)
+        };
+        assert!(!base.is_null());
+        // SAFETY: the module stays mapped for the rest of the test process.
+        let image = unsafe { Image::at(base as usize) }.unwrap();
+        let anchors = settings::Anchors::new(&image, crate::startup::UiFeatures::default());
+        let _calls = image.index_calls();
+        let sites = find(&anchors);
+        let rva = |site: &Site| site.clone().map(|address| address - image.base());
+        eprintln!(
+            "reply header builder {:x?}, row call {:x?}",
+            rva(&sites.reply_quote),
+            rva(&sites.reply_call)
+        );
+        let plan = plan(
+            &image,
+            &sites.spam_redaction,
+            &sites.build_timeline,
+            &sites.as_slices,
+            &sites.timeline_tick,
+            &sites.prepare_row,
+            &sites.rel_type,
+            &sites.is_ignored,
+            &sites.update_read_state,
+            &sites.update_last_msg,
+            &sites.update_dm_unread,
+            &sites.should_notify,
+            &sites.should_sound,
+            &sites.user_serialize,
+            &sites.reply_quote,
+            &sites.reply_call,
+        )
+        .unwrap();
+        let (quote, call_return) = plan.reply.clone().unwrap();
+        assert_eq!(Ok(quote), sites.reply_quote);
+        assert_eq!(Ok(call_return - 5), sites.reply_call);
+        // The other caller of the builder is not the row's header call.
+        let others: Vec<usize> = image
+            .call_references(&[quote])
+            .into_iter()
+            .map(|(_, site)| site)
+            .filter(|&site| site + 5 != call_return)
+            .collect();
+        assert!(!others.is_empty(), "the builder has a second caller to leave alone");
+        assert!(others.iter().all(|&site| reply_call_at(&image, site, quote).is_none()));
+    }
 
     fn default_cfg() -> Config {
         Config::from_flags(

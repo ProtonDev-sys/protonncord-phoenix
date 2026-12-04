@@ -32,7 +32,7 @@ pub const ACCOUNT: [&str; 2] = ["identity", "conversations"];
 /// under `api`.
 pub const API: [&str; 1] = ["quests"];
 /// What a plugin may change of Discord itself, each named under `discord`.
-pub const DISCORD: [&str; 3] = ["interface", "notifications", "connections"];
+pub const DISCORD: [&str; 4] = ["interface", "notifications", "connections", "requests"];
 /// What a plugin may do with the desktop, each named under `desktop`.
 /// `edit` opens only the plugin's own files and is not the user's to decide.
 pub const DESKTOP: [&str; 5] = ["clipboard", "edit", "dialogs", "save", "protected"];
@@ -336,7 +336,7 @@ const fn kind(key: &'static str, group: &'static str, title: &'static str, detai
 /// Every permission there is, in the order they are shown. What is not
 /// here every plugin may do: keep settings and data of its own, run in the
 /// background, colour the window's border, open its own files in Notepad.
-pub const KINDS: [Kind; 22] = [
+pub const KINDS: [Kind; 23] = [
     kind("messages:read", "Messages", "Read messages", "Read messages in the conversations you open"),
     kind("messages:read_selected", "Messages", "Read picked messages", "Read a message when you use it on one"),
     kind("messages:send", "Messages", "Send messages", "Send messages as you"),
@@ -350,6 +350,7 @@ pub const KINDS: [Kind; 22] = [
     kind("discord:interface", "Discord", "Interface", "Add to Discord's interface"),
     kind("discord:notifications", "Discord", "Notifications", "Show notifications and play sounds"),
     kind("discord:connections", "Discord", "Connections", "Change how linked accounts work"),
+    kind("discord:requests", "Discord", "Requests", "Change or stop what Discord sends to its servers"),
     kind("net", "Network", "Internet", "Connect to these sites"),
     kind("desktop:clipboard", "This PC", "Clipboard", "Read the clipboard when you click its buttons"),
     kind("desktop:dialogs", "This PC", "Windows", "Show its own windows"),

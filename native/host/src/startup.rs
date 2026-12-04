@@ -173,6 +173,7 @@ struct Plans {
     translation: Option<Result<translation::Plan, String>>,
     spotify: Result<spotify::Plan, String>,
     blocked_messages: Result<blocked_messages::Plan, String>,
+    tweaks: Vec<Result<Vec<usize>, String>>,
 }
 
 impl Plans {
@@ -268,7 +269,10 @@ impl Plans {
                 &sites.blocked_should_notify,
                 &sites.blocked_should_sound,
                 &sites.blocked_user_serialize,
+                &sites.blocked_reply_quote,
+                &sites.blocked_reply_call,
             ),
+            tweaks: crate::tweaks::plan(image, &sites.tweaks),
         }
     }
 }
@@ -309,6 +313,7 @@ fn stale(sites: &Sites, plans: &Plans) -> bool {
             && found(&sites.send_executor))
         || (matches!(&plans.send, Ok(plan) if plan.serializer_failed()) && found(&sites.send_serializer))
         || (plans.settings.is_err() && settings_sites.into_iter().all(found))
+        || matches!(&plans.settings, Ok(plan) if plan.overlay_changed(sites))
         || (plans.palette.as_ref().is_some_and(Result::is_err)
             && theme_sites.into_iter().all(found))
         || (plans.composer.as_ref().is_some_and(Result::is_err)
@@ -357,6 +362,9 @@ fn stale(sites: &Sites, plans: &Plans) -> bool {
             ]
             .into_iter()
             .all(found))
+        || matches!(&plans.blocked_messages, Ok(plan)
+            if plan.reply_changed([&sites.blocked_reply_quote, &sites.blocked_reply_call]))
+        || crate::tweaks::stale(&sites.tweaks, &plans.tweaks)
 }
 
 fn install_ui<T, U>(
@@ -443,6 +451,8 @@ fn run() -> Result<Report, String> {
         .and_then(|plan| unsafe { blocked_messages::install(&image, plan) });
     // SAFETY: as above.
     let backdrop = unsafe { crate::backdrop::install(&image) };
+    // SAFETY: as above.
+    unsafe { crate::tweaks::install(&image, plans.tweaks) };
     Ok(Report {
         elapsed: start.elapsed(),
         cached: from_cache,
@@ -472,6 +482,52 @@ pub(crate) fn flush_cache() {
     if let Some((path, text)) = pending {
         sites::write(&path, &text);
     }
+}
+
+/// What startup did, for the Developer page.
+pub(crate) struct Hooks {
+    /// How long preparing Phoenix took, on its main thread.
+    pub(crate) elapsed: Duration,
+    /// Whether the sites were read from the cache rather than searched for.
+    pub(crate) cached: bool,
+    /// Each thing ProtonnCord changes in Phoenix, by name: installed, or
+    /// why not. `None` for one that was not asked for at startup.
+    pub(crate) hooks: Vec<(&'static str, Option<Result<(), String>>)>,
+}
+
+/// What became of everything ProtonnCord looks for in this Phoenix.
+pub(crate) fn hooks() -> Result<Hooks, String> {
+    let report = match REPORT.get() {
+        Some(Ok(report)) => report,
+        Some(Err(error)) => return Err(error.clone()),
+        None => return Err("startup preparation did not run".to_owned()),
+    };
+    let always = |result: &Result<(), String>| Some(result.clone());
+    let viewer = projection::viewer_status().and_then(Result::err);
+    Ok(Hooks {
+        elapsed: report.elapsed,
+        cached: report.cached,
+        hooks: vec![
+            ("Account access gate", always(&report.gate)),
+            ("Settings pages", always(&report.settings)),
+            ("Settings redraw", always(&report.redraw)),
+            ("Message sending", always(&report.send)),
+            ("Theme colours", report.palette.clone().map(|tokens| tokens.map(drop))),
+            ("Theme backgrounds", always(&report.backdrop)),
+            ("Composer button", report.composer.clone()),
+            ("Message decryption", report.reveal.clone()),
+            ("Attachments and embeds", report.projection.clone()),
+            ("Media viewer", report.projection.as_ref().map(|_| viewer.map_or(Ok(()), Err))),
+            ("Message editor", report.editing.clone()),
+            ("Translation", report.translation.clone()),
+            ("Quests", always(&report.quests)),
+            ("Spotify", always(&report.spotify)),
+            ("Blocked messages", always(&report.blocked_messages)),
+        ]
+        .into_iter()
+        .chain(crate::tweaks::report())
+        .collect(),
+    })
 }
 
 pub(crate) fn log(logger: &Logger) {
@@ -506,7 +562,7 @@ pub(crate) fn log(logger: &Logger) {
         Ok(()) => logger.line(
             "settings",
             "INFO",
-            "native ProtonnCord settings page installed with Plugins and Themes sidebar group",
+            "native ProtonnCord settings page installed with Plugins, Themes and Developer sidebar group",
         ),
         Err(error) => logger.line("settings", "ERROR", error),
     }
@@ -565,6 +621,13 @@ pub(crate) fn log(logger: &Logger) {
         ),
         None => {}
     }
+    if let Some(Err(error)) = blocked_messages::reply_status() {
+        logger.line(
+            "blocked-messages",
+            "WARN",
+            &format!("replies to hidden messages keep their header: {error}"),
+        );
+    }
     if let Some(Err(error)) = projection::viewer_status() {
         logger.line(
             "projection",
@@ -604,6 +667,13 @@ pub(crate) fn log(logger: &Logger) {
         match site_status(site) {
             Ok(()) => logger.line(name, "INFO", "native hook installed"),
             Err(error) => logger.line(name, "WARN", &error),
+        }
+    }
+    for (title, status) in crate::tweaks::report() {
+        match status {
+            Some(Ok(())) => logger.line("tweaks", "INFO", &format!("{title}: installed")),
+            Some(Err(error)) => logger.line("tweaks", "WARN", &format!("{title}: {error}")),
+            None => logger.line("tweaks", "WARN", &format!("{title}: not prepared")),
         }
     }
 }
