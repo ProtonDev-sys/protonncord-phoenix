@@ -40,6 +40,7 @@ use windows::{
                 SWP_NOACTIVATE,
                 SWP_NOMOVE,
                 SWP_NOSIZE,
+                SWP_NOZORDER,
                 SW_SHOWNOACTIVATE,
                 SetWindowPos,
                 ShowWindow,
@@ -409,5 +410,13 @@ pub fn press_up(window: HWND) {
     unsafe {
         let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(VK_UP), down);
         let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_UP), up);
+    }
+}
+
+/// Resizes the window, in place and without activating it.
+pub fn resize(window: HWND, width: i32, height: i32) {
+    // SAFETY: plain window management call on a live window.
+    unsafe {
+        let _ = SetWindowPos(window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
     }
 }

@@ -7,7 +7,10 @@
 //! window in between, an animated GIF must change colour by itself, and an
 //! image must show although it is ready only after Phoenix has drawn. A
 //! theme that leaves `surfaces` at its default must show the image evenly
-//! through the whole interface, a quarter strong.
+//! through the whole interface, a quarter strong. In a window wide enough
+//! for the Friends page's Active Now cards, a theme with see-through
+//! surfaces must leave cards over the panels solid, before and after the
+//! pointer crosses them, not stacked over the panels' own see-through fill.
 
 use crate::{
     files::{self, Result},
@@ -29,6 +32,7 @@ pub fn run() -> Result {
     let image = bmp(64, 36, [0xff, 0x00, 0xff]);
     theme(&themes, "still", "magenta.bmp", &image, CLEAR_SURFACES)?;
     theme(&themes, "tinted", "magenta.bmp", &image, "")?;
+    theme(&themes, "veiled", "magenta.bmp", &image, VEILED_SURFACES)?;
     // Magenta for 0.3 s, then cyan for 0.3 s.
     let pulse = gif([[0xff, 0x00, 0xff], [0x00, 0xff, 0xff]], 30, 1);
     theme(&themes, "animated", "pulse.gif", &pulse, CLEAR_SURFACES)?;
@@ -110,6 +114,13 @@ pub fn run() -> Result {
     })?;
     activate(&themes, Some("tinted"))?;
     tinted(window, &plain, &read, &captures)?;
+    activate(&themes, None)?;
+    screen::resize(window, 1920, 1080);
+    wait("wide-off", "Phoenix shows its own window at 1920x1080", &|magenta, cyan| magenta < 0.01 && cyan < 0.01)?;
+    rest(window);
+    let plain = read("wide-plain")?;
+    activate(&themes, Some("veiled"))?;
+    cards(window, &plain, &read, &captures)?;
     drop(phoenix);
     Ok(())
 }
@@ -252,15 +263,69 @@ fn tinted(window: HWND, plain: &Capture, read: &dyn Fn(&str) -> Result<Capture>,
     }
 }
 
+/// With `surfaces` at a third or so, a card over the panels (the Friends
+/// page's Active Now cards, which a wide window shows) stays solid, and
+/// every surface is either that or as see-through as the panels: nothing
+/// is in between, as a card stacked over a see-through panel would be. The
+/// pointer crossing the cards and the friends changes nothing of that.
+fn cards(window: HWND, plain: &Capture, read: &dyn Fn(&str) -> Result<Capture>, captures: &Path) -> Result {
+    /// The share of the surfaces that may be in between: a tint of its own
+    /// over the panels (the search field, the selected row), what changed
+    /// between the captures. Cards stacked over the panels make a fifth.
+    const LIMIT: f32 = 0.1;
+    let check = |name: &str| -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            rest(window);
+            let capture = read(name)?;
+            let shares = surfaces(plain, &capture, VEILED);
+            let between = 1.0 - shares[0] - shares[1];
+            let report = format!(
+                "{:.0}% of the surfaces as see-through as the panels, {:.0}% solid, {:.1}% in between",
+                shares[0] * 100.0,
+                shares[1] * 100.0,
+                between * 100.0
+            );
+            if shares[0] >= 0.5 && between <= LIMIT {
+                return Ok(report);
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "surfaces over the panels were not solid: {report}. Captures: {} and {}",
+                    captures.join("wide-plain.bmp").display(),
+                    captures.join(format!("{name}.bmp")).display(),
+                ));
+            }
+        }
+    };
+    let report = check("cards")?;
+    println!("Cards over see-through panels stay solid ({report}).");
+    for y in (plain.height / 8..plain.height * 15 / 16).step_by(30) {
+        for x in (plain.width / 4..plain.width * 19 / 20).step_by(160) {
+            screen::hover(window, x, y);
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    let report = check("cards-hovered")?;
+    println!("Hovering the friends and the cards keeps them so ({report}).");
+    Ok(())
+}
+
 /// Of `plain`'s flat pixels (a surface, not text or the edge of anything),
 /// the share that in `veiled` are three parts that colour and one part
 /// magenta.
 fn veiled(plain: &Capture, veiled: &Capture) -> f32 {
+    surfaces(plain, veiled, 0.75)[0]
+}
+
+/// Of `plain`'s flat pixels, the shares that in `veiled` are `opacity` of
+/// that colour over magenta, and that are that colour alone.
+fn surfaces(plain: &Capture, veiled: &Capture, opacity: f32) -> [f32; 2] {
     if (plain.width, plain.height) != (veiled.width, veiled.height) {
-        return 0.0;
+        return [0.0; 2];
     }
     let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|channel| a[channel].abs_diff(b[channel]) <= 2);
-    let (mut flat, mut hits) = (0usize, 0usize);
+    let (mut flat, mut hits, mut solid) = (0usize, 0usize, 0usize);
     for y in 0..plain.height - 1 {
         for x in 0..plain.width - 1 {
             let own = plain.pixel(x, y);
@@ -272,12 +337,13 @@ fn veiled(plain: &Capture, veiled: &Capture) -> f32 {
             let seen = veiled.pixel(x, y);
             let even = (0..3).all(|channel| {
                 let image = if channel == 1 { 0.0 } else { 255.0 };
-                (f32::from(own[channel]) * 0.75 + image * 0.25 - f32::from(seen[channel])).abs() <= 12.0
+                (f32::from(own[channel]) * opacity + image * (1.0 - opacity) - f32::from(seen[channel])).abs() <= 12.0
             });
             hits += usize::from(even);
+            solid += usize::from(!even && near(own, seen));
         }
     }
-    hits as f32 / flat.max(1) as f32
+    [hits, solid].map(|count| count as f32 / flat.max(1) as f32)
 }
 
 /// The share of an area's pixels that differ visibly between two captures.
@@ -330,6 +396,10 @@ fn share(capture: &Capture, test: fn([u8; 3]) -> bool) -> f32 {
     }
     hits as f32 / total.max(1) as f32
 }
+
+/// How opaque the surfaces of the theme for the cards check stay.
+const VEILED: f32 = 0.35;
+const VEILED_SURFACES: &str = r#", "surfaces": 0.35"#;
 
 /// Makes every main surface clear, whatever the base theme.
 const CLEAR_SURFACES: &str = r#", "surfaces": 0"#;
