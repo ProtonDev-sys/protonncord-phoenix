@@ -81,30 +81,30 @@ Needs: picker and composer sites
 | Plugin | What it does | Status |
 |---|---|---|
 | FavEmojiFirst | Favourite emojis first in autocomplete | planned |
-| DragFavoriteEmotes | Adds the ability to change the order of your favourite emotes | planned |
+| DragFavoriteEmotes | Reorder your favourite emojis by dragging | planned |
 | NoServerEmojis | Leave server emojis out of emoji autocomplete | planned |
 | WhitelistedEmojis | Only show emojis you allowed in the picker | planned |
-| CopyEmojiMarkdown | Copy the raw unicode character instead of :name: for default emojis (👽) | planned |
+| CopyEmojiMarkdown | Copy an emoji's markdown from its menu | planned |
 | ExpressionCloner | Copy emojis and stickers to your own server | planned |
 | GuildPickerDumper | Download a server's emojis | planned |
 | MoreStickers | Sticker packs from LINE and elsewhere | planned |
-| StickerPaste | Makes picking a sticker in the sticker picker insert it into the chatbox instead of instantly sending | planned |
-| SekaiStickers | Auto close modal when done | planned |
-| GreetStickerPicker | Choose the greet mode | planned |
+| StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned |
+| SekaiStickers | Make Project Sekai stickers with your own text | planned |
+| GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned |
 | StickerBlocker | Hide chosen stickers | planned |
-| GifPaste | Makes picking a gif in the gif picker insert a link into the chatbox instead of instantly sending it | planned |
-| BetterGifPicker | Makes the gif picker open the favourite category by default | planned |
-| BetterGifAltText | Change GIF alt text from simply being 'GIF' to containing the gif tags / filename | planned |
+| GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned |
+| BetterGifPicker | Open the GIF picker on your favourites | planned |
+| BetterGifAltText | GIF alt text from its tags or file name | planned |
 | TenorGifSearch | Restore Tenor GIF search | planned |
 | FavGifSearch | Search your favourite GIFs | planned |
 | GifCollections | Allows you to create collections of gifs | planned |
-| SaveFavoriteGIFs | Show 'Save Favorite GIFs' button in Protonn Cord Toolbox (Requires Reload) | planned |
-| GifMaker | Maximum auto-fit width | planned |
+| SaveFavoriteGIFs | Save all your favourite GIFs to a folder | planned |
+| GifMaker | Turn an image or video into a GIF | planned |
 | FavouriteAnything | Favourite any image, video or file | planned |
-| MoreQuickReactions | Number of reactions (0-42) | planned |
+| MoreQuickReactions | More emojis in the quick reaction bar | planned |
 | BetterPlusReacts | `+:emoji:` reacts | planned |
-| SuperReactionTweaks | Reaction picker will default to Super Reactions | planned |
-| Husk | Attempt to find emoji of same name in server before using ID in settings (useful if no nitro) | planned |
+| SuperReactionTweaks | Super reactions by default, and no limit on how many play | planned |
+| Husk | React with the husk emoji from the message menu | planned |
 
 ## Messages in chat
 
@@ -227,14 +227,14 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | ShowHiddenThings | Displays various hidden & moderator-only things regardless of permissions | planned |
 | ShowResourceChannels | Shows the channels hidden behind the server resources in the channel list | planned |
 | PermissionsViewer | See which roles grant someone each permission | planned |
-| AdvancedPermissions | What to do with Discord's simplified permissions card | planned |
-| PermissionFreeWill | Bypass the permission lockout prevention ("Pretty sure you don\ | planned |
-| BetterRoleContext | File format to use when viewing role icons | planned |
+| AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned |
+| PermissionFreeWill | Change permissions that lock you out, without the warning | planned |
+| BetterRoleContext | Copy a role's colour, icon or ID from its menu | planned |
 | ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned |
-| InRole | Know who is in a role with the role context menu or /inrole command (read plugin info!) | planned |
-| AlwaysExpandRoles | Hide Arrow | planned |
-| NoRoleHeaders | We are all equal!! Removes the role headers in the member list | planned |
-| ServerInfo | Username or if applicable Display Name | planned |
+| InRole | See who has a role from its menu | planned |
+| AlwaysExpandRoles | Show all of someone's roles in their profile | planned |
+| NoRoleHeaders | Member list without role headings | planned |
+| ServerInfo | A server's details from its menu | planned |
 | MemberCount | Show member count on the server tooltip | planned |
 | BetterFolders | Display servers from folder on dedicated sidebar | planned |
 | PlainFolderIcon | Dont show the small guild icons in folders | planned |
@@ -243,8 +243,8 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | HideServers | Allows you to hide servers from the guild list and quick switcher by right clicking them | planned |
 | ServerReview | Review unused servers, keep favourites, and group servers you use for emojis, stickers, or sounds | planned |
 | ServerSearch | Navigate your servers better with a quick search button | planned |
-| ServerListIndicators | Mode | planned |
-| PinDMs | Which order should pinned DMs be displayed in? | planned |
+| ServerListIndicators | Online friends and server counts above the server list | planned |
+| PinDMs | Pin DMs to the top of the list, in categories | planned |
 | ChannelTabs | Group your commonly visited channels in tabs, like a browser | planned |
 | SidebarChat | Open a second conversation beside the current one | planned |
 | CollapsibleUi | Native collapsible channel, member, chat button, and user area surfaces | planned |
@@ -254,12 +254,12 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | CopyChannelMention | Adds a context menu item to copy a channel or thread mention | planned |
 | CopyRoleMention | Adds context menu items to copy role mentions | planned |
 | FastDeleteChannels | Delete channels and categories without confirming | planned |
-| NewGuildSettings | Mute Guild automatically | planned |
-| OverrideForumDefaults | Which layout to use as default | planned |
-| InviteDefaults | Invite Duration | planned |
+| NewGuildSettings | Settings applied to servers you join: mute, hide events and more | planned |
+| OverrideForumDefaults | Your own default layout and sort for forums | planned |
+| InviteDefaults | Your own defaults for new invites | planned |
 | PauseInvitesForever | Brings back the option to pause invites indefinitely that Discord removed | planned |
 | BetterInvites | See invites expiration date, view inviter profile and preview servers before joining by clicking the name | planned |
-| BetterBanReasons | Your custom reasons | planned |
+| BetterBanReasons | Your own ban reasons to pick from | planned |
 | ShowTimeoutDuration | Show how long a timeout lasts | planned |
 | KeepCurrentChannel | Attempt to navigate to the channel you were in before switching accounts or loading Discord | planned |
 | FrequentQuickSwitcher | Rewrites and filters the quick switcher results to be your most frequent channels | planned |
@@ -277,16 +277,16 @@ Needs: `protoncord.users` and `protoncord.profiles`
 | Plugin | What it does | Status |
 |---|---|---|
 | PlatformIndicators | Show indicators in the member list | planned |
-| ShowConnections | Icon size (px) | planned |
+| ShowConnections | Show someone's connected accounts in their profile | planned |
 | UserVoiceShow | Show a user's Voice Channel indicator in their profile next to the name | planned |
 | BetterActivities | Shows activity icons in the member list and allows showing all activities | planned |
-| IgnoreActivities | Change the mode of the filter list | planned |
+| IgnoreActivities | Hide chosen games and activities from your status | planned |
 | ShowSongName | Shows song name instead of artist for Spotify activity | planned |
 | ViewIcons | Open avatars, banners and icons full size | planned |
-| UnlockedAvatarZoom | Zoom multiplier | planned |
+| UnlockedAvatarZoom | Zoom avatars further | planned |
 | AlwaysExpandProfiles | Always expands profile popouts to the full modal | planned |
-| BannersEverywhere | Animate banners | planned |
-| FakeProfileThemes | Default color source if both are present | planned |
+| BannersEverywhere | Profile banners in the member list | planned |
+| FakeProfileThemes | Profile theme colours without Nitro, hidden in your bio | planned |
 | NoProfileThemes | Completely removes Nitro profile themes from everyone but yourself | planned |
 | CopyUserURLs | Adds a 'Copy User URL' option to the user context menu | planned |
 | CopyUserMention | Adds a button to copy user's mention on the user context menu, works best with ValidUser | planned |
@@ -301,13 +301,13 @@ Needs: `protoncord.users` and `protoncord.profiles`
 | BetterBlockedUsers | Allows you to search in blocked users list and makes names selectable in settings | planned |
 | VoiceStats | Shows how long you've spent in voice with each user in their profile | planned |
 | CustomStatusTimeouts | More choices for when a custom status clears | planned |
-| StatusPresets | Status Presets | planned |
-| ProfileSets | Avatar size in preset list | planned |
+| StatusPresets | Save custom statuses and switch between them | planned |
+| ProfileSets | Save sets of avatar, banner and bio and switch between them | planned |
 | SongSpotlight | Show off songs on your profile | planned |
 | GithubRepos | Show repository stars | planned |
-| Decor | These last five use community servers | planned |
-| USRBG | Banner to use if both Nitro and USRBG banners are present | planned |
-| UserPFP | Override server avatars with custom avatars or the default user avatar if no custom avatar is set | planned |
+| Decor | Avatar decorations from the Decor community | planned |
+| USRBG | Profile banners from the USRBG community | planned |
+| UserPFP | Animated avatars from the UserPFP community | planned |
 | GlobalBadges | Adds global badges from other client mods | planned |
 | ReviewDB | Review other users (Adds a new settings to profiles) | planned |
 
@@ -317,14 +317,14 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 
 | Plugin | What it does | Status |
 |---|---|---|
-| VolumeBooster | Volume Multiplier | planned |
-| VcNarrator | Folds in the custom and TikTok voices | planned |
-| CallTimer | Compact or human readable format: | planned |
+| VolumeBooster | Turn users up past 200% | planned |
+| VcNarrator | Read out who joins, leaves, mutes and deafens in your voice channel | planned |
+| CallTimer | How long you have been in a call | planned |
 | FollowVoiceUser | Only follow the user when you are in a voice channel | planned |
 | VoiceChannelLog | Logs voice channel activity, retaining the latest 1,000 events in each of the 100 most recently active channels | planned |
 | VoiceButtons | Quickly DM, mute, or deafen any user right from the voice-call panel | planned |
 | VoiceChatUtils | Mute, move or disconnect everyone at once | planned |
-| VoiceRejoin | Set Delay before rejoining voice channel | planned |
+| VoiceRejoin | Rejoin voice after a disconnect | planned |
 | WaitForSlot | Join the channel immediately instead of showing a notice | planned |
 | VcDoubleClick | Join voice channels with a double click | planned |
 | DisableCallIdle | Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel | planned |
@@ -344,11 +344,11 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 | MicLoopbackTester | Adds mic loopback test icon to the user panel | planned |
 | RandomVoice | Join a random voice channel | planned |
 | StreamerModeOnStream | Streamer mode while you stream | planned |
-| AutoDndWhilePlaying | Status to set while playing a game | planned |
-| StatusWhileActive | Status to set while in a voice channel | planned |
-| CustomIdle | Minutes before Discord goes idle (0 to disable auto-idle) | planned |
-| ExitSounds | Select the server containing the sound | planned |
-| CustomSounds | Override for ${type.name} | planned |
+| AutoDndWhilePlaying | Do Not Disturb while you play a game | planned |
+| StatusWhileActive | Change your status while you are in voice | planned |
+| CustomIdle | Choose when Discord marks you idle, or never | planned |
+| ExitSounds | Play a soundboard sound when you leave voice | planned |
+| CustomSounds | Replace Discord's sounds with your own | planned |
 | ScreenRecorder | Adds an option to record your screen and upload the recording to the channel | planned |
 
 ## Media
@@ -357,27 +357,27 @@ Needs: media viewers and audio from `media`, plus `messaging` downloads
 
 | Plugin | What it does | Status |
 |---|---|---|
-| VoiceMessages | Record and send | planned |
-| VoiceDownload | Adds a download to voice messages. (Opens a new browser tab) | planned |
+| VoiceMessages | Record and send voice messages | planned |
+| VoiceDownload | Download voice messages | planned |
 | VoiceMessageTranscriber | Automatically transcribe voice messages when they appear in chat | planned |
-| MediaPlaybackSpeed | Voice messages | planned |
+| MediaPlaybackSpeed | Playback speed for voice messages, audio and video | planned |
 | PersistentAudioPlayback | Keep voice messages playing after leaving their channel | planned |
-| BetterAudioPlayer | Allow the external cors.keiran0.workers.dev proxy if direct audio fetching fails. This shares the complete attachment URL, including private access parameters, with that service | planned |
+| BetterAudioPlayer | A waveform and better controls for audio files | planned |
 | PictureInPicture | Watch videos in a picture-in-picture window | planned |
 | NoMosaic | Play videos without carousel modal | planned |
 | ImageZoom | A lens to zoom into images | planned |
-| FixImagesQuality | Also load the original image in Chat. WARNING: Read the caveats above | planned |
+| FixImagesQuality | Load images at full quality | planned |
 | ImageFilename | Show an image's file name on hover | planned |
-| BlurNsfw | Blur Amount (in pixels) | planned |
-| FileUpload | Zipline, S3, WebDAV | planned |
+| BlurNsfw | Blur images and videos in age-restricted channels | planned |
+| FileUpload | Upload files to your own Zipline, S3 or WebDAV | planned |
 | ClipUpload | Adds a button to upload a local video file as a Discord clip | planned |
-| ClipsEnhancements | When should clips be tagged with the current Rich Presence? | planned |
+| ClipsEnhancements | More clip lengths and frame rates, and tag clips with your activity | planned |
 | YoutubeAdblock | Block ads in YouTube embeds and the WatchTogether activity via AdGuard | planned |
-| Dearrow | Hides the Dearrow button from YouTube embeds | planned |
-| FixYoutubeEmbeds | Adds descriptions to youtube video embeds | planned |
+| Dearrow | Better titles and thumbnails for YouTube embeds, from DeArrow | planned |
+| FixYoutubeEmbeds | YouTube embeds that play | planned |
 | FixSpotifyEmbeds | Turn Spotify embeds down to a sane volume | planned |
 | TidalEmbeds | Embeds TIDAL songs to make them playable in Discord | planned |
-| SongLink | Settings for services | planned |
+| SongLink | Open song links in the streaming service you use | planned |
 | OpenInApp | Open Spotify links in the Spotify app | planned |
 
 ## Rich presence and integrations
@@ -386,17 +386,17 @@ Needs: `protoncord.presence`, `net`, and the companion-process bridges in `captu
 
 | Plugin | What it does | Status |
 |---|---|---|
-| MusicControls | With lyrics | planned |
+| MusicControls | Control Spotify and other players, with lyrics | planned |
 | CustomRPC | Add a fully customisable Rich Presence (Game status) to your Discord profile | planned |
 | RpcEditor | Edit the type and content of any Rich Presence | planned |
 | RichPresence hub | Folds in AppleMusic, LastFM and MusicRichPresence | planned |
-| SteamStatusSync | Steam status when on Online | planned |
+| SteamStatusSync | Match your Steam status to your Discord status | planned |
 | RpcStats | Rich presence showing your message stats | planned |
-| SpotifyActivityToggle | Where to show the Spotify toggle button | planned |
-| GameActivityToggle | Use the old icon style before Discord icon redesign | planned |
-| XSOverlay | VR overlay | planned |
-| OrbolayBridge | Loopback port used by the authenticated Orbolay protocol | planned |
-| DiscordMCP | A local, fixed-surface MCP bridge for agent access to every channel visible to this authenticated Discord client | planned |
+| SpotifyActivityToggle | A button to turn showing Spotify on and off | planned |
+| GameActivityToggle | A button to turn showing your game on and off | planned |
+| XSOverlay | Discord notifications in the XSOverlay VR overlay | planned |
+| OrbolayBridge | Connect to the Orbolay overlay | planned |
+| DiscordMCP | A local MCP server for AI tools to use your Discord | planned |
 | TriviaAI | A plugin that helps you answer trivia questions using AI | planned |
 
 ## Appearance
@@ -416,32 +416,32 @@ Needs: `protoncord.theme`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| Experiments | Change the Help (?) toolbar button (top right in chat) to Discord's developer menu | planned |
-| DiscordDevBanner | Enables the Discord developer banner, in which displays the build-ID | planned |
-| IconViewer | Adds a new tab to settings to preview all icons | planned |
-| StartupTimings | Adds Startup Timings to the Settings menu | planned |
+| Experiments | Discord's experiments and developer settings | planned |
+| DiscordDevBanner | Discord's developer banner with the build number | planned |
+| IconViewer | Browse Phoenix's icons | planned |
+| StartupTimings | How long each part of startup took | planned |
 
 ## Fun
 Small, but people install them:
 
 | Plugin | What it does | Status |
 |---|---|---|
-| Moyai | Volume of the 🗿🗿🗿 | planned |
-| Soggy | Volume of the song. 0 to disable | planned |
-| Animalese | Volume of the animalese sound | planned |
-| KeyboardSounds | Volume of the keyboard sounds | planned |
-| WigglyText | Animation intensity in px | planned |
-| PartyMode | Party intensity | planned |
-| CursorBuddy | Pick a cursor buddy | planned |
-| Ingtoninator | Show a button to toggle the Ingtoninator plugin | planned |
-| Jumpscare | Sets the image url of the jumpscare | planned |
-| Equissant | Amount of clicks to trigger crossant | planned |
-| SecretRingTone | Always play the secret ring tone | planned |
-| HopOn | Regex to trigger on | planned |
+| Moyai | 🗿 sound when someone sends 🗿 | planned |
+| Soggy | A soggy cat that plays a song when clicked | planned |
+| Animalese | Read messages out in Animal Crossing voices | planned |
+| KeyboardSounds | Typewriter sounds as you type | planned |
+| WigglyText | Wiggly text with ~~ marks | planned |
+| PartyMode | Everything spins and shakes | planned |
+| CursorBuddy | A pet that follows your cursor | planned |
+| Ingtoninator | Adds -ington to the end of words | planned |
+| Jumpscare | A rare jumpscare when you open a channel | planned |
+| Equissant | Click the Equicord logo enough and something happens | planned |
+| SecretRingTone | Always play Discord's secret ringtone | planned |
+| HopOn | Replies "hop on" when someone mentions a game | planned |
 | Petpet | Adds a /petpet slash command to create headpet gifs from any image | planned |
 | TalkInReverse | Reverses the message content before sending it | planned |
 | Remix | Edit images before you send them | planned |
-| LoadingQuotes | Should this plugin also apply during events with special event themed quotes? (e.g. Halloween) | planned |
+| LoadingQuotes | Your own quotes on the loading screen | planned |
 
 ## Built into the host
 
