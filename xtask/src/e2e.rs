@@ -79,9 +79,11 @@ impl Ui {
             let heading = lines.iter().find(|line| loose(&line.text) == "protonncord");
             let logout = lines.iter().find(|line| loose(&line.text).ends_with("logout"));
             let row = match (heading, logout) {
+                // The first such row: Phoenix has a Developer row of its
+                // own, under the group's.
                 (Some(heading), Some(logout)) if logout.y > heading.y => lines
                     .iter()
-                    .find(|line| {
+                    .filter(|line| {
                         line.y > heading.y
                             && line.y < logout.y
                             && line.x < heading.right + 60
@@ -89,6 +91,7 @@ impl Ui {
                             && (loose(&line.text) == loose(label)
                                 || line.text.to_ascii_lowercase().ends_with(&format!(" {}", label.to_ascii_lowercase())))
                     })
+                    .min_by_key(|line| line.y)
                     .cloned(),
                 (Some(_), Some(_)) => {
                     return Err(self.failure(
@@ -273,6 +276,15 @@ impl Ui {
             let capture = screen::capture(self.window)?;
             if let Some((x, y)) = find_gear(&capture) {
                 screen::click(self.window, x, y);
+                // A Phoenix that has just drawn may not take the click yet:
+                // the gear is still there then, and settings would cover it.
+                for _ in 0..3 {
+                    thread::sleep(Duration::from_secs(3));
+                    match find_gear(&screen::capture(self.window)?) {
+                        Some((x, y)) => screen::click(self.window, x, y),
+                        None => break,
+                    }
+                }
                 return Ok(());
             }
             if Instant::now() > deadline {
@@ -386,6 +398,23 @@ pub fn run() -> Result {
         1,
         Duration::from_secs(15),
     )?;
+    // Its page is the same while it is off: the settings it last had, with
+    // switches that can be changed. A button needs the plugin and is left
+    // out. What is switched now, the plugin is told when it next starts.
+    ui.plugin_settings(title, "settings-off")?;
+    ui.wait_for(|text| text == "Example switch", "the plugin's settings while it is off", "settings-off")?;
+    let (_, lines) = ui.read("settings-off")?;
+    if lines.iter().any(|line| loose(&line.text) == "runchecks") {
+        return Err(ui.failure("a plugin that is off still shows a button only it can answer", "settings-off", &lines));
+    }
+    ui.toggle("Example switch", "settings-off")?;
+    thread::sleep(Duration::from_millis(700));
+    ui.read("settings-switched")?;
+    if ui.phoenix.log().contains("settings: example switched") {
+        return Err("a plugin that is off was told of a switch".into());
+    }
+    ui.press("Back", "settings-switched")?;
+    ui.expect(count(&['0', 'O']), "0 of 1 on", "back-from-settings")?;
     ui.toggle(title, "toggle-off")?;
     ui.expect(count(&['1', 'l', 'I']), "1 of 1 on", "enabled")?;
     ui.phoenix.wait_for_log(
@@ -393,7 +422,37 @@ pub fn run() -> Result {
         2,
         Duration::from_secs(15),
     )?;
+    ui.phoenix.wait_for_log(
+        "[protoncord.diagnostics] settings: example switched on",
+        1,
+        Duration::from_secs(15),
+    )?;
     println!("The plugin switch unloaded and reloaded the plugin live, with one click each.");
+    println!("Its settings stayed on its page while it was off, and a switch changed then reached it when it started.");
+
+    // The Developer page: what was found in this Phoenix, and the host's
+    // own checks of what it gives plugins.
+    ui.open("Developer")?;
+    ui.expect(|text| text == "Phoenix hooks", "the Developer page", "developer")?;
+    let (_, lines) = ui.read("developer")?;
+    if lines.iter().any(|line| loose(&line.text) == "unavailable") {
+        return Err(ui.failure("the Developer page reports a hook that is not installed", "developer", &lines));
+    }
+    ui.press("Run checks", "developer")?;
+    ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
+    let (_, lines) = ui.read("developer-checked")?;
+    let passed = lines.iter().filter(|line| loose(&line.text) == "passed").count();
+    if passed != 3 || lines.iter().any(|line| loose(&line.text) == "failed") {
+        return Err(ui.failure(&format!("{passed} of the 3 runtime checks passed"), "developer-checked", &lines));
+    }
+    for check in ["Plugin storage", "Windows encryption", "Plugin sandbox"] {
+        if !ui.phoenix.log().contains(&format!("[developer] {check}: ")) {
+            return Err(format!("the log does not say what became of the {check} check"));
+        }
+    }
+    println!("The Developer page listed every hook as installed, and its three runtime checks passed.");
+    ui.open("Plugins")?;
+    ui.expect(plugins_page, "the Plugins page after the Developer page", "plugins-after-developer")?;
 
     ui.open("Themes")?;
     ui.expect(themes_page, "the Themes page", "themes-for-switch")?;
@@ -551,10 +610,12 @@ fn on_of(text: &str) -> Option<usize> {
 }
 
 /// `shots`: captures the ProtonnCord settings pages for looking at, with
-/// every bundled plugin installed (diagnostics and Translate switched on,
-/// Secure Messaging not yet approved), the example themes, a theme with a
-/// background image and a broken one.
-/// Nothing is checked beyond each page appearing.
+/// every bundled plugin installed (Translate switched on, Secure Messaging
+/// not yet approved), the bundled themes, one whose background image is
+/// missing and one with no colours, then Phoenix itself in the theme with
+/// a picture.
+/// Little is checked beyond each page appearing: only that a plugin's page
+/// keeps its settings while a change to what it is allowed restarts it.
 pub fn shots() -> Result {
     files::build()?;
     let home = files::test_home("shots")?;
@@ -563,16 +624,16 @@ pub fn shots() -> Result {
         if entry.path().join("plugin.json").is_file() {
             let plugin = crate::install::install_plugin(&entry.path(), &home.join("plugins"))?;
             // Translate only acts on a right-click, and has the fullest page.
-            let name = entry.file_name();
-            phoenix::set_enabled(&plugin, name == "diagnostics" || name == "translate")?;
+            phoenix::set_enabled(&plugin, entry.file_name() == "translate")?;
         }
     }
     let themes = home.join("themes");
-    for name in ["aurora", "midnight-orchid"] {
+    for name in ["aurora", "christmas-cat", "midnight-orchid"] {
         let installed = themes.join(name);
         fs::create_dir_all(&installed).map_err(|error| error.to_string())?;
-        fs::copy(files::root().join("themes").join(name).join("theme.json"), installed.join("theme.json"))
-            .map_err(|error| error.to_string())?;
+        for file in crate::install::theme_files(&files::root().join("themes").join(name))? {
+            fs::copy(&file, installed.join(file.file_name().expect("a file"))).map_err(|error| error.to_string())?;
+        }
     }
     for (name, manifest) in [
         (
@@ -599,20 +660,62 @@ pub fn shots() -> Result {
     ui.open_settings()?;
     ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", "settings")?;
     ui.open("Plugins")?;
-    ui.wait_for(|text| text.eq_ignore_ascii_case("ProtonCord Diagnostics"), "the Plugins page", "plugins")?;
-    ui.open("Themes")?;
-    ui.wait_for(|text| text == "Midnight Orchid", "the Themes page", "themes")?;
-    ui.toggle("Midnight Orchid", "themes")?;
-    thread::sleep(Duration::from_millis(900));
-    ui.read("themes-on")?;
+    ui.wait_for(|text| text == "Translate", "the Plugins page", "plugins")?;
+    ui.open("Developer")?;
+    ui.wait_for(|text| text == "Phoenix hooks", "the Developer page", "developer")?;
+    ui.press("Run checks", "developer")?;
+    ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
     ui.open("Plugins")?;
-    ui.plugin_settings("ProtonCord Diagnostics", "plugins-themed")?;
-    ui.press("Back", "plugin-settings")?;
-    ui.plugin_settings("Translate", "plugins-back")?;
+    ui.plugin_settings("Translate", "plugins")?;
     ui.wait_for(|text| text == "Permissions", "Translate's page", "translate-settings")?;
+    // Taking a permission away restarts the plugin. Its page stays as it
+    // is the whole time: the settings it published are not taken down and
+    // put back.
+    ui.toggle("Clipboard", "translate-settings")?;
+    for frame in 0..8 {
+        let name = format!("translate-restarting-{frame}");
+        let (_, lines) = ui.read(&name)?;
+        for row in ["Google Translate", "Languages", "Permissions"] {
+            if !lines.iter().any(|line| line.text == row) {
+                return Err(ui.failure(&format!("{row} left Translate's page while the plugin restarted"), &name, &lines));
+            }
+        }
+    }
+    ui.phoenix.wait_for_log("[protonncord.translate] active", 2, Duration::from_secs(20))?;
+    ui.toggle("Clipboard", "translate-restarted")?;
+    ui.phoenix.wait_for_log("[protonncord.translate] active", 3, Duration::from_secs(20))?;
+    println!("Translate's settings stayed on its page while a permission change restarted it.");
     ui.press("Back", "translate-settings")?;
+    // Switched off, its page is the same: its settings stay where they were.
+    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
+    ui.toggle("Translate", "plugins-back")?;
+    ui.phoenix.wait_for_log("[protonncord.translate] unloaded", 3, Duration::from_secs(15))?;
+    ui.plugin_settings("Translate", "plugins-translate-off")?;
+    ui.wait_for(|text| text == "Permissions", "Translate's page while it is off", "translate-off")?;
+    ui.press("Back", "translate-off")?;
     ui.plugin_settings("Questify", "plugins-back")?;
-    ui.wait_for(|text| text == "Back", "the page of a plugin that is off", "plugin-off")?;
+    // Questify has never run here: its page is the one its manifest
+    // declares, and a switch on it can be changed for when it does run.
+    ui.wait_for(|text| text == "Hide the Quest Bar", "the settings a plugin that never ran declares", "plugin-off")?;
+    let (_, lines) = ui.read("plugin-off")?;
+    if lines.iter().any(|line| loose(&line.text) == "checknow") {
+        return Err(ui.failure("a plugin that never ran shows a button only it can answer", "plugin-off", &lines));
+    }
+    ui.toggle("Hide the Quest Bar", "plugin-off")?;
+    let kept = home.join("data").join(".pages").join("protonncord.questify.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(&kept).unwrap_or_default();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if value["pending"]["hide-quest-bar"] == true {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the switch changed while Questify was off was not kept: {text:?}"));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    ui.read("plugin-off-changed")?;
     ui.press("Back", "plugin-off")?;
     // Nobody has approved Secure Messaging here: its switch asks first.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
@@ -620,6 +723,19 @@ pub fn shots() -> Result {
     ui.wait_for(|text| loose(text) == "turnon", "what Secure Messaging asks for", "plugin-review")?;
     ui.press("Not now", "plugin-review")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page after declining", "plugins-declined")?;
+    // The theme last: a switch is found by Phoenix's own colour for one.
+    ui.open("Themes")?;
+    ui.wait_for(|text| text == "Christmas Cat", "the Themes page", "themes")?;
+    ui.toggle("Christmas Cat", "themes")?;
+    thread::sleep(Duration::from_millis(1500));
+    ui.read("themes-on")?;
+    ui.open("Plugins")?;
+    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page in the theme", "plugins-themed")?;
+    // Out of settings by its own cross, to Phoenix in the theme.
+    let (settings, _) = ui.read("plugins-themed")?;
+    screen::click(ui.window, settings.width - 32, 64);
+    thread::sleep(Duration::from_millis(2500));
+    ui.read("main-themed")?;
     println!("Captures: {}", ui.captures.display());
     Ok(())
 }

@@ -1,0 +1,419 @@
+//! `run` and `plugin-check`: a separate Phoenix for learning about Phoenix
+//! and for checking the plugins of the catalogue one at a time.
+
+use crate::{
+    files::{self, Result},
+    phoenix::{Phoenix, set_enabled},
+    screen,
+};
+use windows::Win32::Foundation::HWND;
+use std::{
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+const STARTUP: Duration = Duration::from_secs(60);
+
+/// `run <seconds> [plugin=<folder> ...] [NAME=value ...]`: starts Phoenix
+/// with ProtonnCord, those bundled plugins and the given environment, waits,
+/// and prints where its log is.
+pub fn run(seconds: &str, environment: &[&str]) -> Result {
+    let seconds: u64 = seconds.parse().map_err(|_| format!("not a number of seconds: {seconds}"))?;
+    // `plugin=<folder>` installs that bundled plugin, approved and on.
+    let (plugins, environment): (Vec<&str>, Vec<&str>) =
+        environment.iter().partition(|pair| pair.starts_with("plugin="));
+    let environment = pairs(&environment)?;
+    files::build()?;
+    let home = files::test_home("run")?;
+    for plugin in plugins {
+        let source = files::root().join("native").join("plugins").join(&plugin["plugin=".len()..]);
+        let installed = crate::install::install_plugin(&source, &home.join("plugins"))?;
+        protoncord_sandbox::grants::approve_manifest(&home.join("data"), &installed)?;
+        set_enabled(&installed, true)?;
+    }
+    let phoenix = Phoenix::launch(&home, &environment)?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    thread::sleep(Duration::from_secs(seconds));
+    println!("Log: {}", home.join("logs").join("latest.log").display());
+    Ok(())
+}
+
+fn pairs<'a>(environment: &[&'a str]) -> Result<Vec<(&'a str, &'a str)>> {
+    environment
+        .iter()
+        .map(|pair| pair.split_once('=').ok_or_else(|| format!("not NAME=value: {pair}")))
+        .collect()
+}
+
+/// What a plugin's check waits for in the log once the plugin is active.
+struct Check {
+    /// The folder under `native/plugins`.
+    folder: &'static str,
+    /// Lines the log must show, each at least once, in any order.
+    lines: &'static [&'static str],
+    /// Extra environment for Phoenix.
+    environment: &'static [(&'static str, &'static str)],
+    /// How long the lines may take: some wait on Phoenix's own timers.
+    within: Duration,
+    /// What to do in the window once the plugin is active, given the folder
+    /// for captures: the lines may only appear after it.
+    action: Option<fn(&Phoenix, &Path) -> Result>,
+}
+
+/// Every plugin of the catalogue that has a check.
+const CHECKS: &[Check] = &[Check {
+    folder: "no-track",
+    lines: &[
+        "[protonncord.no-track] active",
+        "emptied the lists of a request to /science",
+        // The probe reads the request Phoenix built from the description.
+        "body events empty: true",
+        "[tweaks] Performance metrics: installed",
+        "performance metrics are no longer recorded",
+    ],
+    environment: &[("PROTONCORD_PROBE_TELEMETRY", "1")],
+    within: Duration::from_secs(240),
+    action: None,
+}, Check {
+    folder: "silent-typing",
+    lines: &["[protonncord.silent-typing] active", "stopped a request to /channels/"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(type_in_the_test_dm),
+}, Check {
+    folder: "signature",
+    lines: &["[protonncord.signature] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_with_a_signature),
+}, Check {
+    folder: "write-upper-case",
+    lines: &["[protonncord.write-upper-case] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_in_lower_case),
+}, Check {
+    folder: "silent-message-toggle",
+    lines: &["[protonncord.silent-message-toggle] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_silently),
+}, Check {
+    folder: "polish-wording",
+    lines: &["[protonncord.polish-wording] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_without_apostrophes),
+}, Check {
+    folder: "clear-urls",
+    lines: &["[protonncord.clear-urls] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_tracked_link),
+}, Check {
+    folder: "text-replace",
+    lines: &["[protonncord.text-replace] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_with_a_rule),
+}, Check {
+    folder: "send-timestamps",
+    lines: &["[protonncord.send-timestamps] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_time),
+}, Check {
+    // A test fixture: a stopped request never reaches Discord.
+    folder: "requests-check",
+    lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_in_the_test_dm),
+}];
+
+/// Sends a line in the @Protonn DM, which the requests check stops, and
+/// checks that Phoenix says it could not be delivered.
+fn send_in_the_test_dm(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (_, lines) = send_a_line(phoenix, captures, "send", "stopped request check")?;
+    // Phoenix's own notice that a send failed; a message that arrived
+    // would show none.
+    if !lines.iter().any(|line| line.text.contains("could not be delivered")) {
+        return Err("Phoenix does not say the stopped message could not be delivered".into());
+    }
+    Ok(())
+}
+
+/// Sends `text` and a stamp in the @Protonn DM, and returns the stamped
+/// text and what the window shows once it has been sent.
+fn send_a_line(phoenix: &Phoenix, captures: &Path, name: &str, text: &str) -> Result<(String, Vec<screen::Line>)> {
+    let window = open_the_test_dm(phoenix, captures, name)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let line = format!("{text} {stamp}");
+    screen::type_text(window, &line);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}-sent.bmp")));
+    Ok((line, screen::read_text(&capture)?))
+}
+
+/// The lines shown below the one that reads `text`, nearest first.
+fn below<'a>(lines: &'a [screen::Line], text: &str) -> Result<Vec<&'a screen::Line>> {
+    let sent = lines
+        .iter()
+        .filter(|line| line.text.contains(text))
+        .max_by_key(|line| line.y)
+        .ok_or_else(|| format!("the sent line \"{text}\" is not shown"))?;
+    let mut after: Vec<&screen::Line> = lines.iter().filter(|line| line.y > sent.y && line.x >= sent.x - 40).collect();
+    after.sort_by_key(|line| line.y);
+    Ok(after)
+}
+
+/// Sends two sentences in lower case and checks that both start with a
+/// capital once sent.
+fn send_in_lower_case(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "upper", "upper case check. second sentence")?;
+    let expected = format!("Upper case check. Second sentence {}", line.rsplit(' ').next().unwrap_or_default());
+    if lines.iter().any(|shown| shown.text.contains(&expected)) {
+        return Ok(());
+    }
+    let near: Vec<&str> = lines.iter().filter(|shown| shown.text.to_lowercase().contains("case check")).map(|shown| shown.text.as_str()).collect();
+    Err(format!("the sent line is not \"{expected}\": the window shows {near:?}"))
+}
+
+/// The shown line that holds `line`'s stamp, the last word of it.
+fn stamped_line<'a>(lines: &'a [screen::Line], line: &str) -> Result<&'a str> {
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .map(|shown| shown.text.as_str())
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))
+}
+
+/// Sends a line missing an apostrophe and checks PolishWording put it in.
+fn send_without_apostrophes(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "polish", "polish check dont stop")?;
+    let shown = stamped_line(&lines, &line)?;
+    // OCR may read the apostrophe as either quote.
+    let fixed = ["don't stop", "don’t stop", "don‘t stop", "don`t stop"].iter().any(|fixed| shown.contains(fixed));
+    if fixed { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", without the apostrophe")) }
+}
+
+/// Sends a link with a tracking parameter and checks ClearURLs removed it.
+fn send_a_tracked_link(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) =
+        send_a_line(phoenix, captures, "clear", "clear check https://example.com/page?utm_source=check&keep=1")?;
+    let shown = stamped_line(&lines, &line)?;
+    if shown.contains("utm") || !shown.contains("keep=1") {
+        return Err(format!("the sent line reads \"{shown}\", not the cleaned link"));
+    }
+    Ok(())
+}
+
+/// Gives TextReplace a rule, sends a line it applies to, and checks the
+/// line was sent replaced.
+fn send_with_a_rule(phoenix: &Phoenix, captures: &Path) -> Result {
+    // The captures sit in the test home; the plugin's data beside them.
+    let home = captures.parent().ok_or("the captures have no home")?;
+    let rules = home.join("data").join("protonncord.text-replace").join("rules.json");
+    let text = r#"{"strings":[{"find":"brbcheck","replace":"be right back check"}],"regexes":[]}"#;
+    std::fs::write(&rules, text).map_err(|error| format!("{}: {error}", rules.display()))?;
+    // The plugin looks at the file every two seconds.
+    thread::sleep(Duration::from_secs(5));
+    let (line, lines) = send_a_line(phoenix, captures, "replace", "brbcheck")?;
+    let shown = stamped_line(&lines, &line)?;
+    if shown.contains("be right back check") { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", not replaced")) }
+}
+
+/// Sends a time in backticks and checks it went as a timestamp, which
+/// Discord shows in the viewer's own clock rather than as written.
+fn send_a_time(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "time", "time check `9:05 pm`")?;
+    let shown = stamped_line(&lines, &line)?;
+    if shown.contains("9:05 pm") || shown.contains('`') {
+        return Err(format!("the sent line reads \"{shown}\", with the time as written"));
+    }
+    if shown.contains("21:05") || shown.contains("9:05 PM") {
+        Ok(())
+    } else {
+        Err(format!("the sent line reads \"{shown}\", without the time"))
+    }
+}
+
+/// The share of the area around a composer button drawn in its active
+/// green.
+fn green_around(capture: &screen::Capture, x: i32, y: i32) -> f64 {
+    let mut green = 0;
+    let mut all = 0;
+    for py in y - 10..=y + 10 {
+        for px in x - 10..=x + 10 {
+            let [r, g, b] = capture.pixel(px, py);
+            all += 1;
+            green += i32::from(g > r.saturating_add(40) && g > b.saturating_add(40));
+        }
+    }
+    f64::from(green) / f64::from(all)
+}
+
+/// Turns silent sending on with the composer button, sends a line, and
+/// checks that the button turned itself off once it was sent.
+fn send_silently(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "silent")?;
+    let before = screen::capture(window)?;
+    let (field, x) = crate::live::lock(&before)?;
+    let y = field.center().1;
+    if green_around(&before, x, y) > 0.05 {
+        return Err("the silent button starts on".into());
+    }
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let on = screen::capture(window)?;
+    on.save(&captures.join("silent-on.bmp"));
+    if green_around(&on, x, y) < 0.05 {
+        return Err("the silent button did not turn on".into());
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let line = format!("silent check {stamp}");
+    // The click moved the focus to the button.
+    screen::click(window, field.center().0, y);
+    thread::sleep(Duration::from_secs(1));
+    screen::type_text(window, &line);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    let sent = screen::capture(window)?;
+    sent.save(&captures.join("silent-sent.bmp"));
+    let lines = screen::read_text(&sent)?;
+    if !lines.iter().any(|shown| shown.text.contains(&line)) {
+        return Err(format!("\"{line}\" is not shown as sent"));
+    }
+    if lines.iter().any(|shown| shown.text.contains("could not be delivered")) {
+        return Err("the silent message could not be delivered".into());
+    }
+    if green_around(&sent, x, y) > 0.05 {
+        return Err("the silent button stayed on after sending".into());
+    }
+    Ok(())
+}
+
+/// Sends a line with Signature on and checks that the signature follows it.
+fn send_with_a_signature(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "signature", "signature check")?;
+    if lines.iter().any(|line| line.text.contains("could not be delivered")) {
+        return Err("the signed message could not be delivered".into());
+    }
+    let after = below(&lines, &line)?;
+    match after.first() {
+        Some(next) if next.text.contains("a chronic discord user") => Ok(()),
+        next => Err(format!("the line after the sent one reads {:?}, not the signature", next.map(|line| &line.text))),
+    }
+}
+
+/// Opens the @Protonn DM and types in its message box without sending,
+/// then clears what it typed.
+fn type_in_the_test_dm(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "typing")?;
+    screen::type_text(window, "typing check");
+    thread::sleep(Duration::from_secs(3));
+    screen::capture(window)?.save(&captures.join("typing-typed.bmp"));
+    if !message_box_empty(window, captures, "typing-after")? {
+        return Err("what was typed is still in the message box".into());
+    }
+    Ok(())
+}
+
+/// Opens the @Protonn DM in the window, with its message box empty.
+fn open_the_test_dm(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<HWND> {
+    let (window, _) = crate::live::open_conversation(phoenix, captures, name)?;
+    // Opening a conversation focuses its message box; a draft left there
+    // would hide the placeholder.
+    if !message_box_empty(window, captures, &format!("{name}-cleared"))? {
+        return Err(format!("the open conversation is not @{}; nothing was typed", crate::live::CONVERSATION));
+    }
+    Ok(window)
+}
+
+/// Clears the focused message box and says whether it shows its
+/// placeholder for @Protonn.
+fn message_box_empty(window: HWND, captures: &Path, name: &str) -> Result<bool> {
+    // The caret before the placeholder can run into it when read.
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let shows_placeholder = |line: &screen::Line| {
+        line.text.to_lowercase().split_whitespace().collect::<String>().contains(&placeholder)
+    };
+    screen::press_backspace(window, 200);
+    thread::sleep(Duration::from_secs(2));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    let lines = screen::read_text(&capture)?;
+    if !lines.iter().any(shows_placeholder) {
+        let foot: Vec<&str> =
+            lines.iter().filter(|line| line.y > capture.height * 3 / 4).map(|line| line.text.as_str()).collect();
+        println!("{name}: the foot of the window reads {foot:?}");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// `plugin-check <folder>`: installs that plugin alone, approved and
+/// switched on, in a separate Phoenix and waits for what its check expects.
+pub fn plugin_check(folder: &str) -> Result {
+    let check = CHECKS
+        .iter()
+        .find(|check| check.folder == folder)
+        .ok_or_else(|| format!("no check for {folder}; known: {}", names()))?;
+    files::build()?;
+    let home = files::test_home(&format!("plugin-{folder}"))?;
+    // A bundled plugin, or else one of the tests' fixtures.
+    let mut source = files::root().join("native").join("plugins").join(folder);
+    if !source.is_dir() {
+        source = files::root().join("xtask").join("fixtures").join(folder);
+    }
+    let plugin = crate::install::install_plugin(&source, &home.join("plugins"))?;
+    protoncord_sandbox::grants::approve_manifest(&home.join("data"), &plugin)?;
+    set_enabled(&plugin, true)?;
+    let phoenix = Phoenix::launch(&home, check.environment)?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    if let Some(action) = check.action {
+        let started = Instant::now() + STARTUP;
+        while !phoenix.log().contains(check.lines[0]) {
+            if Instant::now() > started {
+                return Err(format!("{folder}: never became active
+{}", phoenix.log()));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        let captures = home.join("captures");
+        std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+        action(&phoenix, &captures)?;
+        println!("Captures: {}", captures.display());
+    }
+    let deadline = Instant::now() + STARTUP + check.within;
+    let mut missing: Vec<&str> = check.lines.to_vec();
+    while !missing.is_empty() {
+        let log = phoenix.log();
+        missing.retain(|line| !log.contains(line));
+        if Instant::now() > deadline {
+            return Err(format!("{folder}: the log never showed {missing:?}\n{log}"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let log = phoenix.log();
+    let errors: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("ERROR") && (line.contains(folder) || line.contains("panicked")))
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!("{folder}: errors in the log:\n{}", errors.join("\n")));
+    }
+    println!("{folder}: every expected line appeared.");
+    Ok(())
+}
+
+fn names() -> String {
+    CHECKS.iter().map(|check| check.folder).collect::<Vec<_>>().join(", ")
+}

@@ -1,0 +1,14 @@
+[package]
+name = "protoncord-requests-check"
+description = "Test-only plugin for cargo xtask plugin-check requests-check; never bundled"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+protoncord-phoenix-api.workspace = true

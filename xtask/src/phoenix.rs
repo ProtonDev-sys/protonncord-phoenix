@@ -149,12 +149,12 @@ pub fn set_enabled(plugin: &Path, enabled: bool) -> Result {
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// Installs and enables the bundled diagnostics plugin in a test home.
+/// Installs and enables the tests' diagnostics plugin in a test home.
 pub fn install_diagnostics(home: &Path) -> Result<PathBuf> {
     let plugin = crate::install::install_plugin(
         &files::root()
-            .join("native")
-            .join("plugins")
+            .join("xtask")
+            .join("fixtures")
             .join("diagnostics"),
         &home.join("plugins"),
     )?;
@@ -170,15 +170,15 @@ mod tests {
     #[ignore = "requires the bundled release plugin DLLs"]
     fn bundled_defaults_and_upgrade_preferences() {
         let home = files::test_home(&format!("plugin-defaults-{}", std::process::id())).unwrap();
-        for name in [
-            "diagnostics",
-            "no-blocked-messages",
-            "questify",
-            "secure-messaging",
-            "spotify-crack",
-            "translate",
-        ] {
-            let source = files::root().join("native/plugins").join(name);
+        let mut sources: Vec<PathBuf> = fs::read_dir(files::root().join("native/plugins"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("plugin.json").is_file())
+            .collect();
+        sources.sort();
+        assert!(!sources.is_empty(), "no bundled plugins");
+        for source in sources {
+            let name = source.file_name().unwrap().to_string_lossy().into_owned();
             let install =
                 || crate::install::install_plugin(&source, &home.join("plugins")).unwrap();
             let plugin = install();

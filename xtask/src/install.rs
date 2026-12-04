@@ -22,8 +22,9 @@ const RUNTIME: [&str; 4] = [
     // The program each plugin runs in, sandboxed.
     "protoncord-plugin.exe",
 ];
-/// Bundled plugins that are for developing ProtonnCord, not for using it.
-const DEVELOPMENT: [&str; 1] = ["diagnostics"];
+/// A plugin earlier builds installed for developers. The Developer page in
+/// settings does what it did; `install` takes it away.
+const RETIRED: &str = "protoncord.diagnostics";
 
 pub fn install() -> Result {
     files::build()?;
@@ -31,7 +32,8 @@ pub fn install() -> Result {
     migrate(&places.home)?;
     // Building it here and installing it is the developer's say-so for
     // what the bundled plugins ask for.
-    let runtime = installer::apply(&payload(true)?, &places, Options { route: Route::Ask, approve: true })?;
+    let runtime = installer::apply(&payload()?, &places, Options { route: Route::Ask, approve: true })?;
+    retire(&places.home.join("plugins"));
     if let Ok(legacy) = files::legacy() {
         let _ = fs::remove_dir_all(legacy.join("runtime"));
     }
@@ -45,7 +47,7 @@ pub fn install() -> Result {
 /// runtime, the plugins and the example themes of this build after it.
 pub fn package() -> Result<PathBuf> {
     files::build()?;
-    let payload = payload(false)?;
+    let payload = payload()?;
     let mut setup = fs::read(files::release().join("protonncord-setup.exe"))
         .map_err(|error| format!("cannot read the setup program: {error}"))?;
     setup.extend(payload.pack()?);
@@ -72,9 +74,23 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// What this build installs: the runtime, the bundled plugins (with the
-/// ones only developers want if `development`) and the example themes.
-fn payload(development: bool) -> Result<Payload> {
+/// Removes the plugin folders that hold [`RETIRED`], as installed by an
+/// earlier build. What it stored in `data` stays.
+fn retire(plugins: &Path) {
+    for folder in folders(plugins, "plugin.json") {
+        let id = fs::read_to_string(folder.join("plugin.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok())
+            .and_then(|manifest| manifest.get("id")?.as_str().map(str::to_owned));
+        if id.as_deref() == Some(RETIRED) && fs::remove_dir_all(&folder).is_ok() {
+            println!("Removed {}: the Developer page in settings replaces it", folder.display());
+        }
+    }
+}
+
+/// What this build installs: the runtime, the bundled plugins and the
+/// example themes.
+fn payload() -> Result<Payload> {
     let read = |path: PathBuf| fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()));
     let mut payload = Payload { version: version().to_owned(), files: Vec::new() };
     for name in RUNTIME {
@@ -82,18 +98,32 @@ fn payload(development: bool) -> Result<Payload> {
     }
     for plugin in folders(&files::root().join("native").join("plugins"), "plugin.json") {
         let folder = plugin.file_name().expect("a folder").to_string_lossy().into_owned();
-        if !development && DEVELOPMENT.contains(&folder.as_str()) {
-            continue;
-        }
         let (manifest, library, bytes) = built_plugin(&plugin)?;
         payload.files.push((format!("plugins/{folder}/plugin.json"), manifest));
         payload.files.push((format!("plugins/{folder}/{library}"), bytes));
     }
     for theme in folders(&files::root().join("themes"), "theme.json") {
         let folder = theme.file_name().expect("a folder").to_string_lossy().into_owned();
-        payload.files.push((format!("themes/{folder}/theme.json"), read(theme.join("theme.json"))?));
+        // All of a theme's folder: its image is beside its `theme.json`.
+        for file in theme_files(&theme)? {
+            let name = file.file_name().expect("a file").to_string_lossy().into_owned();
+            payload.files.push((format!("themes/{folder}/{name}"), read(file)?));
+        }
     }
     Ok(payload)
+}
+
+/// The files of the theme in `folder`, in order. A theme is one folder of
+/// files; anything else in it is not part of it.
+pub fn theme_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = fs::read_dir(folder)
+        .map_err(|error| format!("cannot read {}: {error}", folder.display()))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
 /// The folders in `root` that hold a file named `marker`, in order.

@@ -41,7 +41,9 @@ use windows::{
                 SWP_NOMOVE,
                 SWP_NOSIZE,
                 SWP_NOZORDER,
+                SMTO_ABORTIFHUNG,
                 SW_SHOWNOACTIVATE,
+                SendMessageTimeoutW,
                 SetWindowPos,
                 ShowWindow,
                 WM_CHAR,
@@ -51,6 +53,7 @@ use windows::{
                 WM_LBUTTONUP,
                 WM_MOUSEMOVE,
                 WM_MOUSEWHEEL,
+                WM_NCHITTEST,
             },
         },
     },
@@ -361,6 +364,45 @@ pub fn scroll(window: HWND, x: i32, y: i32, notches: i32) {
     }
 }
 
+/// What the window says is at a point of a capture, as a mouse there would
+/// be told: `HTCLIENT`, `HTCAPTION`, `HTCLOSE` and so on. The move comes
+/// first, as it does in [`click`]. `None` when the window does not answer.
+pub fn hit_test(window: HWND, x: i32, y: i32) -> Option<isize> {
+    hover(window, x, y);
+    thread::sleep(Duration::from_millis(300));
+    let mut rect = RECT::default();
+    let mut answer = 0usize;
+    // SAFETY: a read-only query and a message sent to a live window, given
+    // up on if the window is hung.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let (sx, sy) = (rect.left + x, rect.top + y);
+        let position = LPARAM(((sy as isize) << 16) | (sx as isize & 0xffff));
+        let sent = SendMessageTimeoutW(
+            window,
+            WM_NCHITTEST,
+            WPARAM(0),
+            position,
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut answer),
+        );
+        (sent.0 != 0).then_some(answer as isize)
+    }
+}
+
+/// Makes the window `width` by `height` where it stands, without activating
+/// it, and returns the size it took: a window has a least size.
+pub fn resize(window: HWND, width: i32, height: i32) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: plain window management calls on a live window.
+    unsafe {
+        let _ = SetWindowPos(window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = GetWindowRect(window, &mut rect);
+    }
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
 /// Posts `text` as WM_CHAR messages to the focused control of a window; the
 /// real keyboard is never used.
 pub fn type_text(window: HWND, text: &str) {
@@ -410,13 +452,5 @@ pub fn press_up(window: HWND) {
     unsafe {
         let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(VK_UP), down);
         let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_UP), up);
-    }
-}
-
-/// Resizes the window, in place and without activating it.
-pub fn resize(window: HWND, width: i32, height: i32) {
-    // SAFETY: plain window management call on a live window.
-    unsafe {
-        let _ = SetWindowPos(window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
     }
 }

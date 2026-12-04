@@ -12,12 +12,14 @@ use crate::{
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
 
-const CONVERSATION: &str = "Protonn";
+use windows::Win32::Foundation::HWND;
+
+pub(crate) const CONVERSATION: &str = "Protonn";
 const TAG: &str = "[protoncord.messaging-check] ";
 
 /// The test DM's ID, which is the tester's own and so not in the source:
@@ -439,11 +441,166 @@ fn composer_buttons(capture: &screen::Capture, from: i32, around: i32) -> Vec<(i
     buttons
 }
 
+/// How bright an area of a capture is, on average: 0 to 255.
+fn brightness(capture: &screen::Capture, (left, top, right, bottom): (i32, i32, i32, i32)) -> f64 {
+    let mut sum = 0u64;
+    for y in top..bottom {
+        for x in left..right {
+            sum += capture.pixel(x, y).iter().map(|&part| u64::from(part)).sum::<u64>();
+        }
+    }
+    sum as f64 / (3 * (right - left).max(1) * (bottom - top).max(1)) as f64
+}
+
+/// The share of an area's pixels that two captures show differently.
+fn changed(a: &screen::Capture, b: &screen::Capture, (left, top, right, bottom): (i32, i32, i32, i32)) -> f64 {
+    let mut differ = 0u32;
+    for y in top..bottom {
+        for x in left..right {
+            let (a, b) = (a.pixel(x, y), b.pixel(x, y));
+            differ += u32::from(a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > 24));
+        }
+    }
+    f64::from(differ) / f64::from(((right - left) * (bottom - top)).max(1))
+}
+
+/// Whether `line` is the empty message box of the @Protonn conversation.
+/// In a small window OCR reads the name's capital as a small letter, and
+/// may run the words together.
+fn is_message_box(line: &screen::Line) -> bool {
+    let squeezed = |text: &str| text.chars().filter(|ch| !ch.is_whitespace()).collect::<String>().to_lowercase();
+    squeezed(&line.text).contains(&squeezed(&format!("message @{CONVERSATION}")))
+}
+
+/// The message box of the open @Protonn conversation in `capture`, and the
+/// middle of the lock: the last button in the composer's row.
+pub(crate) fn lock(capture: &screen::Capture) -> Result<(screen::Line, i32)> {
+    let lines = screen::read_text(capture)?;
+    let field = lines.iter().find(|line| is_message_box(line)).cloned().ok_or_else(|| {
+        let foot: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.y > capture.height * 3 / 4)
+            .map(|line| line.text.as_str())
+            .collect();
+        format!("the open conversation is not @{CONVERSATION}: the foot of the window reads {foot:?}")
+    })?;
+    let buttons = composer_buttons(capture, field.right + 20, field.center().1);
+    let &(left, right) = buttons.last().ok_or("no buttons in the composer's row")?;
+    Ok((field, (left + right) / 2))
+}
+
+/// A test Phoenix's window with the @Protonn conversation open in it, found
+/// by its name in the DM list, never by position; and what it shows.
+pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, screen::Capture)> {
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    // Phoenix replaces its startup window with the main one; let it settle.
+    thread::sleep(Duration::from_secs(20));
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    screen::send_to_back(window);
+    let home_view = screen::capture(window)?;
+    home_view.save(&captures.join(format!("{name}-home.bmp")));
+    let row = screen::read_text(&home_view)?
+        .into_iter()
+        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
+    let (x, y) = row.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(4));
+    let opened = screen::capture(window)?;
+    opened.save(&captures.join(format!("{name}-conversation.bmp")));
+    Ok((window, opened))
+}
+
+fn shows(lines: &[screen::Line], text: &str) -> bool {
+    lines.iter().any(|line| line.text.contains(text))
+}
+
+/// The dialog a composer button opens in a test Phoenix's window, by the
+/// title in its heading.
+struct Dialog<'a> {
+    window: HWND,
+    captures: &'a Path,
+    title: &'a str,
+}
+
+impl Dialog<'_> {
+    fn saved(&self, capture: &screen::Capture, name: &str) -> String {
+        let path = self.captures.join(name);
+        capture.save(&path);
+        path.display().to_string()
+    }
+
+    /// The dialog's heading: a line that is its title and no more. The
+    /// conversation has "Shared a Secure Messaging key" in it, which is
+    /// not one.
+    fn heading(&self, lines: &[screen::Line]) -> Option<screen::Line> {
+        lines.iter().find(|line| line.text.trim() == self.title).cloned()
+    }
+
+    /// Clicks the composer button at `(x, y)` and waits for the dialog to
+    /// show all of `wanted`.
+    fn open(&self, (x, y): (i32, i32), name: &str, wanted: &[&str]) -> Result<(screen::Capture, Vec<screen::Line>)> {
+        screen::click(self.window, x, y);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let shown = screen::capture(self.window)?;
+            let path = self.saved(&shown, name);
+            let lines = screen::read_text(&shown)?;
+            if self.heading(&lines).is_some() && wanted.iter().all(|wanted| shows(&lines, wanted)) {
+                return Ok((shown, lines));
+            }
+            if Instant::now() > deadline {
+                return Err(format!("the menu did not open showing {wanted:?}; see {path}"));
+            }
+        }
+    }
+
+    /// The dialog's heading and its Close: the one beside the heading.
+    fn top(&self, lines: &[screen::Line]) -> Result<(screen::Line, screen::Line)> {
+        let heading = self.heading(lines).ok_or("no heading in the menu")?;
+        let close = lines
+            .iter()
+            .filter(|line| line.text == "Close")
+            .min_by_key(|line| (line.center().1 - heading.center().1).abs())
+            .ok_or("no Close in the menu")?;
+        Ok((heading, close.clone()))
+    }
+
+    /// Clicks `close` and waits for the conversation to be as it was.
+    fn close(&self, close: &screen::Line, name: &str) -> Result {
+        let (x, y) = close.center();
+        screen::click(self.window, x, y);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let closed = screen::capture(self.window)?;
+            let path = self.saved(&closed, name);
+            let lines = screen::read_text(&closed)?;
+            if self.heading(&lines).is_none() && lines.iter().any(is_message_box) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("Close did not close the menu; see {path}"));
+            }
+        }
+    }
+}
+
 /// `live-menu`: opens Secure Messaging's menu from the lock in the
-/// @Protonn test DM, reads it, and closes it again. Nothing is typed and
-/// nothing is sent: only the lock and Close are clicked.
+/// @Protonn test DM and checks that it is a dialog over the whole window
+/// that keeps the mouse from what is under it; then, with a test plugin's
+/// longer menu in a small window, that the dialog keeps to the window and
+/// scrolls. Nothing is typed and nothing is sent: only composer buttons,
+/// Close and, under the dialog's shade, Friends are clicked.
 pub fn menu() -> Result {
     files::build()?;
+    over_the_window()?;
+    scrolling()
+}
+
+/// Secure Messaging's menu, as a dialog over the window.
+fn over_the_window() -> Result {
     let home = files::test_home("live-menu")?;
     let plugin = install::install_plugin(
         &files::root().join("native").join("plugins").join("secure-messaging"),
@@ -452,89 +609,160 @@ pub fn menu() -> Result {
     set_enabled(&plugin, true)?;
     let phoenix = Phoenix::launch(&home, &[])?;
     println!("Started Phoenix PID {}", phoenix.pid);
-    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
-    // Phoenix replaces its startup window with the main one; let it settle.
-    thread::sleep(Duration::from_secs(20));
-    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
-    screen::send_to_back(window);
     let captures = home.join("captures");
     std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
-    // Open the conversation by its name in the DM list, never by position.
-    let home_view = screen::capture(window)?;
-    home_view.save(&captures.join("menu-home.bmp"));
-    let row = screen::read_text(&home_view)?
-        .into_iter()
-        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
-        .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
-    let (x, y) = row.center();
-    screen::click(window, x, y);
-    let placeholder = format!("Message @{CONVERSATION}");
-    thread::sleep(Duration::from_secs(4));
-    let opened = screen::capture(window)?;
-    opened.save(&captures.join("menu-conversation.bmp"));
-    let field = screen::read_text(&opened)?
-        .into_iter()
-        .find(|line| line.text.contains(&placeholder))
-        .ok_or_else(|| format!("the open conversation is not @{CONVERSATION}"))?;
-    let reads = |capture: &screen::Capture| -> Result<Vec<screen::Line>> { screen::read_text(capture) };
-    let shows = |lines: &[screen::Line], text: &str| lines.iter().any(|line| line.text.contains(text));
-
-    // The lock is the last button in the composer's row.
-    let buttons = composer_buttons(&opened, field.right + 20, field.center().1);
-    let &(left, right) = buttons.last().ok_or("no buttons in the composer's row")?;
-    println!("Composer buttons at {buttons:?}");
-    screen::click(window, (left + right) / 2, field.center().1);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let (shown, lines) = loop {
-        thread::sleep(Duration::from_secs(1));
-        let shown = screen::capture(window)?;
-        shown.save(&captures.join("menu.bmp"));
-        let lines = reads(&shown)?;
-        if shows(&lines, "Secure Messaging") && shows(&lines, "Encrypt") && shows(&lines, "Fingerprint") {
-            break (shown, lines);
-        }
-        if Instant::now() > deadline {
-            return Err(format!("the menu did not open; see {}", captures.join("menu.bmp").display()));
-        }
+    let (window, opened) = open_conversation(&phoenix, &captures, "menu")?;
+    let (field, lock_x) = lock(&opened)?;
+    let dialog = Dialog { window, captures: &captures, title: "Secure Messaging" };
+    // What Windows is told is in the title bar: its buttons, from the right,
+    // and the part a window is moved by, at its top, middle and foot.
+    let title_bar = |width: i32| {
+        [(width - 25, 24), (width - 61, 24), (width - 97, 24), (width / 4, 6), (width / 4, 24), (width / 4, 36)]
+            .map(|(x, y)| screen::hit_test(window, x, y))
     };
-    for wanted in [CONVERSATION, "Recipients", "Your key", "Share", "Close"] {
-        if !shows(&lines, wanted) {
-            return Err(format!("the menu does not show {wanted:?}; see {}", captures.join("menu.bmp").display()));
-        }
-    }
+    let title_before = title_bar(opened.width);
+    println!("The title bar answers {title_before:?}.");
+
+    let all = ["Encrypt", "Fingerprint", CONVERSATION, "Recipients", "Your key", "Share", "Close"];
+    let (shown, lines) = dialog.open((lock_x, field.center().1), "menu.bmp", &all)?;
+    let path = captures.join("menu.bmp").display().to_string();
     // It is a dialog in the middle of the conversation, not a list at the lock.
-    let heading = lines.iter().find(|line| line.text.contains("Secure Messaging")).expect("found above");
-    let close = lines
-        .iter()
-        .filter(|line| line.text == "Close")
-        .min_by_key(|line| (line.center().1 - heading.center().1).abs())
-        .ok_or("no Close in the menu")?;
+    let (heading, close) = dialog.top(&lines)?;
     let middle = (heading.x + close.right) / 2;
-    let conversation = (field.x + buttons.last().expect("found above").1) / 2;
+    let conversation = (field.x + lock_x) / 2;
     if (middle - conversation).abs() > shown.width / 12 || heading.y > shown.height / 2 {
         return Err(format!(
-            "the menu is not in the middle of the conversation (its middle is {middle}, the conversation's {conversation}); see {}",
-            captures.join("menu.bmp").display()
+            "the menu is not in the middle of the conversation (its middle is {middle}, the conversation's {conversation}); see {path}"
         ));
     }
     println!("The lock opens the menu in the middle of the conversation.");
 
-    let (x, y) = close.center();
-    screen::click(window, x, y);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        thread::sleep(Duration::from_secs(1));
-        let closed = screen::capture(window)?;
-        closed.save(&captures.join("menu-closed.bmp"));
-        let lines = reads(&closed)?;
-        if !shows(&lines, "Fingerprint") && shows(&lines, &placeholder) {
-            break;
+    // The whole window is dimmed behind it, not the conversation alone.
+    let side = (field.x / 3, shown.height / 8, field.x * 2 / 3, shown.height / 2);
+    let bar = (shown.width / 3, 8, shown.width * 2 / 3, 40);
+    for (name, area) in [("DM list", side), ("title bar", bar)] {
+        let (lit, dim) = (brightness(&opened, area), brightness(&shown, area));
+        if dim > lit * 0.7 {
+            return Err(format!(
+                "the {name} is not dimmed behind the menu ({lit:.1} before, {dim:.1} with it open); see {path}"
+            ));
         }
-        if Instant::now() > deadline {
-            return Err(format!("Close did not close the menu; see {}", captures.join("menu-closed.bmp").display()));
-        }
+        println!("The {name} is dimmed: {lit:.1} to {dim:.1}.");
     }
+
+    // The mouse does not reach what is under the shade: a click on Friends
+    // leaves the conversation open, and the wheel leaves it where it was.
+    let friends = screen::read_text(&opened)?
+        .into_iter()
+        .find(|line| line.text == "Friends" && line.x < field.x)
+        .ok_or("no Friends row beside the conversation")?;
+    let (x, y) = friends.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(3));
+    let above = (field.x, shown.height / 8, close.right, heading.y - 60);
+    screen::scroll(window, conversation, (above.1 + above.3) / 2, 6);
+    thread::sleep(Duration::from_secs(2));
+    let held = screen::capture(window)?;
+    let path = dialog.saved(&held, "menu-held.bmp");
+    let held_lines = screen::read_text(&held)?;
+    if !shows(&held_lines, "Fingerprint") || !shows(&held_lines, "Share") {
+        return Err(format!("a click under the menu's shade closed it; see {path}"));
+    }
+    let moved = changed(&shown, &held, above);
+    if moved > 0.02 {
+        return Err(format!(
+            "the conversation moved under the menu's shade ({:.1}% of it changed); see {path}",
+            moved * 100.0
+        ));
+    }
+    println!(
+        "A click and the wheel under the shade change nothing ({:.2}% of the conversation differs).",
+        moved * 100.0
+    );
+
+    // The title bar still works: Windows is told the same as before.
+    let title_open = title_bar(shown.width);
+    if title_open != title_before {
+        return Err(format!(
+            "the title bar answers {title_open:?} under the menu, {title_before:?} without it"
+        ));
+    }
+    println!("The title bar answers the same under it.");
+
+    dialog.close(&close, "menu-closed.bmp")?;
     println!("Close closes it.");
+    println!("Captures: {}", captures.display());
+    Ok(())
+}
+
+/// A menu longer than the window: the dialog keeps to the window, its
+/// heading and Close stay, and its rows scroll.
+fn scrolling() -> Result {
+    /// Smaller than Phoenix lets its window be, so it becomes as small as
+    /// that.
+    const SMALL: i32 = 400;
+    let home = files::test_home("live-menu-long")?;
+    let plugin = install::install_plugin(
+        &files::root().join("xtask").join("fixtures").join("menu-check"),
+        &home.join("plugins"),
+    )?;
+    set_enabled(&plugin, true)?;
+    let phoenix = Phoenix::launch(&home, &[])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    let captures = home.join("captures");
+    std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let (window, opened) = open_conversation(&phoenix, &captures, "long")?;
+    let (width, height) = screen::resize(window, opened.width, SMALL);
+    println!("The window is now {width} by {height}.");
+    thread::sleep(Duration::from_secs(4));
+    let small = screen::capture(window)?;
+    small.save(&captures.join("long-small.bmp"));
+    let (field, button) = lock(&small)?;
+    let dialog = Dialog { window, captures: &captures, title: "Menu check" };
+
+    let (shown, lines) = dialog.open((button, field.center().1), "long-menu.bmp", &["Close", "Group 1", "Entry 11"])?;
+    let path = captures.join("long-menu.bmp").display().to_string();
+    let (heading, close) = dialog.top(&lines)?;
+    if heading.y < 44 {
+        return Err(format!("the menu's heading is under the title bar; see {path}"));
+    }
+    if shows(&lines, "Last entry") {
+        return Err(format!("the whole menu fits a window {height} tall, so its scrolling is not tested; see {path}"));
+    }
+    // The wheel over its rows brings the end into the window, under a
+    // heading and a Close that have not moved.
+    let (x, y) = (heading.center().0, (heading.bottom + shown.height) / 2);
+    screen::scroll(window, x, y, -40);
+    thread::sleep(Duration::from_secs(2));
+    let scrolled = screen::capture(window)?;
+    let path = dialog.saved(&scrolled, "long-scrolled.bmp");
+    let lines = screen::read_text(&scrolled)?;
+    let last = lines
+        .iter()
+        .find(|line| line.text.contains("Last entry"))
+        .ok_or_else(|| format!("the wheel does not bring the end of the menu into the window; see {path}"))?;
+    if last.bottom > scrolled.height - 30 {
+        return Err(format!("the end of the menu is cut off at the foot of the window; see {path}"));
+    }
+    if shows(&lines, "Entry 11") {
+        return Err(format!("the start of the menu shows though it was scrolled away; see {path}"));
+    }
+    let (heading_now, close_now) = dialog.top(&lines)?;
+    if (heading_now.y - heading.y).abs() > 3 || (close_now.y - close.y).abs() > 3 {
+        return Err(format!("the menu's heading and Close moved with its rows; see {path}"));
+    }
+    println!("In a window {height} tall the menu scrolls to its end under its heading.");
+    screen::scroll(window, x, y, 40);
+    thread::sleep(Duration::from_secs(2));
+    let back = screen::capture(window)?;
+    let path = dialog.saved(&back, "long-back.bmp");
+    let lines = screen::read_text(&back)?;
+    if !shows(&lines, "Entry 11") || shows(&lines, "Last entry") {
+        return Err(format!("the wheel does not bring the start of the menu back; see {path}"));
+    }
+    let (_, close) = dialog.top(&lines)?;
+    dialog.close(&close, "long-closed.bmp")?;
+    println!("And back to its start. Close closes it.");
     println!("Captures: {}", captures.display());
     Ok(())
 }

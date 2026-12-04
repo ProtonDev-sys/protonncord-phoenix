@@ -1,0 +1,13 @@
+{
+  "id": "protoncord.requests-check",
+  "name": "Requests check",
+  "version": "0.1.0",
+  "library": "protoncord_requests_check.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["requests"],
+  "permissions": { "discord": ["requests"] },
+  "description": "Test only: stops every message the user sends, to show a stopped request never arrives.",
+  "authors": ["ProtonnCord"]
+}
