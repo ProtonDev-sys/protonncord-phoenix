@@ -1,0 +1,696 @@
+//! `protoncord.net`, `protoncord.desktop` and `protoncord.devices`: what a
+//! plugin asks the host to do on the PC for it, each call checked against
+//! what the user approved for that plugin.
+
+use super::{
+    MAX_BYTES, PluginContext,
+    extensions::enter,
+    generation::{catch_boundary, catch_host_status},
+    pc_bytes, pc_str,
+};
+use crate::{desktop, devices, net};
+use protoncord_phoenix_api::{
+    BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DIALOG_BUTTON, DIALOG_CLOSED,
+    DIALOG_INVALIDATED, DIALOG_MARKDOWN, DIALOG_MAX_BUTTONS, DesktopActiveFn, DesktopDialogV1, ERROR,
+    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, NOT_FOUND, NetRequestV1, OK, PcBytes, PcHandle, PcStr,
+    SECURITY_KEY_HMAC_SECRET, SECURITY_KEY_LARGE_BLOB, SecurityKeyRequestV1, SecurityKeyResultV1, Status,
+    TIMEOUT, TextSinkV1, UNSUPPORTED, USB_MAX_ENDPOINTS, UsbDeviceV1, UsbEndpointV1, UsbInterfaceV1,
+};
+use std::{
+    ffi::c_void,
+    path::{Component, Path},
+    sync::atomic::Ordering,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+/// How long after a click of something of the plugin's the clipboard and
+/// Notepad are its to use.
+const CLICK_MS: u64 = 5_000;
+/// The most dialogs one plugin may have open at once.
+const MAX_DIALOGS: usize = 2;
+/// The most a USB read may ask for at once.
+const MAX_USB_READ: u32 = 1 << 20;
+
+/// A structure a plugin lends, if it is at least the size this host knows.
+///
+/// # Safety
+/// A non-null `pointer` must be readable for the size its first field gives.
+unsafe fn lent<'a, T>(pointer: *const T) -> Option<&'a T> {
+    if pointer.is_null() || !pointer.is_aligned() {
+        return None;
+    }
+    // SAFETY: every such structure starts with its own size.
+    let size = unsafe { pointer.cast::<u32>().read() } as usize;
+    // SAFETY: the plugin says the structure is at least this large.
+    (size >= size_of::<T>()).then(|| unsafe { &*pointer })
+}
+
+fn clicked(context: &PluginContext) -> bool {
+    let clicked = context.clicked.load(Ordering::Relaxed);
+    clicked != 0 && super::now_ms().saturating_sub(clicked) <= CLICK_MS
+}
+
+/// Whether the plugin still wants what it asked for: it is still loaded, and
+/// its own `active`, if it gave one, says so.
+fn wanted(context: &PluginContext, active: Option<DesktopActiveFn>, user: *mut c_void) -> impl Fn() -> bool {
+    let user = user as usize;
+    move || {
+        context.generation.is_active()
+            && active.is_none_or(|active| {
+                // SAFETY: the plugin lends `active` and `user` for the call
+                // that this closure does not outlive.
+                catch_boundary(|| unsafe { active(user as *mut c_void) }).is_some_and(|still| still != 0)
+            })
+    }
+}
+
+/// Counts a dialog as open until dropped.
+struct Showing<'a>(&'a PluginContext);
+
+impl<'a> Showing<'a> {
+    fn begin(context: &'a PluginContext) -> Option<Self> {
+        let mut open = context.dialogs.load(Ordering::Acquire);
+        while open < MAX_DIALOGS {
+            match context.dialogs.compare_exchange_weak(open, open + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(context)),
+                Err(now) => open = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Showing<'_> {
+    fn drop(&mut self) {
+        self.0.dialogs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A title that says whose window it is, whatever the plugin calls it.
+fn titled(context: &PluginContext, title: &str) -> Option<String> {
+    let title = title.trim();
+    (title.chars().count() <= 120 && !title.chars().any(char::is_control)).then(|| {
+        let name = context.granted().name.as_str();
+        if title.is_empty() { format!("{name} (plugin)") } else { format!("{title} - {name} (plugin)") }
+    })
+}
+
+fn label(text: &str) -> bool {
+    (1..=40).contains(&text.chars().count()) && !text.chars().any(char::is_control)
+}
+
+pub(super) unsafe extern "C" fn net_request(
+    context: *mut c_void,
+    request: *const NetRequestV1,
+    status: *mut u32,
+    sink: *const BytesSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "net") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the request for this call.
+        let Some(request) = (unsafe { lent(request) }) else {
+            return INVALID_ARGUMENT;
+        };
+        if status.is_null() || sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let (Ok(method), Ok(url), Ok(headers), Ok(body)) = (
+            pc_str(request.method, "method"),
+            pc_str(request.url, "URL"),
+            pc_str(request.headers, "headers"),
+            pc_bytes(request.body),
+        ) else {
+            return INVALID_ARGUMENT;
+        };
+        let scopes = &context.granted().scopes;
+        let answer = net::plugin_request(
+            context.generation.id(),
+            &|host| scopes.allows_host(host),
+            method,
+            url,
+            headers,
+            body,
+            request.timeout_ms,
+            request.max_response,
+        );
+        match answer {
+            Ok((code, body)) => {
+                // SAFETY: both were checked above and are the plugin's to
+                // write through for this call.
+                unsafe {
+                    status.write(code);
+                    let sink = &*sink;
+                    (sink.write)(sink.context, PcBytes::from_borrowed(&body));
+                }
+                OK
+            }
+            Err(net::Refused::Invalid(why)) => {
+                context.logger.line(&context.id, "WARN", &format!("request refused: {why}"));
+                INVALID_ARGUMENT
+            }
+            Err(net::Refused::Host) => {
+                context.logger.line(&context.id, "WARN", "request refused: not a host this plugin was approved for");
+                DENIED
+            }
+            Err(net::Refused::Timeout) => TIMEOUT,
+            Err(net::Refused::TooLarge) => BUFFER_TOO_SMALL,
+            Err(net::Refused::Revoked) => INVALID_STATE,
+            Err(net::Refused::Failed(error)) => {
+                context.logger.line(&context.id, "WARN", &format!("request failed: {error}"));
+                ERROR
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_clipboard_text(context: *mut c_void, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_desktop("clipboard") || !clicked(context) {
+            return DENIED;
+        }
+        let Some(text) = desktop::clipboard_text() else {
+            return NOT_FOUND;
+        };
+        // SAFETY: the sink is the plugin's to write through for this call.
+        unsafe {
+            let sink = &*sink;
+            (sink.write)(sink.context, PcStr::from_borrowed(&text));
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_edit_file(context: *mut c_void, name: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(name) = pc_str(name, "file name") else {
+            return INVALID_ARGUMENT;
+        };
+        if !context.granted().scopes.allows_desktop("edit") || !clicked(context) {
+            return DENIED;
+        }
+        // One of the plugin's own files, by its name there and nothing more.
+        let mut parts = Path::new(name).components();
+        if !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) || name.contains(':') {
+            return INVALID_ARGUMENT;
+        }
+        let file = context.data_dir.join(name);
+        match desktop::read(&file, MAX_BYTES as u64) {
+            Ok(Some(_)) => {}
+            Ok(None) => return NOT_FOUND,
+            Err(_) => return DENIED,
+        }
+        match desktop::edit(&file) {
+            Ok(()) => OK,
+            Err(error) => {
+                context.logger.line(&context.id, "WARN", &format!("cannot open Notepad: {error}"));
+                ERROR
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_show(
+    context: *mut c_void,
+    dialog: *const DesktopDialogV1,
+    outcome: *mut u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the dialog for this call.
+        let Some(dialog) = (unsafe { lent(dialog) }) else {
+            return INVALID_ARGUMENT;
+        };
+        if outcome.is_null() || dialog.flags & !DIALOG_MARKDOWN != 0 {
+            return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_desktop("dialogs") {
+            return DENIED;
+        }
+        let (Ok(title), Ok(body), Ok(buttons), Ok(image)) = (
+            pc_str(dialog.title, "dialog title"),
+            pc_str(dialog.body, "dialog text"),
+            pc_str(dialog.buttons, "dialog buttons"),
+            pc_bytes(dialog.image),
+        ) else {
+            return INVALID_ARGUMENT;
+        };
+        let buttons: Vec<&str> = if buttons.is_empty() { Vec::new() } else { buttons.split('\n').collect() };
+        let Some(title) = titled(context, title) else {
+            return INVALID_ARGUMENT;
+        };
+        if buttons.len() > DIALOG_MAX_BUTTONS || !buttons.iter().all(|button| label(button)) {
+            return INVALID_ARGUMENT;
+        }
+        let Some(_showing) = Showing::begin(context) else {
+            return CONFLICT;
+        };
+        let active = wanted(context, dialog.active, dialog.user);
+        let image = (!image.is_empty()).then_some(image);
+        let shown = desktop::show(&title, body, dialog.flags & DIALOG_MARKDOWN != 0, &buttons, image, &active);
+        let code = match shown {
+            Ok(desktop::Outcome::Closed) => DIALOG_CLOSED,
+            Ok(desktop::Outcome::Invalidated) => DIALOG_INVALIDATED,
+            Ok(desktop::Outcome::Button(place)) => DIALOG_BUTTON + place as u32,
+            Err(desktop::Refused::Image) => return UNSUPPORTED,
+            Err(desktop::Refused::Failed(why)) => {
+                context.logger.line(&context.id, "WARN", &format!("cannot show its window: {why}"));
+                return ERROR;
+            }
+        };
+        // SAFETY: checked above; the plugin's to write for this call.
+        unsafe { outcome.write(code) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_ask(
+    context: *mut c_void,
+    title: PcStr,
+    accept: PcStr,
+    active: Option<DesktopActiveFn>,
+    user: *mut c_void,
+    sink: *const TextSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_desktop("dialogs") {
+            return DENIED;
+        }
+        let (Ok(title), Ok(accept)) = (pc_str(title, "dialog title"), pc_str(accept, "dialog button")) else {
+            return INVALID_ARGUMENT;
+        };
+        let Some(title) = titled(context, title) else {
+            return INVALID_ARGUMENT;
+        };
+        if !label(accept) {
+            return INVALID_ARGUMENT;
+        }
+        let Some(_showing) = Showing::begin(context) else {
+            return CONFLICT;
+        };
+        match desktop::ask(&title, accept, &wanted(context, active, user)) {
+            Ok(Some(text)) => {
+                // SAFETY: the sink is the plugin's to write through for this call.
+                unsafe {
+                    let sink = &*sink;
+                    (sink.write)(sink.context, PcStr::from_borrowed(&text));
+                }
+                OK
+            }
+            Ok(None) => CANCELLED,
+            Err(why) => {
+                context.logger.line(&context.id, "WARN", &format!("cannot ask for text: {why}"));
+                ERROR
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_save_file(context: *mut c_void, name: PcStr, bytes: PcBytes) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if !context.granted().scopes.allows_desktop("save") {
+            return DENIED;
+        }
+        let (Ok(name), Ok(bytes)) = (pc_str(name, "file name"), pc_bytes(bytes)) else {
+            return INVALID_ARGUMENT;
+        };
+        let Some((name, extension)) = desktop::file_name(name) else {
+            return INVALID_ARGUMENT;
+        };
+        let Some(_showing) = Showing::begin(context) else {
+            return CONFLICT;
+        };
+        let generation = &context.generation;
+        match desktop::save(&name, &extension, bytes, &|| generation.is_active()) {
+            Ok(true) => OK,
+            Ok(false) => CANCELLED,
+            Err(why) => {
+                context.logger.line(&context.id, "WARN", &format!("cannot save a file: {why}"));
+                ERROR
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_read_file(
+    context: *mut c_void,
+    path: PcStr,
+    max: u64,
+    sink: *const BytesSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let Ok(path) = pc_str(path, "file path") else {
+            return INVALID_ARGUMENT;
+        };
+        let path = match context.granted().scopes.wanted(path) {
+            Ok(Some(path)) => path,
+            Ok(None) => return NOT_FOUND,
+            Err(super::grants::Refused) => return DENIED,
+        };
+        match desktop::read(&path, max.min(MAX_BYTES as u64)) {
+            Ok(Some(bytes)) => {
+                // SAFETY: the sink is the plugin's to write through for this call.
+                unsafe {
+                    let sink = &*sink;
+                    (sink.write)(sink.context, PcBytes::from_borrowed(&bytes));
+                }
+                OK
+            }
+            Ok(None) => NOT_FOUND,
+            Err(true) => BUFFER_TOO_SMALL,
+            Err(false) => DENIED,
+        }
+    })
+}
+
+/// `desktop.protect` and `desktop.unprotect`.
+fn desktop_windows(context: *mut c_void, data: PcBytes, entropy: PcBytes, sink: *const BytesSinkV1, protect: bool) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let (Ok(data), Ok(entropy)) = (pc_bytes(data), pc_bytes(entropy)) else {
+            return INVALID_ARGUMENT;
+        };
+        if !context.granted().scopes.allows_desktop("protected") {
+            return DENIED;
+        }
+        let Some(output) = super::secrets::windows(data, entropy, protect) else {
+            return ERROR;
+        };
+        // SAFETY: the sink is the plugin's to write through for this call.
+        unsafe {
+            let sink = &*sink;
+            (sink.write)(sink.context, PcBytes::from_borrowed(&output));
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_protect(
+    context: *mut c_void,
+    data: PcBytes,
+    entropy: PcBytes,
+    sink: *const BytesSinkV1,
+) -> Status {
+    desktop_windows(context, data, entropy, sink, true)
+}
+
+pub(super) unsafe extern "C" fn desktop_unprotect(
+    context: *mut c_void,
+    data: PcBytes,
+    entropy: PcBytes,
+    sink: *const BytesSinkV1,
+) -> Status {
+    desktop_windows(context, data, entropy, sink, false)
+}
+
+pub(super) unsafe extern "C" fn devices_security_key(
+    context: *mut c_void,
+    request: *const SecurityKeyRequestV1,
+    result: *const SecurityKeyResultV1,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "devices") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends both for this call.
+        let (Some(request), Some(result)) = (unsafe { lent(request) }, unsafe { lent(result) }) else {
+            return INVALID_ARGUMENT;
+        };
+        let (Ok(relying_party), Ok(client_data), Ok(credential), Ok(salt)) = (
+            pc_str(request.relying_party, "relying party"),
+            pc_str(request.client_data, "client data"),
+            pc_bytes(request.credential),
+            pc_bytes(request.hmac_salt),
+        ) else {
+            return INVALID_ARGUMENT;
+        };
+        if !context.granted().scopes.allows_relying_party(relying_party) {
+            return DENIED;
+        }
+        let secret = match (request.flags, <&[u8; 32]>::try_from(salt)) {
+            (0, _) if salt.is_empty() => devices::Secret::None,
+            (SECURITY_KEY_LARGE_BLOB, _) if salt.is_empty() => devices::Secret::LargeBlob,
+            (SECURITY_KEY_HMAC_SECRET, Ok(salt)) => devices::Secret::Hmac(salt),
+            _ => return INVALID_ARGUMENT,
+        };
+        if !(1..=1024).contains(&credential.len())
+            || !(1..=4096).contains(&client_data.len())
+            || request.attachment > 2
+            || request.user_verification > 3
+        {
+            return INVALID_ARGUMENT;
+        }
+        let window = if context.window_handle.is_null() {
+            // SAFETY: plain call.
+            unsafe { GetForegroundWindow() }
+        } else {
+            context.window_handle
+        };
+        let generation = &context.generation;
+        let answer = devices::security_key(
+            generation.id(),
+            window,
+            &devices::KeyRequest {
+                relying_party,
+                client_data,
+                credential,
+                secret,
+                attachment: request.attachment,
+                user_verification: request.user_verification,
+                timeout_ms: request.timeout_ms,
+            },
+            &|| generation.is_active(),
+        );
+        match answer {
+            Ok(answer) => {
+                // SAFETY: the four sinks are the plugin's to write through
+                // for this call.
+                unsafe {
+                    for (sink, bytes) in [
+                        (&result.authenticator_data, &answer.authenticator_data),
+                        (&result.signature, &answer.signature),
+                        (&result.credential, &answer.credential),
+                        (&result.secret, &*answer.secret),
+                    ] {
+                        (sink.write)(sink.context, PcBytes::from_borrowed(bytes));
+                    }
+                }
+                OK
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Reports how a USB call went, with Windows' own error if the plugin
+/// wants it.
+fn reported<T>(result: Result<T, devices::UsbFailure>, os_error: *mut u32, done: impl FnOnce(T)) -> Status {
+    let (status, code) = match result {
+        Ok(value) => {
+            done(value);
+            (OK, 0)
+        }
+        Err(failure) => (failure.status, failure.os_error),
+    };
+    if !os_error.is_null() {
+        // SAFETY: a non-null `os_error` is the plugin's to write for this call.
+        unsafe { os_error.write(code) };
+    }
+    status
+}
+
+pub(super) unsafe extern "C" fn devices_usb_open(
+    context: *mut c_void,
+    device: *const UsbDeviceV1,
+    handle: *mut PcHandle,
+    os_error: *mut u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "devices") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the device for this call.
+        let Some(device) = (unsafe { lent(device) }) else {
+            return INVALID_ARGUMENT;
+        };
+        if handle.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: checked above; the plugin's to write for this call.
+        unsafe { handle.write(INVALID_HANDLE) };
+        if !context.granted().scopes.allows_usb(device.vendor, device.product) {
+            return DENIED;
+        }
+        let opened = devices::usb_open(
+            context.generation.id(),
+            device.interface_guid,
+            device.vendor,
+            device.product,
+            device.interface,
+        );
+        // A plugin unloaded meanwhile keeps nothing open.
+        if !context.generation.is_active() {
+            devices::revoke(context.generation.id());
+            return INVALID_STATE;
+        }
+        // SAFETY: as above.
+        reported(opened, os_error, |opened| unsafe { handle.write(opened) })
+    })
+}
+
+pub(super) unsafe extern "C" fn devices_usb_describe(
+    context: *mut c_void,
+    handle: PcHandle,
+    interface: *mut UsbInterfaceV1,
+    os_error: *mut u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "devices") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the structure for this call.
+        if unsafe { lent(interface.cast_const()) }.is_none() {
+            return INVALID_ARGUMENT;
+        }
+        reported(devices::usb_describe(context.generation.id(), handle), os_error, |described| {
+            let mut endpoints = [UsbEndpointV1::default(); USB_MAX_ENDPOINTS];
+            for (slot, endpoint) in endpoints.iter_mut().zip(&described.endpoints) {
+                *slot = UsbEndpointV1 {
+                    address: endpoint.address,
+                    kind: endpoint.kind,
+                    max_packet: endpoint.max_packet,
+                };
+            }
+            // SAFETY: checked above to be at least this structure, and the
+            // plugin's to write for this call. Its size is left as given.
+            unsafe {
+                (&raw mut (*interface).class).write(described.class);
+                (&raw mut (*interface).subclass).write(described.subclass);
+                (&raw mut (*interface).protocol).write(described.protocol);
+                (&raw mut (*interface).endpoint_count).write(described.endpoints.len().min(USB_MAX_ENDPOINTS) as u8);
+                (&raw mut (*interface).endpoints).write(endpoints);
+            }
+        })
+    })
+}
+
+pub(super) unsafe extern "C" fn devices_usb_write(
+    context: *mut c_void,
+    handle: PcHandle,
+    endpoint: u8,
+    timeout_ms: u32,
+    bytes: PcBytes,
+    sent: *mut u32,
+    os_error: *mut u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "devices") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(bytes) = pc_bytes(bytes) else {
+            return INVALID_ARGUMENT;
+        };
+        if sent.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let written = devices::usb_write(context.generation.id(), handle, endpoint, timeout_ms, bytes);
+        // SAFETY: checked above; the plugin's to write for this call.
+        reported(written, os_error, |count| unsafe { sent.write(count) })
+    })
+}
+
+pub(super) unsafe extern "C" fn devices_usb_read(
+    context: *mut c_void,
+    handle: PcHandle,
+    endpoint: u8,
+    timeout_ms: u32,
+    buffer: *mut u8,
+    capacity: u32,
+    received: *mut u32,
+    os_error: *mut u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "devices") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if buffer.is_null() || received.is_null() || !(1..=MAX_USB_READ).contains(&capacity) {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the plugin lends `capacity` writable bytes for this call.
+        let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, capacity as usize) };
+        let read = devices::usb_read(context.generation.id(), handle, endpoint, timeout_ms, buffer);
+        // SAFETY: checked above; the plugin's to write for this call.
+        reported(read, os_error, |count| unsafe { received.write(count) })
+    })
+}
+
+pub(super) unsafe extern "C" fn devices_usb_reset(
+    context: *mut c_void,
+    handle: PcHandle,
+    endpoint: u8,
+    os_error: *mut u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "devices") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        reported(devices::usb_reset(context.generation.id(), handle, endpoint), os_error, |()| ())
+    })
+}
+
+pub(super) unsafe extern "C" fn devices_usb_close(context: *mut c_void, handle: PcHandle) -> Status {
+    catch_host_status(|| {
+        // SAFETY: the context is the owner of this interface table.
+        let Some(context) = (unsafe { context.cast::<PluginContext>().as_ref() }) else {
+            return INVALID_ARGUMENT;
+        };
+        // Closing is allowed while unloading, which is when destructors run.
+        if devices::usb_close(context.generation.id(), handle) { OK } else { NOT_FOUND }
+    })
+}

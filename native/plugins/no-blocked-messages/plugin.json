@@ -1,0 +1,13 @@
+{
+  "id": "protonncord.no-blocked-messages",
+  "name": "NoBlockedMessages",
+  "version": "0.2.0",
+  "library": "protonncord_no_blocked_messages_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 6,
+  "enabled": false,
+  "capabilities": ["blocked_messages", "settings", "tasks", "desktop"],
+  "permissions": { "messages": ["hide"], "desktop": ["clipboard", "edit"] },
+  "description": "Hide all blocked/ignored messages from chat completely.",
+  "authors": ["ProtonnCord", "Vencord contributors", "Equicord contributors"]
+}

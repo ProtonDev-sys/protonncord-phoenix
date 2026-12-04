@@ -1,0 +1,194 @@
+//! Small data-flow views of Phoenix functions, for locating code by what it
+//! does rather than by exact bytes.
+
+use iced_x86::{
+    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register,
+};
+use protoncord_hook::Image;
+
+/// What a register holds at a call, as far as a linear walk can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Value {
+    Unknown,
+    /// `lea reg, [rbp/rsp + disp]`: a slot in the caller's frame.
+    Frame(Register, i64),
+    /// `lea reg, [rip + disp]`: a static address.
+    Static(usize),
+    Immediate(u64),
+}
+
+/// A direct call and its first four Win64 arguments.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Call {
+    pub(crate) at: usize,
+    pub(crate) target: usize,
+    pub(crate) args: [Value; 4],
+}
+
+const ARGS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+
+/// Decodes `code` starting at `address`.
+pub(crate) fn instructions(code: &[u8], address: usize) -> impl Iterator<Item = Instruction> + '_ {
+    let mut decoder = Decoder::with_ip(64, code, address as u64, DecoderOptions::NONE);
+    std::iter::from_fn(move || decoder.can_decode().then(|| decoder.decode()))
+        .filter(|instruction| !instruction.is_invalid())
+}
+
+/// The decoded function starting at `function`.
+pub(crate) fn function(image: &Image, function: usize) -> Option<Vec<Instruction>> {
+    Some(instructions(image.function_code(function)?, function).collect())
+}
+
+fn value_of(instruction: &Instruction) -> Value {
+    match instruction.code() {
+        Code::Lea_r64_m if instruction.is_ip_rel_memory_operand() => {
+            Value::Static(instruction.ip_rel_memory_address() as usize)
+        }
+        Code::Lea_r64_m
+            if matches!(instruction.memory_base(), Register::RBP | Register::RSP)
+                && instruction.memory_index() == Register::None =>
+        {
+            Value::Frame(
+                instruction.memory_base(),
+                instruction.memory_displacement64() as i64,
+            )
+        }
+        _ if instruction.mnemonic() == Mnemonic::Mov
+            && matches!(
+                instruction.op1_kind(),
+                OpKind::Immediate8
+                    | OpKind::Immediate32
+                    | OpKind::Immediate32to64
+                    | OpKind::Immediate64
+            ) =>
+        {
+            Value::Immediate(instruction.immediate(1))
+        }
+        _ => Value::Unknown,
+    }
+}
+
+/// Every direct call in `body`, with the argument registers it was given.
+/// `push imm; pop reg` counts as loading that immediate.
+pub(crate) fn calls(body: &[Instruction]) -> Vec<Call> {
+    let mut info = InstructionInfoFactory::new();
+    let mut registers = [Value::Unknown; 4];
+    let mut pushed = None;
+    let mut found = Vec::new();
+    for instruction in body {
+        if instruction.mnemonic() == Mnemonic::Call {
+            if instruction.op0_kind() == OpKind::NearBranch64 {
+                found.push(Call {
+                    at: instruction.ip() as usize,
+                    target: instruction.near_branch64() as usize,
+                    args: registers,
+                });
+            }
+            registers = [Value::Unknown; 4];
+            pushed = None;
+            continue;
+        }
+        let value = match (instruction.mnemonic(), pushed) {
+            (Mnemonic::Pop, Some(immediate)) => Value::Immediate(immediate),
+            _ => value_of(instruction),
+        };
+        // Only `push imm`; `push [mem]` and `push reg` carry no immediate.
+        pushed = (instruction.mnemonic() == Mnemonic::Push
+            && matches!(
+                instruction.op0_kind(),
+                OpKind::Immediate8to64 | OpKind::Immediate32to64
+            ))
+        .then(|| instruction.immediate(0));
+        for used in info.info(instruction).used_registers() {
+            if !matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::ReadWrite
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadCondWrite
+            ) {
+                continue;
+            }
+            if let Some(slot) = ARGS
+                .iter()
+                .position(|&arg| arg == used.register().full_register())
+            {
+                registers[slot] = if instruction.op0_register().full_register() == ARGS[slot] {
+                    value
+                } else {
+                    Value::Unknown
+                };
+            }
+        }
+    }
+    found
+}
+
+/// The direct call targets of the function at `address`, in order.
+pub(crate) fn call_targets(image: &Image, address: usize) -> Option<Vec<usize>> {
+    Some(
+        calls(&function(image, address)?)
+            .iter()
+            .map(|call| call.target)
+            .collect(),
+    )
+}
+
+/// Whether the function starting at `function` has a `lea` of an address
+/// whose bytes start with `text`, and where.
+pub(crate) fn loads_text(image: &Image, function: usize, text: &[u8]) -> Option<usize> {
+    function_loads(image, function)?
+        .into_iter()
+        .find(|&(_, target)| image.read(target, text.len()) == Some(text))
+        .map(|(site, _)| site)
+}
+
+/// Every `lea r64, [rip + disp]` in the function starting at `function`, as
+/// `(instruction address, target)`.
+pub(crate) fn function_loads(image: &Image, function: usize) -> Option<Vec<(usize, usize)>> {
+    Some(
+        instructions(image.function_code(function)?, function)
+            .filter(|instruction| {
+                instruction.code() == Code::Lea_r64_m && instruction.is_ip_rel_memory_operand()
+            })
+            .map(|instruction| {
+                (
+                    instruction.ip() as usize,
+                    instruction.ip_rel_memory_address() as usize,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The displacement of a memory operand, if it is `[base + disp]`.
+pub(crate) fn displacement(instruction: &Instruction, base: Register) -> Option<usize> {
+    (instruction.memory_base() == base && instruction.memory_index() == Register::None)
+        .then(|| usize::try_from(instruction.memory_displacement64() as i64).ok())
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_call_arguments() {
+        // lea rdx,[rip+0x10]; lea rcx,[rbp+0x540]; push 0xb; pop r8; call +0;
+        // lea rcx,[rbp+0x260]; call +0
+        let code = [
+            0x48, 0x8d, 0x15, 0x10, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x40, 0x05, 0x00, 0x00,
+            0x6a, 0x0b, 0x41, 0x58, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x8d, 0x60, 0x02,
+            0x00, 0x00, 0xe8, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let body: Vec<_> = instructions(&code, 0x1000).collect();
+        let found = calls(&body);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].args[0], Value::Frame(Register::RBP, 0x540));
+        assert_eq!(found[0].args[1], Value::Static(0x1017));
+        assert_eq!(found[0].args[2], Value::Immediate(0xb));
+        assert_eq!(found[1].args[0], Value::Frame(Register::RBP, 0x260));
+        assert_eq!(found[1].args[1], Value::Unknown);
+    }
+}

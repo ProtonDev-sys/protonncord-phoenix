@@ -1,0 +1,45 @@
+{
+  "channel": "1250000000000000001",
+  "aliceId": "1250000000000000002",
+  "bobId": "1250000000000000003",
+  "time": 1780000000000,
+  "plaintext": "PCEM text — Olá 🌍\n<@1250000000000000003>",
+  "alice": {
+    "createdAt": 1780000000000,
+    "hpkePrivateKey": "3eL62G09qYgCcqVk5xBPyJJWhfbRf3u7jn3mzx8Vd4I",
+    "hpkePublicKey": "0a9RwfxnfBlH3FmJPLTJlcjgA8xTW82gj7SUT4pxy3s",
+    "signingPrivateKey": "MC4CAQAwBQYDK2VwBCIEICIMngLQupS8i6VdrATCIx_kSg2kOTajx4j1KdlAOLnL",
+    "signingPublicKey": "OwtcBS7LRvqdkCvAZwgrexoErktezeXzvwbGUnisARY"
+  },
+  "bob": {
+    "createdAt": 1780000000000,
+    "hpkePrivateKey": "WbHM3Vo-DyEmz-UF6FHnmDob5j0r13__V_xdqg3oICU",
+    "hpkePublicKey": "wGNLHRoa3Qbx39hCE2CbTwfbDnbgkjT3Dlxlf8CM3lI",
+    "signingPrivateKey": "MC4CAQAwBQYDK2VwBCIEIL2rqsWDJZ_s8G1iksiEpN-0vtkYSoA8MJy_u_EL40hT",
+    "signingPublicKey": "gHRE8URtNBnKzjbbQSRGJAcY1a0j6-H1g5p5f1UaOL8"
+  },
+  "pubAlice": {
+    "userId": "1250000000000000002",
+    "signingPublicKey": "OwtcBS7LRvqdkCvAZwgrexoErktezeXzvwbGUnisARY",
+    "hpkePublicKey": "0a9RwfxnfBlH3FmJPLTJlcjgA8xTW82gj7SUT4pxy3s",
+    "fingerprint": "nVLVMSCHzI7OUSUTUyyODyV2nZEnyVH98DIt-m9qEWI"
+  },
+  "pubBob": {
+    "userId": "1250000000000000003",
+    "signingPublicKey": "gHRE8URtNBnKzjbbQSRGJAcY1a0j6-H1g5p5f1UaOL8",
+    "hpkePublicKey": "wGNLHRoa3Qbx39hCE2CbTwfbDnbgkjT3Dlxlf8CM3lI",
+    "fingerprint": "FOqKZi5KlT_S7yb1mt7nVDQEes5JBxKaqZNtiY4ZOJQ"
+  },
+  "profileInput": "m4V7ieO-eIkqSYH-XVWZg-dTdFe3TsoIKMnS6lKHLAs",
+  "binding": "MCowBQYDK2VwAyEAYvUU2DEWE52JnSOZm4a4ffOkKv-NK44LL41nox8Q5CQ",
+  "rootFingerprint": "c4jzPRA88QFeS8cCtHZm899G9FixIooX_opk0K51wW8",
+  "vaultKey": "cFg8A4cbopFkRF6-mOnxyYNIL3lcvh3JWTGKxqJMBkQ",
+  "oneKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "formatted": "9D52 D531 2087 CC8E CE51 2513 532C 8E0F 2576 9D91 27C9 51FD F032 2DFA 6F6A 1162",
+  "announcement": "PCEK1:{\"v\":1,\"t\":\"k\",\"u\":\"1250000000000000002\",\"d\":1780000000000,\"s\":\"OwtcBS7LRvqdkCvAZwgrexoErktezeXzvwbGUnisARY\",\"e\":\"0a9RwfxnfBlH3FmJPLTJlcjgA8xTW82gj7SUT4pxy3s\",\"z\":\"EdNPvtRVRP1y5RVXkFrE0anWL4aVgp6WT1cH-ZdhGWVI7hFT-YycMD2hJMfQ123d8xhh6T7aqxYQyNKvv7YFAw\"}",
+  "messages": [
+    "PCEM1:{\"v\":1,\"t\":\"m\",\"i\":\"ea016acc-4da6-4746-a1d0-5a9048ec756f\",\"c\":\"1250000000000000001\",\"s\":\"1250000000000000002\",\"d\":1780000000000,\"q\":1,\"k\":\"nVLVMSCHzI7OUSUTUyyODyV2nZEnyVH98DIt-m9qEWI\",\"r\":[{\"u\":\"1250000000000000002\",\"e\":\"S_Dnfqs3CLQGiX4W_DI8kfpODjmwumZwYHA0oQOAXFo\",\"x\":\"nd_J07HzD7lR2aPJYhO8QzXrAlWlA0NA9I60Ee9g55T6yXjQNE-iRrva9cvARERn\"},{\"u\":\"1250000000000000003\",\"e\":\"PnAut7692MVV7pf4taJ9zD81Dx2NkNaAFeKiXKloB0w\",\"x\":\"OLvI_e_YNpW_nzSDld_M75lOPPw7lqLuCxhShVCevv9nFL0T8Yjpus57_Gcxm4QI\"}],\"n\":\"wG2QiaMcPjsEgMGZ\",\"x\":\"6yYXiHSssH8hjnnFSLn4SRE6P5Uu_GDIuShfp0A5F_m-JmZiteHrpPPCDDJ6TJsWviyZv8PmdxUVhvAxzuQ\",\"z\":\"Uh5WzQt8-YbR9T5miJwOwhIeYlg5YXVpW8-xVgqLR9Bm-kz_xVhPQ5aj9LH4hUua3lyMiqDdaMajZJerXfDYAw\"}",
+    "PCEM2:[\"lCT0_gAZWvlamD9YwLm8BA\",1780000000000,2,\"nVLVMSCHzI7OUSUTUyyODyV2nZEnyVH98DIt-m9qEWI\",[[\"1250000000000000002\",\"GB62xtrIl6Ep1hxvQj5P1I9SfFbSN3r9-wDoMwdvvWA\",\"qlF-8gX98DT5Kajwa0j3OlXQhedR9Y9WivEZnQCDil_ZApx9NurkcpTbWMhKYm4p\"],[\"1250000000000000003\",\"DouNNUbfBpwi6iG4z80U4bFrVpdhVUj6TQ6dOh0Dv3g\",\"oyhTDpvDIt1nNdg_xQK8oeo-EUHDvP8X_WPGjo2c6-T-Tgq0TozLz3ngkQaFPO6E\"]],\"NFn9vSEUmBi-HWgc\",\"zOG3jusnmtWiGVfqKeHbuOGPEAlJV4vksEc0r558YCYxEyZCg79q6VmYkLZl9P58FTdWuxBC2PXLGkzkY7I\",\"UwFSjd0HRcBmzdRpMDqXwmnnHSbM4zoOGglWpFftmrlHxzaP5ThLcxEyu8DUHrWXEiu-f7VuSTErZcWGADKyAw\"]",
+    "PCEM3:[\"h4tB6qaxaX1EzU-8l4o0pQ\",1780000000000,3,\"nVLVMSCHzI7OUSUTUyyODyV2nZEnyVH98DIt-m9qEWI\",[[\"1250000000000000002\",\"swkri7FCdoehcWvdm4_O8HMA5fhCKxqApIbDoqH0Q1c\",\"G_swOof_QfGGMTt2bzI0PNzjDBbpILrYadRu8hhiKwXjKjGSEZCfRFRJU0WG2HNY\"],[\"1250000000000000003\",\"xbbDNWtFNiklSaSzAC84CL3IQq9SaRhv1HvCxuTezlU\",\"xeVYjiPcgBt6Z6ZkqeI7ZZPU9ADaqlV8BJWchglE4UR1qyZE1dTU9oFW3MWynp40\"]],[\"<@1250000000000000003>\"],\"biWrZPNMIhdPYRFA\",\"yqGeqG1CxJP_mkIDu2WCqB1efxa-LG1TyjxFjMciN8rddoQBcBWALOtLcHyud1cB5wvq_YKHNdpbC6xccns\",\"08zd9IjYmyMQzJk3C1TENvI6DMRZZ0wjPzqAPyD8_JYVplnW93fmYJFqGCwVMXhfyuzmzbItO3EHUoBUUrnRDg\"]"
+  ]
+}

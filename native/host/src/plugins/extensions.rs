@@ -1,0 +1,245 @@
+use super::{
+    PluginContext,
+    generation::{catch_host_status, catch_plugin_status},
+    pc_str,
+};
+use crate::{blocked_messages, quests, spotify, translation};
+use protoncord_phoenix_api::{
+    BLOCKED_KNOWN_FLAGS, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, OK, PcId, PcOp, PcStr,
+    Status, TextSinkV1, TranslateFn,
+};
+use std::{ffi::c_void, slice, sync::Arc};
+
+pub(super) fn revoke(owner: u64) {
+    translation::revoke(owner);
+    quests::set_hidden(owner, false);
+    quests::revoke(owner);
+    spotify::revoke(owner);
+    blocked_messages::revoke(owner);
+    crate::net::revoke(owner);
+    crate::devices::revoke(owner);
+}
+
+pub(super) unsafe extern "C" fn configure_blocked_messages(
+    context: *mut c_void,
+    flags: u32,
+    override_users: *const PcId,
+    override_count: usize,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "blocked_messages", &["messages:hide"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if flags & !BLOCKED_KNOWN_FLAGS != 0 {
+            return INVALID_ARGUMENT;
+        }
+        if override_count > blocked_messages::MAX_OVERRIDE_USERS {
+            return INVALID_ARGUMENT;
+        }
+        if override_count > 0 && (override_users.is_null() || !override_users.is_aligned()) {
+            return INVALID_ARGUMENT;
+        }
+        let overrides = if override_count == 0 {
+            &[][..]
+        } else {
+            // SAFETY: caller provides a readable slice of `override_count` snowflakes for this call.
+            unsafe { slice::from_raw_parts(override_users, override_count) }
+        };
+        let owner = context.generation.id();
+        blocked_messages::configure(owner, flags, overrides);
+        if !context.generation.is_active() {
+            blocked_messages::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn configure_spotify(context: *mut c_void, flags: u32) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "spotify", &["discord:connections"]) { Ok(values) => values, Err(status) => return status };
+        let known = protoncord_phoenix_api::SPOTIFY_PREMIUM | protoncord_phoenix_api::SPOTIFY_NO_AUTO_PAUSE;
+        if flags & !known != 0 { return INVALID_ARGUMENT; }
+        let owner = context.generation.id();
+        spotify::configure(owner, flags);
+        if !context.generation.is_active() { spotify::revoke(owner); return INVALID_STATE; }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn quest_account(context: *mut c_void, output: *mut u64) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "quests", &["account:identity"]) { Ok(values) => values, Err(status) => return status };
+        if output.is_null() { return INVALID_ARGUMENT; }
+        match crate::send::account() {
+            Some(account) => { unsafe { output.write(account) }; OK }
+            None => INVALID_STATE,
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn quest_request(context: *mut c_void, account: u64, method: PcStr, path: PcStr, body: PcStr, status: *mut u32, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "quests", &["api:quests"]) { Ok(values) => values, Err(status) => return status };
+        if status.is_null() || sink.is_null() { return INVALID_ARGUMENT; }
+        let (Ok(method), Ok(path), Ok(body)) = (pc_str(method, "method"), pc_str(path, "path"), pc_str(body, "quest body")) else { return INVALID_ARGUMENT; };
+        match quests::request(account, method, path, body, || context.generation.is_active()) {
+            Ok((code, response)) => {
+                unsafe {
+                    status.write(code);
+                    let sink = &*sink;
+                    (sink.write)(sink.context, PcStr::from_borrowed(&response));
+                }
+                OK
+            }
+            Err(error) => { context.logger.line("quests", "WARN", &error); ERROR }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn configure_quests(context: *mut c_void, json: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "quests", &["discord:interface"]) { Ok(values) => values, Err(status) => return status };
+        let Ok(json) = pc_str(json, "quest settings") else { return INVALID_ARGUMENT; };
+        if quests::configure(context.generation.id(), &context.id, json).is_err() { return INVALID_ARGUMENT; }
+        if !context.generation.is_active() { quests::revoke(context.generation.id()); return INVALID_STATE; }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn publish_quests(context: *mut c_void, json: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "quests", &["discord:interface"]) { Ok(values) => values, Err(status) => return status };
+        let Ok(json) = pc_str(json, "quest view") else { return INVALID_ARGUMENT; };
+        if quests::publish(context.generation.id(), &context.id, json).is_err() { return INVALID_ARGUMENT; }
+        if !context.generation.is_active() { quests::revoke(context.generation.id()); return INVALID_STATE; }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn notify_quests(context: *mut c_void, title: PcStr, body: PcStr, sound: PcStr, volume: u32) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "quests", &["discord:notifications"]) { Ok(values) => values, Err(status) => return status };
+        let (Ok(title), Ok(body), Ok(sound)) = (pc_str(title, "title"), pc_str(body, "notification"), pc_str(sound, "sound")) else { return INVALID_ARGUMENT; };
+        quests::notify(title, body, sound, volume).map_or(ERROR, |()| OK)
+    })
+}
+
+/// The calling plugin's context, if it has the interface and every one of
+/// the permissions in `needs`, each written as `grants::Scopes::holds`
+/// takes them. An interface by itself allows nothing of the user's.
+fn permitted(
+    context: *mut c_void,
+    capability: &str,
+    needs: &[&str],
+) -> Result<(&'static PluginContext, super::generation::InFlightGuard), Status> {
+    let (context, guard) = enter(context, capability)?;
+    if !needs.iter().all(|permission| context.granted().scopes.holds(permission)) {
+        return Err(DENIED);
+    }
+    Ok((context, guard))
+}
+
+/// The calling plugin's context, if it has the interface.
+pub(super) fn enter(
+    context: *mut c_void,
+    capability: &str,
+) -> Result<(&'static PluginContext, super::generation::InFlightGuard), Status> {
+    // SAFETY: context is the owner of this host interface table.
+    let context = unsafe { context.cast::<PluginContext>().as_ref() }.ok_or(INVALID_ARGUMENT)?;
+    if !context.capabilities.contains(capability) {
+        return Err(DENIED);
+    }
+    let guard = context.generation.try_enter().ok_or(INVALID_STATE)?;
+    Ok((context, guard))
+}
+
+pub(super) unsafe extern "C" fn set_translator(
+    context: *mut c_void,
+    handler: Option<TranslateFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "translation", &["messages:read_selected"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(handler) = handler else {
+            translation::revoke(owner);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let callback = Arc::new(move |request, text: &str| {
+            let _guard = generation.try_enter().ok_or(INVALID_STATE)?;
+            let status = catch_plugin_status(|| unsafe {
+                handler(user as *mut c_void, request, PcStr::from_borrowed(text))
+            });
+            if status == OK { Ok(()) } else { Err(status) }
+        });
+        if let Err(status) = translation::set_handler(owner, callback) {
+            return status;
+        }
+        if !context.generation.is_active() {
+            translation::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn translation_active(context: *mut c_void, request: PcOp) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "translation", &[]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if translation::active(context.generation.id(), request) {
+            OK
+        } else {
+            INVALID_STATE
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn finish_translation(
+    context: *mut c_void,
+    request: PcOp,
+    text: PcStr,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "translation", &["messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(text) = pc_str(text, "translated text") else {
+            return INVALID_ARGUMENT;
+        };
+        if text.len() > translation::MAX_TEXT {
+            return INVALID_ARGUMENT;
+        }
+        translation::finish(context.generation.id(), request, text)
+            .map_or_else(|status| status, |()| OK)
+    })
+}
+
+pub(super) unsafe extern "C" fn hide_quest_bar(context: *mut c_void, hidden: u8) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "quests", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if hidden > 1 {
+            return INVALID_ARGUMENT;
+        }
+        let owner = context.generation.id();
+        quests::set_hidden(owner, hidden == 1);
+        if !context.generation.is_active() {
+            quests::set_hidden(owner, false);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}

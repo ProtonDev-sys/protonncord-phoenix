@@ -1,0 +1,200 @@
+//! `install`, `uninstall`, `plugin` and `package`.
+//!
+//! What is installed, and how, is `protoncord-installer`'s: the same code
+//! puts a developer's build in place here and a user's download in place
+//! from `ProtonnCord-Setup.exe`, which `package` makes.
+
+use crate::files::{self, Result};
+use protoncord_installer::{
+    install::{self as installer, Options, Places, Route},
+    payload::Payload,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const RUNTIME: [&str; 4] = [
+    "protoncord.exe",
+    "protoncordw.exe",
+    "protoncord_phoenix_host.dll",
+    // The program each plugin runs in, sandboxed.
+    "protoncord-plugin.exe",
+];
+/// Bundled plugins that are for developing ProtonnCord, not for using it.
+const DEVELOPMENT: [&str; 1] = ["diagnostics"];
+
+pub fn install() -> Result {
+    files::build()?;
+    let places = Places::standard()?;
+    migrate(&places.home)?;
+    // Building it here and installing it is the developer's say-so for
+    // what the bundled plugins ask for.
+    let runtime = installer::apply(&payload(true)?, &places, Options { route: Route::Ask, approve: true })?;
+    if let Ok(legacy) = files::legacy() {
+        let _ = fs::remove_dir_all(legacy.join("runtime"));
+    }
+    println!("Installed the runtime in {}", runtime.display());
+    println!("Plugins and themes: {}", places.home.display());
+    println!("Start Discord Phoenix normally; ProtonnCord loads with it.");
+    Ok(())
+}
+
+/// Makes `target\dist\ProtonnCord-Setup.exe`: the setup program with the
+/// runtime, the plugins and the example themes of this build after it.
+pub fn package() -> Result<PathBuf> {
+    files::build()?;
+    let payload = payload(false)?;
+    let mut setup = fs::read(files::release().join("protonncord-setup.exe"))
+        .map_err(|error| format!("cannot read the setup program: {error}"))?;
+    setup.extend(payload.pack()?);
+    // What a user downloads must come back out as what went in.
+    if Payload::unpack(&setup)?.as_ref() != Some(&payload) {
+        return Err("the packaged setup program does not hold what was put in it".into());
+    }
+    let dist = files::root().join("target").join("dist");
+    fs::create_dir_all(&dist).map_err(|error| error.to_string())?;
+    let destination = dist.join(installer::SETUP);
+    files::replace(&destination, &setup).map_err(|error| error.to_string())?;
+    println!(
+        "{} ({:.1} MB): ProtonnCord {} with {} plugins",
+        destination.display(),
+        setup.len() as f64 / 1_048_576.0,
+        payload.version,
+        payload.folders("plugins").len()
+    );
+    Ok(destination)
+}
+
+/// The version of this build.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// What this build installs: the runtime, the bundled plugins (with the
+/// ones only developers want if `development`) and the example themes.
+fn payload(development: bool) -> Result<Payload> {
+    let read = |path: PathBuf| fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()));
+    let mut payload = Payload { version: version().to_owned(), files: Vec::new() };
+    for name in RUNTIME {
+        payload.files.push((format!("runtime/{name}"), read(files::release().join(name))?));
+    }
+    for plugin in folders(&files::root().join("native").join("plugins"), "plugin.json") {
+        let folder = plugin.file_name().expect("a folder").to_string_lossy().into_owned();
+        if !development && DEVELOPMENT.contains(&folder.as_str()) {
+            continue;
+        }
+        let (manifest, library, bytes) = built_plugin(&plugin)?;
+        payload.files.push((format!("plugins/{folder}/plugin.json"), manifest));
+        payload.files.push((format!("plugins/{folder}/{library}"), bytes));
+    }
+    for theme in folders(&files::root().join("themes"), "theme.json") {
+        let folder = theme.file_name().expect("a folder").to_string_lossy().into_owned();
+        payload.files.push((format!("themes/{folder}/theme.json"), read(theme.join("theme.json"))?));
+    }
+    Ok(payload)
+}
+
+/// The folders in `root` that hold a file named `marker`, in order.
+fn folders(root: &Path, marker: &str) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.join(marker).is_file())
+        .collect();
+    folders.sort();
+    folders
+}
+
+/// The manifest of the plugin in `source`, and its library as built.
+fn built_plugin(source: &Path) -> Result<(Vec<u8>, String, Vec<u8>)> {
+    let path = source.join("plugin.json");
+    let manifest = fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let text = String::from_utf8_lossy(&manifest);
+    let library = serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
+        .ok()
+        .and_then(|manifest| manifest.get("library")?.as_str().map(str::to_owned))
+        .ok_or_else(|| format!("{} has no library", path.display()))?;
+    let built = files::release().join(&library);
+    let bytes = fs::read(&built).map_err(|error| format!("cannot read {}: {error}", built.display()))?;
+    Ok((manifest, library, bytes))
+}
+
+/// Builds `native/plugins/<name>` into the plugins folder. A running
+/// ProtonnCord reloads it.
+pub fn plugin(name: &str) -> Result {
+    let source = files::root().join("native").join("plugins").join(name);
+    if !source.join("plugin.json").is_file() {
+        return Err(format!("{} has no plugin.json", source.display()));
+    }
+    let manifest = source.join("Cargo.toml");
+    files::cargo(&[
+        "build",
+        "--release",
+        "--manifest-path",
+        &manifest.to_string_lossy(),
+    ])?;
+    let installed = install_plugin(&source, &files::home()?.join("plugins"))?;
+    println!("Installed {}", installed.display());
+    Ok(())
+}
+
+/// Moves plugins, themes and plugin data from where earlier versions kept
+/// them. Existing files are left alone, so this is safe to repeat.
+fn migrate(home: &Path) -> Result {
+    let legacy = files::legacy()?;
+    for folder in ["plugins", "themes", "data"] {
+        let source = legacy.join(folder);
+        if source.is_dir() {
+            files::copy_tree(&source, &home.join(folder))
+                .map_err(|error| format!("cannot move {}: {error}", source.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies a built plugin into `plugins\<id>`, keeping whether the user had
+/// it enabled.
+///
+/// Installing a plugin this way is the user's say-so for what it asks for:
+/// it is approved here, as switching it on in settings would, so it runs
+/// without being asked about again.
+pub fn install_plugin(source: &Path, plugins: &Path) -> Result<PathBuf> {
+    let (manifest, library, bytes) = built_plugin(source)?;
+    installer::plugin(&[("plugin.json", &manifest), (&library, &bytes)], plugins, true)
+}
+
+/// A runtime's console tool from before the runtime in use was named in a
+/// file, to remove the route such an install set.
+fn earlier_tool(local: &Path) -> Option<PathBuf> {
+    fs::read_dir(local.join("runtime"))
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path().join("protoncord.exe"))
+        .filter(|path| path.is_file())
+        .max_by_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
+}
+
+/// Removes the route and the runtime. Plugins, themes and their data stay.
+pub fn uninstall() -> Result {
+    let places = Places::standard()?;
+    if places.installed().is_none()
+        && let Some(tool) = earlier_tool(&places.local)
+    {
+        let status = Command::new(tool)
+            .arg("uninstall-route")
+            .arg("--phoenix")
+            .arg(&places.phoenix)
+            .status()
+            .map_err(|e| format!("cannot remove route: {e}"))?;
+        if !status.success() {
+            return Err("route removal was not completed".into());
+        }
+    }
+    installer::remove(&places, Route::Ask, false, false)?;
+    println!("Plugins, themes and data were kept in {}", places.home.display());
+    Ok(())
+}

@@ -1,0 +1,22 @@
+{
+  "id": "protoncord.messaging-check",
+  "name": "Messaging live check",
+  "version": "0.2.0",
+  "library": "protoncord_messaging_check.dll",
+  "abi_major": 1,
+  "min_abi_minor": 2,
+  "enabled": false,
+  "capabilities": [
+    "messaging",
+    "tasks"
+  ],
+  "permissions": {
+    "messages": ["read", "send", "rewrite", "display", "files"],
+    "account": ["identity", "conversations"],
+    "environment": ["PROTONCORD_LIVE_CHANNEL", "PROTONCORD_LIVE_PROJECT_IMAGE", "PROTONCORD_LIVE_EDIT"]
+  },
+  "description": "Test only: a live round trip of the messaging API in the @Protonn DM.",
+  "authors": [
+    "ProtonCord"
+  ]
+}

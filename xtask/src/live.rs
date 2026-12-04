@@ -1,0 +1,540 @@
+//! `live-messaging`: a live round trip of the messaging API in the @Protonn
+//! test DM, driven by the test-only plugin in `xtask/fixtures/messaging-check`
+//! (never bundled). It sends a key announcement, an encrypted text and an
+//! encrypted file, reads them back, decrypts both, then opens the DM by name
+//! and reads the decrypted text on screen. Nothing is typed.
+
+use crate::{
+    files::{self, Result},
+    install,
+    phoenix::{Phoenix, set_enabled},
+    screen,
+};
+use std::{
+    fs,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
+
+const CONVERSATION: &str = "Protonn";
+const TAG: &str = "[protoncord.messaging-check] ";
+
+/// The test DM's ID, which is the tester's own and so not in the source:
+/// `PROTONCORD_LIVE_CHANNEL`, or the file `.protonncord\live-channel` in the
+/// user's profile. The test plugin still checks that it is the DM with
+/// @Protonn before touching it.
+fn channel() -> Result<String> {
+    let kept = std::env::var_os("USERPROFILE").map(|profile| PathBuf::from(profile).join(".protonncord").join("live-channel"));
+    let id = match std::env::var("PROTONCORD_LIVE_CHANNEL") {
+        Ok(id) => id,
+        Err(_) => kept.as_ref().and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default(),
+    };
+    let id = id.trim();
+    if id.is_empty() || id.parse::<u64>().is_err() {
+        return Err(format!(
+            "which conversation is the test DM is not set: put its channel ID in PROTONCORD_LIVE_CHANNEL or in {}",
+            kept.map_or_else(|| "live-channel in your profile's .protonncord folder".to_owned(), |path| path.display().to_string())
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+pub fn run() -> Result {
+    let channel = channel()?;
+    files::build()?;
+    let home = files::test_home("live-messaging")?;
+    let plugin = install::install_plugin(
+        &files::root().join("xtask").join("fixtures").join("messaging-check"),
+        &home.join("plugins"),
+    )?;
+    set_enabled(&plugin, true)?;
+    let phoenix = Phoenix::launch(&home, &[("PROTONCORD_LIVE_CHANNEL", &channel)])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+
+    // The plugin runs the API round trip and logs each step.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut printed = 0;
+    let marker = loop {
+        let log = phoenix.log();
+        let steps: Vec<&str> = log.lines().filter_map(|l| l.split_once(TAG).map(|(_, s)| s)).collect();
+        for step in &steps[printed.min(steps.len())..] {
+            println!("  {step}");
+        }
+        printed = steps.len();
+        if !alive(phoenix.pid) {
+            return Err(format!(
+                "the test Phoenix exited after: {}",
+                steps.last().unwrap_or(&"startup")
+            ));
+        }
+        if let Some(failure) = steps.iter().find(|s| s.starts_with("FAIL")) {
+            return Err(format!("live messaging check: {failure}"));
+        }
+        if steps.contains(&"PASS") {
+            break steps
+                .iter()
+                .find_map(|s| s.strip_prefix("reveal: registered "))
+                .ok_or("no revealed marker")?
+                .to_owned();
+        }
+        if Instant::now() > deadline {
+            return Err("the live messaging check did not finish".into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+
+    // Phoenix replaces its startup window with the main one; let it settle.
+    thread::sleep(Duration::from_secs(15));
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    screen::send_to_back(window);
+    // Open the conversation by its name in the DM list, never by position.
+    let captures = home.join("captures");
+    std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let home_view = screen::capture(window)?;
+    let row = screen::read_text(&home_view)?
+        .into_iter()
+        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
+    let (x, y) = row.center();
+    screen::click(window, x, y);
+    let placeholder = format!("Message @{CONVERSATION}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        thread::sleep(Duration::from_secs(2));
+        let opened = screen::capture(window)?;
+        opened.save(&captures.join("conversation.png"));
+        let lines = screen::read_text(&opened)?;
+        if !lines.iter().any(|line| line.text.contains(&placeholder)) {
+            return Err(format!("the open conversation is not @{CONVERSATION}"));
+        }
+        // OCR splits and drops characters; the run's timestamp is distinctive.
+        let stamp = marker.rsplit(' ').next().unwrap_or(&marker);
+        if lines.iter().any(|line| line.text.contains(stamp)) {
+            println!("Decrypted text shown in the conversation: {marker}");
+            println!("Screenshot: {}", captures.join("conversation.png").display());
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the decrypted text never appeared on screen; see {}",
+                captures.join("conversation.png").display()
+            ));
+        }
+    }
+}
+
+/// The colour of the fixture's image.
+fn is_image_colour(pixel: [u8; 3]) -> bool {
+    pixel[0] > 230 && pixel[1] < 40 && pixel[2] > 230
+}
+
+/// The lowest block of the fixture's image colour in a capture, as
+/// (left, top, right, bottom).
+fn image_block(capture: &screen::Capture) -> Option<(i32, i32, i32, i32)> {
+    let row = |y: i32| {
+        let xs: Vec<i32> = (0..capture.width).filter(|&x| is_image_colour(capture.pixel(x, y))).collect();
+        (xs.len() >= 40).then(|| (xs[0], xs[xs.len() - 1]))
+    };
+    let bottom = (0..capture.height).rev().find(|&y| row(y).is_some())?;
+    let top = (0..=bottom).rev().take_while(|&y| row(y).is_some()).last()?;
+    let (left, right) = row((top + bottom) / 2)?;
+    Some((left, top, right, bottom))
+}
+
+/// `live-image`: draws every envelope already in the @Protonn test DM as one
+/// plain image (nothing is sent), clicks it and checks that Phoenix shows it
+/// in its own media viewer instead of handing its URL to the shell. The
+/// host's open probe refuses shell opens, so no browser can start.
+pub fn image() -> Result {
+    let channel = channel()?;
+    files::build()?;
+    let home = files::test_home("live-image")?;
+    let plugin = install::install_plugin(
+        &files::root().join("xtask").join("fixtures").join("messaging-check"),
+        &home.join("plugins"),
+    )?;
+    set_enabled(&plugin, true)?;
+    let phoenix = Phoenix::launch(&home, &[("PROTONCORD_LIVE_CHANNEL", &channel), ("PROTONCORD_LIVE_PROJECT_IMAGE", "1"), ("PROTONCORD_PROBE_OPEN", "1")])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    phoenix.wait_for_log("image projector registered", 1, Duration::from_secs(60))?;
+
+    // Phoenix replaces its startup window with the main one; let it settle.
+    thread::sleep(Duration::from_secs(15));
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    screen::send_to_back(window);
+    let captures = home.join("captures");
+    std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    // Open the conversation by its name in the DM list, never by position.
+    let home_view = screen::capture(window)?;
+    home_view.save(&captures.join("image-home.bmp"));
+    let row = screen::read_text(&home_view)?
+        .into_iter()
+        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .ok_or_else(|| {
+            format!(
+                "no \"{CONVERSATION}\" row in the DM list; see {}",
+                captures.join("image-home.bmp").display()
+            )
+        })?;
+    let (x, y) = row.center();
+    screen::click(window, x, y);
+    let placeholder = format!("Message @{CONVERSATION}");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let (before, block) = loop {
+        thread::sleep(Duration::from_secs(2));
+        let opened = screen::capture(window)?;
+        opened.save(&captures.join("image-before.bmp"));
+        if !screen::read_text(&opened)?.iter().any(|line| line.text.contains(&placeholder)) {
+            return Err(format!("the open conversation is not @{CONVERSATION}"));
+        }
+        if let Some(block) = image_block(&opened) {
+            break (opened, block);
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "no projected image appeared; see {}",
+                captures.join("image-before.bmp").display()
+            ));
+        }
+    };
+    let (left, top, right, bottom) = block;
+    println!("Image drawn at {left},{top}..{right},{bottom} of {}x{}", before.width, before.height);
+    let log_before = phoenix.log().lines().count();
+    screen::click(window, (left + right) / 2, (top + bottom) / 2);
+    thread::sleep(Duration::from_secs(4));
+    let after = screen::capture(window)?;
+    after.save(&captures.join("image-after.bmp"));
+    let log = phoenix.log();
+    for line in log.lines().skip(log_before) {
+        println!("  {line}");
+    }
+    let shown = image_block(&after);
+    println!("After the click the image is at {shown:?}");
+    for line in screen::read_text(&after)? {
+        println!("  text {} {} {:?}", line.x, line.y, line.text);
+    }
+    println!("Screenshots: {}", captures.display());
+    if log.contains("shell open refused") {
+        return Err("the click handed the image to the shell instead of the media viewer".into());
+    }
+    // The viewer dims the conversation and draws the image again in the
+    // middle of the window, so the lowest block of its colour moves there.
+    let Some((shown_left, shown_top, shown_right, shown_bottom)) = shown else {
+        return Err("the image is no longer drawn after the click".into());
+    };
+    if (shown_top - top).abs() < 40 {
+        return Err("the click did not open the media viewer: the image did not move".into());
+    }
+    let centre = ((shown_left + shown_right) / 2, (shown_top + shown_bottom) / 2);
+    if (centre.0 - after.width / 2).abs() > after.width / 8 || (centre.1 - after.height / 2).abs() > after.height / 8 {
+        return Err(format!("the image moved to {centre:?}, not the middle of the media viewer"));
+    }
+    println!("The media viewer shows the image at {centre:?}");
+    Ok(())
+}
+
+/// The fixture's steps in the log so far.
+fn steps(log: &str) -> Vec<&str> {
+    log.lines().filter_map(|line| line.split_once(TAG).map(|(_, step)| step)).collect()
+}
+
+/// Waits for a step of the fixture that starts with `prefix` and returns
+/// the rest of it. A failed step or an ended Phoenix ends the wait.
+fn wait_for_step(phoenix: &Phoenix, prefix: &str, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let log = phoenix.log();
+        let steps = steps(&log);
+        if let Some(failure) = steps.iter().find(|step| step.starts_with("FAIL")) {
+            return Err(format!("live edit check: {failure}"));
+        }
+        if let Some(rest) = steps.iter().find_map(|step| step.strip_prefix(prefix)) {
+            return Ok(rest.to_owned());
+        }
+        if !alive(phoenix.pid) {
+            let ended = log.lines().rev().find(|line| line.contains("[probe]")).unwrap_or("no reason logged");
+            return Err(format!("the test Phoenix exited before {prefix:?}: {ended}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the live edit check never reached {prefix:?}"));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// `live-edit`: the fixture posts one encrypted text in the @Protonn test
+/// DM; this opens that message's editor with the Up arrow, checks that it
+/// holds the text and not the envelope, adds a word and saves. The fixture
+/// then reads the message back and checks that it is a new envelope of the
+/// edited text. The host's send probe ends the test Phoenix at any message
+/// or typing indicator for another conversation.
+///
+/// Development aid: `PROTONCORD_LIVE_EDIT=no-open` leaves the fixture's
+/// opening hook out, which this must report as a failure, and `no-editor`
+/// registers no editor: the edit must then be refused and the message stay
+/// as it was.
+pub fn edit() -> Result {
+    let channel = channel()?;
+    files::build()?;
+    let home = files::test_home("live-edit")?;
+    let plugin = install::install_plugin(
+        &files::root().join("xtask").join("fixtures").join("messaging-check"),
+        &home.join("plugins"),
+    )?;
+    set_enabled(&plugin, true)?;
+    let mode = std::env::var("PROTONCORD_LIVE_EDIT").unwrap_or_else(|_| "on".to_owned());
+    let phoenix = Phoenix::launch(
+        &home,
+        &[
+            ("PROTONCORD_LIVE_CHANNEL", &channel),
+            ("PROTONCORD_LIVE_EDIT", &mode),
+            ("PROTONCORD_PROBE_SEND", "1"),
+            ("PROTONCORD_PROBE_CHANNEL", &channel),
+            ("PROTONCORD_PROBE_LET_EDIT", "1"),
+        ],
+    )?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    let marker = wait_for_step(&phoenix, "edit: posted ", Duration::from_secs(180))?;
+    println!("Posted an encrypted message: {marker}");
+
+    // Phoenix replaces its startup window with the main one; let it settle.
+    thread::sleep(Duration::from_secs(15));
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    screen::send_to_back(window);
+    let captures = home.join("captures");
+    std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    // Open the conversation by its name in the DM list, never by position.
+    let home_view = screen::capture(window)?;
+    let row = screen::read_text(&home_view)?
+        .into_iter()
+        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
+    let (x, y) = row.center();
+    // Opening a conversation focuses its message box.
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(5));
+    let opened = screen::capture(window)?;
+    opened.save(&captures.join("edit-opened.bmp"));
+    let placeholder = format!("Message @{CONVERSATION}");
+    if !screen::read_text(&opened)?.iter().any(|line| line.text.contains(&placeholder)) {
+        return Err(format!("the open conversation is not @{CONVERSATION}; nothing was typed"));
+    }
+    // A draft would keep the Up arrow in the message box.
+    screen::press_backspace(window, 120);
+    thread::sleep(Duration::from_millis(500));
+    screen::press_up(window);
+    thread::sleep(Duration::from_secs(2));
+    let editing = screen::capture(window)?;
+    editing.save(&captures.join("edit-editing.bmp"));
+    let lines = screen::read_text(&editing)?;
+    // "escape to cancel • enter to save", under the editor.
+    if !lines.iter().any(|line| line.text.contains("to cancel") || line.text.contains("to save")) {
+        return Err(format!(
+            "the message's editor did not open; see {}",
+            captures.join("edit-editing.bmp").display()
+        ));
+    }
+    // The message itself is drawn as its envelope: nothing reveals it here.
+    // Only an editor holding the text shows the marker's words.
+    let words = marker.rsplit_once(' ').map_or(marker.as_str(), |(words, _)| words);
+    let shows_text = lines.iter().any(|line| line.text.contains(words));
+    println!("The editor holds {}", if shows_text { "the message's text" } else { "the envelope" });
+    if mode == "no-editor" {
+        if shows_text {
+            return Err("the editor holds the text without a plugin to open it".into());
+        }
+    } else if !shows_text {
+        return Err(format!(
+            "the editor holds the envelope, not the message's text; see {}",
+            captures.join("edit-editing.bmp").display()
+        ));
+    }
+    screen::type_text(window, " edited");
+    thread::sleep(Duration::from_millis(800));
+    screen::capture(window)?.save(&captures.join("edit-typed.bmp"));
+    screen::press_enter(window);
+
+    if mode == "no-editor" {
+        phoenix.wait_for_log("refused a plaintext edit in a protected conversation", 1, Duration::from_secs(30))?;
+        // The fixture reads the message back every two seconds.
+        let unchanged = |log: &str| steps(log).iter().filter(|step| **step == "edit: message unchanged").count();
+        let seen = unchanged(&phoenix.log());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let log = phoenix.log();
+            if let Some(failure) = steps(&log).iter().find(|step| step.starts_with("FAIL")) {
+                return Err(format!("live edit check: {failure}"));
+            }
+            if unchanged(&log) >= seen + 2 {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err("the fixture stopped watching the message".into());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        println!("Without an editor the edit was refused and the message stayed as it was");
+        return Ok(());
+    }
+    let saved = wait_for_step(&phoenix, "edit: the message holds the sealed edit", Duration::from_secs(60));
+    let log = phoenix.log();
+    for line in log.lines().filter(|line| ["[send]", "[editing]", "[probe] ERROR"].iter().any(|tag| line.contains(tag))) {
+        println!("  {line}");
+    }
+    saved?;
+    if !log.contains("opened an encrypted message for editing") {
+        return Err("the host never logged opening the message for editing".into());
+    }
+    println!("The edit was saved as a new envelope of \"{marker} edited\"");
+    println!("Screenshots: {}", captures.display());
+    Ok(())
+}
+
+/// Whether process `pid` is still running.
+fn alive(pid: u32) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // SAFETY: a query-only handle, closed before returning.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0;
+        let running = GetExitCodeProcess(process, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(process);
+        running
+    }
+}
+
+/// The buttons at the end of the composer's row, as the left and right
+/// edge of each from the left: runs of columns that are not the row's own
+/// colour, `around` the row's middle and right of `from`.
+fn composer_buttons(capture: &screen::Capture, from: i32, around: i32) -> Vec<(i32, i32)> {
+    /// A button's picture is about this tall, and no two are nearer.
+    const HALF: i32 = 9;
+    const APART: i32 = 8;
+    let differs = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > 40);
+    let (top, bottom) = ((around - HALF).max(0), (around + HALF).min(capture.height - 1));
+    let drawn = |x: i32| {
+        // The row's colour in this column is what is above the picture.
+        let ground = capture.pixel(x, top);
+        (top..=bottom).any(|y| differs(capture.pixel(x, y), ground))
+    };
+    let mut buttons: Vec<(i32, i32)> = Vec::new();
+    for x in from.max(0)..capture.width {
+        if !drawn(x) {
+            continue;
+        }
+        match buttons.last_mut() {
+            Some((_, right)) if x - *right <= APART => *right = x,
+            _ => buttons.push((x, x)),
+        }
+    }
+    buttons
+}
+
+/// `live-menu`: opens Secure Messaging's menu from the lock in the
+/// @Protonn test DM, reads it, and closes it again. Nothing is typed and
+/// nothing is sent: only the lock and Close are clicked.
+pub fn menu() -> Result {
+    files::build()?;
+    let home = files::test_home("live-menu")?;
+    let plugin = install::install_plugin(
+        &files::root().join("native").join("plugins").join("secure-messaging"),
+        &home.join("plugins"),
+    )?;
+    set_enabled(&plugin, true)?;
+    let phoenix = Phoenix::launch(&home, &[])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    // Phoenix replaces its startup window with the main one; let it settle.
+    thread::sleep(Duration::from_secs(20));
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    screen::send_to_back(window);
+    let captures = home.join("captures");
+    std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    // Open the conversation by its name in the DM list, never by position.
+    let home_view = screen::capture(window)?;
+    home_view.save(&captures.join("menu-home.bmp"));
+    let row = screen::read_text(&home_view)?
+        .into_iter()
+        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
+    let (x, y) = row.center();
+    screen::click(window, x, y);
+    let placeholder = format!("Message @{CONVERSATION}");
+    thread::sleep(Duration::from_secs(4));
+    let opened = screen::capture(window)?;
+    opened.save(&captures.join("menu-conversation.bmp"));
+    let field = screen::read_text(&opened)?
+        .into_iter()
+        .find(|line| line.text.contains(&placeholder))
+        .ok_or_else(|| format!("the open conversation is not @{CONVERSATION}"))?;
+    let reads = |capture: &screen::Capture| -> Result<Vec<screen::Line>> { screen::read_text(capture) };
+    let shows = |lines: &[screen::Line], text: &str| lines.iter().any(|line| line.text.contains(text));
+
+    // The lock is the last button in the composer's row.
+    let buttons = composer_buttons(&opened, field.right + 20, field.center().1);
+    let &(left, right) = buttons.last().ok_or("no buttons in the composer's row")?;
+    println!("Composer buttons at {buttons:?}");
+    screen::click(window, (left + right) / 2, field.center().1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (shown, lines) = loop {
+        thread::sleep(Duration::from_secs(1));
+        let shown = screen::capture(window)?;
+        shown.save(&captures.join("menu.bmp"));
+        let lines = reads(&shown)?;
+        if shows(&lines, "Secure Messaging") && shows(&lines, "Encrypt") && shows(&lines, "Fingerprint") {
+            break (shown, lines);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the menu did not open; see {}", captures.join("menu.bmp").display()));
+        }
+    };
+    for wanted in [CONVERSATION, "Recipients", "Your key", "Share", "Close"] {
+        if !shows(&lines, wanted) {
+            return Err(format!("the menu does not show {wanted:?}; see {}", captures.join("menu.bmp").display()));
+        }
+    }
+    // It is a dialog in the middle of the conversation, not a list at the lock.
+    let heading = lines.iter().find(|line| line.text.contains("Secure Messaging")).expect("found above");
+    let close = lines
+        .iter()
+        .filter(|line| line.text == "Close")
+        .min_by_key(|line| (line.center().1 - heading.center().1).abs())
+        .ok_or("no Close in the menu")?;
+    let middle = (heading.x + close.right) / 2;
+    let conversation = (field.x + buttons.last().expect("found above").1) / 2;
+    if (middle - conversation).abs() > shown.width / 12 || heading.y > shown.height / 2 {
+        return Err(format!(
+            "the menu is not in the middle of the conversation (its middle is {middle}, the conversation's {conversation}); see {}",
+            captures.join("menu.bmp").display()
+        ));
+    }
+    println!("The lock opens the menu in the middle of the conversation.");
+
+    let (x, y) = close.center();
+    screen::click(window, x, y);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let closed = screen::capture(window)?;
+        closed.save(&captures.join("menu-closed.bmp"));
+        let lines = reads(&closed)?;
+        if !shows(&lines, "Fingerprint") && shows(&lines, &placeholder) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("Close did not close the menu; see {}", captures.join("menu-closed.bmp").display()));
+        }
+    }
+    println!("Close closes it.");
+    println!("Captures: {}", captures.display());
+    Ok(())
+}

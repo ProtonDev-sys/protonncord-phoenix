@@ -1,0 +1,557 @@
+use protoncord_hook::{Image, Pattern, memory};
+use protoncord_phoenix_api::{ERROR, INVALID_STATE, OK, Status};
+use std::{
+    io,
+    mem::size_of,
+    sync::{
+        Condvar, LazyLock, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicIsize, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM},
+    Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute},
+    Graphics::Gdi::InvalidateRect,
+    System::Threading::GetCurrentProcessId,
+    UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_USER,
+    },
+};
+
+static FOUND: AtomicIsize = AtomicIsize::new(0);
+
+pub(crate) fn handle() -> HWND {
+    FOUND.load(Ordering::Acquire) as HWND
+}
+
+/// How tall the inside of Phoenix's window is, in the pixels its layout
+/// counts in: the screen's, less the display's scaling.
+pub(crate) fn client_height() -> Option<f32> {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect},
+    };
+    let window = handle();
+    if window.is_null() {
+        return None;
+    }
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: both calls only read the window; `rect` receives its size.
+    let dpi = unsafe {
+        if GetClientRect(window, &raw mut rect) == 0 {
+            return None;
+        }
+        GetDpiForWindow(window)
+    };
+    let height = (rect.bottom - rect.top) as f32;
+    (height > 0.0 && dpi > 0).then(|| height * 96.0 / dpi as f32)
+}
+
+/// Shows a notification from Windows' notification area, under an icon
+/// that is this window's and `id`'s. `tip` is what the icon says of itself.
+pub(crate) fn balloon(id: u32, tip: &str, title: &str, body: &str) -> Result<(), &'static str> {
+    use windows_sys::Win32::UI::{
+        Shell::{NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
+        WindowsAndMessaging::{IDI_APPLICATION, LoadIconW},
+    };
+    /// As much of `source` as fits, cut between characters.
+    fn copy<const N: usize>(target: &mut [u16; N], source: &str) {
+        let mut index = 0;
+        for c in source.chars() {
+            let mut units = [0; 2];
+            let units = c.encode_utf16(&mut units);
+            if index + units.len() >= N {
+                break;
+            }
+            target[index..index + units.len()].copy_from_slice(units);
+            index += units.len();
+        }
+    }
+    let mut data = NOTIFYICONDATAW::default();
+    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = handle();
+    data.uID = id;
+    if data.hWnd.is_null() {
+        return Err("Phoenix window is unavailable");
+    }
+    data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    copy(&mut data.szTip, tip);
+    copy(&mut data.szInfoTitle, title);
+    copy(&mut data.szInfo, body);
+    // SAFETY: the data is whole and names a live window; the icon is one
+    // of Windows' own.
+    unsafe {
+        data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 && Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+            return Err("could not display the notification");
+        }
+    }
+    Ok(())
+}
+static REFRESH_TOKEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
+
+/// Phoenix's window procedure only accepts its forced redraw message,
+/// `WM_USER + 5`, when wParam equals a per-window validation number. Find the
+/// message-range check followed by `cmp r14, [rdx + offset]` and keep that
+/// field offset. Without it, a redraw only repaints the previous frame.
+const CHECK: Pattern = Pattern::new(
+    "8D 83 FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ?? 4C 3B B2",
+);
+
+pub(crate) fn find_refresh_check(image: &Image) -> Result<usize, String> {
+    let sites = image.scan(CHECK);
+    match sites[..] {
+        [site] => Ok(site),
+        _ => Err(format!(
+            "GPUI window validation check expected one match, found {}",
+            sites.len()
+        )),
+    }
+}
+
+/// The validation number's field offset, read from the checked site.
+pub(crate) fn refresh_token_offset(image: &Image, site: usize) -> Result<usize, String> {
+    if !image.is_code(site)
+        || !image
+            .read(site, CHECK.span())
+            .is_some_and(|code| CHECK.matches(code))
+    {
+        return Err("GPUI window validation check changed".into());
+    }
+    let offset = image
+        .read_u32(site + 32)
+        .ok_or("GPUI window validation offset is unreadable")? as usize;
+    if !(0x400..=0x4000).contains(&offset) {
+        return Err(format!(
+            "GPUI window validation offset out of range ({offset:#x})"
+        ));
+    }
+    Ok(offset)
+}
+
+pub(crate) fn set_refresh_token_offset(offset: usize) {
+    REFRESH_TOKEN_OFFSET.store(offset, Ordering::Release);
+}
+
+/// Shortest time between two forced redraws: about one frame.
+const REFRESH_INTERVAL: Duration = Duration::from_millis(16);
+
+static REFRESH_WANTED: Mutex<bool> = Mutex::new(false);
+static REFRESH_WAKE: Condvar = Condvar::new();
+static REFRESH_THREAD: OnceLock<bool> = OnceLock::new();
+
+/// Asks Phoenix for a forced redraw. A redraw re-renders the whole window,
+/// so requests share posts: the first is posted at once, and any made
+/// within the next frame are merged into one more. A page of messages that
+/// decrypt together then redraws once per frame instead of once per message.
+pub(crate) fn refresh() {
+    let started = *REFRESH_THREAD.get_or_init(|| {
+        thread::Builder::new()
+            .name("protoncord-refresh".into())
+            .spawn(|| {
+                loop {
+                    let mut wanted = REFRESH_WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*wanted {
+                        wanted = REFRESH_WAKE
+                            .wait(wanted)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    *wanted = false;
+                    drop(wanted);
+                    refresh_now();
+                    thread::sleep(REFRESH_INTERVAL);
+                }
+            })
+            .is_ok()
+    });
+    if !started {
+        refresh_now();
+        return;
+    }
+    let mut wanted = REFRESH_WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*wanted {
+        *wanted = true;
+        REFRESH_WAKE.notify_one();
+    }
+}
+
+fn refresh_now() {
+    // Settings may run in a different window from the first main client
+    // window found at startup. Prefer the active window of this process.
+    let window = unsafe {
+        let foreground = GetForegroundWindow();
+        let mut pid = 0;
+        if !foreground.is_null()
+            && GetWindowThreadProcessId(foreground, &mut pid) != 0
+            && pid == GetCurrentProcessId()
+        {
+            foreground
+        } else {
+            FOUND.load(Ordering::Acquire) as HWND
+        }
+    };
+    if !window.is_null() {
+        redraw(window);
+    }
+}
+
+/// Asks Phoenix to draw all of `window` again, now.
+pub(crate) fn redraw(window: HWND) {
+    let offset = REFRESH_TOKEN_OFFSET.load(Ordering::Acquire);
+    if offset != 0
+        && let Some(token) = refresh_token(window, offset)
+    {
+        // SAFETY: the window class and its GPUI validation token were
+        // checked immediately before posting its force-refresh message.
+        if unsafe { PostMessageW(window, WM_USER + 5, token, 0) } != 0 {
+            return;
+        }
+    }
+    // SAFETY: Windows validates the window handle. A null rectangle
+    // invalidates the window's full client area.
+    unsafe { InvalidateRect(window, std::ptr::null(), 0) };
+}
+
+const GPUI_WINDOW_CLASS: &[u16] = &[90, 101, 100, 58, 58, 87, 105, 110, 100, 111, 119];
+
+fn is_gpui_window(window: HWND, expected_pid: u32) -> bool {
+    let mut name = [0u16; 32];
+    let mut process = 0;
+    // SAFETY: these are read-only Win32 queries with writable output buffers.
+    unsafe {
+        GetWindowThreadProcessId(window, &mut process);
+        let size = GetClassNameW(window, name.as_mut_ptr(), name.len() as i32);
+        process == expected_pid && name.get(..size as usize) == Some(GPUI_WINDOW_CLASS)
+    }
+}
+
+fn refresh_token(window: HWND, offset: usize) -> Option<usize> {
+    if !is_gpui_window(window, unsafe { GetCurrentProcessId() }) {
+        return None;
+    }
+    let word = |address| {
+        let pointer = memory::read_usize(address)?;
+        (pointer != 0 && pointer != usize::MAX).then_some(pointer)
+    };
+    // SAFETY: Win32 query. Reading the resulting address uses a checked
+    // process-memory copy, since a window can be closed during this query.
+    let data = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as usize;
+    let inner = word(data)?;
+    word(inner)?;
+    word(inner.checked_add(offset)?)
+}
+
+unsafe extern "system" fn find_window(window: HWND, parameter: LPARAM) -> i32 {
+    let process = parameter as u32;
+    // SAFETY: the queried window handle is supplied by EnumWindows.
+    if is_gpui_window(window, process)
+        && unsafe { IsWindowVisible(window) } != 0
+        && unsafe { GetWindow(window, GW_OWNER) }.is_null()
+    {
+        FOUND.store(window as isize, Ordering::Release);
+        return 0;
+    }
+    1
+}
+
+pub(crate) fn wait_for_main_window(timeout: Duration) -> io::Result<HWND> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        FOUND.store(0, Ordering::Release);
+        // SAFETY: callback obeys EnumWindows' contract; LPARAM carries a PID.
+        unsafe { EnumWindows(Some(find_window), GetCurrentProcessId() as LPARAM) };
+        let window = FOUND.load(Ordering::Acquire) as HWND;
+        if !window.is_null() {
+            return Ok(window);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for a visible top-level window",
+    ))
+}
+
+const DEFAULT_BORDER_COLOR: u32 = 0xffff_ffff;
+
+/// Tracks window border colour contributions per plugin generation so
+/// unloading or resetting one plugin restores the previous active plugin's
+/// colour instead of resetting unconditionally. Also tracks the last colour
+/// actually applied by DWM so a failed DWM update (including on forced
+/// revocation) stays pending and is retried on the next border operation.
+struct BorderTracker {
+    contributions: Vec<(u64, u32)>,
+    applied_color: u32,
+}
+
+impl Default for BorderTracker {
+    fn default() -> Self {
+        Self {
+            contributions: Vec::new(),
+            applied_color: DEFAULT_BORDER_COLOR,
+        }
+    }
+}
+
+impl BorderTracker {
+    fn set(&mut self, generation_id: u64, color: u32) -> u32 {
+        self.contributions.retain(|&(id, _)| id != generation_id);
+        self.contributions.push((generation_id, color));
+        color
+    }
+
+    /// Computes what the effective border colour would be if `generation_id`
+    /// were removed, without mutating `contributions`.
+    fn color_without(&self, generation_id: u64) -> u32 {
+        self.contributions
+            .iter()
+            .rev()
+            .find(|&&(id, _)| id != generation_id)
+            .map_or(DEFAULT_BORDER_COLOR, |&(_, color)| color)
+    }
+
+    /// Removes `generation_id`'s contribution if present and returns the new
+    /// effective border colour when the visible colour changed.
+    fn remove(&mut self, generation_id: u64) -> Option<u32> {
+        let before = self.effective_color();
+        let previous_len = self.contributions.len();
+        self.contributions.retain(|&(id, _)| id != generation_id);
+        if self.contributions.len() == previous_len {
+            return None;
+        }
+        let after = self.effective_color();
+        (after != before).then_some(after)
+    }
+
+    fn effective_color(&self) -> u32 {
+        self.contributions
+            .last()
+            .map_or(DEFAULT_BORDER_COLOR, |&(_, color)| color)
+    }
+}
+
+static BORDER: LazyLock<Mutex<BorderTracker>> = LazyLock::new(|| Mutex::new(BorderTracker::default()));
+
+fn apply_border_color(window: HWND, color: u32) -> Status {
+    if window.is_null() {
+        return ERROR;
+    }
+    // SAFETY: window is the live Phoenix HWND stored by the host.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const color).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if result >= 0 { OK } else { ERROR }
+}
+
+fn set_in_tracker(
+    tracker: &mut BorderTracker,
+    generation_id: u64,
+    color: u32,
+    is_active: impl FnOnce() -> bool,
+    apply: impl FnOnce(u32) -> Status,
+) -> Status {
+    if !is_active() {
+        return INVALID_STATE;
+    }
+    let status = apply(color);
+    if status == OK {
+        tracker.set(generation_id, color);
+        tracker.applied_color = color;
+    }
+    status
+}
+
+fn reset_in_tracker(
+    tracker: &mut BorderTracker,
+    generation_id: u64,
+    apply: impl FnOnce(u32) -> Status,
+) -> Status {
+    let desired = tracker.color_without(generation_id);
+    if desired != tracker.applied_color {
+        let status = apply(desired);
+        if status != OK {
+            return status;
+        }
+        tracker.applied_color = desired;
+    }
+    let _ = tracker.remove(generation_id);
+    OK
+}
+
+fn revoke_in_tracker(
+    tracker: &mut BorderTracker,
+    generation_id: u64,
+    apply: impl FnOnce(u32) -> Status,
+) {
+    // Always remove the revoked generation from desired state; if DWM fails,
+    // `applied_color` stays stale so the next border operation retries it.
+    tracker.contributions.retain(|&(id, _)| id != generation_id);
+    let desired = tracker.effective_color();
+    if desired != tracker.applied_color && apply(desired) == OK {
+        tracker.applied_color = desired;
+    }
+}
+
+pub(crate) fn set_generation_border_color(
+    window: HWND,
+    generation_id: u64,
+    color: u32,
+    is_active: impl FnOnce() -> bool,
+) -> Status {
+    if window.is_null() {
+        return ERROR;
+    }
+    let mut tracker = BORDER.lock().unwrap_or_else(PoisonError::into_inner);
+    set_in_tracker(&mut tracker, generation_id, color, is_active, |c| {
+        apply_border_color(window, c)
+    })
+}
+
+pub(crate) fn reset_generation_border_color(window: HWND, generation_id: u64) -> Status {
+    if window.is_null() {
+        return ERROR;
+    }
+    let mut tracker = BORDER.lock().unwrap_or_else(PoisonError::into_inner);
+    reset_in_tracker(&mut tracker, generation_id, |c| apply_border_color(window, c))
+}
+
+pub(crate) fn revoke_generation_border_color(window: HWND, generation_id: u64) {
+    let mut tracker = BORDER.lock().unwrap_or_else(PoisonError::into_inner);
+    revoke_in_tracker(&mut tracker, generation_id, |c| apply_border_color(window, c));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn border_tracker_recomputes_effective_color_per_generation() {
+        let mut tracker = BorderTracker::default();
+        assert_eq!(tracker.effective_color(), DEFAULT_BORDER_COLOR);
+
+        // Plugin 1 sets blue.
+        assert_eq!(tracker.set(1, 0x00f2_6558), 0x00f2_6558);
+        assert_eq!(tracker.effective_color(), 0x00f2_6558);
+
+        // Plugin 2 (no contribution) unloading must leave plugin 1's colour untouched.
+        assert_eq!(tracker.remove(2), None);
+        assert_eq!(tracker.effective_color(), 0x00f2_6558);
+
+        // Plugin 2 sets green, taking precedence.
+        assert_eq!(tracker.set(2, 0x0000_ff00), 0x0000_ff00);
+        assert_eq!(tracker.effective_color(), 0x0000_ff00);
+
+        // Plugin 3 sets red; plugin 1 unloading underneath does not change the top colour.
+        assert_eq!(tracker.set(3, 0x0000_00ff), 0x0000_00ff);
+        assert_eq!(tracker.remove(1), None);
+        assert_eq!(tracker.effective_color(), 0x0000_00ff);
+
+        // Plugin 3 unloading restores plugin 2's green.
+        assert_eq!(tracker.remove(3), Some(0x0000_ff00));
+        assert_eq!(tracker.effective_color(), 0x0000_ff00);
+
+        // Plugin 2 unloading restores the default border colour.
+        assert_eq!(tracker.remove(2), Some(DEFAULT_BORDER_COLOR));
+        assert_eq!(tracker.effective_color(), DEFAULT_BORDER_COLOR);
+    }
+
+    #[test]
+    fn set_rejects_inactive_generation_and_reset_preserves_contribution_on_dwm_failure() {
+        let mut tracker = BorderTracker::default();
+        let mut applied = Vec::new();
+
+        // Active generation sets blue.
+        assert_eq!(
+            set_in_tracker(&mut tracker, 1, 0x0011_2233, || true, |c| {
+                applied.push(c);
+                OK
+            }),
+            OK
+        );
+        assert_eq!(tracker.effective_color(), 0x0011_2233);
+
+        // Inactive/draining generation cannot restore a border colour under the tracker lock.
+        assert_eq!(
+            set_in_tracker(&mut tracker, 2, 0x0044_5566, || false, |c| {
+                applied.push(c);
+                OK
+            }),
+            INVALID_STATE
+        );
+        assert_eq!(tracker.effective_color(), 0x0011_2233);
+        assert_eq!(applied, vec![0x0011_2233]);
+
+        // If DWM fails during reset, generation 1's contribution stays so a retry applies it.
+        assert_eq!(
+            reset_in_tracker(&mut tracker, 1, |c| {
+                applied.push(c);
+                ERROR
+            }),
+            ERROR
+        );
+        assert_eq!(tracker.effective_color(), 0x0011_2233);
+
+        // Retrying reset succeeds and removes the contribution.
+        assert_eq!(
+            reset_in_tracker(&mut tracker, 1, |c| {
+                applied.push(c);
+                OK
+            }),
+            OK
+        );
+        assert_eq!(tracker.effective_color(), DEFAULT_BORDER_COLOR);
+        assert_eq!(
+            applied,
+            vec![0x0011_2233, DEFAULT_BORDER_COLOR, DEFAULT_BORDER_COLOR]
+        );
+    }
+
+    #[test]
+    fn forced_revoke_retains_pending_dwm_update_on_failure_and_retries_later() {
+        let mut tracker = BorderTracker::default();
+        let mut applied = Vec::new();
+
+        // Generation 1 sets blue.
+        assert_eq!(
+            set_in_tracker(&mut tracker, 1, 0x0011_2233, || true, |c| {
+                applied.push(c);
+                OK
+            }),
+            OK
+        );
+        assert_eq!(tracker.applied_color, 0x0011_2233);
+
+        // Forced revocation hits a transient DWM error: contribution is removed
+        // from desired state, while `applied_color` remains stale so the update stays pending.
+        revoke_in_tracker(&mut tracker, 1, |c| {
+            applied.push(c);
+            ERROR
+        });
+        assert_eq!(tracker.effective_color(), DEFAULT_BORDER_COLOR);
+        assert_eq!(tracker.applied_color, 0x0011_2233);
+
+        // A later reset (even for a generation with no contribution) flushes
+        // the pending DWM update to DEFAULT_BORDER_COLOR.
+        assert_eq!(
+            reset_in_tracker(&mut tracker, 1, |c| {
+                applied.push(c);
+                OK
+            }),
+            OK
+        );
+        assert_eq!(tracker.applied_color, DEFAULT_BORDER_COLOR);
+        assert_eq!(
+            applied,
+            vec![0x0011_2233, DEFAULT_BORDER_COLOR, DEFAULT_BORDER_COLOR]
+        );
+    }
+}

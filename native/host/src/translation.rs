@@ -1,0 +1,243 @@
+//! Generation-owned message translations. Phoenix's message objects remain
+//! borrowed read-only. The menu and Markdown cache use this session state.
+
+mod phoenix;
+pub(crate) use phoenix::{
+    CONTENT_ANCHOR, CONTENT_ID, MENU_ANCHOR, Plan, find, install, plan, should_force_row,
+};
+
+use crate::{policy, send, window};
+use protoncord_phoenix_api::{CONFLICT, INVALID_STATE, NOT_FOUND, Status};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const MAX_ENTRIES: usize = 256;
+const MAX_TOUCHED: usize = 4096;
+const MAX_PENDING: usize = 8;
+pub(super) const MAX_TEXT: usize = 32_000;
+
+pub(crate) type Handler = Arc<dyn Fn(u64, &str) -> Result<(), Status> + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Message {
+    account: u64,
+    channel: u64,
+    id: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Translate,
+    Pending,
+    Undo,
+}
+
+struct Entry {
+    source: Arc<str>,
+    request: u64,
+    translation: Option<Arc<str>>,
+}
+
+#[derive(Default)]
+struct State {
+    handler: Option<(u64, Handler)>,
+    entries: HashMap<Message, Entry>,
+    touched: HashSet<u64>,
+    request: u64,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+static TOUCHED: AtomicBool = AtomicBool::new(false);
+
+fn registered() -> bool {
+    REGISTERED.load(Ordering::Acquire)
+}
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn set_handler(owner: u64, handler: Handler) -> Result<(), Status> {
+    let mut state = state();
+    if state
+        .handler
+        .as_ref()
+        .is_some_and(|(current, _)| *current != owner)
+    {
+        return Err(CONFLICT);
+    }
+    state.handler = Some((owner, handler));
+    REGISTERED.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn revoke(owner: u64) {
+    let mut state = state();
+    if state
+        .handler
+        .as_ref()
+        .is_some_and(|(current, _)| *current == owner)
+    {
+        state.handler = None;
+        REGISTERED.store(false, Ordering::Release);
+        let redraw = !state.entries.is_empty();
+        state.entries.clear();
+        drop(state);
+        if redraw {
+            window::refresh();
+        }
+    }
+}
+
+pub(crate) fn active(owner: u64, request: u64) -> bool {
+    let account = send::account();
+    let state = state();
+    state
+        .handler
+        .as_ref()
+        .is_some_and(|(current, _)| *current == owner)
+        && state.entries.iter().any(|(key, entry)| {
+            Some(key.account) == account && request == entry.request && entry.translation.is_none()
+        })
+}
+
+pub(crate) fn finish(owner: u64, request: u64, text: &str) -> Result<(), Status> {
+    let account = send::account();
+    let mut state = state();
+    if state
+        .handler
+        .as_ref()
+        .is_none_or(|(current, _)| *current != owner)
+    {
+        return Err(INVALID_STATE);
+    }
+    let key = state
+        .entries
+        .iter()
+        .find_map(|(key, entry)| {
+            (request == entry.request && entry.translation.is_none()).then_some(*key)
+        })
+        .ok_or(NOT_FOUND)?;
+    let entry = state.entries.get_mut(&key).expect("request entry exists");
+    if Some(key.account) == account && !text.trim().is_empty() && entry.source.as_ref() != text {
+        entry.translation = Some(Arc::from(text));
+        state.touched.insert(key.id);
+        TOUCHED.store(true, Ordering::Release);
+    } else {
+        state.entries.remove(&key);
+    }
+    drop(state);
+    window::refresh();
+    Ok(())
+}
+
+fn may_translate(key: Message, source: &str) -> bool {
+    translatable_content(key, source) && !policy::is_protected(key.account, key.channel)
+}
+
+fn translatable_content(key: Message, source: &str) -> bool {
+    key.account != 0
+        && key.channel != 0
+        && key.id != 0
+        && !source.trim().is_empty()
+        && !send::looks_encrypted(source)
+}
+
+fn action(key: Message, source: &str) -> Option<Action> {
+    if !translatable_content(key, source)
+        || policy::try_is_protected(key.account, key.channel) != Some(false)
+    {
+        return None;
+    }
+    let state = state();
+    state.handler.as_ref()?;
+    match state
+        .entries
+        .get(&key)
+        .filter(|entry| entry.source.as_ref() == source)
+    {
+        Some(entry) if entry.translation.is_some() => Some(Action::Undo),
+        Some(_) => Some(Action::Pending),
+        None if (state.entries.len() < MAX_ENTRIES || state.entries.contains_key(&key))
+            && (state.touched.len() < MAX_TOUCHED || state.touched.contains(&key.id)) =>
+        {
+            Some(Action::Translate)
+        }
+        None => None,
+    }
+}
+
+fn invoke(key: Message, source: Arc<str>) {
+    if Some(key.account) != send::account() || !may_translate(key, &source) {
+        return;
+    }
+    let (owner, handler, request) = {
+        let mut state = state();
+        let Some((owner, handler)) = state.handler.clone() else {
+            return;
+        };
+        if let Some(entry) = state
+            .entries
+            .get(&key)
+            .filter(|entry| entry.source == source)
+        {
+            if entry.translation.is_some() {
+                state.entries.remove(&key);
+                drop(state);
+                window::refresh();
+            }
+            return;
+        }
+        if (state.entries.len() >= MAX_ENTRIES && !state.entries.contains_key(&key))
+            || (!state.touched.contains(&key.id) && state.touched.len() >= MAX_TOUCHED)
+            || state
+                .entries
+                .values()
+                .filter(|entry| entry.translation.is_none())
+                .count()
+                >= MAX_PENDING
+        {
+            return;
+        }
+        state.request = state.request.wrapping_add(1).max(1);
+        let request = state.request;
+        state.entries.insert(
+            key,
+            Entry {
+                source: source.clone(),
+                request,
+                translation: None,
+            },
+        );
+        (owner, handler, request)
+    };
+    if handler(request, &source).is_err() {
+        let _ = finish(owner, request, "");
+    }
+}
+
+fn rebuild(id: u64) -> bool {
+    TOUCHED.load(Ordering::Acquire) && state().touched.contains(&id)
+}
+
+fn replacement(id: u64, source: &str) -> Option<Arc<str>> {
+    if !registered() {
+        return None;
+    }
+    let account = send::account()?;
+    let state = state();
+    state.entries.iter().find_map(|(key, entry)| {
+        (key.id == id
+            && key.account == account
+            && entry.source.as_ref() == source
+            && !policy::is_protected(account, key.channel))
+        .then(|| entry.translation.clone())
+        .flatten()
+    })
+}

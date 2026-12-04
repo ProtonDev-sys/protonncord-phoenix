@@ -1,0 +1,25 @@
+{
+  "id": "protonncord.questify",
+  "name": "Questify",
+  "version": "0.3.0",
+  "library": "protonncord_questify_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 4,
+  "enabled": false,
+  "capabilities": [
+    "quests",
+    "settings",
+    "storage",
+    "tasks"
+  ],
+  "permissions": {
+    "account": ["identity"],
+    "api": ["quests"],
+    "discord": ["interface", "notifications"]
+  },
+  "description": "Completes your Discord Quests in the background and hides the Quest Bar.",
+  "authors": [
+    "ProtonnCord",
+    "Questify contributors"
+  ]
+}

@@ -1,0 +1,1081 @@
+//! Native ProtonnCord pages inside Discord Phoenix User Settings.
+//!
+//! Phoenix's internal "Phoenix" debug page (24) becomes the ProtonnCord
+//! page: it is made visible, relabelled, given its own sidebar group, and
+//! rendered with Phoenix's own GPUI and Mana builders.
+
+mod gpui;
+pub(crate) use gpui::{
+    DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel,
+};
+pub(crate) use gpui::{empty_element, quest_home};
+mod locate;
+mod sidebar;
+
+use crate::plugins::{self, PluginReport};
+pub(crate) use locate::{
+    Anchors, StyleFields, find_section, find_style_debug, find_switch_row, find_upload_row,
+    find_visibility, rc_setter, style_fields,
+};
+pub(crate) use sidebar::find_call as find_sidebar_call;
+
+use crate::sites::Sites;
+use locate::PAGE as PROTONNCORD_PAGE;
+use protoncord_hook::Image;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+pub(crate) use crate::theme::ThemeEntry;
+
+#[derive(Clone, Default)]
+pub(crate) struct Catalog {
+    plugins_folder: Option<PathBuf>,
+    themes_folder: Option<PathBuf>,
+    pub(crate) plugins: Vec<PluginReport>,
+    pub(crate) themes: Vec<ThemeEntry>,
+    /// The saved choice, which may refer to a missing or invalid theme.
+    pub(crate) active_theme: Option<String>,
+}
+
+impl Catalog {
+    fn set_theme_folder(&mut self, folder: &Path) {
+        self.active_theme = crate::theme::saved_active(folder).unwrap_or_default();
+        self.themes = self
+            .active_theme
+            .as_deref()
+            .and_then(|id| crate::theme::load_saved(folder, id))
+            .into_iter()
+            .collect();
+        self.themes_folder = Some(folder.to_owned());
+    }
+
+    fn theme_by_id(&self, id: &str) -> Option<&ThemeEntry> {
+        self.themes.iter().find(|theme| theme.id == id)
+    }
+
+    fn selected_theme(&self) -> Option<&ThemeEntry> {
+        self.theme_by_id(self.active_theme.as_deref()?)
+            .filter(|theme| theme.error.is_none())
+    }
+
+    /// A switch-off event only clears the theme that owns the switch.
+    fn toggle_theme(&mut self, id: &str, enabled: bool) -> Result<bool, String> {
+        if enabled {
+            let theme = self
+                .theme_by_id(id)
+                .ok_or("The theme is no longer installed.")?;
+            if let Some(error) = &theme.error {
+                return Err(format!("Could not apply {}: {error}", theme.name));
+            }
+        }
+        if enabled == (self.active_theme.as_deref() == Some(id)) {
+            return Ok(false);
+        }
+        let folder = self
+            .themes_folder
+            .as_deref()
+            .ok_or("The themes folder is unavailable.")?;
+        let choice = enabled.then_some(id);
+        crate::theme::save_active(folder, choice)
+            .map_err(|error| format!("Could not save the theme choice: {error}"))?;
+        self.active_theme = choice.map(str::to_owned);
+        Ok(true)
+    }
+
+    fn reload_themes(&mut self) -> Result<(), String> {
+        let folder = self
+            .themes_folder
+            .as_deref()
+            .ok_or("The themes folder is unavailable.")?;
+        let themes = crate::theme::load(folder)
+            .map_err(|error| format!("Could not refresh the themes folder: {error}"))?;
+        let active = crate::theme::saved_active(folder)
+            .map_err(|error| format!("Could not read the active theme choice: {error}"))?;
+        self.themes = themes;
+        self.active_theme = active;
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ExtensionPage {
+    pub(crate) title: String,
+    pub(crate) description: String,
+    pub(crate) items: Vec<PageItem>,
+}
+
+/// A row of a plugin's settings page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PageItem {
+    Text {
+        title: String,
+        subtitle: String,
+    },
+    /// A heading that starts a group of rows.
+    Section {
+        title: String,
+        subtitle: String,
+    },
+    Button {
+        id: String,
+        title: String,
+        subtitle: String,
+        label: String,
+    },
+    Switch {
+        id: String,
+        title: String,
+        subtitle: String,
+        checked: bool,
+    },
+}
+
+/// Delivers a plugin's UI event: item ID, channel and value. Returns at
+/// once; the plugin runs on a worker thread.
+pub(crate) type UiHandler = Arc<dyn Fn(&str, u64, u8) + Send + Sync>;
+
+/// A plugin's composer button, per channel (0: the default).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerState {
+    pub(crate) state: u32,
+    pub(crate) tooltip: String,
+}
+
+static HANDLERS: LazyLock<RwLock<BTreeMap<String, UiHandler>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+static COMPOSERS: LazyLock<RwLock<BTreeMap<String, BTreeMap<u64, ComposerState>>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+static COMPOSER_MENUS: LazyLock<RwLock<BTreeMap<(String, u64), ExtensionPage>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+static OPEN_COMPOSER_MENU: LazyLock<Mutex<Option<(String, u64)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub(crate) fn set_handler(plugin: &str, handler: Option<UiHandler>) {
+    let mut handlers = HANDLERS.write().unwrap_or_else(PoisonError::into_inner);
+    match handler {
+        Some(handler) => handlers.insert(plugin.to_owned(), handler),
+        None => handlers.remove(plugin),
+    };
+}
+
+/// Sends `plugin` a UI event, if it has a handler.
+pub(crate) fn dispatch(plugin: &str, id: &str, channel: u64, value: u8) -> bool {
+    let handler = HANDLERS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(plugin)
+        .cloned();
+    handler.is_some_and(|handler| {
+        handler(id, channel, value);
+        true
+    })
+}
+
+/// Sets `plugin`'s composer button for `channel`; `None` removes it.
+pub(crate) fn set_composer(plugin: &str, channel: u64, state: Option<ComposerState>) {
+    let mut composers = COMPOSERS.write().unwrap_or_else(PoisonError::into_inner);
+    let states = composers.entry(plugin.to_owned()).or_default();
+    let changed = match state {
+        Some(state) => states.insert(channel, state.clone()).as_ref() != Some(&state),
+        None => states.remove(&channel).is_some(),
+    };
+    if states.is_empty() {
+        composers.remove(plugin);
+    }
+    drop(composers);
+    if changed {
+        crate::window::refresh();
+    }
+}
+
+/// Each plugin's composer button in `channel`, falling back to its default.
+pub(crate) fn composer_buttons(channel: u64) -> Vec<(String, ComposerState)> {
+    COMPOSERS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(|(plugin, states)| {
+            let state = states.get(&channel).or_else(|| states.get(&0))?;
+            Some((plugin.clone(), state.clone()))
+        })
+        .collect()
+}
+
+/// Sets or clears a plugin's interactive composer menu for `channel`.
+pub(crate) fn set_composer_menu(plugin: &str, channel: u64, menu: Option<ExtensionPage>) {
+    let mut menus = COMPOSER_MENUS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let key = (plugin.to_owned(), channel);
+    let changed = match menu {
+        Some(menu) => menus.insert(key, menu.clone()).as_ref() != Some(&menu),
+        None => menus.remove(&key).is_some(),
+    };
+    drop(menus);
+    if changed {
+        crate::window::refresh();
+    }
+}
+
+/// Toggles the open composer menu for `(plugin, channel)`. Returns `true` if
+/// it is now open.
+pub(crate) fn toggle_composer_menu(plugin: &str, channel: u64) -> bool {
+    let mut open = OPEN_COMPOSER_MENU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if open
+        .as_ref()
+        .is_some_and(|(p, ch)| p == plugin && *ch == channel)
+    {
+        *open = None;
+        false
+    } else {
+        *open = Some((plugin.to_owned(), channel));
+        true
+    }
+}
+
+/// Closes `plugin`'s composer menu for `channel`, if that is the one open.
+pub(crate) fn close_composer_menu(plugin: &str, channel: u64) {
+    let mut open = OPEN_COMPOSER_MENU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if open
+        .as_ref()
+        .is_some_and(|(p, ch)| p == plugin && *ch == channel)
+    {
+        *open = None;
+    }
+}
+
+/// Closes the composer menu that is open for a conversation other than
+/// `channel`: it is over the conversation it belongs to, and would come
+/// back unasked the next time that one is shown.
+pub(crate) fn leave_composer_menu(channel: u64) {
+    let mut open = OPEN_COMPOSER_MENU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if open.as_ref().is_some_and(|(_, ch)| *ch != channel) {
+        *open = None;
+    }
+}
+
+/// The colour Phoenix draws `token` in now, `0xRRGGBBAA`: the active
+/// theme's where it sets one, otherwise Phoenix's own.
+pub(crate) fn colour(token: &str) -> Option<u32> {
+    let catalog = CATALOG.read().unwrap_or_else(PoisonError::into_inner);
+    catalog
+        .selected_theme()
+        .and_then(|theme| theme.colors.get(token).copied())
+        .or_else(|| crate::palette::base_color(token))
+}
+
+/// If a plugin's composer menu is open for `channel`, returns `(plugin_id, menu)`.
+pub(crate) fn open_composer_menu(channel: u64) -> Option<(String, Option<ExtensionPage>)> {
+    let (plugin, open_channel) = OPEN_COMPOSER_MENU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
+    if open_channel != channel {
+        return None;
+    }
+    let menu = COMPOSER_MENUS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(plugin.clone(), channel))
+        .cloned();
+    Some((plugin, menu))
+}
+
+pub(crate) type SettingsProvider = Arc<RwLock<Option<ExtensionPage>>>;
+static PAGES: LazyLock<RwLock<BTreeMap<String, SettingsProvider>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+
+pub(crate) fn is_available() -> bool {
+    PAGE_READY.get().is_some()
+}
+
+pub(crate) fn register_provider(id: &str, provider: SettingsProvider) {
+    PAGES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id.to_owned(), provider);
+}
+
+/// Removes an unloaded plugin's settings page, UI handler and composer
+/// buttons.
+pub(crate) fn unregister_provider(id: &str) {
+    PAGES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(id);
+    set_handler(id, None);
+    COMPOSERS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(id);
+    COMPOSER_MENUS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(plugin, _), _| plugin != id);
+    let mut open = OPEN_COMPOSER_MENU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if open.as_ref().is_some_and(|(plugin, _)| plugin == id) {
+        *open = None;
+    }
+}
+
+fn extension_page(id: &str) -> Option<ExtensionPage> {
+    let providers = PAGES.read().unwrap_or_else(PoisonError::into_inner);
+    providers
+        .get(id)?
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+static CATALOG: LazyLock<RwLock<Catalog>> = LazyLock::new(|| RwLock::new(Catalog::default()));
+
+type SectionFn = unsafe extern "C" fn(
+    sret: *mut gpui::RawAnyElement,
+    host_state: *mut c_void,
+    host_data: *mut c_void,
+    host_vtable: *const c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) -> *mut gpui::RawAnyElement;
+
+static ORIGINAL_SECTION: OnceLock<SectionFn> = OnceLock::new();
+static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static PAGE_READY: OnceLock<()> = OnceLock::new();
+
+/// Byte patches and hooks applied together: if one fails, the earlier ones
+/// are undone so Phoenix keeps its stock settings.
+pub(crate) struct Patches<'a> {
+    image: &'a Image,
+    applied: Vec<(usize, Vec<u8>)>,
+}
+
+impl Patches<'_> {
+    /// # Safety
+    /// As for [`Image::patch`].
+    unsafe fn apply(&mut self, address: usize, bytes: &[u8]) -> Result<(), String> {
+        let original = self
+            .image
+            .read(address, bytes.len())
+            .ok_or("patch target is unmapped")?
+            .to_vec();
+        // SAFETY: forwarded from the caller.
+        unsafe { self.image.patch(address, bytes)? };
+        self.applied.push((address, original));
+        Ok(())
+    }
+
+    /// Hooks `function`, recording its entry so [`Patches::undo`] can
+    /// restore it.
+    ///
+    /// # Safety
+    /// As for [`protoncord_hook::hook`].
+    pub(crate) unsafe fn hook(&mut self, function: usize, detour: usize) -> Result<usize, String> {
+        // A hook only rewrites the first instructions, so restoring a fixed
+        // prefix of the function restores all of it.
+        let length = self
+            .image
+            .function_code(function)
+            .map_or(0, |code| code.len().min(32));
+        let original = self
+            .image
+            .read(function, length)
+            .ok_or("hook target is unmapped")?
+            .to_vec();
+        // SAFETY: forwarded from the caller.
+        let trampoline = unsafe { protoncord_hook::hook(self.image, function, detour)? };
+        self.applied.push((function, original));
+        Ok(trampoline)
+    }
+
+    fn undo(&mut self) {
+        for (address, original) in self.applied.drain(..).rev() {
+            // SAFETY: restores bytes this journal replaced, under the same
+            // conditions they were written.
+            let _ = unsafe { self.image.patch(address, &original) };
+        }
+    }
+}
+
+/// Everything the settings integration changes, located and validated
+/// without changing anything.
+pub(crate) struct Plan {
+    label: SidebarLabel,
+    visibility: locate::Visibility,
+    section: locate::Section,
+    gpui: locate::Gpui,
+    sidebar: sidebar::Located,
+}
+
+impl Plan {
+    pub(crate) fn div_info(&self) -> (usize, usize) {
+        (self.gpui.div_new, self.gpui.div_size)
+    }
+}
+
+pub(crate) fn plan(image: &Image, sites: &Sites) -> Result<Plan, String> {
+    let section = locate::section_at(image, sites.section.clone()?)?;
+    Ok(Plan {
+        label: sidebar_label(image, sites.label.clone()?)?,
+        visibility: locate::visibility_at(image, sites.visibility.clone()?)?,
+        gpui: locate::gpui_at(
+            image,
+            &section,
+            (sites.upload_row.clone()?, sites.upload_id.clone()?),
+            (sites.switch_section.clone()?, sites.switch_id.clone()?),
+            sites.style_debug.clone()?,
+        )?,
+        sidebar: sidebar::locate_at(image, sites.sidebar_call.clone()?)?,
+        section,
+    })
+}
+
+/// Applies `plan`. Runs from the early-bird LoadLibrary call, before
+/// Phoenix's main thread reaches its entry point, so nothing races it.
+pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
+    let Plan {
+        label,
+        visibility,
+        section,
+        gpui: found,
+        sidebar,
+    } = plan;
+    gpui::install(found)?;
+    PAGE_OFFSET.store(section.page_offset, Ordering::Release);
+    let mut patches = Patches {
+        image,
+        applied: Vec::new(),
+    };
+    // Byte patches first, then hooks, all through one journal: any failure
+    // restores every change. The hooks stay inert until PAGE_READY is set.
+    // SAFETY: each site was validated, Phoenix is not running yet, and each
+    // detour has its target's exact ABI.
+    let result = unsafe {
+        patches
+            .apply(visibility.entry, &visibility.value.to_le_bytes())
+            .and_then(|()| patches.apply(label.site, &label.patch))
+            .and_then(|()| {
+                verify_sidebar_label(label.function)
+                    .then_some(())
+                    .ok_or_else(|| {
+                        "Phoenix did not return the ProtonnCord sidebar label".to_owned()
+                    })
+            })
+            .and_then(|()| patches.apply(sidebar.old_row_count(), &1usize.to_le_bytes()))
+            .and_then(|()| {
+                let trampoline =
+                    patches.hook(section.function, section_detour as *const () as usize)?;
+                ORIGINAL_SECTION
+                    .set(std::mem::transmute::<usize, SectionFn>(trampoline))
+                    .map_err(|_| "settings render hook was installed twice".to_owned())
+            })
+            .and_then(|()| sidebar::install_hooks(&mut patches, sidebar))
+    };
+    if let Err(error) = result {
+        patches.undo();
+        return Err(error);
+    }
+    let _ = PAGE_READY.set(());
+    Ok(())
+}
+
+unsafe fn verify_sidebar_label(function: usize) -> bool {
+    type LabelFn = unsafe extern "C" fn(*mut [usize; 3], u8) -> *mut [usize; 3];
+    // SAFETY: sidebar_label verifies the sret ABI, the page's jump table
+    // entry and the epilogue. The selected branch now only writes the label.
+    let render = unsafe { std::mem::transmute::<usize, LabelFn>(function) };
+    let mut result = [0; 3];
+    let returned = unsafe { render(&raw mut result, PROTONNCORD_PAGE) };
+    std::ptr::eq(returned, &result)
+        && result == [0x18, SIDEBAR_TITLE.as_ptr() as usize, SIDEBAR_TITLE.len()]
+}
+
+const SIDEBAR_TITLE: &str = "ProtonnCord";
+
+struct SidebarLabel {
+    function: usize,
+    site: usize,
+    patch: [u8; 34],
+}
+
+const ORIGINAL_TAIL: &[u8] = &[
+    0x48, 0x8d, 0x4c, 0x24, 0x30, // lea rcx,[rsp+30h]
+    0x48, 0x89, 0x01, // mov [rcx],rax
+    0x48, 0xc7, 0x41, 0x08, 0x07, 0x00, 0x00, 0x00, // mov qword [rcx+8],7
+    0x48, 0xc7, 0x41, 0x10, 0x01, 0x00, 0x00, 0x00, // mov qword [rcx+10h],1
+    0x48, 0x83, 0x61, 0x18, 0x00, // and qword [rcx+18h],0
+    0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+20h],rcx
+    0x48, 0x8d, 0x15, // lea rdx,[rip+localization_id]
+];
+
+/// The page's label branch: `lea rax, [name]`, the tail above, then a load
+/// of the localization ID.
+pub(crate) fn find_label(anchors: &locate::Anchors) -> Result<usize, String> {
+    let image = anchors.image;
+    let sites: Vec<usize> = anchors
+        .labels()
+        .iter()
+        .flat_map(|&(name, id)| {
+            anchors.loads_of(name).filter(move |&site| {
+                image.read(site, 3) == Some(&[0x48, 0x8d, 0x05])
+                    && image.read(site + 7, ORIGINAL_TAIL.len()) == Some(ORIGINAL_TAIL)
+                    && image.rel32(site + 7 + ORIGINAL_TAIL.len()) == Some(id)
+            })
+        })
+        .collect();
+    match sites[..] {
+        [site] => Ok(site),
+        _ => Err("Phoenix settings label loader has an unexpected layout".to_owned()),
+    }
+}
+
+fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
+    let name = image.rel32(site + 3);
+    let id = image.rel32(site + 7 + ORIGINAL_TAIL.len());
+    if image.read(site, 3) != Some(&[0x48, 0x8d, 0x05])
+        || image.read(site + 7, ORIGINAL_TAIL.len()) != Some(ORIGINAL_TAIL)
+        || name.and_then(|name| image.read(name, 7)) != Some(b"Phoenix")
+        || id.and_then(|id| image.read(id, 15)) != Some(b"DESKTOP_PHOENIX")
+    {
+        return Err("Phoenix settings label loader changed".to_owned());
+    }
+    const ENTRY: &[u8] = &[
+        0x56, 0x48, 0x83, 0xec, 0x50, 0x48, 0x89, 0xce, 0x0f, 0xb6, 0xc2, 0x48, 0x8d, 0x0d,
+    ];
+    const DISPATCH: &[u8] = &[0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0];
+    const EPILOGUE: &[u8] = &[0x48, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x50, 0x5e, 0xc3];
+    let (function, end) = image
+        .function(site)
+        .ok_or("Missing sidebar label function")?;
+    let exit = end
+        .checked_sub(EPILOGUE.len())
+        .ok_or("Missing sidebar label epilogue")?;
+    let dispatch = function + ENTRY.len() + 4;
+    let relative = |at| {
+        image
+            .read(at, 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(i32::from_le_bytes)
+    };
+    let table = dispatch
+        .checked_add_signed(relative(dispatch - 4).ok_or("Missing sidebar jump table")? as isize)
+        .ok_or("Invalid sidebar jump table")?;
+    let page_offset = usize::from(PROTONNCORD_PAGE) * 4;
+    if image.read(function, ENTRY.len()) != Some(ENTRY)
+        || image.read(dispatch, DISPATCH.len()) != Some(DISPATCH)
+        || relative(table + page_offset)
+            .and_then(|offset| table.checked_add_signed(offset as isize))
+            != Some(site)
+        || image.read(exit, EPILOGUE.len()) != Some(EPILOGUE)
+    {
+        return Err("Phoenix sidebar label ABI changed".to_owned());
+    }
+
+    // Page 24 returns the same static SharedString that localization returns
+    // on a cache miss. This branch skips the cached Phoenix translation.
+    let mut patch = [
+        0x48,
+        0xc7,
+        0x06,
+        0x18,
+        0,
+        0,
+        0, // mov qword [rsi], static string tag
+        0x48,
+        0xb8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0, // mov rax, immutable label pointer
+        0x48,
+        0x89,
+        0x46,
+        0x08, // mov [rsi+8],rax
+        0x48,
+        0xc7,
+        0x46,
+        0x10,
+        SIDEBAR_TITLE.len() as u8,
+        0,
+        0,
+        0, // mov qword [rsi+16], label length
+        0xe9,
+        0,
+        0,
+        0,
+        0, // jmp original return path
+    ];
+    let displacement = i32::try_from(exit as i64 - (site + patch.len()) as i64)
+        .map_err(|_| "Sidebar label epilogue out of jump range")?;
+    patch[9..17].copy_from_slice(&(SIDEBAR_TITLE.as_ptr() as usize).to_le_bytes());
+    patch[30..].copy_from_slice(&displacement.to_le_bytes());
+    Ok(SidebarLabel {
+        function,
+        site,
+        patch,
+    })
+}
+
+pub(crate) fn verify_sidebar_entries() -> bool {
+    is_available() && sidebar::verify_entries()
+}
+
+/// Where plugins and themes are dropped in.
+pub(crate) fn set_folders(plugins: &Path, themes: &Path) {
+    let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
+    catalog.plugins_folder = Some(plugins.to_owned());
+    catalog.set_theme_folder(themes);
+    let applied = update_active_colors(&catalog);
+    drop(catalog);
+    if applied {
+        crate::theme::repaint(None);
+    }
+}
+
+/// Applies the catalog's active theme, or Discord's colours if it names
+/// none or one that is not installed.
+fn update_active_colors(catalog: &Catalog) -> bool {
+    // Callers repaint whenever this applies, which covers the surfaces too.
+    apply_background(catalog);
+    if crate::startup::palette_status().is_err() {
+        return false;
+    }
+    let empty = BTreeMap::new();
+    crate::palette::set_active_colors(catalog.selected_theme().map_or(&empty, |theme| &theme.colors));
+    true
+}
+
+/// Shows the active theme's background image, or none, and lowers Phoenix's
+/// surface opacity to match. Returns whether the palette needs re-resolving.
+fn apply_background(catalog: &Catalog) -> bool {
+    let background = catalog.selected_theme().and_then(|theme| theme.background.clone());
+    let surfaces = background.as_ref().map_or(1.0, |background| background.surfaces);
+    crate::backdrop::set(background);
+    crate::palette::set_surface_opacity(surfaces)
+}
+
+/// Applies the theme switch to the running palette when available.
+fn set_theme_enabled(id: &str, enabled: bool, cx: Option<*mut c_void>) -> Result<(), String> {
+    let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
+    let applied = catalog.toggle_theme(id, enabled)? && update_active_colors(&catalog);
+    drop(catalog);
+    if applied {
+        crate::theme::repaint(cx);
+    }
+    Ok(())
+}
+
+/// The plugins as the plugin manager last left them.
+pub(crate) fn set_plugins(plugins: Vec<PluginReport>) {
+    CATALOG
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .plugins = plugins;
+}
+
+pub(crate) fn catalog() -> Catalog {
+    CATALOG
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Rereads the themes folder, so themes dropped in since Phoenix started
+/// appear. Plugins need no refresh: the plugin manager follows its folder.
+fn refresh_catalog_on_open(page: sidebar::Page) -> Result<(), String> {
+    if page != sidebar::Page::Themes {
+        return Ok(());
+    }
+    reload_theme_catalog()
+}
+
+/// What the themes folder holds, cheaply: each entry's name with its
+/// `theme.json` size and time, and the active choice's time.
+fn themes_signature(folder: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
+    let stamp = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|meta| (meta.len(), meta.modified().ok()))
+            .unwrap_or((0, None))
+    };
+    let mut signature: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let (len, modified) = if path.is_dir() {
+                // Every file, so editing a background image reloads it too.
+                std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|file| stamp(&file.path()))
+                    .fold((0, None), |(len, newest), (size, modified)| {
+                        (len + size, newest.max(modified))
+                    })
+            } else {
+                stamp(&path)
+            };
+            (entry.file_name().to_string_lossy().into_owned(), len, modified)
+        })
+        .collect();
+    signature.sort();
+    signature
+}
+
+/// A change notification for a folder and everything under it.
+struct FolderChanges {
+    folder: Vec<u16>,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl FolderChanges {
+    /// How long a watched folder goes unread. A folder that was replaced
+    /// reports nothing more, so it is still read this often.
+    const QUIET_MS: u32 = 10_000;
+
+    fn new(folder: &Path) -> Self {
+        use std::os::windows::ffi::OsStrExt;
+        let mut changes = Self {
+            folder: folder.as_os_str().encode_wide().chain([0]).collect(),
+            handle: windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+        };
+        changes.arm();
+        changes
+    }
+
+    fn arm(&mut self) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindFirstChangeNotificationW,
+        };
+        // SAFETY: the path is NUL-terminated.
+        self.handle = unsafe {
+            FindFirstChangeNotificationW(
+                self.folder.as_ptr(),
+                1,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        };
+    }
+
+    fn disarm(&mut self) {
+        // SAFETY: the handle is a change notification this owns.
+        unsafe { windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.handle) };
+        self.handle = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    }
+
+    /// Sleeps until the folder changes or it is time to read it anyway.
+    /// Changes made from here on end the next wait.
+    fn wait(&mut self) {
+        use windows_sys::Win32::{
+            Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+            Storage::FileSystem::FindNextChangeNotification,
+            System::Threading::WaitForSingleObject,
+        };
+        if self.handle.is_null() || self.handle == INVALID_HANDLE_VALUE {
+            // The folder does not exist yet or cannot be watched.
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            return self.arm();
+        }
+        // SAFETY: the handle is a live change notification.
+        if unsafe { WaitForSingleObject(self.handle, Self::QUIET_MS) } != WAIT_OBJECT_0 {
+            self.disarm();
+            return self.arm();
+        }
+        // A copy arrives as a burst of changes: let it finish.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: as above.
+        if unsafe { FindNextChangeNotification(self.handle) } == 0 {
+            self.disarm();
+        }
+    }
+}
+
+/// Watches the themes folder and reloads the Themes page and the active
+/// theme's colours when it changes, so no Refresh button is needed.
+pub(crate) fn watch_themes() {
+    let Some(folder) = themes_folder() else { return };
+    let _ = std::thread::Builder::new()
+        .name("protoncord-themes".into())
+        .spawn(move || {
+            let mut changes = FolderChanges::new(&folder);
+            let mut last = None;
+            loop {
+                let signature = themes_signature(&folder);
+                if last.as_ref() != Some(&signature) {
+                    let first = last.is_none();
+                    last = Some(signature);
+                    if let Err(error) = reload_theme_catalog() {
+                        crate::log("settings", "WARN", &error);
+                    } else if !first {
+                        crate::log("settings", "INFO", "themes folder changed");
+                    }
+                    crate::window::refresh();
+                }
+                changes.wait();
+            }
+        });
+}
+
+/// Rereads every theme; re-applies colours only if the active theme's changed.
+fn reload_theme_catalog() -> Result<(), String> {
+    let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
+    let previous = catalog
+        .selected_theme()
+        .map(|theme| Arc::clone(&theme.colors));
+    catalog.reload_themes()?;
+    let surfaces_changed = apply_background(&catalog);
+    let active = catalog.selected_theme().map(|theme| theme.colors.as_ref());
+    if crate::startup::palette_status().is_ok() && (surfaces_changed || previous.as_deref() != active) {
+        crate::palette::set_active_colors(active.unwrap_or(&BTreeMap::new()));
+        drop(catalog);
+        crate::theme::repaint(None);
+    }
+    Ok(())
+}
+
+pub(crate) fn plugins_folder() -> Option<PathBuf> {
+    CATALOG
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .plugins_folder
+        .clone()
+}
+
+pub(crate) fn themes_folder() -> Option<PathBuf> {
+    CATALOG
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .themes_folder
+        .clone()
+}
+
+/// Saves the switch's state to the plugin's manifest; the plugin manager
+/// then loads or unloads it. Switching a plugin on approves `shown`, what
+/// the user was just shown it could do; without it, what the plugin was
+/// last seen to ask for, which is only right where that is nothing they
+/// have not approved already.
+pub(crate) fn set_plugin_enabled(id: &str, enabled: bool, shown: Option<&BTreeSet<String>>) -> Result<(), String> {
+    let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
+    let plugin = catalog
+        .plugins
+        .iter_mut()
+        .find(|plugin| plugin.id == id && plugin.name.is_some())
+        .ok_or_else(|| "The plugin is unavailable.".to_owned())?;
+    plugins::switch(&plugin.directory, enabled, shown.unwrap_or(&plugin.requested))?;
+    // Show the new state at once; the manager confirms it shortly.
+    plugin.enabled = enabled;
+    plugin.approved |= enabled;
+    Ok(())
+}
+
+/// Switches one of the plugin's permissions on or off, as the user just did
+/// on its page.
+pub(crate) fn set_plugin_permission(id: &str, key: &str, allow: bool) -> Result<(), String> {
+    let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
+    let plugin = catalog
+        .plugins
+        .iter_mut()
+        .find(|plugin| plugin.id == id && plugin.name.is_some())
+        .ok_or_else(|| "The plugin is unavailable.".to_owned())?;
+    plugins::permit(&plugin.directory, key, allow)?;
+    // Show the new state at once; the manager confirms it shortly.
+    if let Some(permission) = plugin.permissions.iter_mut().find(|permission| permission.key == key) {
+        permission.allowed = allow;
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn section_detour(
+    sret: *mut gpui::RawAnyElement,
+    host_state: *mut c_void,
+    host_data: *mut c_void,
+    host_vtable: *const c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) -> *mut gpui::RawAnyElement {
+    if PAGE_READY.get().is_some() && !host_state.is_null() && !sret.is_null() {
+        // SAFETY: Phoenix supplies the live settings state. Consume navigation
+        // here as well in case it renders the content before the sidebar.
+        let page = unsafe { sidebar::resolve_page(host_state.cast()) };
+        if page == PROTONNCORD_PAGE
+            && std::panic::catch_unwind(|| gpui::render(sret)).unwrap_or(false)
+        {
+            return sret;
+        }
+    }
+    let Some(original) = ORIGINAL_SECTION.get().copied() else {
+        return sret;
+    };
+    // SAFETY: all arguments are forwarded to the verified original function.
+    unsafe { original(sret, host_state, host_data, host_vtable, window, cx) }
+}
+
+static LAST_ACTION_ERROR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+pub(crate) fn set_action_error(error: Option<String>) {
+    *LAST_ACTION_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = error;
+}
+
+pub(crate) fn action_error() -> Option<String> {
+    LAST_ACTION_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_change_ends_the_wait_and_a_missing_folder_is_watched_once_it_exists() {
+        let root =
+            std::env::temp_dir().join(format!("protoncord-theme-changes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut changes = FolderChanges::new(&root);
+        // Nothing to watch yet: this polls, and arms once the folder exists.
+        fs::create_dir_all(root.join("theme")).unwrap();
+        changes.wait();
+        let file = root.join("theme").join("theme.json");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            fs::write(file, "{}").unwrap();
+        });
+        let waiting = std::time::Instant::now();
+        changes.wait();
+        writer.join().unwrap();
+        let waited = waiting.elapsed().as_millis();
+        assert!((200..5_000).contains(&waited), "waited {waited} ms");
+        changes.disarm();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn opening_plugin_pages_needs_no_theme_folder() {
+        for page in [sidebar::Page::Plugins, sidebar::Page::Extension("example")] {
+            refresh_catalog_on_open(page).unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_reads_the_saved_theme_and_refresh_observes_disk_choices() {
+        let root =
+            std::env::temp_dir().join(format!("protoncord-theme-startup-{}", std::process::id()));
+        let mut catalog = Catalog::default();
+        catalog.set_theme_folder(&root);
+        assert!(catalog.themes.is_empty());
+        assert!(!root.exists());
+        for id in ["first", "second"] {
+            let folder = root.join(id);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("theme.json"),
+                serde_json::json!({"name": id, "colors": {"text": "#456"}}).to_string(),
+            )
+            .unwrap();
+        }
+        catalog.set_theme_folder(&root);
+        assert!(catalog.themes.is_empty());
+        crate::theme::save_active(&root, Some("second")).unwrap();
+        catalog.set_theme_folder(&root);
+        assert_eq!(catalog.themes.len(), 1);
+        assert_eq!(catalog.selected_theme().unwrap().colors["text"], 0x445566ff);
+        let snapshot = catalog.clone();
+        assert!(Arc::ptr_eq(
+            &catalog.themes[0].colors,
+            &snapshot.themes[0].colors
+        ));
+
+        crate::theme::save_active(&root, Some("first")).unwrap();
+        catalog.reload_themes().unwrap();
+        assert_eq!(catalog.themes.len(), 2);
+        assert_eq!(catalog.selected_theme().unwrap().id, "first");
+        crate::theme::save_active(&root, None).unwrap();
+        catalog.reload_themes().unwrap();
+        assert!(catalog.selected_theme().is_none());
+
+        for invalid in ["absent", "first/.", "../first", "first/../second", "SECOND"] {
+            crate::theme::save_active(&root, Some(invalid)).unwrap();
+            catalog.set_theme_folder(&root);
+            assert!(catalog.selected_theme().is_none(), "{invalid}");
+            catalog.reload_themes().unwrap();
+            assert!(catalog.selected_theme().is_none(), "{invalid}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn theme_switches_and_refreshes_preserve_the_current_choice() {
+        let root =
+            std::env::temp_dir().join(format!("protoncord-theme-switch-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for (id, color) in [("first", "#123"), ("second", "#456"), ("broken", "oops")] {
+            let directory = root.join(id);
+            fs::create_dir(&directory).unwrap();
+            let manifest = serde_json::json!({"name": id, "colors": {"text": color}});
+            fs::write(directory.join("theme.json"), manifest.to_string()).unwrap();
+        }
+        let mut catalog = Catalog {
+            themes_folder: Some(root.clone()),
+            ..Default::default()
+        };
+        catalog.reload_themes().unwrap();
+        assert!(catalog.toggle_theme("first", true).unwrap());
+        assert!(catalog.toggle_theme("second", true).unwrap());
+        assert!(!catalog.toggle_theme("first", false).unwrap());
+        assert!(catalog.toggle_theme("broken", true).is_err());
+        assert!(catalog.toggle_theme("missing", true).is_err());
+        assert_eq!(catalog.selected_theme().unwrap().colors["text"], 0x445566ff);
+        assert_eq!(
+            crate::theme::saved_active(&root).unwrap().as_deref(),
+            Some("second")
+        );
+
+        // A failed folder read leaves the last working entries in memory.
+        catalog.themes_folder = Some(root.join(".active"));
+        assert!(catalog.reload_themes().is_err());
+        assert_eq!(catalog.selected_theme().unwrap().id, "second");
+        catalog.themes_folder = Some(root.clone());
+
+        // Invalid edits and removal both select stock colours at apply time.
+        fs::copy(
+            root.join("broken/theme.json"),
+            root.join("second/theme.json"),
+        )
+        .unwrap();
+        catalog.reload_themes().unwrap();
+        assert!(catalog.selected_theme().is_none());
+        fs::remove_file(root.join("second/theme.json")).unwrap();
+        catalog.reload_themes().unwrap();
+        assert!(catalog.selected_theme().is_none());
+        assert!(catalog.toggle_theme("second", false).unwrap());
+        assert!(crate::theme::saved_active(&root).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

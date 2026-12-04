@@ -1,0 +1,147 @@
+//! The calls that cross a link, by number. Both programs are built from
+//! this one list, and a host only ever starts the plugin process that was
+//! installed with it, so the numbers are free to change between versions.
+
+/// What the host asks of the plugin's process.
+pub mod plugin {
+    /// Answer calls on a new link, on a thread of its own.
+    pub const SERVE: u16 = 1;
+    pub const LOAD: u16 = 2;
+    pub const QUERY: u16 = 3;
+    pub const INIT: u16 = 4;
+    pub const START: u16 = 5;
+    pub const STOP: u16 = 6;
+    pub const DESTROY: u16 = 7;
+    pub const TASK: u16 = 10;
+    pub const DROP: u16 = 11;
+    pub const UI_EVENT: u16 = 12;
+    pub const ENCRYPT: u16 = 13;
+    pub const DECRYPT: u16 = 14;
+    /// Opening or sealing an edit, or projecting a message: all take the
+    /// same three numbers and a text, and write a text.
+    pub const REWRITE: u16 = 15;
+    pub const SEAL_FILES: u16 = 16;
+    pub const TRANSLATE: u16 = 17;
+    /// Whether the thread that is waiting on a dialog still wants it.
+    pub const ACTIVE: u16 = 18;
+}
+
+/// What the plugin's process asks of the host.
+pub mod host {
+    /// A new link for another of the plugin's threads.
+    pub const CONNECT: u16 = 1;
+    pub const LOG: u16 = 2;
+    pub const DATA_DIR: u16 = 3;
+    pub const INTERFACE: u16 = 4;
+
+    pub const WINDOW_SET_BORDER: u16 = 10;
+    pub const WINDOW_RESET_BORDER: u16 = 11;
+
+    pub const SETTINGS_PUBLISH_PAGE: u16 = 20;
+    pub const SETTINGS_SET_ITEMS: u16 = 21;
+    pub const SETTINGS_SET_HANDLER: u16 = 22;
+    pub const SETTINGS_SET_COMPOSER: u16 = 23;
+    pub const SETTINGS_SET_COMPOSER_MENU: u16 = 24;
+
+    pub const FEATURES_LIST: u16 = 30;
+    pub const FEATURES_GET: u16 = 31;
+
+    pub const TASKS_SPAWN: u16 = 40;
+    pub const TASKS_TIMER: u16 = 41;
+    pub const TASKS_CANCEL: u16 = 42;
+
+    pub const STORAGE_BEGIN: u16 = 50;
+    pub const STORAGE_GET: u16 = 51;
+    pub const STORAGE_PUT: u16 = 52;
+    pub const STORAGE_DELETE: u16 = 53;
+    pub const STORAGE_LIST_PREFIX: u16 = 54;
+    pub const STORAGE_COMMIT: u16 = 55;
+    pub const STORAGE_ABORT: u16 = 56;
+
+    pub const SECRETS_PROTECT: u16 = 60;
+    pub const SECRETS_UNPROTECT: u16 = 61;
+
+    pub const MESSAGING_ACCOUNT: u16 = 70;
+    pub const MESSAGING_RECIPIENTS: u16 = 71;
+    pub const MESSAGING_SET_PROTECTED: u16 = 72;
+    pub const MESSAGING_IS_PROTECTED: u16 = 73;
+    pub const MESSAGING_SET_ENCRYPTOR: u16 = 74;
+    pub const MESSAGING_POST: u16 = 75;
+    pub const MESSAGING_FETCH: u16 = 76;
+    pub const MESSAGING_REVEAL: u16 = 77;
+    pub const MESSAGING_POST_FILE: u16 = 78;
+    pub const MESSAGING_DOWNLOAD_ATTACHMENT: u16 = 79;
+    pub const MESSAGING_CHANNEL_INFO: u16 = 80;
+    pub const MESSAGING_SET_DECRYPTOR: u16 = 81;
+    pub const MESSAGING_SET_PROJECTOR: u16 = 82;
+    pub const MESSAGING_SERVE_MEDIA: u16 = 83;
+    pub const MESSAGING_SET_FILE_SEALER: u16 = 84;
+    pub const MESSAGING_INVALIDATE_PROJECTIONS: u16 = 85;
+    pub const MESSAGING_SET_EDITOR: u16 = 86;
+
+    pub const TRANSLATION_SET_HANDLER: u16 = 90;
+    pub const TRANSLATION_ACTIVE: u16 = 91;
+    pub const TRANSLATION_FINISH: u16 = 92;
+
+    pub const QUESTS_HIDE_BAR: u16 = 100;
+    pub const QUESTS_ACCOUNT: u16 = 101;
+    pub const QUESTS_REQUEST: u16 = 102;
+    pub const QUESTS_CONFIGURE: u16 = 103;
+    pub const QUESTS_PUBLISH: u16 = 104;
+    pub const QUESTS_NOTIFY: u16 = 105;
+
+    pub const SPOTIFY_CONFIGURE: u16 = 110;
+    pub const BLOCKED_MESSAGES_CONFIGURE: u16 = 111;
+
+    pub const NET_REQUEST: u16 = 120;
+
+    pub const DESKTOP_CLIPBOARD_TEXT: u16 = 130;
+    pub const DESKTOP_EDIT_FILE: u16 = 131;
+    pub const DESKTOP_SHOW: u16 = 132;
+    pub const DESKTOP_ASK: u16 = 133;
+    pub const DESKTOP_SAVE_FILE: u16 = 134;
+    pub const DESKTOP_READ_FILE: u16 = 135;
+    pub const DESKTOP_PROTECT: u16 = 136;
+    pub const DESKTOP_UNPROTECT: u16 = 137;
+
+    pub const DEVICES_SECURITY_KEY: u16 = 140;
+    pub const DEVICES_USB_OPEN: u16 = 141;
+    pub const DEVICES_USB_DESCRIBE: u16 = 142;
+    pub const DEVICES_USB_WRITE: u16 = 143;
+    pub const DEVICES_USB_READ: u16 = 144;
+    pub const DEVICES_USB_RESET: u16 = 145;
+    pub const DEVICES_USB_CLOSE: u16 = 146;
+}
+
+/// The host's interfaces, in the order both sides keep their tables.
+pub const INTERFACES: [&str; 14] = [
+    protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
+    protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
+    protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
+    protoncord_phoenix_api::TASKS_INTERFACE_NAME,
+    protoncord_phoenix_api::STORAGE_INTERFACE_NAME,
+    protoncord_phoenix_api::SECRETS_INTERFACE_NAME,
+    protoncord_phoenix_api::MESSAGING_INTERFACE_NAME,
+    protoncord_phoenix_api::TRANSLATION_INTERFACE_NAME,
+    protoncord_phoenix_api::QUESTS_INTERFACE_NAME,
+    protoncord_phoenix_api::SPOTIFY_INTERFACE_NAME,
+    protoncord_phoenix_api::BLOCKED_MESSAGES_INTERFACE_NAME,
+    protoncord_phoenix_api::NET_INTERFACE_NAME,
+    protoncord_phoenix_api::DESKTOP_INTERFACE_NAME,
+    protoncord_phoenix_api::DEVICES_INTERFACE_NAME,
+];
+
+pub const WINDOW: usize = 0;
+pub const SETTINGS: usize = 1;
+pub const FEATURES: usize = 2;
+pub const TASKS: usize = 3;
+pub const STORAGE: usize = 4;
+pub const SECRETS: usize = 5;
+pub const MESSAGING: usize = 6;
+pub const TRANSLATION: usize = 7;
+pub const QUESTS: usize = 8;
+pub const SPOTIFY: usize = 9;
+pub const BLOCKED_MESSAGES: usize = 10;
+pub const NET: usize = 11;
+pub const DESKTOP: usize = 12;
+pub const DEVICES: usize = 13;

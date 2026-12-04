@@ -1,0 +1,21 @@
+{
+  "id": "protoncord.diagnostics",
+  "name": "ProtonCord Diagnostics",
+  "version": "0.2.0",
+  "library": "protoncord_diagnostics.dll",
+  "abi_major": 1,
+  "min_abi_minor": 2,
+  "enabled": false,
+  "capabilities": [
+    "window",
+    "settings",
+    "features",
+    "tasks",
+    "storage",
+    "secrets"
+  ],
+  "description": "Host API diagnostics and window border tint.",
+  "authors": [
+    "ProtonCord"
+  ]
+}

@@ -1,0 +1,2967 @@
+//! PCEM secure messaging service. The lock in a DM's message bar turns a
+//! conversation's encryption on and off and opens its verified reader.
+//! The settings page manages identity and vault import.
+
+mod onekey;
+mod reader;
+mod state;
+mod vault;
+mod webauthn;
+
+use protoncord_phoenix_api::{
+    COMPOSER_ACTIVE, COMPOSER_DANGER, COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, COMPOSER_WARNING, Desktop, Devices,
+    FileToSeal, Host, LogLevel, Messaging, PcStr, Plugin, SealedFiles, SettingsItem, Status, TaskHandle,
+    TimerAction, export_plugin,
+};
+use protonncord_pcem as pcem;
+use serde::Deserialize;
+use state::{ChannelStatus, Incoming, Kind, Review, Snapshot, State};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ffi::c_void,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use vault::{LegacyVaultStatus, Vault};
+
+const POLL: Duration = Duration::from_secs(6);
+const MEMBERS_PER_PAGE: usize = 4;
+const ATTACHMENT_CACHE_TTL: Duration = Duration::from_secs(600);
+const ATTACHMENT_CACHE_MAX_ENTRIES: usize = 2048;
+const CHANNEL_LATEST_TTL: Duration = Duration::from_secs(10);
+const RECENT_SENT_MAX_BUNDLES: usize = 16;
+const RECENT_SENT_MAX_BYTES: usize = 64 * 1024 * 1024;
+const LOCAL_CONTENT_SCAN_VERSION: i32 = -1;
+type Result<T> = std::result::Result<T, &'static str>;
+
+/// In-memory cache of Discord attachment metadata (`id`, `filename`, `size`,
+/// `url`) populated from channel message fetches and shared across concurrent
+/// projection workers. Coalesces concurrent fetches for the same channel.
+#[derive(Default)]
+struct AttachmentMetaCache {
+    entries: HashMap<(u64, u64), (Vec<reader::RemoteFile>, Instant)>,
+    order: VecDeque<(u64, u64)>,
+    latest_fetched: HashMap<u64, Instant>,
+    in_flight: HashMap<u64, Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl AttachmentMetaCache {
+    fn get(&self, channel: u64, message_id: u64) -> Option<Vec<reader::RemoteFile>> {
+        let (files, inserted) = self.entries.get(&(channel, message_id))?;
+        (inserted.elapsed() < ATTACHMENT_CACHE_TTL).then(|| files.clone())
+    }
+
+    fn needs_latest(&self, channel: u64) -> bool {
+        self.latest_fetched
+            .get(&channel)
+            .is_none_or(|t| t.elapsed() >= CHANNEL_LATEST_TTL)
+    }
+
+    fn insert_messages(&mut self, channel: u64, messages: &[DiscordMessage], mark_latest: bool) {
+        let now = Instant::now();
+        if mark_latest {
+            self.latest_fetched.insert(channel, now);
+        }
+        for msg in messages {
+            if msg.attachments.is_empty() {
+                continue;
+            }
+            let Ok(mid) = msg.id.parse::<u64>() else {
+                continue;
+            };
+            let key = (channel, mid);
+            let existed = self
+                .entries
+                .insert(key, (msg.attachments.clone(), now))
+                .is_some();
+            if !existed {
+                self.order.push_back(key);
+            }
+            while self.entries.len() > ATTACHMENT_CACHE_MAX_ENTRIES {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.latest_fetched.clear();
+    }
+}
+
+struct SentFile {
+    name: String,
+    mime: String,
+    data: zeroize::Zeroizing<Vec<u8>>,
+    spoiler: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+struct SentBundle {
+    key: (u64, [u8; 16], [u8; 32]),
+    bytes: usize,
+    files: Vec<SentFile>,
+}
+
+/// Bounded zeroizing RAM cache of recently sent PCAF bundles so the sender's
+/// own echoed message projects immediately without a Discord API + CDN round-trip.
+#[derive(Default)]
+struct RecentSentBundles {
+    bundles: VecDeque<SentBundle>,
+    total_bytes: usize,
+}
+
+impl RecentSentBundles {
+    fn insert(
+        &mut self,
+        channel: u64,
+        bundle_id: [u8; 16],
+        root_hash: [u8; 32],
+        files: Vec<SentFile>,
+    ) {
+        let bytes: usize = files.iter().map(|f| f.data.len()).sum();
+        if bytes > RECENT_SENT_MAX_BYTES {
+            return;
+        }
+        while self.bundles.len() >= RECENT_SENT_MAX_BUNDLES
+            || self.total_bytes.saturating_add(bytes) > RECENT_SENT_MAX_BYTES
+        {
+            let Some(evicted) = self.bundles.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.bundles.push_back(SentBundle {
+            key: (channel, bundle_id, root_hash),
+            bytes,
+            files,
+        });
+    }
+
+    fn get(
+        &self,
+        channel: u64,
+        bundle_id: [u8; 16],
+        root_hash: [u8; 32],
+    ) -> Option<Vec<pcem::attachment::OpenFile>> {
+        let key = (channel, bundle_id, root_hash);
+        let bundle = self.bundles.iter().rev().find(|b| b.key == key)?;
+        Some(
+            bundle
+                .files
+                .iter()
+                .map(|f| pcem::attachment::OpenFile {
+                    name: f.name.clone(),
+                    mime: f.mime.clone(),
+                    data: zeroize::Zeroizing::new(f.data.to_vec()),
+                    spoiler: f.spoiler,
+                    width: f.width,
+                    height: f.height,
+                    duration: None,
+                    waveform: None,
+                    description: None,
+                })
+                .collect(),
+        )
+    }
+
+    fn clear(&mut self) {
+        self.bundles.clear();
+        self.total_bytes = 0;
+    }
+}
+
+#[derive(Clone)]
+struct Participant {
+    id: String,
+    name: String,
+}
+
+#[derive(Clone)]
+struct ChannelMeta {
+    name: Option<String>,
+    group: bool,
+    participants: Vec<Participant>,
+}
+
+/// The open account's state as last loaded or saved. Decryption reads it
+/// without the account lock, which history checks and vault writes hold for
+/// whole network pages and disk flushes; Phoenix's UI thread must never wait
+/// for those.
+#[derive(Default)]
+struct Keys(RwLock<Option<(u64, Arc<State>)>>);
+
+impl Keys {
+    fn get(&self, user: u64) -> Option<Arc<State>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(owner, _)| *owner == user)
+            .map(|(_, state)| state.clone())
+    }
+
+    /// The state of whichever account is open.
+    fn current(&self) -> Option<(u64, Arc<State>)> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set(&self, value: Option<(u64, Arc<State>)>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = value;
+    }
+}
+
+struct Account {
+    user: u64,
+    vault: Vault,
+    state: State,
+    keys: Arc<Keys>,
+    write_failed: bool,
+    revision: u64,
+    history: Option<(u64, Vec<DiscordMessage>)>,
+    pending_history: HistoryRequests,
+    legacy_status: LegacyVaultStatus,
+}
+
+#[derive(Default)]
+struct HistoryRequests(BTreeMap<u64, Arc<()>>);
+
+impl HistoryRequests {
+    fn start(&mut self, channel: u64, background: bool) -> Option<Arc<()>> {
+        if background && self.0.contains_key(&channel) {
+            return None;
+        }
+        let ticket = Arc::new(());
+        self.0.insert(channel, ticket.clone());
+        Some(ticket)
+    }
+
+    // Called under the account lock before either clearing or publishing a page.
+    fn finish(&mut self, channel: u64, ticket: &Arc<()>) -> bool {
+        if self.0.get(&channel).is_some_and(|pending| Arc::ptr_eq(pending, ticket)) {
+            self.0.remove(&channel);
+            return true;
+        }
+        false
+    }
+}
+
+impl Account {
+    fn seal_composer_text(
+        &mut self,
+        channel: &str,
+        text: &str,
+        group_membership: impl FnOnce() -> Result<Snapshot>,
+    ) -> Result<String> {
+        self.check_membership(channel, group_membership)?;
+        self.seal_text(channel, text)
+    }
+
+    /// Before a group send, the live membership must still be the pinned one.
+    fn check_membership(
+        &mut self,
+        channel: &str,
+        group_membership: impl FnOnce() -> Result<Snapshot>,
+    ) -> Result<()> {
+        if let Some(conversation) = self.state.conversations.get(channel)
+            && conversation.protected()
+            && conversation.snapshot.kind == Kind::GroupDm
+            && group_membership()? != conversation.snapshot
+        {
+            let mut next = self.state.clone();
+            next.conversations.get_mut(channel).unwrap().review_required =
+                Some(Review::ParticipantChanged);
+            self.save(next)?;
+            return Err("The group membership changed. Review the participants before sending");
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, next: State) -> Result<()> {
+        let result = self.vault.save(&next);
+        self.revision = self.revision.wrapping_add(1);
+        self.history = None;
+        self.write_failed = result.is_err();
+        self.state = next;
+        self.keys
+            .set(Some((self.user, Arc::new(self.state.clone()))));
+        result
+    }
+
+    fn seal_text(&mut self, id: &str, text: &str) -> Result<String> {
+        let mentioned = self
+            .state
+            .selected(id)
+            .map(|recipients| mentions(text, &self.user.to_string(), &recipients))
+            .unwrap_or_default();
+        self.seal_body(id, &pcem::attachment::escape_text(text), &mentioned)
+    }
+
+    /// Seals `body` exactly: escaped text, or an attachment descriptor.
+    fn seal_body(&mut self, id: &str, body: &str, mentioned: &[String]) -> Result<String> {
+        if self.write_failed || self.state.channel_status(id) != ChannelStatus::On {
+            return Err("Secure Messaging is waiting for conversation review");
+        }
+        let local = self.user.to_string();
+        let recipients = self
+            .state
+            .selected(id)
+            .ok_or("Secure Messaging recipients need verification")?;
+        let mut next = self.state.clone();
+        let counter = next.next_counter()?;
+        let envelope = pcem::encrypt(&next.identity, &local, id, &recipients, body, mentioned, pcem::now(), counter)
+            .map_err(|error| if error == pcem::Error::TooLong {
+                "Encrypted message exceeds Discord's 2,000-character limit. Shorten the text or select fewer recipients"
+            } else {
+                "Secure Messaging could not encrypt this message"
+            })?;
+        self.save(next)?;
+        Ok(envelope)
+    }
+
+    /// Seals `text` as the new text of `original`, one of this account's own
+    /// encrypted messages, keeping its files and stickers, and returns the
+    /// envelope with the chat text it shows. The rules are the Electron
+    /// client's, so both clients accept and refuse the same edits.
+    fn seal_edit(
+        &mut self,
+        channel: &str,
+        original: &DiscordMessage,
+        text: &str,
+        group_membership: impl FnOnce() -> Result<Snapshot>,
+    ) -> Result<(String, Option<zeroize::Zeroizing<String>>)> {
+        const UNREADABLE: &str = "This message could not be authenticated, so it cannot be edited";
+        let local = self.user.to_string();
+        if original.author.id != local {
+            return Err("Only your own encrypted messages can be edited");
+        }
+        let input = original.incoming(channel).ok_or(UNREADABLE)?;
+        let envelope = pcem::Envelope::parse(&original.content, channel, &local).map_err(|_| UNREADABLE)?;
+        let plain = zeroize::Zeroizing::new(
+            self.state.open_message(&local, &input, &envelope).map_err(|_| UNREADABLE)?,
+        );
+        if envelope.counter() >= MOBILE_COUNTERS {
+            return Err("Messages sent from ProtonnCord Mobile cannot be edited on desktop");
+        }
+        let content = pcem::attachment::parse(&plain).map_err(|_| UNREADABLE)?;
+        if content.detached.is_some() {
+            return Err("Long encrypted messages cannot be edited");
+        }
+        if content.bundle.as_ref().map_or(0, |bundle| bundle.count()) != original.attachments.len() {
+            return Err("The encrypted attachments of this message changed, so it cannot be edited");
+        }
+        if text.is_empty() && content.bundle.is_none() && content.stickers.is_empty() {
+            return Err("An encrypted message cannot be edited to be empty");
+        }
+        let body = pcem::attachment::retext(&plain, text).map_err(|error| {
+            if error == pcem::Error::TooLong {
+                "Edited message exceeds Discord's 2,000-character limit"
+            } else {
+                UNREADABLE
+            }
+        })?;
+        self.check_membership(channel, group_membership)?;
+        let mentioned = self
+            .state
+            .selected(channel)
+            .map(|recipients| mentions(text, &local, &recipients))
+            .unwrap_or_default();
+        let sealed = self.seal_body(channel, &body, &mentioned)?;
+        // A reader keeps the newest counter of a message and refuses to go back.
+        if pcem::Envelope::parse(&sealed, channel, &local).map_or(true, |next| next.counter() <= envelope.counter()) {
+            return Err("This message was sent with a newer counter, so it cannot be edited here");
+        }
+        Ok((sealed, reader::display(&body)))
+    }
+}
+
+/// Counters from here up belong to ProtonnCord Mobile, which shares the
+/// account's identity; the Electron client refuses to edit over them too.
+const MOBILE_COUNTERS: u64 = 1 << 52;
+
+struct Shared {
+    host: Host,
+    messaging: Messaging,
+    /// The reader's windows and the old client's files, through the host.
+    desktop: Desktop,
+    /// Security keys and OneKey, through the host.
+    devices: Devices,
+    data: PathBuf,
+    account: Mutex<Option<Account>>,
+    /// Published copy of the open account's state; see `Keys`.
+    keys: Arc<Keys>,
+    reader: Mutex<Option<reader::Session>>,
+    feedback: Mutex<String>,
+    /// Last account readiness reported by the background poller.
+    settings_readiness: Mutex<Option<Result<u64>>>,
+    hardware_pending: AtomicBool,
+    /// The conversation whose lock menu was opened last.
+    focus: Mutex<Option<u64>>,
+    /// Current pagination page per channel for large group DMs.
+    member_page: Mutex<BTreeMap<u64, usize>>,
+    /// Cached Discord channel names and participant display names.
+    channels: Mutex<BTreeMap<u64, ChannelMeta>>,
+    /// Per-channel cache of Discord message attachment metadata + in-flight fetch coalescing.
+    attachment_cache: Mutex<AttachmentMetaCache>,
+    /// Bounded zeroizing RAM cache of recently sent bundles for instant self-projection.
+    recent_sent: Mutex<RecentSentBundles>,
+    /// This `Shared`, for events that queue work needing an `Arc`.
+    this: Mutex<std::sync::Weak<Shared>>,
+}
+
+/// What the lock shows for each conversation status.
+fn composer_state(status: ChannelStatus) -> (u32, &'static str) {
+    match status {
+        ChannelStatus::Off => (
+            COMPOSER_NEUTRAL,
+            "Secure Messaging is off · Click to open menu",
+        ),
+        ChannelStatus::On => (COMPOSER_ACTIVE, "Secure Messaging is on · Click to manage"),
+        ChannelStatus::NeedsReview => (
+            COMPOSER_WARNING,
+            "Secure Messaging needs review · Click to inspect",
+        ),
+        ChannelStatus::Unverified => (
+            COMPOSER_WARNING,
+            "Sending blocked · Open the lock to check recipient keys",
+        ),
+        ChannelStatus::Locked => (
+            COMPOSER_DANGER,
+            "Secure Messaging is locked · Click for details",
+        ),
+        ChannelStatus::Failed => (
+            COMPOSER_DANGER,
+            "Secure Messaging error · Click for details",
+        ),
+    }
+}
+
+/// What the switch row says beneath "Encrypt"; nothing when all is well.
+fn status_text(status: ChannelStatus) -> &'static str {
+    match status {
+        ChannelStatus::Off | ChannelStatus::On => "",
+        ChannelStatus::NeedsReview => "Keys changed · review, then turn on again",
+        ChannelStatus::Unverified => "Verify recipients to send",
+        ChannelStatus::Locked => "Waiting for Discord sign-in",
+        ChannelStatus::Failed => "Vault unavailable",
+    }
+}
+
+/// UI events from the host, on a worker thread. `user` is the plugin's
+/// `Shared`, alive while the plugin's generation receives events.
+unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, channel: u64, value: u8) {
+    // SAFETY: see above; the ID is valid for this call.
+    let (shared, id) = unsafe { (&*user.cast::<Shared>(), id.as_str()) };
+    let Ok(id) = id else { return };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shared.event(id, channel, value)
+    }));
+}
+
+impl Shared {
+    /// Runs `run` with the way to the old client's vault: its files as far
+    /// as the user let this plugin read them, and its security key.
+    fn old_vault<T>(&self, run: impl FnOnce(&vault::Outside<'_>) -> T) -> T {
+        let desktop = self.desktop;
+        let read = move |path: &std::path::Path, limit: u64| {
+            desktop.read_file(path, usize::try_from(limit).unwrap_or(usize::MAX)).map_err(|_| ())
+        };
+        run(&vault::Outside { read: &read, devices: Some(self.devices), windows: vault::Windows::Host(desktop) })
+    }
+
+    fn event(&self, id: &str, channel: u64, value: u8) {
+        if id == COMPOSER_EVENT_ID && channel != 0 {
+            *self.focus.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
+            // What an earlier visit left is not said again on opening.
+            self.feedback
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            // Give the open menu content while participant details load. The
+            // reader verifies a fresh history page when it is actually opened.
+            if let Ok(settings) = self.host.settings() {
+                let _ = settings.set_composer_menu(channel, "Secure Messaging", "", &[
+                    SettingsItem::Text { title: "Loading conversation…", subtitle: "" }
+                ]);
+            }
+            if let Ok(user) = self.user() {
+                let _ = self.refresh_channel_meta(user, channel);
+            }
+            self.publish_composer_menu(channel);
+            self.publish();
+            return;
+        }
+        if channel != 0 && id == "page:next" {
+            // Past the last page is the first: the menu puts it in range.
+            let mut pages = self
+                .member_page
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let page = pages.entry(channel).or_insert(0);
+            *page = page.saturating_add(1);
+            drop(pages);
+            self.publish_composer_menu(channel);
+            return;
+        }
+        if channel != 0 && matches!(id, "history" | "history:find") {
+            if let Err(error) = self.read_history(channel, id == "history:find") {
+                self.report(Err(error));
+            }
+            return;
+        }
+        let result = match id {
+            "encrypt" if channel != 0 => self.set_enabled(channel, value != 0).map(|()| String::new()),
+            "announce" if channel != 0 => self
+                .post_announcement(channel)
+                .map(|()| "Public key shared in this conversation.".to_owned()),
+            // Arc-free entry points: the hardware queue needs an Arc.
+            "onekey" | "import" => match self
+                .this
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .upgrade()
+            {
+                Some(shared) if id == "onekey" => shared
+                    .onekey_setup()
+                    .map(|()| "Confirm on your OneKey…".to_owned()),
+                Some(shared) => shared
+                    .import_old_vault()
+                    .map(|()| "Migrating saved keys from old Discord…".to_owned()),
+                None => Err("Secure Messaging is stopping"),
+            },
+            _ if channel != 0 && id.starts_with("verify:") => {
+                let Some((peer_id, shown)) = verify_target(id) else {
+                    return;
+                };
+                self.verify_peer(channel, peer_id, shown).map(|()| String::new())
+            }
+            _ if channel != 0 && id.starts_with("recipient:") => {
+                let peer_id = &id["recipient:".len()..];
+                self.toggle_recipient(channel, peer_id, value != 0).map(|()| String::new())
+            }
+            _ => return,
+        };
+        self.report(result);
+        if channel != 0 {
+            self.publish_composer_menu(channel);
+        }
+    }
+
+    /// The lock's state in each known conversation, and the default for the
+    /// rest.
+    fn publish_composer(&self) {
+        let Ok(settings) = self.host.settings() else {
+            return;
+        };
+        let _ = settings.set_composer(
+            0,
+            COMPOSER_NEUTRAL,
+            "Secure Messaging is off · Click to open menu",
+        );
+        let channels: Vec<u64> = {
+            let slot = self.lock();
+            slot.as_ref()
+                .map(|account| {
+                    account
+                        .state
+                        .conversations
+                        .keys()
+                        .filter_map(|id| id.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for channel in channels {
+            let (state, tooltip) = composer_state(self.status(channel));
+            let _ = settings.set_composer(channel, state, tooltip);
+        }
+    }
+
+    fn user(&self) -> Result<u64> {
+        self.messaging
+            .account()
+            .map_err(|status| {
+                if status == protoncord_phoenix_api::UNSUPPORTED {
+                    "This host has no authorized Discord history or group membership connection"
+                } else {
+                    "Waiting for Discord sign-in"
+                }
+            })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Account>> {
+        self.account.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open<'a>(&self, slot: &'a mut Option<Account>, user: u64) -> Result<&'a mut Account> {
+        if slot.as_ref().is_some_and(|account| account.user != user) {
+            *slot = None;
+            self.keys.set(None);
+        }
+        if slot.is_none() {
+            let user_id = user.to_string();
+            let (vault, stored) = Vault::open(&self.data, &user_id, vault::Windows::Host(self.desktop))?;
+            let mut legacy_status = LegacyVaultStatus::NotChecked;
+            let is_fresh_empty = |s: &State| {
+                !s.shared_identity
+                    && s.trusted_peers.is_empty()
+                    && s.conversations.is_empty()
+                    && s.send_counter == 0
+            };
+            let state = match stored {
+                Some(state) if !is_fresh_empty(&state) => state,
+                existing => {
+                    // Only a fresh profile needs migration discovery. Opening
+                    // an established Phoenix vault used to decrypt the old
+                    // client vault as well on every plugin load.
+                    legacy_status = self.old_vault(|outside| vault::legacy_status(&user_id, outside));
+                    let mut migrated = None;
+                    if legacy_status == LegacyVaultStatus::ReadySoftware
+                        && let Ok(mut imported) = self.old_vault(|outside| vault::import(&user_id, outside))
+                    {
+                        imported.shared_identity = true;
+                        if vault.save(&imported).is_ok() {
+                            self.host.log(
+                                LogLevel::INFO,
+                                &format!(
+                                    "Migrated {} trusted keys and {} conversations from old ProtonnCord",
+                                    imported.trusted_peers.len(),
+                                    imported.conversations.len()
+                                ),
+                            );
+                            legacy_status = LegacyVaultStatus::NotFound;
+                            migrated = Some(imported);
+                        }
+                    }
+                    match migrated.or(existing) {
+                        Some(state) => state,
+                        None => {
+                            let state = State::new(
+                                pcem::Identity::generate(pcem::now())
+                                    .map_err(|_| "Cannot create PCEM identity")?,
+                            );
+                            vault.save(&state)?;
+                            state
+                        }
+                    }
+                }
+            };
+            self.protect(user, &state)?;
+            self.keys.set(Some((user, Arc::new(state.clone()))));
+            *slot = Some(Account {
+                user,
+                vault,
+                state,
+                keys: self.keys.clone(),
+                write_failed: false,
+                revision: 0,
+                history: None,
+                pending_history: HistoryRequests::default(),
+                legacy_status,
+            });
+        }
+        Ok(slot.as_mut().expect("account opened"))
+    }
+
+    fn protect(&self, user: u64, state: &State) -> Result<()> {
+        // Install host protection before a newly imported or opened state
+        // can become usable. A partial failure leaves the installed gates on.
+        for (channel, _) in state.conversations.iter().filter(|(_, c)| c.protected()) {
+            let channel = channel
+                .parse()
+                .map_err(|_| "Invalid protected Discord channel")?;
+            self.messaging
+                .set_protected(user, channel, true)
+                .map_err(|_| "Cannot install the host send gate")?;
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self, user: u64, channel: u64) -> Result<Snapshot> {
+        let (group, members) = self
+            .messaging
+            .recipients(channel)
+            .map_err(|_| "Cannot confirm the members of this DM")?;
+        let local = user.to_string();
+        let mut members: Vec<_> = members
+            .into_iter()
+            .filter(|&id| id != user)
+            .map(|id| id.to_string())
+            .collect();
+        members.sort_unstable();
+        let snapshot = Snapshot {
+            kind: if group { Kind::GroupDm } else { Kind::Dm },
+            participant_user_ids: members,
+        };
+        if !snapshot.valid(&local) {
+            return Err("Invalid Discord DM membership");
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn status(&self, channel: u64) -> ChannelStatus {
+        let Ok(user) = self.user() else {
+            return ChannelStatus::Locked;
+        };
+        let mut slot = self.lock();
+        match self.open(&mut slot, user) {
+            Ok(account) if !account.write_failed => {
+                let status = account.state.channel_status(&channel.to_string());
+                if status == ChannelStatus::Off
+                    && self.messaging.is_protected(user, channel).unwrap_or(true)
+                {
+                    ChannelStatus::NeedsReview
+                } else {
+                    status
+                }
+            }
+            Ok(_) => ChannelStatus::Failed,
+            Err(vault::VAULT_IN_USE | vault::VAULT_UNAVAILABLE) => ChannelStatus::Locked,
+            Err(_) => ChannelStatus::Failed,
+        }
+    }
+
+    pub(crate) fn set_enabled(&self, channel: u64, enabled: bool) -> Result<()> {
+        let user = self.user()?;
+        if enabled {
+            let text = self.enable(user, channel, None)?;
+            self.messaging
+                .post(channel, &text)
+                .map_err(|_| "Protection is active, but posting the key announcement failed")?;
+        } else {
+            self.disable(user, channel)?;
+        }
+        self.publish();
+        Ok(())
+    }
+
+    fn enable(&self, user: u64, channel: u64, explicit: Option<Vec<String>>) -> Result<String> {
+        let snapshot = self.snapshot(user, channel)?;
+        let local = user.to_string();
+        let id = channel.to_string();
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        let selected = explicit.unwrap_or_else(|| {
+            account
+                .state
+                .conversations
+                .get(&id)
+                .filter(|c| c.snapshot == snapshot && !c.selected_recipients.is_empty())
+                .map_or_else(
+                    || {
+                        if snapshot.kind == Kind::GroupDm {
+                            let verified: Vec<String> = snapshot
+                                .participant_user_ids
+                                .iter()
+                                .filter(|uid| {
+                                    account
+                                        .state
+                                        .trusted_peers
+                                        .get(*uid)
+                                        .is_some_and(|p| !p.key_changed)
+                                })
+                                .cloned()
+                                .collect();
+                            if !verified.is_empty() {
+                                return verified;
+                            }
+                        }
+                        snapshot.participant_user_ids.clone()
+                    },
+                    |c| {
+                        c.selected_recipients
+                            .iter()
+                            .map(|r| r.user_id.clone())
+                            .collect()
+                    },
+                )
+        });
+        let mut next = account.state.clone();
+        next.configure(&id, snapshot, &selected)?;
+        let announcement = pcem::announce(&next.identity, &local)
+            .map_err(|_| "Cannot create a PCEM key announcement")?;
+        self.messaging
+            .set_protected(user, channel, true)
+            .map_err(|_| "Cannot install the host send gate")?;
+        account.save(next)?;
+        Ok(announcement)
+    }
+
+    fn disable(&self, user: u64, channel: u64) -> Result<()> {
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        let mut next = account.state.clone();
+        if let Some(c) = next.conversations.get_mut(&channel.to_string()) {
+            c.enabled = false;
+            c.review_required = None;
+            c.updated_at = pcem::now();
+            account.save(next)?;
+        }
+        self.messaging
+            .set_protected(user, channel, false)
+            .map_err(|_| "Cannot update the host send gate")
+    }
+
+    pub(crate) fn fingerprint(&self) -> Result<String> {
+        let user = self.user()?;
+        let mut slot = self.lock();
+        let public = self
+            .open(&mut slot, user)?
+            .state
+            .identity
+            .public(&user.to_string())
+            .map_err(|_| "Cannot read the PCEM identity")?;
+        pcem::display_fingerprint(&public.fingerprint).map_err(|_| "Invalid PCEM fingerprint")
+    }
+
+    /// Trusts the key whose fingerprint the clicked Verify button showed.
+    fn verify_peer(&self, channel: u64, peer_id: &str, shown: &str) -> Result<()> {
+        let user = self.user()?;
+        let snapshot = self.snapshot(user, channel)?;
+        if !snapshot.participant_user_ids.iter().any(|id| id == peer_id) {
+            return Err("That user is not in this conversation");
+        }
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        let mut next = account.state.clone();
+        verify_shown(&mut next, peer_id, shown)?;
+        account.save(next)?;
+        drop(slot);
+        let _ = self.messaging.invalidate_projections();
+        self.publish_composer();
+        Ok(())
+    }
+
+    fn toggle_recipient(&self, channel: u64, peer_id: &str, include: bool) -> Result<()> {
+        let user = self.user()?;
+        let snapshot = self.snapshot(user, channel)?;
+        if !snapshot.participant_user_ids.iter().any(|id| id == peer_id) {
+            return Err("That user is not in this conversation");
+        }
+        let cid = channel.to_string();
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        let Some(peer) = account
+            .state
+            .trusted_peers
+            .get(peer_id)
+            .filter(|p| !p.key_changed)
+        else {
+            return Err("Verify this participant before selecting them");
+        };
+        let mut selected: BTreeSet<String> = account
+            .state
+            .conversations
+            .get(&cid)
+            .filter(|c| c.snapshot == snapshot)
+            .map(|c| {
+                c.selected_recipients
+                    .iter()
+                    .map(|r| r.user_id.clone())
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                snapshot
+                    .participant_user_ids
+                    .iter()
+                    .filter(|uid| {
+                        account
+                            .state
+                            .trusted_peers
+                            .get(*uid)
+                            .is_some_and(|p| !p.key_changed)
+                    })
+                    .cloned()
+                    .collect()
+            });
+        if include {
+            selected.insert(peer_id.to_owned());
+        } else {
+            selected.remove(peer_id);
+        }
+        if selected.is_empty() {
+            return Err("Select at least one recipient");
+        }
+        let _ = peer;
+        let selected_vec: Vec<String> = selected.into_iter().collect();
+        let was_enabled = account
+            .state
+            .conversations
+            .get(&cid)
+            .is_some_and(|c| c.enabled);
+        let mut next = account.state.clone();
+        next.configure(&cid, snapshot, &selected_vec)?;
+        if !was_enabled && let Some(c) = next.conversations.get_mut(&cid) {
+            c.enabled = false;
+        }
+        account.save(next)?;
+        drop(slot);
+        let _ = self.messaging.invalidate_projections();
+        self.publish_composer();
+        Ok(())
+    }
+
+    fn post_announcement(&self, channel: u64) -> Result<()> {
+        let user = self.user()?;
+        let local = user.to_string();
+        let announcement = {
+            let mut slot = self.lock();
+            let account = self.open(&mut slot, user)?;
+            pcem::announce(&account.state.identity, &local)
+                .map_err(|_| "Cannot create a PCEM key announcement")?
+        };
+        self.messaging
+            .post(channel, &announcement)
+            .map_err(|_| "Posting the key announcement failed")?;
+        Ok(())
+    }
+
+    fn refresh_channel_meta(&self, user: u64, channel: u64) -> Result<ChannelMeta> {
+        let json = self
+            .messaging
+            .channel_info(channel)
+            .map_err(|_| "Cannot load conversation details")?;
+        let info: DiscordChannel =
+            serde_json::from_str(&json).map_err(|_| "Cannot parse conversation details")?;
+        let group = match info.kind {
+            1 => false,
+            3 => true,
+            _ => return Err("Not a DM or group DM"),
+        };
+        let local = user.to_string();
+        let mut participants: Vec<Participant> = info
+            .recipients
+            .into_iter()
+            .filter(|r| r.id != local)
+            .map(|r| {
+                let name = match (r.global_name.as_deref(), r.username.as_deref()) {
+                    (Some(g), Some(u)) if !g.is_empty() && !g.eq_ignore_ascii_case(u) => {
+                        format!("{g} (@{u})")
+                    }
+                    (Some(g), _) if !g.is_empty() => g.to_owned(),
+                    (_, Some(u)) if !u.is_empty() => format!("@{u}"),
+                    _ => r.id.clone(),
+                };
+                Participant { id: r.id, name }
+            })
+            .collect();
+        participants.sort_by(|a, b| a.id.cmp(&b.id));
+        let meta = ChannelMeta {
+            name: info.name.filter(|n| !n.trim().is_empty()),
+            group,
+            participants,
+        };
+        self.channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(channel, meta.clone());
+        Ok(meta)
+    }
+
+    /// Queue hardware work without retaining the account lock across the
+    /// Windows dialog or device confirmation.
+    pub(crate) fn onekey_setup(self: &Arc<Self>) -> Result<()> {
+        self.queue_hardware(Self::setup_onekey)
+    }
+
+    pub(crate) fn import_old_vault(self: &Arc<Self>) -> Result<()> {
+        self.queue_hardware(Self::import)
+    }
+
+    fn queue_hardware(self: &Arc<Self>, operation: fn(&Self, u64) -> Result<()>) -> Result<()> {
+        let user = self.user()?;
+        let tasks = self
+            .host
+            .tasks()
+            .map_err(|_| "Secure Messaging worker is unavailable")?;
+        if self.hardware_pending.swap(true, Ordering::AcqRel) {
+            return Err("Secure Messaging identity setup is already running");
+        }
+        let shared = self.clone();
+        let task = tasks.spawn(move || {
+            struct Clear<'a>(&'a AtomicBool);
+            impl Drop for Clear<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let pending = Clear(&shared.hardware_pending);
+            let result = operation(&shared, user);
+            drop(pending);
+            shared.report(result.map(|()| "Secure Messaging identity is ready".to_owned()));
+        });
+        match task {
+            Ok(task) => {
+                task.detach();
+                Ok(())
+            }
+            Err(_) => {
+                self.hardware_pending.store(false, Ordering::Release);
+                Err("Cannot schedule Secure Messaging identity setup")
+            }
+        }
+    }
+
+    fn setup_onekey(&self, user: u64) -> Result<()> {
+        let secret = onekey::cipher(self.devices, &pcem::onekey_profile_input())?;
+        let (_, _, root) = pcem::onekey_vault_key(&secret);
+        let now = pcem::now();
+        let local = user.to_string();
+        let replacement = pcem::Identity::from_onekey(&root, &local, now)
+            .map_err(|_| "Cannot derive the OneKey identity")?;
+        if self.user()? != user {
+            return Err("The signed-in account changed during OneKey setup");
+        }
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        let mut next = account.state.clone();
+        next.replace_identity(replacement, &local, now)
+            .map_err(|_| "Cannot install the OneKey identity")?;
+        next.shared_identity = true;
+        account.save(next)?;
+        drop(slot);
+        let _ = self.messaging.invalidate_projections();
+        Ok(())
+    }
+
+    fn import(&self, user: u64) -> Result<()> {
+        let local = user.to_string();
+        let imported = self.old_vault(|outside| vault::import(&local, outside))?;
+        if self.user()? != user {
+            return Err("The signed-in account changed during vault import");
+        }
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        let mut next = account.state.clone();
+        next.merge_import(imported, &local)?;
+        self.protect(user, &next)?;
+        account.legacy_status = LegacyVaultStatus::NotFound;
+        account.save(next)?;
+        drop(slot);
+        let _ = self.messaging.invalidate_projections();
+        Ok(())
+    }
+
+    /// Phoenix's render-time decryptor: what to show for `text`, an envelope
+    /// drawn in conversation `hint` (0 when unknown). It runs on Phoenix's UI
+    /// thread, so it reads the published keys and never takes the account
+    /// lock; before the vault opens, the row projection reveals the envelope.
+    fn decrypt_inline(&self, hint: u64, text: &str) -> Option<String> {
+        if text.starts_with(pcem::ANNOUNCEMENT) {
+            // Only a well-formed announcement is folded into the label: other
+            // text behind the prefix stays readable.
+            return pcem::is_wire(text).then(|| "🔑 Shared a Secure Messaging key".to_owned());
+        }
+        let (user, state) = self.keys.current()?;
+        inline_text(&state, &user.to_string(), hint, text)
+    }
+
+    fn seal(&self, user: u64, channel: u64, text: &str) -> Result<String> {
+        // Check the live membership immediately before a group send. The
+        // account lock serializes the check with a concurrent trust change.
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        account.seal_composer_text(&channel.to_string(), text, || self.snapshot(user, channel))
+    }
+
+    /// Fetches Discord attachment metadata for `(channel, message_id)` using
+    /// the per-channel metadata cache and coalescing concurrent workers.
+    fn fetch_attachments_cached(
+        &self,
+        channel: u64,
+        message_id: u64,
+        force_refresh: bool,
+    ) -> Option<Vec<reader::RemoteFile>> {
+        if !force_refresh
+            && let Some(cached) = self
+                .attachment_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(channel, message_id)
+        {
+            return Some(cached);
+        }
+        // Coalesce concurrent projection workers hitting the same channel so
+        // opening a conversation with N encrypted attachments makes a single
+        // Discord API request instead of N.
+        let (leader, gate) = {
+            let mut cache = self
+                .attachment_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !force_refresh && let Some(cached) = cache.get(channel, message_id) {
+                return Some(cached);
+            }
+            if let Some(existing) = cache.in_flight.get(&channel).cloned() {
+                (false, existing)
+            } else {
+                let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                cache.in_flight.insert(channel, gate.clone());
+                (true, gate)
+            }
+        };
+        if !leader {
+            let (done_lock, cvar) = &*gate;
+            let mut done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*done {
+                done = cvar.wait(done).unwrap_or_else(PoisonError::into_inner);
+            }
+            if !force_refresh
+                && let Some(cached) = self
+                    .attachment_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(channel, message_id)
+            {
+                return Some(cached);
+            }
+            return self.fetch_attachments_targeted(channel, message_id);
+        }
+
+        struct FlightGuard<'a> {
+            cache: &'a Mutex<AttachmentMetaCache>,
+            channel: u64,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .in_flight
+                    .remove(&self.channel);
+                let (done_lock, cvar) = &*self.gate;
+                *done_lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        }
+        let _guard = FlightGuard {
+            cache: &self.attachment_cache,
+            channel,
+            gate,
+        };
+
+        let needs_latest = !force_refresh
+            && self
+                .attachment_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .needs_latest(channel);
+        if needs_latest
+            && let Ok(json) = self.messaging.fetch(channel, 0)
+            && let Ok(rows) = serde_json::from_str::<Vec<DiscordMessage>>(&json)
+        {
+            let mut cache = self
+                .attachment_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.insert_messages(channel, &rows, true);
+            if let Some(found) = cache.get(channel, message_id) {
+                return Some(found);
+            }
+        }
+        self.fetch_attachments_targeted(channel, message_id)
+    }
+
+    fn fetch_attachments_targeted(
+        &self,
+        channel: u64,
+        message_id: u64,
+    ) -> Option<Vec<reader::RemoteFile>> {
+        let json = self
+            .messaging
+            .fetch(channel, message_id.saturating_sub(1))
+            .ok()?;
+        let rows: Vec<DiscordMessage> = serde_json::from_str(&json).ok()?;
+        let mut cache = self
+            .attachment_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.insert_messages(channel, &rows, false);
+        let mid = message_id.to_string();
+        rows.into_iter()
+            .find(|row| row.id == mid)
+            .map(|row| row.attachments)
+    }
+
+    /// Background projector called by the host's native message row hook.
+    /// Authenticates `envelope_str`, downloads & decrypts any PCAF attachments
+    /// into the host's loopback media server, and returns JSON consumed by
+    /// `projection.rs` (`{ text, attachments, replace_attachments }`). An
+    /// envelope that is not the row's own message gets a `row_only` warning.
+    fn project_message(
+        &self,
+        channel: u64,
+        message_id: u64,
+        author_id: u64,
+        envelope_str: &str,
+    ) -> Option<String> {
+        if channel == 0 || message_id == 0 || author_id == 0 {
+            return None;
+        }
+        if envelope_str.starts_with(pcem::ANNOUNCEMENT) {
+            return None;
+        }
+        let user = self.user().ok()?;
+        let local = user.to_string();
+        let author = author_id.to_string();
+        let mid = message_id.to_string();
+        // Decrypt from the published keys so projection never queues behind a
+        // history check or vault write; only the first use opens the vault.
+        let state = match self.keys.get(user) {
+            Some(state) => state,
+            None => {
+                let mut slot = self.lock();
+                self.open(&mut slot, user).ok()?;
+                drop(slot);
+                self.keys.get(user)?
+            }
+        };
+        let plain = match open_row(&state, &local, channel, &author, message_id, envelope_str)? {
+            Row::Opened(plain) => plain,
+            Row::Misplaced => {
+                return Some(
+                    serde_json::json!({
+                        "text": MISPLACED,
+                        "attachments": [],
+                        "replace_attachments": false,
+                        "row_only": true,
+                    })
+                    .to_string(),
+                );
+            }
+        };
+        drop(state);
+        // The focused page's attachment rows are an optional shortcut; a busy
+        // account falls back to the attachment metadata cache.
+        let cached_attachments = self.account.try_lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|account| account.user == user)
+                .and_then(|account| account.history.as_ref())
+                .filter(|(cached_channel, _)| *cached_channel == channel)
+                .and_then(|(_, rows)| {
+                    rows.iter()
+                        .find(|row| row.id == mid)
+                        .map(|row| row.attachments.clone())
+                })
+        });
+        let content = pcem::attachment::parse(&plain).ok()?;
+        let mut text = content.text.clone();
+        for name in &content.stickers {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("Sticker · ");
+            text.push_str(name);
+        }
+        let Some(bundle) = &content.bundle else {
+            return Some(
+                serde_json::json!({
+                    "text": text,
+                    "attachments": [],
+                    "replace_attachments": false,
+                })
+                .to_string(),
+            );
+        };
+        // Fast path: if this bundle was just sealed locally by the sender, serve
+        // it directly from our zeroizing RAM cache with zero network round-trips.
+        let opened = if content.detached.is_none()
+            && let Some(local_files) = self
+                .recent_sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(channel, bundle.id(), bundle.root_hash())
+                .filter(|files| files.len() == bundle.count())
+        {
+            local_files
+                .into_iter()
+                .enumerate()
+                .map(|(i, file)| (message_id.wrapping_add(i as u64 + 1).max(1), file))
+                .collect()
+        } else {
+            let download_fn = |id: u64, url: &str, cap: usize| {
+                self.messaging
+                    .download_attachment(channel, id, url, cap)
+                    .map_err(|_| "Encrypted file download failed")
+            };
+            let download_from = |rows: &[reader::RemoteFile]| {
+                reader::download_files_parallel(bundle, rows, channel, &author, &download_fn)
+            };
+            let initial_rows = cached_attachments
+                .or_else(|| self.fetch_attachments_cached(channel, message_id, false));
+            match initial_rows
+                .as_deref()
+                .filter(|rows| rows.len() == bundle.count())
+                .and_then(|rows| download_from(rows).ok())
+            {
+                Some(files) => files,
+                None => {
+                    let fresh = self.fetch_attachments_cached(channel, message_id, true)?;
+                    download_from(&fresh).ok()?
+                }
+            }
+        };
+        let mut attachments_json = Vec::new();
+        for (idx, (att_id, file)) in opened.into_iter().enumerate() {
+            if content.detached == Some(idx) {
+                if file.name == "message.txt"
+                    && file.mime == pcem::attachment::DETACHED_MIME
+                    && let Ok(full_text) = std::str::from_utf8(&file.data)
+                {
+                    text = shown_text(full_text);
+                    for name in &content.stickers {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str("Sticker · ");
+                        text.push_str(name);
+                    }
+                    continue;
+                }
+                return None;
+            }
+            let mime = effective_mime(&file.mime, &file.name, &file.data);
+            let url = self
+                .messaging
+                .serve_media(channel, message_id, idx, &file.name, &mime, &file.data)
+                .ok()?;
+            let dims = file.width.zip(file.height).or_else(|| {
+                if mime.starts_with("image/") {
+                    pcem::attachment::encoded_image_dimensions(&file.data)
+                } else if mime.starts_with("video/") {
+                    video_dimensions(&file.data).or(Some((1280, 720)))
+                } else {
+                    None
+                }
+            });
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), serde_json::Value::String(att_id.to_string()));
+            obj.insert("filename".into(), serde_json::Value::String(file.name));
+            obj.insert("size".into(), serde_json::Value::from(file.data.len()));
+            obj.insert("url".into(), serde_json::Value::String(url.clone()));
+            obj.insert("proxy_url".into(), serde_json::Value::String(url));
+            obj.insert("content_type".into(), serde_json::Value::String(mime.clone()));
+            obj.insert(
+                "original_content_type".into(),
+                serde_json::Value::String(mime),
+            );
+            obj.insert(
+                "flags".into(),
+                serde_json::Value::from(if file.spoiler { 8u32 } else { 0u32 }),
+            );
+            obj.insert(
+                "content_scan_version".into(),
+                serde_json::Value::from(LOCAL_CONTENT_SCAN_VERSION),
+            );
+            if let Some((w, h)) = dims {
+                obj.insert("width".into(), serde_json::Value::from(w));
+                obj.insert("height".into(), serde_json::Value::from(h));
+            }
+            if let Some(duration) = file.duration {
+                obj.insert("duration_secs".into(), serde_json::Value::from(duration));
+            }
+            if let Some(waveform) = file.waveform {
+                obj.insert("waveform".into(), serde_json::Value::String(waveform));
+            }
+            if let Some(description) = file.description {
+                obj.insert("description".into(), serde_json::Value::String(description));
+            }
+            attachments_json.push(serde_json::Value::Object(obj));
+        }
+        if !text.is_empty() {
+            let _ = self.messaging.reveal(envelope_str, &text);
+        }
+        let voice_flag = if attachments_json.len() == 1
+            && attachments_json[0].get("duration_secs").is_some()
+            && attachments_json[0].get("waveform").is_some()
+        {
+            1u32 << 13
+        } else {
+            0u32
+        };
+        Some(
+            serde_json::json!({
+                "text": text,
+                "attachments": attachments_json,
+                "replace_attachments": true,
+                "flags": voice_flag,
+            })
+            .to_string(),
+        )
+    }
+
+    /// Seals a message the user sends with attachments from Phoenix's
+    /// composer: its text and files become one PCAF bundle whose descriptor
+    /// is the PCEM body, as the old client sends them.
+    fn seal_files(&self, user: u64, channel: u64, text: &str, files: &[FileToSeal]) -> Result<SealedFiles> {
+        if self.user()? != user {
+            return Err("The signed-in account changed");
+        }
+        if files.iter().any(|file| !pcem::attachment::safe_filename(file.name)) {
+            return Err("A file name cannot be sent. Rename the file and try again");
+        }
+        let normalized_mimes: Vec<String> = files
+            .iter()
+            .map(|file| effective_mime(file.mime, file.name, file.data))
+            .collect();
+        let pcem_files: Vec<_> = files
+            .iter()
+            .zip(normalized_mimes.iter())
+            .map(|(file, mime)| pcem::attachment::File {
+                name: file.name,
+                mime: mime.as_str(),
+                data: file.data,
+                spoiler: file.spoiler,
+            })
+            .collect();
+        let (local, id) = (user.to_string(), channel.to_string());
+        let (descriptor, blobs) =
+            pcem::attachment::seal(&id, &local, text, &pcem_files).map_err(|error| match error {
+                pcem::Error::TooLong => "Encrypted files must total less than 500 MiB",
+                _ => "Cannot encrypt these files",
+            })?;
+        let parsed = pcem::attachment::parse(&descriptor)
+            .map_err(|_| "Cannot encrypt these files")?;
+        let bundle = parsed.bundle.ok_or("Cannot encrypt these files")?;
+        let envelope = {
+            let mut slot = self.lock();
+            let account = self.open(&mut slot, user)?;
+            account.check_membership(&id, || self.snapshot(user, channel))?;
+            let mentioned = account
+                .state
+                .selected(&id)
+                .map(|recipients| mentions(text, &local, &recipients))
+                .unwrap_or_default();
+            account.seal_body(&id, &descriptor, &mentioned)?
+        };
+        if parsed.detached.is_none() && pcem_files.len() == bundle.count() {
+            let sent: Vec<SentFile> = files
+                .iter()
+                .zip(normalized_mimes)
+                .map(|(file, mime)| {
+                    let dims = if mime.starts_with("image/") {
+                        pcem::attachment::encoded_image_dimensions(file.data)
+                    } else if mime.starts_with("video/") {
+                        video_dimensions(file.data)
+                    } else {
+                        None
+                    };
+                    SentFile {
+                        name: file.name.to_owned(),
+                        mime,
+                        data: zeroize::Zeroizing::new(file.data.to_vec()),
+                        spoiler: file.spoiler,
+                        width: dims.map(|(w, _)| w),
+                        height: dims.map(|(_, h)| h),
+                    }
+                })
+                .collect();
+            self.recent_sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(channel, bundle.id(), bundle.root_hash(), sent);
+        }
+        Ok(SealedFiles {
+            envelope,
+            files: blobs.into_iter().enumerate().map(|(index, blob)| (bundle.filename(index), blob)).collect(),
+        })
+    }
+
+    fn encrypt(&self, user: u64, channel: u64, message: &str) -> Option<String> {
+        match self.seal(user, channel, message) {
+            Ok(envelope) => {
+                let _ = self.messaging.reveal(&envelope, message);
+                Some(envelope)
+            }
+            Err(error) => {
+                self.report(Err(error));
+                None
+            }
+        }
+    }
+
+    /// The text Phoenix's message editor starts with for `envelope`, which
+    /// the account's own message `message` of `channel` holds. It runs on
+    /// Phoenix's UI thread, so it reads the published keys and never takes
+    /// the account lock. `None` leaves the envelope in the editor.
+    fn editable(&self, user: u64, channel: u64, message: u64, envelope: &str) -> Option<String> {
+        let state = self.keys.get(user)?;
+        editable_text(&state, &user.to_string(), &channel.to_string(), message, envelope)
+    }
+
+    /// The envelope that replaces message `message` of `channel` when the user
+    /// saves `text` in Phoenix's message editor.
+    fn edit(&self, user: u64, channel: u64, message: u64, text: &str) -> Option<String> {
+        match self.seal_edit(user, channel, message, text) {
+            Ok((envelope, shown)) => {
+                if let Some(shown) = shown {
+                    let _ = self.messaging.reveal(&envelope, &shown);
+                }
+                Some(envelope)
+            }
+            Err(error) => {
+                self.report(Err(error));
+                None
+            }
+        }
+    }
+
+    fn seal_edit(
+        &self,
+        user: u64,
+        channel: u64,
+        message: u64,
+        text: &str,
+    ) -> Result<(String, Option<zeroize::Zeroizing<String>>)> {
+        const MISSING: &str = "The message being edited could not be loaded";
+        // The server's copy decides what is being edited: the files it holds
+        // and the counter a peer has already seen for this message.
+        let page = self
+            .messaging
+            .fetch(channel, message.checked_sub(1).ok_or(MISSING)?)
+            .map_err(|_| MISSING)?;
+        let rows: Vec<DiscordMessage> = serde_json::from_str(&page).map_err(|_| MISSING)?;
+        let id = message.to_string();
+        let original = rows.into_iter().find(|row| row.id == id).ok_or(MISSING)?;
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        account.seal_edit(&channel.to_string(), &original, text, || self.snapshot(user, channel))
+    }
+
+    fn poll(&self) {
+        let user = match self.user() {
+            Ok(user) => user,
+            Err(reason) => {
+                self.publish_readiness(Err(reason));
+                return;
+            }
+        };
+        let local = user.to_string();
+        // Only poll the focused conversation plus up to 3 unverified/review
+        // channels so large migrated vaults never hit Discord's rate limit.
+        let mut channels: BTreeSet<String> = {
+            let mut slot = self.lock();
+            let account = match self.open(&mut slot, user) {
+                Ok(account) => account,
+                Err(reason) => {
+                    drop(slot);
+                    self.publish_readiness(Err(reason));
+                    return;
+                }
+            };
+            account
+                .state
+                .conversations
+                .keys()
+                .filter(|cid| {
+                    matches!(
+                        account.state.channel_status(cid),
+                        ChannelStatus::Unverified | ChannelStatus::NeedsReview
+                    )
+                })
+                .take(3)
+                .cloned()
+                .collect()
+        };
+        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(channel) = focus {
+            channels.insert(channel.to_string());
+        }
+        self.publish_readiness(Ok(user));
+        for channel in channels {
+            if let Ok(numeric) = channel.parse() {
+                self.refresh_channel_history(user, numeric, &channel, &local, true);
+            }
+        }
+        self.publish_composer();
+        if let Some(channel) = focus {
+            self.publish_composer_menu(channel);
+        }
+    }
+
+    fn poll_channel(&self, user: u64, channel: u64, channel_id: &str, local: &str) -> bool {
+        self.refresh_channel_history(user, channel, channel_id, local, false)
+    }
+
+    fn refresh_channel_history(&self, user: u64, channel: u64, channel_id: &str, local: &str, background: bool) -> bool {
+        let ticket = {
+            let mut slot = self.lock();
+            let Some(account) = slot.as_mut().filter(|account| account.user == user) else {
+                return false;
+            };
+            let Some(ticket) = account.pending_history.start(channel, background) else {
+                return false;
+            };
+            ticket
+        };
+        let target = self
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|s| !s.cancelled && s.user == user && s.channel == channel)
+            .and_then(|s| s.target);
+        let messages =
+            reader::fetch_page(target, |after| self.messaging.fetch(channel, after).ok());
+        let same_user = self.user() == Ok(user);
+        if same_user && let Some(ref fetched) = messages {
+            self.attachment_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert_messages(channel, fetched, target.is_none());
+        }
+        let focused = *self.focus.lock().unwrap_or_else(PoisonError::into_inner) == Some(channel);
+        let mut slot = self.lock();
+        let Some(account) = slot.as_mut().filter(|account| account.user == user) else {
+            return false;
+        };
+        if !account.pending_history.finish(channel, &ticket) || !same_user {
+            return false;
+        }
+        let Some(messages) = messages else {
+            if account.history.as_ref().is_some_and(|(cached, _)| *cached == channel) {
+                account.history = None;
+            }
+            return false;
+        };
+        // Only a complete, identical page of previously accepted records can
+        // reuse verification. Account::save clears it on every state change.
+        // The reader still authenticates the individual row before display.
+        if focused && !account.write_failed
+            && account.history.as_ref().is_some_and(|(cached_channel, accepted)|
+                *cached_channel == channel && accepted == &messages)
+        {
+            return true;
+        }
+        let known_participants: Vec<String> =
+            if let Some(conversation) = account.state.conversations.get(channel_id) {
+                conversation.snapshot.participant_user_ids.clone()
+            } else if let Some(meta) = self
+                .channels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&channel)
+            {
+                meta.participants.iter().map(|p| p.id.clone()).collect()
+            } else {
+                return false;
+            };
+        let mut next = account.state.clone();
+        let (changed, accepted) =
+            reader::accept_history(&mut next, local, channel_id, &known_participants, messages);
+        if (changed || account.write_failed) && account.save(next).is_err() {
+            account.history = None;
+            return false;
+        }
+        let shown = reader::revealed(&account.state, local, channel_id, &accepted);
+        if focused {
+            account.history = Some((channel, accepted));
+        }
+        drop(slot);
+        for (envelope, text) in &shown {
+            let _ = self.messaging.reveal(envelope, text);
+        }
+        true
+    }
+
+    fn report(&self, result: Result<String>) {
+        let message = match result {
+            Ok(message) => message,
+            Err(error) => {
+                self.host.log(LogLevel::WARN, error);
+                error.to_owned()
+            }
+        };
+        *self.feedback.lock().unwrap_or_else(PoisonError::into_inner) = message;
+        self.publish();
+        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(channel) = focus {
+            self.publish_composer_menu(channel);
+        }
+    }
+
+    fn publish_composer_menu(&self, channel: u64) {
+        let Ok(settings) = self.host.settings() else {
+            return;
+        };
+        let status = self.status(channel);
+        let feedback = self
+            .feedback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let meta = self
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&channel)
+            .cloned();
+        let reader_open = self.reader.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        let user = self.user().ok();
+        let slot = self.lock();
+        // Only the public recipient rows are needed here. Copying the whole
+        // vault also duplicated private keys and the entire replay history.
+        let state_snap = slot.as_ref().filter(|account| Some(account.user) == user)
+            .map(|account| &account.state);
+
+        let cid = channel.to_string();
+        let name = menu_conversation_name(meta.as_ref(), channel);
+
+        let is_group = meta.as_ref().is_some_and(|m| m.group);
+        let selected_ids: BTreeSet<String> = state_snap
+            .as_ref()
+            .and_then(|s| s.conversations.get(&cid))
+            .map(|c| {
+                c.selected_recipients
+                    .iter()
+                    .map(|r| r.user_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let available = !matches!(status, ChannelStatus::Locked | ChannelStatus::Failed);
+        let configured = state_snap
+            .as_ref()
+            .is_some_and(|state| state.conversations.contains_key(&cid));
+
+        // Owned row buffers so `SettingsItem` can borrow them cleanly.
+        enum OwnedItem {
+            Text {
+                title: String,
+                subtitle: String,
+            },
+            Section {
+                title: String,
+            },
+            Button {
+                id: String,
+                title: String,
+                subtitle: String,
+                label: String,
+            },
+            Switch {
+                id: String,
+                title: String,
+                subtitle: String,
+                checked: bool,
+            },
+        }
+        let shown = |fingerprint: &str| {
+            pcem::display_fingerprint(fingerprint).unwrap_or_else(|_| fingerprint.to_owned())
+        };
+        let mut owned = Vec::new();
+
+        // What the last thing done came to, where the rows do not show it.
+        if !feedback.is_empty() {
+            owned.push(OwnedItem::Text {
+                title: feedback,
+                subtitle: String::new(),
+            });
+        }
+        if available {
+            owned.push(OwnedItem::Switch {
+                id: "encrypt".to_owned(),
+                title: "Encrypt".to_owned(),
+                subtitle: status_text(status).to_owned(),
+                checked: status == ChannelStatus::On,
+            });
+        } else {
+            owned.push(OwnedItem::Text {
+                title: status_text(status).to_owned(),
+                subtitle: String::new(),
+            });
+        }
+        if available && configured {
+            owned.push(OwnedItem::Button {
+                id: "history".into(),
+                title: "Received files".into(),
+                subtitle: String::new(),
+                label: if reader_open { "Close" } else { "Open" }.into(),
+            });
+        }
+
+        // Everyone in the conversation, with the key each is known by.
+        if available && let (Some(meta), Some(state)) = (&meta, &state_snap) {
+            let mut members = Vec::new();
+            for p in &meta.participants {
+                let name = menu_name(&p.name);
+                if let Some(candidate) = state.candidate(&p.id) {
+                    let changed = state.trusted_peers.contains_key(&p.id);
+                    members.push(OwnedItem::Button {
+                        id: verify_id(&p.id, &candidate.identity.fingerprint),
+                        title: format!("{name} · {}", if changed { "new key" } else { "not verified" }),
+                        subtitle: shown(&candidate.identity.fingerprint),
+                        label: "Verify".to_owned(),
+                    });
+                } else if let Some(peer) = state.trusted_peers.get(&p.id) {
+                    if peer.key_changed {
+                        members.push(OwnedItem::Text {
+                            title: format!("{name} · key changed"),
+                            subtitle: "Waiting for their new key".to_owned(),
+                        });
+                    } else if is_group && configured {
+                        // In a group, who the messages are encrypted to.
+                        members.push(OwnedItem::Switch {
+                            id: format!("recipient:{}", p.id),
+                            title: name,
+                            subtitle: shown(&peer.identity.fingerprint),
+                            checked: selected_ids.contains(&p.id),
+                        });
+                    } else {
+                        members.push(OwnedItem::Text {
+                            title: format!("{name} · verified"),
+                            subtitle: shown(&peer.identity.fingerprint),
+                        });
+                    }
+                } else {
+                    members.push(OwnedItem::Text {
+                        title: format!("{name} · no key yet"),
+                        subtitle: String::new(),
+                    });
+                }
+            }
+            let total = members.len();
+            let page = {
+                let mut pages = self
+                    .member_page
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let entry = pages.entry(channel).or_insert(0);
+                *entry %= total.div_ceil(MEMBERS_PER_PAGE).max(1);
+                *entry
+            };
+            if total > 0 {
+                owned.push(OwnedItem::Section { title: "Recipients".to_owned() });
+            }
+            let range = member_range(page, total);
+            let more = member_more(page, total);
+            owned.extend(members.drain(range.clone()));
+            if let Some(label) = more {
+                owned.push(OwnedItem::Button {
+                    id: "page:next".into(),
+                    title: format!("{}–{} of {total}", range.start + 1, range.end),
+                    subtitle: String::new(),
+                    label: label.into(),
+                });
+            }
+        }
+
+        // The key the others verify, and the way to post it again for
+        // someone who has not got it.
+        let own = slot
+            .as_ref()
+            .filter(|account| Some(account.user) == user)
+            .and_then(|account| account.state.identity.public(&account.user.to_string()).ok())
+            .map(|public| shown(&public.fingerprint));
+        if available && let Some(own) = own {
+            owned.push(OwnedItem::Section { title: "Your key".to_owned() });
+            owned.push(OwnedItem::Button {
+                id: "announce".to_owned(),
+                title: "Fingerprint".to_owned(),
+                subtitle: own,
+                label: "Share".to_owned(),
+            });
+        }
+        drop(slot);
+        let items: Vec<SettingsItem<'_>> = owned
+            .iter()
+            .map(|item| match item {
+                OwnedItem::Text { title, subtitle } => SettingsItem::Text { title, subtitle },
+                OwnedItem::Section { title } => SettingsItem::Section { title, subtitle: "" },
+                OwnedItem::Button {
+                    id,
+                    title,
+                    subtitle,
+                    label,
+                } => SettingsItem::Button {
+                    id,
+                    title,
+                    subtitle,
+                    label,
+                },
+                OwnedItem::Switch {
+                    id,
+                    title,
+                    subtitle,
+                    checked,
+                } => SettingsItem::Switch {
+                    id,
+                    title,
+                    subtitle,
+                    checked: *checked,
+                },
+            })
+            .collect();
+
+        let _ = settings.set_composer_menu(channel, "Secure Messaging", &name, &items);
+    }
+
+    fn publish_readiness(&self, readiness: Result<u64>) {
+        {
+            let mut last = self.settings_readiness.lock().unwrap_or_else(PoisonError::into_inner);
+            if *last == Some(readiness) {
+                return;
+            }
+            *last = Some(readiness);
+        }
+        match readiness {
+            Ok(_) => self.publish(),
+            Err(reason) => {
+                // Said once for each reason: without it nothing but the
+                // settings page tells why the lock is missing.
+                self.host.log(LogLevel::INFO, reason);
+                if let Ok(settings) = self.host.settings() {
+                    let _ = settings.publish_page("Secure Messaging", "End-to-end encrypted conversations");
+                    let _ = settings.set_items(&[SettingsItem::Text {
+                        title: "Waiting for the secure reader",
+                        subtitle: reason,
+                    }]);
+                }
+            }
+        }
+    }
+
+    fn publish(&self) {
+        let Ok(settings) = self.host.settings() else {
+            return;
+        };
+        let feedback = self
+            .feedback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let _ = settings.publish_page(
+            "Secure Messaging",
+            "Use the lock in a DM or group DM to encrypt outgoing messages and attachments and verify recipients.",
+        );
+        let fingerprint = self.fingerprint().unwrap_or_else(|error| error.to_owned());
+        let import_hint = match self.lock().as_ref().map(|account| &account.legacy_status) {
+            Some(LegacyVaultStatus::NeedsHardware(provider)) if provider == "onekey" => {
+                "Connect your OneKey to import"
+            }
+            Some(LegacyVaultStatus::NeedsHardware(_)) => {
+                "Confirm with your security key to import"
+            }
+            _ => {
+                "Identity, trusted keys and conversation settings"
+            }
+        };
+        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
+        let conversation = focus.map(|channel| {
+            let status = self.status(channel);
+            let channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
+            let name = menu_conversation_name(channels.get(&channel), channel);
+            (status, format!("Last conversation · {name}"))
+        });
+        let mut items = vec![
+            SettingsItem::Section {
+                title: "Identity",
+                subtitle: "",
+            },
+            SettingsItem::Text {
+                title: "Your fingerprint",
+                subtitle: &fingerprint,
+            },
+            SettingsItem::Button {
+                id: "onekey",
+                title: "OneKey identity",
+                subtitle: "Quit OneKey Desktop, then confirm on the device",
+                label: "Set up OneKey",
+            },
+            SettingsItem::Button {
+                id: "import",
+                title: "Previous ProtonnCord vault",
+                subtitle: import_hint,
+                label: "Import keys",
+            },
+        ];
+        if conversation.is_some() || !feedback.is_empty() {
+            items.push(SettingsItem::Section {
+                title: "Activity",
+                subtitle: "",
+            });
+        }
+        if let Some((status, name)) = &conversation {
+            // Settings has no channel-bound events. Change protection from the
+            // lock in the intended DM, where the action carries the channel ID.
+            items.push(SettingsItem::Text {
+                title: name,
+                subtitle: status_text(*status),
+            });
+        }
+        if !feedback.is_empty() {
+            items.push(SettingsItem::Text {
+                title: "Last action",
+                subtitle: &feedback,
+            });
+        }
+        let _ = settings.set_items(&items);
+        self.publish_composer();
+    }
+}
+
+#[derive(Deserialize)]
+struct DiscordRecipient {
+    id: String,
+    username: Option<String>,
+    global_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiscordChannel {
+    #[serde(rename = "type")]
+    kind: u64,
+    name: Option<String>,
+    #[serde(default)]
+    recipients: Vec<DiscordRecipient>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+struct DiscordAuthor {
+    id: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+struct DiscordMessage {
+    #[serde(default)]
+    attachments: Vec<reader::RemoteFile>,
+    channel_id: Option<String>,
+    id: String,
+    author: DiscordAuthor,
+    content: String,
+    edited_timestamp: Option<String>,
+}
+
+impl DiscordMessage {
+    fn incoming<'a>(&'a self, channel: &'a str) -> Option<Incoming<'a>> {
+        if self.channel_id.as_deref().is_some_and(|cid| cid != channel)
+            || !pcem::snowflake(&self.id)
+            || !pcem::snowflake(&self.author.id)
+        {
+            return None;
+        }
+        let created = (self.id.parse::<u64>().ok()? >> 22) + 1_420_070_400_000;
+        let edited = if let Some(value) = &self.edited_timestamp {
+            use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+            let value = OffsetDateTime::parse(value, &Rfc3339)
+                .ok()?
+                .unix_timestamp_nanos()
+                / 1_000_000;
+            Some(u64::try_from(value).ok()?)
+        } else {
+            None
+        };
+        if !pcem::timestamp(created)
+            || edited.is_some_and(|value| !pcem::timestamp(value) || value < created)
+        {
+            return None;
+        }
+        Some(Incoming {
+            channel,
+            author: &self.author.id,
+            message: &self.id,
+            content: &self.content,
+            created,
+            edited,
+        })
+    }
+}
+
+/// The text of `local`'s own message `message` of `channel`, which holds
+/// envelope `wire`, as the user wrote it: without the placeholders its files
+/// and stickers are drawn with. None for a message `Account::seal_edit` would
+/// refuse to change, so the editor never offers text that cannot be saved.
+fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: &str) -> Option<String> {
+    let envelope = pcem::Envelope::parse(wire, channel, local).ok()?;
+    if envelope.counter() >= MOBILE_COUNTERS {
+        return None;
+    }
+    let id = message.to_string();
+    let input = Incoming {
+        channel,
+        author: local,
+        message: &id,
+        content: wire,
+        created: (message >> 22) + 1_420_070_400_000,
+        edited: None,
+    };
+    let plain = zeroize::Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
+    let content = pcem::attachment::parse(&plain).ok()?;
+    content.detached.is_none().then_some(content.text)
+}
+
+/// The most of a detached message text drawn in chat. A row is laid out on
+/// the UI thread and the host takes no text longer than 64 KiB; the reader
+/// saves the whole file.
+const MAX_SHOWN_TEXT: usize = 48 * 1024;
+
+/// `full`, or its start and a note when it is longer than a row draws.
+fn shown_text(full: &str) -> String {
+    if full.len() <= MAX_SHOWN_TEXT {
+        return full.to_owned();
+    }
+    let mut end = MAX_SHOWN_TEXT;
+    while !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n[First 48 KiB shown]", &full[..end])
+}
+
+/// What a message row's envelope is to the account.
+enum Row {
+    /// The plaintext of the message the row's author posted there.
+    Opened(zeroize::Zeroizing<String>),
+    /// An envelope the account can open, but not as that message: a copy of
+    /// one written by someone else or elsewhere, or one sealed with a key
+    /// its owner had retired before posting it.
+    Misplaced,
+}
+
+/// Shown on the row of a `Row::Misplaced` envelope, whose plaintext is not.
+const MISPLACED: &str =
+    "⚠️ Not shown: this encrypted message was not written here by this person. It may be a copy of someone else's message.";
+
+/// Opens `wire` as message `message` posted by `author` in `channel`. None
+/// if the account cannot open it as anything.
+fn open_row(state: &State, local: &str, channel: u64, author: &str, message: u64, wire: &str) -> Option<Row> {
+    let cid = channel.to_string();
+    let id = message.to_string();
+    let opened = pcem::Envelope::parse(wire, &cid, author).ok().and_then(|envelope| {
+        let posted = (message >> 22) + 1_420_070_400_000;
+        let input = Incoming {
+            channel: &cid,
+            author,
+            message: &id,
+            content: wire,
+            created: if pcem::timestamp(posted) { posted } else { envelope.timestamp() },
+            edited: None,
+        };
+        state.open_message(local, &input, &envelope).ok()
+    });
+    match opened {
+        Some(plain) => Some(Row::Opened(zeroize::Zeroizing::new(plain))),
+        // The render-time decryptor only sees the envelope, not its row: what
+        // it would draw there under the wrong name is replaced.
+        None => inline_text(state, local, channel, wire).map(|shown| {
+            drop(zeroize::Zeroizing::new(shown));
+            Row::Misplaced
+        }),
+    }
+}
+
+/// The chat text for envelope `text` drawn in conversation `hint` (0 when
+/// unknown), if this account can authenticate and open it. It cannot tell
+/// who posted the envelope or where; `open_row` does.
+fn inline_text(state: &State, local: &str, hint: u64, text: &str) -> Option<String> {
+    let local = local.to_owned();
+    let hint = (hint != 0).then(|| hint.to_string());
+    let channels = hint
+        .iter()
+        .chain(state.conversations.keys().filter(|c| Some(*c) != hint.as_ref()));
+    for channel in channels {
+        // PCEM2/3 omit the author from the wire, so the signing key picks
+        // who to try; PCEM1 names its author.
+        let senders = match pcem::Envelope::parse(text, channel, &local) {
+            Ok(probe) => state.senders(&local, probe.fingerprint()),
+            Err(_) => std::iter::once(local.clone())
+                .chain(state.trusted_peers.keys().cloned())
+                .collect(),
+        };
+        for author in &senders {
+            let Ok(envelope) = pcem::Envelope::parse(text, channel, author) else {
+                continue;
+            };
+            let input = Incoming {
+                channel,
+                author,
+                message: "0",
+                content: text,
+                created: envelope.timestamp(),
+                edited: None,
+            };
+            if let Ok(plain) = state.open_message(&local, &input, &envelope) {
+                let plain = zeroize::Zeroizing::new(plain);
+                return reader::display(&plain).map(|shown| shown.as_str().to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Parses display `(width, height)` from an MP4/MOV (`tkhd`) or WebM/MKV
+/// (EBML `Tracks -> TrackEntry -> Video -> PixelWidth/PixelHeight`) header.
+fn video_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    mp4_dimensions(bytes).or_else(|| webm_dimensions(bytes))
+}
+
+/// Parses display `(width, height)` from an ISO BMFF / MP4 `tkhd` box when
+/// video dimensions were omitted from PCAF metadata.
+fn mp4_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    fn scan(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
+        if depth > 6 {
+            return None;
+        }
+        while slice.len() >= 8 {
+            let mut size = u32::from_be_bytes(slice[0..4].try_into().ok()?) as usize;
+            let kind = &slice[4..8];
+            let header = if size == 1 {
+                if slice.len() < 16 {
+                    return None;
+                }
+                size = usize::try_from(u64::from_be_bytes(slice[8..16].try_into().ok()?)).ok()?;
+                16
+            } else if size == 0 {
+                size = slice.len();
+                8
+            } else {
+                8
+            };
+            if size < header || size > slice.len() {
+                return None;
+            }
+            let body = &slice[header..size];
+            if kind == b"tkhd" {
+                let version = *body.first()?;
+                let offset = match version {
+                    0 => 76,
+                    1 => 88,
+                    _ => return None,
+                };
+                if body.len() >= offset + 8 {
+                    let w = u32::from_be_bytes(body[offset..offset + 4].try_into().ok()?) >> 16;
+                    let h = u32::from_be_bytes(body[offset + 4..offset + 8].try_into().ok()?) >> 16;
+                    if (1..=32_768).contains(&w) && (1..=32_768).contains(&h) {
+                        return Some((w, h));
+                    }
+                }
+            } else if matches!(kind, b"moov" | b"trak")
+                && let Some(dims) = scan(body, depth + 1)
+            {
+                return Some(dims);
+            }
+            slice = &slice[size..];
+        }
+        None
+    }
+    scan(bytes, 0)
+}
+
+/// Parses `(PixelWidth, PixelHeight)` from a WebM / Matroska EBML header.
+fn webm_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || &bytes[0..4] != b"\x1a\x45\xdf\xa3" {
+        return None;
+    }
+    fn read_id(slice: &[u8]) -> Option<(u32, usize)> {
+        let first = *slice.first()?;
+        let lz = first.leading_zeros() as usize;
+        if lz > 3 || slice.len() <= lz {
+            return None;
+        }
+        let mut id = 0u32;
+        for &b in &slice[..=lz] {
+            id = (id << 8) | u32::from(b);
+        }
+        Some((id, lz + 1))
+    }
+    fn read_size(slice: &[u8]) -> Option<(Option<usize>, usize)> {
+        let first = *slice.first()?;
+        let lz = first.leading_zeros() as usize;
+        if lz > 7 || slice.len() <= lz {
+            return None;
+        }
+        let mask = if lz == 7 { 0 } else { (1u8 << (7 - lz)) - 1 };
+        let mut val = u64::from(first & mask);
+        let all_ones = (1u64 << (7 * (lz + 1))) - 1;
+        for &b in &slice[1..=lz] {
+            val = (val << 8) | u64::from(b);
+        }
+        if val == all_ones {
+            Some((None, lz + 1))
+        } else {
+            Some((usize::try_from(val).ok(), lz + 1))
+        }
+    }
+    fn read_uint(slice: &[u8]) -> Option<u32> {
+        if slice.is_empty() || slice.len() > 8 {
+            return None;
+        }
+        let mut val = 0u64;
+        for &b in slice {
+            val = (val << 8) | u64::from(b);
+        }
+        u32::try_from(val).ok()
+    }
+    fn parse_video(mut slice: &[u8]) -> Option<(u32, u32)> {
+        let mut width = None;
+        let mut height = None;
+        while !slice.is_empty() {
+            let (id, id_len) = read_id(slice)?;
+            let (size_opt, size_len) = read_size(&slice[id_len..])?;
+            let start = id_len + size_len;
+            let len = size_opt?.min(slice.len().saturating_sub(start));
+            let body = &slice[start..start + len];
+            match id {
+                0xB0 => width = read_uint(body),
+                0xBA => height = read_uint(body),
+                _ => {}
+            }
+            if let (Some(w), Some(h)) = (width, height) {
+                return ((1..=32_768).contains(&w) && (1..=32_768).contains(&h)).then_some((w, h));
+            }
+            slice = &slice[start + len..];
+        }
+        None
+    }
+    fn scan(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
+        if depth > 5 {
+            return None;
+        }
+        while !slice.is_empty() {
+            let (id, id_len) = read_id(slice)?;
+            let (size_opt, size_len) = read_size(&slice[id_len..])?;
+            let start = id_len + size_len;
+            if start > slice.len() {
+                return None;
+            }
+            let (body, rest) = match size_opt {
+                Some(len) if start + len <= slice.len() => (&slice[start..start + len], &slice[start + len..]),
+                Some(_) => (&slice[start..], &[][..]),
+                None => (&slice[start..], &[][..]),
+            };
+            match id {
+                0xE0 => {
+                    if let Some(dims) = parse_video(body) {
+                        return Some(dims);
+                    }
+                }
+                // Segment, Tracks, TrackEntry
+                0x1853_8067 | 0x1654_AE6B | 0xAE => {
+                    if let Some(dims) = scan(body, depth + 1) {
+                        return Some(dims);
+                    }
+                }
+                _ => {}
+            }
+            slice = rest;
+        }
+        None
+    }
+    scan(&bytes[..bytes.len().min(256 * 1024)], 0)
+}
+
+/// Resolves the normalized lowercase MIME type for an attachment from declared
+/// metadata, magic-byte sniffing, and filename extension fallback.
+fn effective_mime(declared: &str, name: &str, bytes: &[u8]) -> String {
+    let base = declared
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !base.is_empty()
+        && base != "application/octet-stream"
+        && base != "binary/octet-stream"
+    {
+        return base;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png".to_owned();
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg".to_owned();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif".to_owned();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_owned();
+    }
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        return "image/bmp".to_owned();
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return match &bytes[8..12] {
+            b"avif" | b"avis" => "image/avif",
+            b"heic" | b"heix" | b"mif1" => "image/heic",
+            b"qt  " => "video/quicktime",
+            _ => "video/mp4",
+        }
+        .to_owned();
+    }
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+        return "video/webm".to_owned();
+    }
+    if bytes.starts_with(b"OggS") {
+        return "audio/ogg".to_owned();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "audio/wav".to_owned();
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
+    {
+        return "audio/mpeg".to_owned();
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf".to_owned();
+    }
+    mime_type(name).to_owned()
+}
+
+/// The MIME type recorded for a sent file, from its extension.
+fn mime_type(name: &str) -> &'static str {
+    let extension = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" | "mkv" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "txt" | "log" | "md" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+fn mentions(text: &str, local: &str, recipients: &[pcem::PublicIdentity]) -> Vec<String> {
+    text.split("<@")
+        .skip(1)
+        .filter_map(|tail| {
+            let id = tail.split_once('>')?.0;
+            let id = id.strip_prefix('!').unwrap_or(id);
+            (pcem::snowflake(id) && (id == local || recipients.iter().any(|r| r.user_id == id)))
+                .then(|| id.to_owned())
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+// Leave room in the host's 200-byte row title for key status after the name.
+fn menu_name(name: &str) -> String {
+    let mut name: String = name.chars().filter(|c| !c.is_control()).collect();
+    if name.len() > 140 {
+        let mut end = 137;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+        name.push('…');
+    }
+    name
+}
+
+fn menu_conversation_name(meta: Option<&ChannelMeta>, channel: u64) -> String {
+    match meta {
+        Some(m) if m.group => m
+            .name
+            .as_deref()
+            .map(menu_name)
+            .unwrap_or_else(|| format!("Group DM {channel}")),
+        Some(m) if m.participants.len() == 1 => menu_name(&m.participants[0].name),
+        _ => format!("Conversation {channel}"),
+    }
+}
+
+/// How much of a fingerprint a Verify button's ID carries. The host caps
+/// item IDs at 64 bytes; 192 bits still pin the key the row showed.
+const VERIFY_TAG: usize = 32;
+
+/// The ID of the button that verifies `peer`'s announced key `fingerprint`.
+fn verify_id(peer: &str, fingerprint: &str) -> String {
+    let tag = fingerprint.get(..VERIFY_TAG).unwrap_or(fingerprint);
+    format!("verify:{peer}:{tag}")
+}
+
+/// The peer and fingerprint tag a Verify button's ID names.
+fn verify_target(id: &str) -> Option<(&str, &str)> {
+    let (peer, tag) = id.strip_prefix("verify:")?.split_once(':')?;
+    (!peer.is_empty() && tag.len() == VERIFY_TAG).then_some((peer, tag))
+}
+
+/// Trusts `peer`'s announced key only if it is the one whose fingerprint
+/// the clicked button showed. A newer announcement can replace the candidate
+/// between the menu being drawn and the click; that key was never reviewed.
+fn verify_shown(state: &mut State, peer: &str, shown: &str) -> Result<()> {
+    let expected = state
+        .candidate(peer)
+        .map(|c| c.identity.fingerprint.clone())
+        .ok_or("No recent key announcement from that user")?;
+    if shown.len() != VERIFY_TAG || !expected.starts_with(shown) {
+        return Err("That key changed. Check the new fingerprint, then verify again");
+    }
+    state.verify(peer, &expected)
+}
+
+/// The members a menu's page `page` lists, of `total`.
+fn member_range(page: usize, total: usize) -> std::ops::Range<usize> {
+    let start = page.saturating_mul(MEMBERS_PER_PAGE).min(total);
+    start..start.saturating_add(MEMBERS_PER_PAGE).min(total)
+}
+
+/// What the button that turns the page says, where there is more than one
+/// page: the last page's goes back to the first.
+fn member_more(page: usize, total: usize) -> Option<&'static str> {
+    let pages = total.div_ceil(MEMBERS_PER_PAGE);
+    (pages > 1).then(|| if page + 1 < pages { "Next" } else { "First" })
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    const ALICE: &str = "1100000000000000001";
+    const BOB: &str = "1100000000000000002";
+    const MALLORY: &str = "1100000000000000003";
+    const CHANNEL: &str = "1200000000000000001";
+
+    fn identity() -> pcem::Identity {
+        pcem::Identity::generate(pcem::now()).unwrap()
+    }
+
+    #[test]
+    fn decrypts_as_drawn_from_trusted_senders_only() {
+        let now = pcem::now();
+        let mut state = State::new(identity());
+        let snapshot = Snapshot { kind: Kind::Dm, participant_user_ids: vec![BOB.into()] };
+        state.configure(CHANNEL, snapshot.clone(), &snapshot.participant_user_ids).unwrap();
+        let bob = identity();
+        let bob_public = bob.public(BOB).unwrap();
+        state.observe_announcement(bob_public.clone(), now, now, now);
+        state.verify(BOB, &bob_public.fingerprint).unwrap();
+        let alice = state.identity.public(ALICE).unwrap();
+        let channel: u64 = CHANNEL.parse().unwrap();
+
+        let from_bob = pcem::encrypt(&bob, BOB, CHANNEL, std::slice::from_ref(&alice), "hi alice", &[], now, 1).unwrap();
+        assert_eq!(inline_text(&state, ALICE, channel, &from_bob).as_deref(), Some("hi alice"));
+        // Without the on-screen channel, configured conversations are tried.
+        assert_eq!(inline_text(&state, ALICE, 0, &from_bob).as_deref(), Some("hi alice"));
+
+        let own = pcem::encrypt(&state.identity, ALICE, CHANNEL, &[bob_public], "hi bob", &[], now, 2).unwrap();
+        assert_eq!(inline_text(&state, ALICE, channel, &own).as_deref(), Some("hi bob"));
+
+        let (descriptor, _) = pcem::attachment::seal(
+            CHANNEL, BOB, "",
+            &[pcem::attachment::File { name: "a.txt", mime: "text/plain", data: b"x", spoiler: false }],
+        )
+        .unwrap();
+        let file = pcem::encrypt(&bob, BOB, CHANNEL, std::slice::from_ref(&alice), &descriptor, &[], now, 3).unwrap();
+        assert!(inline_text(&state, ALICE, channel, &file).is_some_and(|t| t.starts_with("📎 Encrypted file")));
+
+        // An unverified sender, or the right sender in another conversation.
+        let mallory = identity();
+        let forged = pcem::encrypt(&mallory, MALLORY, CHANNEL, &[alice], "trust me", &[], now, 1).unwrap();
+        assert_eq!(inline_text(&state, ALICE, channel, &forged), None);
+        assert_eq!(inline_text(&state, ALICE, 1300000000000000001, &from_bob).as_deref(), Some("hi alice"));
+    }
+
+    #[test]
+    fn a_row_shows_only_what_its_author_wrote_there() {
+        let now = pcem::now();
+        let mut state = State::new(identity());
+        let snapshot = Snapshot { kind: Kind::Dm, participant_user_ids: vec![BOB.into()] };
+        state.configure(CHANNEL, snapshot.clone(), &snapshot.participant_user_ids).unwrap();
+        let bob = identity();
+        let bob_public = bob.public(BOB).unwrap();
+        state.observe_announcement(bob_public.clone(), now, now, now);
+        state.verify(BOB, &bob_public.fingerprint).unwrap();
+        let alice = state.identity.public(ALICE).unwrap();
+        let channel: u64 = CHANNEL.parse().unwrap();
+        let message = ((now - 1_420_070_400_000) << 22) | 1;
+        let row = |channel, author, wire: &str| open_row(&state, ALICE, channel, author, message, wire);
+
+        let from_bob = pcem::encrypt(&bob, BOB, CHANNEL, std::slice::from_ref(&alice), "hi alice", &[], now, 1).unwrap();
+        assert!(matches!(row(channel, BOB, &from_bob), Some(Row::Opened(plain)) if plain.contains("hi alice")));
+        // The same envelope pasted by someone else, by the account itself, or
+        // into another conversation is not their message.
+        assert!(matches!(row(channel, MALLORY, &from_bob), Some(Row::Misplaced)));
+        assert!(matches!(row(channel, ALICE, &from_bob), Some(Row::Misplaced)));
+        assert!(matches!(row(1300000000000000001, BOB, &from_bob), Some(Row::Misplaced)));
+
+        let own = pcem::encrypt(&state.identity, ALICE, CHANNEL, &[bob_public], "hi bob", &[], now, 2).unwrap();
+        assert!(matches!(row(channel, ALICE, &own), Some(Row::Opened(_))));
+        assert!(matches!(row(channel, BOB, &own), Some(Row::Misplaced)));
+
+        // What the account cannot open at all stays as Discord drew it.
+        let mallory = identity();
+        let forged = pcem::encrypt(&mallory, MALLORY, CHANNEL, &[alice], "trust me", &[], now, 1).unwrap();
+        assert!(row(channel, MALLORY, &forged).is_none());
+    }
+
+    #[test]
+    fn a_long_detached_text_is_cut_at_a_character() {
+        assert_eq!(shown_text("short"), "short");
+        let long = "é".repeat(MAX_SHOWN_TEXT);
+        let shown = shown_text(&long);
+        assert!(shown.len() <= MAX_SHOWN_TEXT + 32);
+        assert!(shown.ends_with("\n[First 48 KiB shown]"));
+        assert!(shown.starts_with("éé"));
+    }
+
+    #[test]
+    fn published_keys_are_readable_while_the_account_lock_is_held() {
+        let keys = Keys::default();
+        let account = Mutex::new(());
+        let state = Arc::new(State::new(identity()));
+        keys.set(Some((7, state.clone())));
+        let _held = account.lock().unwrap();
+        // Phoenix's UI thread reads these without the account lock.
+        let (user, current) = keys.current().unwrap();
+        assert_eq!(user, 7);
+        assert!(Arc::ptr_eq(&current, &state));
+        assert!(keys.get(7).is_some());
+        assert!(keys.get(8).is_none());
+        keys.set(None);
+        assert!(keys.current().is_none());
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn late_history_reply_cannot_replace_or_clear_the_readers_page() {
+        let mut requests = HistoryRequests::default();
+        let poll = requests.start(17, true).unwrap();
+        let reader = requests.start(17, false).unwrap();
+        let other_chat = requests.start(18, true).unwrap();
+        assert!(!requests.finish(17, &poll));
+        assert!(requests.start(17, true).is_none());
+        assert!(requests.finish(18, &other_chat));
+        assert!(requests.finish(17, &reader));
+        let next = requests.start(17, true).unwrap();
+        assert!(!requests.finish(17, &reader));
+        assert!(requests.finish(17, &next));
+    }
+
+    #[test]
+    fn a_verify_click_trusts_only_the_key_its_button_showed() {
+        const BOB: &str = "1100000000000000002";
+        let now = pcem::now();
+        let identity = || pcem::Identity::generate(pcem::now()).unwrap();
+        let mut state = State::new(identity());
+        let first = identity().public(BOB).unwrap();
+        state.observe_announcement(first.clone(), now, now, now);
+        let id = verify_id(BOB, &first.fingerprint);
+        // The longest user ID still fits the host's 64-byte item IDs.
+        assert!(verify_id("18446744073709551615", &first.fingerprint).len() <= 64);
+        let (peer, shown) = verify_target(&id).unwrap();
+        assert_eq!(peer, BOB);
+        assert!(verify_target("verify:").is_none());
+        assert!(verify_target(&format!("verify:{BOB}")).is_none());
+        assert!(verify_target(&format!("verify:{BOB}:")).is_none());
+
+        // A second announcement lands after the menu was drawn.
+        let second = identity().public(BOB).unwrap();
+        state.observe_announcement(second.clone(), now, now + 100, now);
+        assert_eq!(state.candidate(BOB).unwrap().identity.fingerprint, second.fingerprint);
+        assert!(verify_shown(&mut state, peer, shown).is_err());
+        assert!(!state.trusted_peers.contains_key(BOB));
+
+        let id = verify_id(BOB, &second.fingerprint);
+        let (peer, shown) = verify_target(&id).unwrap();
+        verify_shown(&mut state, peer, shown).unwrap();
+        assert_eq!(state.trusted_peers[BOB].identity.fingerprint, second.fingerprint);
+    }
+
+    #[test]
+    fn member_pages_go_round() {
+        assert_eq!((member_range(0, 0), member_more(0, 0)), (0..0, None));
+        assert_eq!((member_range(0, 4), member_more(0, 4)), (0..4, None));
+        assert_eq!((member_range(0, 9), member_more(0, 9)), (0..4, Some("Next")));
+        assert_eq!((member_range(1, 9), member_more(1, 9)), (4..8, Some("Next")));
+        assert_eq!((member_range(2, 9), member_more(2, 9)), (8..9, Some("First")));
+    }
+
+    #[test]
+    fn effective_mime_normalizes_and_sniffs_media() {
+        assert_eq!(effective_mime("IMAGE/PNG; charset=utf-8", "x", b""), "image/png");
+        assert_eq!(
+            effective_mime("application/octet-stream", "clip.bin", b"\x89PNG\r\n\x1a\nxxxx"),
+            "image/png"
+        );
+        assert_eq!(
+            effective_mime("", "img", b"\x00\x00\x00\x18ftypavif\x00\x00"),
+            "image/avif"
+        );
+        assert_eq!(
+            effective_mime("", "vid", b"\x00\x00\x00\x18ftypisom\x00\x00"),
+            "video/mp4"
+        );
+        assert_eq!(
+            effective_mime("", "vid", b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81"),
+            "video/webm"
+        );
+        assert_eq!(effective_mime("", "photo.webp", b"not-riff"), "image/webp");
+    }
+
+    #[test]
+    fn parses_webm_pixel_dimensions_from_ebml_tracks() {
+        // Minimal EBML + Segment(unknown size) + Tracks + TrackEntry + Video(PixelWidth=1920, PixelHeight=1080)
+        let mut webm = Vec::new();
+        webm.extend_from_slice(b"\x1a\x45\xdf\xa3\x80"); // EBML header (size 0)
+        webm.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]); // Segment unknown size
+        // Video element: 0xE0, size 8: [0xB0, 0x82, 0x07, 0x80, 0xBA, 0x82, 0x04, 0x38]
+        let video = [0xE0, 0x88, 0xB0, 0x82, 0x07, 0x80, 0xBA, 0x82, 0x04, 0x38];
+        // TrackEntry: 0xAE, size 10
+        let mut track_entry = vec![0xAE, 0x80 | (video.len() as u8)];
+        track_entry.extend_from_slice(&video);
+        // Tracks: 0x1654AE6B, size 12
+        webm.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B, 0x80 | (track_entry.len() as u8)]);
+        webm.extend_from_slice(&track_entry);
+        assert_eq!(video_dimensions(&webm), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn attachment_meta_cache_stores_and_evicts() {
+        let mut cache = AttachmentMetaCache::default();
+        let msg: DiscordMessage = serde_json::from_str(
+            r#"{
+                "id": "999999999999999999",
+                "channel_id": "42",
+                "author": { "id": "111111111111111111" },
+                "content": "",
+                "attachments": [{
+                    "id": "123456789012345678",
+                    "filename": "pc-test-0.pcaf",
+                    "size": 128,
+                    "url": "https://cdn.discordapp.com/attachments/1/2/pc-test-0.pcaf"
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(cache.needs_latest(42));
+        cache.insert_messages(42, std::slice::from_ref(&msg), true);
+        assert!(!cache.needs_latest(42));
+        let hit = cache.get(42, 999999999999999999).unwrap();
+        assert_eq!(hit.len(), 1);
+        cache.clear();
+        assert!(cache.get(42, 999999999999999999).is_none());
+        assert!(cache.needs_latest(42));
+    }
+
+    #[test]
+    fn recent_sent_bundles_caches_and_clears() {
+        let mut cache = RecentSentBundles::default();
+        let id = [7u8; 16];
+        let root = [9u8; 32];
+        cache.insert(
+            42,
+            id,
+            root,
+            vec![SentFile {
+                name: "pic.png".into(),
+                mime: "image/png".into(),
+                data: zeroize::Zeroizing::new(vec![1, 2, 3, 4]),
+                spoiler: false,
+                width: Some(64),
+                height: Some(32),
+            }],
+        );
+        let hit = cache.get(42, id, root).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].name, "pic.png");
+        assert_eq!(hit[0].width, Some(64));
+        assert_eq!(hit[0].height, Some(32));
+        assert!(cache.get(43, id, root).is_none());
+        cache.clear();
+        assert!(cache.get(42, id, root).is_none());
+    }
+}
+
+struct SecureMessaging {
+    shared: Arc<Shared>,
+    poller: Option<TaskHandle>,
+}
+
+impl Plugin for SecureMessaging {
+    fn new(host: Host) -> std::result::Result<Self, Status> {
+        Ok(Self {
+            shared: Arc::new(Shared {
+                host,
+                messaging: host.messaging()?,
+                desktop: host.desktop()?,
+                devices: host.devices()?,
+                data: host.data_dir()?,
+                account: Mutex::new(None),
+                keys: Arc::default(),
+                reader: Mutex::new(None),
+                feedback: Mutex::new(String::new()),
+                settings_readiness: Mutex::new(None),
+                hardware_pending: AtomicBool::new(false),
+                focus: Mutex::new(None),
+                member_page: Mutex::new(BTreeMap::new()),
+                channels: Mutex::new(BTreeMap::new()),
+                attachment_cache: Mutex::new(AttachmentMetaCache::default()),
+                recent_sent: Mutex::new(RecentSentBundles::default()),
+                this: Mutex::new(std::sync::Weak::new()),
+            }),
+            poller: None,
+        })
+    }
+
+    fn start(&mut self) -> std::result::Result<(), Status> {
+        let shared = Arc::downgrade(&self.shared);
+        self.shared
+            .messaging
+            .set_encryptor(move |user, channel, text| {
+                shared.upgrade()?.encrypt(user, channel, text)
+            })?;
+        // Envelopes decrypt as Phoenix draws them, in any configured
+        // conversation, without opening the lock menu first.
+        let decrypting = Arc::downgrade(&self.shared);
+        if self
+            .shared
+            .messaging
+            .set_decryptor(move |hint, text| decrypting.upgrade()?.decrypt_inline(hint, text))
+            .is_err()
+        {
+            self.shared.host.log(
+                LogLevel::WARN,
+                "Phoenix has no render-time decryption hook; messages show decrypted after the history check",
+            );
+        }
+        let projecting = Arc::downgrade(&self.shared);
+        if self
+            .shared
+            .messaging
+            .set_projector(move |channel, message, author, envelope| {
+                projecting
+                    .upgrade()?
+                    .project_message(channel, message, author, envelope)
+            })
+            .is_err()
+        {
+            self.shared.host.log(
+                LogLevel::WARN,
+                "Phoenix has no native projection hook; attachments and embeds will not render inline",
+            );
+        }
+        let sealing = Arc::downgrade(&self.shared);
+        if self
+            .shared
+            .messaging
+            .set_file_sealer(move |user, channel, text, files| {
+                let shared = sealing.upgrade()?;
+                match shared.seal_files(user, channel, text, files) {
+                    Ok(sealed) => Some(sealed),
+                    Err(error) => {
+                        shared.report(Err(error));
+                        None
+                    }
+                }
+            })
+            .is_err()
+        {
+            self.shared.host.log(
+                LogLevel::WARN,
+                "This ProtonnCord cannot send attachments in protected conversations",
+            );
+        }
+        let (opening, editing) = (Arc::downgrade(&self.shared), Arc::downgrade(&self.shared));
+        if self
+            .shared
+            .messaging
+            .set_editor(
+                move |user, channel, message, envelope| {
+                    opening.upgrade()?.editable(user, channel, message, envelope)
+                },
+                move |user, channel, message, text| {
+                    editing.upgrade()?.edit(user, channel, message, text)
+                },
+            )
+            .is_err()
+        {
+            self.shared.host.log(
+                LogLevel::WARN,
+                "This ProtonnCord cannot edit messages in protected conversations",
+            );
+        }
+        *self
+            .shared
+            .this
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&self.shared);
+        // SAFETY: `shared` lives as long as this plugin instance, and the
+        // host delivers events only while its generation is active.
+        unsafe {
+            self.shared
+                .host
+                .settings()?
+                .set_handler(Some(on_event), Arc::as_ptr(&self.shared).cast_mut().cast())?;
+        }
+        // Register the UI immediately. Opening the vault and constructing its
+        // account-specific controls belongs to the existing background poll.
+        self.shared.publish_readiness(Err("Opening the account vault…"));
+        let shared = self.shared.clone();
+        self.poller = Some(self.shared.host.tasks()?.every(
+            Duration::from_millis(100),
+            POLL,
+            move || {
+                shared.poll();
+                TimerAction::Continue
+            },
+        )?);
+        self.shared
+            .host
+            .log(LogLevel::INFO, "Secure Messaging started");
+        Ok(())
+    }
+
+    fn stop(&mut self) -> std::result::Result<(), Status> {
+        self.poller = None;
+        if let Some(session) = self
+            .shared
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            session.cancelled = true;
+        }
+        self.shared
+            .attachment_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.shared
+            .recent_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *self.shared.lock() = None;
+        self.shared.keys.set(None);
+        Ok(())
+    }
+}
+
+export_plugin! {
+    type: SecureMessaging,
+    id: "protonncord.secure-messaging",
+    name: "Secure Messaging",
+    version: "0.3.0",
+    capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
+}

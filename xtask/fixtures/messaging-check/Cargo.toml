@@ -1,0 +1,16 @@
+[package]
+name = "protoncord-messaging-check"
+description = "Test-only plugin for cargo xtask live-messaging; never bundled"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+protoncord-phoenix-api.workspace = true
+protonncord-pcem = { path = "../../../native/secure-messaging-pcem" }
+serde_json.workspace = true

@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["native/launcher", "native/installer", "native/hook", "native/host", "native/plugin-api", "native/sandbox", "native/sandbox/fixtures/escape", "native/secure-messaging-pcem", "native/plugins/*", "xtask", "xtask/fixtures/messaging-check"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+memchr = "2.8"
+protoncord-hook = { path = "native/hook" }
+protoncord-phoenix-api = { path = "native/plugin-api" }
+protoncord-sandbox = { path = "native/sandbox" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = "0.61.2"
+
+[profile.release]
+panic = "unwind"
+debug = "line-tables-only"
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,113 @@
+//! `cargo xtask <command>`: builds, installs and tests ProtonCord.
+
+mod backdrop;
+mod e2e;
+mod files;
+mod headless;
+mod install;
+mod live;
+mod phoenix;
+mod release;
+mod screen;
+mod setup;
+mod smoke;
+
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Usage: cargo xtask <command>
+
+  test                 Run every unit and protocol test
+  install              Install this build: the runtime, the bundled plugins and
+                       the route that starts it with Discord
+  uninstall            Remove the route and the runtime; plugins and themes stay
+  package              Make target\\dist\\ProtonnCord-Setup.exe, the setup program
+                       users run
+  plugin <name>        Build native/plugins/<name> into the plugins folder; a
+                       running ProtonnCord reloads it
+  plugin-state <id> <on|off>  Change an installed plugin switch
+  release-key          Make the key releases are signed with, once, and write its
+                       public half to release.pub
+  release              Package the setup program and sign update.json for it
+  setup-check          Package the setup program and check it in a folder of its
+                       own: its dialogs, and that it changes nothing unasked
+  smoke                Start a separate Phoenix and check startup and hot swaps
+  e2e                  Drive a separate Phoenix's settings UI and check it
+  update-check         Offer a separate Phoenix a newer release of the test's own
+                       and check that it is fetched and offered in settings
+  shots                Capture the ProtonnCord settings pages of a separate Phoenix
+  backdrop             Check theme background images and GIFs on a separate Phoenix
+  live-messaging       Send, read back and decrypt an encrypted text and file
+                       in the @Protonn test DM only
+  live-image           Click a decrypted image in the @Protonn test DM and check
+                       that the media viewer opens; sends nothing
+  live-edit            Edit an encrypted message in the @Protonn test DM with
+                       Phoenix's own editor and check what was saved
+  live-menu            Open Secure Messaging's menu from the lock in the @Protonn
+                       test DM and close it again; sends nothing
+  startup-time [runs]  Compare Phoenix's window time with and without ProtonnCord
+
+Tests run a separate Phoenix on a desktop of its own that is never shown:
+nothing appears on your screen, and your mouse and keyboard are never used.
+Set PROTONCORD_TEST_VISIBLE=1 to watch a test on your own desktop instead.
+The machine's Discord account must be signed in to Phoenix.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // These start a Phoenix: they run where the user never sees it.
+    let starts_phoenix = matches!(
+        args.first().copied(),
+        Some(
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "live-messaging" | "live-image" | "live-edit" | "live-menu" | "startup-time"
+        )
+    );
+    if starts_phoenix && let Some(result) = headless::rerun() {
+        return match result {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let result = match args.as_slice() {
+        ["test"] => files::test(),
+        ["install"] => install::install(),
+        ["uninstall"] => install::uninstall(),
+        ["package"] => install::package().map(drop),
+        ["release-key"] => release::key(),
+        ["release"] => release::release(),
+        ["plugin", name] => install::plugin(name),
+        ["plugin-state", id, "on"] => files::home()
+            .and_then(|home| phoenix::set_enabled(&home.join("plugins").join(id), true)),
+        ["plugin-state", id, "off"] => files::home()
+            .and_then(|home| phoenix::set_enabled(&home.join("plugins").join(id), false)),
+        ["setup-check"] => setup::check(),
+        ["smoke"] => smoke::run(),
+        ["live-messaging"] => live::run(),
+        ["live-image"] => live::image(),
+        ["live-edit"] => live::edit(),
+        ["live-menu"] => live::menu(),
+        ["e2e"] => e2e::run(),
+        ["update-check"] => e2e::update(),
+        ["shots"] => e2e::shots(),
+        ["backdrop"] => backdrop::run(),
+        ["startup-time"] => smoke::startup_time(5),
+        ["startup-time", runs] => runs
+            .parse()
+            .map_err(|_| format!("not a number of runs: {runs}"))
+            .and_then(smoke::startup_time),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

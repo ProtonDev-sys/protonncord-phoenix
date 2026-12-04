@@ -1,0 +1,797 @@
+//! Shows decrypted messages in Phoenix by replacing, in its memory, the text
+//! of known Secure Messaging envelopes with their plaintext.
+//!
+//! The encrypting plugin decrypts messages with their sender and
+//! conversation known, and registers each envelope's plaintext here. Phoenix
+//! keeps message text in many places (its message store, replies, search,
+//! notifications), so rather than hook each, the host finds every copy of a
+//! registered envelope's exact text in Phoenix's heap and overwrites it in
+//! place with plaintext padded to the same byte length. Match an entire
+//! canonical PCEM string by prefix, length and hash. The registry keeps
+//! only short prefixes and hashes, so a scan cannot match a stored copy
+//! of an envelope. JSON-escaped transport text is outside these matches.
+
+use crate::{code, composer, log, send, settings::Anchors, sites::Site, window};
+use aho_corasick::AhoCorasick;
+use protoncord_hook::Image;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ffi::c_void,
+    sync::{
+        Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::System::{
+    Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory},
+    Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualQuery,
+    },
+    Threading::GetCurrentProcess,
+};
+
+pub(crate) const MD_REFUSED: &[u8] = b"discord-markdown refused message content";
+
+const MAX_TEXT: usize = protonncord_pcem::MAX_TEXT;
+const CHUNK: usize = 1 << 20;
+/// Most envelopes remembered; the oldest go first.
+const MAX_ENTRIES: usize = 20_000;
+
+/// Bytes of a PCEM string's start used to find its copies.
+const PREFIX: usize = 24;
+
+type ParseMarkdownFn =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *const c_void) -> *mut c_void;
+
+pub(crate) type DecryptHandler = Box<dyn Fn(u64, &str) -> Option<String> + Send + Sync>;
+
+struct RegisteredDecryptor {
+    generation: u64,
+    decrypt: DecryptHandler,
+}
+
+static DECRYPTOR: RwLock<Option<RegisteredDecryptor>> = RwLock::new(None);
+static PARSE_MD_ORIG: OnceLock<ParseMarkdownFn> = OnceLock::new();
+static OLD_MD_ORIG: OnceLock<ParseMarkdownFn> = OnceLock::new();
+static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+struct CachedText {
+    owner: u64,
+    text: zeroize::Zeroizing<String>,
+}
+
+impl CachedText {
+    fn new(owner: u64, text: String) -> Self {
+        Self {
+            owner,
+            text: zeroize::Zeroizing::new(text),
+        }
+    }
+}
+
+/// Fast O(1) lookup table used by the markdown parser detours.
+static FAST_CACHE: LazyLock<RwLock<HashMap<[u8; 32], CachedText>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+pub(crate) fn set_decryptor(
+    generation: u64,
+    active: impl FnOnce() -> bool,
+    decrypt: DecryptHandler,
+) -> Result<(), String> {
+    let mut slot = DECRYPTOR.write().unwrap_or_else(PoisonError::into_inner);
+    if !active() {
+        return Err("plugin is stopping".into());
+    }
+    if slot
+        .as_ref()
+        .is_some_and(|current| current.generation != generation)
+    {
+        return Err("another plugin already decrypts messages".into());
+    }
+    *slot = Some(RegisteredDecryptor {
+        generation,
+        decrypt,
+    });
+    Ok(())
+}
+
+pub(crate) fn revoke_generation(generation: u64) {
+    let mut slot = DECRYPTOR.write().unwrap_or_else(PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|current| current.generation == generation)
+    {
+        *slot = None;
+    }
+    let mut cache = FAST_CACHE.write().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|_, entry| entry.owner != generation);
+    RENDERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let State {
+        replacements,
+        order,
+        due,
+    } = &mut *state;
+    replacements.retain(|_, entry| entry.owner != generation);
+    order.retain(|(digest, _, _)| replacements.contains_key(digest));
+    if replacements.is_empty() {
+        due.clear();
+    }
+}
+
+pub(crate) struct Plan {
+    parse_md: usize,
+    old_md: usize,
+}
+
+fn unique(mut found: Vec<usize>, what: &str) -> Site {
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err(format!("this Phoenix build has no known {what}")),
+        _ => Err(format!("{what}: {} candidates", found.len())),
+    }
+}
+
+/// Locates Phoenix's primary (`discord-markdown`) and fallback (`rules`)
+/// message markdown parsers. Both share the 4-argument Win64 ABI
+/// `(sret, content_ptr, content_len, opts) -> sret`.
+pub(crate) fn find_markdown(anchors: &Anchors) -> (Site, Site) {
+    let parse_md = unique(
+        anchors.functions_loading(MD_REFUSED),
+        "message markdown parser",
+    );
+    let old_md = parse_md.as_ref().map_err(Clone::clone).and_then(|&parse| {
+        let parse_callees: BTreeSet<usize> = code::call_targets(anchors.image, parse)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let refs = anchors.image.call_references(&[parse]);
+        let mut candidates = Vec::new();
+        for &(_, site) in &refs {
+            let Some((start, end)) = anchors.image.function(site) else {
+                continue;
+            };
+            // The tiny dispatcher (`0xb07b670`, ~80 bytes) chooses between
+            // `parse_md` and `old_md` with identical arguments.
+            if end - start > 160 {
+                continue;
+            }
+            if let Some(targets) = code::call_targets(anchors.image, start) {
+                for target in targets {
+                    if target != parse && parse_callees.contains(&target) {
+                        candidates.push(target);
+                    }
+                }
+            }
+        }
+        unique(candidates, "fallback message markdown parser")
+    });
+    (parse_md, old_md)
+}
+
+pub(crate) fn plan(image: &Image, parse_md: &Site, old_md: &Site) -> Result<Plan, String> {
+    let parse_md = parse_md.clone()?;
+    let old_md = old_md.clone()?;
+    if image.function(parse_md).map(|(s, _)| s) != Some(parse_md)
+        || code::loads_text(image, parse_md, MD_REFUSED).is_none()
+    {
+        return Err("message markdown parser changed".into());
+    }
+    if image.function(old_md).map(|(s, _)| s) != Some(old_md)
+        || !code::call_targets(image, parse_md).is_some_and(|targets| targets.contains(&old_md))
+    {
+        return Err("fallback message markdown parser changed".into());
+    }
+    Ok(Plan { parse_md, old_md })
+}
+
+/// Hooks both message markdown parsers so PCEM envelopes decrypt synchronously
+/// into native markdown before Phoenix ever parses or caches ciphertext.
+///
+/// # Safety
+/// Must be called before Phoenix's entry point while no thread runs these functions.
+pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
+    // SAFETY: forwarded from caller; both targets verified with identical 4-arg Win64 ABI.
+    unsafe {
+        let parse_tramp =
+            protoncord_hook::hook(image, plan.parse_md, parse_md_detour as *const () as usize)?;
+        let old_tramp =
+            protoncord_hook::hook(image, plan.old_md, old_md_detour as *const () as usize)?;
+        let _ = PARSE_MD_ORIG.set(std::mem::transmute::<usize, ParseMarkdownFn>(parse_tramp));
+        let _ = OLD_MD_ORIG.set(std::mem::transmute::<usize, ParseMarkdownFn>(old_tramp));
+    }
+    HOOKS_INSTALLED.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn looks_like_pcem_prefix(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.get(..6),
+        Some(b"PCEM3:" | b"PCEM2:" | b"PCEM1:" | b"PCEK1:")
+    )
+}
+
+/// What the markdown parsers drew for each envelope: the SHA-256 of the
+/// plaintext, or `None` once any parse showed ciphertext or two parses
+/// disagreed. Lets the row projection skip messages Phoenix already shows
+/// exactly as projected. Holds digests only.
+static RENDERED: LazyLock<Mutex<HashMap<[u8; 32], Option<[u8; 32]>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn note_rendered(envelope: [u8; 32], plaintext: Option<&str>) {
+    let shown = plaintext.map(|text| key(text.as_bytes()));
+    let mut rendered = RENDERED.lock().unwrap_or_else(PoisonError::into_inner);
+    if rendered.len() >= MAX_ENTRIES && !rendered.contains_key(&envelope) {
+        rendered.clear();
+    }
+    rendered
+        .entry(envelope)
+        .and_modify(|seen| {
+            if *seen != shown {
+                *seen = None;
+            }
+        })
+        .or_insert(shown);
+}
+
+/// Whether every markdown parse of `envelope` so far drew exactly `text`.
+pub(crate) fn shown_as(envelope: &str, text: &str) -> bool {
+    let expected = key(text.as_bytes());
+    RENDERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key(envelope.as_bytes()))
+        .is_some_and(|seen| *seen == Some(expected))
+}
+
+fn resolve_for_render(bytes: &[u8]) -> Option<String> {
+    let digest = key(bytes);
+    let shown = resolve_digest(digest, bytes);
+    note_rendered(digest, shown.as_deref());
+    shown
+}
+
+fn resolve_digest(digest: [u8; 32], bytes: &[u8]) -> Option<String> {
+    if let Some(hit) = FAST_CACHE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&digest)
+        .map(|entry| entry.text.to_string())
+    {
+        return Some(hit);
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let channel_hint = composer::last_channel();
+    // Keep revocation ordered after both the callback and the cache insertion.
+    let slot = DECRYPTOR.read().unwrap_or_else(PoisonError::into_inner);
+    let registered = slot.as_ref()?;
+    if let Some(plaintext) = (registered.decrypt)(channel_hint, text) {
+        let mut cache = FAST_CACHE.write().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(
+            digest,
+            CachedText::new(registered.generation, plaintext.clone()),
+        );
+        return Some(plaintext);
+    }
+    None
+}
+
+unsafe fn dispatch_md(
+    orig: ParseMarkdownFn,
+    out: *mut c_void,
+    ptr: *const u8,
+    len: usize,
+    opts: *const c_void,
+) -> *mut c_void {
+    if !ptr.is_null() && (24..=MAX_TEXT).contains(&len) {
+        // SAFETY: Phoenix passes a valid UTF-8 `&str` slice `(ptr, len)` for this call.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        if looks_like_pcem_prefix(bytes) {
+            let replacement = std::panic::catch_unwind(|| resolve_for_render(bytes))
+                .ok()
+                .flatten();
+            if let Some(plaintext) = replacement {
+                // SAFETY: `plaintext` stays alive across `orig`, which produces owned AST nodes.
+                return unsafe { orig(out, plaintext.as_ptr(), plaintext.len(), opts) };
+            }
+        }
+    }
+    // SAFETY: forwards original arguments unchanged.
+    unsafe { orig(out, ptr, len, opts) }
+}
+
+unsafe extern "C" fn parse_md_detour(
+    out: *mut c_void,
+    ptr: *const u8,
+    len: usize,
+    opts: *const c_void,
+) -> *mut c_void {
+    let Some(orig) = PARSE_MD_ORIG.get().copied() else {
+        return out;
+    };
+    unsafe { dispatch_md(orig, out, ptr, len, opts) }
+}
+
+unsafe extern "C" fn old_md_detour(
+    out: *mut c_void,
+    ptr: *const u8,
+    len: usize,
+    opts: *const c_void,
+) -> *mut c_void {
+    let Some(orig) = OLD_MD_ORIG.get().copied() else {
+        return out;
+    };
+    unsafe { dispatch_md(orig, out, ptr, len, opts) }
+}
+
+struct State {
+    /// Plaintext by the SHA-256 of an entire PCEM string.
+    replacements: BTreeMap<[u8; 32], CachedText>,
+    order: VecDeque<([u8; 32], [u8; PREFIX], usize)>,
+    /// When the next scans are due.
+    due: Vec<Instant>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    replacements: BTreeMap::new(),
+    order: VecDeque::new(),
+    due: Vec::new(),
+});
+static WAKE: Condvar = Condvar::new();
+static STARTED: OnceLock<()> = OnceLock::new();
+
+fn key(text: &[u8]) -> [u8; 32] {
+    Sha256::digest(text).into()
+}
+
+/// The bytes that replace `envelope`: the plaintext, cut to fit at a
+/// character boundary, then spaces to the envelope's length.
+fn replacement(envelope_len: usize, plaintext: &str) -> Vec<u8> {
+    let mut text = plaintext.replace(['\r'], "");
+    if text.len() > envelope_len {
+        let mut end = envelope_len.saturating_sub(3);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+        while text.len() > envelope_len {
+            text.pop();
+        }
+    }
+    // Pad with word joiners: no width and no line breaks, so the message
+    // takes the room of its plaintext, not of its ciphertext. The last one
+    // or two bytes, which no three-byte character fits, are spaces.
+    let mut bytes = text.into_bytes();
+    while envelope_len - bytes.len() >= 3 {
+        bytes.extend_from_slice("\u{2060}".as_bytes());
+    }
+    bytes.resize(envelope_len, b' ');
+    bytes
+}
+
+/// Returns true when a newly registered replacement needs a display update.
+fn cache_reveal(
+    owner: u64,
+    active: impl FnOnce() -> bool,
+    envelope: &str,
+    plaintext: &str,
+) -> bool {
+    if !send::looks_encrypted(envelope) {
+        return false;
+    }
+    let Some(prefix) = envelope.as_bytes().get(..PREFIX) else {
+        return false;
+    };
+    let digest = key(envelope.as_bytes());
+    let mut cache = FAST_CACHE.write().unwrap_or_else(PoisonError::into_inner);
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !active() {
+        return false;
+    }
+    match cache.get_mut(&digest) {
+        None => {
+            if cache.len() >= MAX_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(digest, CachedText::new(owner, plaintext.to_owned()));
+        }
+        Some(existing) if existing.text.is_empty() && !plaintext.is_empty() => {
+            *existing = CachedText::new(owner, plaintext.to_owned());
+        }
+        Some(_) => {}
+    }
+    drop(cache);
+    // The first non-empty plaintext registered for an envelope stays: the
+    // sender's own label must not give way to what a later fetch makes of it,
+    // while an empty placeholder (such as a chunk awaiting reassembly) may be
+    // upgraded to the decrypted text.
+    match state.replacements.get_mut(&digest) {
+        None => {
+            state
+                .replacements
+                .insert(digest, CachedText::new(owner, plaintext.to_owned()));
+            state
+                .order
+                .push_back((digest, prefix.try_into().unwrap(), envelope.len()));
+            if state.order.len() > MAX_ENTRIES {
+                let (oldest, _, _) = state.order.pop_front().unwrap();
+                state.replacements.remove(&oldest);
+            }
+        }
+        Some(existing) if existing.text.is_empty() && !plaintext.is_empty() => {
+            *existing = CachedText::new(owner, plaintext.to_owned());
+        }
+        Some(_) => return false,
+    }
+    true
+}
+
+pub(crate) fn add(owner: u64, active: impl FnOnce() -> bool, envelope: &str, plaintext: &str) {
+    if !cache_reveal(owner, active, envelope, plaintext) {
+        return;
+    }
+    if HOOKS_INSTALLED.load(Ordering::Acquire) {
+        window::refresh();
+    } else {
+        schedule();
+    }
+}
+
+/// Replaces any cached placeholder (such as `"📎 Decrypting…"`) for `envelope`
+/// with its final projected text (including `""` for captionless attachments).
+pub(crate) fn set_projected(owner: u64, envelope: &str, text: &str) {
+    if !send::looks_encrypted(envelope) {
+        return;
+    }
+    let digest = key(envelope.as_bytes());
+    let mut cache = FAST_CACHE.write().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= MAX_ENTRIES && !cache.contains_key(&digest) {
+        cache.clear();
+    }
+    cache.insert(digest, CachedText::new(owner, text.to_owned()));
+}
+
+/// Asks for scans soon and a little later, for copies Phoenix makes after
+/// the first one (layout, replies, notifications).
+pub(crate) fn schedule() {
+    if HOOKS_INSTALLED.load(Ordering::Acquire) {
+        return;
+    }
+    let now = Instant::now();
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if state.replacements.is_empty() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("protoncord-reveal".into())
+            .spawn(scanner);
+    });
+    state.due.extend([
+        now + Duration::from_millis(300),
+        now + Duration::from_secs(2),
+        now + Duration::from_secs(6),
+    ]);
+    drop(state);
+    WAKE.notify_one();
+}
+
+fn scanner() {
+    loop {
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let now = Instant::now();
+            let next = state.due.iter().min().copied();
+            match next {
+                Some(at) if at <= now => {
+                    state.due.retain(|&due| due > now);
+                    break;
+                }
+                Some(at) => {
+                    state = WAKE
+                        .wait_timeout(state, at - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => state = WAKE.wait(state).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
+        drop(state);
+        let started = Instant::now();
+        let patched = std::panic::catch_unwind(scan).unwrap_or(0);
+        if patched > 0 {
+            log(
+                "reveal",
+                "INFO",
+                &format!(
+                    "showed {patched} decrypted message copies ({} ms)",
+                    started.elapsed().as_millis()
+                ),
+            );
+            window::refresh();
+        }
+    }
+}
+
+fn read(address: usize, buffer: &mut [u8]) -> bool {
+    let mut copied = 0;
+    // SAFETY: ReadProcessMemory validates the range and fails rather than
+    // faulting if another thread frees it.
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut copied,
+        ) != 0
+            && copied == buffer.len()
+    }
+}
+
+fn write(address: usize, bytes: &[u8]) -> bool {
+    let mut copied = 0;
+    // SAFETY: as for `read`; only bytes just matched as a registered
+    // envelope's text are written, with text of the same length.
+    unsafe {
+        WriteProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            &mut copied,
+        ) != 0
+            && copied == bytes.len()
+    }
+}
+
+/// One pass over Phoenix's private read-write memory. Returns how many
+/// copies were replaced.
+fn scan() -> usize {
+    let (replacements, candidates) = {
+        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
+        for (_, prefix, length) in &state.order {
+            candidates.entry(*prefix).or_default().insert(*length);
+        }
+        let owners: BTreeMap<_, _> = state
+            .replacements
+            .iter()
+            .map(|(digest, entry)| (*digest, entry.owner))
+            .collect();
+        (owners, candidates)
+    };
+    if replacements.is_empty() {
+        return 0;
+    }
+    let (prefixes, lengths): (Vec<_>, Vec<_>) = candidates.into_iter().unzip();
+    let Ok(finder) = AhoCorasick::new(&prefixes) else {
+        return 0;
+    };
+    let mut patched = 0;
+    let mut address = 0x10000usize;
+    let mut buffer = vec![0u8; CHUNK + MAX_TEXT + 8];
+    while address < 0x7fff_ffff_0000 {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries only; `info` is a valid output.
+        if unsafe {
+            VirtualQuery(
+                address as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+        {
+            break;
+        }
+        let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+        let next = base + size;
+        let readable = info.State == MEM_COMMIT
+            && info.Type == MEM_PRIVATE
+            && info.Protect & PAGE_READWRITE != 0
+            && info.Protect & PAGE_GUARD == 0;
+        if readable {
+            let mut offset = 0;
+            while offset < size {
+                let length = (size - offset).min(CHUNK + MAX_TEXT);
+                let chunk = &mut buffer[..length];
+                if read(base + offset, chunk) {
+                    for found in finder.find_iter(&*chunk) {
+                        let at = found.start();
+                        if at >= CHUNK && offset + CHUNK < size {
+                            break; // the next chunk covers it
+                        }
+                        for length in &lengths[found.pattern().as_usize()] {
+                            if replace_at(chunk, base + offset, at, *length, &replacements) {
+                                patched += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                offset += CHUNK;
+            }
+        }
+        if next <= address {
+            break;
+        }
+        address = next;
+    }
+    patched
+}
+
+fn replace_at(
+    chunk: &[u8],
+    origin: usize,
+    at: usize,
+    length: usize,
+    replacements: &BTreeMap<[u8; 32], u64>,
+) -> bool {
+    let end = at + length;
+    let Some(bytes) = chunk.get(at..end) else {
+        return false;
+    };
+    let digest = key(bytes);
+    let Some(owner) = replacements.get(&digest) else {
+        return false;
+    };
+    // No scanner snapshot retains plaintext across unload. Serialize the final
+    // write with revocation and reject work queued by a previous generation.
+    let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(entry) = state
+        .replacements
+        .get(&digest)
+        .filter(|e| e.owner == *owner)
+    else {
+        return false;
+    };
+    let display = replacement(length, &entry.text);
+    // Recheck the live bytes immediately before writing. The scanned chunk
+    // is a snapshot and Phoenix may already have freed or reused the bytes.
+    let mut live = [0; MAX_TEXT];
+    if !read(origin + at, &mut live[..length]) || live[..length] != *bytes {
+        return false;
+    }
+    write(origin + at, &display)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_revokes_cached_plaintext_and_rejects_late_registration() {
+        use std::sync::atomic::AtomicUsize;
+        static OLD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let old = u64::MAX - 1;
+        let new = u64::MAX;
+        const CIPHERTEXT: &str = "synthetic test record";
+        let ciphertext = CIPHERTEXT.as_bytes();
+        set_decryptor(
+            old,
+            || true,
+            Box::new(|_, text| {
+                if text != CIPHERTEXT {
+                    return None;
+                }
+                OLD_CALLS.fetch_add(1, Ordering::Relaxed);
+                Some("old".into())
+            }),
+        )
+        .unwrap();
+        assert_eq!(resolve_for_render(ciphertext).as_deref(), Some("old"));
+        assert_eq!(resolve_for_render(ciphertext).as_deref(), Some("old"));
+        revoke_generation(old);
+        assert_eq!(resolve_for_render(ciphertext), None);
+        assert!(set_decryptor(old, || false, Box::new(|_, _| unreachable!())).is_err());
+        set_decryptor(
+            new,
+            || true,
+            Box::new(|_, text| (text == CIPHERTEXT).then(|| "new".into())),
+        )
+        .unwrap();
+        revoke_generation(old);
+        assert_eq!(resolve_for_render(ciphertext).as_deref(), Some("new"));
+        assert_eq!(OLD_CALLS.load(Ordering::Relaxed), 1);
+        revoke_generation(new);
+        assert_eq!(resolve_for_render(ciphertext), None);
+    }
+
+    #[test]
+    fn reload_revokes_queued_replacements_before_the_next_generation() {
+        let old = u64::MAX - 2;
+        let new = u64::MAX - 3;
+        let envelope = protonncord_pcem::announce(
+            &protonncord_pcem::Identity::generate(protonncord_pcem::now()).unwrap(),
+            "100000000000000001",
+        )
+        .unwrap();
+        let mut displayed = envelope.as_bytes().to_vec();
+        let address = displayed.as_mut_ptr() as usize;
+        let digest = key(envelope.as_bytes());
+        let queued = BTreeMap::from([(digest, old)]);
+        assert!(cache_reveal(old, || true, &envelope, "old"));
+        assert!(!cache_reveal(old, || true, &envelope, "old"));
+        revoke_generation(old);
+        assert!(!cache_reveal(old, || false, &envelope, "late"));
+        assert!(cache_reveal(new, || true, &envelope, "new"));
+        assert!(!replace_at(
+            envelope.as_bytes(),
+            address,
+            0,
+            envelope.len(),
+            &queued
+        ));
+        assert_eq!(displayed, envelope.as_bytes());
+        assert_eq!(
+            resolve_for_render(envelope.as_bytes()).as_deref(),
+            Some("new")
+        );
+        revoke_generation(new);
+    }
+
+    #[test]
+    fn shown_as_requires_every_parse_to_draw_the_same_plaintext() {
+        let shown = "PCEM3:synthetic shown envelope";
+        let blank = "PCEM3:synthetic ciphertext envelope";
+        let mixed = "PCEM3:synthetic edited envelope";
+        note_rendered(key(shown.as_bytes()), Some("hello"));
+        note_rendered(key(shown.as_bytes()), Some("hello"));
+        assert!(shown_as(shown, "hello"));
+        assert!(!shown_as(shown, "hello world"));
+        // Once a parse drew ciphertext, the row may still show it.
+        note_rendered(key(blank.as_bytes()), None);
+        note_rendered(key(blank.as_bytes()), Some("hello"));
+        assert!(!shown_as(blank, "hello"));
+        note_rendered(key(mixed.as_bytes()), Some("one"));
+        note_rendered(key(mixed.as_bytes()), Some("two"));
+        assert!(!shown_as(mixed, "two"));
+        assert!(!shown_as("PCEM3:never drawn", "hello"));
+    }
+
+    #[test]
+    fn replacements_keep_the_envelope_length() {
+        assert_eq!(replacement(10, "hi"), "hi\u{2060}\u{2060}  ".as_bytes());
+        let long = replacement(8, "abcdefghijkl");
+        assert_eq!(long.len(), 8);
+        assert!(std::str::from_utf8(&long).unwrap().starts_with("abcde"));
+        assert_eq!(
+            replacement(9, "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").len(),
+            9
+        );
+    }
+
+    #[test]
+    fn scans_replace_canonical_envelopes_and_preserve_escaped_json() {
+        let user = "100000000000000001";
+        let envelope = protonncord_pcem::announce(
+            &protonncord_pcem::Identity::generate(protonncord_pcem::now()).unwrap(),
+            user,
+        )
+        .unwrap();
+        let mut whole = envelope.clone().into_bytes();
+        whole.extend_from_slice(b"\0tail");
+        let json = serde_json::json!({"content": &envelope}).to_string();
+        let expected = json.clone();
+        add(43, || true, &envelope, "hey");
+        assert!(scan() >= 1);
+        assert!(
+            whole.starts_with("hey\u{2060}".as_bytes()),
+            "{:?}",
+            String::from_utf8_lossy(&whole)
+        );
+        assert!(whole.ends_with(b"\0tail"));
+        assert_eq!(json, expected);
+    }
+}

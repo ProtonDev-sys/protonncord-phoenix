@@ -1,0 +1,498 @@
+//! Adapts ProtonnCord pages to Phoenix's native settings sidebar items.
+
+use super::{PAGE_OFFSET, PAGE_READY, PROTONNCORD_PAGE, SIDEBAR_TITLE, gpui};
+use protoncord_hook::{Image, Pattern};
+use std::{
+    cell::Cell, ffi::c_void, mem::MaybeUninit, slice, sync::OnceLock, sync::atomic::Ordering,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Page {
+    Plugins,
+    Themes,
+    Extension(&'static str),
+}
+
+thread_local! {
+    static SELECTED: Cell<Option<Page>> = const { Cell::new(None) };
+    static REQUESTED: Cell<Option<Page>> = const { Cell::new(None) };
+}
+
+pub(super) fn selected() -> Option<Page> {
+    SELECTED.get()
+}
+
+/// Shows `page` on the next frame. Runs on the UI thread, like the sidebar's
+/// own clicks.
+pub(super) fn open(page: Page) {
+    super::set_action_error(super::refresh_catalog_on_open(page).err());
+    REQUESTED.set(Some(page));
+    crate::window::refresh();
+}
+
+type Render = unsafe extern "C" fn(
+    *mut gpui::RawAnyElement,
+    *mut u8,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+) -> *mut gpui::RawAnyElement;
+type BuildNav = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut NavRows,
+    *mut c_void,
+    *mut c_void,
+) -> *mut c_void;
+type Push = unsafe extern "C" fn(*mut NavRows, *mut NavRow);
+type DropList = unsafe extern "C" fn(*mut NavRows);
+type Click = unsafe extern "C" fn(*const Page, *mut c_void, *mut c_void);
+
+const HEADING: u32 = 2;
+const DIVIDER: u32 = 7;
+
+#[repr(C)]
+struct NavRows {
+    capacity: usize,
+    entries: *mut NavRow,
+    length: usize,
+}
+
+#[repr(C, align(8))]
+struct NavRow([MaybeUninit<u8>; 0xa8]);
+
+impl NavRow {
+    fn empty(tag: u32) -> Self {
+        let mut row = Self([MaybeUninit::new(0); 0xa8]);
+        row.set(0, tag);
+        row
+    }
+
+    /// Phoenix builds two heading kinds with the same label payload. Kind 3
+    /// (General, Other) is hidden; kind 2 (Billing, Experience) is visible.
+    fn heading(title: &'static str) -> Self {
+        let mut row = Self::empty(HEADING);
+        row.set(8, gpui::SharedString::from_static(title));
+        row
+    }
+
+    fn action(link: &Link, selected: bool) -> Self {
+        let mut row = Self::empty(0);
+        row.set(0x08, gpui::SharedString::from_static(link.id));
+        row.set(0x20, gpui::SharedString::from_str(&link.title));
+        row.set(0x38, 0xffu8);
+        let data = gpui::allocate::<Page>();
+        // SAFETY: the native Box owns storage with Page's size and alignment.
+        // Page is Copy and needs no destructor.
+        unsafe { data.write(link.page) };
+        row.set(0x50, data);
+        row.set(0x58, &raw const CLICK_VTABLE);
+        row.set(0xa0, link.icon);
+        row.set(0xa2, u8::from(selected));
+        row
+    }
+
+    fn set<T>(&mut self, at: usize, value: T) {
+        assert!(
+            at.checked_add(size_of::<T>())
+                .is_some_and(|end| end <= self.0.len())
+        );
+        // SAFETY: the output is an in-bounds field of this owned byte buffer.
+        unsafe {
+            self.0
+                .as_mut_ptr()
+                .add(at)
+                .cast::<T>()
+                .write_unaligned(value)
+        };
+    }
+
+    unsafe fn field<T: Copy>(&self, at: usize) -> T {
+        // SAFETY: caller checks the native variant and reads an initialized field.
+        unsafe { self.0.as_ptr().add(at).cast::<T>().read_unaligned() }
+    }
+
+    fn tag(&self) -> u32 {
+        // SAFETY: every native NavRow has an initialized discriminant.
+        unsafe { self.field(0) }
+    }
+
+    unsafe fn string_eq(&self, at: usize, text: &str) -> bool {
+        // SAFETY: caller verifies that this field is a live SharedString.
+        unsafe {
+            let length = self.field::<usize>(at + 16);
+            let pointer = self.field::<*const u8>(at + 8);
+            if length != text.len() || pointer.is_null() {
+                return false;
+            }
+            let bytes = match self.field::<u8>(at) {
+                0x18 => pointer,
+                0x19 => pointer.add(16),
+                _ => return false,
+            };
+            slice::from_raw_parts(bytes, length) == text.as_bytes()
+        }
+    }
+}
+
+#[repr(C)]
+struct CallbackVtable {
+    drop: unsafe extern "C" fn(*mut Page),
+    size: usize,
+    alignment: usize,
+    call_once: Click,
+    call_mut: Click,
+    call: Click,
+}
+
+static CLICK_VTABLE: CallbackVtable = CallbackVtable {
+    drop: drop_page,
+    size: size_of::<Page>(),
+    alignment: align_of::<Page>(),
+    call_once: click,
+    call_mut: click,
+    call: click,
+};
+
+/// Page is Copy, so the boxed row data needs no cleanup beyond its free.
+unsafe extern "C" fn drop_page(_: *mut Page) {}
+
+unsafe extern "C" fn click(data: *const Page, _window: *mut c_void, _app: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Phoenix passes the boxed page payload from NavRow::action.
+        let page = unsafe { data.read() };
+        crate::log(
+            "settings",
+            "INFO",
+            &format!("opened ProtonnCord page {page:?}"),
+        );
+        open(page);
+    });
+}
+
+struct Link {
+    id: &'static str,
+    title: std::borrow::Cow<'static, str>,
+    page: Page,
+    icon: u16,
+}
+
+struct Backend {
+    push: Push,
+    drop_list: DropList,
+    plugin_icon: u16,
+    theme_icon: u16,
+}
+
+static BACKEND: OnceLock<Backend> = OnceLock::new();
+static ORIGINAL_RENDER: OnceLock<Render> = OnceLock::new();
+static ORIGINAL_NAV: OnceLock<BuildNav> = OnceLock::new();
+
+const HOST_RENDER: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 A8 11 00 00");
+const NAV_PROLOGUE: Pattern =
+    Pattern::new("55 41 56 56 57 53 48 81 EC B0 00 00 00 48 8D AC 24 80 00 00 00");
+const NAV_CALL: Pattern =
+    Pattern::new("48 8D 8D E0 09 00 00 48 8D 95 B8 0F 00 00 49 89 D8 E8 ?? ?? ?? ?? 90");
+const PUSH_CALL: Pattern = Pattern::new("48 8D 8D E8 0F 00 00 48 89 FA E8 ?? ?? ?? ?? 90");
+const PUSH_PROLOGUE: Pattern =
+    Pattern::new("55 41 56 56 57 53 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF");
+const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78 4C 89 74 24 30");
+const GROUP_LOAD: Pattern =
+    Pattern::new("48 8D 0D ?? ?? ?? ?? 48 8B 44 0E 30 48 8B 4C 0E 38 48 01 C1");
+const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D 18 E8 ?? ?? ?? ??");
+
+/// The sidebar code [`install_hooks`] changes, found without changing it.
+pub(super) struct Located {
+    render: usize,
+    nav: usize,
+    old_row_count: usize,
+    backend: Backend,
+}
+
+/// The sidebar builder's call into the row list, found by scanning.
+pub(crate) fn find_call(image: &Image) -> Result<usize, String> {
+    unique(image.scan(NAV_CALL), "settings sidebar list call")
+}
+
+pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, String> {
+    if !image
+        .read(nav_site, NAV_CALL.span())
+        .is_some_and(|code| NAV_CALL.matches(code))
+    {
+        return Err("settings sidebar list call changed".into());
+    }
+    let (render, _) = image
+        .function(nav_site)
+        .ok_or("missing settings host function")?;
+    let code = function_code(image, render)?;
+    let nav = direct_target(image, nav_site + 17)?;
+    let group_load = unique(GROUP_LOAD.find_in(code), "settings sidebar group table")?;
+    let table = relative(image, render + group_load + 3)?;
+    let count = old_phoenix_group_count(image, table)?;
+    let mut pushes = PUSH_CALL
+        .find_in(code)
+        .into_iter()
+        .filter_map(|site| direct_target(image, render + site + 10).ok())
+        .filter(|&target| {
+            image
+                .read(target, 24)
+                .is_some_and(|code| PUSH_PROLOGUE.find_in(code).first() == Some(&0))
+        })
+        .collect::<Vec<_>>();
+    pushes.sort_unstable();
+    pushes.dedup();
+    let push = unique(pushes, "settings sidebar list insertion")?;
+    let icons_load = unique(ICONS.find_in(code), "settings sidebar icon table")?;
+    let icons = relative(image, render + icons_load + 3)?;
+    let icon = |page: usize| {
+        let bytes = image
+            .read(icons + page * 2, 2)
+            .ok_or("missing sidebar icon")?;
+        Ok::<_, String>(u16::from_le_bytes(bytes.try_into().unwrap()))
+    };
+
+    let nav_drop = unique(
+        NAV_DROP.find_in(function_code(image, nav)?),
+        "native sidebar list drop",
+    )?;
+    let drop_list = direct_target(image, nav + nav_drop + 3)?;
+
+    // The prologues are checked as well as decoded, since the detours assume
+    // these exact functions.
+    if !image
+        .read(render, HOST_RENDER.span())
+        .is_some_and(|code| HOST_RENDER.matches(code))
+        || !image
+            .read(nav, NAV_PROLOGUE.span())
+            .is_some_and(|code| NAV_PROLOGUE.matches(code))
+    {
+        return Err("settings sidebar prologues changed".into());
+    }
+    // SAFETY: each callback's call site and layout were validated above.
+    let backend = unsafe {
+        Backend {
+            push: std::mem::transmute::<usize, Push>(push),
+            drop_list: std::mem::transmute::<usize, DropList>(drop_list),
+            plugin_icon: icon(16)?,
+            theme_icon: icon(11)?,
+        }
+    };
+    Ok(Located {
+        render,
+        nav,
+        old_row_count: count,
+        backend,
+    })
+}
+
+impl Located {
+    /// The old "Other" group's row count, which the caller patches.
+    pub(super) fn old_row_count(&self) -> usize {
+        self.old_row_count
+    }
+}
+
+/// Hooks the sidebar builder through the caller's journal.
+///
+/// # Safety
+/// As for [`super::Patches::hook`]: Phoenix must not be running settings code.
+pub(super) unsafe fn install_hooks(
+    patches: &mut super::Patches<'_>,
+    located: Located,
+) -> Result<(), String> {
+    // SAFETY: the detours have the hooked functions' exact ABIs.
+    unsafe {
+        let render = patches.hook(located.render, render_detour as *const () as usize)?;
+        ORIGINAL_RENDER
+            .set(std::mem::transmute::<usize, Render>(render))
+            .map_err(|_| "settings renderer already installed")?;
+        let nav = patches.hook(located.nav, nav_detour as *const () as usize)?;
+        ORIGINAL_NAV
+            .set(std::mem::transmute::<usize, BuildNav>(nav))
+            .map_err(|_| "settings sidebar already installed")?;
+    }
+    BACKEND
+        .set(located.backend)
+        .map_err(|_| "settings sidebar backend already installed".to_owned())
+}
+
+fn old_phoenix_group_count(image: &Image, table: usize) -> Result<usize, String> {
+    let mut found = Vec::new();
+    for index in 0..6 {
+        let group = table + index * 64;
+        let name = b"USER_SETTINGS_UTILITY_SECTION";
+        let label = image
+            .read_usize(group + 8)
+            .ok_or("invalid sidebar group label")?;
+        if image.read_usize(group + 16) != Some(name.len())
+            || image.read(label, name.len()) != Some(name)
+        {
+            continue;
+        }
+        let pages = image
+            .read_usize(group + 48)
+            .ok_or("missing Other sidebar pages")?;
+        if image.read_usize(group + 56) == Some(2)
+            && image.read(pages, 2) == Some(&[16, PROTONNCORD_PAGE])
+        {
+            found.push(group + 56);
+        }
+    }
+    unique(found, "original Phoenix sidebar row")
+}
+
+fn function_code(image: &Image, address: usize) -> Result<&[u8], String> {
+    image
+        .function_code(address)
+        .ok_or_else(|| "sidebar target is not a mapped function entry".into())
+}
+
+fn unique<T>(mut found: Vec<T>, what: &str) -> Result<T, String> {
+    if found.len() != 1 {
+        return Err(format!("{what} expected one match, found {}", found.len()));
+    }
+    Ok(found.pop().unwrap())
+}
+
+fn relative(image: &Image, displacement: usize) -> Result<usize, String> {
+    image
+        .rel32(displacement)
+        .ok_or_else(|| "missing RIP displacement".into())
+}
+
+fn direct_target(image: &Image, call: usize) -> Result<usize, String> {
+    if image.read(call, 1) != Some(&[0xe8]) {
+        return Err("expected a direct sidebar call".into());
+    }
+    let target = relative(image, call + 1)?;
+    if !image.is_code(target) {
+        return Err("sidebar call target is outside executable memory".into());
+    }
+    Ok(target)
+}
+
+pub(super) unsafe fn resolve_page(state: *mut u8) -> u8 {
+    // SAFETY: both render hooks receive a live HostState from Phoenix.
+    let slot = unsafe { state.add(PAGE_OFFSET.load(Ordering::Acquire)) };
+    let mut page = unsafe { slot.read() };
+    if let Some(requested) = REQUESTED.take() {
+        SELECTED.set(Some(requested));
+        page = PROTONNCORD_PAGE;
+        unsafe { slot.write(page) };
+    } else if page != PROTONNCORD_PAGE {
+        SELECTED.set(None);
+    } else if SELECTED.get().is_none() {
+        SELECTED.set(Some(Page::Plugins));
+    }
+    page
+}
+
+unsafe extern "C" fn render_detour(
+    output: *mut gpui::RawAnyElement,
+    state: *mut u8,
+    data: *mut c_void,
+    vtable: *mut c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) -> *mut gpui::RawAnyElement {
+    if PAGE_READY.get().is_some() && !state.is_null() {
+        // SAFETY: Phoenix supplies its live settings state.
+        let _ = std::panic::catch_unwind(|| unsafe { resolve_page(state) });
+    }
+    let original = ORIGINAL_RENDER
+        .get()
+        .expect("settings renderer trampoline installed");
+    unsafe { original(output, state, data, vtable, window, cx) }
+}
+
+unsafe extern "C" fn nav_detour(
+    output: *mut c_void,
+    state: *mut c_void,
+    content: *mut c_void,
+    rows: *mut NavRows,
+    window: *mut c_void,
+    cx: *mut c_void,
+) -> *mut c_void {
+    if PAGE_READY.get().is_some() && !rows.is_null() {
+        let _ = std::panic::catch_unwind(|| {
+            if let Some(backend) = BACKEND.get() {
+                // SAFETY: the native builder owns and supplies a live sidebar
+                // Vec for the duration of this call.
+                unsafe { insert_group(rows, backend) };
+            }
+        });
+    }
+    let original = ORIGINAL_NAV
+        .get()
+        .expect("settings sidebar trampoline installed");
+    unsafe { original(output, state, content, rows, window, cx) }
+}
+
+unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
+    // Plugin settings pages open from their plugin's card, not the sidebar.
+    let links = [
+        Link {
+            id: "protonncord-sidebar-plugins",
+            title: "Plugins".into(),
+            page: Page::Plugins,
+            icon: backend.plugin_icon,
+        },
+        Link {
+            id: "protonncord-sidebar-themes",
+            title: "Themes".into(),
+            page: Page::Themes,
+            icon: backend.theme_icon,
+        },
+    ];
+    // Phoenix ends with the Developer / Log Out group. Place ProtonnCord
+    // before that group's divider so Log Out stays at the bottom.
+    let previous_length = unsafe { (*rows).length };
+    let last_group = (0..previous_length)
+        .rev()
+        .find(|&index| unsafe { (*(*rows).entries.add(index)).tag() } == DIVIDER);
+    let mut divider = NavRow::empty(DIVIDER);
+    let mut heading = NavRow::heading(SIDEBAR_TITLE);
+    unsafe {
+        (backend.push)(rows, &raw mut divider);
+        (backend.push)(rows, &raw mut heading)
+    };
+    for link in links {
+        let mut row = NavRow::action(&link, selected() == Some(link.page));
+        unsafe { (backend.push)(rows, &raw mut row) };
+    }
+    if let Some(start) = last_group {
+        unsafe {
+            let rows = &mut *rows;
+            let entries = std::slice::from_raw_parts_mut(rows.entries, rows.length);
+            entries[start..].rotate_left(previous_length - start);
+        }
+    }
+}
+
+/// Run the same row producer against an empty native list, proving that
+/// registration does not depend on a Phoenix label or action being present.
+pub(super) fn verify_entries() -> bool {
+    let Some(backend) = BACKEND.get() else {
+        return false;
+    };
+    let mut rows = NavRows {
+        capacity: 0,
+        entries: std::ptr::NonNull::dangling().as_ptr(),
+        length: 0,
+    };
+    // SAFETY: Phoenix's Vec push initializes ownership of the empty list.
+    // Its Vec destructor frees every row and the resulting allocation.
+    unsafe {
+        insert_group(&raw mut rows, backend);
+        let entries = slice::from_raw_parts(rows.entries, rows.length);
+        let ok = matches!(entries, [divider, heading, plugins, themes, ..]
+            if divider.tag() == DIVIDER
+                && heading.tag() == HEADING && heading.string_eq(8, SIDEBAR_TITLE)
+                && plugins.tag() == 0 && plugins.string_eq(0x20, "Plugins")
+                && themes.tag() == 0 && themes.string_eq(0x20, "Themes"));
+        (backend.drop_list)(&raw mut rows);
+        ok
+    }
+}

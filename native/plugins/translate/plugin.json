@@ -1,0 +1,25 @@
+{
+  "id": "protonncord.translate",
+  "name": "Translate",
+  "version": "0.3.0",
+  "library": "protonncord_translate_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 6,
+  "enabled": false,
+  "capabilities": ["translation", "settings", "storage", "secrets", "tasks", "net", "desktop"],
+  "permissions": {
+    "messages": ["read_selected", "display"],
+    "net": [
+      "translate.googleapis.com",
+      "api.openai.com",
+      "api-free.deepl.com",
+      "api.deepl.com",
+      "translate.kagi.com",
+      "translation.googleapis.com"
+    ],
+    "desktop": ["clipboard", "edit"],
+    "environment": ["OPENAI_API_KEY", "DEEPL_API_KEY", "KAGI_SESSION_TOKEN", "GOOGLE_TRANSLATE_API_KEY"]
+  },
+  "description": "Translate messages in place with OpenAI, DeepL, Kagi or Google Cloud Translation.",
+  "authors": ["ProtonnCord", "Vencord contributors"]
+}

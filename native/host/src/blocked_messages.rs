@@ -1,0 +1,1471 @@
+//! Native blocked/ignored message filtering and notification suppression,
+//! controlled by plugins through `protoncord.blocked_messages`.
+//!
+//! All hooks are installed at startup and pass straight through (a single
+//! atomic load) until a plugin configures an active filter, so turning the
+//! plugin on or off or changing settings applies live without a restart.
+
+use crate::{code, settings, sites::Site, window};
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use protoncord_hook::Image;
+use protoncord_phoenix_api::{
+    BLOCKED_ACTIVE, BLOCKED_ALLOW_AUTOMOD, BLOCKED_DEFAULT_HIDE, BLOCKED_DISABLE_NOTIFICATIONS,
+    BLOCKED_HIDE_IGNORED, BLOCKED_HIDE_REPLIES,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashSet},
+    ffi::c_void,
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+/// Maximum override user IDs accepted per plugin configuration.
+pub(crate) const MAX_OVERRIDE_USERS: usize = 4096;
+
+/// Experiment checked once per timeline build right before iterating the
+/// channel's message deque.
+pub(crate) const SPAM_REDACTION_ANCHOR: &[u8] = b"2021-12_inferno_spam_redaction";
+/// Placeholder loaded by `prepare_timeline_row` (the other caller of the
+/// spam-redaction check, distinct from `build_timeline_items`).
+pub(crate) const NOT_LOADED_ANCHOR: &[u8] = b"Message could not be loaded";
+/// Anchor inside `receiveMessage` (`MESSAGE_CREATE` handler).
+pub(crate) const RECEIVE_MESSAGE_ANCHOR: &[u8] =
+    b"receiveMessage2026-09-server-tooltip-notification";
+/// Distinguishes push-replay from `receiveMessage`.
+pub(crate) const RELATIONSHIP_ADD_ANCHOR: &[u8] = b"RELATIONSHIP_ADD";
+/// Anchor inside the user popout builder, which calls `relationship_type` and
+/// `is_user_ignored` back-to-back.
+pub(crate) const USER_POPOUT_ANCHOR: &[u8] = b"ProfilePROFILEMessageUSER_POPOUT_MESSAGE";
+/// Anchor inside `User`'s serializer, used to confirm the `User.bot` offset.
+pub(crate) const USER_SERIALIZE_ANCHOR: &[u8] = b"Useridusernamediscriminator";
+/// Field name run starting at `bot` inside `User`'s serializer.
+pub(crate) const USER_BOT_ANCHOR: &[u8] = b"botsystempublic_flags";
+/// Anchor inside the notification sound dispatcher (`message1` / `message3`).
+pub(crate) const SOUND_MESSAGE_ANCHOR: &[u8] = b"message1connection_open";
+
+/// Message type constants from Discord's protocol.
+const MSG_TYPE_THREAD_STARTER: u8 = 21; // 0x15
+const MSG_TYPE_AUTOMOD: u8 = 24; // 0x18
+
+/// Relationship type value for a blocked user in Phoenix's `Relationship`.
+const RELATIONSHIP_BLOCKED: u8 = 2;
+
+/// `ArcInner<T>` header size (`strong: AtomicUsize`, `weak: AtomicUsize`).
+const ARC_INNER_HEADER: usize = 0x10;
+
+/// Verified field offsets inside Phoenix's `Message` (`sizeof == 0x2a0`),
+/// `ArcInner<User>`, `Interaction`, `InteractionMetadata`, and `MessageReference`.
+const OFF_MSG_AUTHOR: usize = 0x1c0; // Arc<User>
+const OFF_MSG_REFERENCE: usize = 0x208; // Option<Box<MessageReference>>
+const OFF_MSG_REFERENCED_MSG: usize = 0x210; // Option<Box<Message>>
+const OFF_MSG_INTERACTION: usize = 0x238; // Option<Box<Interaction>>
+const OFF_MSG_INTERACTION_META: usize = 0x270; // Option<Box<InteractionMetadata>>
+const OFF_MSG_REFERENCE_TYPE: usize = 0x29b; // u8 (0 = Default/Reply, 1 = Forward)
+const OFF_MSG_KIND: usize = 0x29d; // u8
+
+const OFF_ARC_USER_ID: usize = 0x50; // ArcInner<User> + 0x50 (User + 0x40)
+const OFF_INTERACTION_USER_ID: usize = 0x40;
+
+const OFF_META_USER1_FLAG: usize = 0x00;
+const OFF_META_USER1_ID: usize = 0x08;
+const OFF_META_USER2_FLAG: usize = 0x10;
+const OFF_META_USER2_ID: usize = 0x18;
+
+const OFF_REF_MSG_TAG: usize = 0x00;
+const OFF_REF_MSG_ID: usize = 0x08;
+const OFF_REF_CHAN_TAG: usize = 0x10;
+const OFF_REF_CHAN_ID: usize = 0x18;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MessageSlices {
+    first_start: *const [usize; 2],
+    first_end: *const [usize; 2],
+    second_start: *const [usize; 2],
+    second_end: *const [usize; 2],
+}
+
+type BuildTimelineFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    *const c_void,
+    usize,
+    *const c_void,
+) -> *mut c_void;
+type SpamRedactionFn = unsafe extern "C" fn(*const c_void, u64) -> u8;
+type AsSlicesFn = unsafe extern "C" fn(*mut MessageSlices, *const c_void) -> *mut MessageSlices;
+type TimelineTickFn = unsafe extern "C" fn(*mut c_void, *const c_void, u8);
+type RelationshipTypeFn = unsafe extern "C" fn(*const c_void, u64) -> u8;
+type IsUserIgnoredFn = unsafe extern "C" fn(*const c_void, u64) -> u8;
+type GetMessageFn = unsafe extern "C" fn(*const c_void, u64, u64) -> *const u8;
+type UpdateReadStateFn = unsafe extern "C" fn(*mut c_void, *const u8, u8);
+type UpdateLastMsgFn = unsafe extern "C" fn(*mut c_void, *const u8);
+type UpdateDmUnreadFn = unsafe extern "C" fn(*mut c_void, *const u8);
+type ShouldNotifyFn = unsafe extern "C" fn(*const c_void, *const u8) -> u8;
+type ShouldSoundFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u64) -> u8;
+
+struct Hooks {
+    build_timeline: BuildTimelineFn,
+    spam_redaction: SpamRedactionFn,
+    as_slices: AsSlicesFn,
+    timeline_tick: TimelineTickFn,
+    relationship_type: RelationshipTypeFn,
+    is_user_ignored: IsUserIgnoredFn,
+    get_message: GetMessageFn,
+    update_read_state: UpdateReadStateFn,
+    update_last_msg: UpdateLastMsgFn,
+    update_dm_unread: UpdateDmUnreadFn,
+    should_notify: ShouldNotifyFn,
+    should_sound: ShouldSoundFn,
+    arc_user_bot_offset: usize,
+}
+
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Config {
+    also_hide_ignored: bool,
+    disable_notifications: bool,
+    allow_automod: bool,
+    hide_blocked_replies: bool,
+    default_hide_users: bool,
+    override_users: HashSet<u64>,
+}
+
+impl Config {
+    fn from_flags(flags: u32, overrides: &[u64]) -> Self {
+        Self {
+            also_hide_ignored: flags & BLOCKED_HIDE_IGNORED != 0,
+            disable_notifications: flags & BLOCKED_DISABLE_NOTIFICATIONS != 0,
+            allow_automod: flags & BLOCKED_ALLOW_AUTOMOD != 0,
+            hide_blocked_replies: flags & BLOCKED_HIDE_REPLIES != 0,
+            default_hide_users: flags & BLOCKED_DEFAULT_HIDE != 0,
+            override_users: overrides.iter().copied().collect(),
+        }
+    }
+
+    fn merge<'a>(configs: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        let mut iter = configs.peekable();
+        let first = iter.next()?.clone();
+        Some(iter.fold(first, |mut acc, cfg| {
+            acc.also_hide_ignored |= cfg.also_hide_ignored;
+            acc.disable_notifications |= cfg.disable_notifications;
+            acc.allow_automod &= cfg.allow_automod;
+            acc.hide_blocked_replies |= cfg.hide_blocked_replies;
+            acc.default_hide_users |= cfg.default_hide_users;
+            acc.override_users.extend(cfg.override_users.iter().copied());
+            acc
+        }))
+    }
+}
+
+/// Fast-path atomic gate: zero locks when no plugin is filtering.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Monotonic counter incremented whenever the effective config changes, so
+/// open `TimelineSelector` instances force a single rebuild on their next tick.
+static CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
+static OWNERS: Mutex<BTreeMap<u64, Config>> = Mutex::new(BTreeMap::new());
+static SEEN_EPOCHS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+
+struct TimelineCtx {
+    store: *const c_void,
+    armed: bool,
+    filtered: Vec<[usize; 2]>,
+}
+
+thread_local! {
+    static TIMELINE_CTX: RefCell<Option<TimelineCtx>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct Sites {
+    pub(crate) spam_redaction: Site,
+    pub(crate) build_timeline: Site,
+    pub(crate) as_slices: Site,
+    pub(crate) timeline_tick: Site,
+    pub(crate) prepare_row: Site,
+    pub(crate) rel_type: Site,
+    pub(crate) is_ignored: Site,
+    pub(crate) update_read_state: Site,
+    pub(crate) update_last_msg: Site,
+    pub(crate) update_dm_unread: Site,
+    pub(crate) should_notify: Site,
+    pub(crate) should_sound: Site,
+    pub(crate) user_serialize: Site,
+}
+
+fn unique(candidates: impl IntoIterator<Item = usize>, what: &str) -> Site {
+    let mut list: Vec<usize> = candidates.into_iter().collect();
+    list.sort_unstable();
+    list.dedup();
+    match list.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(format!("{what} was not found")),
+        _ => Err(format!("{what} had {} candidates", list.len())),
+    }
+}
+
+fn caller_functions(image: &Image, target: usize) -> Vec<usize> {
+    let mut callers: Vec<usize> = image
+        .call_references(&[target])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    callers
+}
+
+fn fn_size(image: &Image, function: usize) -> Option<usize> {
+    image
+        .function(function)
+        .filter(|&(start, _)| start == function)
+        .map(|(start, end)| end - start)
+}
+
+/// Checks whether `function` contains a memory operand with displacement `disp`.
+fn uses_disp(body: &[Instruction], disp: u64) -> bool {
+    body.iter().any(|ins| {
+        (0..ins.op_count()).any(|i| {
+            ins.op_kind(i) == OpKind::Memory
+                && !ins.is_ip_rel_memory_operand()
+                && ins.memory_displacement64() == disp
+        })
+    })
+}
+
+/// Checks whether `function` has `cmp byte [reg + disp], imm` for a signed displacement.
+fn checks_byte_imm(body: &[Instruction], signed_disp: i64, imm: u64) -> bool {
+    body.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Cmp
+            && ins.op_count() == 2
+            && ins.op0_kind() == OpKind::Memory
+            && ins.memory_size().size() == 1
+            && ins.memory_displacement64() as i64 == signed_disp
+            && matches!(
+                ins.op1_kind(),
+                OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+            )
+            && ins.immediate(1) == imm
+    })
+}
+
+/// Extracts `is_message_blocked` and `is_message_ignored` from `prepare_row`
+/// and cross-checks them against `collapsed_reason_with_spam`.
+fn find_msg_rel_helpers(
+    image: &Image,
+    prepare_row: usize,
+    spam_redaction: usize,
+) -> Result<(usize, usize), String> {
+    let targets = code::call_targets(image, prepare_row).ok_or("prepare_row is unmapped")?;
+    let spam_pos = targets
+        .iter()
+        .position(|&t| t == spam_redaction)
+        .ok_or("prepare_row does not call spam_redaction")?;
+    if spam_pos < 2 || spam_pos + 1 >= targets.len() {
+        return Err("prepare_row spam_redaction call order changed".into());
+    }
+    let blocked = targets[spam_pos - 2];
+    let ignored = targets[spam_pos - 1];
+    let collapsed_with_spam = targets[spam_pos + 1];
+    let cws_targets = code::call_targets(image, collapsed_with_spam)
+        .ok_or("collapsed_reason_with_spam is unmapped")?;
+    let collapsed = *cws_targets
+        .first()
+        .ok_or("collapsed_reason_with_spam has no callees")?;
+    let col_targets = code::call_targets(image, collapsed).ok_or("collapsed_reason is unmapped")?;
+    if col_targets.len() < 2 || col_targets[0] != blocked || col_targets[1] != ignored {
+        return Err("is_message_blocked / is_message_ignored cross-check failed".into());
+    }
+    Ok((blocked, ignored))
+}
+
+/// Extracts the `store.relationships` length offset from `is_message_blocked`
+/// (`cmp qword [rsi + disp32], 0`).
+fn relationships_len_offset(image: &Image, is_msg_blocked: usize) -> Result<u64, String> {
+    let body = code::function(image, is_msg_blocked).ok_or("is_message_blocked is unmapped")?;
+    body.iter()
+        .find_map(|ins| {
+            (ins.mnemonic() == Mnemonic::Cmp
+                && ins.op_count() == 2
+                && ins.op0_kind() == OpKind::Memory
+                && ins.memory_size().size() == 8
+                && matches!(ins.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+                && ins.immediate(1) == 0
+                && (0x1000..0x40000).contains(&ins.memory_displacement64()))
+            .then_some(ins.memory_displacement64())
+        })
+        .ok_or_else(|| "relationships table offset was not found in is_message_blocked".into())
+}
+
+/// Extracts `User.bot`'s offset inside `User` from `User::serialize` / `User::fmt`.
+fn user_bot_offset(image: &Image, user_serialize: usize) -> Result<usize, String> {
+    let (start, end) = image
+        .function(user_serialize)
+        .filter(|&(s, _)| s == user_serialize)
+        .ok_or("User::serialize is missing")?;
+    if code::loads_text(image, user_serialize, USER_SERIALIZE_ANCHOR).is_none() {
+        return Err("User::serialize anchor changed".into());
+    }
+    let field_load = code::loads_text(image, user_serialize, USER_BOT_ANCHOR)
+        .filter(|site| (start..end).contains(site))
+        .ok_or("User::serialize does not serialize bot")?;
+    let body = code::function(image, user_serialize).ok_or("User::serialize is unmapped")?;
+    let load_idx = body
+        .iter()
+        .position(|ins| ins.ip() as usize == field_load)
+        .ok_or("User.bot load instruction was not found")?;
+    let start_idx = load_idx.saturating_sub(6);
+    let offset = body[start_idx..load_idx]
+        .iter()
+        .rev()
+        .find_map(|ins| {
+            (ins.mnemonic() == Mnemonic::Lea
+                && ins.op_count() == 2
+                && ins.op0_kind() == OpKind::Register
+                && ins.op0_register() == Register::R9
+                && ins.op1_kind() == OpKind::Memory
+                && !matches!(
+                    ins.memory_base(),
+                    Register::None | Register::RIP | Register::RSP | Register::RBP
+                ))
+            .then_some(ins.memory_displacement64() as usize)
+        })
+        .ok_or("User.bot field address was not found")?;
+    (0x40..0x200)
+        .contains(&offset)
+        .then_some(offset)
+        .ok_or_else(|| format!("User.bot offset {offset:#x} is implausible"))
+}
+
+/// Extracts `get_message` (`0x7beb3f0`) and validates `Message` reference offsets
+/// from `prepare_row` -> `resolve_thread_starter`.
+fn resolve_get_message(image: &Image, prepare_row: usize) -> Result<usize, String> {
+    let targets = code::call_targets(image, prepare_row).ok_or("prepare_row is unmapped")?;
+    let resolve_starter = targets
+        .into_iter()
+        .take(4)
+        .find(|&t| {
+            fn_size(image, t).is_some_and(|sz| (180..700).contains(&sz))
+                && code::function(image, t).is_some_and(|body| {
+                    checks_byte_imm(&body, OFF_MSG_KIND as i64, u64::from(MSG_TYPE_THREAD_STARTER))
+                        && checks_byte_imm(&body, OFF_MSG_REFERENCE_TYPE as i64, 0)
+                        && uses_disp(&body, OFF_MSG_REFERENCE as u64)
+                        && uses_disp(&body, OFF_MSG_REFERENCED_MSG as u64)
+                })
+        })
+        .ok_or("resolve_thread_starter was not found in prepare_row")?;
+    let starter_targets =
+        code::call_targets(image, resolve_starter).ok_or("resolve_thread_starter is unmapped")?;
+    let get_message = starter_targets
+        .into_iter()
+        .find(|&t| fn_size(image, t).is_some_and(|sz| (200..800).contains(&sz)))
+        .ok_or("MessageStore::get_message was not found in resolve_thread_starter")?;
+    Ok(get_message)
+}
+
+pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
+    let image = anchors.image;
+    let not_loaded: HashSet<usize> = anchors
+        .functions_loading(NOT_LOADED_ANCHOR)
+        .into_iter()
+        .collect();
+
+    let spam_pair = unique(
+        anchors
+            .functions_loading(SPAM_REDACTION_ANCHOR)
+            .into_iter()
+            .filter(|&f| {
+                let callers = caller_functions(image, f);
+                callers.len() == 2 && callers.iter().filter(|c| not_loaded.contains(c)).count() == 1
+            }),
+        "spam redaction check",
+    );
+
+    let (build_timeline, prepare_row) = match &spam_pair {
+        Ok(spam_fn) => {
+            let spam_fn = *spam_fn;
+            let callers = caller_functions(image, spam_fn);
+            let prep = callers
+                .iter()
+                .copied()
+                .find(|c| not_loaded.contains(c))
+                .ok_or_else(|| "prepare_timeline_row was not found".to_owned());
+            let build = callers
+                .iter()
+                .copied()
+                .find(|c| !not_loaded.contains(c))
+                .ok_or_else(|| "build_timeline_items was not found".to_owned());
+            (build, prep)
+        }
+        Err(error) => (Err(error.clone()), Err(error.clone())),
+    };
+
+    let as_slices = match (&spam_pair, &build_timeline) {
+        (Ok(spam_fn), Ok(build_fn)) => (|| {
+            let (spam_fn, build_fn) = (*spam_fn, *build_fn);
+            let targets = code::call_targets(image, build_fn)
+                .ok_or_else(|| "build_timeline_items is unmapped".to_owned())?;
+            let spam_pos = targets
+                .iter()
+                .position(|&t| t == spam_fn)
+                .ok_or_else(|| "build_timeline_items does not call spam_redaction".to_owned())?;
+            let earlier: HashSet<usize> = targets[..spam_pos].iter().copied().collect();
+            targets[spam_pos + 1..]
+                .iter()
+                .copied()
+                .find(|t| earlier.contains(t) && fn_size(image, *t).is_some_and(|sz| sz < 300))
+                .ok_or_else(|| "VecDeque::as_slices was not found in build_timeline_items".to_owned())
+        })(),
+        (Err(e), _) | (_, Err(e)) => Err(e.clone()),
+    };
+
+    let timeline_tick = build_timeline.clone().and_then(|build_fn| {
+        let diff_fn = unique(caller_functions(image, build_fn), "TimelineSelector::diff")?;
+        let mut ticks = Vec::new();
+        for wrapper in caller_functions(image, diff_fn) {
+            for poll in caller_functions(image, wrapper) {
+                if fn_size(image, poll).is_some_and(|sz| (150..500).contains(&sz)) {
+                    for tick in caller_functions(image, poll) {
+                        if fn_size(image, tick).is_some_and(|sz| (120..450).contains(&sz)) {
+                            ticks.push(tick);
+                        }
+                    }
+                }
+            }
+        }
+        unique(ticks, "TimelineSelector::tick")
+    });
+
+    let msg_rel = match (&prepare_row, &spam_pair) {
+        (Ok(prep), Ok(spam_fn)) => find_msg_rel_helpers(image, *prep, *spam_fn),
+        (Err(e), _) | (_, Err(e)) => Err(e.clone()),
+    };
+
+    let (rel_type, is_ignored) = match &msg_rel {
+        Ok((is_msg_blocked, _)) => match relationships_len_offset(image, *is_msg_blocked) {
+            Ok(rel_len_off) => {
+                let mut pairs = Vec::new();
+                for popout in anchors.functions_loading(USER_POPOUT_ANCHOR) {
+                    let Some(targets) = code::call_targets(image, popout) else {
+                        continue;
+                    };
+                    for pair in targets.windows(2) {
+                        let [a, b] = [pair[0], pair[1]];
+                        if a == b {
+                            continue;
+                        }
+                        if fn_size(image, a).is_none_or(|sz| !(180..450).contains(&sz))
+                            || fn_size(image, b).is_none_or(|sz| !(180..450).contains(&sz))
+                        {
+                            continue;
+                        }
+                        let (Some(ba), Some(bb)) = (code::function(image, a), code::function(image, b))
+                        else {
+                            continue;
+                        };
+                        if uses_disp(&ba, rel_len_off)
+                            && uses_disp(&bb, rel_len_off)
+                            && checks_byte_imm(&bb, -6, 0)
+                            && checks_byte_imm(&bb, -5, u64::from(RELATIONSHIP_BLOCKED))
+                        {
+                            pairs.push((a, b));
+                        }
+                    }
+                }
+                pairs.sort_unstable();
+                pairs.dedup();
+                match pairs.as_slice() {
+                    [(a, b)] => (Ok(*a), Ok(*b)),
+                    [] => (
+                        Err("relationship_type helper was not found".into()),
+                        Err("is_user_ignored helper was not found".into()),
+                    ),
+                    _ => (
+                        Err("relationship_type helper had several candidates".into()),
+                        Err("is_user_ignored helper had several candidates".into()),
+                    ),
+                }
+            }
+            Err(e) => (Err(e.clone()), Err(e)),
+        },
+        Err(e) => (Err(e.clone()), Err(e.clone())),
+    };
+
+    let rel_add: HashSet<usize> = anchors
+        .functions_loading(RELATIONSHIP_ADD_ANCHOR)
+        .into_iter()
+        .collect();
+    let receive_msg = unique(
+        anchors
+            .functions_loading(RECEIVE_MESSAGE_ANCHOR)
+            .into_iter()
+            .filter(|&f| !rel_add.contains(&f) && fn_size(image, f).is_some_and(|sz| sz > 10_000)),
+        "receiveMessage handler",
+    );
+
+    let (update_read_state, update_last_msg, update_dm_unread, should_notify) =
+        match (&receive_msg, &msg_rel) {
+            (Ok(rm_fn), Ok((is_msg_blocked, is_msg_ignored))) => {
+                let (rm_fn, is_msg_blocked, is_msg_ignored) =
+                    (*rm_fn, *is_msg_blocked, *is_msg_ignored);
+                let targets = code::call_targets(image, rm_fn).unwrap_or_default();
+                let calls_both = |f: usize| {
+                    code::call_targets(image, f).is_some_and(|ts| {
+                        ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored)
+                    })
+                };
+                // Locate is_mention -> update_last_msg -> update_dm_unread
+                let mut last_cands = Vec::new();
+                let mut dm_cands = Vec::new();
+                let mut read_cands = Vec::new();
+                let mut mention_fns = HashSet::new();
+                for i in 0..targets.len() {
+                    let t = targets[i];
+                    if !calls_both(t) {
+                        continue;
+                    }
+                    // Does `t` call another `calls_both` helper? If so, `t` is `mention_kind`,
+                    // and the very next call is `update_read_state`.
+                    let t_callees = code::call_targets(image, t).unwrap_or_default();
+                    if t_callees.iter().any(|&sub| sub != t && calls_both(sub)) {
+                        if let Some(&next) = targets.get(i + 1) {
+                            read_cands.push(next);
+                        }
+                        mention_fns.insert(t);
+                    } else if let (Some(&n1), Some(&n2)) = (targets.get(i + 1), targets.get(i + 2))
+                        && targets.iter().filter(|&&x| x == n2).count() == 2
+                        && fn_size(image, n1).is_some_and(|sz| (400..1200).contains(&sz))
+                        && fn_size(image, n2).is_some_and(|sz| (400..1200).contains(&sz))
+                    {
+                        last_cands.push(n1);
+                        dm_cands.push(n2);
+                        mention_fns.insert(t);
+                    }
+                }
+                let notify_cands: Vec<usize> = targets
+                    .iter()
+                    .copied()
+                    .filter(|&t| calls_both(t) && !mention_fns.contains(&t))
+                    .collect();
+                (
+                    unique(read_cands, "update_read_state"),
+                    unique(last_cands, "update_last_msg"),
+                    unique(dm_cands, "update_dm_unread"),
+                    unique(notify_cands, "should_desktop_notify"),
+                )
+            }
+            (Err(e), _) | (_, Err(e)) => (
+                Err(e.clone()),
+                Err(e.clone()),
+                Err(e.clone()),
+                Err(e.clone()),
+            ),
+        };
+
+    let should_sound = match &msg_rel {
+        Ok((is_msg_blocked, is_msg_ignored)) => {
+            let (is_msg_blocked, is_msg_ignored) = (*is_msg_blocked, *is_msg_ignored);
+            unique(
+                anchors.functions_loading(SOUND_MESSAGE_ANCHOR),
+                "notification sound dispatcher",
+            )
+            .and_then(|dispatcher| {
+                let targets = code::call_targets(image, dispatcher)
+                    .ok_or_else(|| "notification sound dispatcher is unmapped".to_owned())?;
+                unique(
+                    targets.into_iter().filter(|&t| {
+                        fn_size(image, t).is_some_and(|sz| (120..350).contains(&sz))
+                            && code::call_targets(image, t).is_some_and(|ts| {
+                                ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored)
+                            })
+                            && code::function(image, t).is_some_and(|body| {
+                                checks_byte_imm(
+                                    &body,
+                                    OFF_MSG_KIND as i64,
+                                    u64::from(MSG_TYPE_THREAD_STARTER),
+                                )
+                            })
+                    }),
+                    "should_play_sound",
+                )
+            })
+        }
+        Err(e) => Err(e.clone()),
+    };
+
+    let user_serialize = {
+        let mut matches: Vec<(usize, usize)> = anchors
+            .functions_loading(USER_SERIALIZE_ANCHOR)
+            .into_iter()
+            .filter_map(|f| user_bot_offset(image, f).ok().map(|off| (f, off)))
+            .collect();
+        matches.sort_unstable();
+        matches.dedup();
+        match matches.as_slice() {
+            [] => Err("User::serialize was not found".into()),
+            [(first, expected), rest @ ..] => {
+                if rest.iter().all(|&(_, off)| off == *expected) {
+                    Ok(*first)
+                } else {
+                    Err("User::serialize candidates disagreed on User.bot offset".into())
+                }
+            }
+        }
+    };
+
+    Sites {
+        spam_redaction: spam_pair,
+        build_timeline,
+        as_slices,
+        timeline_tick,
+        prepare_row,
+        rel_type,
+        is_ignored,
+        update_read_state,
+        update_last_msg,
+        update_dm_unread,
+        should_notify,
+        should_sound,
+        user_serialize,
+    }
+}
+
+pub(crate) struct Plan {
+    spam_redaction: usize,
+    build_timeline: usize,
+    as_slices: usize,
+    timeline_tick: usize,
+    relationship_type: usize,
+    is_user_ignored: usize,
+    get_message: usize,
+    update_read_state: usize,
+    update_last_msg: usize,
+    update_dm_unread: usize,
+    should_notify: usize,
+    should_sound: usize,
+    arc_user_bot_offset: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan(
+    image: &Image,
+    spam_redaction: &Site,
+    build_timeline: &Site,
+    as_slices: &Site,
+    timeline_tick: &Site,
+    prepare_row: &Site,
+    rel_type: &Site,
+    is_ignored: &Site,
+    update_read_state: &Site,
+    update_last_msg: &Site,
+    update_dm_unread: &Site,
+    should_notify: &Site,
+    should_sound: &Site,
+    user_serialize: &Site,
+) -> Result<Plan, String> {
+    let spam_redaction = spam_redaction.clone()?;
+    let build_timeline = build_timeline.clone()?;
+    let as_slices = as_slices.clone()?;
+    let timeline_tick = timeline_tick.clone()?;
+    let prepare_row = prepare_row.clone()?;
+    let relationship_type = rel_type.clone()?;
+    let is_user_ignored = is_ignored.clone()?;
+    let update_read_state = update_read_state.clone()?;
+    let update_last_msg = update_last_msg.clone()?;
+    let update_dm_unread = update_dm_unread.clone()?;
+    let should_notify = should_notify.clone()?;
+    let should_sound = should_sound.clone()?;
+    let user_serialize = user_serialize.clone()?;
+
+    // 1. Validate spam_redaction and its callers.
+    if fn_size(image, spam_redaction).is_none()
+        || code::loads_text(image, spam_redaction, SPAM_REDACTION_ANCHOR).is_none()
+    {
+        return Err("spam_redaction changed".into());
+    }
+    let bt_targets =
+        code::call_targets(image, build_timeline).ok_or("build_timeline_items is unmapped")?;
+    let spam_pos = bt_targets
+        .iter()
+        .position(|&t| t == spam_redaction)
+        .ok_or("build_timeline_items no longer calls spam_redaction")?;
+    if !bt_targets[spam_pos + 1..].contains(&as_slices) {
+        return Err("build_timeline_items no longer calls as_slices after spam_redaction".into());
+    }
+    if fn_size(image, as_slices).is_none_or(|sz| sz >= 300) {
+        return Err("VecDeque::as_slices changed".into());
+    }
+
+    // 2. Validate timeline_tick tests `force` in r8b.
+    let tick_body = code::function(image, timeline_tick).ok_or("TimelineSelector::tick missing")?;
+    let tests_r8b = tick_body.iter().take(24).any(|ins| {
+        ins.mnemonic() == Mnemonic::Test
+            && ins.op_count() == 2
+            && ins.op0_kind() == OpKind::Register
+            && ins.op1_kind() == OpKind::Register
+            && ins.op0_register() == Register::R8L
+            && ins.op1_register() == Register::R8L
+    });
+    if !tests_r8b {
+        return Err("TimelineSelector::tick ABI changed".into());
+    }
+
+    // 3. Validate prepare_row, is_message_blocked / is_message_ignored, Message offsets, and get_message.
+    if code::loads_text(image, prepare_row, NOT_LOADED_ANCHOR).is_none() {
+        return Err("prepare_timeline_row changed".into());
+    }
+    let (is_msg_blocked, is_msg_ignored) =
+        find_msg_rel_helpers(image, prepare_row, spam_redaction)?;
+    let blocked_body =
+        code::function(image, is_msg_blocked).ok_or("is_message_blocked is unmapped")?;
+    if !uses_disp(&blocked_body, OFF_MSG_AUTHOR as u64)
+        || !uses_disp(&blocked_body, OFF_MSG_INTERACTION as u64)
+        || !uses_disp(&blocked_body, OFF_MSG_INTERACTION_META as u64)
+        || !uses_disp(&blocked_body, OFF_ARC_USER_ID as u64)
+        || !uses_disp(&blocked_body, OFF_INTERACTION_USER_ID as u64)
+    {
+        return Err("Message author/interaction offsets changed".into());
+    }
+    let rel_len_off = relationships_len_offset(image, is_msg_blocked)?;
+    let get_message = resolve_get_message(image, prepare_row)?;
+
+    // 4. Validate relationship_type and is_user_ignored.
+    let rt_body = code::function(image, relationship_type).ok_or("relationship_type missing")?;
+    let ig_body = code::function(image, is_user_ignored).ok_or("is_user_ignored missing")?;
+    if !uses_disp(&rt_body, rel_len_off)
+        || !uses_disp(&ig_body, rel_len_off)
+        || !checks_byte_imm(&ig_body, -6, 0)
+        || !checks_byte_imm(&ig_body, -5, u64::from(RELATIONSHIP_BLOCKED))
+    {
+        return Err("relationship helpers changed".into());
+    }
+
+    // 5. Validate notification & read-state hooks.
+    for (addr, name) in [
+        (update_read_state, "update_read_state"),
+        (update_last_msg, "update_last_msg"),
+        (update_dm_unread, "update_dm_unread"),
+        (should_notify, "should_desktop_notify"),
+        (should_sound, "should_play_sound"),
+    ] {
+        if fn_size(image, addr).is_none() {
+            return Err(format!("{name} is missing"));
+        }
+    }
+    if !code::call_targets(image, should_notify)
+        .is_some_and(|ts| ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored))
+    {
+        return Err("should_desktop_notify changed".into());
+    }
+    if !code::call_targets(image, should_sound)
+        .is_some_and(|ts| ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored))
+    {
+        return Err("should_play_sound changed".into());
+    }
+
+    // 6. Derive and validate User.bot offset.
+    let bot_offset = user_bot_offset(image, user_serialize)?;
+    let arc_user_bot_offset = ARC_INNER_HEADER + bot_offset;
+
+    Ok(Plan {
+        spam_redaction,
+        build_timeline,
+        as_slices,
+        timeline_tick,
+        relationship_type,
+        is_user_ignored,
+        get_message,
+        update_read_state,
+        update_last_msg,
+        update_dm_unread,
+        should_notify,
+        should_sound,
+        arc_user_bot_offset,
+    })
+}
+
+/// # Safety
+/// Must be called before Phoenix's entry point while no thread runs these functions.
+pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
+    // SAFETY: `plan` validated every function entry, ABI, and field offset.
+    let hooks = unsafe {
+        let build_timeline = protoncord_hook::hook(
+            image,
+            plan.build_timeline,
+            build_timeline_detour as *const () as usize,
+        )?;
+        let spam_redaction = protoncord_hook::hook(
+            image,
+            plan.spam_redaction,
+            spam_redaction_detour as *const () as usize,
+        )?;
+        let as_slices = protoncord_hook::hook(
+            image,
+            plan.as_slices,
+            as_slices_detour as *const () as usize,
+        )?;
+        let timeline_tick = protoncord_hook::hook(
+            image,
+            plan.timeline_tick,
+            timeline_tick_detour as *const () as usize,
+        )?;
+        let update_read_state = protoncord_hook::hook(
+            image,
+            plan.update_read_state,
+            update_read_state_detour as *const () as usize,
+        )?;
+        let update_last_msg = protoncord_hook::hook(
+            image,
+            plan.update_last_msg,
+            update_last_msg_detour as *const () as usize,
+        )?;
+        let update_dm_unread = protoncord_hook::hook(
+            image,
+            plan.update_dm_unread,
+            update_dm_unread_detour as *const () as usize,
+        )?;
+        let should_notify = protoncord_hook::hook(
+            image,
+            plan.should_notify,
+            should_notify_detour as *const () as usize,
+        )?;
+        // `should_play_sound` has 13 movable prologue bytes and clobbers eax
+        // immediately (`xor eax, eax`), so use the 12-byte scratch-RAX jump.
+        let should_sound = protoncord_hook::hook::hook_with_scratch_rax(
+            image,
+            plan.should_sound,
+            should_sound_detour as *const () as usize,
+        )?;
+        Hooks {
+            build_timeline: std::mem::transmute::<usize, BuildTimelineFn>(build_timeline),
+            spam_redaction: std::mem::transmute::<usize, SpamRedactionFn>(spam_redaction),
+            as_slices: std::mem::transmute::<usize, AsSlicesFn>(as_slices),
+            timeline_tick: std::mem::transmute::<usize, TimelineTickFn>(timeline_tick),
+            relationship_type: std::mem::transmute::<usize, RelationshipTypeFn>(
+                plan.relationship_type,
+            ),
+            is_user_ignored: std::mem::transmute::<usize, IsUserIgnoredFn>(plan.is_user_ignored),
+            get_message: std::mem::transmute::<usize, GetMessageFn>(plan.get_message),
+            update_read_state: std::mem::transmute::<usize, UpdateReadStateFn>(update_read_state),
+            update_last_msg: std::mem::transmute::<usize, UpdateLastMsgFn>(update_last_msg),
+            update_dm_unread: std::mem::transmute::<usize, UpdateDmUnreadFn>(update_dm_unread),
+            should_notify: std::mem::transmute::<usize, ShouldNotifyFn>(should_notify),
+            should_sound: std::mem::transmute::<usize, ShouldSoundFn>(should_sound),
+            arc_user_bot_offset: plan.arc_user_bot_offset,
+        }
+    };
+    HOOKS
+        .set(hooks)
+        .map_err(|_| "blocked messages hooks installed twice".to_owned())
+}
+
+/// Replaces `owner`'s blocked-message filter configuration.
+pub(crate) fn configure(owner: u64, flags: u32, override_users: &[u64]) {
+    let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if flags & BLOCKED_ACTIVE == 0 {
+        owners.remove(&owner);
+    } else {
+        owners.insert(owner, Config::from_flags(flags, override_users));
+    }
+    let merged = Config::merge(owners.values());
+    drop(owners);
+
+    let changed = {
+        let mut slot = ACTIVE_CONFIG.write().unwrap_or_else(PoisonError::into_inner);
+        let same = match (slot.as_deref(), merged.as_ref()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            *slot = merged.map(Arc::new);
+            ACTIVE.store(slot.is_some(), Ordering::Release);
+            true
+        } else {
+            false
+        }
+    };
+
+    if changed {
+        CONFIG_EPOCH.fetch_add(1, Ordering::AcqRel);
+        window::refresh();
+    }
+}
+
+pub(crate) fn revoke(owner: u64) {
+    configure(owner, 0, &[]);
+}
+
+fn active_config() -> Option<Arc<Config>> {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    ACTIVE_CONFIG
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+// ---------------------------------------------------------------------------
+// Message inspection and filtering logic
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Suppression {
+    suppressed: bool,
+    hide: bool,
+}
+
+impl Suppression {
+    const NONE: Self = Self {
+        suppressed: false,
+        hide: false,
+    };
+}
+
+/// Returns `true` if a suppressed user's messages should stay visible (collapsed)
+/// rather than be hidden completely.
+fn keep_suppressed_user(cfg: &Config, user_id: u64) -> bool {
+    let overridden = cfg.override_users.contains(&user_id);
+    if cfg.default_hide_users {
+        overridden
+    } else {
+        !overridden
+    }
+}
+
+/// Evaluates a list of user IDs against a relationship oracle `(blocked, ignored)`.
+fn evaluate_users(
+    cfg: &Config,
+    users: &[u64],
+    mut relation: impl FnMut(u64) -> (bool, bool),
+) -> Suppression {
+    let mut suppressed = false;
+    let mut hide = false;
+    for &uid in users {
+        if uid == 0 {
+            continue;
+        }
+        let (blocked, ignored) = relation(uid);
+        if blocked || (ignored && cfg.also_hide_ignored) {
+            suppressed = true;
+            if !keep_suppressed_user(cfg, uid) {
+                hide = true;
+            }
+        }
+    }
+    Suppression { suppressed, hide }
+}
+
+/// Pure decision function matching JS `NoBlockedMessages.shouldKeepMessage`.
+/// Returns `(keep_in_stream, is_suppressed)`.
+fn decide_message(
+    cfg: &Config,
+    kind: u8,
+    direct: Suppression,
+    reply: Suppression,
+) -> (bool, bool) {
+    if kind == MSG_TYPE_AUTOMOD && cfg.allow_automod {
+        return (true, direct.suppressed);
+    }
+    if direct.suppressed {
+        return (!direct.hide, true);
+    }
+    if reply.suppressed {
+        return (!reply.hide, true);
+    }
+    (true, false)
+}
+
+/// Pure decision function matching JS `NoBlockedMessages.disableNotification`.
+fn should_suppress_notification(cfg: &Config, keep: bool, suppressed: bool) -> bool {
+    !keep || (suppressed && cfg.disable_notifications)
+}
+
+unsafe fn read_author_id(msg: *const u8) -> u64 {
+    let arc_user = unsafe { msg.add(OFF_MSG_AUTHOR).cast::<*const u8>().read() };
+    if arc_user.is_null() {
+        return 0;
+    }
+    unsafe { arc_user.add(OFF_ARC_USER_ID).cast::<u64>().read() }
+}
+
+unsafe fn read_author_is_bot(hooks: &Hooks, msg: *const u8) -> bool {
+    let arc_user = unsafe { msg.add(OFF_MSG_AUTHOR).cast::<*const u8>().read() };
+    if arc_user.is_null() {
+        return false;
+    }
+    unsafe { arc_user.add(hooks.arc_user_bot_offset).read() != 0 }
+}
+
+/// Reads the referenced message if this message has a non-forward reference
+/// (`reference_type == 0`), checking embedded `referenced_message` first and
+/// falling back to Phoenix's `MessageStore::get_message`.
+unsafe fn resolve_referenced_message(
+    hooks: &Hooks,
+    store: *const c_void,
+    msg: *const u8,
+) -> Option<*const u8> {
+    let embedded = unsafe { msg.add(OFF_MSG_REFERENCED_MSG).cast::<*const u8>().read() };
+    if !embedded.is_null() {
+        return Some(embedded);
+    }
+    let ref_type = unsafe { msg.add(OFF_MSG_REFERENCE_TYPE).read() };
+    if ref_type != 0 {
+        return None;
+    }
+    let msg_ref = unsafe { msg.add(OFF_MSG_REFERENCE).cast::<*const u8>().read() };
+    if msg_ref.is_null() {
+        return None;
+    }
+    let msg_tag = unsafe { msg_ref.add(OFF_REF_MSG_TAG).cast::<u32>().read() };
+    let chan_tag = unsafe { msg_ref.add(OFF_REF_CHAN_TAG).cast::<u32>().read() };
+    if msg_tag != 1 || chan_tag != 1 {
+        return None;
+    }
+    let message_id = unsafe { msg_ref.add(OFF_REF_MSG_ID).cast::<u64>().read() };
+    let channel_id = unsafe { msg_ref.add(OFF_REF_CHAN_ID).cast::<u64>().read() };
+    let found = unsafe { (hooks.get_message)(store, channel_id, message_id) };
+    (!found.is_null()).then_some(found)
+}
+
+unsafe fn message_suppression(
+    hooks: &Hooks,
+    store: *const c_void,
+    cfg: &Config,
+    msg: *const u8,
+) -> Suppression {
+    let mut users = [0u64; 5];
+    let mut count = 0usize;
+
+    let author_id = unsafe { read_author_id(msg) };
+    if author_id != 0 {
+        users[count] = author_id;
+        count += 1;
+    }
+
+    let interaction = unsafe { msg.add(OFF_MSG_INTERACTION).cast::<*const u8>().read() };
+    if !interaction.is_null() {
+        let uid = unsafe { interaction.add(OFF_INTERACTION_USER_ID).cast::<u64>().read() };
+        if uid != 0 {
+            users[count] = uid;
+            count += 1;
+        }
+    }
+
+    let meta = unsafe { msg.add(OFF_MSG_INTERACTION_META).cast::<*const u8>().read() };
+    if !meta.is_null() && unsafe { meta.cast::<u32>().read() } != 2 {
+        if unsafe { meta.add(OFF_META_USER1_FLAG).read() } != 0 {
+            let uid = unsafe { meta.add(OFF_META_USER1_ID).cast::<u64>().read() };
+            if uid != 0 {
+                users[count] = uid;
+                count += 1;
+            }
+        }
+        if unsafe { meta.add(OFF_META_USER2_FLAG).read() } != 0 {
+            let uid = unsafe { meta.add(OFF_META_USER2_ID).cast::<u64>().read() };
+            if uid != 0 {
+                users[count] = uid;
+                count += 1;
+            }
+        }
+    }
+
+    // Bot prefix-command replies: if a bot replied to a suppressed user's
+    // command message, suppress the bot's response too.
+    if unsafe { read_author_is_bot(hooks, msg) }
+        && let Some(ref_msg) = unsafe { resolve_referenced_message(hooks, store, msg) }
+    {
+        let uid = unsafe { read_author_id(ref_msg) };
+        if uid != 0 {
+            users[count] = uid;
+            count += 1;
+        }
+    }
+
+    evaluate_users(cfg, &users[..count], |uid| {
+        let blocked = unsafe { (hooks.relationship_type)(store, uid) == RELATIONSHIP_BLOCKED };
+        let ignored = !blocked && unsafe { (hooks.is_user_ignored)(store, uid) != 0 };
+        (blocked, ignored)
+    })
+}
+
+/// Evaluates a Phoenix `Message` pointer against `cfg`, handling thread starter
+/// resolution, AutoMod bypass, and replies to blocked/ignored users.
+unsafe fn evaluate_message(
+    hooks: &Hooks,
+    store: *const c_void,
+    cfg: &Config,
+    msg: *const u8,
+) -> (bool, bool) {
+    let raw_kind = unsafe { msg.add(OFF_MSG_KIND).read() };
+    let effective = if raw_kind == MSG_TYPE_THREAD_STARTER {
+        unsafe { resolve_referenced_message(hooks, store, msg) }.unwrap_or(msg)
+    } else {
+        msg
+    };
+    let kind = unsafe { effective.add(OFF_MSG_KIND).read() };
+    let direct = unsafe { message_suppression(hooks, store, cfg, effective) };
+    let reply = if cfg.hide_blocked_replies && raw_kind != MSG_TYPE_THREAD_STARTER {
+        unsafe { resolve_referenced_message(hooks, store, effective) }
+            .map(|target| unsafe { message_suppression(hooks, store, cfg, target) })
+            .unwrap_or(Suppression::NONE)
+    } else {
+        Suppression::NONE
+    };
+    decide_message(cfg, kind, direct, reply)
+}
+
+unsafe fn should_disable_notification(store: *const c_void, msg: *const u8) -> bool {
+    if store.is_null() || msg.is_null() {
+        return false;
+    }
+    let Some(cfg) = active_config() else {
+        return false;
+    };
+    let Some(hooks) = HOOKS.get() else {
+        return false;
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (keep, suppressed) = unsafe { evaluate_message(hooks, store, &cfg, msg) };
+        should_suppress_notification(&cfg, keep, suppressed)
+    }))
+    .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Detours
+
+struct TimelineGuard(Option<TimelineCtx>);
+
+impl Drop for TimelineGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        let _ = TIMELINE_CTX.try_with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+unsafe extern "C" fn build_timeline_detour(
+    out: *mut c_void,
+    state: *const c_void,
+    store: *const c_void,
+    tz: *const c_void,
+    prev_ptr: *const c_void,
+    prev_len: usize,
+    dirty: *const c_void,
+) -> *mut c_void {
+    let original = HOOKS.get().expect("build_timeline original").build_timeline;
+    if !ACTIVE.load(Ordering::Acquire) || store.is_null() {
+        return unsafe { original(out, state, store, tz, prev_ptr, prev_len, dirty) };
+    }
+    let previous = TIMELINE_CTX
+        .try_with(|cell| {
+            cell.borrow_mut().replace(TimelineCtx {
+                store,
+                armed: false,
+                filtered: Vec::new(),
+            })
+        })
+        .ok()
+        .flatten();
+    let _guard = TimelineGuard(previous);
+    unsafe { original(out, state, store, tz, prev_ptr, prev_len, dirty) }
+}
+
+unsafe extern "C" fn spam_redaction_detour(store: *const c_void, channel_id: u64) -> u8 {
+    if ACTIVE.load(Ordering::Acquire) {
+        let _ = TIMELINE_CTX.try_with(|cell| {
+            if let Some(ctx) = cell.borrow_mut().as_mut()
+                && ctx.store == store
+            {
+                ctx.armed = true;
+            }
+        });
+    }
+    let original = HOOKS.get().expect("spam_redaction original").spam_redaction;
+    unsafe { original(store, channel_id) }
+}
+
+unsafe extern "C" fn as_slices_detour(
+    out: *mut MessageSlices,
+    deque: *const c_void,
+) -> *mut MessageSlices {
+    let hooks = HOOKS.get().expect("as_slices original");
+    let ret = unsafe { (hooks.as_slices)(out, deque) };
+    if !ACTIVE.load(Ordering::Acquire) || out.is_null() {
+        return ret;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = TIMELINE_CTX.try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(ctx) = slot.as_mut() else {
+                return;
+            };
+            if !ctx.armed {
+                return;
+            }
+            // Disarm before evaluating so nested `get_message` lookups never re-enter.
+            ctx.armed = false;
+            let Some(cfg) = active_config() else {
+                return;
+            };
+            let slices = unsafe { *out };
+            let first = unsafe { slice_from_ptrs(slices.first_start, slices.first_end) };
+            let second = unsafe { slice_from_ptrs(slices.second_start, slices.second_end) };
+            let total = first.len() + second.len();
+            if total == 0 {
+                return;
+            }
+            ctx.filtered.clear();
+            ctx.filtered.reserve(total);
+            let mut dropped = 0usize;
+            for &entry in first.iter().chain(second.iter()) {
+                let arc_msg = entry[0] as *const u8;
+                let keep = if arc_msg.is_null() {
+                    true
+                } else {
+                    let msg = unsafe { arc_msg.add(ARC_INNER_HEADER) };
+                    unsafe { evaluate_message(hooks, ctx.store, &cfg, msg) }.0
+                };
+                if keep {
+                    ctx.filtered.push(entry);
+                } else {
+                    dropped += 1;
+                }
+            }
+            if dropped == 0 {
+                ctx.filtered.clear();
+                return;
+            }
+            if ctx.filtered.is_empty() {
+                let empty = slices.first_start;
+                unsafe {
+                    (*out) = MessageSlices {
+                        first_start: empty,
+                        first_end: empty,
+                        second_start: empty,
+                        second_end: empty,
+                    };
+                }
+            } else {
+                let start = ctx.filtered.as_ptr();
+                let end = unsafe { start.add(ctx.filtered.len()) };
+                unsafe {
+                    (*out) = MessageSlices {
+                        first_start: start,
+                        first_end: end,
+                        second_start: end,
+                        second_end: end,
+                    };
+                }
+            }
+        });
+    }));
+    ret
+}
+
+unsafe fn slice_from_ptrs<'a>(
+    start: *const [usize; 2],
+    end: *const [usize; 2],
+) -> &'a [[usize; 2]] {
+    if start.is_null() || end.is_null() || end <= start {
+        return &[];
+    }
+    let bytes = (end as usize) - (start as usize);
+    let len = bytes / size_of::<[usize; 2]>();
+    unsafe { std::slice::from_raw_parts(start, len) }
+}
+
+unsafe extern "C" fn timeline_tick_detour(
+    state: *mut c_void,
+    client: *const c_void,
+    mut force: u8,
+) {
+    let epoch = CONFIG_EPOCH.load(Ordering::Acquire);
+    if epoch != 0 && !state.is_null() && force == 0 {
+        let mut seen = SEEN_EPOCHS.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() > 64 {
+            seen.clear();
+        }
+        let key = state as usize;
+        if seen.get(&key).copied() != Some(epoch) {
+            seen.insert(key, epoch);
+            force = 1;
+        }
+    }
+    let original = HOOKS.get().expect("timeline_tick original").timeline_tick;
+    unsafe { original(state, client, force) }
+}
+
+unsafe extern "C" fn update_read_state_detour(
+    store: *mut c_void,
+    msg: *const u8,
+    mention_kind: u8,
+) {
+    if unsafe { should_disable_notification(store, msg) } {
+        return;
+    }
+    let original = HOOKS
+        .get()
+        .expect("update_read_state original")
+        .update_read_state;
+    unsafe { original(store, msg, mention_kind) }
+}
+
+unsafe extern "C" fn update_last_msg_detour(store: *mut c_void, msg: *const u8) {
+    if unsafe { should_disable_notification(store, msg) } {
+        return;
+    }
+    let original = HOOKS
+        .get()
+        .expect("update_last_msg original")
+        .update_last_msg;
+    unsafe { original(store, msg) }
+}
+
+unsafe extern "C" fn update_dm_unread_detour(store: *mut c_void, msg: *const u8) {
+    if unsafe { should_disable_notification(store, msg) } {
+        return;
+    }
+    let original = HOOKS
+        .get()
+        .expect("update_dm_unread original")
+        .update_dm_unread;
+    unsafe { original(store, msg) }
+}
+
+unsafe extern "C" fn should_notify_detour(store: *const c_void, msg: *const u8) -> u8 {
+    if unsafe { should_disable_notification(store, msg) } {
+        return 0;
+    }
+    let original = HOOKS.get().expect("should_notify original").should_notify;
+    unsafe { original(store, msg) }
+}
+
+unsafe extern "C" fn should_sound_detour(
+    store: *const c_void,
+    msg: *const u8,
+    flag: usize,
+    channel_id: u64,
+) -> u8 {
+    if unsafe { should_disable_notification(store, msg) } {
+        return 0;
+    }
+    let original = HOOKS.get().expect("should_sound original").should_sound;
+    unsafe { original(store, msg, flag, channel_id) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_cfg() -> Config {
+        Config::from_flags(
+            BLOCKED_ACTIVE
+                | BLOCKED_HIDE_IGNORED
+                | BLOCKED_ALLOW_AUTOMOD
+                | BLOCKED_DEFAULT_HIDE,
+            &[],
+        )
+    }
+
+    #[test]
+    fn default_hides_blocked_and_ignored_and_allows_normal() {
+        let cfg = default_cfg();
+        let blocked = evaluate_users(&cfg, &[100], |_| (true, false));
+        assert_eq!(decide_message(&cfg, 0, blocked, Suppression::NONE), (false, true));
+        assert!(should_suppress_notification(&cfg, false, true));
+
+        let ignored = evaluate_users(&cfg, &[200], |_| (false, true));
+        assert_eq!(decide_message(&cfg, 0, ignored, Suppression::NONE), (false, true));
+
+        let normal = evaluate_users(&cfg, &[300], |_| (false, false));
+        assert_eq!(decide_message(&cfg, 0, normal, Suppression::NONE), (true, false));
+        assert!(!should_suppress_notification(&cfg, true, false));
+    }
+
+    #[test]
+    fn ignored_users_kept_when_also_hide_ignored_is_off() {
+        let cfg = Config::from_flags(BLOCKED_ACTIVE | BLOCKED_DEFAULT_HIDE, &[]);
+        let ignored = evaluate_users(&cfg, &[200], |_| (false, true));
+        assert_eq!(ignored, Suppression::NONE);
+        assert_eq!(decide_message(&cfg, 0, ignored, Suppression::NONE), (true, false));
+    }
+
+    #[test]
+    fn override_users_invert_default_hide_behavior() {
+        // Default hide ON, user 100 overridden -> collapsed (kept), user 101 hidden.
+        let hide_by_default = Config::from_flags(BLOCKED_ACTIVE | BLOCKED_DEFAULT_HIDE, &[100]);
+        let s100 = evaluate_users(&hide_by_default, &[100], |_| (true, false));
+        let s101 = evaluate_users(&hide_by_default, &[101], |_| (true, false));
+        assert_eq!(decide_message(&hide_by_default, 0, s100, Suppression::NONE), (true, true));
+        assert_eq!(decide_message(&hide_by_default, 0, s101, Suppression::NONE), (false, true));
+        // Collapsed user still gets notifications unless disable_notifications is on.
+        assert!(!should_suppress_notification(&hide_by_default, true, true));
+
+        // Default hide OFF, user 100 overridden -> hidden, user 101 collapsed (kept).
+        let collapse_by_default =
+            Config::from_flags(BLOCKED_ACTIVE | BLOCKED_DISABLE_NOTIFICATIONS, &[100]);
+        let s100 = evaluate_users(&collapse_by_default, &[100], |_| (true, false));
+        let s101 = evaluate_users(&collapse_by_default, &[101], |_| (true, false));
+        assert_eq!(
+            decide_message(&collapse_by_default, 0, s100, Suppression::NONE),
+            (false, true)
+        );
+        assert_eq!(
+            decide_message(&collapse_by_default, 0, s101, Suppression::NONE),
+            (true, true)
+        );
+        // disable_notifications suppresses even collapsed messages.
+        assert!(should_suppress_notification(&collapse_by_default, true, true));
+    }
+
+    #[test]
+    fn automod_bypass_and_replies_to_blocked() {
+        let cfg = Config::from_flags(
+            BLOCKED_ACTIVE
+                | BLOCKED_HIDE_IGNORED
+                | BLOCKED_ALLOW_AUTOMOD
+                | BLOCKED_HIDE_REPLIES
+                | BLOCKED_DEFAULT_HIDE,
+            &[],
+        );
+        let blocked = evaluate_users(&cfg, &[100], |_| (true, false));
+        // AutoMod message (type 24) stays visible when allow_automod is true.
+        assert_eq!(
+            decide_message(&cfg, MSG_TYPE_AUTOMOD, blocked, Suppression::NONE),
+            (true, true)
+        );
+        // Reply from normal user to blocked user is hidden when hide_blocked_replies is true.
+        assert_eq!(
+            decide_message(&cfg, 19, Suppression::NONE, blocked),
+            (false, true)
+        );
+
+        let no_automod = Config::from_flags(
+            BLOCKED_ACTIVE | BLOCKED_DEFAULT_HIDE,
+            &[],
+        );
+        assert_eq!(
+            decide_message(&no_automod, MSG_TYPE_AUTOMOD, blocked, Suppression::NONE),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn bot_interaction_with_overridden_blocked_user_respects_override() {
+        // Bot (999) is not blocked; blocked user (100) is in overrideUsers with default_hide=true.
+        // Only the suppressed user (100) should determine `hide`, so it stays collapsed.
+        let cfg = Config::from_flags(BLOCKED_ACTIVE | BLOCKED_DEFAULT_HIDE, &[100]);
+        let res = evaluate_users(&cfg, &[999, 100], |uid| (uid == 100, false));
+        assert_eq!(res, Suppression { suppressed: true, hide: false });
+        assert_eq!(decide_message(&cfg, 0, res, Suppression::NONE), (true, true));
+    }
+}

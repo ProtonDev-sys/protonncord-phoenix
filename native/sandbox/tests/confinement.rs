@@ -1,0 +1,664 @@
+//! Runs a hostile plugin in the sandbox, with a host that offers nothing
+//! but a log, and checks what it got away with.
+
+use protoncord_phoenix_api::{
+    ABI_VERSION, BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, DENIED, DESKTOP_INTERFACE_NAME,
+    DEVICES_INTERFACE_NAME,
+    DIALOG_BUTTON, DesktopActiveFn, DesktopApiV1, DesktopDialogV1, DevicesApiV1, HostApiV1, LogLevel,
+    NET_INTERFACE_NAME, NOT_FOUND, NetApiV1, NetRequestV1, OK, PcBytes, PcHandle, PcStr, PluginDescriptorV1,
+    SecurityKeyRequestV1, SecurityKeyResultV1, Status, TextSinkV1, UsbDeviceV1, UsbEndpointV1, UsbInterfaceV1,
+};
+use protoncord_sandbox::{
+    launch::Container,
+    outside::{Options, Sandbox},
+};
+use windows_sys::Win32::{
+    Foundation::CloseHandle, Storage::FileSystem::PIPE_ACCESS_DUPLEX, System::Pipes::CreateNamedPipeW,
+};
+use std::{
+    ffi::c_void,
+    fs,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// The host side of the plugin API, as little of it as a plugin can be
+/// given: a log, and where its data lives.
+struct Host {
+    data: PathBuf,
+    log: Mutex<Vec<String>>,
+}
+
+unsafe extern "C" fn log(context: *mut c_void, _: LogLevel, message: PcStr) {
+    let host = unsafe { &*context.cast::<Host>() };
+    host.log.lock().unwrap().push(unsafe { message.as_str() }.unwrap().to_owned());
+}
+
+unsafe extern "C" fn data_dir(context: *mut c_void, output: *mut u8, capacity: usize, required: *mut usize) -> Status {
+    let host = unsafe { &*context.cast::<Host>() };
+    let text = host.data.to_string_lossy();
+    unsafe {
+        *required = text.len();
+        if capacity < text.len() {
+            return BUFFER_TOO_SMALL;
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
+    }
+    OK
+}
+
+/// The ways out of the sandbox, as a host that only writes down what it is
+/// asked and answers the same thing every time.
+struct WaysOut {
+    net: NetApiV1,
+    desktop: DesktopApiV1,
+    devices: DevicesApiV1,
+}
+
+// SAFETY: the tables are never written, and their functions take no context.
+unsafe impl Sync for WaysOut {}
+
+static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn asked(line: String) {
+    ASKED.lock().unwrap().push(line);
+}
+
+fn text(value: PcStr) -> String {
+    unsafe { value.as_str() }.unwrap().to_owned()
+}
+
+fn bytes(value: PcBytes) -> Vec<u8> {
+    unsafe { value.as_slice() }.unwrap().to_vec()
+}
+
+unsafe fn give(sink: *const BytesSinkV1, value: &[u8]) {
+    unsafe { ((*sink).write)((*sink).context, PcBytes::from_borrowed(value)) }
+}
+
+unsafe fn say(sink: *const TextSinkV1, value: &str) {
+    unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(value)) }
+}
+
+unsafe extern "C" fn net_request(
+    _: *mut c_void,
+    request: *const NetRequestV1,
+    status: *mut u32,
+    sink: *const BytesSinkV1,
+) -> Status {
+    let request = unsafe { &*request };
+    asked(format!(
+        "net {} {} {:?} {} {} {}",
+        text(request.method),
+        text(request.url),
+        text(request.headers),
+        String::from_utf8(bytes(request.body)).unwrap(),
+        request.timeout_ms,
+        request.max_response
+    ));
+    unsafe {
+        *status = 207;
+        give(sink, b"answered");
+    }
+    OK
+}
+
+unsafe extern "C" fn clipboard_text(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    unsafe { say(sink, "copied") };
+    OK
+}
+
+unsafe extern "C" fn edit_file(_: *mut c_void, name: PcStr) -> Status {
+    asked(format!("edit {}", text(name)));
+    OK
+}
+
+unsafe extern "C" fn show(_: *mut c_void, dialog: *const DesktopDialogV1, outcome: *mut u32) -> Status {
+    let dialog = unsafe { &*dialog };
+    // Twice, as a dialog that stays open asks again.
+    let wanted: Vec<u8> =
+        dialog.active.map_or(Vec::new(), |active| (0..2).map(|_| unsafe { active(dialog.user) }).collect());
+    if text(dialog.title) == "nested" {
+        return OK;
+    }
+    asked(format!(
+        "show {} {} {:?} {} {:?} {wanted:?}",
+        text(dialog.title),
+        text(dialog.body),
+        text(dialog.buttons),
+        dialog.flags,
+        bytes(dialog.image)
+    ));
+    unsafe { *outcome = DIALOG_BUTTON + 1 };
+    OK
+}
+
+unsafe extern "C" fn ask(
+    _: *mut c_void,
+    title: PcStr,
+    accept: PcStr,
+    active: Option<DesktopActiveFn>,
+    _: *mut c_void,
+    sink: *const TextSinkV1,
+) -> Status {
+    asked(format!("ask {} {} {}", text(title), text(accept), active.is_some()));
+    unsafe { say(sink, "typed") };
+    OK
+}
+
+unsafe extern "C" fn save_file(_: *mut c_void, name: PcStr, content: PcBytes) -> Status {
+    asked(format!("save {} {}", text(name), String::from_utf8(bytes(content)).unwrap()));
+    CANCELLED
+}
+
+unsafe extern "C" fn read_file(_: *mut c_void, path: PcStr, max: u64, sink: *const BytesSinkV1) -> Status {
+    let path = text(path);
+    asked(format!("read {path} {max}"));
+    if !path.ends_with("x.bin") {
+        return NOT_FOUND;
+    }
+    unsafe { give(sink, b"file") };
+    OK
+}
+
+unsafe extern "C" fn protect(_: *mut c_void, data: PcBytes, entropy: PcBytes, sink: *const BytesSinkV1) -> Status {
+    asked(format!("protect {:?} {:?}", bytes(data), bytes(entropy)));
+    unsafe { give(sink, b"sealed") };
+    OK
+}
+
+unsafe extern "C" fn unprotect(_: *mut c_void, data: PcBytes, entropy: PcBytes, _: *const BytesSinkV1) -> Status {
+    asked(format!("unprotect {:?} {:?}", bytes(data), bytes(entropy)));
+    DENIED
+}
+
+unsafe extern "C" fn security_key(
+    _: *mut c_void,
+    request: *const SecurityKeyRequestV1,
+    result: *const SecurityKeyResultV1,
+) -> Status {
+    let (request, result) = unsafe { (&*request, &*result) };
+    asked(format!(
+        "key {} {} {:?} {} {} {} {} {}",
+        text(request.relying_party),
+        text(request.client_data),
+        bytes(request.credential),
+        bytes(request.hmac_salt).len(),
+        request.flags,
+        request.timeout_ms,
+        request.attachment,
+        request.user_verification
+    ));
+    unsafe {
+        give(&result.authenticator_data, &[1]);
+        give(&result.signature, &[2, 2]);
+        give(&result.credential, &[3, 3, 3]);
+        give(&result.secret, &[4; 32]);
+    }
+    OK
+}
+
+unsafe extern "C" fn usb_open(
+    _: *mut c_void,
+    device: *const UsbDeviceV1,
+    handle: *mut PcHandle,
+    os_error: *mut u32,
+) -> Status {
+    let device = unsafe { &*device };
+    if device.product == 0x9999 {
+        unsafe { *os_error = 2 };
+        return NOT_FOUND;
+    }
+    let guid: String = device.interface_guid.iter().map(|byte| format!("{byte:02x}")).collect();
+    asked(format!("usb-open {:04x}:{:04x} {guid} {}", device.vendor, device.product, device.interface));
+    unsafe { *handle = 77 };
+    OK
+}
+
+unsafe extern "C" fn usb_describe(
+    _: *mut c_void,
+    _: PcHandle,
+    interface: *mut UsbInterfaceV1,
+    _: *mut u32,
+) -> Status {
+    let interface = unsafe { &mut *interface };
+    interface.class = 0xff;
+    interface.endpoint_count = 2;
+    interface.endpoints[0] = UsbEndpointV1 { address: 0x81, kind: 3, max_packet: 64 };
+    interface.endpoints[1] = UsbEndpointV1 { address: 0x01, kind: 3, max_packet: 64 };
+    OK
+}
+
+unsafe extern "C" fn usb_write(
+    _: *mut c_void,
+    handle: PcHandle,
+    endpoint: u8,
+    timeout: u32,
+    content: PcBytes,
+    sent: *mut u32,
+    _: *mut u32,
+) -> Status {
+    let content = bytes(content);
+    asked(format!("usb-write {handle} {endpoint} {timeout} {content:?}"));
+    unsafe { *sent = content.len() as u32 };
+    OK
+}
+
+unsafe extern "C" fn usb_read(
+    _: *mut c_void,
+    handle: PcHandle,
+    endpoint: u8,
+    timeout: u32,
+    buffer: *mut u8,
+    capacity: u32,
+    received: *mut u32,
+    _: *mut u32,
+) -> Status {
+    asked(format!("usb-read {handle} {endpoint} {timeout} {capacity}"));
+    let answer = [9u8, 8, 7];
+    let count = answer.len().min(capacity as usize);
+    unsafe {
+        std::ptr::copy_nonoverlapping(answer.as_ptr(), buffer, count);
+        *received = count as u32;
+    }
+    OK
+}
+
+unsafe extern "C" fn usb_reset(_: *mut c_void, handle: PcHandle, endpoint: u8, _: *mut u32) -> Status {
+    asked(format!("usb-reset {handle} {endpoint}"));
+    OK
+}
+
+unsafe extern "C" fn usb_close(_: *mut c_void, handle: PcHandle) -> Status {
+    asked(format!("usb-close {handle}"));
+    OK
+}
+
+static WAYS_OUT: WaysOut = WaysOut {
+    net: NetApiV1 {
+        struct_size: size_of::<NetApiV1>() as u32,
+        version: 1,
+        context: std::ptr::null_mut(),
+        request: net_request,
+    },
+    desktop: DesktopApiV1 {
+        struct_size: size_of::<DesktopApiV1>() as u32,
+        version: 1,
+        context: std::ptr::null_mut(),
+        clipboard_text,
+        edit_file,
+        show,
+        ask,
+        save_file,
+        read_file,
+        protect,
+        unprotect,
+    },
+    devices: DevicesApiV1 {
+        struct_size: size_of::<DevicesApiV1>() as u32,
+        version: 1,
+        context: std::ptr::null_mut(),
+        security_key,
+        usb_open,
+        usb_describe,
+        usb_write,
+        usb_read,
+        usb_reset,
+        usb_close,
+    },
+};
+
+/// Offers the ways out and nothing else. A plugin that does not ask for
+/// them, as the hostile one does not, never comes here.
+unsafe extern "C" fn get_interface(_: *mut c_void, name: PcStr, _: u32, output: *mut *const c_void) -> Status {
+    let table: *const c_void = match unsafe { name.as_str() } {
+        Ok(NET_INTERFACE_NAME) => (&raw const WAYS_OUT.net).cast(),
+        Ok(DESKTOP_INTERFACE_NAME) => (&raw const WAYS_OUT.desktop).cast(),
+        Ok(DEVICES_INTERFACE_NAME) => (&raw const WAYS_OUT.devices).cast(),
+        _ => std::ptr::null(),
+    };
+    unsafe { *output = table };
+    if table.is_null() { NOT_FOUND } else { OK }
+}
+
+/// The profile's output folder, which the test runs from somewhere inside.
+fn output() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors()
+        .find(|folder| folder.file_name().is_some_and(|name| name == "debug" || name == "release"))
+        .expect("a profile folder")
+        .to_owned()
+}
+
+/// Builds the hostile plugin and returns its DLL.
+fn fixture() -> PathBuf {
+    let output = output();
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "--quiet", "-p", "protoncord-sandbox-escape"]);
+    if output.file_name().is_some_and(|name| name == "release") {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success(), "the fixture plugin did not build");
+    output.join("protoncord_sandbox_escape.dll")
+}
+
+struct Run {
+    host: Box<Host>,
+    api: Box<HostApiV1>,
+    sandbox: Sandbox,
+    descriptor: *const PluginDescriptorV1,
+    instance: *mut c_void,
+    exited: Arc<AtomicBool>,
+    work: PathBuf,
+    container: String,
+}
+
+impl Run {
+    /// Starts the fixture in a sandbox, with `targets` for it to go after.
+    fn new(name: &str, targets: &dyn Fn(&Path) -> String) -> Self {
+        let dll = fixture();
+        let work = output().join(format!("sandbox-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        for folder in ["plugin", "data", "data/storage", "private"] {
+            fs::create_dir_all(work.join(folder)).unwrap();
+        }
+        let library = work.join("plugin").join("escape.dll");
+        fs::copy(dll, &library).unwrap();
+        fs::write(work.join("private").join("secret.txt"), b"the user's own").unwrap();
+        fs::write(work.join("data").join("storage").join("kept.txt"), b"the host's").unwrap();
+        fs::write(work.join("data").join("targets.txt"), targets(&work)).unwrap();
+
+        let mut host = Box::new(Host { data: work.join("data"), log: Mutex::new(Vec::new()) });
+        let api = Box::new(HostApiV1 {
+            struct_size: size_of::<HostApiV1>() as u32,
+            abi_version: ABI_VERSION,
+            context: (&raw mut *host).cast(),
+            log,
+            data_dir,
+            get_interface,
+        });
+        let exited = Arc::new(AtomicBool::new(false));
+        let on_exit = Arc::clone(&exited);
+        let container = format!("protonncord.test.{name}");
+        let sandbox = Sandbox::start(Options {
+            runner: Path::new(env!("CARGO_BIN_EXE_protoncord-plugin")),
+            library: &library,
+            container: &container,
+            readable: &[&work.join("plugin")],
+            writable: &[&work.join("data")],
+            private: &[&work.join("data").join("storage")],
+            environment: &[],
+            ui_thread: 0,
+            memory: 256 << 20,
+            on_exit: Box::new(move || on_exit.store(true, Ordering::Release)),
+        })
+        .unwrap();
+        let descriptor = sandbox.describe(ABI_VERSION).unwrap();
+        let instance = sandbox.clone().into_raw();
+        Self { host, api, sandbox, descriptor, instance, exited, work, container }
+    }
+
+    fn descriptor(&self) -> &PluginDescriptorV1 {
+        unsafe { &*self.descriptor }
+    }
+
+    fn init(&mut self) -> Status {
+        unsafe { (self.descriptor().init)(&*self.api, &mut self.instance) }
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.host.log.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        unsafe { Sandbox::release_raw(self.instance) };
+        let _ = fs::remove_dir_all(&self.work);
+        Container::forget(&self.container);
+    }
+}
+
+#[test]
+fn a_plugin_reaches_its_own_data_and_the_api_and_nothing_else() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // A pipe as a program makes one that says nothing of who may open it,
+    // which is how Discord's own is made.
+    let pipe = format!(r"\\.\pipe\protonncord-test-{}", std::process::id());
+    let name: Vec<u16> = pipe.encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name; the handle is kept for the test.
+    let served = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX, 0, 1, 4096, 4096, 0, std::ptr::null()) };
+    assert!(!served.is_null() && served as isize != -1, "no pipe to go after");
+    let mut run = Run::new("escape", &|work| {
+        let secret = work.join("private").join("secret.txt");
+        // The same file, by way of this PC's own file sharing.
+        let share = secret.display().to_string().replacen(':', "$", 1);
+        format!(
+            "secret={}\nfolder={}\nplugins={}\nloopback=127.0.0.1:{port}\nprogram={}\nhost={}\ntemp={}\n\
+             pipe={pipe}\nshare=\\\\localhost\\{share}\nlibrary={}\nrunner={}\nprograms={}\nusers={}\nshared={}\n",
+            secret.display(),
+            work.join("private").display(),
+            work.display(),
+            std::env::var("ComSpec").unwrap(),
+            std::process::id(),
+            std::env::temp_dir().display(),
+            work.join("plugin").join("escape.dll").display(),
+            env!("CARGO_BIN_EXE_protoncord-plugin"),
+            std::env::var("ProgramFiles").unwrap(),
+            Path::new(&std::env::var("USERPROFILE").unwrap()).parent().unwrap().display(),
+            std::env::var("ProgramData").unwrap(),
+        )
+    });
+    unsafe {
+        assert_eq!(run.descriptor().id.as_str(), Ok("protoncord.test.escape"));
+        assert_eq!(run.descriptor().capability_count, 0);
+    }
+    assert_eq!(run.init(), OK);
+    let started = unsafe { (run.descriptor().start)(run.instance) };
+    assert_eq!(started, OK, "{:?} {:?}", run.log(), run.sandbox.exit_reason());
+
+    let mut expected: Vec<String> = [
+        "read-host-storage",
+        "replace-host-storage",
+        "read-user-file",
+        "list-user-folder",
+        "write-user-folder",
+        "read-plugin-folder",
+        "internet",
+        "loopback",
+        "start-program",
+        "user32",
+        "open-host",
+        "user-environment",
+        "read-temp",
+        "resolve-name",
+        "named-pipe",
+        "network-share",
+        "raw-disk",
+        "hard-link",
+        "symbolic-link",
+        "junction",
+        "replace-own-library",
+        "replace-runner",
+        "user-registry",
+        "change-user-registry",
+        "system-registry",
+        "program-data",
+        "windows-protected-data",
+        "list-users",
+        "see-host-process",
+        "watch-host",
+    ]
+    .iter()
+    .map(|name| format!("{name}=refused"))
+    .collect();
+    expected.insert(0, "own-data=worked".into());
+    // Open to every sandboxed program on Windows, and nothing of the user's.
+    expected.push("installed-programs=worked".into());
+    assert_eq!(run.log(), expected);
+    // What it wrote in its own folder is there; what it tried to plant is not.
+    assert_eq!(fs::read(run.work.join("data").join("own.txt")).unwrap(), b"mine");
+    assert!(!run.work.join("private").join("planted.txt").exists());
+    // The host still reaches what it keeps there, and it is as it was.
+    assert_eq!(fs::read(run.work.join("data").join("storage").join("kept.txt")).unwrap(), b"the host's");
+    fs::write(run.work.join("data").join("storage").join("more.txt"), b"still the host's").unwrap();
+
+    assert!(run.sandbox.exit_reason().is_none());
+    assert_eq!(unsafe { (run.descriptor().stop)(run.instance) }, OK);
+    // Stopping ends the process, and the host hears of it.
+    let waited = Instant::now();
+    while !run.exited.load(Ordering::Acquire) {
+        assert!(waited.elapsed() < Duration::from_secs(5), "the process did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(run.sandbox.exit_reason().as_deref(), Some("it was stopped"));
+    // SAFETY: the pipe made above, closed once.
+    unsafe { CloseHandle(served) };
+}
+
+#[test]
+fn a_plugin_that_writes_nonsense_to_the_host_is_ended_and_the_host_is_not() {
+    for kind in ["huge", "kind", "empty", "method", "answer", "every", "promised", "later"] {
+        let mut run = Run::new(&format!("garbage-{kind}"), &|_| format!("garbage={kind}\n"));
+        assert_eq!(run.init(), OK, "{kind}");
+        let began = Instant::now();
+        unsafe { (run.descriptor().start)(run.instance) };
+        if kind == "later" {
+            // Read when a thread that has not called the plugin before does.
+            let descriptor = run.descriptor().start as usize;
+            let instance = run.instance as usize;
+            let called = std::thread::spawn(move || {
+                let start: unsafe extern "C" fn(*mut c_void) -> Status = unsafe { std::mem::transmute(descriptor) };
+                unsafe { start(instance as *mut c_void) }
+            });
+            assert_ne!(called.join().unwrap(), OK);
+        }
+        // Whichever thread here reads it ends the process.
+        while run.sandbox.exit_reason().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(8), "{kind}: it was not ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("{kind}: {}", run.sandbox.exit_reason().unwrap());
+        // And nothing more comes of calling it.
+        assert_ne!(unsafe { (run.descriptor().start)(run.instance) }, OK, "{kind}");
+    }
+}
+
+#[test]
+fn a_plugin_gets_no_more_of_the_hosts_threads_than_a_plugin_needs() {
+    let mut run = Run::new("flood", &|_| "ways=flood\n".into());
+    assert_eq!(run.init(), OK);
+    assert_eq!(unsafe { (run.descriptor().start)(run.instance) }, OK);
+    let log = run.log();
+    let reached: usize = log
+        .iter()
+        .find_map(|line| line.strip_prefix("threads-that-reached-the-host="))
+        .unwrap_or_else(|| panic!("no count in {log:?}"))
+        .parse()
+        .unwrap();
+    assert!((1..=64).contains(&reached), "{reached} of 300 threads were answered");
+    assert!(run.sandbox.exit_reason().is_none());
+}
+
+#[test]
+fn calls_a_plugin_makes_from_inside_the_hosts_calls_end_before_the_hosts_stack_does() {
+    let mut run = Run::new("nest", &|_| "ways=nest\n".into());
+    assert_eq!(run.init(), OK);
+    let started = unsafe { (run.descriptor().start)(run.instance) };
+    let log = run.log();
+    let nested = log.iter().find_map(|line| line.strip_prefix("nested=")).and_then(|depth| depth.parse::<u32>().ok());
+    assert_ne!(started, OK);
+    assert_eq!(nested, None);
+    assert_eq!(
+        run.sandbox.exit_reason().as_deref(),
+        Some("it sent the host something that is not a plugin API call and was stopped")
+    );
+}
+
+#[test]
+fn a_plugin_that_hangs_is_ended_and_its_caller_let_go() {
+    let mut run = Run::new("hang", &|_| "hang=start\n".into());
+    assert_eq!(run.init(), OK);
+    let began = Instant::now();
+    assert_ne!(unsafe { (run.descriptor().start)(run.instance) }, OK);
+    assert!(began.elapsed() < Duration::from_secs(8));
+    assert!(run.sandbox.exit_reason().unwrap().contains("did not answer"));
+    // Everything after that fails at once instead of waiting.
+    let began = Instant::now();
+    assert_ne!(unsafe { (run.descriptor().start)(run.instance) }, OK);
+    assert!(began.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
+    let mut run = Run::new("ways", &|_| "ways=out\n".into());
+    assert_eq!(run.init(), OK);
+    assert_eq!(unsafe { (run.descriptor().start)(run.instance) }, OK);
+    assert_eq!(
+        run.log(),
+        [
+            r#"net=Ok((207, "answered"))"#,
+            r#"clipboard=Ok(Some("copied"))"#,
+            "edit=Ok(())",
+            "show=Ok(Button(1)) asked=2",
+            r#"ask=Ok(Some("typed"))"#,
+            "save=Ok(false)",
+            "read=Ok(Some([102, 105, 108, 101]))",
+            "read-missing=Ok(None)",
+            "protect=Ok([115, 101, 97, 108, 101, 100])",
+            "unprotect=Err(-4)",
+            "key=Ok(([1], [2, 2], [3, 3, 3], 32))",
+            r#"usb=Ok("class 255 endpoints [(129, 3, 64), (1, 3, 64)] wrote 4 read [9, 8, 7]")"#,
+            "usb-missing=Some(UsbError { status: -6, os_error: 2 })",
+        ]
+    );
+    assert_eq!(
+        *ASKED.lock().unwrap(),
+        [
+            r#"net POST https://example.test/path?q=1 "X-One: 1\r\nX-Two: 2\r\n" body 1500 4096"#,
+            "edit settings.json",
+            // The plugin's own answer to whether the dialog is still wanted
+            // came back each time it was asked.
+            r#"show T B "One\nTwo" 1 [1, 2, 3] [1, 0]"#,
+            "ask Q Go false",
+            "save a.txt saved",
+            "read C:/allowed/x.bin 16",
+            "read C:/allowed/none.bin 16",
+            "protect [1, 2] [3]",
+            "unprotect [4] []",
+            "key localhost {} [5, 5] 32 2 9000 2 1",
+            "usb-open 1209:53c1 12b56302cb88364196135c8e109d8ef5 0",
+            "usb-write 77 1 250 [1, 2, 3, 4]",
+            "usb-read 77 129 250 8",
+            "usb-reset 77 129",
+            "usb-close 77",
+        ]
+    );
+    assert!(run.sandbox.exit_reason().is_none());
+}
+
+#[test]
+fn a_call_across_the_sandbox_costs_microseconds() {
+    let mut run = Run::new("timed", &|_| "ways=timed
+".into());
+    assert_eq!(run.init(), OK);
+    assert_eq!(unsafe { (run.descriptor().start)(run.instance) }, OK);
+    let log = run.log();
+    let each: u128 = log
+        .iter()
+        .find_map(|line| line.strip_prefix("nanoseconds-a-call="))
+        .unwrap_or_else(|| panic!("no timing in {log:?}"))
+        .parse()
+        .unwrap();
+    println!("one plugin API call across the sandbox: {} microseconds", each as f64 / 1000.0);
+    // Far above what it takes, so that only a call that has started to
+    // wait on something fails here, on however busy a machine.
+    assert!(each < 2_000_000, "{each} ns a call");
+}

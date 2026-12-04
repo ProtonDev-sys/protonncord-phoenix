@@ -1,0 +1,434 @@
+//! Where each expensive search found its anchor in a Phoenix build.
+//!
+//! Finding the anchors scans hundreds of megabytes of code. Every later
+//! step decodes single functions from these sites and re-validates what it
+//! relies on, so the sites are cached per build: a launch with a valid cache
+//! does no scanning. A stale or damaged cache only fails that validation,
+//! which falls back to a fresh search.
+
+use crate::{
+    blocked_messages, composer, editing, gate, palette, projection, quests, reveal, send, settings,
+    spotify, translation, window,
+};
+use protoncord_hook::Image;
+use std::{fmt::Write as _, fs, path::Path};
+
+/// A search result: the address, or why it was not found.
+pub(crate) type Site = Result<usize, String>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Sites {
+    pub(crate) gate: Site,
+    pub(crate) label: Site,
+    pub(crate) visibility: Site,
+    pub(crate) section: Site,
+    pub(crate) upload_row: Site,
+    pub(crate) upload_id: Site,
+    pub(crate) switch_section: Site,
+    pub(crate) switch_id: Site,
+    pub(crate) style_debug: Site,
+    pub(crate) sidebar_call: Site,
+    pub(crate) refresh_check: Site,
+    pub(crate) send_body: Site,
+    pub(crate) send_rest: Site,
+    pub(crate) send_executor: Site,
+    pub(crate) send_serializer: Site,
+    pub(crate) theme_init: Site,
+    pub(crate) theme_sync: Site,
+    pub(crate) theme_update_sat: Site,
+    pub(crate) composer_render: Site,
+    pub(crate) composer_when_apps: Site,
+    pub(crate) composer_apps_closure: Site,
+    pub(crate) composer_sticker_closure: Site,
+    pub(crate) composer_send_closure: Site,
+    pub(crate) composer_reply_mention: Site,
+    pub(crate) markdown_parse: Site,
+    pub(crate) markdown_old: Site,
+    pub(crate) quest_bar: Site,
+    pub(crate) bounty_bar: Site,
+    pub(crate) quest_home: Site,
+    pub(crate) translation_menu: Site,
+    pub(crate) translation_content: Site,
+    pub(crate) translation_row: Site,
+    pub(crate) message_parse: Site,
+    pub(crate) message_drop: Site,
+    pub(crate) message_clone: Site,
+    pub(crate) arc_message_new: Site,
+    pub(crate) arc_prepared_new: Site,
+    pub(crate) viewer_content: Site,
+    pub(crate) edit_text: Site,
+    pub(crate) spotify_pause: Site,
+    pub(crate) spotify_premium: Site,
+    pub(crate) blocked_spam_redaction: Site,
+    pub(crate) blocked_build_timeline: Site,
+    pub(crate) blocked_as_slices: Site,
+    pub(crate) blocked_timeline_tick: Site,
+    pub(crate) blocked_prepare_row: Site,
+    pub(crate) blocked_rel_type: Site,
+    pub(crate) blocked_is_ignored: Site,
+    pub(crate) blocked_update_read_state: Site,
+    pub(crate) blocked_update_last_msg: Site,
+    pub(crate) blocked_update_dm_unread: Site,
+    pub(crate) blocked_should_notify: Site,
+    pub(crate) blocked_should_sound: Site,
+    pub(crate) blocked_user_serialize: Site,
+}
+
+const FORMAT: &str = "protoncord-sites 15";
+const NAMES: [&str; 54] = [
+    "gate",
+    "label",
+    "visibility",
+    "section",
+    "upload_row",
+    "upload_id",
+    "switch_section",
+    "switch_id",
+    "style_debug",
+    "sidebar_call",
+    "refresh_check",
+    "send_body",
+    "send_rest",
+    "send_executor",
+    "send_serializer",
+    "theme_init",
+    "theme_sync",
+    "theme_update_sat",
+    "composer_render",
+    "composer_when_apps",
+    "composer_apps_closure",
+    "composer_sticker_closure",
+    "composer_send_closure",
+    "composer_reply_mention",
+    "markdown_parse",
+    "markdown_old",
+    "quest_bar",
+    "bounty_bar",
+    "quest_home",
+    "translation_menu",
+    "translation_content",
+    "translation_row",
+    "message_parse",
+    "message_drop",
+    "message_clone",
+    "arc_message_new",
+    "arc_prepared_new",
+    "viewer_content",
+    "edit_text",
+    "spotify_pause",
+    "spotify_premium",
+    "blocked_spam_redaction",
+    "blocked_build_timeline",
+    "blocked_as_slices",
+    "blocked_timeline_tick",
+    "blocked_prepare_row",
+    "blocked_rel_type",
+    "blocked_is_ignored",
+    "blocked_update_read_state",
+    "blocked_update_last_msg",
+    "blocked_update_dm_unread",
+    "blocked_should_notify",
+    "blocked_should_sound",
+    "blocked_user_serialize",
+];
+
+fn selected_site<T>(group: Option<&T>, field: impl FnOnce(&T) -> &Site) -> Site {
+    group
+        .map(field)
+        .cloned()
+        .unwrap_or_else(|| Err("not selected at startup".into()))
+}
+
+impl Sites {
+    /// Searches the whole image.
+    pub(crate) fn find(image: &Image, ui: crate::startup::UiFeatures) -> Self {
+        // The locators ask for the callers of more than a dozen functions.
+        let _calls = image.index_calls();
+        let anchors = settings::Anchors::new(image, ui);
+        let upload = settings::find_upload_row(&anchors);
+        let switch = settings::find_switch_row(&anchors);
+        let theme = ui.theme.then(|| palette::find_sites(&anchors));
+        let comp = ui.messaging.then(|| composer::find_sites(&anchors));
+        let markdown = ui.messaging.then(|| reveal::find_markdown(&anchors));
+        let translation = ui.translation.then(|| translation::find(&anchors));
+        let row_site = if let Some(ref tr) = translation {
+            tr.row.clone()
+        } else if ui.messaging {
+            projection::find_row(&anchors)
+        } else {
+            Err("not selected at startup".into())
+        };
+        let proj = ui
+            .messaging
+            .then(|| projection::find(&anchors, row_site.clone()));
+        let spotify = spotify::find(&anchors);
+        let blocked = blocked_messages::find(&anchors);
+        let send_rest = send::find_rest(&anchors);
+        let send_executor = send::find_executor(image, &send_rest);
+        Self {
+            gate: gate::find(image),
+            label: settings::find_label(&anchors),
+            visibility: settings::find_visibility(image),
+            section: settings::find_section(&anchors),
+            upload_row: upload.as_ref().map(|&(row, _)| row).map_err(Clone::clone),
+            upload_id: upload.map(|(_, id)| id),
+            switch_section: switch
+                .as_ref()
+                .map(|&(section, _)| section)
+                .map_err(Clone::clone),
+            switch_id: switch.map(|(_, id)| id),
+            style_debug: settings::find_style_debug(&anchors),
+            sidebar_call: settings::find_sidebar_call(image),
+            refresh_check: window::find_refresh_check(image),
+            send_body: send::find_body(&anchors),
+            send_serializer: send::find_serializer(&anchors, &send_executor),
+            send_rest,
+            send_executor,
+            theme_init: selected_site(theme.as_ref(), |sites| &sites.init),
+            theme_sync: selected_site(theme.as_ref(), |sites| &sites.sync),
+            theme_update_sat: selected_site(theme.as_ref(), |sites| &sites.update_sat),
+            composer_render: selected_site(comp.as_ref(), |sites| &sites.render),
+            composer_when_apps: selected_site(comp.as_ref(), |sites| &sites.when_apps),
+            composer_apps_closure: selected_site(comp.as_ref(), |sites| &sites.apps_closure),
+            composer_sticker_closure: selected_site(comp.as_ref(), |sites| &sites.sticker_closure),
+            composer_send_closure: selected_site(comp.as_ref(), |sites| &sites.send_closure),
+            composer_reply_mention: selected_site(comp.as_ref(), |sites| &sites.reply_mention),
+            markdown_parse: selected_site(markdown.as_ref(), |sites| &sites.0),
+            markdown_old: selected_site(markdown.as_ref(), |sites| &sites.1),
+            quest_bar: quests::find(&anchors, quests::ANCHOR),
+            bounty_bar: quests::find(&anchors, quests::BOUNTY_ANCHOR),
+            quest_home: quests::find_home(&anchors),
+            translation_menu: selected_site(translation.as_ref(), |sites| &sites.menu),
+            translation_content: selected_site(translation.as_ref(), |sites| &sites.content),
+            translation_row: row_site,
+            message_parse: selected_site(proj.as_ref(), |sites| &sites.parse_message),
+            message_drop: selected_site(proj.as_ref(), |sites| &sites.drop_message),
+            message_clone: selected_site(proj.as_ref(), |sites| &sites.clone_message),
+            arc_message_new: selected_site(proj.as_ref(), |sites| &sites.arc_message_new),
+            arc_prepared_new: selected_site(proj.as_ref(), |sites| &sites.arc_prepared_new),
+            viewer_content: if ui.messaging {
+                projection::find_viewer(&anchors)
+            } else {
+                Err("not selected at startup".into())
+            },
+            edit_text: if ui.messaging {
+                editing::find(image)
+            } else {
+                Err("not selected at startup".into())
+            },
+            spotify_pause: spotify.auto_pause,
+            spotify_premium: spotify.premium,
+            blocked_spam_redaction: blocked.spam_redaction,
+            blocked_build_timeline: blocked.build_timeline,
+            blocked_as_slices: blocked.as_slices,
+            blocked_timeline_tick: blocked.timeline_tick,
+            blocked_prepare_row: blocked.prepare_row,
+            blocked_rel_type: blocked.rel_type,
+            blocked_is_ignored: blocked.is_ignored,
+            blocked_update_read_state: blocked.update_read_state,
+            blocked_update_last_msg: blocked.update_last_msg,
+            blocked_update_dm_unread: blocked.update_dm_unread,
+            blocked_should_notify: blocked.should_notify,
+            blocked_should_sound: blocked.should_sound,
+            blocked_user_serialize: blocked.user_serialize,
+        }
+    }
+
+    fn fields(&self) -> [&Site; NAMES.len()] {
+        [
+            &self.gate,
+            &self.label,
+            &self.visibility,
+            &self.section,
+            &self.upload_row,
+            &self.upload_id,
+            &self.switch_section,
+            &self.switch_id,
+            &self.style_debug,
+            &self.sidebar_call,
+            &self.refresh_check,
+            &self.send_body,
+            &self.send_rest,
+            &self.send_executor,
+            &self.send_serializer,
+            &self.theme_init,
+            &self.theme_sync,
+            &self.theme_update_sat,
+            &self.composer_render,
+            &self.composer_when_apps,
+            &self.composer_apps_closure,
+            &self.composer_sticker_closure,
+            &self.composer_send_closure,
+            &self.composer_reply_mention,
+            &self.markdown_parse,
+            &self.markdown_old,
+            &self.quest_bar,
+            &self.bounty_bar,
+            &self.quest_home,
+            &self.translation_menu,
+            &self.translation_content,
+            &self.translation_row,
+            &self.message_parse,
+            &self.message_drop,
+            &self.message_clone,
+            &self.arc_message_new,
+            &self.arc_prepared_new,
+            &self.viewer_content,
+            &self.edit_text,
+            &self.spotify_pause,
+            &self.spotify_premium,
+            &self.blocked_spam_redaction,
+            &self.blocked_build_timeline,
+            &self.blocked_as_slices,
+            &self.blocked_timeline_tick,
+            &self.blocked_prepare_row,
+            &self.blocked_rel_type,
+            &self.blocked_is_ignored,
+            &self.blocked_update_read_state,
+            &self.blocked_update_last_msg,
+            &self.blocked_update_dm_unread,
+            &self.blocked_should_notify,
+            &self.blocked_should_sound,
+            &self.blocked_user_serialize,
+        ]
+    }
+
+    fn from_fields(mut fields: impl Iterator<Item = Site>) -> Option<Self> {
+        let mut next = || fields.next();
+        Some(Self {
+            gate: next()?,
+            label: next()?,
+            visibility: next()?,
+            section: next()?,
+            upload_row: next()?,
+            upload_id: next()?,
+            switch_section: next()?,
+            switch_id: next()?,
+            style_debug: next()?,
+            sidebar_call: next()?,
+            refresh_check: next()?,
+            send_body: next()?,
+            send_rest: next()?,
+            send_executor: next()?,
+            send_serializer: next()?,
+            theme_init: next()?,
+            theme_sync: next()?,
+            theme_update_sat: next()?,
+            composer_render: next()?,
+            composer_when_apps: next()?,
+            composer_apps_closure: next()?,
+            composer_sticker_closure: next()?,
+            composer_send_closure: next()?,
+            composer_reply_mention: next()?,
+            markdown_parse: next()?,
+            markdown_old: next()?,
+            quest_bar: next()?,
+            bounty_bar: next()?,
+            quest_home: next()?,
+            translation_menu: next()?,
+            translation_content: next()?,
+            translation_row: next()?,
+            message_parse: next()?,
+            message_drop: next()?,
+            message_clone: next()?,
+            arc_message_new: next()?,
+            arc_prepared_new: next()?,
+            viewer_content: next()?,
+            edit_text: next()?,
+            spotify_pause: next()?,
+            spotify_premium: next()?,
+            blocked_spam_redaction: next()?,
+            blocked_build_timeline: next()?,
+            blocked_as_slices: next()?,
+            blocked_timeline_tick: next()?,
+            blocked_prepare_row: next()?,
+            blocked_rel_type: next()?,
+            blocked_is_ignored: next()?,
+            blocked_update_read_state: next()?,
+            blocked_update_last_msg: next()?,
+            blocked_update_dm_unread: next()?,
+            blocked_should_notify: next()?,
+            blocked_should_sound: next()?,
+            blocked_user_serialize: next()?,
+        })
+    }
+}
+
+/// The size and modification time of the file at `path`.
+fn file_identity(path: std::io::Result<std::path::PathBuf>) -> String {
+    path.and_then(fs::metadata)
+        .map(|metadata| {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos());
+            format!("{:x}-{modified:x}", metadata.len())
+        })
+        .unwrap_or_default()
+}
+
+/// What identifies a Phoenix build and the ProtonCord host searching it:
+/// Phoenix's PE header fields and executable file, and the host DLL file.
+/// A new host re-searches, so a locator fixed in a newer ProtonCord is not
+/// hidden by a cached "not found".
+pub(crate) fn build_key(image: &Image) -> String {
+    let (timestamp, checksum, size) = image.build();
+    let phoenix = file_identity(std::env::current_exe());
+    let host = file_identity(
+        crate::module_path().ok_or_else(|| std::io::Error::other("host path unavailable")),
+    );
+    format!("{timestamp:08x}-{checksum:08x}-{size:x}-{phoenix}-{host}")
+}
+
+/// Cached sites for this build, if the cache file describes it.
+pub(crate) fn load(path: &Path, image: &Image, key: &str) -> Option<Sites> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != FORMAT || lines.next()?.strip_prefix("build ")? != key {
+        return None;
+    }
+    let values = NAMES.iter().zip(&mut lines).map(|(name, line)| {
+        let value = line.strip_prefix(name)?.strip_prefix(' ')?;
+        Some(match value {
+            "-" => Err(format!("{name} is not in this Phoenix build")),
+            hex => Ok(image
+                .base()
+                .checked_add(usize::from_str_radix(hex, 16).ok()?)?),
+        })
+    });
+    let values: Option<Vec<Site>> = values.collect();
+    if lines.next().is_some() {
+        return None;
+    }
+    Sites::from_fields(values?.into_iter())
+}
+
+/// Formats `sites` as a cache file for this build without touching the
+/// filesystem, so the write can be deferred off the loader path.
+pub(crate) fn format(image: &Image, key: &str, sites: &Sites) -> String {
+    let mut text = format!("{FORMAT}\nbuild {key}\n");
+    for (name, site) in NAMES.iter().zip(sites.fields()) {
+        let _ = match site {
+            Ok(address) => match address.checked_sub(image.base()) {
+                Some(rva) => writeln!(text, "{name} {rva:x}"),
+                None => writeln!(text, "{name} -"),
+            },
+            Err(_) => writeln!(text, "{name} -"),
+        };
+    }
+    text
+}
+
+/// Persists formatted site cache contents to `path`. Failure only costs the
+/// next launch a scan.
+pub(crate) fn write(path: &Path, text: &str) {
+    if let Some(directory) = path.parent() {
+        let _ = fs::create_dir_all(directory);
+    }
+    // Write beside the target and rename, so a reader never sees half a file.
+    let partial = path.with_extension(format!("{}.partial", std::process::id()));
+    if fs::write(&partial, text).is_ok() && fs::rename(&partial, path).is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+}

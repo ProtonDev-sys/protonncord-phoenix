@@ -1,0 +1,1250 @@
+//! Finds the Phoenix code the settings integration calls or patches.
+//!
+//! Every locator anchors on behaviour that a rebuild keeps: string IDs the
+//! code loads, the order builders are called in, and field names from
+//! derived `Debug` impls. Results found by more than one route are checked
+//! against each other, and any mismatch disables the integration.
+
+use crate::code::{self, Call, Value};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
+use protoncord_hook::{Image, Pattern};
+use std::collections::HashSet;
+
+/// The ProtonnCord page: Phoenix's internal "Phoenix" debug page.
+pub(crate) const PAGE: u8 = 24;
+
+fn unique<T: PartialEq + std::fmt::Debug>(mut found: Vec<T>, what: &str) -> Result<T, String> {
+    found.dedup();
+    match found.len() {
+        1 => Ok(found.pop().unwrap()),
+        count => Err(format!("{what}: expected one match, found {count}")),
+    }
+}
+
+/// The string literals the locators anchor on.
+const COMMON: &[&[u8]] = &[
+    b"a11y-underline",
+    b"billing-loading",
+    b"voice-loading",
+    b"accessibility-loading",
+    b"phoenix-upload-logs",
+    b"StyleRefinement",
+    b"SizeRefinement",
+    crate::send::BODY_ANCHOR,
+    crate::send::REST_ANCHOR,
+    crate::send::SERIALIZER_ANCHOR,
+];
+const THEME: &[&[u8]] = &[
+    crate::palette::MANA_THEME_TYPE,
+    crate::palette::WINDOW_THEME_OWNERS,
+    crate::palette::BUILTIN_THEME_PARSES,
+];
+const MESSAGING: &[&[u8]] = &[
+    crate::composer::GIFT_WRAP,
+    crate::composer::COMPOSER_FIELD,
+    crate::composer::APPS_BUTTON,
+    crate::composer::OPEN_STICKER,
+    crate::composer::SEND_MESSAGE_LABEL,
+    crate::composer::SEND_MESSAGE_ID,
+    crate::composer::REPLY_MENTION_ON,
+    crate::composer::REPLY_MENTION_OFF,
+    crate::composer::ATTACH_A11Y,
+    crate::reveal::MD_REFUSED,
+    crate::projection::MESSAGE_FIELDS_ANCHOR,
+    crate::projection::CONTENT_ID,
+    crate::projection::VIEWER_NOT_CACHED,
+];
+const QUESTS: &[&[u8]] = &[
+    crate::quests::ANCHOR,
+    crate::quests::BOUNTY_ANCHOR,
+    crate::quests::HOME_ANCHOR,
+];
+const TRANSLATION: &[&[u8]] = &[
+    crate::translation::MENU_ANCHOR,
+    crate::translation::CONTENT_ANCHOR,
+    crate::translation::CONTENT_ID,
+];
+
+/// Every anchor string and every `lea` that loads one, gathered in a single
+/// pass over the code, since each pass over Phoenix's code is costly.
+pub(crate) struct Anchors<'a> {
+    pub(crate) image: &'a Image,
+    strings: Vec<(&'static [u8], Vec<usize>)>,
+    /// The page's name and its localization ID, `Phoenix` and
+    /// `DESKTOP_PHOENIX`, stored as one literal `PhoenixDESKTOP_PHOENIX`.
+    labels: Vec<(usize, usize)>,
+    /// `(target, lea address)`, sorted.
+    references: Vec<(usize, usize)>,
+}
+
+/// Phoenix's Spotify integration, adjusted by `protoncord.spotify`.
+const SPOTIFY: &[&[u8]] = &[
+    crate::spotify::AUTO_PAUSE_ANCHOR,
+    crate::spotify::ACCOUNT_ANCHOR,
+    crate::spotify::PREMIUM_ANCHOR,
+];
+
+/// Phoenix's chat timeline and notification hooks, adjusted by `protoncord.blocked_messages`.
+const BLOCKED_MESSAGES: &[&[u8]] = &[
+    crate::blocked_messages::SPAM_REDACTION_ANCHOR,
+    crate::blocked_messages::NOT_LOADED_ANCHOR,
+    crate::blocked_messages::RECEIVE_MESSAGE_ANCHOR,
+    crate::blocked_messages::RELATIONSHIP_ADD_ANCHOR,
+    crate::blocked_messages::USER_POPOUT_ANCHOR,
+    crate::blocked_messages::USER_SERIALIZE_ANCHOR,
+    crate::blocked_messages::USER_BOT_ANCHOR,
+    crate::blocked_messages::SOUND_MESSAGE_ANCHOR,
+];
+
+fn anchor_strings(ui: crate::startup::UiFeatures) -> impl Iterator<Item = &'static &'static [u8]> {
+    COMMON
+        .iter()
+        .chain(QUESTS)
+        .chain(SPOTIFY)
+        .chain(BLOCKED_MESSAGES)
+        .chain(ui.theme.then_some(THEME).into_iter().flatten())
+        .chain(ui.messaging.then_some(MESSAGING).into_iter().flatten())
+        .chain(ui.translation.then_some(TRANSLATION).into_iter().flatten())
+}
+
+impl<'a> Anchors<'a> {
+    pub(crate) fn new(image: &'a Image, ui: crate::startup::UiFeatures) -> Self {
+        let mut needles: Vec<&[u8]> = anchor_strings(ui).copied().collect();
+        needles.push(b"DESKTOP_PHOENIX");
+        let mut found = image.find_data_all(&needles);
+        let ids = found.pop().unwrap_or_default();
+        let strings: Vec<_> = needles.iter().copied().zip(found).collect();
+        let labels: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let name = id.checked_sub(7)?;
+                (image.read(name, 7)? == b"Phoenix").then_some((name, id))
+            })
+            .collect();
+        let targets: Vec<usize> = strings
+            .iter()
+            .flat_map(|(_, addresses)| addresses.iter().copied())
+            .chain(labels.iter().map(|&(name, _)| name))
+            .collect();
+        Self {
+            image,
+            references: image.lea_references(&targets),
+            strings,
+            labels,
+        }
+    }
+
+    pub(crate) fn labels(&self) -> &[(usize, usize)] {
+        &self.labels
+    }
+
+    /// Every `lea` of `target`.
+    pub(crate) fn loads_of(&self, target: usize) -> impl Iterator<Item = usize> + '_ {
+        let first = self
+            .references
+            .partition_point(|&(value, _)| value < target);
+        self.references[first..]
+            .iter()
+            .take_while(move |&&(value, _)| value == target)
+            .map(|&(_, site)| site)
+    }
+
+    /// Every `lea` of the exact start of an anchor string.
+    fn loads(&self, text: &[u8]) -> impl Iterator<Item = usize> + '_ {
+        let addresses = self
+            .strings
+            .iter()
+            .find(|(known, _)| *known == text)
+            .map(|(_, addresses)| addresses.as_slice())
+            .expect("requested anchor must belong to the selected startup features");
+        addresses.iter().flat_map(|&address| self.loads_of(address))
+    }
+
+    /// Functions that load the exact start of `text`.
+    pub(crate) fn functions_loading(&self, text: &[u8]) -> Vec<usize> {
+        let mut functions: Vec<usize> = self
+            .loads(text)
+            .filter_map(|site| self.image.function(site).map(|(start, _)| start))
+            .collect();
+        functions.sort_unstable();
+        functions.dedup();
+        functions
+    }
+
+    /// The first `lea` of `text` in the function starting at `function`.
+    pub(crate) fn load_site(&self, function: usize, text: &[u8]) -> Option<usize> {
+        let (start, end) = self.image.function(function)?;
+        (start == function).then_some(())?;
+        self.loads(text)
+            .filter(|site| (start..end).contains(site))
+            .min()
+    }
+}
+
+/// The settings page renderer and the offset of the active page byte in its
+/// state.
+pub(crate) struct Section {
+    pub(crate) function: usize,
+    pub(crate) page_offset: usize,
+    /// The renderer's code, decoded once; it is one of Phoenix's largest
+    /// functions and several locators read it.
+    body: Vec<Instruction>,
+    calls: Vec<Call>,
+}
+
+/// Placeholder IDs of unrelated settings pages, which only `host::section`
+/// loads together, since it renders every User Settings page.
+const SECTION_IDS: [&[u8]; 3] = [
+    b"billing-loading",
+    b"voice-loading",
+    b"accessibility-loading",
+];
+
+pub(crate) fn find_section(anchors: &Anchors) -> Result<usize, String> {
+    let mut shared: Option<HashSet<usize>> = None;
+    for id in SECTION_IDS {
+        let functions: HashSet<usize> = anchors.functions_loading(id).into_iter().collect();
+        shared = Some(match shared {
+            Some(previous) => previous.intersection(&functions).copied().collect(),
+            None => functions,
+        });
+    }
+    unique(
+        shared.unwrap_or_default().into_iter().collect(),
+        "settings page renderer",
+    )
+}
+
+pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, String> {
+    let body = code::function(image, function).ok_or("settings page renderer is unmapped")?;
+    let loads_text = |text: &[u8]| {
+        body.iter().any(|instruction| {
+            instruction.code() == Code::Lea_r64_m
+                && instruction.is_ip_rel_memory_operand()
+                && image.read(instruction.ip_rel_memory_address() as usize, text.len())
+                    == Some(text)
+        })
+    };
+    if !SECTION_IDS.iter().all(|id| loads_text(id)) {
+        return Err("settings page renderer changed".into());
+    }
+    // The state arrives in rdx and is copied to a callee-saved register,
+    // then the active page is read as a byte of it.
+    let (copy, state) = body
+        .iter()
+        .take(64)
+        .enumerate()
+        .find(|(_, instruction)| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::RDX
+        })
+        .map(|(index, instruction)| (index, instruction.op0_register()))
+        .ok_or("settings page renderer does not keep its state")?;
+    let page_offset = body[copy + 1..]
+        .iter()
+        .take(64)
+        .find_map(|instruction| {
+            (instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_size().size() == 1)
+                .then(|| code::displacement(instruction, state))
+                .flatten()
+        })
+        .filter(|offset| (0x100..0x2000).contains(offset))
+        .ok_or("settings page renderer does not read the active page")?;
+    let calls = code::calls(&body);
+    Ok(Section {
+        function,
+        page_offset,
+        body,
+        calls,
+    })
+}
+
+/// The jump-table entry `is_page_visible` uses for [`PAGE`], and the value
+/// that sends it to the function's always-visible path.
+pub(crate) struct Visibility {
+    pub(crate) entry: usize,
+    pub(crate) value: i32,
+}
+
+/// `is_page_visible` switches on pages 9 to 24 and returns true for any
+/// other non-zero page. Pointing page 24's case at that default path shows
+/// the page without changing any other page's rule.
+// movzx ecx, cl; mov al, 1; lea r8d, [rcx-9]; cmp r8d, 15; ja default;
+// lea rcx, [rip+table]; movsxd r8, [rcx+r8*4]; add r8, rcx; jmp r8
+const SWITCH: Pattern = Pattern::new(
+    "0F B6 C9 B0 01 44 8D 41 F7 41 83 F8 0F 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 04 81 49 01 C8 41 FF E0",
+);
+
+pub(crate) fn find_visibility(image: &Image) -> Result<usize, String> {
+    unique(image.scan(SWITCH), "settings page visibility switch")
+}
+
+pub(crate) fn visibility_at(image: &Image, site: usize) -> Result<Visibility, String> {
+    if !image.is_code(site)
+        || !image
+            .read(site, SWITCH.span())
+            .is_some_and(|code| SWITCH.matches(code))
+    {
+        return Err("settings page visibility switch changed".into());
+    }
+    let jump = image
+        .read(site + 14, 1)
+        .ok_or("visibility switch is unmapped")?[0] as i8;
+    let default = (site + 15)
+        .checked_add_signed(jump.into())
+        .ok_or("visibility default is out of range")?;
+    let table = image
+        .rel32(site + 18)
+        .ok_or("visibility table is unmapped")?;
+    let entry = table + usize::from(PAGE - 9) * 4;
+    let current = table.checked_add_signed(
+        image
+            .read_u32(entry)
+            .ok_or("visibility entry is unmapped")? as i32 as isize,
+    );
+    if !current.is_some_and(|target| image.is_code(target)) || !image.is_code(default) {
+        return Err("settings page visibility table changed".into());
+    }
+    // The default path returns `page != 0`.
+    let tail = image
+        .read(default, 6)
+        .ok_or("visibility default is unmapped")?;
+    if !Pattern::new("85 C9 75 ?? 31 C0").matches(tail) {
+        return Err("settings page visibility default changed".into());
+    }
+    let value = i32::try_from(default as isize - table as isize)
+        .map_err(|_| "visibility default is out of range")?;
+    Ok(Visibility { entry, value })
+}
+
+/// Discord's GPUI and Mana builders, and the layouts the page writes by hand.
+pub(crate) struct Gpui {
+    /// A static `core::panic::Location` that `Div::new` records.
+    pub(crate) location: usize,
+    pub(crate) div_new: usize,
+    pub(crate) flex: usize,
+    pub(crate) flex_col: usize,
+    pub(crate) child: usize,
+    pub(crate) into_any: usize,
+    pub(crate) text_block: usize,
+    pub(crate) button_new: usize,
+    pub(crate) child_button: usize,
+    /// `alloc(size)` with 8-byte alignment, on Phoenix's heap.
+    pub(crate) alloc: usize,
+    pub(crate) div_size: usize,
+    /// `style = *(*(div + interactivity) + base_style)`.
+    pub(crate) interactivity: usize,
+    pub(crate) base_style: usize,
+    /// `StyleRefinement.gap`, a `Size` whose width is followed by its height.
+    pub(crate) gap: usize,
+    /// `Option<AlignItems>` and `Option<JustifyContent>`, Taffy's enums.
+    pub(crate) align_items: usize,
+    pub(crate) justify_content: usize,
+    /// `Option<f32>`s, and `min_size`, a `SizeRefinement` of lengths.
+    pub(crate) flex_grow: usize,
+    pub(crate) flex_shrink: usize,
+    pub(crate) min_size: usize,
+    pub(crate) position: usize,
+    pub(crate) inset: usize,
+    pub(crate) size: usize,
+    pub(crate) max_size: usize,
+    /// Card styling, each checked against its type's size:
+    /// `EdgesRefinement`s and `CornersRefinement` of 8-byte lengths,
+    /// `Option<Fill>` (GPUI's `repr(C)` `Background`) and `Option<Hsla>`.
+    /// `Option<Length>`, 8 bytes like the other lengths.
+    pub(crate) flex_basis: usize,
+    pub(crate) padding: usize,
+    pub(crate) border_widths: usize,
+    pub(crate) corner_radii: usize,
+    pub(crate) background: usize,
+    pub(crate) border_color: usize,
+    pub(crate) button_size: usize,
+    pub(crate) button_variant: usize,
+    pub(crate) secondary_variant: u8,
+    pub(crate) on_click: usize,
+    /// `Switch::new(out, id, id_len, checked)`.
+    pub(crate) switch_new: usize,
+    /// Lays a switch out as a settings row: a padded `Div` holding it.
+    pub(crate) switch_row: usize,
+    pub(crate) switch_size: usize,
+    /// `Rc<dyn Fn(bool, &mut Window, &mut App)>`.
+    pub(crate) on_change: usize,
+    /// A settings section title, as Phoenix's own pages start sections.
+    pub(crate) heading: usize,
+    /// `Div::child` for headings.
+    pub(crate) child_heading: usize,
+}
+
+/// A `Div::new` → `flex` → `flex_col` chain, each consuming the last's
+/// output: how settings pages start a column.
+struct Column {
+    location: usize,
+    div_new: usize,
+    flex: usize,
+    flex_col: usize,
+    output: Value,
+    end: usize,
+}
+
+fn columns(calls: &[Call]) -> Vec<Column> {
+    calls
+        .windows(3)
+        .filter_map(|window| {
+            let [new, flex, flex_col] = window else {
+                return None;
+            };
+            let Value::Static(location) = new.args[1] else {
+                return None;
+            };
+            matches!(new.args[0], Value::Frame(..)).then_some(())?;
+            (flex.args[1] == new.args[0] && matches!(flex.args[0], Value::Frame(..)))
+                .then_some(())?;
+            (flex_col.args[1] == flex.args[0] && matches!(flex_col.args[0], Value::Frame(..)))
+                .then_some(())?;
+            Some(Column {
+                location,
+                div_new: new.target,
+                flex: flex.target,
+                flex_col: flex_col.target,
+                output: flex_col.args[0],
+                end: flex_col.at,
+            })
+        })
+        .collect()
+}
+
+/// How `flex`-style setters reach the style: `mov rax, [rdx+a]; mov rax,
+/// [rax+b]; mov byte [rax+field], 1`, then a `memcpy` of the whole `Div`.
+struct Setter {
+    interactivity: usize,
+    base_style: usize,
+    field: usize,
+    div_size: usize,
+}
+
+fn setter(image: &Image, function: usize) -> Result<Setter, String> {
+    let body = code::function(image, function).ok_or("style setter is unmapped")?;
+    let is_load = |instruction: &Instruction, base| {
+        instruction.code() == Code::Mov_r64_rm64
+            && instruction.op0_register() == Register::RAX
+            && instruction.memory_base() == base
+    };
+    let (interactivity, base_style) = body
+        .windows(2)
+        .find_map(|window| {
+            let [first, second] = window else { return None };
+            (is_load(first, Register::RDX) && is_load(second, Register::RAX)).then(|| {
+                (
+                    first.memory_displacement64() as usize,
+                    second.memory_displacement64() as usize,
+                )
+            })
+        })
+        .ok_or("style setter does not load the style")?;
+    let field = body
+        .iter()
+        .find(|instruction| {
+            instruction.code() == Code::Mov_rm8_imm8 && instruction.immediate(1) == 1
+        })
+        .and_then(|store| code::displacement(store, Register::RAX))
+        .ok_or("style setter does not set a field")?;
+    let div_size = body
+        .iter()
+        .find(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_register() == Register::R8D
+                && instruction.op1_kind() == OpKind::Immediate32
+        })
+        .map(|instruction| instruction.immediate(1) as usize)
+        .ok_or("style setter does not copy the div")?;
+    Ok(Setter {
+        interactivity,
+        base_style,
+        field,
+        div_size,
+    })
+}
+
+/// A setter that boxes a handler in an `Rc`, such as `Button::on_click` or
+/// `Switch::on_change`: it allocates the box, stores the box and its vtable
+/// as adjacent fields, then copies the whole value out.
+pub(crate) struct RcSetter {
+    /// The first call: the allocator.
+    pub(crate) alloc: usize,
+    pub(crate) field: usize,
+    pub(crate) size: usize,
+}
+
+pub(crate) fn rc_setter(image: &Image, function: usize) -> Option<RcSetter> {
+    let body = code::function(image, function)?;
+    let alloc = code::calls(&body).first()?.target;
+    let field = body.windows(3).find_map(|window| {
+        let [store, vtable, store_vtable] = window else {
+            return None;
+        };
+        let base = store.memory_base();
+        let field = (store.code() == Code::Mov_rm64_r64
+            && store.op1_register() == Register::RAX
+            && !matches!(base, Register::RSP | Register::RBP))
+        .then(|| code::displacement(store, base))??;
+        (vtable.code() == Code::Lea_r64_m
+            && vtable.op0_register() == Register::RAX
+            && vtable.is_ip_rel_memory_operand()
+            && store_vtable.code() == Code::Mov_rm64_r64
+            && store_vtable.op1_register() == Register::RAX
+            && code::displacement(store_vtable, base) == field.checked_add(8))
+        .then_some(field)
+    })?;
+    let mut count = None;
+    let size = body.iter().find_map(|instruction| {
+        if instruction.code() == Code::Mov_r32_imm32 && instruction.op0_register() == Register::ECX
+        {
+            count = Some(instruction.immediate(1) as usize);
+        }
+        (instruction.code() == Code::Movsb_m8_m8 && instruction.has_rep_prefix())
+            .then_some(count)
+            .flatten()
+    })?;
+    Some(RcSetter { alloc, field, size })
+}
+
+/// Phoenix's `alloc(size)`: fixed 8-byte alignment, then the global
+/// allocator, then the out-of-memory handler.
+pub(crate) fn is_alloc8(image: &Image, function: usize) -> bool {
+    code::function(image, function).is_some_and(|body| {
+        body.iter().any(|instruction| {
+            instruction.code() == Code::Mov_r32_imm32
+                && instruction.op0_register() == Register::EDX
+                && instruction.immediate(1) == 8
+        })
+    })
+}
+
+/// Whether the function at `function` copies a value of `size` bytes out.
+pub(crate) fn copies(image: &Image, function: usize, size: usize) -> bool {
+    code::function(image, function).is_some_and(|body| {
+        body.windows(2).any(|window| {
+            window[0].code() == Code::Mov_r32_imm32
+                && window[0].op0_register() == Register::ECX
+                && window[0].immediate(1) as usize == size
+        })
+    })
+}
+
+/// Field name to offset in a derived `Debug::fmt`, and each field's
+/// `&dyn Debug` vtable. Each field is passed as `lea r9, [self + offset]`,
+/// `lea rax, [vtable]`, `lea rdx, [name]`, `mov r8d, len`, then a call.
+fn debug_fields(image: &Image, function: usize) -> Vec<(String, usize, usize)> {
+    let Some(body) = code::function(image, function) else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    let (mut value, mut vtable, mut name) = (None, None, None);
+    for instruction in &body {
+        match instruction.code() {
+            Code::Lea_r64_m if instruction.op0_register() == Register::R9 => {
+                value = (!instruction.is_ip_rel_memory_operand())
+                    .then(|| instruction.memory_displacement64() as usize);
+            }
+            Code::Lea_r64_m
+                if instruction.op0_register() == Register::RAX
+                    && instruction.is_ip_rel_memory_operand() =>
+            {
+                vtable = Some(instruction.ip_rel_memory_address() as usize);
+            }
+            Code::Lea_r64_m
+                if instruction.op0_register() == Register::RDX
+                    && instruction.is_ip_rel_memory_operand() =>
+            {
+                name = Some(instruction.ip_rel_memory_address() as usize);
+            }
+            Code::Mov_r32_imm32 if instruction.op0_register() == Register::R8D => {
+                let length = instruction.immediate(1) as usize;
+                if let (Some(offset), Some(vtable), Some(text)) = (
+                    value,
+                    vtable,
+                    name.and_then(|name| image.read(name, length)),
+                ) && let Ok(text) = std::str::from_utf8(text)
+                {
+                    fields.push((text.to_owned(), offset, vtable));
+                }
+            }
+            _ if instruction.mnemonic() == Mnemonic::Call => {
+                (value, vtable, name) = (None, None, None);
+            }
+            _ => {}
+        }
+    }
+    fields
+}
+
+/// `StyleRefinement`'s field offsets, read from its derived `Debug`.
+pub(crate) struct StyleFields {
+    pub(crate) position: usize,
+    pub(crate) inset: usize,
+    pub(crate) display: usize,
+    pub(crate) flex_direction: usize,
+    pub(crate) gap: usize,
+    pub(crate) size: usize,
+    pub(crate) max_size: usize,
+    pub(crate) align_items: usize,
+    pub(crate) justify_content: usize,
+    pub(crate) flex_grow: usize,
+    pub(crate) flex_shrink: usize,
+    pub(crate) min_size: usize,
+    pub(crate) flex_basis: usize,
+    pub(crate) padding: usize,
+    pub(crate) border_widths: usize,
+    pub(crate) corner_radii: usize,
+    pub(crate) background: usize,
+    pub(crate) border_color: usize,
+}
+
+pub(crate) fn find_style_debug(anchors: &Anchors) -> Result<usize, String> {
+    unique(
+        anchors
+            .functions_loading(b"StyleRefinement")
+            .into_iter()
+            .filter(|&function| {
+                debug_fields(anchors.image, function)
+                    .iter()
+                    .any(|(name, ..)| name == "gap")
+            })
+            .collect(),
+        "StyleRefinement Debug",
+    )
+}
+
+pub(crate) fn style_fields(image: &Image, function: usize) -> Result<StyleFields, String> {
+    if code::loads_text(image, function, b"StyleRefinement").is_none() {
+        return Err("StyleRefinement Debug changed".into());
+    }
+    let fields = debug_fields(image, function);
+    let find = |name: &str| {
+        fields
+            .iter()
+            .find(|(field, ..)| field == name)
+            .map(|&(_, offset, vtable)| (offset, vtable))
+            .ok_or_else(|| format!("StyleRefinement has no {name}"))
+    };
+    let (gap, gap_vtable) = find("gap")?;
+    // gap is a SizeRefinement: a 16-byte width then height. Its `&dyn Debug`
+    // vtable holds drop, size, alignment, then fmt, which names the type.
+    let size = image.read_usize(gap_vtable + 8);
+    let named = image
+        .read_usize(gap_vtable + 24)
+        .and_then(|fmt| code::loads_text(image, fmt, b"SizeRefinement"));
+    if size != Some(16) || named.is_none() {
+        return Err("StyleRefinement gap is not a SizeRefinement".into());
+    }
+    // A field whose `&dyn Debug` vtable records `size` bytes.
+    let sized = |name: &str, size: usize| {
+        let (offset, vtable) = find(name)?;
+        if image.read_usize(vtable + 8) != Some(size) {
+            return Err(format!("StyleRefinement {name} changed size"));
+        }
+        Ok(offset)
+    };
+    Ok(StyleFields {
+        position: find("position")?.0,
+        inset: sized("inset", 0x20)?,
+        flex_basis: sized("flex_basis", 8)?,
+        padding: sized("padding", 0x20)?,
+        border_widths: sized("border_widths", 0x20)?,
+        corner_radii: sized("corner_radii", 0x20)?,
+        background: sized("background", 0x48)?,
+        border_color: sized("border_color", 0x14)?,
+        display: find("display")?.0,
+        flex_direction: find("flex_direction")?.0,
+        gap,
+        size: sized("size", 0x10)?,
+        max_size: sized("max_size", 0x10)?,
+        align_items: find("align_items")?.0,
+        justify_content: find("justify_content")?.0,
+        flex_grow: find("flex_grow")?.0,
+        flex_shrink: find("flex_shrink")?.0,
+        min_size: find("min_size")?.0,
+    })
+}
+
+const UPLOAD: &[u8] = b"phoenix-upload-logs";
+
+const SWITCH_ID: &[u8] = b"a11y-underline";
+const HEADING: &[u8] = b"ACCESSIBILITY_TEXT_READABILITY";
+
+/// Phoenix's Accessibility text section, and where it loads its "Always
+/// underline links" switch ID.
+pub(crate) fn find_switch_row(anchors: &Anchors) -> Result<(usize, usize), String> {
+    let section = unique(
+        anchors.functions_loading(SWITCH_ID),
+        "accessibility switch row",
+    )?;
+    let site = anchors
+        .load_site(section, SWITCH_ID)
+        .ok_or("accessibility switch ID is not loaded")?;
+    Ok((section, site))
+}
+
+/// Phoenix's debug-log upload row, and where it loads the button's ID.
+pub(crate) fn find_upload_row(anchors: &Anchors) -> Result<(usize, usize), String> {
+    let page = unique(anchors.functions_loading(UPLOAD), "debug log upload row")?;
+    let site = anchors
+        .load_site(page, UPLOAD)
+        .ok_or("debug log upload ID is not loaded")?;
+    Ok((page, site))
+}
+
+/// Reads the builders from Phoenix's debug-log upload row, which builds a
+/// column, a Mana button with an `on_click`, and an `ActionRow` holding it.
+pub(crate) fn gpui_at(
+    image: &Image,
+    section: &Section,
+    (page, site): (usize, usize),
+    (a11y, switch_site): (usize, usize),
+    style_debug: usize,
+) -> Result<Gpui, String> {
+    if code::loads_text(image, page, UPLOAD) != Some(site) {
+        return Err("debug log upload row changed".into());
+    }
+    let body = code::function(image, page).ok_or("debug log upload row is unmapped")?;
+    let calls = code::calls(&body);
+    let after = |at: usize| calls.iter().filter(move |call| call.at > at);
+
+    // Button::new(out, id, id_len, label), then `button.variant = 1`
+    // through the button pointer it returns.
+    let button_call = after(site)
+        .next()
+        .filter(|call| {
+            matches!(call.args[0], Value::Frame(..))
+                && matches!(call.args[1], Value::Static(id) if image.read(id, UPLOAD.len()) == Some(UPLOAD))
+                && call.args[2] == Value::Immediate(UPLOAD.len() as u64)
+                && matches!(call.args[3], Value::Frame(..))
+        })
+        .ok_or("debug log button is not built")?;
+    let mut value = None;
+    let (button_variant, secondary_variant) = body
+        .iter()
+        .skip_while(|instruction| instruction.ip() as usize <= button_call.at)
+        .take(8)
+        .find_map(|instruction| {
+            if instruction.code() == Code::Mov_r8_imm8 {
+                value = Some((instruction.op0_register(), instruction.immediate(1) as u8));
+            }
+            let (register, value) = value?;
+            (instruction.code() == Code::Mov_rm8_r8
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.op1_register() == register)
+                .then(|| code::displacement(instruction, Register::RAX))
+                .flatten()
+                .map(|offset| (offset, value))
+        })
+        .ok_or("debug log button variant is not set")?;
+    let section_calls = &section.calls;
+    let click = after(button_call.at)
+        .find_map(|call| {
+            rc_setter(image, call.target).filter(|setter| is_alloc8(image, setter.alloc))
+        })
+        .ok_or("debug log button has no on_click")?;
+
+    let row_columns = columns(&calls);
+    let [first, .., last] = &row_columns[..] else {
+        return Err("debug log row does not build two columns".into());
+    };
+    if row_columns.iter().any(|column| {
+        (column.div_new, column.flex, column.flex_col)
+            != (first.div_new, first.flex, first.flex_col)
+    }) {
+        return Err("debug log row columns disagree".into());
+    }
+    // ActionRow(out, title, subtitle, button), then `parent.child(row)`.
+    let action_row = after(last.end)
+        .find(|call| call.args.iter().all(|arg| matches!(arg, Value::Frame(..))))
+        .ok_or("debug log action row is not built")?;
+    let child = after(action_row.at)
+        .find(|call| {
+            call.args[2] == action_row.args[0]
+                && row_columns
+                    .iter()
+                    .any(|column| call.args[1] == column.output)
+        })
+        .ok_or("debug log action row is not added to its column")?;
+
+    // TextBlock::new(out, title, subtitle), called by ActionRow, also starts
+    // with a column.
+    let starts_column = |function: usize| {
+        code::call_targets(image, function).is_some_and(|targets| {
+            targets.starts_with(&[first.div_new, first.flex, first.flex_col])
+        })
+    };
+    let row_targets =
+        code::call_targets(image, action_row.target).ok_or("action row is unmapped")?;
+    let text_block = row_targets
+        .iter()
+        .copied()
+        .find(|&target| {
+            ![first.div_new, first.flex, first.flex_col, child.target].contains(&target)
+                && starts_column(target)
+        })
+        .ok_or("action row has no text block")?;
+    if !row_targets.contains(&child.target) {
+        return Err("action row does not add children with the same builder".into());
+    }
+
+    // `into_any(sret, div)` turns a fresh `Div::new` into the page result.
+    let into_any = unique(
+        section_calls
+            .windows(2)
+            .filter(|window| {
+                window[0].target == first.div_new
+                    && window[1].args[0] == Value::Unknown
+                    && window[1].args[1] == window[0].args[0]
+            })
+            .map(|window| window[1].target)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect(),
+        "settings page into_any",
+    )?;
+    if columns(section_calls)
+        .iter()
+        .all(|column| column.div_new != first.div_new)
+    {
+        return Err("settings page and debug log row use different builders".into());
+    }
+
+    let flex = setter(image, first.flex)?;
+    let flex_col = setter(image, first.flex_col)?;
+    let style = style_fields(image, style_debug)?;
+    if (flex.interactivity, flex.base_style, flex.div_size)
+        != (
+            flex_col.interactivity,
+            flex_col.base_style,
+            flex_col.div_size,
+        )
+        || flex.field != style.display
+        || flex_col.field != style.flex_direction
+    {
+        return Err("flex setters disagree with StyleRefinement".into());
+    }
+    // `Div::child<Button>`, called by `ActionRow`: copies `div_size` bytes
+    // and its first callee copies `button_size` bytes.
+    let child_button = unique(
+        row_targets
+            .iter()
+            .copied()
+            .filter(|&target| {
+                ![
+                    first.div_new,
+                    first.flex,
+                    first.flex_col,
+                    child.target,
+                    text_block,
+                ]
+                .contains(&target)
+                    && copies(image, target, flex.div_size)
+                    && code::call_targets(image, target)
+                        .and_then(|targets| targets.first().copied())
+                        .is_some_and(|inner| copies(image, inner, click.size))
+            })
+            .collect(),
+        "Div::child<Button>",
+    )?;
+
+    // Switch::new(out, id, len, checked), then label, description,
+    // on_change and the row layout, in that order.
+    if code::loads_text(image, a11y, SWITCH_ID) != Some(switch_site) {
+        return Err("accessibility switch row changed".into());
+    }
+    let a11y_calls =
+        code::calls(&code::function(image, a11y).ok_or("accessibility section is unmapped")?);
+    let switch_calls: Vec<usize> = a11y_calls
+        .iter()
+        .filter(|call| call.at > switch_site)
+        .take(5)
+        .map(|call| call.target)
+        .collect();
+    let [switch_new, label, description, on_change, switch_row] = switch_calls[..] else {
+        return Err("accessibility switch row is incomplete".into());
+    };
+    // Developer Mode builds its switch with the same constructor.
+    let devmode = section
+        .body
+        .iter()
+        .find(|instruction| {
+            instruction.code() == Code::Lea_r64_m
+                && instruction.is_ip_rel_memory_operand()
+                && image.read(instruction.ip_rel_memory_address() as usize, 11)
+                    == Some(b"set-devmode")
+        })
+        .map(|instruction| instruction.ip() as usize)
+        .ok_or("settings page renderer has no Developer Mode switch")?;
+    if section_calls
+        .iter()
+        .find(|call| call.at > devmode)
+        .map(|call| call.target)
+        != Some(switch_new)
+    {
+        return Err("settings switches use different constructors".into());
+    }
+    let change = rc_setter(image, on_change).ok_or("switch has no on_change")?;
+    if !copies(image, label, change.size)
+        || !copies(image, description, change.size)
+        || code::call_targets(image, switch_row).and_then(|targets| targets.first().copied())
+            != Some(first.div_new)
+    {
+        return Err("switch builders disagree on the switch layout".into());
+    }
+
+    // The section title: its ID is loaded, localized, turned into a heading,
+    // and added to the section's column.
+    let title =
+        code::loads_text(image, a11y, HEADING).ok_or("accessibility section has no title")?;
+    let title_calls: Vec<&Call> = a11y_calls
+        .iter()
+        .filter(|call| call.at > title)
+        .take(3)
+        .collect();
+    let [_, heading, child_heading] = title_calls[..] else {
+        return Err("accessibility section title is incomplete".into());
+    };
+    if child_heading.args[2] != heading.args[0]
+        || !matches!(child_heading.args[1], Value::Frame(..))
+    {
+        return Err("accessibility section title is not added to its column".into());
+    }
+
+    Ok(Gpui {
+        switch_new,
+        switch_row,
+        switch_size: change.size,
+        on_change: change.field,
+        heading: heading.target,
+        child_heading: child_heading.target,
+        location: first.location,
+        div_new: first.div_new,
+        flex: first.flex,
+        flex_col: first.flex_col,
+        child: child.target,
+        into_any,
+        text_block,
+        button_new: button_call.target,
+        child_button,
+        alloc: click.alloc,
+        div_size: flex.div_size,
+        interactivity: flex.interactivity,
+        base_style: flex.base_style,
+        gap: style.gap,
+        align_items: style.align_items,
+        justify_content: style.justify_content,
+        flex_grow: style.flex_grow,
+        flex_shrink: style.flex_shrink,
+        min_size: style.min_size,
+        position: style.position,
+        inset: style.inset,
+        size: style.size,
+        max_size: style.max_size,
+        flex_basis: style.flex_basis,
+        padding: style.padding,
+        border_widths: style.border_widths,
+        corner_radii: style.corner_radii,
+        background: style.background,
+        border_color: style.border_color,
+        button_size: click.size,
+        button_variant,
+        secondary_variant,
+        on_click: click.field,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn optional_ui_searches_only_selected_anchors() {
+        use crate::startup::UiFeatures;
+        let base = UiFeatures::default();
+        for (ui, expected) in [
+            (base, &[][..]),
+            (
+                UiFeatures {
+                    theme: true,
+                    ..base
+                },
+                THEME,
+            ),
+            (
+                UiFeatures {
+                    translation: true,
+                    ..base
+                },
+                TRANSLATION,
+            ),
+            (
+                UiFeatures {
+                    messaging: true,
+                    ..base
+                },
+                MESSAGING,
+            ),
+        ] {
+            let optional: Vec<_> = anchor_strings(ui)
+                .copied()
+                .filter(|text| {
+                    !COMMON.contains(text)
+                        && !QUESTS.contains(text)
+                        && !SPOTIFY.contains(text)
+                        && !BLOCKED_MESSAGES.contains(text)
+                })
+                .collect();
+            assert_eq!(optional, expected);
+        }
+    }
+
+    /// Maps the installed Phoenix without running any of its code and checks
+    /// that every locator succeeds. Skipped when Phoenix is not installed;
+    /// set PROTONCORD_PHOENIX to check another build.
+    #[test]
+    fn locates_installed_phoenix() {
+        let path = std::env::var_os("PROTONCORD_PHOENIX")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|local| PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
+            });
+        let Some(path) = path.filter(|path| path.is_file()) else {
+            eprintln!("Phoenix is not installed; skipping");
+            return;
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: DONT_RESOLVE_DLL_REFERENCES maps and relocates the image
+        // without resolving imports or running any of its code.
+        let base = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                DONT_RESOLVE_DLL_REFERENCES,
+            )
+        };
+        assert!(!base.is_null(), "could not map {}", path.display());
+        // SAFETY: the module stays mapped for the rest of the test process.
+        let image = unsafe { Image::at(base as usize) }.unwrap();
+        let rva = |address: usize| address - image.base();
+
+        let start = std::time::Instant::now();
+        let sites = crate::sites::Sites::find(
+            &image,
+            crate::startup::UiFeatures {
+                messaging: true,
+                translation: true,
+                theme: true,
+            },
+        );
+        eprintln!("full search: {:?}", start.elapsed());
+        // One pass over the data finds what a pass for each string does.
+        let needles: Vec<&[u8]> = anchor_strings(crate::startup::UiFeatures {
+            messaging: true,
+            translation: true,
+            theme: true,
+        })
+        .copied()
+        .chain([b"DESKTOP_PHOENIX".as_slice()])
+        .collect();
+        let each: Vec<Vec<usize>> = needles.iter().map(|needle| image.find_data(needle)).collect();
+        let all = image.find_data_all(&needles);
+        assert!(each == all, "one pass over the data found other strings");
+        // The call index answers exactly as a scan of all the code does.
+        let called: Vec<usize> = [
+            &sites.message_clone,
+            &sites.markdown_parse,
+            &sites.theme_sync,
+            &sites.composer_when_apps,
+            &sites.send_body,
+        ]
+        .into_iter()
+        .filter_map(|site| site.clone().ok())
+        .collect();
+        let scanned = image.call_references(&called);
+        let indexed = {
+            let _calls = image.index_calls();
+            image.call_references(&called)
+        };
+        assert!(scanned.len() > 3, "the sample of functions has few callers");
+        assert_eq!(scanned, indexed);
+        let start = std::time::Instant::now();
+        let section = section_at(&image, sites.section.clone().unwrap()).unwrap();
+        let visibility = visibility_at(&image, sites.visibility.clone().unwrap()).unwrap();
+        let gpui = gpui_at(
+            &image,
+            &section,
+            (
+                sites.upload_row.clone().unwrap(),
+                sites.upload_id.clone().unwrap(),
+            ),
+            (
+                sites.switch_section.clone().unwrap(),
+                sites.switch_id.clone().unwrap(),
+            ),
+            sites.style_debug.clone().unwrap(),
+        )
+        .unwrap();
+        let settings_plan = crate::settings::plan(&image, &sites).unwrap();
+        let (div_new, div_size) = settings_plan.div_info();
+        crate::composer::plan(
+            &image,
+            &sites.composer_render,
+            &sites.composer_when_apps,
+            &sites.composer_apps_closure,
+            &sites.composer_sticker_closure,
+            &sites.composer_send_closure,
+            &sites.composer_reply_mention,
+            &sites.style_debug,
+            div_new,
+            div_size,
+        )
+        .unwrap();
+        crate::gate::check(&image, sites.gate.clone().unwrap()).unwrap();
+        crate::window::refresh_token_offset(&image, sites.refresh_check.clone().unwrap()).unwrap();
+        let send = crate::send::plan(
+            &image,
+            &sites.send_body,
+            &sites.send_rest,
+            &sites.send_executor,
+            &sites.send_serializer,
+        )
+        .unwrap();
+        let serializer = send.serializer().clone().unwrap();
+        crate::reveal::plan(&image, &sites.markdown_parse, &sites.markdown_old).unwrap();
+        let quests = crate::quests::plan(
+            &image,
+            &sites.quest_bar,
+            &sites.bounty_bar,
+            &sites.quest_home,
+        )
+        .unwrap();
+        let translation = crate::translation::plan(
+            &image,
+            &sites.translation_menu,
+            &sites.translation_content,
+            &sites.translation_row,
+        )
+        .unwrap();
+        let projection = crate::projection::plan(
+            &image,
+            &sites.translation_row,
+            &sites.message_parse,
+            &sites.message_drop,
+            &sites.message_clone,
+            &sites.arc_message_new,
+            &sites.arc_prepared_new,
+            &sites.viewer_content,
+            true,
+        )
+        .unwrap();
+        assert!(!projection.viewer_failed());
+        let editing = crate::editing::plan(&image, &sites.edit_text).unwrap();
+        let spotify =
+            crate::spotify::plan(&image, &sites.spotify_pause, &sites.spotify_premium).unwrap();
+        let blocked_messages = crate::blocked_messages::plan(
+            &image,
+            &sites.blocked_spam_redaction,
+            &sites.blocked_build_timeline,
+            &sites.blocked_as_slices,
+            &sites.blocked_timeline_tick,
+            &sites.blocked_prepare_row,
+            &sites.blocked_rel_type,
+            &sites.blocked_is_ignored,
+            &sites.blocked_update_read_state,
+            &sites.blocked_update_last_msg,
+            &sites.blocked_update_dm_unread,
+            &sites.blocked_should_notify,
+            &sites.blocked_should_sound,
+            &sites.blocked_user_serialize,
+        )
+        .unwrap();
+        eprintln!(
+            "spotify: auto pause {:#x} premium {:#x}",
+            rva(sites.spotify_pause.clone().unwrap()),
+            rva(sites.spotify_premium.clone().unwrap())
+        );
+        eprintln!(
+            "blocked_messages: timeline {:#x} slices {:#x} tick {:#x} read_state {:#x} sound {:#x}",
+            rva(sites.blocked_build_timeline.clone().unwrap()),
+            rva(sites.blocked_as_slices.clone().unwrap()),
+            rva(sites.blocked_timeline_tick.clone().unwrap()),
+            rva(sites.blocked_update_read_state.clone().unwrap()),
+            rva(sites.blocked_should_sound.clone().unwrap()),
+        );
+        assert!(image.find_import("ole32.dll", "CoCreateInstance").is_some());
+        assert!(image.find_import("shell32.dll", "DragQueryFileW").is_some());
+        assert!(image.find_import("user32.dll", "GetClipboardData").is_some());
+        // The offline test module never executes. Check the ABI validators
+        // and that all detours can be installed on the located entries.
+        unsafe {
+            crate::quests::install(&image, quests).unwrap();
+            crate::translation::install(&image, translation).unwrap();
+            crate::projection::install(&image, projection).unwrap();
+            crate::projection::viewer_status().unwrap().unwrap();
+            crate::editing::install(&image, editing).unwrap();
+            crate::spotify::install(&image, spotify).unwrap();
+            crate::blocked_messages::install(&image, blocked_messages).unwrap();
+        }
+        eprintln!(
+            "send gates: body {:#x} rest {:#x} serializer {:#x}",
+            rva(sites.send_body.clone().unwrap()),
+            rva(sites.send_rest.clone().unwrap()),
+            rva(serializer)
+        );
+        eprintln!("editable text of a message: {:#x}", rva(editing));
+        eprintln!("planning from sites: {:?}", start.elapsed());
+        eprintln!(
+            "section {:#x} page {:#x}; visibility entry {:#x} -> {:#x}",
+            rva(section.function),
+            section.page_offset,
+            rva(visibility.entry),
+            visibility.value
+        );
+        eprintln!(
+            "location {:#x} div_new {:#x} flex {:#x} flex_col {:#x} child {:#x} into_any {:#x} \
+             text_block {:#x} button_new {:#x} alloc {:#x}",
+            rva(gpui.location),
+            rva(gpui.div_new),
+            rva(gpui.flex),
+            rva(gpui.flex_col),
+            rva(gpui.child),
+            rva(gpui.into_any),
+            rva(gpui.text_block),
+            rva(gpui.button_new),
+            rva(gpui.alloc)
+        );
+        eprintln!(
+            "switch new {:#x} row {:#x} size {:#x} on_change {:#x}; heading {:#x} child {:#x}",
+            rva(gpui.switch_new),
+            rva(gpui.switch_row),
+            gpui.switch_size,
+            gpui.on_change,
+            rva(gpui.heading),
+            rva(gpui.child_heading)
+        );
+        eprintln!(
+            "div {:#x} interactivity {:#x} style {:#x} gap {:#x} button {:#x} variant {:#x}={} on_click {:#x}",
+            gpui.div_size,
+            gpui.interactivity,
+            gpui.base_style,
+            gpui.gap,
+            gpui.button_size,
+            gpui.button_variant,
+            gpui.secondary_variant,
+            gpui.on_click
+        );
+    }
+
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+}

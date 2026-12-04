@@ -1,0 +1,1656 @@
+//! Keeps plaintext out of protected conversations.
+//!
+//! Independent gates sit on Phoenix's send path:
+//!
+//! - The **body gate**, in the construction of a new message's request body,
+//!   sees the account, channel and text of every message the user sends. In
+//!   a protected conversation it asks the encrypting plugin for ciphertext.
+//!   If there is none, it empties the text, so Discord refuses the message
+//!   and Phoenix shows it as failed.
+//! - The **edit gate**, in the serializer of every request's JSON body, sees
+//!   an edit of a message before its body is written. In a protected
+//!   conversation it asks the encrypting plugin for a new envelope for that
+//!   message, or empties the text, so the transport gate refuses the edit.
+//! - The **transport gate**, in the request builder every Discord API call
+//!   passes through, sees the route and the final body bytes. A request that
+//!   would carry anything but ciphertext into a protected conversation has
+//!   its body blanked before it can leave.
+//! - The **response gate**, in the REST executor that runs the serializer
+//!   and the builder, tells them which request is being built: the route is
+//!   kept in the executor's future. It also sees Discord's answers, and
+//!   points the uploads of drafts in protected conversations at the loopback
+//!   server (see `crate::drafts`).
+//!
+//! None depends on a plugin: with Secure Messaging unloaded, reloading or
+//! faulted, protected conversations cannot send. Layouts are documented in
+//! docs/phoenix-internals.md.
+
+use crate::{code, log, policy, settings, sites::Site};
+use protoncord_hook::{Image, memory};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::Cell,
+    collections::VecDeque,
+    sync::{Mutex, OnceLock, PoisonError, RwLock},
+    time::{Duration, Instant},
+};
+
+/// Loaded only by `CreateMessage`'s body construction: its field names.
+pub(crate) const BODY_ANCHOR: &[u8] = b"CreateMessagemobile_network_type";
+/// Loaded only by the REST request builder: the header names it adds.
+pub(crate) const REST_ANCHOR: &[u8] = b"x-discord-mfa-authorizationX-Fingerprint";
+/// Loaded only by the request body serializer: its error for a request
+/// whose own content type is not a header value.
+pub(crate) const SERIALIZER_ANCHOR: &[u8] = b"invalid Content-Type";
+
+/// `CreateMessage` fields.
+const CONTENT: usize = 0xE0;
+const CHANNEL: usize = 0x228;
+const ACCOUNT: usize = 0x230;
+/// `CreateMessage.attachments`: a `Vec` of uploaded attachments. A message
+/// with attachments is built elsewhere, after its drafts' uploads, and
+/// carries no channel or account at the offsets above.
+const ATTACHMENTS: usize = 0x110;
+/// An uploaded attachment's size and fields.
+const ATTACHMENT: usize = 0xF0;
+const FILENAME: usize = 0x28;
+const UPLOADED_FILENAME: usize = 0x40;
+const DESCRIPTION: usize = 0xA0;
+const CONTENT_TYPE: usize = 0xD0;
+const SPOILER: usize = 0xE8;
+/// The capacity Phoenix stores for an absent optional string.
+const ABSENT: usize = usize::MAX;
+/// `Option<bool>::None`.
+const NO_FLAG: u8 = 2;
+/// Where a request's route was once looked for: just past the request
+/// description, in whatever its caller keeps there. A send keeps the route
+/// `String` there; an edit keeps a pointer, then the route's pointer and
+/// length. Only a fallback now: see `request_paths`.
+const ROUTE: usize = 0x218;
+/// Where the REST executor's future keeps the route's pointer and length:
+/// its working copy, then the argument it was created with.
+const FUTURE_ROUTES: [usize; 2] = [0x1E8, 0x78];
+/// How much of the executor's future is searched for a route when neither
+/// place holds one.
+const FUTURE_WINDOW: usize = 0x400;
+/// A `serde_json::Value` holding a string: its first word, then the
+/// `String`. An object's first words are its entries' `Vec`.
+const VALUE_STRING: usize = 0x8000_0000_0000_0003;
+/// An entry of a JSON object: the key `String`, then the value.
+const ENTRY: usize = 0x68;
+const ENTRY_VALUE: usize = 0x18;
+/// More fields than any message body has.
+const MAX_FIELDS: usize = 64;
+/// How many pointers deep from the builder's output the body is looked for.
+/// It was found three deep, through the executor's frame, so offsets alone
+/// are not relied on: the body is recognised by its content.
+const BODY_DEPTH: u32 = 3;
+const BODY_WINDOW: usize = 0x100;
+
+/// Largest attachment the messaging download API will return.
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = crate::net::MAX_DOWNLOAD;
+
+type Function = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+
+/// Development observers (see `crate::probe`): called with a message before
+/// the body gate, with a request description before it is built, and with
+/// the built request after the transport gate. Unset in normal runs.
+pub(crate) struct Observers {
+    pub(crate) body: fn(usize),
+    pub(crate) before_request: fn(usize),
+    pub(crate) after_request: fn(usize, usize),
+}
+
+pub(crate) static OBSERVERS: OnceLock<Observers> = OnceLock::new();
+
+static BODY: OnceLock<Function> = OnceLock::new();
+static REST: OnceLock<Function> = OnceLock::new();
+static EXECUTOR: OnceLock<Function> = OnceLock::new();
+static SERIALIZER: OnceLock<Function> = OnceLock::new();
+
+thread_local! {
+    /// The REST executor future being polled on this thread. It runs the
+    /// serializer and the builder itself, and holds their request's route.
+    static POLLING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The request body serializer. The executor passes it the body and the
+/// request, as the edit gate expects, only if nothing else calls it.
+pub(crate) fn find_serializer(anchors: &settings::Anchors, executor: &Site) -> Site {
+    let site = unique(
+        anchors.functions_loading(SERIALIZER_ANCHOR),
+        "request body serializer",
+    )?;
+    if callers(anchors.image, site) != [executor.clone()?] {
+        return Err("the request body serializer is not called by the REST executor alone".into());
+    }
+    Ok(site)
+}
+
+/// The REST executor: the builder's only caller.
+pub(crate) fn find_executor(image: &Image, rest: &Site) -> Site {
+    match callers(image, rest.clone()?)[..] {
+        [one] => Ok(one),
+        ref several => Err(format!("the REST executor: {} candidates", several.len())),
+    }
+}
+
+pub(crate) fn find_body(anchors: &settings::Anchors) -> Site {
+    unique(
+        anchors.functions_loading(BODY_ANCHOR),
+        "message body construction",
+    )
+}
+
+pub(crate) fn find_rest(anchors: &settings::Anchors) -> Site {
+    unique(
+        anchors.functions_loading(REST_ANCHOR),
+        "REST request builder",
+    )
+}
+
+fn unique(mut found: Vec<usize>, what: &str) -> Site {
+    found.dedup();
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err(format!("this Phoenix build has no known {what}")),
+        _ => Err(format!("{what}: {} candidates", found.len())),
+    }
+}
+
+pub(crate) struct Plan {
+    body: usize,
+    rest: usize,
+    /// The REST executor: the builder's only caller.
+    executor: usize,
+    /// The request body serializer, for the edit gate. Without it edits in
+    /// protected conversations are refused.
+    serializer: Result<usize, String>,
+}
+
+impl Plan {
+    /// Whether only the edit gate could not be planned.
+    pub(crate) fn serializer_failed(&self) -> bool {
+        self.serializer.is_err()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn serializer(&self) -> &Result<usize, String> {
+        &self.serializer
+    }
+}
+
+fn check(image: &Image, site: usize, anchor: &[u8], what: &str) -> Result<usize, String> {
+    let entry = image.function(site).map(|(start, _)| start);
+    if entry != Some(site) || code::loads_text(image, site, anchor).is_none() {
+        return Err(format!("the {what} changed"));
+    }
+    Ok(site)
+}
+
+/// The functions that call `target`.
+fn callers(image: &Image, target: usize) -> Vec<usize> {
+    let mut callers: Vec<usize> = image
+        .call_references(&[target])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    callers
+}
+
+/// Whether the function starting at `function` has a `call rel32` of
+/// `target`.
+fn calls(image: &Image, function: usize, target: usize) -> bool {
+    image.function_code(function).is_some_and(|code| {
+        code.windows(5).enumerate().any(|(at, call)| {
+            let delta = i32::from_le_bytes(call[1..].try_into().unwrap()) as isize;
+            call[0] == 0xe8 && (function + at + 5).checked_add_signed(delta) == Some(target)
+        })
+    })
+}
+
+/// Checks the sites without searching the image. The search found the
+/// executor and the serializer by who calls what in the whole build; here
+/// each must still make that call, which a site from another build would not.
+pub(crate) fn plan(
+    image: &Image,
+    body: &Site,
+    rest: &Site,
+    executor: &Site,
+    serializer: &Site,
+) -> Result<Plan, String> {
+    let rest = check(image, rest.clone()?, REST_ANCHOR, "REST request builder")?;
+    let executor = executor.clone()?;
+    if !calls(image, executor, rest) {
+        return Err("the REST executor changed".into());
+    }
+    Ok(Plan {
+        body: check(
+            image,
+            body.clone()?,
+            BODY_ANCHOR,
+            "message body construction",
+        )?,
+        rest,
+        executor,
+        serializer: serializer.clone().and_then(|site| {
+            let site = check(image, site, SERIALIZER_ANCHOR, "request body serializer")?;
+            if !calls(image, executor, site) {
+                return Err("the REST executor no longer calls the request body serializer".into());
+            }
+            Ok(site)
+        }),
+    })
+}
+
+/// Hooks the gates.
+///
+/// # Safety
+/// No thread may run any of their functions: call it before Phoenix's entry
+/// point.
+pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
+    // SAFETY: forwarded from the caller; each detour has its target's
+    // four-register ABI.
+    unsafe {
+        let body = protoncord_hook::hook(image, plan.body, body_gate as *const () as usize)?;
+        let rest = protoncord_hook::hook(image, plan.rest, transport_gate as *const () as usize)?;
+        let _ = BODY.set(std::mem::transmute::<usize, Function>(body));
+        let _ = REST.set(std::mem::transmute::<usize, Function>(rest));
+        // Without it, drafts in protected conversations are refused.
+        match protoncord_hook::hook(image, plan.executor, response_gate as *const () as usize) {
+            Ok(executor) => {
+                let _ = EXECUTOR.set(std::mem::transmute::<usize, Function>(executor));
+            }
+            Err(error) => degrade(format!("cannot see Discord's answers: {error}")),
+        }
+        // Without it, the transport gate refuses edits in protected
+        // conversations.
+        match plan
+            .serializer
+            .and_then(|site| protoncord_hook::hook(image, site, serializer_gate as *const () as usize))
+        {
+            Ok(serializer) => {
+                let _ = SERIALIZER.set(std::mem::transmute::<usize, Function>(serializer));
+            }
+            Err(error) => degrade(format!("encrypted messages cannot be edited: {error}")),
+        }
+    }
+    Ok(())
+}
+
+/// What the gates could not do although they are installed. They are
+/// installed before the log is open, so it is kept for `crate::startup`.
+static DEGRADED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn degrade(what: String) {
+    DEGRADED.lock().unwrap_or_else(PoisonError::into_inner).push(what);
+}
+
+pub(crate) fn degraded() -> Vec<String> {
+    DEGRADED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+// ---------------------------------------------------------------------------
+// What counts as ciphertext.
+
+/// Whether this is a complete, canonical PCEM envelope or announcement.
+pub(crate) fn looks_encrypted(text: &str) -> bool {
+    protonncord_pcem::is_wire(text)
+}
+
+struct Authorized {
+    channel: u64,
+    /// The message an edit's envelope was sealed for; none for a new one.
+    message: Option<u64>,
+    digest: [u8; 32],
+    /// The encrypted files' names and uploaded names, for a message with
+    /// attachments.
+    files: Vec<(String, String)>,
+    expires: Instant,
+}
+
+static AUTHORIZED: Mutex<VecDeque<Authorized>> = Mutex::new(VecDeque::new());
+
+fn authorize(channel: u64, message: Option<u64>, text: &str, files: Vec<(String, String)>) {
+    let mut pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    if pending.len() >= 256 {
+        pending.pop_front();
+    }
+    pending.push_back(Authorized {
+        channel,
+        message,
+        digest: Sha256::digest(text).into(),
+        files,
+        // A message with attachments can wait for slow uploads ahead of it.
+        expires: Instant::now() + Duration::from_secs(120),
+    });
+}
+
+fn consume(channel: u64, message: Option<u64>, text: &str, files: &[(String, String)]) -> bool {
+    let mut pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    pending.retain(|record| record.expires > now);
+    let digest: [u8; 32] = Sha256::digest(text).into();
+    let Some(index) = pending.iter().position(|record| {
+        record.channel == channel && record.message == message && record.digest == digest && record.files == files
+    }) else {
+        return false;
+    };
+    pending.remove(index);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The encrypting plugin's hook.
+
+/// Writes the replacement text for a message.
+pub(crate) type Sink<'a> = &'a mut dyn FnMut(&str);
+
+/// Turns a message's text into ciphertext. Returns whether it wrote one.
+pub(crate) type Prepare = Box<dyn Fn(u64, u64, &str, Sink) -> bool + Send + Sync>;
+
+struct Preparer {
+    generation: u64,
+    prepare: Prepare,
+}
+
+static PREPARER: RwLock<Option<Preparer>> = RwLock::new(None);
+
+/// A file the user attached to a message being sent.
+pub(crate) struct File<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) mime: &'a str,
+    pub(crate) data: &'a [u8],
+    pub(crate) spoiler: bool,
+}
+
+/// A message with attachments, sealed: its envelope, and each encrypted
+/// file's name and bytes in the order of the files.
+pub(crate) struct Sealed {
+    pub(crate) envelope: String,
+    pub(crate) files: Vec<(String, Vec<u8>)>,
+}
+
+/// Seals a message's text and files: account, channel, text, files.
+pub(crate) type SealFiles = Box<dyn Fn(u64, u64, &str, &[File]) -> Option<Sealed> + Send + Sync>;
+
+static SEALER: RwLock<Option<(u64, SealFiles)>> = RwLock::new(None);
+
+/// One of the encrypting plugin's hooks for edits of the account's own
+/// encrypted messages: account, channel, message, text. Returns whether it
+/// wrote its answer.
+pub(crate) type Edit = Box<dyn Fn(u64, u64, u64, &str, Sink) -> bool + Send + Sync>;
+
+/// The encrypting plugin's hooks for edits.
+pub(crate) struct Editor {
+    /// Given a message's envelope, writes the text its editor starts with.
+    /// Without it the editor starts with the envelope.
+    pub(crate) open: Option<Edit>,
+    /// Given a message's new text, writes its new envelope.
+    pub(crate) seal: Edit,
+}
+
+static EDITOR: RwLock<Option<(u64, Editor)>> = RwLock::new(None);
+
+/// Installs the plugin hooks for edits; only the plugin that encrypts
+/// messages may hold them.
+pub(crate) fn set_editor(generation: u64, edit: Editor) -> Result<(), String> {
+    if PREPARER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_none_or(|preparer| preparer.generation != generation)
+    {
+        return Err("only the plugin that encrypts messages can edit them".into());
+    }
+    *EDITOR.write().unwrap_or_else(PoisonError::into_inner) = Some((generation, edit));
+    Ok(())
+}
+
+/// Removes the hooks for edits, if `generation` installed them.
+pub(crate) fn clear_editor(generation: u64) {
+    let mut editor = EDITOR.write().unwrap_or_else(PoisonError::into_inner);
+    if editor.as_ref().is_some_and(|(owner, _)| *owner == generation) {
+        *editor = None;
+    }
+}
+
+/// Installs the plugin hook that seals messages sent with attachments; only
+/// the plugin that encrypts messages may hold it.
+pub(crate) fn set_sealer(generation: u64, seal: SealFiles) -> Result<(), String> {
+    if PREPARER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_none_or(|preparer| preparer.generation != generation)
+    {
+        return Err("only the plugin that encrypts messages can seal attachments".into());
+    }
+    *SEALER.write().unwrap_or_else(PoisonError::into_inner) = Some((generation, seal));
+    Ok(())
+}
+
+/// Removes the hook that seals attachments, if `generation` installed it.
+/// Messages with attachments are then refused in protected conversations.
+pub(crate) fn clear_sealer(generation: u64) {
+    let mut sealer = SEALER.write().unwrap_or_else(PoisonError::into_inner);
+    if sealer.as_ref().is_some_and(|(owner, _)| *owner == generation) {
+        *sealer = None;
+    }
+}
+
+/// Installs the plugin hook that encrypts messages; only one plugin may
+/// hold it at a time.
+pub(crate) fn set_preparer(generation: u64, prepare: Prepare) -> Result<(), String> {
+    let mut slot = PREPARER.write().unwrap_or_else(PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|current| current.generation != generation)
+    {
+        return Err("another plugin already encrypts messages".into());
+    }
+    *slot = Some(Preparer { generation, prepare });
+    Ok(())
+}
+
+/// Removes everything a plugin generation installed here.
+pub(crate) fn revoke_generation(generation: u64) {
+    let mut slot = PREPARER.write().unwrap_or_else(PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|current| current.generation == generation)
+    {
+        *slot = None;
+        AUTHORIZED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+    let mut sealer = SEALER.write().unwrap_or_else(PoisonError::into_inner);
+    if sealer.as_ref().is_some_and(|(owner, _)| *owner == generation) {
+        *sealer = None;
+    }
+    drop(sealer);
+    let mut editor = EDITOR.write().unwrap_or_else(PoisonError::into_inner);
+    if editor.as_ref().is_some_and(|(owner, _)| *owner == generation) {
+        *editor = None;
+    }
+    drop(editor);
+    crate::reveal::revoke_generation(generation);
+    crate::projection::revoke_generation(generation);
+}
+
+fn prepare(account: u64, channel: u64, text: &str) -> Option<(u64, String)> {
+    let slot = PREPARER.read().unwrap_or_else(PoisonError::into_inner);
+    let preparer = slot.as_ref()?;
+    let mut output = String::new();
+    let mut sink = |part: &str| output.push_str(part);
+    (preparer.prepare)(account, channel, text, &mut sink).then_some((preparer.generation, output))
+}
+
+// ---------------------------------------------------------------------------
+// The body gate.
+
+/// A Rust `String`'s fields at `address`: capacity, pointer, length.
+pub(crate) fn string_at(address: usize) -> Option<(usize, usize, usize)> {
+    let bytes = memory::read(address, 24)?;
+    let word = |i: usize| usize::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    let (capacity, pointer, length) = (word(0), word(1), word(2));
+    // Bounded, since the bytes read may be another type entirely: a
+    // garbage length must not become a huge allocation.
+    (length <= capacity
+        && capacity <= 1 << 20
+        && (capacity == 0 || (pointer > 0x10000 && pointer >> 47 == 0)))
+        .then_some((capacity, pointer, length))
+}
+
+pub(crate) fn text_at(address: usize) -> Option<String> {
+    let (_, pointer, length) = string_at(address)?;
+    if length == 0 {
+        return Some(String::new());
+    }
+    String::from_utf8(memory::read(pointer, length)?).ok()
+}
+
+unsafe extern "C" fn body_gate(out: usize, message: usize, c: usize, d: usize) -> usize {
+    if let Some(observers) = OBSERVERS.get() {
+        let _ = std::panic::catch_unwind(|| (observers.body)(message));
+    }
+    let _ = std::panic::catch_unwind(|| guard_body(message));
+    let original = BODY.get().expect("installed before use");
+    // SAFETY: forwards the original arguments.
+    unsafe { original(out, message, c, d) }
+}
+
+fn guard_body(message: usize) {
+    if let Some((list, count)) = attachments_at(message)
+        && count > 0
+    {
+        return guard_files(message, list, count);
+    }
+    let (Some(channel), Some(account)) = (
+        memory::read_usize(message + CHANNEL),
+        memory::read_usize(message + ACCOUNT),
+    ) else {
+        return;
+    };
+    let (channel, account) = (channel as u64, account as u64);
+    let protected = policy::is_protected(account, channel);
+    let Some(text) = text_at(message + CONTENT) else {
+        if protected {
+            clear(message + CONTENT);
+            log(
+                "send",
+                "ERROR",
+                "refused a message whose text could not be read",
+            );
+        }
+        return;
+    };
+    if text.is_empty() || !protected {
+        return;
+    }
+    match prepare(account, channel, &text) {
+        Some((generation, ciphertext))
+            if looks_encrypted(&ciphertext) && replace(message + CONTENT, &ciphertext) =>
+        {
+            let current = PREPARER.read().unwrap_or_else(PoisonError::into_inner);
+            if current.as_ref().is_some_and(|p| p.generation == generation) {
+                authorize(channel, None, &ciphertext, Vec::new());
+                log(
+                    "send",
+                    "INFO",
+                    &format!("encrypted a message to a protected conversation ({} bytes)", ciphertext.len()),
+                );
+            } else {
+                log("send", "WARN", "the encrypting plugin changed during a send");
+            }
+        }
+        _ => {
+            clear(message + CONTENT);
+            log(
+                "send",
+                "WARN",
+                "refused a plaintext message to a protected conversation",
+            );
+        }
+    }
+}
+
+/// The `(pointer, length)` of a message's attachment list.
+fn attachments_at(message: usize) -> Option<(usize, usize)> {
+    let bytes = memory::read(message + ATTACHMENTS, 24)?;
+    let word = |i: usize| usize::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    let (capacity, pointer, length) = (word(0), word(1), word(2));
+    (length <= capacity && length <= protonncord_pcem::attachment::MAX_FILES).then_some((pointer, length))
+}
+
+/// A message with attachments. Its drafts' upload reservations say which
+/// conversation it is for; in a protected one its text and files are sealed
+/// together, the encrypted files uploaded, and the message rewritten to
+/// carry them, or its text is emptied so it is refused.
+fn guard_files(message: usize, list: usize, count: usize) {
+    let entries: Vec<usize> = (0..count).map(|index| list + index * ATTACHMENT).collect();
+    let read = |field: usize| entries.iter().map(|&entry| text_at(entry + field)).collect::<Option<Vec<_>>>();
+    let (Some(names), Some(uploaded)) = (read(FILENAME), read(UPLOADED_FILENAME)) else {
+        // The transport gate still refuses it in a protected conversation.
+        return log("send", "WARN", "cannot read the names of a message's attachments");
+    };
+    let Some((channel, files)) = crate::drafts::claim(&uploaded) else {
+        return;
+    };
+    match encrypt_files(message, channel, &entries, &names, files) {
+        Ok(size) => log(
+            "send",
+            "INFO",
+            &format!("encrypted a message with {count} attachment(s) to a protected conversation ({size} bytes uploaded)"),
+        ),
+        Err(error) => {
+            clear(message + CONTENT);
+            log("send", "WARN", &format!("refused a message with attachments to a protected conversation: {error}"));
+        }
+    }
+}
+
+/// The type of an uploaded file, from its first bytes: Phoenix may have
+/// converted an image to another format than its name says.
+fn sniff(data: &[u8]) -> Option<&'static str> {
+    if data.get(4..8) == Some(b"ftyp") {
+        if let Some(brand) = data.get(8..12) {
+            if matches!(brand, b"avif" | b"avis") {
+                return Some("image/avif");
+            }
+            if brand == b"qt  " {
+                return Some("video/quicktime");
+            }
+        }
+        return Some("video/mp4");
+    }
+    let signatures: [(&[u8], usize, &str); 7] = [
+        (b"\x89PNG\r\n\x1a\n", 0, "image/png"),
+        (b"\xff\xd8\xff", 0, "image/jpeg"),
+        (b"GIF8", 0, "image/gif"),
+        (b"WEBP", 8, "image/webp"),
+        (b"BM", 0, "image/bmp"),
+        (b"\x1a\x45\xdf\xa3", 0, "video/webm"),
+        (b"%PDF", 0, "application/pdf"),
+    ];
+    signatures
+        .iter()
+        .find(|(magic, at, _)| data.get(*at..at + magic.len()) == Some(*magic))
+        .map(|(_, _, mime)| *mime)
+}
+
+fn encrypt_files(
+    message: usize,
+    channel: u64,
+    entries: &[usize],
+    names: &[String],
+    files: Vec<Option<crate::drafts::File>>,
+) -> Result<usize, String> {
+    let account = account().ok_or(SESSION_UNAVAILABLE)?;
+    if !policy::is_protected(account, channel) {
+        return Err("the files were added in a protected conversation that no longer is".into());
+    }
+    let text = text_at(message + CONTENT).ok_or("cannot read the message text")?;
+    let data = files
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("an attachment's upload did not reach the loopback server")?;
+    let total = data.iter().try_fold(0usize, |sum, bytes| sum.checked_add(bytes.len()));
+    if data.iter().any(|bytes| bytes.is_empty()) || total.is_none_or(|total| total > protonncord_pcem::attachment::LIMIT) {
+        return Err("attachments must be between 1 byte and 500 MiB".into());
+    }
+    let mimes: Vec<String> = entries
+        .iter()
+        .zip(&data)
+        .map(|(&entry, bytes)| match sniff(bytes) {
+            Some(mime) => mime.to_owned(),
+            None => match memory::read_usize(entry + CONTENT_TYPE) {
+                Some(ABSENT) | None => String::new(),
+                Some(_) => text_at(entry + CONTENT_TYPE).unwrap_or_default(),
+            },
+        })
+        .collect();
+    let files: Vec<File> = (0..entries.len())
+        .map(|index| File {
+            name: &names[index],
+            mime: &mimes[index],
+            data: &data[index],
+            spoiler: memory::read(entries[index] + SPOILER, 1).is_some_and(|flag| flag[0] == 1),
+        })
+        .collect();
+    let (generation, sealed) = {
+        let slot = SEALER.read().unwrap_or_else(PoisonError::into_inner);
+        let (generation, seal) = slot.as_ref().ok_or("no plugin seals attachments")?;
+        (*generation, seal(account, channel, &text, &files).ok_or("Secure Messaging refused the files")?)
+    };
+    drop(files);
+    drop(data);
+    if sealed.files.len() != entries.len() || !looks_encrypted(&sealed.envelope) {
+        return Err("Secure Messaging returned an invalid sealed message".into());
+    }
+    let uploaded = crate::drafts::upload(channel, &sealed.files)?;
+    if SEALER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_none_or(|(owner, _)| *owner != generation)
+    {
+        return Err("the encrypting plugin changed during the send".into());
+    }
+    if !replace(message + CONTENT, &sealed.envelope) {
+        return Err("cannot write the encrypted text".into());
+    }
+    let mut files = Vec::with_capacity(entries.len());
+    for ((&entry, (name, _)), uploaded) in entries.iter().zip(&sealed.files).zip(uploaded) {
+        if !replace(entry + FILENAME, name) || !replace(entry + UPLOADED_FILENAME, &uploaded) {
+            return Err("cannot write an encrypted attachment".into());
+        }
+        // SAFETY: fields of an uploaded attachment in the message being
+        // built; an absent optional string leaves its old buffer unused.
+        unsafe {
+            *((entry + DESCRIPTION) as *mut usize) = ABSENT;
+            *((entry + CONTENT_TYPE) as *mut usize) = ABSENT;
+            *((entry + SPOILER) as *mut u8) = NO_FLAG;
+        }
+        files.push((name.clone(), uploaded));
+    }
+    authorize(channel, None, &sealed.envelope, files);
+    Ok(sealed.files.iter().map(|(_, bytes)| bytes.len()).sum())
+}
+
+/// Erases the text of the `String` at `address` and empties it.
+fn clear(address: usize) {
+    if let Some((_, pointer, length)) = string_at(address) {
+        // SAFETY: the String's buffer is writable for its length, and length 0
+        // keeps it valid.
+        unsafe {
+            if length > 0 {
+                std::ptr::write_bytes(pointer as *mut u8, 0, length);
+            }
+            *((address + 16) as *mut usize) = 0;
+        }
+    }
+}
+
+/// Replaces the `String` at `address` with `text`, in place if it fits,
+/// otherwise in a new buffer from Phoenix's allocator. The old text is
+/// erased.
+fn replace(address: usize, text: &str) -> bool {
+    let Some((capacity, pointer, length)) = string_at(address) else {
+        return false;
+    };
+    // SAFETY: the String's buffer is writable for its capacity; a new buffer
+    // comes from Phoenix's own allocator, which frees it later.
+    unsafe {
+        if length > 0 {
+            std::ptr::write_bytes(pointer as *mut u8, 0, length);
+        }
+        if text.len() <= capacity {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), pointer as *mut u8, text.len());
+            *((address + 16) as *mut usize) = text.len();
+            return true;
+        }
+        let Some(buffer) = settings::phoenix_alloc(text.len()) else {
+            return false;
+        };
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len());
+        // The old buffer is left erased; freeing it needs Phoenix's
+        // deallocator, which is not located.
+        *(address as *mut usize) = text.len();
+        *((address + 8) as *mut usize) = buffer as usize;
+        *((address + 16) as *mut usize) = text.len();
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The transport gate.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Creating a message in a conversation, or editing the one named.
+    Message(u64, Option<u64>),
+    /// Reserving an upload.
+    Upload(u64),
+}
+
+/// The conversation a route sends content into, if any.
+fn route(path: &str) -> Option<Route> {
+    let path = path.split('?').next()?;
+    let mut parts = path.trim_start_matches('/').split('/');
+    if parts.next()? != "channels" {
+        return None;
+    }
+    let channel = parts.next()?.parse().ok()?;
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("messages"), None, None) => Some(Route::Message(channel, None)),
+        (Some("messages"), Some(id), None) => Some(Route::Message(channel, Some(id.parse().ok()?))),
+        (Some("attachments"), None, None) => Some(Route::Upload(channel)),
+        _ => None,
+    }
+}
+
+/// The text at a pointer and length, if it can be a request's route.
+fn path_at(pointer: usize, length: usize) -> Option<String> {
+    if pointer < 0x10000 || pointer >> 47 != 0 || !(1..=2048).contains(&length) {
+        return None;
+    }
+    if memory::read(pointer, 1)?[0] != b'/' {
+        return None;
+    }
+    String::from_utf8(memory::read(pointer, length)?).ok()
+}
+
+/// What may be the route of the request being serialized or built on this
+/// thread, likeliest first. Phoenix keeps the route in the REST executor's
+/// future, not in the request description; where a caller kept its own copy
+/// just past the description is read too, in case the executor's future is
+/// not known.
+pub(crate) fn request_paths(request: usize) -> Vec<String> {
+    let mut paths = Vec::new();
+    let future = POLLING.try_with(Cell::get).unwrap_or(0);
+    if future != 0
+        && let Some(bytes) = memory::read(future, FUTURE_WINDOW)
+    {
+        let pair = |offset: usize| {
+            let word = |at: usize| usize::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            path_at(word(offset), word(offset + 8))
+        };
+        paths.extend(FUTURE_ROUTES.into_iter().filter_map(pair));
+        if paths.is_empty() {
+            // Another build's future: any route in it is checked.
+            paths.extend((0..=FUTURE_WINDOW - 16).step_by(8).filter_map(pair));
+        }
+    }
+    paths.extend(text_at(request + ROUTE).filter(|path| !path.is_empty()));
+    if let (Some(pointer), Some(length)) = (
+        memory::read_usize(request + ROUTE + 8),
+        memory::read_usize(request + ROUTE + 16),
+    ) {
+        paths.extend(path_at(pointer, length));
+    }
+    paths.dedup();
+    paths
+}
+
+/// The protected conversation a request sends content into, from any of
+/// its possible routes.
+fn protected_route(request: usize) -> Result<Option<Route>, Unrouted> {
+    let paths = request_paths(request);
+    if paths.is_empty() {
+        return Err(Unrouted);
+    }
+    Ok(paths.iter().filter_map(|path| route(path)).find(|route| {
+        let (Route::Message(channel, _) | Route::Upload(channel)) = *route;
+        policy::channel_protected(channel)
+    }))
+}
+
+/// No route of a request could be read.
+struct Unrouted;
+
+/// Only these serialized fields can cross the protected message boundary.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedBody {
+    content: Option<String>,
+    #[serde(rename = "nonce")]
+    _nonce: Option<DecimalId>,
+    message_reference: Option<Reply>,
+    #[serde(rename = "allowed_mentions")]
+    _allowed_mentions: Option<Mentions>,
+    #[serde(rename = "tts")]
+    _tts: Option<bool>,
+    #[serde(rename = "enforce_nonce")]
+    _enforce_nonce: Option<bool>,
+    #[serde(rename = "flags")]
+    _flags: Option<u64>,
+    #[serde(rename = "mobile_network_type")]
+    _mobile_network_type: Option<NetworkType>,
+    #[serde(rename = "activity")]
+    _activity: Option<()>,
+    #[serde(rename = "application_id")]
+    _application_id: Option<DecimalId>,
+    #[serde(rename = "poll")]
+    _poll: Option<()>,
+    attachments: Option<Vec<SentFile>>,
+    #[serde(rename = "files")]
+    _files: Option<Vec<Empty>>,
+    #[serde(rename = "sticker_ids")]
+    _stickers: Option<Vec<Empty>>,
+    #[serde(rename = "components")]
+    _components: Option<Vec<Empty>>,
+    #[serde(rename = "embeds")]
+    _embeds: Option<Vec<Empty>>,
+    #[serde(rename = "message_snapshots")]
+    _snapshots: Option<Vec<Empty>>,
+}
+
+#[derive(serde::Deserialize)]
+enum Empty {}
+
+/// An attachment of a protected message: an encrypted upload's names in a
+/// new message, or only the id of one an edited message keeps.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SentFile {
+    #[serde(rename = "id")]
+    _id: DecimalId,
+    filename: Option<String>,
+    uploaded_filename: Option<String>,
+    #[serde(rename = "is_clip")]
+    _clip: Option<bool>,
+    #[serde(rename = "is_thumbnail")]
+    _thumbnail: Option<bool>,
+}
+
+/// Phoenix sends its network type as a number or a short word such as
+/// `"unknown"`; free text never fits.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+struct NetworkType;
+
+impl TryFrom<serde_json::Value> for NetworkType {
+    type Error = &'static str;
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        if value.is_u64()
+            || value.as_str().is_some_and(|s| {
+                (1..=32).contains(&s.len())
+                    && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        {
+            Ok(Self)
+        } else {
+            Err("invalid network type")
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+struct DecimalId;
+
+impl TryFrom<serde_json::Value> for DecimalId {
+    type Error = &'static str;
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        if value.is_u64()
+            || value.as_str().is_some_and(|s| {
+                !s.is_empty()
+                    && s.len() <= 20
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && s.parse::<u64>().is_ok()
+            })
+        {
+            Ok(Self)
+        } else {
+            Err("invalid numeric message field")
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    #[serde(rename = "type")]
+    kind: Option<u8>,
+    #[serde(rename = "message_id")]
+    _message_id: DecimalId,
+    #[serde(rename = "channel_id")]
+    _channel_id: Option<DecimalId>,
+    #[serde(rename = "guild_id")]
+    _guild_id: Option<DecimalId>,
+    #[serde(rename = "fail_if_not_exists")]
+    _fail: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mentions {
+    #[serde(rename = "replied_user")]
+    _replied_user: Option<bool>,
+    #[serde(rename = "users")]
+    _users: Option<Vec<DecimalId>>,
+    #[serde(rename = "roles")]
+    _roles: Option<Vec<DecimalId>>,
+    #[serde(rename = "parse")]
+    _parse: Option<Vec<MentionKind>>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MentionKind {
+    Users,
+    Roles,
+    Everyone,
+}
+
+#[cfg(test)]
+fn body_allowed(route: &Route, body: &[u8]) -> bool {
+    body_verdict(route, body).is_ok()
+}
+
+/// Why a body may not cross into a protected conversation, if it may not.
+fn body_verdict(route: &Route, body: &[u8]) -> Result<(), &'static str> {
+    if body.is_empty() {
+        return Ok(());
+    }
+    let Route::Message(channel, edited) = *route else {
+        return Err("uploads are not allowed");
+    };
+    let message = serde_json::from_slice::<ProtectedBody>(body)
+        .map_err(|_| "the body has fields a protected message may not carry")?;
+    if message
+        .message_reference
+        .and_then(|r| r.kind)
+        .is_some_and(|k| k != 0)
+    {
+        return Err("forwards are not allowed");
+    }
+    let attachments = message.attachments.unwrap_or_default();
+    if edited.is_some() {
+        // An edit keeps the message's encrypted files by their ids: it can
+        // neither name nor upload one. Its text is a new envelope sealed for
+        // that message, or is left alone; emptying it would destroy the
+        // envelope of a message with files.
+        if attachments.iter().any(|file| file.filename.is_some() || file.uploaded_filename.is_some()) {
+            return Err("an edit may not change the message's attachments");
+        }
+        return match message.content.as_deref() {
+            None => Ok(()),
+            Some("") => Err("an edit may not empty the message"),
+            Some(content) if !looks_encrypted(content) => Err("the text is not encrypted"),
+            Some(content) if consume(channel, edited, content, &[]) => Ok(()),
+            Some(_) => Err("the encrypted text was not authorized for this edit"),
+        };
+    }
+    let files: Vec<(String, String)> = attachments
+        .into_iter()
+        .map(|file| file.filename.zip(file.uploaded_filename))
+        .collect::<Option<_>>()
+        .ok_or("an attachment is not an encrypted upload")?;
+    let content = message.content.as_deref().unwrap_or("");
+    if content.is_empty() && files.is_empty() {
+        Ok(())
+    } else if !looks_encrypted(content) {
+        Err("the text is not encrypted")
+    } else if consume(channel, None, content, &files) {
+        Ok(())
+    } else {
+        Err("the encrypted text was not authorized for this send")
+    }
+}
+
+/// A JSON body's top-level field names, for diagnosing refusals; no values.
+fn field_names(body: &[u8]) -> String {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(fields)) => fields.keys().cloned().collect::<Vec<_>>().join(","),
+        _ => "not a JSON object".into(),
+    }
+}
+
+unsafe extern "C" fn transport_gate(
+    out: usize,
+    client: usize,
+    request: usize,
+    flag: usize,
+) -> usize {
+    if let Some(observers) = OBSERVERS.get() {
+        let _ = std::panic::catch_unwind(|| (observers.before_request)(request));
+    }
+    let original = REST.get().expect("installed before use");
+    // SAFETY: forwards the original arguments.
+    let result = unsafe { original(out, client, request, flag) };
+    let _ = std::panic::catch_unwind(|| crate::session::observe(client));
+    let _ = std::panic::catch_unwind(|| guard_request(out, request));
+    if let Some(observers) = OBSERVERS.get() {
+        let _ = std::panic::catch_unwind(|| (observers.after_request)(out, request));
+    }
+    result
+}
+
+/// A request whose route cannot be read at all: Phoenix changed under the
+/// gates. While any conversation is protected, no message leaves with text
+/// that is not ciphertext.
+fn guard_unrouted(out: usize) {
+    if !policy::any_protected() {
+        return;
+    }
+    let Some((pointer, length)) = find_json_body(out) else { return };
+    let plain = memory::read(pointer, length).is_none_or(|bytes| {
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(body) => body
+                .get("content")
+                .is_some_and(|content| content.as_str().is_none_or(|text| !text.is_empty() && !looks_encrypted(text))),
+            Err(_) => true,
+        }
+    });
+    if plain {
+        // SAFETY: as in `guard_request`.
+        unsafe { std::ptr::write_bytes(pointer as *mut u8, b' ', length) };
+        log(
+            "send",
+            "ERROR",
+            &format!("blanked a {length}-byte message request whose route could not be read"),
+        );
+    }
+}
+
+fn guard_request(out: usize, request: usize) {
+    let route = match protected_route(request) {
+        Ok(Some(route)) => route,
+        Ok(None) => return,
+        Err(Unrouted) => return guard_unrouted(out),
+    };
+    let Some((pointer, length)) = find_json_body(out) else {
+        // Bodiless requests (history, deletes) carry nothing to check, but a
+        // history load brings envelopes to show decrypted.
+        crate::reveal::schedule();
+        return;
+    };
+    if length == 0 {
+        return;
+    }
+    let Some(bytes) = memory::read(pointer, length) else {
+        return log("send", "ERROR", "cannot read a request body to a protected conversation");
+    };
+    if let Route::Upload(channel) = route
+        && EXECUTOR.get().is_some()
+    {
+        // SAFETY: the buffer was just read and confirmed to be the request's
+        // JSON body, writable heap memory for its length; names keep theirs.
+        let body = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, length) };
+        if crate::drafts::disguise(channel, body) {
+            return log("send", "INFO", "reserved an upload for a draft in a protected conversation under a random name");
+        }
+    }
+    let Err(reason) = body_verdict(&route, &bytes) else {
+        return log(
+            "send",
+            "INFO",
+            &format!("checked a {length}-byte request to a protected conversation"),
+        );
+    };
+    let fields = field_names(&bytes);
+    // SAFETY: the buffer was just read and confirmed to be the request's JSON
+    // body, which is writable heap memory for its length.
+    unsafe { std::ptr::write_bytes(pointer as *mut u8, b' ', length) };
+    log(
+        "send",
+        "WARN",
+        &format!(
+            "blanked a {length}-byte request to a protected conversation: {reason} (fields: {fields})"
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The edit gate.
+
+unsafe extern "C" fn serializer_gate(out: usize, value: usize, request: usize, d: usize) -> usize {
+    let _ = std::panic::catch_unwind(|| guard_edit(value, request));
+    let original = SERIALIZER.get().expect("installed before use");
+    // SAFETY: forwards the original arguments.
+    unsafe { original(out, value, request, d) }
+}
+
+/// The `String` of field `key` of the JSON object at `value`, if it is a
+/// string. Anything that does not look like an object has none.
+fn object_string(value: usize, key: &str) -> Option<usize> {
+    let bytes = memory::read(value, 24)?;
+    let word = |i: usize| usize::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    let (capacity, entries, count) = (word(0), word(1), word(2));
+    // Every other kind of value has the top bit of its first word set.
+    if capacity >> 63 != 0 || count > capacity || count > MAX_FIELDS {
+        return None;
+    }
+    (0..count)
+        .map(|index| entries + index * ENTRY)
+        .find(|&entry| text_at(entry).as_deref() == Some(key))
+        .filter(|&entry| memory::read_usize(entry + ENTRY_VALUE) == Some(VALUE_STRING))
+        .map(|entry| entry + ENTRY_VALUE + 8)
+}
+
+fn edit(account: u64, channel: u64, message: u64, text: &str) -> Option<(u64, String)> {
+    let slot = EDITOR.read().unwrap_or_else(PoisonError::into_inner);
+    let (generation, editor) = slot.as_ref()?;
+    let mut output = String::new();
+    let mut sink = |part: &str| output.push_str(part);
+    (editor.seal)(account, channel, message, text, &mut sink).then_some((*generation, output))
+}
+
+/// The text the editor of the account's own message starts with, given the
+/// envelope the message holds: what the encrypting plugin opens it to. Runs
+/// on Phoenix's UI thread, so it never waits for a plugin being replaced.
+pub(crate) fn editable(account: u64, channel: u64, message: u64, envelope: &str) -> Option<String> {
+    let slot = match EDITOR.try_read() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    let open = slot.as_ref()?.1.open.as_ref()?;
+    let mut output = String::new();
+    let mut sink = |part: &str| output.push_str(part);
+    open(account, channel, message, envelope, &mut sink).then_some(output)
+}
+
+/// An edit of a message in a protected conversation, before its body is
+/// serialized: its new text becomes a new envelope for that message, or is
+/// emptied, and the transport gate then refuses the edit.
+fn guard_edit(value: usize, request: usize) {
+    if value == 0 {
+        return;
+    }
+    let Ok(Some(Route::Message(channel, Some(message)))) = protected_route(request) else {
+        return;
+    };
+    // A body without text (an embed suppressed) has nothing to encrypt; one
+    // laid out otherwise is left to the transport gate.
+    let Some(content) = object_string(value, "content") else {
+        return;
+    };
+    let Some(text) = text_at(content) else {
+        clear(content);
+        return log("send", "ERROR", "refused an edit whose text could not be read");
+    };
+    // An envelope typed by hand was sealed for no edit: the transport gate
+    // refuses it.
+    if text.is_empty() || looks_encrypted(&text) {
+        return;
+    }
+    let sealed = account().and_then(|account| {
+        if !policy::is_protected(account, channel) {
+            return None;
+        }
+        edit(account, channel, message, &text)
+    });
+    match sealed {
+        Some((generation, ciphertext)) if looks_encrypted(&ciphertext) && replace(content, &ciphertext) => {
+            let current = EDITOR.read().unwrap_or_else(PoisonError::into_inner);
+            if current.as_ref().is_some_and(|(owner, _)| *owner == generation) {
+                authorize(channel, Some(message), &ciphertext, Vec::new());
+                log(
+                    "send",
+                    "INFO",
+                    &format!("encrypted an edit in a protected conversation ({} bytes)", ciphertext.len()),
+                );
+            } else {
+                log("send", "WARN", "the encrypting plugin changed during an edit");
+            }
+        }
+        _ => {
+            clear(content);
+            log("send", "WARN", "refused a plaintext edit in a protected conversation");
+        }
+    }
+}
+
+unsafe extern "C" fn response_gate(out: usize, future: usize, context: usize, d: usize) -> usize {
+    let original = EXECUTOR.get().expect("installed before use");
+    let previous = POLLING.try_with(|polling| polling.replace(future)).unwrap_or(0);
+    // SAFETY: forwards the original arguments.
+    let result = unsafe { original(out, future, context, d) };
+    let _ = POLLING.try_with(|polling| polling.set(previous));
+    let _ = std::panic::catch_unwind(|| {
+        if crate::drafts::awaiting() {
+            redirect_answer(out);
+        }
+    });
+    result
+}
+
+/// Finds Discord's answer to an upload reservation a few pointers deep from
+/// the executor's output and points its upload URLs at the loopback server.
+fn redirect_answer(out: usize) {
+    fn search(address: usize, depth: u32, seen: &mut Vec<usize>) -> bool {
+        if seen.contains(&address) || seen.len() > 4096 {
+            return false;
+        }
+        seen.push(address);
+        let Some(bytes) = memory::read(address, BODY_WINDOW) else {
+            return false;
+        };
+        let word = |i: usize| usize::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        for offset in (0..BODY_WINDOW - 16).step_by(8) {
+            let (pointer, length) = (word(offset), word(offset + 8));
+            if pointer < 0x10000 || pointer >> 47 != 0 {
+                continue;
+            }
+            if (2..=1 << 20).contains(&length)
+                && memory::read(pointer, 1).is_some_and(|first| first[0] == b'{')
+                && memory::read(pointer, length).is_some_and(|body| memchr::memmem::find(&body, b"\"upload_url\"").is_some())
+            {
+                // SAFETY: a readable heap buffer holding the JSON answer;
+                // it is rewritten in place at its own length.
+                let body = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, length) };
+                if crate::drafts::redirect(body) {
+                    log("send", "INFO", "a draft's upload in a protected conversation stays on this computer");
+                    return true;
+                }
+            }
+            if depth > 0 && search(pointer, depth - 1, seen) {
+                return true;
+            }
+        }
+        false
+    }
+    search(out, BODY_DEPTH, &mut Vec::new());
+}
+
+/// The request's JSON body, found by content a few pointers deep from the
+/// builder's output: a buffer that parses as a JSON object carrying message
+/// or upload fields. Only such a buffer is ever written to.
+pub(crate) fn find_json_body(out: usize) -> Option<(usize, usize)> {
+    fn search(address: usize, depth: u32, seen: &mut Vec<usize>) -> Option<(usize, usize)> {
+        if seen.contains(&address) || seen.len() > 4096 {
+            return None;
+        }
+        seen.push(address);
+        let bytes = memory::read(address, BODY_WINDOW)?;
+        let word = |i: usize| usize::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        for offset in (0..BODY_WINDOW - 16).step_by(8) {
+            let (pointer, length) = (word(offset), word(offset + 8));
+            if pointer < 0x10000 || pointer >> 47 != 0 {
+                continue;
+            }
+            if (2..=1 << 20).contains(&length)
+                && memory::read(pointer, 1).is_some_and(|first| first[0] == b'{')
+                && memory::read(pointer, length).is_some_and(|body| is_message_json(&body))
+            {
+                return Some((pointer, length));
+            }
+            if depth > 0 {
+                if let Some(found) = search(pointer, depth - 1, seen) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    search(out, BODY_DEPTH, &mut Vec::new())
+}
+
+/// The fields a message or upload request can carry: every field of
+/// `ProtectedBody`. A body with any of them is checked, so that one without
+/// text (a poll, a forward, embeds alone) is not taken for no body at all.
+const MESSAGE_FIELDS: [&str; 17] = [
+    "content",
+    "nonce",
+    "message_reference",
+    "allowed_mentions",
+    "tts",
+    "enforce_nonce",
+    "flags",
+    "mobile_network_type",
+    "activity",
+    "application_id",
+    "poll",
+    "attachments",
+    "files",
+    "sticker_ids",
+    "components",
+    "embeds",
+    "message_snapshots",
+];
+
+/// Whether `body` is a JSON object with the fields of a message or upload
+/// request.
+fn is_message_json(body: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<serde_json::Value>(body),
+        Ok(serde_json::Value::Object(fields))
+            if MESSAGE_FIELDS.iter().any(|key| fields.contains_key(*key))
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-band operations use the session `crate::session` recognises in
+// Phoenix's REST client; until Phoenix has made a request there is none.
+pub(crate) const SESSION_UNAVAILABLE: &str =
+    "Waiting for Discord sign-in";
+
+pub(crate) fn account() -> Option<u64> {
+    crate::session::account()
+}
+
+/// Downloads an attachment from Discord's CDN for `(channel, attachment_id)`.
+pub(crate) fn download_attachment(
+    channel: u64,
+    attachment_id: u64,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if max_bytes == 0 || max_bytes > MAX_ATTACHMENT_BYTES {
+        return Err("attachment download limit is out of bounds".into());
+    }
+    crate::net::download_cdn(url, channel, attachment_id, max_bytes)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn announcement() -> String {
+        let identity = protonncord_pcem::Identity::generate(protonncord_pcem::now()).unwrap();
+        protonncord_pcem::announce(&identity, "100000000000000001").unwrap()
+    }
+
+    #[test]
+    fn only_encoded_envelopes_look_encrypted() {
+        assert!(looks_encrypted(&announcement()));
+        assert!(!looks_encrypted("PCEM3:hello"));
+        assert!(!looks_encrypted("PCEK1:{}"));
+        assert!(!looks_encrypted("hello"));
+        assert!(!looks_encrypted(&format!("PCEM3:{}", "x".repeat(2000))));
+    }
+
+    #[test]
+    fn routes_name_the_conversation_content_goes_into() {
+        assert_eq!(route("/channels/12/messages"), Some(Route::Message(12, None)));
+        assert_eq!(route("/channels/12/messages/34"), Some(Route::Message(12, Some(34))));
+        assert_eq!(route("channels/12/messages/34"), Some(Route::Message(12, Some(34))));
+        assert_eq!(route("/channels/12/messages/x"), None);
+        assert_eq!(
+            route("/channels/12/messages?around=5"),
+            Some(Route::Message(12, None))
+        );
+        assert_eq!(route("/channels/12/attachments"), Some(Route::Upload(12)));
+        assert_eq!(route("/channels/12/messages/34/ack"), None);
+        assert_eq!(route("/channels/12/typing"), None);
+        assert_eq!(route("/users/@me"), None);
+    }
+
+    #[test]
+    fn only_ciphertext_bodies_pass() {
+        let message = Route::Message(1, None);
+        let envelope = announcement();
+        let encrypted =
+            serde_json::json!({"content": &envelope, "nonce": "1", "tts": false}).to_string();
+        assert!(!body_allowed(&message, encrypted.as_bytes()));
+        authorize(1, None, &envelope, Vec::new());
+        assert!(!body_allowed(&Route::Message(2, None), encrypted.as_bytes()));
+        // An envelope sealed for a new message cannot replace an old one.
+        assert!(!body_allowed(&Route::Message(1, Some(7)), encrypted.as_bytes()));
+        assert!(body_allowed(&message, encrypted.as_bytes()));
+        assert!(!body_allowed(&message, encrypted.as_bytes()));
+        assert!(body_allowed(&message, b""));
+        assert!(body_allowed(
+            &message,
+            br#"{"content":"","message_reference":{"message_id":"1"}}"#
+        ));
+        assert!(!body_allowed(
+            &message,
+            br#"{"content":"","message_reference":{"message_id":"1","type":1}}"#
+        ));
+        assert!(!body_allowed(&message, br#"{"content":"hello"}"#));
+        // Phoenix's own send body, as captured from a protected send.
+        let phoenix = serde_json::json!({
+            "content": &envelope, "enforce_nonce": true, "flags": 0,
+            "mobile_network_type": "unknown", "nonce": "1445678901234567890", "tts": false,
+        })
+        .to_string();
+        authorize(1, None, &envelope, Vec::new());
+        assert!(body_allowed(&message, phoenix.as_bytes()));
+        assert!(!body_allowed(
+            &message,
+            br#"{"content":"","mobile_network_type":"Secret Text"}"#
+        ));
+        for body in [
+            r#"{"content":"secret","content":""}"#,
+            r#"{"content":"","new_message_field":"secret"}"#,
+            r#"{"content":"","nonce":"secret"}"#,
+            r#"{"content":"","allowed_mentions":{"users":["secret"]}}"#,
+            r#"{"content":"","message_reference":{"message_id":"1","caption":"secret"}}"#,
+            r#"{"content":"","embeds":[{"title":"secret"}]}"#,
+        ] {
+            assert!(!body_allowed(&message, body.as_bytes()));
+        }
+        assert!(!body_allowed(
+            &message,
+            br#"{"content":"","attachments":[{"id":"0"}]}"#
+        ));
+        assert!(!body_allowed(
+            &message,
+            br#"{"content":"","sticker_ids":["1"]}"#
+        ));
+        assert!(!body_allowed(
+            &message,
+            br#"{"content":"","files":[{"id":"0"}]}"#
+        ));
+        assert!(!body_allowed(&message, b"--boundary\r\n"));
+        assert!(!body_allowed(&Route::Upload(1), br#"{"files":[]}"#));
+    }
+
+    #[test]
+    fn only_authorized_encrypted_attachments_pass() {
+        let message = Route::Message(3, None);
+        let envelope = announcement();
+        let body = |filename: &str, uploaded: &str| {
+            serde_json::json!({
+                "content": &envelope, "nonce": "1",
+                "attachments": [{"id": "0", "filename": filename, "uploaded_filename": uploaded}],
+            })
+            .to_string()
+        };
+        let file = ("pc-AAAAAAAAAAAAAAAAAAAAAA-0.pcaf".to_owned(), "slot/pc".to_owned());
+        assert!(!body_allowed(&message, body(&file.0, &file.1).as_bytes()));
+        authorize(3, None, &envelope, vec![file.clone()]);
+        assert!(!body_allowed(&message, body("photo.png", &file.1).as_bytes()));
+        authorize(3, None, &envelope, vec![file.clone()]);
+        assert!(body_allowed(&message, body(&file.0, &file.1).as_bytes()));
+        authorize(3, None, &envelope, vec![file.clone()]);
+        // Attachments never pass without the encrypted text they were sealed with.
+        let bare = serde_json::json!({
+            "content": "", "attachments": [{"id": "0", "filename": &file.0, "uploaded_filename": &file.1}],
+        })
+        .to_string();
+        assert!(!body_allowed(&message, bare.as_bytes()));
+        let described = serde_json::json!({
+            "content": &envelope,
+            "attachments": [{"id": "0", "filename": &file.0, "uploaded_filename": &file.1, "description": "secret"}],
+        })
+        .to_string();
+        assert!(!body_allowed(&message, described.as_bytes()));
+        // A new message cannot adopt a file by its id alone.
+        let adopted = serde_json::json!({"content": &envelope, "attachments": [{"id": "5"}]}).to_string();
+        assert!(!body_allowed(&message, adopted.as_bytes()));
+    }
+
+    #[test]
+    fn an_edit_carries_only_an_envelope_sealed_for_its_message() {
+        let edit = Route::Message(4, Some(9));
+        let envelope = announcement();
+        let body = serde_json::json!({"content": &envelope}).to_string();
+        assert!(!body_allowed(&edit, body.as_bytes()));
+        // Sealed for another message, a new message or another conversation.
+        authorize(4, Some(8), &envelope, Vec::new());
+        authorize(4, None, &envelope, Vec::new());
+        authorize(5, Some(9), &envelope, Vec::new());
+        assert!(!body_allowed(&edit, body.as_bytes()));
+        authorize(4, Some(9), &envelope, Vec::new());
+        // Nor can an edit's envelope be sent as a new message.
+        assert!(!body_allowed(&Route::Message(6, None), body.as_bytes()));
+        assert!(body_allowed(&edit, body.as_bytes()));
+        assert!(!body_allowed(&edit, body.as_bytes()));
+        assert!(!body_allowed(&edit, br#"{"content":"hello"}"#));
+        // A refused edit's emptied text must not wipe the old envelope.
+        assert!(!body_allowed(&edit, br#"{"content":""}"#));
+        // Without text nothing is said: an embed hidden, the files kept.
+        assert!(body_allowed(&edit, br#"{"flags":4}"#));
+        assert!(body_allowed(&edit, br#"{"attachments":[{"id":"5"}]}"#));
+        authorize(4, Some(9), &envelope, Vec::new());
+        let kept = serde_json::json!({"content": &envelope, "attachments": [{"id": "5"}]}).to_string();
+        assert!(body_allowed(&edit, kept.as_bytes()));
+        for body in [
+            r#"{"attachments":[{"id":"5","filename":"secret.txt"}]}"#,
+            r#"{"attachments":[{"id":"0","filename":"a.pcaf","uploaded_filename":"slot/a"}]}"#,
+            r#"{"attachments":[{"id":"5","description":"secret"}]}"#,
+            r#"{"embeds":[{"title":"secret"}]}"#,
+        ] {
+            assert!(!body_allowed(&edit, body.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn a_body_without_text_is_still_found_and_checked() {
+        // Each of these says something, and none is ciphertext.
+        for body in [
+            r#"{"embeds":[{"title":"secret"}]}"#,
+            r#"{"poll":{"question":{"text":"secret"}}}"#,
+            r#"{"message_reference":{"type":1,"message_id":"5"}}"#,
+            r#"{"components":[{"type":10,"content":"secret"}]}"#,
+            r#"{"message_snapshots":[{"message":{"content":"secret"}}]}"#,
+            r#"{"activity":{"type":1,"party_id":"secret"}}"#,
+        ] {
+            assert!(is_message_json(body.as_bytes()), "{body}");
+            assert!(!body_allowed(&Route::Message(4, None), body.as_bytes()), "{body}");
+            assert!(!body_allowed(&Route::Message(4, Some(9)), body.as_bytes()), "{body}");
+        }
+        // Every field the boundary knows marks a body as a message's.
+        for field in MESSAGE_FIELDS {
+            assert!(is_message_json(format!(r#"{{"{field}":null}}"#).as_bytes()), "{field}");
+            assert!(body_allowed(&Route::Message(4, None), format!(r#"{{"{field}":null}}"#).as_bytes()), "{field}");
+        }
+        assert!(!is_message_json(br#"{"limit":50}"#));
+        assert!(!is_message_json(br#"["content"]"#));
+    }
+
+    /// A JSON object as Phoenix's `serde_json` lays one out: the entries'
+    /// `Vec`, each entry a key `String`, the value, then a hash.
+    #[repr(C)]
+    struct Entry {
+        key: String,
+        tag: usize,
+        text: String,
+        rest: [usize; 6],
+    }
+
+    #[test]
+    fn an_edit_body_gives_up_its_text() {
+        assert_eq!(std::mem::size_of::<Entry>(), ENTRY);
+        assert_eq!(std::mem::size_of::<String>(), 24);
+        // `String`'s fields are capacity, pointer, length here, as read.
+        let probe = String::with_capacity(40);
+        let words: [usize; 3] = unsafe { std::mem::transmute_copy(&probe) };
+        if words != [probe.capacity(), probe.as_ptr() as usize, 0] {
+            return;
+        }
+        let entry = |key: &str, tag: usize, text: &str| Entry { key: key.into(), tag, text: text.into(), rest: [0; 6] };
+        let entries = vec![
+            entry("flags", VALUE_STRING - 1, ""),
+            entry("content", VALUE_STRING, "hello"),
+        ];
+        let object: [usize; 3] = [entries.capacity(), entries.as_ptr() as usize, entries.len()];
+        let content = object_string(object.as_ptr() as usize, "content").unwrap();
+        assert_eq!(text_at(content).as_deref(), Some("hello"));
+        // A number is not text, and a string is not an object.
+        assert_eq!(object_string(object.as_ptr() as usize, "flags"), None);
+        assert_eq!(object_string(object.as_ptr() as usize, "nonce"), None);
+        let string: [usize; 3] = [VALUE_STRING, entries.as_ptr() as usize, 2];
+        assert_eq!(object_string(string.as_ptr() as usize, "content"), None);
+    }
+
+    #[test]
+    fn a_route_is_read_from_the_executor_future() {
+        let path = "/channels/12/messages/34";
+        let mut future = vec![0usize; FUTURE_WINDOW / 8];
+        // Nothing past the request description either.
+        let request = vec![0usize; (ROUTE + 24) / 8 + 1];
+        let request = request.as_ptr() as usize;
+        assert!(request_paths(request).is_empty());
+        POLLING.with(|polling| polling.set(future.as_ptr() as usize));
+        assert!(request_paths(request).is_empty());
+        future[FUTURE_ROUTES[0] / 8] = path.as_ptr() as usize;
+        future[FUTURE_ROUTES[0] / 8 + 1] = path.len();
+        assert_eq!(request_paths(request), [path]);
+        // Elsewhere in another build's future.
+        future[FUTURE_ROUTES[0] / 8] = 0;
+        future[0x130 / 8] = path.as_ptr() as usize;
+        future[0x130 / 8 + 1] = path.len();
+        assert_eq!(request_paths(request), [path]);
+        // Text that is no route is not one.
+        let other = "channels";
+        future[0x130 / 8] = other.as_ptr() as usize;
+        future[0x130 / 8 + 1] = other.len();
+        assert!(request_paths(request).is_empty());
+        POLLING.with(|polling| polling.set(0));
+    }
+
+    #[test]
+    fn a_route_is_read_from_past_the_request_description() {
+        let path = String::from("/channels/12/messages");
+        let mut request = vec![0usize; (ROUTE + 24) / 8 + 1];
+        // A send's `String`, then an edit's pointer and length.
+        request[ROUTE / 8] = path.capacity();
+        request[ROUTE / 8 + 1] = path.as_ptr() as usize;
+        request[ROUTE / 8 + 2] = path.len();
+        assert_eq!(request_paths(request.as_ptr() as usize), [path.as_str()]);
+        request[ROUTE / 8] = request.as_ptr() as usize;
+        assert_eq!(request_paths(request.as_ptr() as usize), [path.as_str()]);
+    }
+
+
+}

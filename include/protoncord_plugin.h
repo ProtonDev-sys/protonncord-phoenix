@@ -1,0 +1,732 @@
+#ifndef PROTONCORD_PLUGIN_H
+#define PROTONCORD_PLUGIN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32) && !defined(_WIN64)
+#error ProtonCord Phoenix plugins require a 64-bit Windows target
+#endif
+
+#ifdef _MSC_VER
+#define PC_CALL __cdecl
+#define PC_EXPORT __declspec(dllexport)
+#else
+#define PC_CALL
+#define PC_EXPORT
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PC_ABI_MAJOR 1u
+#define PC_ABI_MINOR 7u
+#define PC_ABI_VERSION ((PC_ABI_MAJOR << 16) | PC_ABI_MINOR)
+
+typedef int32_t pc_status;
+enum {
+    PC_OK = 0,
+    PC_ERROR = -1,
+    PC_INVALID_ARGUMENT = -2,
+    PC_UNSUPPORTED = -3,
+    PC_DENIED = -4,
+    PC_BUFFER_TOO_SMALL = -5,
+    PC_NOT_FOUND = -6,
+    PC_INCOMPATIBLE_ABI = -7,
+    PC_INVALID_STATE = -8,
+    PC_PLUGIN_PANICKED = -9,
+    PC_CANCELLED = -10,
+    PC_CONFLICT = -11,
+    PC_TIMEOUT = -12
+};
+
+typedef uint64_t pc_id;
+typedef uint64_t pc_handle;
+typedef uint64_t pc_op;
+
+#define PC_INVALID_HANDLE ((pc_handle)0)
+#define PC_INVALID_OP ((pc_op)0)
+
+typedef struct pc_str {
+    const uint8_t *pointer;
+    size_t length;
+} pc_str;
+
+typedef struct pc_bytes {
+    const uint8_t *pointer;
+    size_t length;
+} pc_bytes;
+
+/* Optional destructor called once by the host after a registered callback will
+ * never run again, always before plugin unload drain completes. */
+typedef void (PC_CALL *pc_drop_fn)(void *user);
+
+typedef int32_t pc_log_level;
+enum {
+    PC_LOG_TRACE = 0,
+    PC_LOG_DEBUG = 1,
+    PC_LOG_INFO = 2,
+    PC_LOG_WARN = 3,
+    PC_LOG_ERROR = 4
+};
+
+typedef struct pc_host_api_v1 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    void *context;
+    void (PC_CALL *log)(void *context, pc_log_level level, pc_str message);
+    pc_status (PC_CALL *data_dir)(void *context, uint8_t *output, size_t capacity, size_t *required);
+    pc_status (PC_CALL *get_interface)(void *context, pc_str name, uint32_t minimum_version, const void **output);
+} pc_host_api_v1;
+
+/* Lookup "protoncord.window", version 1, with the "window" capability. */
+typedef struct pc_window_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_border_color)(void *context, uint32_t colorref);
+    pc_status (PC_CALL *reset_border_color)(void *context);
+} pc_window_api_v1;
+
+/* Lookup "protoncord.settings", version 1, with the "settings" capability. */
+typedef uint32_t pc_settings_item_kind;
+enum {
+    PC_SETTINGS_ITEM_TEXT = 0,   /* a line of text */
+    PC_SETTINGS_ITEM_BUTTON = 1, /* clicking sends the item's id with value 0 */
+    PC_SETTINGS_ITEM_SWITCH = 2, /* flipping sends the item's id with the new state */
+    PC_SETTINGS_ITEM_SECTION = 3 /* a heading that starts a group of rows; since 1.6 */
+};
+
+/* One row of a plugin's settings page, below its description. */
+typedef struct pc_settings_item_v1 {
+    uint32_t struct_size;
+    pc_settings_item_kind kind;
+    pc_str id;       /* ASCII, at most 64 bytes; unused for text */
+    pc_str title;
+    pc_str subtitle;
+    pc_str label;    /* a button's label */
+    uint8_t checked; /* a switch's state */
+    uint8_t reserved[7];
+} pc_settings_item_v1;
+
+typedef uint32_t pc_composer_state;
+enum {
+    PC_COMPOSER_HIDDEN = 0,
+    PC_COMPOSER_NEUTRAL = 1,
+    PC_COMPOSER_ACTIVE = 2,
+    PC_COMPOSER_WARNING = 3,
+    PC_COMPOSER_DANGER = 4
+};
+
+/* Called on a host worker thread, never Phoenix's UI thread, so it may
+   block. Composer clicks use the id "composer" and their channel; settings
+   items use channel 0. value is a switch's new state, 0 otherwise. */
+typedef void (PC_CALL *pc_ui_event_fn)(void *user, pc_str id, uint64_t channel, uint8_t value);
+
+typedef struct pc_settings_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *publish_page)(void *context, pc_str title, pc_str description);
+    /* Replaces the page's rows; publish_page must have been called. */
+    pc_status (PC_CALL *set_items)(void *context, const pc_settings_item_v1 *items, size_t count);
+    /* Sets, or with NULL clears, the plugin's UI event handler. */
+    pc_status (PC_CALL *set_handler)(void *context, pc_ui_event_fn handler, void *user);
+    /* Shows the plugin's composer button in channel (0: every DM and group
+       DM without a state of its own). */
+    pc_status (PC_CALL *set_composer)(void *context, uint64_t channel, pc_composer_state state, pc_str tooltip);
+    /* Sets the menu the plugin's composer button opens in channel: a dialog
+       over the conversation with the title and subtitle, then the rows.
+       Pass count == 0 and empty title to clear. */
+    pc_status (PC_CALL *set_composer_menu)(
+        void *context,
+        uint64_t channel,
+        pc_str title,
+        pc_str subtitle,
+        const pc_settings_item_v1 *items,
+        size_t count
+    );
+} pc_settings_api_v1;
+
+/* Lookup "protoncord.features", version 1, with the "features" capability. */
+typedef uint32_t pc_feature_kind;
+enum {
+    PC_FEATURE_INTERFACE = 1,
+    PC_FEATURE_SITE = 2
+};
+
+typedef uint32_t pc_feature_state;
+enum {
+    PC_FEATURE_AVAILABLE = 1,
+    PC_FEATURE_UNAVAILABLE = 2,
+    PC_FEATURE_UNSUPPORTED = 3
+};
+
+typedef struct pc_feature_info_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    pc_feature_kind kind;
+    pc_feature_state state;
+    uint32_t interface_version;
+    uint32_t reserved;
+    pc_str name;
+    pc_str reason;
+} pc_feature_info_v1;
+
+/* Return PC_OK to continue, PC_CANCELLED to stop early, or an error status. */
+typedef pc_status (PC_CALL *pc_feature_visitor_fn)(
+    void *user,
+    const pc_feature_info_v1 *feature
+);
+
+typedef struct pc_features_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *list)(
+        void *context,
+        pc_feature_visitor_fn visitor,
+        void *user
+    );
+    pc_status (PC_CALL *get)(
+        void *context,
+        pc_str name,
+        pc_feature_visitor_fn visitor,
+        void *user
+    );
+} pc_features_api_v1;
+
+/* Lookup "protoncord.tasks", version 1, with the "tasks" capability. */
+typedef uint32_t pc_lane;
+enum {
+    PC_LANE_WORKER = 1,
+    PC_LANE_UI = 2,
+    PC_LANE_EVENTS = 3
+};
+
+/* Runs on the requested lane. For repeating timers, returning any status
+ * other than PC_OK (such as PC_CANCELLED) stops further ticks. */
+typedef pc_status (PC_CALL *pc_task_fn)(void *user, pc_op op);
+
+typedef struct pc_timer_spec_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    pc_lane lane;
+    uint32_t flags;
+    uint64_t delay_ms;
+    uint64_t interval_ms;
+} pc_timer_spec_v1;
+
+typedef struct pc_tasks_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *spawn)(
+        void *context,
+        pc_lane lane,
+        pc_task_fn callback,
+        pc_drop_fn drop_user,
+        void *user,
+        pc_op *output
+    );
+    pc_status (PC_CALL *timer)(
+        void *context,
+        const pc_timer_spec_v1 *spec,
+        pc_task_fn callback,
+        pc_drop_fn drop_user,
+        void *user,
+        pc_op *output
+    );
+    pc_status (PC_CALL *cancel)(void *context, pc_op op);
+} pc_tasks_api_v1;
+
+/* Lookup "protoncord.storage", version 1, with the "storage" capability. */
+typedef uint32_t pc_tx_mode;
+enum {
+    PC_TX_READ = 1,
+    PC_TX_WRITE = 2
+};
+
+/* Visits keys matching a prefix in lexicographical byte order. Return PC_OK to
+ * continue, PC_CANCELLED to stop early, or an error status. */
+typedef pc_status (PC_CALL *pc_key_visitor_fn)(void *user, pc_bytes key);
+
+typedef struct pc_storage_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *begin)(
+        void *context,
+        pc_str namespace_name,
+        pc_tx_mode mode,
+        pc_handle *output
+    );
+    pc_status (PC_CALL *get)(
+        void *context,
+        pc_handle tx,
+        pc_bytes key,
+        uint8_t *output,
+        size_t capacity,
+        size_t *required
+    );
+    pc_status (PC_CALL *put)(
+        void *context,
+        pc_handle tx,
+        pc_bytes key,
+        pc_bytes value
+    );
+    pc_status (PC_CALL *delete_key)(
+        void *context,
+        pc_handle tx,
+        pc_bytes key
+    );
+    pc_status (PC_CALL *list_prefix)(
+        void *context,
+        pc_handle tx,
+        pc_bytes prefix,
+        pc_key_visitor_fn visitor,
+        void *user
+    );
+    pc_status (PC_CALL *commit)(void *context, pc_handle tx);
+    pc_status (PC_CALL *abort)(void *context, pc_handle tx);
+} pc_storage_api_v1;
+
+/* Lookup "protoncord.secrets", version 1, with the "secrets" capability. */
+typedef struct pc_secrets_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *protect)(
+        void *context,
+        pc_str purpose,
+        pc_bytes plaintext,
+        uint8_t *output,
+        size_t capacity,
+        size_t *required
+    );
+    pc_status (PC_CALL *unprotect)(
+        void *context,
+        pc_str purpose,
+        pc_bytes ciphertext,
+        uint8_t *output,
+        size_t capacity,
+        size_t *required
+    );
+} pc_secrets_api_v1;
+
+/* Receives text from a callback, possibly in several parts. */
+typedef struct pc_text_sink_v1 {
+    void *context;
+    void (PC_CALL *write)(void *context, pc_str text);
+} pc_text_sink_v1;
+
+/* Receives raw bytes from a callback, possibly in several parts. */
+typedef struct pc_bytes_sink_v1 {
+    void *context;
+    void (PC_CALL *write)(void *context, pc_bytes data);
+} pc_bytes_sink_v1;
+
+/* Encrypts a message the user is sending to a protected conversation: write
+ * the ciphertext to the sink and return 1, or return 0 to refuse the message.
+ * Runs on the thread sending the message; keep it quick. */
+typedef uint8_t (PC_CALL *pc_encrypt_fn)(
+    void *user, uint64_t account, uint64_t channel, pc_str text, const pc_text_sink_v1 *sink);
+
+/* Decrypts a canonical PCEM envelope for display on Phoenix's render path:
+ * write the display text to the sink and return 1, or return 0 to leave it
+ * unchanged. Must be fast (<1ms) and never perform network or disk I/O. */
+typedef uint8_t (PC_CALL *pc_decrypt_fn)(
+    void *user, uint64_t channel_hint, pc_str envelope, const pc_text_sink_v1 *sink);
+
+/* Lookup "protoncord.messaging", minimum version 2, with the "messaging" capability.
+ * The v1 layout is preserved. In v2, account, recipients, channel_info,
+ * fetch and post return PC_UNSUPPORTED when no authorized provider exists.
+ * In a protected conversation nothing but ciphertext can be sent, enforced by
+ * the host whether or not any plugin is loaded. */
+typedef struct pc_messaging_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *account)(void *context, uint64_t *account);
+    pc_status (PC_CALL *recipients)(
+        void *context, uint64_t channel, uint8_t *group, uint64_t *ids, size_t capacity, size_t *required);
+    pc_status (PC_CALL *set_protected)(void *context, uint64_t account, uint64_t channel, uint8_t protected_);
+    pc_status (PC_CALL *is_protected)(void *context, uint64_t account, uint64_t channel, uint8_t *protected_);
+    pc_status (PC_CALL *set_encryptor)(void *context, pc_encrypt_fn encrypt, void *user);
+    /* Posts ciphertext as the signed-in account; readable text is refused. */
+    pc_status (PC_CALL *post)(void *context, uint64_t channel, pc_str text);
+    /* Writes up to 50 of the conversation's newest messages after `after`
+     * (0 for the newest) to the sink, as Discord's JSON message array. */
+    pc_status (PC_CALL *fetch)(void *context, uint64_t channel, uint64_t after, const pc_text_sink_v1 *sink);
+    /* Shows `plaintext` in Phoenix wherever the envelope text appears. */
+    pc_status (PC_CALL *reveal)(void *context, pc_str envelope, pc_str plaintext);
+    /* Reserved attachment-posting slot. Currently returns PC_UNSUPPORTED. */
+    pc_status (PC_CALL *post_file)(
+        void *context, uint64_t channel, pc_str text, pc_str filename, pc_bytes data);
+    /* Downloads an attachment from Discord's CDN for (channel, attachment_id)
+     * without sending account credentials, capped at `max_bytes`. */
+    pc_status (PC_CALL *download_attachment)(
+        void *context,
+        uint64_t channel,
+        uint64_t attachment_id,
+        pc_str url,
+        size_t max_bytes,
+        const pc_bytes_sink_v1 *sink);
+    /* Writes the channel's JSON object from Discord's API (type, name,
+     * recipients with usernames) to the sink. */
+    pc_status (PC_CALL *channel_info)(
+        void *context,
+        uint64_t channel,
+        const pc_text_sink_v1 *sink);
+    /* Registers a fast synchronous display decryptor invoked on Phoenix's
+     * markdown parse path (pass NULL to clear). */
+    pc_status (PC_CALL *set_decryptor)(void *context, pc_decrypt_fn decrypt, void *user);
+    /* Registers the background projector for encrypted message rows (see
+     * ProjectFn in the Rust SDK). It answers JSON { text, attachments,
+     * embed_urls, replace_attachments, flags, row_only }; text may be at
+     * most 256 KiB. A row_only text is drawn on that row alone and is not
+     * what the envelope shows elsewhere. */
+    pc_status (PC_CALL *set_projector)(void *context, void *project, void *user);
+    pc_status (PC_CALL *serve_media)(void *context, uint64_t channel, uint64_t message, size_t index, pc_str name, pc_str mime, pc_bytes data, const pc_text_sink_v1 *sink);
+    /* Registers the sealer for messages sent with attachments in a
+     * protected conversation (see SealFilesFn in the Rust SDK). Passing
+     * NULL clears only this sealer; messages with files are then refused. */
+    pc_status (PC_CALL *set_file_sealer)(void *context, void *seal, void *user);
+    pc_status (PC_CALL *invalidate_projections)(void *context);
+    /* Registers the functions for edits of the account's own encrypted
+     * messages (see EditFn in the Rust SDK): `open` turns the envelope a
+     * message holds into the text its editor starts with and may be NULL;
+     * `seal` turns the new text into the message's new ciphertext. Only the
+     * plugin that holds the encryptor may. Pass a NULL `seal` to clear. */
+    pc_status (PC_CALL *set_editor)(void *context, void *open, void *seal, void *user);
+} pc_messaging_api_v1;
+
+/* Interface protoncord.translation, version 1. The UI callback copies its
+ * borrowed input and queues work. Finish with an empty span on failure. */
+typedef pc_status (PC_CALL *pc_translate_fn)(void *user, pc_op request, pc_str text);
+typedef struct pc_translation_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_handler)(void *context, pc_translate_fn handler, void *user);
+    pc_status (PC_CALL *active)(void *context, pc_op request);
+    pc_status (PC_CALL *finish)(void *context, pc_op request, pc_str text);
+} pc_translation_api_v1;
+
+/* Lookup "protoncord.quests" with the "quests" capability. Version 1 ends
+ * after hide_bar. Request minimum version 2 and check struct_size before
+ * accessing account or any later member. */
+typedef struct pc_quests_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *hide_bar)(void *context, uint8_t hidden);
+    pc_status (PC_CALL *account)(void *context, pc_id *account);
+    pc_status (PC_CALL *request)(
+        void *context, pc_id account, pc_str method, pc_str path, pc_str body,
+        uint32_t *http_status, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *configure)(void *context, pc_str json);
+    pc_status (PC_CALL *publish)(void *context, pc_str json);
+    pc_status (PC_CALL *notify)(void *context, pc_str title, pc_str body, pc_str sound, uint32_t volume);
+} pc_quests_api_v1;
+
+/* Lookup "protoncord.spotify" with the "spotify" capability. configure
+ * replaces this plugin's flags; the host clears them when it unloads. */
+#define PC_SPOTIFY_PREMIUM 1u       /* Treat the linked account as Premium. */
+#define PC_SPOTIFY_NO_AUTO_PAUSE 2u /* Never pause Spotify while talking. */
+typedef struct pc_spotify_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *configure)(void *context, uint32_t flags);
+} pc_spotify_api_v1;
+
+/* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
+ * configure replaces this plugin's blocked-message filter; flags == 0 or
+ * unloading the plugin restores stock Phoenix behavior. */
+#define PC_BLOCKED_ACTIVE 1u                /* Enable blocked-message filtering. */
+#define PC_BLOCKED_HIDE_IGNORED 2u          /* Also hide messages from ignored users. */
+#define PC_BLOCKED_DISABLE_NOTIFICATIONS 4u /* Hide notifications/unreads even when collapsed. */
+#define PC_BLOCKED_ALLOW_AUTOMOD 8u         /* Allow AutoMod messages (type 24) to bypass filtering. */
+#define PC_BLOCKED_HIDE_REPLIES 16u         /* Hide replies to blocked/ignored users. */
+#define PC_BLOCKED_DEFAULT_HIDE 32u         /* Hide by default and collapse overrides; otherwise invert. */
+typedef struct pc_blocked_messages_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *configure)(
+        void *context,
+        uint32_t flags,
+        const pc_id *override_users,
+        size_t override_count
+    );
+} pc_blocked_messages_api_v1;
+
+/* A plugin runs in a sandbox: it cannot open a socket, a window, a file
+ * outside its own data folder, or a device. The three interfaces below are
+ * the only way out. Each is a capability the user approves when switching
+ * the plugin on, narrowed by "permissions" in the plugin's manifest. */
+
+/* Lookup "protoncord.net" with the "net" capability. One HTTPS request; the
+ * URL's host must be listed under permissions.net. Redirects are not
+ * followed, and no cookies or Windows credentials are added. */
+typedef struct pc_net_request_v1 {
+    uint32_t struct_size;
+    uint32_t timeout_ms;   /* 0 for 30 seconds; at most 120 seconds. */
+    pc_str method;
+    pc_str url;            /* https://host/path?query */
+    pc_str headers;        /* "Name: value" lines, each ended by CR LF. */
+    pc_bytes body;
+    uint64_t max_response; /* 0 for 1 MiB; at most 64 MiB. */
+} pc_net_request_v1;
+
+typedef struct pc_net_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Blocks until the whole answer has arrived, then writes its body to
+     * the sink. PC_DENIED for a host the plugin was not approved for,
+     * PC_TIMEOUT, PC_BUFFER_TOO_SMALL for an answer over max_response. */
+    pc_status (PC_CALL *request)(
+        void *context, const pc_net_request_v1 *request, uint32_t *http_status,
+        const pc_bytes_sink_v1 *sink);
+} pc_net_api_v1;
+
+/* Lookup "protoncord.desktop" with the "desktop" capability. Each function
+ * also needs its entry under permissions.desktop ("clipboard", "edit",
+ * "dialogs", "save") or permissions.read, and returns PC_DENIED without. */
+#define PC_DIALOG_MARKDOWN 1u    /* Show the body's markdown as formatting. */
+#define PC_DIALOG_CLOSED 0u      /* Closed with Close, Escape or the title bar. */
+#define PC_DIALOG_INVALIDATED 1u /* Closed because active returned 0. */
+#define PC_DIALOG_BUTTON 2u      /* The first button; the second is one more. */
+#define PC_DIALOG_MAX_BUTTONS 5u
+
+/* Asked about twice a second while a dialog is open, on the thread that
+ * opened it. Returning 0 closes the dialog. */
+typedef uint8_t (PC_CALL *pc_desktop_active_fn)(void *user);
+
+typedef struct pc_desktop_dialog_v1 {
+    uint32_t struct_size;
+    uint32_t flags;   /* PC_DIALOG_MARKDOWN */
+    pc_str title;     /* The host adds the plugin's name. */
+    pc_str body;
+    pc_str buttons;   /* Up to PC_DIALOG_MAX_BUTTONS labels, one a line. */
+    pc_bytes image;   /* A PNG or JPEG shown under the text; empty for none. */
+    pc_desktop_active_fn active; /* May be NULL. */
+    void *user;
+} pc_desktop_dialog_v1;
+
+typedef struct pc_desktop_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* The clipboard's text. Only within a few seconds of the user clicking
+     * something of the plugin's. PC_NOT_FOUND when it holds no text. */
+    pc_status (PC_CALL *clipboard_text)(void *context, const pc_text_sink_v1 *sink);
+    /* Opens a file from the plugin's data folder in Notepad, by its name
+     * there. Only within a few seconds of a click. */
+    pc_status (PC_CALL *edit_file)(void *context, pc_str name);
+    /* Shows a dialog and waits for it to close. outcome receives
+     * PC_DIALOG_CLOSED, PC_DIALOG_INVALIDATED or PC_DIALOG_BUTTON + n.
+     * PC_UNSUPPORTED when the image cannot be shown, PC_CONFLICT when the
+     * plugin already has two dialogs open. */
+    pc_status (PC_CALL *show)(void *context, const pc_desktop_dialog_v1 *dialog, uint32_t *outcome);
+    /* Asks for one line of text. PC_CANCELLED when the user closed it. */
+    pc_status (PC_CALL *ask)(
+        void *context, pc_str title, pc_str accept, pc_desktop_active_fn active, void *user,
+        const pc_text_sink_v1 *sink);
+    /* Lets the user choose where to save the bytes, starting from the
+     * suggested name. The file keeps that name's extension, which may not
+     * be one Windows runs, and is marked as coming from the internet.
+     * PC_CANCELLED when the user chose nowhere. */
+    pc_status (PC_CALL *save_file)(void *context, pc_str suggested_name, pc_bytes bytes);
+    /* Reads a file listed under permissions.read, or in a folder listed
+     * there. The path may start with a %VARIABLE% that one of those entries
+     * starts with, which the host fills in. PC_NOT_FOUND when there is no
+     * such file or the variable is not set, PC_BUFFER_TOO_SMALL when it is
+     * larger than max. */
+    pc_status (PC_CALL *read_file)(void *context, pc_str path, uint64_t max, const pc_bytes_sink_v1 *sink);
+    /* Since ABI 1.7; both need "protected" under permissions.desktop.
+     * protect has Windows encrypt the bytes for the user's account on this
+     * PC, mixed with entropy (which may be empty). unprotect has it decrypt
+     * what it encrypted for that account with the same entropy, whichever
+     * program asked; PC_ERROR when Windows will not. */
+    pc_status (PC_CALL *protect)(void *context, pc_bytes data, pc_bytes entropy, const pc_bytes_sink_v1 *sink);
+    pc_status (PC_CALL *unprotect)(void *context, pc_bytes data, pc_bytes entropy, const pc_bytes_sink_v1 *sink);
+} pc_desktop_api_v1;
+
+/* Lookup "protoncord.devices" with the "devices" capability. */
+#define PC_SECURITY_KEY_LARGE_BLOB 1u  /* Read the credential's large blob. */
+#define PC_SECURITY_KEY_HMAC_SECRET 2u /* Evaluate hmac-secret (PRF) with hmac_salt. */
+
+/* A WebAuthn assertion. The relying party must be listed under
+ * permissions.security_key. */
+typedef struct pc_security_key_request_v1 {
+    uint32_t struct_size;
+    uint32_t flags;             /* PC_SECURITY_KEY_* */
+    uint32_t timeout_ms;        /* 0 for two minutes. */
+    uint32_t attachment;        /* 0 any, 1 this PC's own, 2 one that plugs in. */
+    uint32_t user_verification; /* 0 any, 1 required, 2 preferred, 3 discouraged. */
+    uint32_t reserved;
+    pc_str relying_party;
+    pc_str client_data;         /* The client data JSON that is signed. */
+    pc_bytes credential;        /* The one credential allowed to answer. */
+    pc_bytes hmac_salt;         /* 32 bytes, with PC_SECURITY_KEY_HMAC_SECRET. */
+} pc_security_key_request_v1;
+
+typedef struct pc_security_key_result_v1 {
+    uint32_t struct_size;
+    uint32_t reserved;
+    pc_bytes_sink_v1 authenticator_data;
+    pc_bytes_sink_v1 signature;
+    pc_bytes_sink_v1 credential; /* The ID of the credential that answered. */
+    pc_bytes_sink_v1 secret;     /* The hmac-secret output or the large blob. */
+} pc_security_key_result_v1;
+
+/* A WinUSB function, found by the device interface GUID its driver
+ * registers. vendor:product must be listed under permissions.usb. */
+typedef struct pc_usb_device_v1 {
+    uint32_t struct_size;
+    uint16_t vendor;
+    uint16_t product;
+    uint8_t interface_guid[16]; /* Laid out as Windows' GUID. */
+    uint8_t interface_number;   /* Of a composite device's function. */
+    uint8_t reserved[7];
+} pc_usb_device_v1;
+
+typedef struct pc_usb_endpoint_v1 {
+    uint8_t address; /* Bit 7 is set for one the device sends on. */
+    uint8_t kind;    /* 0 control, 1 isochronous, 2 bulk, 3 interrupt. */
+    uint16_t max_packet;
+} pc_usb_endpoint_v1;
+
+#define PC_USB_MAX_ENDPOINTS 16u
+
+typedef struct pc_usb_interface_v1 {
+    uint32_t struct_size;
+    uint8_t device_class;
+    uint8_t subclass;
+    uint8_t protocol;
+    uint8_t endpoint_count;
+    pc_usb_endpoint_v1 endpoints[PC_USB_MAX_ENDPOINTS];
+} pc_usb_interface_v1;
+
+typedef struct pc_devices_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Waits for the user. PC_UNSUPPORTED when this Windows cannot do what
+     * was asked, PC_CANCELLED when the user declined, PC_NOT_FOUND when the
+     * key had no secret of the kind asked for. */
+    pc_status (PC_CALL *security_key)(
+        void *context, const pc_security_key_request_v1 *request,
+        const pc_security_key_result_v1 *result);
+    /* Every USB function also stores Windows' own error code, 0 for none,
+     * through its last argument. PC_NOT_FOUND when no such device is
+     * plugged in, PC_CONFLICT when another program has it. */
+    pc_status (PC_CALL *usb_open)(
+        void *context, const pc_usb_device_v1 *device, pc_handle *handle, uint32_t *os_error);
+    pc_status (PC_CALL *usb_describe)(
+        void *context, pc_handle handle, pc_usb_interface_v1 *interface_info, uint32_t *os_error);
+    pc_status (PC_CALL *usb_write)(
+        void *context, pc_handle handle, uint8_t endpoint, uint32_t timeout_ms, pc_bytes bytes,
+        uint32_t *sent, uint32_t *os_error);
+    pc_status (PC_CALL *usb_read)(
+        void *context, pc_handle handle, uint8_t endpoint, uint32_t timeout_ms, uint8_t *buffer,
+        uint32_t capacity, uint32_t *received, uint32_t *os_error);
+    /* Clears a stalled endpoint and discards what it had buffered. */
+    pc_status (PC_CALL *usb_reset)(void *context, pc_handle handle, uint8_t endpoint, uint32_t *os_error);
+    pc_status (PC_CALL *usb_close)(void *context, pc_handle handle);
+} pc_devices_api_v1;
+
+typedef struct pc_plugin_descriptor_v1 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    pc_str id;
+    pc_str name;
+    pc_str version;
+    const pc_str *capabilities;
+    uint32_t capability_count;
+    uint32_t flags;
+    pc_status (PC_CALL *init)(const pc_host_api_v1 *api, void **instance);
+    pc_status (PC_CALL *start)(void *instance);
+    pc_status (PC_CALL *stop)(void *instance);
+    void (PC_CALL *destroy)(void *instance);
+} pc_plugin_descriptor_v1;
+
+typedef const pc_plugin_descriptor_v1 *(PC_CALL *pc_query_v1)(uint32_t host_abi_version);
+
+/* Every plugin exports exactly this symbol. The returned descriptor is static. */
+PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint32_t host_abi_version);
+
+#ifdef __cplusplus
+}
+#endif
+
+#if defined(__cplusplus)
+static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
+static_assert(sizeof(pc_bytes) == 16, "unexpected pc_bytes layout");
+static_assert(sizeof(pc_host_api_v1) == 40, "unexpected pc_host_api_v1 layout");
+static_assert(sizeof(pc_window_api_v1) == 32, "unexpected pc_window_api_v1 layout");
+static_assert(sizeof(pc_settings_api_v1) == 56, "unexpected pc_settings_api_v1 layout");
+static_assert(sizeof(pc_settings_item_v1) == 80, "unexpected pc_settings_item_v1 layout");
+static_assert(sizeof(pc_feature_info_v1) == 56, "unexpected pc_feature_info_v1 layout");
+static_assert(sizeof(pc_features_api_v1) == 32, "unexpected pc_features_api_v1 layout");
+static_assert(sizeof(pc_timer_spec_v1) == 32, "unexpected pc_timer_spec_v1 layout");
+static_assert(sizeof(pc_tasks_api_v1) == 40, "unexpected pc_tasks_api_v1 layout");
+static_assert(sizeof(pc_storage_api_v1) == 72, "unexpected pc_storage_api_v1 layout");
+static_assert(sizeof(pc_text_sink_v1) == 16, "unexpected pc_text_sink_v1 layout");
+static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layout");
+static_assert(offsetof(pc_messaging_api_v1, set_editor) == 144, "unexpected messaging v1 prefix size");
+static_assert(sizeof(pc_messaging_api_v1) == 152, "unexpected pc_messaging_api_v1 layout");
+static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
+static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
+static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");
+static_assert(sizeof(pc_spotify_api_v1) == 24, "unexpected pc_spotify_api_v1 layout");
+static_assert(sizeof(pc_blocked_messages_api_v1) == 24, "unexpected pc_blocked_messages_api_v1 layout");
+static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 layout");
+static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
+static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
+static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
+static_assert(sizeof(pc_desktop_api_v1) == 80, "unexpected pc_desktop_api_v1 layout");
+static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
+static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
+static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
+static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v1 layout");
+static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
+static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
+#elif defined(_WIN64)
+_Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
+_Static_assert(sizeof(pc_bytes) == 16, "unexpected pc_bytes layout");
+_Static_assert(sizeof(pc_host_api_v1) == 40, "unexpected pc_host_api_v1 layout");
+_Static_assert(sizeof(pc_window_api_v1) == 32, "unexpected pc_window_api_v1 layout");
+_Static_assert(sizeof(pc_settings_api_v1) == 56, "unexpected pc_settings_api_v1 layout");
+_Static_assert(sizeof(pc_settings_item_v1) == 80, "unexpected pc_settings_item_v1 layout");
+_Static_assert(sizeof(pc_feature_info_v1) == 56, "unexpected pc_feature_info_v1 layout");
+_Static_assert(sizeof(pc_features_api_v1) == 32, "unexpected pc_features_api_v1 layout");
+_Static_assert(sizeof(pc_timer_spec_v1) == 32, "unexpected pc_timer_spec_v1 layout");
+_Static_assert(sizeof(pc_tasks_api_v1) == 40, "unexpected pc_tasks_api_v1 layout");
+_Static_assert(sizeof(pc_storage_api_v1) == 72, "unexpected pc_storage_api_v1 layout");
+_Static_assert(sizeof(pc_text_sink_v1) == 16, "unexpected pc_text_sink_v1 layout");
+_Static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layout");
+_Static_assert(sizeof(pc_messaging_api_v1) == 144, "unexpected pc_messaging_api_v1 layout");
+_Static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
+_Static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
+_Static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");
+_Static_assert(sizeof(pc_spotify_api_v1) == 24, "unexpected pc_spotify_api_v1 layout");
+_Static_assert(sizeof(pc_blocked_messages_api_v1) == 24, "unexpected pc_blocked_messages_api_v1 layout");
+_Static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 layout");
+_Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
+_Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
+_Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
+_Static_assert(sizeof(pc_desktop_api_v1) == 64, "unexpected pc_desktop_api_v1 layout");
+_Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
+_Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
+_Static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
+_Static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v1 layout");
+_Static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
+_Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
+#endif
+
+#endif

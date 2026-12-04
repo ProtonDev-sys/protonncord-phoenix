@@ -1,0 +1,13 @@
+{
+  "id": "protonncord.spotifycrack",
+  "name": "SpotifyCrack",
+  "version": "0.1.0",
+  "library": "protonncord_spotifycrack_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 4,
+  "enabled": false,
+  "capabilities": ["spotify", "settings", "storage"],
+  "permissions": { "discord": ["connections"] },
+  "description": "Listen along without Spotify Premium, and keep Spotify playing while you talk in voice.",
+  "authors": ["ProtonnCord", "Vencord contributors"]
+}

@@ -1,0 +1,38 @@
+{
+  "id": "protonncord.secure-messaging",
+  "name": "Secure Messaging",
+  "version": "0.3.0",
+  "library": "protonncord_secure_messaging_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 7,
+  "enabled": false,
+  "capabilities": [
+    "messaging",
+    "settings",
+    "tasks",
+    "desktop",
+    "devices"
+  ],
+  "permissions": {
+    "messages": ["read", "send", "rewrite", "display", "files"],
+    "account": ["identity", "conversations"],
+    "desktop": ["dialogs", "save", "protected"],
+    "read": [
+      "%APPDATA%\\ProtonnCord\\secure-messaging",
+      "%APPDATA%\\ProtonnCord\\Local State",
+      "%APPDATA%\\discord\\Local State",
+      "%APPDATA%\\discordcanary\\Local State",
+      "%APPDATA%\\discordptb\\Local State",
+      "%APPDATA%\\discorddevelopment\\Local State",
+      "%PROTONN_CORD_USER_DATA_DIR%\\secure-messaging",
+      "%EQUICORD_USER_DATA_DIR%\\secure-messaging",
+      "%DISCORD_USER_DATA_DIR%\\Local State"
+    ],
+    "security_key": ["localhost"],
+    "usb": ["1209:53c1", "1209:4f4b"]
+  },
+  "description": "End-to-end encrypted DMs and group DMs.",
+  "authors": [
+    "ProtonnCord"
+  ]
+}

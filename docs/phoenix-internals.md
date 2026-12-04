@@ -1,0 +1,117 @@
+# Phoenix internals
+
+What ProtonnCord knows about Discord's native client and how each site is found. Addresses are RVAs in build 678271 and are only examples: every locator anchors on strings, data references and call order, never on fixed addresses.
+
+## Message serialization
+
+- `CreateMessage` is serialized by serde's derived `Serialize` (RVA `0x7528690`). Anchor: the only code that loads the field-name run `"CreateMessage" "mobile_network_type" "content" "nonce" "enforce_nonce" "tts" "message_reference" "allowed_mentions" "flags" "attachments" "sticker_ids" "activity" "application_id" "poll" ...` (at `0x1608c2ab`). The struct is in `rdi`:
+  | Field | Offset |
+  |---|---|
+  | `content` | `+0xE0` |
+  | `nonce` | `+0xF8` |
+  | `enforce_nonce` | `+0x262` |
+  | `tts` | `+0x263` |
+  | `message_reference` | `+0x10` |
+  | `allowed_mentions` | `+0x198` |
+  | `flags` | `+0x258` |
+  | `attachments` | `+0x110` |
+  | `sticker_ids` | `+0x128` |
+  | `mobile_network_type` | `+0x248` |
+- The body never contains the channel ID; the caller puts it in the route. A gate at the serializer alone therefore cannot tell which conversation a message is for.
+
+## REST requests
+
+- Every Discord REST request runs through one async executor (RVA `0xc67ed7c`, about 14 KB). Anchors: its log strings `"rest gate: released"`, `"rest gate: waiting out the route's pause"` and the response field names `"retry-after" "code" "message" "captcha_key" "mfa" "error"`. It applies route rate limits, retries, captcha and MFA handling.
+- On each attempt it calls the request builder (RVA `0x790d980`), which turns Discord's request description into an HTTP request and adds the account headers. Anchor: the only function loading the header-name run `"x-discord-mfa-authorization" "X-Fingerprint" "X-Installation-ID" "x-client-trace-id" "X-Context-Properties" "X-Captcha-Key" "X-Captcha-Rqtoken" "X-Captcha-Session-Id" "X-Audit-Log-Reason" "X-Failed-Requests" "If-None-Match"`. It has exactly one caller, the executor. This is the transport gate's site: everything sent to Discord's API passes here, after any feature code has finished with it.
+- Common client headers (`User-Agent`, `X-Super-Properties`, `Accept-Language`, `X-Discord-Locale`, `X-Discord-Timezone`, `X-Debug-Options`, `X-Routing-Key`) are added by RVA `0x7a2a188`, reached through a small wrapper (`0x7a2a9aa`) that several feature-level request constructors call (e.g. `0x6c9a5e0`, near the send operation).
+- The HTTP client underneath is `reqwest` (its `"error sending request"` message is present).
+
+## Routes
+
+- Routes are built with `format!`, and Rust's compact format templates are stored as literal-length bytes with `0xc0` marking each argument: `0a "/channels/" c0 09 "/messages"` is `"/channels/{}/messages"`. Each codegen unit has its own copy (eight copies of that template in this build), each loaded by one `lea`.
+- The copy loaded at RVA `0x6c8bfe2` belongs to history fetching (`around` query). Which copy belongs to sending is still to be determined; the send operation found earlier is at RVA `0x6c9c240`, a caller of the serializer.
+
+### Request description (observed at runtime)
+
+The builder is `fn(out, client: &&Client, request: &Request, flag: u8)`. Logged with a development REST probe, since removed, during `cargo xtask smoke`:
+
+- `client` (second argument) points at the client configuration: API base URL `https://discord.com/api/v9`, user agent, locale, and the account's **token**. The probe must never read it; it did once, and that log was deleted.
+- `request` (third argument) for ordinary requests: the path is a `String` at `+0x218` (capacity) / `+0x220` (pointer) / `+0x228` (length), e.g. `/users/@me/entitlements`. The builder itself reads only optional header fields (`Option<String>`s at `+0xD8..+0x148`, an `Option` at `+0x10` with value 2 meaning none, `+0x1A0..+0x1B0`, `+0x1E8`, `+0x1F0`, `+0x208`).
+- `/science` telemetry POSTs use a different layout: content type `application/json` as a `String` at `+0x158`, a header list at `+0x1A8`, an `Authorization` value under `+0x1F0` (redacted by the probe), and the path under `+0x218`.
+- So the description is an enum or differs per request kind. The body was not visible in the logged requests (telemetry bodies exceed the probe's 4 KiB text limit).
+- The URL (`/api`, `/v{version}`, path, query) and a `traced request` span are assembled by RVA `0x7910bb0`, which the executor calls right after the builder.
+
+### Message create body
+
+- RVA `0x7528690` is called as `fn(out, &CreateMessage) -> Result<Body, _>`: `out` receives 9 qwords, and `out[0] == -1` means error. It is the request-body construction for `CreateMessage` (it references the struct's field names), not a serde `Serializer` callback.
+- Its callers: RVA `0x6c9c240` (the send operation; it stores the 9-qword result at `+0x1120` of its state, after copying the 0x2A0-byte `CreateMessage` to `+0xE80` and 0x158 bytes from `+0xD00`), and RVA `0x6fa8ef0` (copies 0x2A0 bytes of `CreateMessage` and keeps the body result beside it before building the request).
+
+## Send gates (implemented: native/host/src/send.rs)
+
+Confirmed on a live test Phoenix with the send probe (the `probe-send` command, since removed), which only ever opened the @Protonn DM, found by name and confirmed by its "Message @Protonn" placeholder:
+
+- `CreateMessage` (argument of the body construction at RVA `0x7528690`): `content` is a `String` at `+0xE0` (capacity, pointer, length), `nonce` at `+0xF8`, the destination **channel ID at `+0x228`** and the **sending account's user ID at `+0x230`** (both `u64`, not serialized). The body gate reads these and, in a protected conversation, swaps the text for ciphertext or empties it.
+- The REST builder (RVA `0x790d980`) is `fn(out, client, request, flag)`; the route `String` is at `request+0x218`. The JSON body is not in the request description (only cached copies of the text are); after building it is reachable from `out` through the executor's frame (`out+0x68` → `+0x98` → `+0x98` pointer / `+0xA0` length in this build), so the transport gate finds it by content (a buffer that parses as a JSON message) within three pointers of `out`, and writes only to such a buffer. Bodiless requests (history GETs) find nothing and are left alone: an earlier version that trusted offsets overwrote other memory on a GET and crashed Phoenix.
+- Verified: with both gates, a plaintext message to a protected DM had its text removed by the body gate and the 119-byte body passed the transport gate; with the body gate off, the transport gate blanked the 140-byte body and Discord refused the request ("Your message could not be delivered").
+- Phoenix owns authentication and delivery of user-composed messages. Account discovery, history, rosters and encrypted uploads use the session `native/host/src/session.rs` recognises behind the builder's client parameter (see docs/secure-messaging.md); nothing from it is logged.
+- A launch with `--home` (as the xtask harnesses use) bypasses the installed IFEO route with `DEBUG_ONLY_THIS_PROCESS`, so it loads the launcher's own runtime rather than the installed one.
+- The route is read from the REST executor's future, not from the request description. The response gate's detour on the executor records the future being polled on the thread; the future keeps the route's pointer and length at `+0x1E8` (its working copy) and `+0x78` (the argument it was created with). `request+0x218` holds the route `String` for a send but a pointer for an edit, so it is only a fallback; if neither place holds a route, every pointer and length pair in the first `0x400` bytes of the future is tried. While any conversation is protected, a request whose route cannot be read at all is blanked if its body carries plaintext `content`.
+- The transport gate accepts a body in a protected conversation only if every field is one of `MESSAGE_FIELDS` in `send.rs` and its text and attachments are exactly what a plugin sealed for that conversation (and, for an edit, that message). Upload reservations (`/channels/{id}/attachments`) are gated on the same route check.
+- The response gate (the executor's detour) rewrites Discord's answer to a disguised upload reservation so the PUT goes to the loopback server (see below).
+
+### Edits
+
+- An edit is `PATCH /channels/{id}/messages/{id}`. Its body is not built by the `CreateMessage` construction: the caller makes a `serde_json::Value` and the executor passes it to the request body serializer. Anchor: the only function loading `"invalid Content-Type"`, which must have the executor as its only caller. It is `fn(out, value: &Value, request, _)`.
+- `Value` layout in this build: an object's first three words are its entries' `Vec` (capacity, pointer, count), with entries of `0x68` bytes, the key `String` first and the value at `+0x18`. Every other kind has the top bit of its first word set; a string is `0x8000_0000_0000_0003` followed by the `String`.
+- The edit gate is the serializer's detour. For an edit in a protected conversation it replaces the `content` string, in place, with the envelope the plugin's editor seals for that message, and authorizes that envelope for that message at the transport gate; otherwise it empties the string and the transport gate refuses the request. An envelope longer than the `String`'s capacity gets a new buffer from Phoenix's own allocator; the old buffer is erased but not freed, as Phoenix's deallocator is not located.
+- Checked with `cargo xtask live-edit`, which sets `PROTONCORD_PROBE_LET_EDIT=1` so the send probe lets one edit of a message in the test conversation through.
+
+## Editor text (implemented: native/host/src/editing.rs)
+
+- When a message's editor opens, Phoenix asks one function for its starting text: `fn(out: &mut String, message: &Message)` (RVA `0x7fb6eb0`). Anchor: the only function containing `test byte ptr [rdx+0x201], 0x80` (the `IS_COMPONENTS_V2` bit of `Message.flags`), confirmed by its shape: it keeps `out` in `rsi` and tests the flag before any call, formats the message's content and moves a `String` into `out`.
+- The detour runs after the original and, for the account's own message in a protected conversation, overwrites the envelope in `out` with the text the plugin opens it to. It writes into the buffer Phoenix allocated and only sets the length: the plaintext is always shorter than its envelope, and a text that would not fit is left alone.
+- The same function is called by libdiscord's "last editable message" command (the Up arrow in an empty composer), so that path opens the plaintext too.
+
+## Media viewer (implemented: native/host/src/projection.rs)
+
+- Clicking media in a message opens the viewer through a content builder in `media_viewer.rs`: `fn(out, store, message: &Message, source, context)`. Anchor: among the callees of the function that loads the format template `"message {} is not cached"`, the one whose panic locations name `media_viewer.rs` and that reads the message and channel IDs of its third argument before calling anything.
+- The builder reads attachments and embeds from the stored message, which for a projected row is still the envelope: the viewer then refuses the click and Phoenix hands the URL to the system browser. The detour passes the projected `Message` for that one call; the store keeps the envelope.
+
+## Drafts and uploads (implemented: native/host/src/drafts.rs)
+
+Observed with a drop probe, since removed, which dropped a test PNG on the @Protonn DM composer through Phoenix's own OLE drop target:
+
+- Phoenix uploads a draft attachment when it is added: `POST /channels/{id}/attachments` with `{"files":[{"id","filename","file_size","is_clip","original_content_type"}]}`, then a PUT of the file to the `upload_url` of the answer. Images may be converted first (a PNG was uploaded as 34 bytes of WebP under its `.png` name).
+- A send waits for its drafts' uploads. A refused reservation shows "Upload Failed" and the message is not sent; rewriting the route `String` at `request+0x218` does not change the URL Phoenix requests.
+- The PUT honours a plain `http://127.0.0.1` upload URL. The answer is found by content a few pointers deep from the output of the REST executor (the builder's only caller), after it returns.
+- A message with drafts is built by a different caller of the body construction, after the uploads. Its `CreateMessage` has the attachments `Vec` at `+0x110` (elements of `0xF0` bytes: `id` `+0x10`, `filename` `+0x28`, `uploaded_filename` `+0x40`, `description` `+0xA0`, `original_content_type` `+0xD0`, `is_spoiler` `+0xE8`; an absent optional string has capacity `usize::MAX`, an absent flag is 2), and nothing at `+0x228`/`+0x230`: the conversation comes from the drafts' reservations.
+
+## Receiving (in progress)
+
+- The functions loading message field names: RVA `0x70e8b80`, `0x7f79c80` (63 KB), `0x7fb2e20`/`0x7fb3620`, and `0x711c800`, which is the field matcher for `SnapshotMessage` (forwarded messages). Hooking `0x7f79c80` and `0x7fb2e20` and loading the @Protonn history (which holds a message with a known marker) did not show the marker in their output, so the main `Message` deserializer is elsewhere.
+- Found since: the `serde_json` `Message` wrapper is the function loading the field-name run `"Message" "member" "timestamp" "tts" "reactions" "nonce" "webhook_id"` that also has `mov r8d, 0x2a0`; `native/host/src/projection.rs` finds `Message::drop` among its callees and builds the projected rows with it.
+
+## Spotify (implemented: native/host/src/spotify.rs)
+
+- The `libdiscord_ops_spotify` crate talks to `https://api.spotify.com/v1` (`/me/player/pause`, `/me/player/play`, `/me/player/devices`) and Spotify's dealer socket.
+- Auto-pause: the only function loading `"spotify: playback auto paused"` (RVA `0xdce18a5`) is `fn(&self)`. It sends the `spotify_auto_paused` analytics event, logs, updates the notice state and spawns the `/me/player/pause` future (whose poll loads `"spotify: auto pause"`). Returning early skips all of it.
+- Premium: the `Account` serializer (loads `"Accountconnecteddevices…"`) shows `premium: Option<bool>` at `+0x182` (0 false, 1 true, 2 unknown), next to `connected` `+0x180` and `show_activity` `+0x181`. Its only writer (RVA `0xdcc1764`, `mov cl,[r15]; mov [rax+182h],cl`) is a closure `fn(state, args: &[usize; 5], _)` with the account key at `args[0..2]`, a pointer to the new value at `args[2]` and the devices at `args[3..5]`; it only reads `args`, so a copy pointing at `Some(true)` stores Premium. Phoenix shows the `premium_required` step and its upgrade modal when it is `Some(false)`.
+
+## Window frames (implemented: native/host/src/backdrop.rs)
+
+- Each window has two DirectComposition targets. The topmost one holds GPUI's visual, whose content is a premultiplied-alpha flip swap chain; the one below holds a single visual in the theme's base colour. A window without the lower target is see-through on purpose.
+- GPUI clears the back buffer to opaque white and draws a full-window quad in the base colour, then the scene. A frame that redraws only part of the window sets the dirty rectangle with `RSSetScissorRects` before binding the back buffer with `OMSetRenderTargets`; a frame that redraws all of it binds without a scissor. Phoenix draws no frames while nothing changes.
+- Quads are uploaded through `Map`/`Unmap` of a dynamic buffer whose structure stride is 160 bytes, one `Quad` each. A record's first word is its draw order (the base layer is order 1 or below), its bounds follow from the third word, and the alphas of its colours are words 15, 20 and 25.
+- A frame uploads its whole scene, also when it redraws only a rectangle. The buffer is mapped with `D3D11_MAP_WRITE_DISCARD` and GPUI fills only the quads of the scene, so the rest of the buffer is stale; the host marks every quad as it is mapped to tell them apart. All quads of draw order 1, the main interface, come in one upload in the order they are painted.
+- A quad's content mask (words 6 to 9) clips it: a panel's border is a quad with the panel's bounds and a mask one pixel wide.
+- A panel is a stack of fills with the same bounds. In a standard theme that is one or two surfaces in token colours; a gradient client theme paints an opaque colour and a gradient from clear to a second colour (tag 1, stop alphas 0 and 1) over them, sometimes twice, and paints the window, the server list, the sidebar, the chat and the toolbar over the chat each that way. The window's own fill shows only in the title bar, in a pixel between panels and around the account panel. Lowering every fill's alpha alike therefore leaves the chat about 1% see-through where one fill would be 25%; `fade_base_layer` works per stack.
+- The immediate context's vtable is the context's own copy, and Direct3D writes into it. Found with a hardware write breakpoint in cdb: `ID3D11DeviceContext1::SwapDeviceContextState` makes `d3d11!CContext::SetAllAmortized11` replace every slot with an "amortized" variant, and the next call on the context (`AcquireDevCtxIfaceNoSync` → `UnsetAllAmortized11`) writes the regular functions back, over any hook. Any call does that, so a call that changes nothing (`PSSetSamplers(0, 0, null)`) restores the table at once.
+- Phoenix swaps the state of GPUI's context on the main thread in the middle of a frame, a few seconds after launch, and swaps a second context's state in pairs at startup and at every theme change. What it draws in the other state is not GPUI's scene. `GetMultithreadProtected` is false on these contexts.
+- A redraw request (`WM_USER+5` with the validation token, `window::redraw`) makes no Direct3D call while GPUI's scene is unchanged. Phoenix's theme update (`update_saturation_inner`) draws every window whole, but only when a colour differs from the ones Phoenix holds; the first update of a session always draws. The host therefore gets a whole frame by moving the surfaces' alpha by two levels of 255 and running the theme update (`palette::redraw_windows`).
+- Checked with `cargo xtask backdrop`, which reads colours from window captures: an image at launch, still there after Phoenix connects, the interface over it, no traces left by hovering and scrolling, an animated GIF changing by itself, clearing the theme, an image that is ready only after Phoenix has drawn, and at the default `surfaces` every flat pixel being three parts Phoenix's own colour and one part the image.
+
+## Still to find
+
+- Where the message-create body ends up in the request description the executor sends (offset and type, e.g. `Bytes` or a multipart form). The transport gate works without it by finding the body by content near the builder's output, so this would only remove that search.
+- How to release a `Message` or `PreparedMessage` reference the projection took: rows it rebuilt keep theirs until Phoenix exits (see "Known limitations" in docs/secure-messaging.md).
+- Which message a reply preview, notification or forwarded snapshot is drawing when the markdown hook decrypts its text: the hook sees only the text, so the copy check of the row projection cannot be applied there.

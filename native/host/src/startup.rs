@@ -1,0 +1,638 @@
+//! Changes Phoenix while it is still in the loader: the access gate, the
+//! ProtonnCord settings page, and the forced-redraw token.
+//!
+//! This runs on Phoenix's main thread before its entry point, so it adds
+//! directly to startup time. With cached sites it only decodes a handful of
+//! functions; a full search happens once per Phoenix build.
+
+use crate::{
+    Logger, blocked_messages, composer, editing, gate, palette, projection, quests, reveal, send,
+    settings,
+    sites::{self, Sites},
+    spotify, translation, window,
+};
+use protoncord_hook::Image;
+use std::{
+    path::PathBuf,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
+};
+
+/// UI hooks are frozen before Phoenix starts. The folder watcher only changes plugin state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UiFeatures {
+    pub(crate) messaging: bool,
+    pub(crate) translation: bool,
+    pub(crate) theme: bool,
+}
+
+impl UiFeatures {
+    #[cfg(test)]
+    pub(crate) fn include(&mut self, capabilities: &[String]) {
+        for capability in capabilities {
+            match capability.as_str() {
+                "messaging" => self.messaging = true,
+                "translation" => self.translation = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// Every UI hook. They are installed whether or not a plugin or theme
+    /// uses them yet, so switching one on later never needs a restart; an
+    /// unused hook passes Phoenix's own result through.
+    const ALL: Self = Self {
+        messaging: true,
+        translation: true,
+        theme: true,
+    };
+
+    pub(crate) fn needs_restart(self, capabilities: &[String]) -> bool {
+        capabilities
+            .iter()
+            .any(|capability| match capability.as_str() {
+                "messaging" => !self.messaging,
+                "translation" => !self.translation,
+                _ => false,
+            })
+    }
+}
+
+static SELECTED: OnceLock<UiFeatures> = OnceLock::new();
+
+pub(crate) fn selected() -> UiFeatures {
+    SELECTED.get().copied().unwrap_or_default()
+}
+
+pub(crate) fn palette_deferred() -> bool {
+    matches!(REPORT.get(), Some(Ok(report)) if report.palette.is_none())
+}
+
+pub(crate) fn palette_status() -> Result<(), &'static str> {
+    match REPORT.get() {
+        Some(Ok(report)) => report
+            .palette
+            .as_ref()
+            .ok_or("Restart Phoenix to apply the selected theme.")?
+            .as_ref()
+            .map(|_| ())
+            .map_err(String::as_str),
+        _ => Err("Theme startup preparation is unavailable."),
+    }
+}
+
+struct Report {
+    elapsed: Duration,
+    cached: bool,
+    gate: Result<(), String>,
+    settings: Result<(), String>,
+    redraw: Result<(), String>,
+    send: Result<(), String>,
+    palette: Option<Result<usize, String>>,
+    composer: Option<Result<(), String>>,
+    reveal: Option<Result<(), String>>,
+    projection: Option<Result<(), String>>,
+    editing: Option<Result<(), String>>,
+    quests: Result<(), String>,
+    translation: Option<Result<(), String>>,
+    spotify: Result<(), String>,
+    blocked_messages: Result<(), String>,
+    backdrop: Result<(), String>,
+}
+
+static REPORT: OnceLock<Result<Report, String>> = OnceLock::new();
+/// Formatted cache write prepared during `DllMain` and flushed on the host's
+/// background worker thread so startup never blocks on filesystem writes under
+/// the Windows loader lock.
+static PENDING_CACHE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiteKind {
+    AccessGate,
+    SettingsUi,
+    WindowRedraw,
+    SendGuard,
+    QuestBar,
+    Translation,
+    Spotify,
+    BlockedMessages,
+}
+
+/// Reports whether a Phoenix startup site was installed, or why not.
+pub(crate) fn site_status(site: SiteKind) -> Result<(), String> {
+    match REPORT.get() {
+        Some(Ok(report)) => match site {
+            SiteKind::AccessGate => report.gate.clone(),
+            SiteKind::SettingsUi => report.settings.clone(),
+            SiteKind::WindowRedraw => report.redraw.clone(),
+            SiteKind::SendGuard => report.send.clone(),
+            SiteKind::QuestBar => report.quests.clone().and(report.settings.clone()),
+            SiteKind::Spotify => report.spotify.clone(),
+            SiteKind::BlockedMessages => report.blocked_messages.clone(),
+            SiteKind::Translation => report
+                .translation
+                .clone()
+                .unwrap_or_else(|| Err("Restart Phoenix to enable translation.".into()))
+                .and(report.settings.clone())
+                .and(report.send.clone()),
+        },
+        Some(Err(error)) => Err(error.clone()),
+        None => Err("startup preparation did not run".to_owned()),
+    }
+}
+
+/// Called from DllMain.
+pub(crate) fn prepare() {
+    let result = std::panic::catch_unwind(run)
+        .map_err(|_| "startup preparation panicked".to_owned())
+        .and_then(|result| result);
+    let _ = REPORT.set(result);
+}
+
+fn cache_path(ui: UiFeatures) -> Option<PathBuf> {
+    Some(crate::local_directory().ok()?.join("cache").join(format!(
+        "phoenix-sites-ui-{}{}{}.txt",
+        u8::from(ui.messaging),
+        u8::from(ui.translation),
+        u8::from(ui.theme)
+    )))
+}
+
+/// The per-feature plans for one set of sites.
+struct Plans {
+    gate: Result<usize, String>,
+    settings: Result<settings::Plan, String>,
+    redraw: Result<usize, String>,
+    send: Result<send::Plan, String>,
+    palette: Option<Result<palette::Plan, String>>,
+    composer: Option<Result<composer::Plan, String>>,
+    reveal: Option<Result<reveal::Plan, String>>,
+    projection: Option<Result<projection::Plan, String>>,
+    editing: Option<Result<usize, String>>,
+    quests: Result<quests::Plan, String>,
+    translation: Option<Result<translation::Plan, String>>,
+    spotify: Result<spotify::Plan, String>,
+    blocked_messages: Result<blocked_messages::Plan, String>,
+}
+
+impl Plans {
+    fn new(image: &Image, sites: &Sites, ui: UiFeatures) -> Self {
+        let settings = settings::plan(image, sites);
+        let composer = ui.messaging.then(|| match &settings {
+            Ok(plan) => {
+                let (div_new, div_size) = plan.div_info();
+                composer::plan(
+                    image,
+                    &sites.composer_render,
+                    &sites.composer_when_apps,
+                    &sites.composer_apps_closure,
+                    &sites.composer_sticker_closure,
+                    &sites.composer_send_closure,
+                    &sites.composer_reply_mention,
+                    &sites.style_debug,
+                    div_new,
+                    div_size,
+                )
+            }
+            Err(error) => Err(format!("settings builders unavailable: {error}")),
+        });
+        Self {
+            gate: sites.gate.clone().and_then(|site| gate::check(image, site)),
+            settings,
+            redraw: sites
+                .refresh_check
+                .clone()
+                .and_then(|site| window::refresh_token_offset(image, site)),
+            send: send::plan(
+                image,
+                &sites.send_body,
+                &sites.send_rest,
+                &sites.send_executor,
+                &sites.send_serializer,
+            ),
+            palette: ui.theme.then(|| {
+                palette::plan(
+                    image,
+                    &sites.theme_init,
+                    &sites.theme_sync,
+                    &sites.theme_update_sat,
+                )
+            }),
+            composer,
+            reveal: ui
+                .messaging
+                .then(|| reveal::plan(image, &sites.markdown_parse, &sites.markdown_old)),
+            projection: (ui.messaging || ui.translation).then(|| {
+                projection::plan(
+                    image,
+                    &sites.translation_row,
+                    &sites.message_parse,
+                    &sites.message_drop,
+                    &sites.message_clone,
+                    &sites.arc_message_new,
+                    &sites.arc_prepared_new,
+                    &sites.viewer_content,
+                    ui.messaging,
+                )
+            }),
+            editing: ui
+                .messaging
+                .then(|| editing::plan(image, &sites.edit_text)),
+            quests: quests::plan(
+                image,
+                &sites.quest_bar,
+                &sites.bounty_bar,
+                &sites.quest_home,
+            ),
+            translation: ui.translation.then(|| {
+                translation::plan(
+                    image,
+                    &sites.translation_menu,
+                    &sites.translation_content,
+                    &sites.translation_row,
+                )
+            }),
+            spotify: spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium),
+            blocked_messages: blocked_messages::plan(
+                image,
+                &sites.blocked_spam_redaction,
+                &sites.blocked_build_timeline,
+                &sites.blocked_as_slices,
+                &sites.blocked_timeline_tick,
+                &sites.blocked_prepare_row,
+                &sites.blocked_rel_type,
+                &sites.blocked_is_ignored,
+                &sites.blocked_update_read_state,
+                &sites.blocked_update_last_msg,
+                &sites.blocked_update_dm_unread,
+                &sites.blocked_should_notify,
+                &sites.blocked_should_sound,
+                &sites.blocked_user_serialize,
+            ),
+        }
+    }
+}
+
+/// Whether a plan failed although every site it needs was found: the code
+/// at a cached site no longer matches, so the cache is stale.
+fn stale(sites: &Sites, plans: &Plans) -> bool {
+    let found = |site: &sites::Site| site.is_ok();
+    let settings_sites = [
+        &sites.label,
+        &sites.visibility,
+        &sites.section,
+        &sites.upload_row,
+        &sites.upload_id,
+        &sites.switch_section,
+        &sites.switch_id,
+        &sites.style_debug,
+        &sites.sidebar_call,
+    ];
+    let theme_sites = [
+        &sites.theme_init,
+        &sites.theme_sync,
+        &sites.theme_update_sat,
+    ];
+    let composer_sites = [
+        &sites.composer_render,
+        &sites.composer_when_apps,
+        &sites.composer_apps_closure,
+        &sites.composer_sticker_closure,
+        &sites.composer_send_closure,
+        &sites.composer_reply_mention,
+    ];
+    (plans.gate.is_err() && found(&sites.gate))
+        || (plans.redraw.is_err() && found(&sites.refresh_check))
+        || (plans.send.is_err()
+            && found(&sites.send_body)
+            && found(&sites.send_rest)
+            && found(&sites.send_executor))
+        || (matches!(&plans.send, Ok(plan) if plan.serializer_failed()) && found(&sites.send_serializer))
+        || (plans.settings.is_err() && settings_sites.into_iter().all(found))
+        || (plans.palette.as_ref().is_some_and(Result::is_err)
+            && theme_sites.into_iter().all(found))
+        || (plans.composer.as_ref().is_some_and(Result::is_err)
+            && composer_sites.into_iter().all(found))
+        || (plans.reveal.as_ref().is_some_and(Result::is_err)
+            && found(&sites.markdown_parse)
+            && found(&sites.markdown_old))
+        || (plans.projection.as_ref().is_some_and(Result::is_err)
+            && found(&sites.translation_row)
+            && found(&sites.message_parse)
+            && found(&sites.message_drop)
+            && found(&sites.message_clone)
+            && found(&sites.arc_message_new)
+            && found(&sites.arc_prepared_new))
+        || (matches!(&plans.projection, Some(Ok(plan)) if plan.viewer_failed())
+            && found(&sites.viewer_content))
+        || (plans.editing.as_ref().is_some_and(Result::is_err) && found(&sites.edit_text))
+        || (plans.quests.is_err()
+            && [&sites.quest_bar, &sites.bounty_bar, &sites.quest_home]
+                .into_iter()
+                .all(found))
+        || (plans.translation.as_ref().is_some_and(Result::is_err)
+            && [
+                &sites.translation_menu,
+                &sites.translation_content,
+                &sites.translation_row,
+            ]
+            .into_iter()
+            .all(found))
+        || (plans.spotify.is_err() && found(&sites.spotify_pause) && found(&sites.spotify_premium))
+        || (plans.blocked_messages.is_err()
+            && [
+                &sites.blocked_spam_redaction,
+                &sites.blocked_build_timeline,
+                &sites.blocked_as_slices,
+                &sites.blocked_timeline_tick,
+                &sites.blocked_prepare_row,
+                &sites.blocked_rel_type,
+                &sites.blocked_is_ignored,
+                &sites.blocked_update_read_state,
+                &sites.blocked_update_last_msg,
+                &sites.blocked_update_dm_unread,
+                &sites.blocked_should_notify,
+                &sites.blocked_should_sound,
+                &sites.blocked_user_serialize,
+            ]
+            .into_iter()
+            .all(found))
+}
+
+fn install_ui<T, U>(
+    plan: Option<Result<T, String>>,
+    install: impl FnOnce(T) -> Result<U, String>,
+) -> Option<Result<U, String>> {
+    plan.map(|plan| plan.and_then(install))
+}
+
+fn run() -> Result<Report, String> {
+    let start = Instant::now();
+    let ui = UiFeatures::ALL;
+    let _ = SELECTED.set(ui);
+    let image = Image::main_module()?;
+    let key = sites::build_key(&image);
+    let path = cache_path(ui);
+    let cached = path
+        .as_deref()
+        .and_then(|path| sites::load(path, &image, &key));
+
+    let (sites, plans, from_cache) = match cached {
+        Some(sites) => {
+            let plans = Plans::new(&image, &sites, ui);
+            if stale(&sites, &plans) {
+                let sites = Sites::find(&image, ui);
+                let plans = Plans::new(&image, &sites, ui);
+                (sites, plans, false)
+            } else {
+                (sites, plans, true)
+            }
+        }
+        None => {
+            let sites = Sites::find(&image, ui);
+            let plans = Plans::new(&image, &sites, ui);
+            (sites, plans, false)
+        }
+    };
+    if !from_cache && let Some(path) = path {
+        let formatted = sites::format(&image, &key, &sites);
+        *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, formatted));
+    }
+
+    // SAFETY: Phoenix's main thread has not reached its entry point, so no
+    // patched code is running.
+    let gate = plans
+        .gate
+        .and_then(|site| unsafe { gate::remove(&image, site) });
+    let settings = plans
+        .settings
+        .and_then(|plan| settings::install(&image, plan));
+    let redraw = plans.redraw.map(window::set_refresh_token_offset);
+    // SAFETY: as above, Phoenix is not running yet.
+    let send = plans
+        .send
+        .and_then(|plan| unsafe { send::install(&image, plan) });
+    let palette = install_ui(plans.palette, |plan| unsafe {
+        palette::install(&image, plan)
+    });
+    let composer = install_ui(plans.composer, |plan| unsafe {
+        composer::install(&image, plan)
+    });
+    let reveal = install_ui(plans.reveal, |plan| unsafe {
+        reveal::install(&image, plan)
+    });
+    let projection = install_ui(plans.projection, |plan| unsafe {
+        projection::install(&image, plan)
+    });
+    let editing = install_ui(plans.editing, |function| unsafe {
+        editing::install(&image, function)
+    });
+    let quests = plans
+        .quests
+        .and_then(|site| unsafe { quests::install(&image, site) });
+    let translation = install_ui(plans.translation, |plan| unsafe {
+        translation::install(&image, plan)
+    });
+    // SAFETY: as above, Phoenix is not running yet.
+    let spotify = plans
+        .spotify
+        .and_then(|plan| unsafe { spotify::install(&image, plan) });
+    // SAFETY: as above, Phoenix is not running yet.
+    let blocked_messages = plans
+        .blocked_messages
+        .and_then(|plan| unsafe { blocked_messages::install(&image, plan) });
+    // SAFETY: as above.
+    let backdrop = unsafe { crate::backdrop::install(&image) };
+    Ok(Report {
+        elapsed: start.elapsed(),
+        cached: from_cache,
+        gate,
+        settings,
+        redraw,
+        send,
+        palette,
+        composer,
+        reveal,
+        projection,
+        editing,
+        quests,
+        translation,
+        spotify,
+        blocked_messages,
+        backdrop,
+    })
+}
+
+/// Persists any site cache prepared during `DllMain` on a background worker.
+pub(crate) fn flush_cache() {
+    let pending = PENDING_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some((path, text)) = pending {
+        sites::write(&path, &text);
+    }
+}
+
+pub(crate) fn log(logger: &Logger) {
+    logger.line(
+        "startup",
+        "INFO",
+        &format!("selected startup UI features: {:?}", selected()),
+    );
+    let report = match REPORT.get() {
+        Some(Ok(report)) => report,
+        Some(Err(error)) => return logger.line("startup", "ERROR", error),
+        None => return logger.line("startup", "ERROR", "startup preparation did not run"),
+    };
+    logger.line(
+        "startup",
+        "INFO",
+        &format!(
+            "prepared Phoenix in {:.1} ms ({})",
+            report.elapsed.as_secs_f64() * 1000.0,
+            if report.cached {
+                "cached sites"
+            } else {
+                "full search"
+            }
+        ),
+    );
+    match &report.gate {
+        Ok(()) => logger.line("startup", "INFO", "removed the Phoenix account access gate"),
+        Err(error) => logger.line("startup", "ERROR", &format!("access gate: {error}")),
+    }
+    match &report.settings {
+        Ok(()) => logger.line(
+            "settings",
+            "INFO",
+            "native ProtonnCord settings page installed with Plugins and Themes sidebar group",
+        ),
+        Err(error) => logger.line("settings", "ERROR", error),
+    }
+    match &report.send {
+        Ok(()) => logger.line("send", "INFO", "send gates installed"),
+        Err(error) => logger.line("send", "ERROR", &format!("send gates unavailable: {error}")),
+    }
+    for degraded in send::degraded() {
+        logger.line("send", "WARN", &degraded);
+    }
+    match &report.palette {
+        Some(Ok(tokens)) => logger.line(
+            "theme",
+            "INFO",
+            &format!("live theme colour engine installed ({tokens} tokens)"),
+        ),
+        Some(Err(error)) => logger.line(
+            "theme",
+            "WARN",
+            &format!("theme colour engine unavailable: {error}"),
+        ),
+        None => {}
+    }
+    match &report.composer {
+        Some(Ok(())) => logger.line("composer", "INFO", "composer toolbar button hook installed"),
+        Some(Err(error)) => logger.line(
+            "composer",
+            "WARN",
+            &format!("composer toolbar button unavailable: {error}"),
+        ),
+        None => {}
+    }
+    match &report.reveal {
+        Some(Ok(())) => logger.line(
+            "reveal",
+            "INFO",
+            "direct markdown decryption hook installed",
+        ),
+        Some(Err(error)) => logger.line(
+            "reveal",
+            "WARN",
+            &format!("direct markdown decryption unavailable (falling back to scanner): {error}"),
+        ),
+        None => {}
+    }
+    match &report.projection {
+        Some(Ok(())) => logger.line(
+            "projection",
+            "INFO",
+            "native message projection hook installed (attachments and embeds)",
+        ),
+        Some(Err(error)) => logger.line(
+            "projection",
+            "WARN",
+            &format!("native message projection unavailable: {error}"),
+        ),
+        None => {}
+    }
+    if let Some(Err(error)) = projection::viewer_status() {
+        logger.line(
+            "projection",
+            "WARN",
+            &format!("decrypted media cannot open in the media viewer: {error}"),
+        );
+    }
+    match &report.editing {
+        Some(Ok(())) => logger.line("editing", "INFO", "message editor hook installed"),
+        Some(Err(error)) => logger.line(
+            "editing",
+            "WARN",
+            &format!("encrypted messages open in the editor as their envelopes: {error}"),
+        ),
+        None => {}
+    }
+    match &report.backdrop {
+        Ok(()) => logger.line("theme", "INFO", "theme background hook installed"),
+        Err(error) => logger.line("theme", "WARN", &format!("theme backgrounds unavailable: {error}")),
+    }
+    if let Err(error) = &report.redraw {
+        logger.line(
+            "settings",
+            "WARN",
+            &format!("settings pages may not redraw on click: {error}"),
+        );
+    }
+    for (site, name) in [
+        (SiteKind::Translation, "translation"),
+        (SiteKind::QuestBar, "quest-bar"),
+        (SiteKind::Spotify, "spotify"),
+        (SiteKind::BlockedMessages, "blocked-messages"),
+    ] {
+        if site == SiteKind::Translation && report.translation.is_none() {
+            continue;
+        }
+        match site_status(site) {
+            Ok(()) => logger.line(name, "INFO", "native hook installed"),
+            Err(error) => logger.line(name, "WARN", &error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_ui_skips_search_plan_and_install() {
+        // The unit test executable contains none of the Phoenix UI sites.
+        let image = Image::main_module().unwrap();
+        let ui = UiFeatures::default();
+        let sites = Sites::find(&image, ui);
+        for site in [
+            &sites.composer_render,
+            &sites.markdown_parse,
+            &sites.translation_menu,
+            &sites.theme_init,
+        ] {
+            assert_eq!(site.as_ref().unwrap_err(), "not selected at startup");
+        }
+        let plans = Plans::new(&image, &sites, ui);
+        fn unexpected_install<T>(_: T) -> Result<(), String> {
+            panic!("disabled UI reached its installer");
+        }
+        assert!(install_ui(plans.composer, unexpected_install).is_none());
+        assert!(install_ui(plans.reveal, unexpected_install).is_none());
+        assert!(install_ui(plans.translation, unexpected_install).is_none());
+        assert!(install_ui(plans.palette, unexpected_install).is_none());
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "protoncord-sandbox-escape"
+description = "A plugin that tries to get out of the sandbox, for the sandbox's tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+protoncord-phoenix-api.workspace = true

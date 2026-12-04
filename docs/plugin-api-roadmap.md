@@ -1,0 +1,70 @@
+# Plugin API roadmap
+
+Where the plugin API is going, so that any plugin, Secure Messaging first, can be built as a plugin rather than as part of the host. It is drawn from an audit of every plugin in the old Electron ProtonnCord (400) and Vencord's most used ones. `docs/plugin-api.md` describes what exists today.
+
+## Shape
+
+- The ABI 1.x core stays as it is: the descriptor, `init`/`start`/`stop`/`destroy`, and the host table with `log`, `data_dir` and `get_interface`.
+- Everything else is an **interface**: a size-tagged, independently versioned table a plugin looks up by name with `get_interface("protoncord.<area>", minimum_version)`, under a capability its manifest declares. A newer version only appends fields. An interface Phoenix's current build cannot support returns `PC_UNSUPPORTED`, and `protoncord.features` says which ones are live and why not.
+- Plugins run sandboxed, one process each, and reach the PC only through interfaces, each gated by a capability and narrowed by the manifest's `permissions`, which the user approves. A new interface that reaches outside Discord says what a user is agreeing to and gets its own permission entry.
+- Shared types: `pc_id` (a Discord snowflake), `pc_handle` (an opaque, owner-scoped host handle), `pc_op` (an asynchronous operation with exactly one completion), UTF-8 and byte spans, and versioned, size-prefixed records for everything else. Inputs are borrowed for the duration of a call; anything kept must be copied or retained. Each side frees only what it allocated.
+
+## Threads
+
+Every callback documents the thread it runs on:
+
+- **UI**: GPUI's foreground thread. Rendering, input and UI actions. Never blocks.
+- **Events**: one ordered lane per Discord account, for gateway events, message intake and send preparation.
+- **Worker**: a cancellable pool for I/O, crypto, decoding and network calls.
+- **Transport**: the final, inline allow-or-deny check on outgoing requests. Plugins never run here; the host checks permits plugins prepared earlier.
+
+The host marshals calls to the right thread and delivers completions on the lane a plugin asks for. Nothing waits on another lane while holding Phoenix's locks.
+
+## Hot unload
+
+Every registration (hook, subscription, UI slot, timer, operation) belongs to the plugin instance that made it. Replacing or unloading a plugin: stop admitting new calls, revoke its registrations and views, cancel and drain its work, then `stop`, `destroy` and end the plugin's process. A plugin that cannot drain has its process ended and shows as faulted. Protection policies a plugin claimed, such as Secure Messaging's "never send plaintext here", are held by the host and stay in force while the plugin reloads or is missing.
+
+## Interfaces
+
+Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plugins; **P2** native surfaces; **P3** specialist features.
+
+| Interface | Provides | Priority |
+|---|---|---|
+| `protoncord.features` | Which interfaces and Phoenix sites work on this build, and why not. | P0 |
+| `protoncord.tasks` | Run work on a lane, timers, cancellation. | P0 |
+| `protoncord.storage` | Atomic, namespaced key-value transactions per account; plugin files. | P0 |
+| `protoncord.secrets` | DPAPI, FIDO2 and OneKey custody operations, with cancellable prompts. | P0 |
+| `protoncord.session` | Current account, readiness, account switch and logout, selected channel per window. | P0 |
+| `protoncord.channels` | Channels, DM and group DM participants with revisions, guilds, roles, permissions. | P0 |
+| `protoncord.messages` | Message lookup, history pages, ordered intake with checkpoints and acknowledgement. | P0 |
+| `protoncord.send` | Send and edit hooks (pass, patch, cancel, defer); programmatic send, edit, reply and delete with receipts. | P0 |
+| `protoncord.policy` | Host-held protection policies enforced at the request serializer and the HTTP transport, independently. | P0 |
+| `protoncord.uploads` | Upload interception and streaming, authenticated attachment download. | P0 |
+| `protoncord.render` | Message content projections: replace, decorate or hide what a message shows, everywhere it is shown. | P0 |
+| `protoncord.ui` | Native widget builder, settings pages, message accessories, composer and header buttons, dialogs, toasts. | P0 |
+| `protoncord.events` | Typed subscriptions: messages, members, presence, typing, voice, reactions, read state, relationships. | P1 |
+| `protoncord.users` | Users, profiles, relationships, presence, notes. | P1 |
+| `protoncord.menus` | Context menu items for messages, users, channels, guilds, attachments and more. | P1 |
+| `protoncord.commands` | Local slash commands with autocomplete, and keybinds. | P1 |
+| `protoncord.settings` (v2) | Typed settings schemas, validation, migration, change notification. | P1 |
+| `protoncord.net` | Outgoing HTTPS to the hosts a plugin was approved for (live, v1). Next: WebSockets, streaming answers, quotas. | P1 |
+| `protoncord.desktop` | Clipboard text, dialogs, Save, approved file reads (live, v1). Next: file pickers, opening links, notifications, window state. | P1 |
+| `protoncord.devices` | Security keys (WebAuthn assertions) and approved WinUSB devices (live, v1). | P1 |
+| `protoncord.services` | Versioned services and topics between plugins. | P1 |
+| `protoncord.theme` | Semantic GPUI theme tokens, surface styles, fonts and assets, with layered precedence. | P2 |
+| `protoncord.navigation` | Server, channel, DM and member list decorations, ordering and badges; navigation and panes. | P2 |
+| `protoncord.profiles` | Profile badges, sections and popout extensions. | P2 |
+| `protoncord.media` | Media viewers, audio playback, voice and screenshare controls. | P2 |
+| `protoncord.presence` | Rich presence publishing and local provider integrations. | P3 |
+| `protoncord.capture` | Recording, export and companion process bridges. | P3 |
+
+Each interface is built on a Phoenix site the host finds itself (see `native/host/src/settings/locate.rs` for the approach), cached per build, and covered by an offline locator test and, where it affects what users see, an end-to-end test.
+
+## Secure Messaging's needs
+
+- **Fail closed.** The host loads a readable index of protected conversations before any DM send is admitted, and enforces it at two independent points: the request serializer and the HTTP transport. A protected send leaves only with a one-time permit bound to the account, channel, operation and exact encrypted body. If Secure Messaging is not loaded, has faulted, or a gate cannot be installed on this build, sends and uploads in protected conversations are blocked; if the protected list cannot be read, all DM sends are.
+- **Every send path.** New messages, edits, replies, forwards, retries, scheduled sends, programmatic posts, drafts and draft sync, stickers, voice messages and attachments.
+- **Ordered, exactly-once intake** from live events, history and backfill, with checkpoints the plugin acknowledges after its own durable commit, so ratchets advance once however often a message is shown.
+- **Membership and account changes** revoke stale permits, uploads and projections; ambiguous membership keeps a conversation blocked.
+- **Projections**: plaintext, verification state and lock state shown in the timeline, replies, search, notifications and accessibility text, never sent to telemetry, previews or draft sync.
+- **Encrypted attachments**: streamed encryption into Phoenix's upload path, both reservation and transfer gated; authenticated download and decryption for viewing or saving.

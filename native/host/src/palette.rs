@@ -1,0 +1,839 @@
+//! Live Phoenix theme colour engine.
+//!
+//! Phoenix compiles its ~749 semantic design tokens into a flat `Colors`
+//! struct (`[u32; N]` in `0xRRGGBBAA` order matching the sorted token names in
+//! the embedded `themes.json`, followed by `saturation: f32`). Every theme
+//! change flows through `resolve_palettes` (`ResolvedColorsSlot`), and
+//! `update_saturation_inner(cx, &sat)` runs Phoenix's full propagation
+//! pipeline (`resolve_palettes` → `set_global::<ManaTheme>` →
+//! `sync_gpui_base_theme` → `WindowThemes::sync_with_global` →
+//! `App::refresh_windows`) without equality early-returns.
+//!
+//! Post-hooking `resolve_palettes` (plus pre-hooking `set_global::<ManaTheme>`
+//! for the initial boot palette) allocates a fresh `Arc<Colors>` via Phoenix's
+//! allocator, applies `theme.json` overrides, and keeps Phoenix's original
+//! base in `base_opt` so High Contrast, Saturation, Dark/Light/Midnight/Darker
+//! and reverting to Discord's colours all work cleanly with zero per-frame
+//! cost.
+
+use crate::{
+    code::{self, Value},
+    settings::Anchors,
+    sites::Site,
+};
+use iced_x86::{Code, Mnemonic, OpKind, Register};
+use protoncord_hook::Image;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::c_void,
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::WindowsAndMessaging::{
+        CallWindowProcW, GWLP_WNDPROC, PostMessageW, RegisterWindowMessageW, SetWindowLongPtrW,
+        WNDPROC,
+    },
+};
+
+pub(crate) const MANA_THEME_TYPE: &[u8] = b"mana_gpui::theme::ManaTheme";
+pub(crate) const WINDOW_THEME_OWNERS: &[u8] = b"mana_gpui::window_theme::Owners";
+pub(crate) const BUILTIN_THEME_PARSES: &[u8] = b"built-in theme file parses";
+
+/// `ManaTheme.saturation` (`f32`) offset inside the 0xC0-byte `ManaTheme`.
+const MANA_THEME_SATURATION_OFFSET: usize = 0xA8;
+/// `ManaTheme.resolved_slot` (`ResolvedColorsSlot`) offset inside `ManaTheme`.
+const MANA_THEME_SLOT_OFFSET: usize = 0x10;
+/// `ArcInner<Colors>` header (`strong: usize`, `weak: usize`).
+const ARC_HEADER_SIZE: usize = 0x10;
+/// Offset of `Colors` inside `ArcInner<BuiltInTheme>` (`0x10` header + `0x30` metadata).
+const BUILTIN_ARC_COLORS_OFFSET: usize = 0x40;
+
+#[repr(C)]
+struct ResolvedColorsSlot {
+    active_tag: u64,
+    active_ptr: usize,
+    base_opt_tag: i64,
+    base_opt_ptr: usize,
+    mix_fn: usize,
+    mix_data: u64,
+}
+
+type ResolvePalettesFn =
+    unsafe extern "C" fn(*mut ResolvedColorsSlot, *const c_void) -> *mut ResolvedColorsSlot;
+type SetGlobalFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type DropSlotFn = unsafe extern "C" fn(*mut ResolvedColorsSlot);
+type TryGlobalFn = unsafe extern "C" fn(*const c_void) -> *const u8;
+type UpdateSatFn = unsafe extern "C" fn(*mut c_void, *const f32);
+type RustAllocFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
+
+struct State {
+    resolve_orig: ResolvePalettesFn,
+    set_global_orig: SetGlobalFn,
+    drop_slot: DropSlotFn,
+    try_global: TryGlobalFn,
+    update_sat: UpdateSatFn,
+    rust_alloc: RustAllocFn,
+    colors_size: usize,
+    arc_inner_size: usize,
+    token_offsets: BTreeMap<String, usize>,
+}
+
+// SAFETY: immutable after startup install; holds only Phoenix function pointers and static layout metadata.
+unsafe impl Send for State {}
+unsafe impl Sync for State {}
+
+#[derive(Default)]
+struct ActivePalette {
+    /// Raw token-name → `0xRRGGBBAA` map (preserved so themes set before or
+    /// after install compile cleanly against `token_offsets`).
+    tokens: BTreeMap<String, u32>,
+    /// Pre-resolved `(byte_offset, 0xRRGGBBAA)` pairs ready for the detour.
+    compiled: Arc<Vec<(usize, u32)>>,
+}
+
+struct WrappedRecord {
+    /// SHA-256 of the themed `Colors` bytes we wrote (guards against ABA heap
+    /// address reuse by Phoenix's allocator).
+    themed_digest: [u8; 32],
+    /// Exact un-overridden `Colors` bytes before our theme was applied.
+    pristine: Vec<u8>,
+}
+
+static STATE: OnceLock<State> = OnceLock::new();
+static ACTIVE: RwLock<Option<ActivePalette>> = RwLock::new(None);
+static REAPPLYING: AtomicBool = AtomicBool::new(false);
+/// Maps each `ArcInner<Colors>` pointer we allocated with theme overrides to
+/// `(themed_digest, pristine_base)` so `update_saturation_inner` /
+/// `WindowThemes::sync_with_global` / scoped themes always switch cleanly and
+/// revert to Discord's exact original colours without stacking or ABA issues.
+static WRAPPED: LazyLock<Mutex<HashMap<usize, WrappedRecord>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_WRAPPED_RECORDS: usize = 128;
+
+pub(crate) struct FoundSites {
+    pub(crate) init: Site,
+    pub(crate) sync: Site,
+    pub(crate) update_sat: Site,
+}
+
+fn unique(mut found: Vec<usize>, what: &str) -> Site {
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err(format!("this Phoenix build has no known {what}")),
+        _ => Err(format!("{what}: {} candidates", found.len())),
+    }
+}
+
+/// Locates the three anchor functions for the theme engine in a full image scan.
+pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
+    let init = unique(
+        anchors.functions_loading(BUILTIN_THEME_PARSES),
+        "built-in theme initializer",
+    );
+    let sync = find_sync_with_global(anchors);
+    let update_sat = sync
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|&sync_fn| find_update_sat(anchors.image, sync_fn));
+    FoundSites {
+        init,
+        sync,
+        update_sat,
+    }
+}
+
+fn find_sync_with_global(anchors: &Anchors) -> Site {
+    let global = unique(
+        anchors.functions_loading(MANA_THEME_TYPE),
+        "ManaTheme global getter",
+    )?;
+    let matches: Vec<usize> = anchors
+        .functions_loading(WINDOW_THEME_OWNERS)
+        .into_iter()
+        .filter(|&func| {
+            code::call_targets(anchors.image, func)
+                .is_some_and(|targets| targets.contains(&global))
+        })
+        .collect();
+    unique(matches, "WindowThemes::sync_with_global")
+}
+
+/// Whether `body` contains `movss xmm0, dword ptr [rdi]` (reads `*const f32`
+/// saturation parameter).
+fn reads_f32_from_rdi(body: &[iced_x86::Instruction]) -> bool {
+    body.iter().any(|ins| {
+        ins.code() == Code::Movss_xmm_xmmm32
+            && ins.op0_register() == Register::XMM0
+            && ins.op1_kind() == OpKind::Memory
+            && ins.memory_base() == Register::RDI
+            && ins.memory_index() == Register::None
+            && ins.memory_displacement64() == 0
+    })
+}
+
+fn find_update_sat(image: &Image, sync_fn: usize) -> Site {
+    let mut callers: Vec<usize> = image
+        .call_references(&[sync_fn])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    let matches: Vec<usize> = callers
+        .into_iter()
+        .filter(|&func| code::function(image, func).is_some_and(|body| reads_f32_from_rdi(&body)))
+        .collect();
+    unique(matches, "ManaTheme update_saturation_inner")
+}
+
+pub(crate) struct Plan {
+    resolve_palettes: usize,
+    set_global: usize,
+    drop_slot: usize,
+    try_global: usize,
+    update_sat: usize,
+    rust_alloc: usize,
+    colors_size: usize,
+    arc_inner_size: usize,
+    token_offsets: BTreeMap<String, usize>,
+}
+
+/// Validates cached sites and resolves every function pointer and token offset
+/// dynamically from Phoenix's embedded `themes.json`.
+pub(crate) fn plan(
+    image: &Image,
+    init_site: &Site,
+    sync_site: &Site,
+    update_sat_site: &Site,
+) -> Result<Plan, String> {
+    let init_fn = init_site.clone()?;
+    let sync_fn = sync_site.clone()?;
+    let update_sat = update_sat_site.clone()?;
+
+    // 1. Parse token names from the embedded themes JSON in `builtin_themes_init`.
+    if code::loads_text(image, init_fn, BUILTIN_THEME_PARSES).is_none() {
+        return Err("built-in theme initializer changed".into());
+    }
+    let token_offsets = parse_embedded_tokens(image, init_fn)?;
+    let colors_size = (token_offsets.len() + 1)
+        .checked_mul(4)
+        .ok_or("token table size overflow")?;
+    let arc_inner_size = ARC_HEADER_SIZE + colors_size;
+
+    // 2. Validate `update_saturation_inner` and resolve the pipeline functions.
+    let body = code::function(image, update_sat).ok_or("update_saturation_inner is unmapped")?;
+    if !reads_f32_from_rdi(&body) {
+        return Err("update_saturation_inner changed".into());
+    }
+    let calls = code::calls(&body);
+    let sync_idx = calls
+        .iter()
+        .position(|call| call.target == sync_fn)
+        .ok_or("update_saturation_inner no longer calls WindowThemes::sync_with_global")?;
+    if sync_idx < 6 {
+        return Err("update_saturation_inner call layout changed".into());
+    }
+    let try_global = calls[2].target;
+    let resolve_palettes = calls[sync_idx - 6].target;
+    let drop_slot = calls[sync_idx - 5].target;
+    let set_global = calls[sync_idx - 3].target;
+
+    // 3. Locate `__rust_alloc` inside `App::set_global::<ManaTheme>` via `(0xC0, 8)`.
+    let set_global_body = code::function(image, set_global).ok_or("set_global is unmapped")?;
+    let rust_alloc = code::calls(&set_global_body)
+        .into_iter()
+        .find(|call| {
+            call.args[0] == Value::Immediate(0xC0) && call.args[1] == Value::Immediate(8)
+        })
+        .map(|call| call.target)
+        .ok_or("cannot locate Phoenix __rust_alloc in set_global::<ManaTheme>")?;
+
+    // 4. Cross-check `ArcInner<Colors>` deallocation size inside `drop_resolved_slot`
+    //    so a future Discord token-layout change can never corrupt memory.
+    verify_arc_inner_size(image, drop_slot, arc_inner_size)?;
+
+    Ok(Plan {
+        resolve_palettes,
+        set_global,
+        drop_slot,
+        try_global,
+        update_sat,
+        rust_alloc,
+        colors_size,
+        arc_inner_size,
+        token_offsets,
+    })
+}
+
+fn parse_embedded_tokens(image: &Image, init_fn: usize) -> Result<BTreeMap<String, usize>, String> {
+    let body = code::function(image, init_fn).ok_or("built-in theme initializer is unmapped")?;
+    let (json_ptr, json_len) = code::calls(&body)
+        .into_iter()
+        .find_map(|call| match (call.args[1], call.args[2]) {
+            (Value::Static(ptr), Value::Immediate(len))
+                if len >= 4096 && image.read(ptr, 1) == Some(b"{") =>
+            {
+                Some((ptr, len))
+            }
+            _ => None,
+        })
+        .ok_or("cannot locate embedded themes JSON slice")?;
+    let len = usize::try_from(json_len).map_err(|_| "embedded themes JSON length invalid")?;
+    let raw = image
+        .read(json_ptr, len)
+        .ok_or("embedded themes JSON is unmapped")?;
+    let root: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| format!("cannot parse embedded themes JSON: {e}"))?;
+    let colors = root
+        .get("themes")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|themes| themes.first())
+        .and_then(|theme| theme.get("colors"))
+        .and_then(serde_json::Value::as_object)
+        .ok_or("embedded themes JSON has no themes[0].colors")?;
+    if colors.len() < 100 {
+        return Err(format!("unexpected embedded token count: {}", colors.len()));
+    }
+    let mut names: Vec<&str> = colors.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    let map: BTreeMap<String, usize> = names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| (name.to_owned(), index * 4))
+        .collect();
+    Ok(map)
+}
+
+fn verify_arc_inner_size(
+    image: &Image,
+    drop_slot: usize,
+    expected_arc_inner_size: usize,
+) -> Result<(), String> {
+    let body = code::function(image, drop_slot).ok_or("drop_resolved_slot is unmapped")?;
+    let mut targets: Vec<usize> = body
+        .iter()
+        .filter(|ins| {
+            matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
+                && ins.op0_kind() == OpKind::NearBranch64
+        })
+        .map(|ins| ins.near_branch64() as usize)
+        .filter(|&target| target != drop_slot)
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let matched = targets.into_iter().any(|target| {
+        let Some(bytes) = image.read(target, 48) else {
+            return false;
+        };
+        let insns: Vec<_> = code::instructions(bytes, target).collect();
+        let has_size = insns.iter().any(|ins| {
+            ins.code() == Code::Mov_r32_imm32
+                && ins.op0_register() == Register::EDX
+                && ins.immediate(1) as usize == expected_arc_inner_size
+        });
+        let has_align = insns.iter().any(|ins| {
+            ins.code() == Code::Mov_r32_imm32
+                && ins.op0_register() == Register::R8D
+                && ins.immediate(1) == 8
+        });
+        has_size && has_align
+    });
+    if !matched {
+        return Err(format!(
+            "ArcInner<Colors> size check failed (expected 0x{expected_arc_inner_size:x})"
+        ));
+    }
+    Ok(())
+}
+
+/// Hooks `resolve_palettes` and `App::set_global::<ManaTheme>`.
+///
+/// # Safety
+/// Must be called before Phoenix's entry point while no thread runs these functions.
+pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<usize, String> {
+    let token_count = plan.token_offsets.len();
+    // SAFETY: forwarded from caller; detours match exact Win64 ABIs.
+    let (resolve_tramp, set_global_tramp) = unsafe {
+        let resolve = protoncord_hook::hook(
+            image,
+            plan.resolve_palettes,
+            resolve_palettes_detour as *const () as usize,
+        )?;
+        let set_global = protoncord_hook::hook(
+            image,
+            plan.set_global,
+            set_global_detour as *const () as usize,
+        )?;
+        (resolve, set_global)
+    };
+    let state = unsafe {
+        use std::mem::transmute as f;
+        State {
+            resolve_orig: f::<usize, ResolvePalettesFn>(resolve_tramp),
+            set_global_orig: f::<usize, SetGlobalFn>(set_global_tramp),
+            drop_slot: f::<usize, DropSlotFn>(plan.drop_slot),
+            try_global: f::<usize, TryGlobalFn>(plan.try_global),
+            update_sat: f::<usize, UpdateSatFn>(plan.update_sat),
+            rust_alloc: f::<usize, RustAllocFn>(plan.rust_alloc),
+            colors_size: plan.colors_size,
+            arc_inner_size: plan.arc_inner_size,
+            token_offsets: plan.token_offsets,
+        }
+    };
+    STATE
+        .set(state)
+        .map_err(|_| "palette hook was installed twice".to_owned())?;
+    recompile_active();
+    Ok(token_count)
+}
+
+fn compile_tokens(
+    tokens: &BTreeMap<String, u32>,
+    token_offsets: &BTreeMap<String, usize>,
+) -> Vec<(usize, u32)> {
+    tokens
+        .iter()
+        .filter_map(|(name, &rgba)| token_offsets.get(name).map(|&offset| (offset, rgba)))
+        .collect()
+}
+
+fn recompile_active() {
+    let Some(state) = STATE.get() else { return };
+    let mut active = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(palette) = active.as_mut() {
+        palette.compiled = Arc::new(compile_tokens(&palette.tokens, &state.token_offsets));
+    }
+}
+
+/// Replaces the active token overrides (empty map reverts to Discord's native
+/// colours). Returns how many tokens matched this Phoenix build's palette.
+pub(crate) fn set_active_colors(tokens: &BTreeMap<String, u32>) -> usize {
+    let compiled = match STATE.get() {
+        Some(state) => compile_tokens(tokens, &state.token_offsets),
+        None => Vec::new(),
+    };
+    let matched = compiled.len();
+    let mut slot = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
+    if tokens.is_empty() {
+        *slot = None;
+    } else {
+        *slot = Some(ActivePalette {
+            tokens: tokens.clone(),
+            compiled: Arc::new(compiled),
+        });
+    }
+    matched
+}
+
+/// How opaque Phoenix's main surfaces stay, 0 to 1, as `f32` bits; 1 leaves
+/// them alone. A theme with a background image lowers it so the image shows.
+static SURFACE_OPACITY: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// Token prefixes of the surfaces a background shows through: the window,
+/// sidebars, chat and panels. Modals, controls and text stay as they are.
+const SURFACES: [&str; 14] = [
+    "app-frame-background",
+    "background-base-",
+    "background-surface-",
+    "background-secondary",
+    "bg-base",
+    "bg-surface",
+    "chat-background",
+    "channel-background",
+    "home-background",
+    "panel-bg",
+    "standalone-channel-content-background",
+    "tab-bar-background",
+    "embed-background",
+    "card-background",
+];
+
+/// Sets the surface opacity; returns whether it changed.
+pub(crate) fn set_surface_opacity(opacity: f32) -> bool {
+    let bits = opacity.clamp(0.0, 1.0).to_bits();
+    SURFACE_OPACITY.swap(bits, Ordering::AcqRel) != bits
+}
+
+/// Whether the surfaces are a step off their opacity, for `redraw_windows`.
+static SURFACES_OFF: AtomicBool = AtomicBool::new(false);
+/// That step: two levels of an opaque colour's alpha, too little to see.
+const SURFACE_STEP: f32 = 1.0 / 128.0;
+
+/// The surface opacity, and what it is a step off.
+fn surface_opacities() -> [f32; 2] {
+    let opacity = f32::from_bits(SURFACE_OPACITY.load(Ordering::Acquire));
+    [opacity, if opacity < 0.5 { opacity + SURFACE_STEP } else { opacity - SURFACE_STEP }]
+}
+
+fn surface_opacity() -> f32 {
+    surface_opacities()[usize::from(SURFACES_OFF.load(Ordering::Acquire))]
+}
+
+/// The alphas an opaque surface colour is given, on the surface opacity
+/// and a step off it: how the backdrop knows the fills lowered here.
+pub(crate) fn surface_alphas() -> [f32; 2] {
+    surface_opacities().map(|opacity| (255.0 * opacity).round() / 255.0)
+}
+
+/// Has Phoenix draw every window again, all of it. A redraw request draws
+/// nothing while GPUI's scene is the same, and the theme update draws only
+/// for colours that differ from the ones Phoenix has, so each call moves
+/// the surfaces a step off their opacity, or back onto it.
+pub(crate) fn redraw_windows() {
+    SURFACES_OFF.fetch_xor(true, Ordering::AcqRel);
+    request_reapply();
+}
+
+/// Puts the surfaces back on their opacity if `redraw_windows` left them a
+/// step off.
+pub(crate) fn settle_surfaces() {
+    if SURFACES_OFF.swap(false, Ordering::AcqRel) {
+        request_reapply();
+    }
+}
+
+/// Phoenix's own colours as it last resolved them, before any theme: what
+/// the Themes page draws its previews over.
+static BASE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+fn remember_base(colors: &[u8]) {
+    let mut base = BASE.lock().unwrap_or_else(PoisonError::into_inner);
+    if base.as_slice() != colors {
+        *base = colors.to_vec();
+    }
+}
+
+/// Phoenix's own colour for `token` as `0xRRGGBBAA`, once it has resolved
+/// its palette.
+pub(crate) fn base_color(token: &str) -> Option<u32> {
+    let offset = *STATE.get()?.token_offsets.get(token)?;
+    let base = BASE.lock().unwrap_or_else(PoisonError::into_inner);
+    let bytes = base.get(offset..offset + 4)?;
+    Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Byte offsets of the surface tokens in `Colors`.
+fn surface_offsets(state: &State) -> &'static [usize] {
+    static OFFSETS: OnceLock<Vec<usize>> = OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        state
+            .token_offsets
+            .iter()
+            .filter(|(name, _)| SURFACES.iter().any(|prefix| name.starts_with(prefix)))
+            .map(|(_, &offset)| offset)
+            .collect()
+    })
+}
+
+fn current_overrides() -> Option<Arc<Vec<(usize, u32)>>> {
+    let guard = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
+    let palette = guard.as_ref()?;
+    (!palette.compiled.is_empty()).then(|| Arc::clone(&palette.compiled))
+}
+
+/// Phoenix's `App`, recorded from its own `set_global::<ManaTheme>` call;
+/// it lives for the whole process.
+static APP: AtomicUsize = AtomicUsize::new(0);
+/// Phoenix's main window procedure, while a reapply message is wired in.
+static WINDOW_PROC: AtomicUsize = AtomicUsize::new(0);
+static REAPPLY_MESSAGE: OnceLock<u32> = OnceLock::new();
+
+/// Re-resolves Phoenix's palette soon, from any thread: a private message to
+/// its main window runs the reapply on the UI thread, between events and
+/// outside any render.
+pub(crate) fn request_reapply() {
+    let window = crate::window::handle();
+    let app = APP.load(Ordering::Acquire);
+    if window.is_null() || app == 0 {
+        crate::window::refresh();
+        return;
+    }
+    let message = *REAPPLY_MESSAGE.get_or_init(|| {
+        let name: Vec<u16> = "ProtonnCordReapplyTheme\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated name.
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    });
+    if message == 0 {
+        return crate::window::refresh();
+    }
+    if WINDOW_PROC.load(Ordering::Acquire) == 0 {
+        // SAFETY: subclasses Phoenix's window; `reapply_proc` forwards every
+        // other message to the procedure it replaced.
+        let previous = unsafe {
+            SetWindowLongPtrW(window, GWLP_WNDPROC, reapply_proc as *const () as isize)
+        };
+        if previous == 0 {
+            return crate::window::refresh();
+        }
+        WINDOW_PROC.store(previous as usize, Ordering::Release);
+    }
+    // SAFETY: posting to a live window of this process.
+    unsafe { PostMessageW(window, message, 0, 0) };
+}
+
+unsafe extern "system" fn reapply_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if REAPPLY_MESSAGE.get() == Some(&message) {
+        let app = APP.load(Ordering::Acquire) as *mut c_void;
+        let _ = std::panic::catch_unwind(|| {
+            if reapply(app) {
+                crate::window::refresh();
+            }
+        });
+        return 0;
+    }
+    let previous = WINDOW_PROC.load(Ordering::Acquire);
+    // SAFETY: the procedure this one replaced, with the message as received.
+    unsafe {
+        CallWindowProcW(
+            std::mem::transmute::<usize, WNDPROC>(previous),
+            window,
+            message,
+            wparam,
+            lparam,
+        )
+    }
+}
+
+/// Triggers Phoenix's native theme-update pipeline on the GPUI main thread so
+/// the newly active theme (or revert to default) takes effect immediately across
+/// every window, view, and `gpui_base::theme::Theme`.
+pub(crate) fn reapply(cx: *mut c_void) -> bool {
+    let Some(state) = STATE.get() else {
+        return false;
+    };
+    if cx.is_null() {
+        return false;
+    }
+    if REAPPLYING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REAPPLYING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    // SAFETY: called on the GPUI main thread with a live `&mut App`; all
+    // function pointers were verified against this Phoenix build.
+    unsafe {
+        let current = (state.try_global)(cx.cast_const());
+        let saturation = if current.is_null() {
+            1.0f32
+        } else {
+            current
+                .add(MANA_THEME_SATURATION_OFFSET)
+                .cast::<f32>()
+                .read_unaligned()
+        };
+        let saturation = if saturation.is_finite() {
+            saturation
+        } else {
+            1.0f32
+        };
+        (state.update_sat)(cx, &saturation);
+    }
+    true
+}
+
+fn lookup_wrapped(tag: u64, ptr: usize, colors_size: usize) -> Option<Vec<u8>> {
+    if tag != 2 || ptr == 0 {
+        return None;
+    }
+    let mut table = WRAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let rec = table.get(&ptr)?;
+    // SAFETY: `ptr` is a live `ArcInner<Colors>` (`tag == 2`).
+    let src = unsafe { std::slice::from_raw_parts((ptr + ARC_HEADER_SIZE) as *const u8, colors_size) };
+    let digest: [u8; 32] = Sha256::digest(src).into();
+    if digest == rec.themed_digest && rec.pristine.len() == colors_size {
+        Some(rec.pristine.clone())
+    } else {
+        table.remove(&ptr);
+        None
+    }
+}
+
+fn find_wrapped_in_slot(slot: &ResolvedColorsSlot, colors_size: usize) -> Option<Vec<u8>> {
+    lookup_wrapped(slot.active_tag, slot.active_ptr, colors_size).or_else(|| {
+        (slot.base_opt_tag >= 0)
+            .then(|| lookup_wrapped(slot.base_opt_tag as u64, slot.base_opt_ptr, colors_size))
+            .flatten()
+    })
+}
+
+/// Allocates a fresh `Arc<Colors>` carrying `overrides` (or restoring Phoenix's
+/// pristine base when reverting from our previous override) and installs it in
+/// `slot.active`.
+///
+/// # Safety
+/// `slot` must point to a valid, initialized `ResolvedColorsSlot`.
+unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8>>) {
+    let Some(state) = STATE.get() else { return };
+    if slot.is_null() {
+        return;
+    }
+    // SAFETY: `slot` is valid and owned by the caller for this hook.
+    let slot_ref = unsafe { &mut *slot };
+    let overrides = current_overrides();
+    let opacity = surface_opacity();
+    let see_through = opacity < 1.0;
+
+    // Check whether either the input `ManaTheme` or the output slot holds an
+    // `Arc<Colors>` we previously wrapped (even if Phoenix's LRU cache derived
+    // a secondary `Arc` from it during `resolve_palettes`).
+    let prev_pristine = input_pristine.or_else(|| find_wrapped_in_slot(slot_ref, state.colors_size));
+
+    let (is_ours, pristine) = match prev_pristine {
+        Some(base) => (true, base),
+        None => {
+            let src: *const u8 = match slot_ref.active_tag {
+                _ if slot_ref.active_ptr == 0 => return,
+                0 => slot_ref.active_ptr as *const u8,
+                1 => (slot_ref.active_ptr + BUILTIN_ARC_COLORS_OFFSET) as *const u8,
+                2 => (slot_ref.active_ptr + ARC_HEADER_SIZE) as *const u8,
+                _ => return,
+            };
+            // SAFETY: `src` points to a valid `Colors` of `state.colors_size` bytes.
+            let base = unsafe { std::slice::from_raw_parts(src, state.colors_size) }.to_vec();
+            if overrides.is_none() && !see_through {
+                // Already a pristine native palette and no custom theme is active.
+                remember_base(&base);
+                return;
+            }
+            (false, base)
+        }
+    };
+    remember_base(&pristine);
+
+    // SAFETY: Phoenix's `__rust_alloc` returns an 8-byte aligned block of
+    // `arc_inner_size` bytes that Phoenix's `Arc::<Colors>::drop_slow` frees.
+    let alloc = unsafe { (state.rust_alloc)(state.arc_inner_size, 8) };
+    if alloc.is_null() {
+        return;
+    }
+    let themed_digest: Option<[u8; 32]> = unsafe {
+        alloc.cast::<[usize; 2]>().write([1, 1]);
+        let dst = alloc.add(ARC_HEADER_SIZE);
+        std::ptr::copy_nonoverlapping(pristine.as_ptr(), dst, state.colors_size);
+        if let Some(ref overrides) = overrides {
+            for &(offset, rgba) in overrides.iter() {
+                if offset + 4 <= state.colors_size {
+                    dst.add(offset).cast::<u32>().write_unaligned(rgba);
+                }
+            }
+        }
+        if see_through {
+            for &offset in surface_offsets(state) {
+                if offset + 4 <= state.colors_size {
+                    let colour = dst.add(offset).cast::<u32>();
+                    let rgba = colour.read_unaligned();
+                    let alpha = ((rgba & 0xff) as f32 * opacity).round() as u32;
+                    colour.write_unaligned((rgba & !0xff) | alpha.min(0xff));
+                }
+            }
+        }
+        let digest = (overrides.is_some() || see_through).then(|| {
+            let written = std::slice::from_raw_parts(dst, state.colors_size);
+            Sha256::digest(written).into()
+        });
+        if is_ours {
+            // Drop both `active` and `base_opt` so no themed `Arc` lingers in `base_opt`,
+            // while preserving `mix_fn` / `mix_data`.
+            let mut old = ResolvedColorsSlot {
+                active_tag: slot_ref.active_tag,
+                active_ptr: slot_ref.active_ptr,
+                base_opt_tag: slot_ref.base_opt_tag,
+                base_opt_ptr: slot_ref.base_opt_ptr,
+                mix_fn: 0,
+                mix_data: 0,
+            };
+            (state.drop_slot)(&raw mut old);
+            slot_ref.base_opt_tag = -1;
+            slot_ref.base_opt_ptr = 0;
+        } else if slot_ref.base_opt_tag == -1 {
+            // Preserve Phoenix's un-overridden base in `base_opt`.
+            slot_ref.base_opt_tag = slot_ref.active_tag as i64;
+            slot_ref.base_opt_ptr = slot_ref.active_ptr;
+        } else {
+            // `base_opt` already holds Phoenix's pristine base; drop intermediate `active`.
+            let mut old = ResolvedColorsSlot {
+                active_tag: slot_ref.active_tag,
+                active_ptr: slot_ref.active_ptr,
+                base_opt_tag: -1,
+                base_opt_ptr: 0,
+                mix_fn: 0,
+                mix_data: 0,
+            };
+            (state.drop_slot)(&raw mut old);
+        }
+        slot_ref.active_tag = 2;
+        slot_ref.active_ptr = alloc as usize;
+        digest
+    };
+    if let Some(themed_digest) = themed_digest {
+        let mut table = WRAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+        if table.len() >= MAX_WRAPPED_RECORDS {
+            table.clear();
+        }
+        table.insert(
+            alloc as usize,
+            WrappedRecord {
+                themed_digest,
+                pristine,
+            },
+        );
+    }
+}
+
+unsafe extern "C" fn resolve_palettes_detour(
+    out: *mut ResolvedColorsSlot,
+    theme: *const c_void,
+) -> *mut ResolvedColorsSlot {
+    let Some(state) = STATE.get() else {
+        return out;
+    };
+    let input_pristine = if !theme.is_null() {
+        std::panic::catch_unwind(|| unsafe {
+            let slot = &*theme
+                .cast::<u8>()
+                .add(MANA_THEME_SLOT_OFFSET)
+                .cast::<ResolvedColorsSlot>();
+            find_wrapped_in_slot(slot, state.colors_size)
+        })
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    // SAFETY: forwards exact ABI arguments to Phoenix's `resolve_palettes`.
+    let result = unsafe { (state.resolve_orig)(out, theme) };
+    let _ = std::panic::catch_unwind(|| unsafe { wrap_slot(result, input_pristine) });
+    result
+}
+
+unsafe extern "C" fn set_global_detour(cx: *mut c_void, theme: *mut c_void) {
+    if !cx.is_null() {
+        APP.store(cx as usize, Ordering::Release);
+    }
+    let Some(state) = STATE.get() else { return };
+    if !theme.is_null() {
+        let _ = std::panic::catch_unwind(|| unsafe {
+            let slot = theme
+                .cast::<u8>()
+                .add(MANA_THEME_SLOT_OFFSET)
+                .cast::<ResolvedColorsSlot>();
+            if (*slot).active_tag == 0 && (*slot).base_opt_tag == -1 {
+                wrap_slot(slot, None);
+            }
+        });
+    }
+    // SAFETY: forwards exact ABI arguments to Phoenix's `App::set_global::<ManaTheme>`.
+    unsafe { (state.set_global_orig)(cx, theme) };
+}

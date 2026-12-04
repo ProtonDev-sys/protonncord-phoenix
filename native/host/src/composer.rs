@@ -1,0 +1,1076 @@
+//! Native composer toolbar button injection for plugins (e.g. Secure Messaging's
+//! E2EE lock button beside the Gift / GIF / Sticker / Emoji / Apps buttons).
+//!
+//! Uses Strategy A from `target/review/composer-research.md`:
+//! 1. Detours `composer_render` with a thin RAII thread-local capturing the
+//!    current `channel_id: u64` directly from register `r8` (zero `ChatComposer`
+//!    field-offset coupling).
+//! 2. Detours `when_apps` (which is called unconditionally on every composer
+//!    render even when the Apps button is hidden) and appends each plugin's
+//!    composer button as a 32×32 `mana_gpui::components::clickable::Clickable`
+//!    containing a 20×20 coloured `gpui::Svg`, native tooltip, and click handler
+//!    calling `settings::dispatch(plugin, COMPOSER_EVENT_ID, channel_id, 1)`.
+
+use crate::{
+    code::{self, Value},
+    settings::{
+        self, Anchors, DivChildAny, RawAnyElement, SharedString, StyleFields, intern,
+        phoenix_alloc, rc_setter, style_fields,
+    },
+    sites::Site,
+};
+use iced_x86::{Code, Mnemonic, OpKind, Register};
+use protoncord_hook::Image;
+use protoncord_phoenix_api::{
+    COMPOSER_ACTIVE, COMPOSER_DANGER, COMPOSER_EVENT_ID, COMPOSER_HIDDEN, COMPOSER_NEUTRAL,
+    COMPOSER_WARNING,
+};
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    ffi::c_void,
+    sync::{
+        Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+pub(crate) const GIFT_WRAP: &[u8] = b"gift-button.wrap";
+pub(crate) const COMPOSER_FIELD: &[u8] = b"composer-field";
+pub(crate) const APPS_BUTTON: &[u8] = b"apps-button";
+pub(crate) const OPEN_STICKER: &[u8] = b"Open sticker picker";
+pub(crate) const SEND_MESSAGE_LABEL: &[u8] = b"Send Message";
+pub(crate) const SEND_MESSAGE_ID: &[u8] = b"SEND_MESSAGE";
+pub(crate) const REPLY_MENTION_ON: &[u8] = b"REPLY_MENTION_ON_TOOLTIP";
+pub(crate) const REPLY_MENTION_OFF: &[u8] = b"REPLY_MENTION_OFF_TOOLTIP";
+pub(crate) const ATTACH_A11Y: &[u8] = b"CHAT_ATTACH_PLUS_BUTTON_A11Y_LABEL";
+
+const ICON_LOCK: &str = "icons/Lock.svg";
+const ICON_UNLOCKED: &str = "icons/LockUnlocked.svg";
+const ICON_WARNING: &str = "icons/Warning.svg";
+
+const DIV_CAPACITY: usize = 0x100;
+const CLICKABLE_CAPACITY: usize = 0x400;
+const SVG_CAPACITY: usize = 0x800;
+
+#[repr(C, align(16))]
+struct Buffer<const N: usize>([u8; N]);
+
+impl<const N: usize> Buffer<N> {
+    const fn new() -> Self {
+        Self([0; N])
+    }
+
+    fn write<T>(&mut self, offset: usize, value: T) {
+        assert!(offset.checked_add(size_of::<T>()).is_some_and(|end| end <= N));
+        // SAFETY: assertion guarantees bounds; unaligned write is safe.
+        unsafe {
+            self.0
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<T>()
+                .write_unaligned(value);
+        }
+    }
+}
+
+type Div = Buffer<DIV_CAPACITY>;
+type Clickable = Buffer<CLICKABLE_CAPACITY>;
+type Svg = Buffer<SVG_CAPACITY>;
+
+type ComposerRenderFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    u64,
+    *const c_void,
+    *mut c_void,
+    *mut c_void,
+) -> *mut c_void;
+type WhenAppsFn = unsafe extern "C" fn(*mut Div, *mut Div, bool, *mut c_void) -> *mut Div;
+type DivChildClickableFn = unsafe extern "C" fn(*mut Div, *mut Div, *mut Clickable) -> *mut Div;
+type ClickableNewFn =
+    unsafe extern "C" fn(*mut Clickable, *const u8, usize, *mut SharedString) -> *mut Clickable;
+type ClickableMapFn = unsafe extern "C" fn(*mut Clickable, *mut Clickable) -> *mut Clickable;
+type ClickableF32Fn = unsafe extern "C" fn(*mut Clickable, *mut Clickable, f32) -> *mut Clickable;
+type ClickableChildSvgFn =
+    unsafe extern "C" fn(*mut Clickable, *mut Clickable, *mut Svg) -> *mut Clickable;
+type ClickableTooltipFn =
+    unsafe extern "C" fn(*mut Clickable, *mut Clickable, *mut SharedString) -> *mut Clickable;
+type SvgNewFn = unsafe extern "C" fn(*mut Svg, *const c_void) -> *mut Svg;
+type SvgPathFn = unsafe extern "C" fn(*mut Svg, *mut Svg, *const u8, usize) -> *mut Svg;
+type SvgSizeFn = unsafe extern "C" fn(*mut Svg, *mut Svg, f32) -> *mut Svg;
+type SvgColorFn = unsafe extern "C" fn(*mut Svg, *mut Svg, *const [f32; 4]) -> *mut Svg;
+type UiScaleFn = unsafe extern "C" fn() -> f32;
+
+struct State {
+    render_orig: ComposerRenderFn,
+    when_apps_orig: WhenAppsFn,
+    div_child_clickable: DivChildClickableFn,
+    div_child_any: DivChildAny,
+    clickable_new: ClickableNewFn,
+    clickable_relative: ClickableMapFn,
+    clickable_size: ClickableF32Fn,
+    clickable_flex: ClickableMapFn,
+    clickable_items_center: ClickableMapFn,
+    clickable_justify_center: ClickableMapFn,
+    clickable_rounded: ClickableF32Fn,
+    clickable_child_svg: ClickableChildSvgFn,
+    clickable_tooltip: ClickableTooltipFn,
+    svg_new: SvgNewFn,
+    svg_path: SvgPathFn,
+    svg_size: SvgSizeFn,
+    svg_color: SvgColorFn,
+    ui_scale: Option<UiScaleFn>,
+    svg_location: usize,
+    div_size: usize,
+    clickable_on_click: usize,
+}
+
+// SAFETY: immutable after startup install; holds only Phoenix function pointers and layout offsets.
+unsafe impl Send for State {}
+unsafe impl Sync for State {}
+
+static STATE: OnceLock<State> = OnceLock::new();
+static LAST_CHANNEL: AtomicU64 = AtomicU64::new(0);
+
+/// The most recent non-zero channel rendered by Phoenix's chat composer.
+pub(crate) fn last_channel() -> u64 {
+    LAST_CHANNEL.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static CURRENT_CHANNEL: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+pub(crate) struct FoundSites {
+    pub(crate) render: Site,
+    pub(crate) when_apps: Site,
+    pub(crate) apps_closure: Site,
+    pub(crate) sticker_closure: Site,
+    pub(crate) send_closure: Site,
+    pub(crate) reply_mention: Site,
+}
+
+fn unique(mut found: Vec<usize>, what: &str) -> Site {
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err(format!("this Phoenix build has no known {what}")),
+        _ => Err(format!("{what}: {} candidates", found.len())),
+    }
+}
+
+fn intersect(a: Vec<usize>, b: Vec<usize>) -> Vec<usize> {
+    let set: HashSet<usize> = b.into_iter().collect();
+    a.into_iter().filter(|id| set.contains(id)).collect()
+}
+
+pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
+    let render = unique(
+        intersect(
+            anchors.functions_loading(GIFT_WRAP),
+            anchors.functions_loading(COMPOSER_FIELD),
+        ),
+        "composer renderer",
+    );
+    let apps_closure = unique(
+        anchors.functions_loading(APPS_BUTTON),
+        "composer apps closure",
+    );
+    let sticker_closure = unique(
+        anchors.functions_loading(OPEN_STICKER),
+        "composer sticker closure",
+    );
+    let reply_mention = unique(
+        intersect(
+            anchors.functions_loading(REPLY_MENTION_ON),
+            anchors.functions_loading(REPLY_MENTION_OFF),
+        ),
+        "composer reply-mention toggle",
+    );
+
+    let send_candidates = intersect(
+        anchors.functions_loading(SEND_MESSAGE_LABEL),
+        anchors.functions_loading(SEND_MESSAGE_ID),
+    );
+
+    let render_callees: HashSet<usize> = render
+        .as_ref()
+        .ok()
+        .and_then(|&func| code::call_targets(anchors.image, func))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let mut targets = Vec::new();
+    if let Ok(func) = apps_closure {
+        targets.push(func);
+    }
+    targets.extend(&send_candidates);
+
+    let refs = anchors.image.call_references(&targets);
+    let callers_of = |target: usize| -> Vec<usize> {
+        let mut out: Vec<usize> = refs
+            .iter()
+            .filter(|&&(t, _)| t == target)
+            .filter_map(|&(_, site)| anchors.image.function(site).map(|(start, _)| start))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
+
+    let when_apps = apps_closure.as_ref().map_err(Clone::clone).and_then(|&apps| {
+        let matches: Vec<usize> = callers_of(apps)
+            .into_iter()
+            .filter(|caller| render_callees.contains(caller))
+            .collect();
+        unique(matches, "composer when_apps wrapper")
+    });
+
+    let send_closure = {
+        let matches: Vec<usize> = send_candidates
+            .into_iter()
+            .filter(|&cand| {
+                let callers = callers_of(cand);
+                callers.len() == 1 && render_callees.contains(&callers[0])
+            })
+            .collect();
+        unique(matches, "composer send closure")
+    };
+
+    FoundSites {
+        render,
+        when_apps,
+        apps_closure,
+        sticker_closure,
+        send_closure,
+        reply_mention,
+    }
+}
+
+pub(crate) struct Plan {
+    render: usize,
+    when_apps: usize,
+    div_child_clickable: usize,
+    div_child_any: usize,
+    clickable_new: usize,
+    clickable_relative: usize,
+    clickable_size_fn: usize,
+    clickable_flex: usize,
+    clickable_items_center: usize,
+    clickable_justify_center: usize,
+    clickable_rounded: usize,
+    clickable_child_svg: usize,
+    clickable_tooltip: usize,
+    svg_new: usize,
+    svg_path: usize,
+    svg_size_fn: usize,
+    svg_color: usize,
+    ui_scale: Option<usize>,
+    svg_location: usize,
+    div_size: usize,
+    clickable_size: usize,
+    clickable_on_click: usize,
+    svg_size: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan(
+    image: &Image,
+    render: &Site,
+    when_apps: &Site,
+    apps_closure: &Site,
+    sticker_closure: &Site,
+    send_closure: &Site,
+    reply_mention: &Site,
+    style_debug: &Site,
+    div_new: usize,
+    div_size: usize,
+) -> Result<Plan, String> {
+    let render = render.clone()?;
+    let when_apps = when_apps.clone()?;
+    let apps_closure = apps_closure.clone()?;
+    let sticker_closure = sticker_closure.clone()?;
+    let send_closure = send_closure.clone()?;
+    let reply_mention = reply_mention.clone()?;
+    let style = style_fields(image, style_debug.clone()?)?;
+
+    if code::loads_text(image, render, GIFT_WRAP).is_none()
+        || code::loads_text(image, render, COMPOSER_FIELD).is_none()
+    {
+        return Err("composer renderer changed".into());
+    }
+    let attach_site = code::loads_text(image, render, ATTACH_A11Y)
+        .ok_or("composer renderer has no attach button")?;
+
+    let render_body = code::function(image, render).ok_or("composer renderer is unmapped")?;
+    let render_calls = code::calls(&render_body);
+    if !render_calls.iter().any(|call| call.target == when_apps) {
+        return Err("composer renderer no longer calls when_apps".into());
+    }
+
+    // 1. `Div::child<Clickable>`: shared callee of apps_closure and sticker_closure
+    //    that copies `div_size` bytes.
+    let apps_callees =
+        code::call_targets(image, apps_closure).ok_or("apps_closure is unmapped")?;
+    let sticker_callees =
+        code::call_targets(image, sticker_closure).ok_or("sticker_closure is unmapped")?;
+    let div_child_clickable = unique(
+        intersect(apps_callees, sticker_callees)
+            .into_iter()
+            .filter(|&target| copies_size(image, target, div_size))
+            .collect(),
+        "Div::child<Clickable>",
+    )?;
+
+    // 2. Collect Attach button build calls from `ATTACH_A11Y` to the next `div_child_clickable`.
+    let attach_calls: Vec<code::Call> = render_calls
+        .iter()
+        .copied()
+        .filter(|call| call.at > attach_site)
+        .take_while(|call| call.target != div_child_clickable)
+        .collect();
+    if attach_calls.len() < 10 {
+        return Err("composer attach button chain is incomplete".into());
+    }
+
+    // `Icon::path`: small leaf with `imul rax, rax, 0x50` and RIP-rel icon table.
+    let icon_idx = attach_calls
+        .iter()
+        .position(|call| find_icon_table(image, call.target).is_some())
+        .ok_or("cannot locate Icon::path in attach button")?;
+    let icon_table =
+        find_icon_table(image, attach_calls[icon_idx].target).ok_or("missing icon table")?;
+    verify_icons(image, icon_table, &[ICON_LOCK, ICON_UNLOCKED, ICON_WARNING])?;
+
+    if icon_idx == 0 || icon_idx + 1 >= attach_calls.len() {
+        return Err("attach button svg sequence has unexpected bounds".into());
+    }
+    let svg_new_call = attach_calls[icon_idx - 1];
+    let svg_new = svg_new_call.target;
+    let Value::Static(svg_location) = svg_new_call.args[1] else {
+        return Err("svg() call has no static Location".into());
+    };
+    let svg_path = attach_calls[icon_idx + 1].target;
+
+    // `Clickable::on_click` monomorphization via `rc_setter` gives `clickable_size` & `on_click` offset.
+    let (on_click_idx, on_click_info) = attach_calls
+        .iter()
+        .enumerate()
+        .find_map(|(i, call)| {
+            rc_setter(image, call.target)
+                .filter(|setter| setter.size >= 0x100 && setter.field + 16 <= setter.size)
+                .map(|setter| (i, setter))
+        })
+        .ok_or("attach button has no Clickable::on_click")?;
+    let clickable_size = on_click_info.size;
+    let clickable_on_click = on_click_info.field;
+
+    let clickable_new = attach_calls[..on_click_idx]
+        .iter()
+        .find(|call| {
+            code::call_targets(image, call.target)
+                .is_some_and(|targets| targets.contains(&div_new))
+        })
+        .map(|call| call.target)
+        .ok_or("cannot locate Clickable::new")?;
+
+    // Classify Clickable style setters and Clickable::child<Svg>.
+    let mut clickable_relative = None;
+    let mut clickable_size_fn = None;
+    let mut clickable_flex = None;
+    let mut clickable_items_center = None;
+    let mut clickable_justify_center = None;
+    let mut clickable_rounded = None;
+    let mut clickable_child_svg = None;
+    let mut svg_size = None;
+    let mut clickable_size_call_idx = None;
+
+    for (i, call) in attach_calls.iter().enumerate() {
+        let target = call.target;
+        if !copies_size(image, target, clickable_size) {
+            continue;
+        }
+        let Some(body) = code::function(image, target) else {
+            continue;
+        };
+        if clickable_relative.is_none() && writes_byte_imm(&body, style.position, 0) {
+            clickable_relative = Some(target);
+        } else if clickable_flex.is_none() && writes_byte_imm(&body, style.display, 1) {
+            clickable_flex = Some(target);
+        } else if clickable_items_center.is_none() && writes_byte_imm(&body, style.align_items, 4) {
+            clickable_items_center = Some(target);
+        } else if clickable_justify_center.is_none()
+            && writes_byte_imm(&body, style.justify_content, 4)
+        {
+            clickable_justify_center = Some(target);
+        } else if clickable_rounded.is_none()
+            && touches_offset(&body, style.corner_radii)
+            && touches_offset(&body, style.corner_radii + 8)
+            && touches_offset(&body, style.corner_radii + 16)
+        {
+            clickable_rounded = Some(target);
+        } else if clickable_size_fn.is_none()
+            && touches_offset(&body, style.size)
+            && touches_offset(&body, style.size + 8)
+        {
+            clickable_size_fn = Some(target);
+            clickable_size_call_idx = Some(i);
+        } else if clickable_child_svg.is_none()
+            && let Some(first_callee) = code::calls(&body).first().map(|c| c.target)
+            && let Some(copied) = copy_size(image, first_callee)
+            && copied != clickable_size
+            && (0x200..=SVG_CAPACITY).contains(&copied)
+        {
+            clickable_child_svg = Some(target);
+            svg_size = Some(copied);
+        }
+    }
+
+    let clickable_relative = clickable_relative.ok_or("cannot locate Clickable::relative")?;
+    let clickable_size_fn = clickable_size_fn.ok_or("cannot locate Clickable::size")?;
+    let clickable_flex = clickable_flex.ok_or("cannot locate Clickable::flex")?;
+    let clickable_items_center =
+        clickable_items_center.ok_or("cannot locate Clickable::items_center")?;
+    let clickable_justify_center =
+        clickable_justify_center.ok_or("cannot locate Clickable::justify_center")?;
+    let clickable_rounded = clickable_rounded.ok_or("cannot locate Clickable::rounded")?;
+    let clickable_child_svg = clickable_child_svg.ok_or("cannot locate Clickable::child<Svg>")?;
+    let svg_size = svg_size.ok_or("cannot determine sizeof(Svg)")?;
+
+    let svg_size_fn = attach_calls
+        .iter()
+        .map(|call| call.target)
+        .find(|&target| {
+            copies_size(image, target, svg_size)
+                && code::function(image, target).is_some_and(|body| {
+                    touches_offset(&body, style.size) && touches_offset(&body, style.size + 8)
+                })
+        })
+        .ok_or("cannot locate Svg::size")?;
+
+    // Optional UI scale getter immediately before `Clickable::size`.
+    let ui_scale = clickable_size_call_idx
+        .and_then(|idx| idx.checked_sub(1))
+        .map(|prev| attach_calls[prev].target)
+        .filter(|&target| {
+            target != clickable_relative
+                && target != clickable_new
+                && !copies_size(image, target, clickable_size)
+                && !copies_size(image, target, svg_size)
+        });
+
+    // 3. `Svg::text_color(Hsla)` inside `send_closure`.
+    let send_callees =
+        code::call_targets(image, send_closure).ok_or("send_closure is unmapped")?;
+    let svg_color = unique(
+        send_callees
+            .into_iter()
+            .filter(|&target| is_svg_hsla_color(image, target, svg_size, &style))
+            .collect(),
+        "Svg::text_color(Hsla)",
+    )?;
+
+    // 4. `Clickable::tooltip` inside `reply_mention`.
+    let clickable_tooltip = find_clickable_tooltip(image, reply_mention)?;
+
+    // 5. `Div::child<Option<AnyElement>>` inside `composer_render`: copies
+    //    `div_size` bytes, loads a 32-byte `AnyElement` from `[r8]` + `[r8+0x10]`
+    //    via `movups`, and addresses `parent.children` via `lea rcx, [rdx+disp]`.
+    let div_child_any = unique(
+        render_calls
+            .iter()
+            .map(|call| call.target)
+            .filter(|&target| is_div_child_any(image, target, div_size))
+            .collect(),
+        "Div::child<Option<AnyElement>>",
+    )?;
+
+    Ok(Plan {
+        render,
+        when_apps,
+        div_child_clickable,
+        div_child_any,
+        clickable_new,
+        clickable_relative,
+        clickable_size_fn,
+        clickable_flex,
+        clickable_items_center,
+        clickable_justify_center,
+        clickable_rounded,
+        clickable_child_svg,
+        clickable_tooltip,
+        svg_new,
+        svg_path,
+        svg_size_fn,
+        svg_color,
+        ui_scale,
+        svg_location,
+        div_size,
+        clickable_size,
+        clickable_on_click,
+        svg_size,
+    })
+}
+
+/// Whether `function` copies `size` bytes via either `mov ecx, size; rep movsb`
+/// or `mov r8d, size; call memcpy`.
+fn copies_size(image: &Image, function: usize, size: usize) -> bool {
+    code::function(image, function).is_some_and(|body| {
+        body.iter().any(|ins| {
+            ins.code() == Code::Mov_r32_imm32
+                && matches!(ins.op0_register(), Register::ECX | Register::R8D)
+                && ins.immediate(1) as usize == size
+        })
+    })
+}
+
+fn copy_size(image: &Image, function: usize) -> Option<usize> {
+    let body = code::function(image, function)?;
+    let mut ecx = None;
+    let mut r8d = None;
+    for ins in &body {
+        if ins.code() == Code::Mov_r32_imm32 {
+            match ins.op0_register() {
+                Register::ECX => ecx = Some(ins.immediate(1) as usize),
+                Register::R8D => r8d = Some(ins.immediate(1) as usize),
+                _ => {}
+            }
+        }
+        if ins.code() == Code::Movsb_m8_m8 && ins.has_rep_prefix() && ecx.is_some() {
+            return ecx;
+        }
+        if ins.mnemonic() == Mnemonic::Call && r8d.is_some_and(|n| n >= 0x80) {
+            return r8d;
+        }
+    }
+    None
+}
+
+fn writes_byte_imm(body: &[iced_x86::Instruction], offset: usize, value: u8) -> bool {
+    body.iter().any(|ins| {
+        ins.code() == Code::Mov_rm8_imm8
+            && ins.op0_kind() == OpKind::Memory
+            && ins.memory_index() == Register::None
+            && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+            && usize::try_from(ins.memory_displacement64() as i64).ok() == Some(offset)
+            && ins.immediate(1) as u8 == value
+    })
+}
+
+fn touches_offset(body: &[iced_x86::Instruction], offset: usize) -> bool {
+    body.iter().any(|ins| {
+        ins.op0_kind() == OpKind::Memory
+            && ins.memory_index() == Register::None
+            && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
+            && usize::try_from(ins.memory_displacement64() as i64).ok() == Some(offset)
+    })
+}
+
+fn find_icon_table(image: &Image, function: usize) -> Option<usize> {
+    let bytes = image.read(function, 48)?;
+    let insns: Vec<_> = code::instructions(bytes, function)
+        .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+        .collect();
+    let has_stride = insns.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Imul
+            && ins.op_count() == 3
+            && ins.immediate(2) == 0x50
+    });
+    if !has_stride {
+        return None;
+    }
+    insns.iter().find_map(|ins| {
+        (ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand())
+            .then(|| ins.ip_rel_memory_address() as usize)
+    })
+}
+
+fn verify_icons(image: &Image, table: usize, required: &[&str]) -> Result<(), String> {
+    let mut remaining: HashSet<&str> = required.iter().copied().collect();
+    for i in 0..2048usize {
+        let Some(desc) = image.read_usize(table + i * 0x50 + 0x10) else {
+            break;
+        };
+        let (Some(ptr), Some(len)) = (image.read_usize(desc + 0x18), image.read_usize(desc + 0x20))
+        else {
+            break;
+        };
+        if !(6..=128).contains(&len) {
+            break;
+        }
+        let Some(bytes) = image.read(ptr, len) else {
+            break;
+        };
+        let Ok(path) = std::str::from_utf8(bytes) else {
+            break;
+        };
+        if !path.starts_with("icons/") {
+            break;
+        }
+        remaining.remove(path);
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(format!("Phoenix icon table is missing {:?}", remaining))
+}
+
+fn is_svg_hsla_color(
+    image: &Image,
+    function: usize,
+    svg_size: usize,
+    _style: &StyleFields,
+) -> bool {
+    if !copies_size(image, function, svg_size) {
+        return false;
+    }
+    let Some(body) = code::function(image, function) else {
+        return false;
+    };
+    let reads_r8_xmm = body.iter().any(|ins| {
+        ins.op1_kind() == OpKind::Memory
+            && ins.memory_base() == Register::R8
+            && ins.memory_index() == Register::None
+            && ins.memory_displacement64() == 0
+            && ins.op0_register().is_xmm()
+    });
+    let writes_some_tag = body.iter().any(|ins| {
+        ins.code() == Code::Mov_rm32_imm32
+            && ins.op0_kind() == OpKind::Memory
+            && ins.immediate(1) == 1
+    });
+    reads_r8_xmm && writes_some_tag
+}
+
+fn reaches_text(
+    image: &Image,
+    function: usize,
+    text: &[u8],
+    depth: u8,
+    seen: &mut HashSet<usize>,
+) -> bool {
+    if !seen.insert(function) {
+        return false;
+    }
+    if code::loads_text(image, function, text).is_some() {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    // Some tiny tail-jump thunks (like `Clickable::tooltip`) have no `.pdata`
+    // entry of their own; decode up to 32 bytes until `ret` or an unconditional `jmp`.
+    let body = match code::function(image, function) {
+        Some(body) => body,
+        None => {
+            let Some(bytes) = image.read(function, 32) else {
+                return false;
+            };
+            let mut insns = Vec::new();
+            for ins in code::instructions(bytes, function) {
+                let stop = matches!(ins.mnemonic(), Mnemonic::Ret | Mnemonic::Jmp);
+                insns.push(ins);
+                if stop {
+                    break;
+                }
+            }
+            insns
+        }
+    };
+    for ins in &body {
+        if matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
+            && ins.op0_kind() == OpKind::NearBranch64
+        {
+            let target = ins.near_branch64() as usize;
+            if reaches_text(image, target, text, depth - 1, seen) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_clickable_tooltip(image: &Image, reply_mention: usize) -> Result<usize, String> {
+    let site = code::loads_text(image, reply_mention, REPLY_MENTION_ON)
+        .ok_or("reply-mention toggle changed")?;
+    let body = code::function(image, reply_mention).ok_or("reply-mention toggle is unmapped")?;
+    let matches: Vec<usize> = code::calls(&body)
+        .into_iter()
+        .filter(|call| call.at > site)
+        .map(|call| call.target)
+        .filter(|&target| reaches_text(image, target, b"mana-tooltip-hover", 4, &mut HashSet::new()))
+        .collect();
+    unique(matches, "Clickable::tooltip")
+}
+
+fn is_div_child_any(image: &Image, function: usize, div_size: usize) -> bool {
+    if !copies_size(image, function, div_size) {
+        return false;
+    }
+    let Some(body) = code::function(image, function) else {
+        return false;
+    };
+    let loads_lo = body.iter().any(|ins| {
+        ins.op1_kind() == OpKind::Memory
+            && ins.memory_base() == Register::R8
+            && ins.memory_index() == Register::None
+            && ins.memory_displacement64() == 0
+            && ins.op0_register().is_xmm()
+    });
+    let loads_hi = body.iter().any(|ins| {
+        ins.op1_kind() == OpKind::Memory
+            && ins.memory_base() == Register::R8
+            && ins.memory_index() == Register::None
+            && ins.memory_displacement64() == 16
+            && ins.op0_register().is_xmm()
+    });
+    let takes_children_vec = body.iter().any(|ins| {
+        ins.code() == Code::Lea_r64_m
+            && ins.op0_register() == Register::RCX
+            && ins.memory_base() == Register::RDX
+            && ins.memory_index() == Register::None
+            && ins.memory_displacement64() > 0
+            && ins.memory_displacement64() < div_size as u64
+    });
+    loads_lo && loads_hi && takes_children_vec
+}
+
+/// Hooks `composer_render` and `when_apps`.
+///
+/// # Safety
+/// Must be called before Phoenix's entry point while no thread runs these functions.
+pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
+    if plan.div_size > DIV_CAPACITY
+        || plan.clickable_size > CLICKABLE_CAPACITY
+        || plan.svg_size > SVG_CAPACITY
+        || plan.clickable_on_click + 16 > plan.clickable_size
+    {
+        return Err("Phoenix composer layouts exceed ProtonnCord's buffers".into());
+    }
+    // SAFETY: forwarded from caller; both targets were validated and detours match Win64 ABIs.
+    let (render_tramp, when_apps_tramp) = unsafe {
+        let render = protoncord_hook::hook(
+            image,
+            plan.render,
+            composer_render_detour as *const () as usize,
+        )?;
+        let when_apps = protoncord_hook::hook(
+            image,
+            plan.when_apps,
+            when_apps_detour as *const () as usize,
+        )?;
+        (render, when_apps)
+    };
+    let state = unsafe {
+        use std::mem::transmute as f;
+        State {
+            render_orig: f::<usize, ComposerRenderFn>(render_tramp),
+            when_apps_orig: f::<usize, WhenAppsFn>(when_apps_tramp),
+            div_child_clickable: f::<usize, DivChildClickableFn>(plan.div_child_clickable),
+            div_child_any: f::<usize, DivChildAny>(plan.div_child_any),
+            clickable_new: f::<usize, ClickableNewFn>(plan.clickable_new),
+            clickable_relative: f::<usize, ClickableMapFn>(plan.clickable_relative),
+            clickable_size: f::<usize, ClickableF32Fn>(plan.clickable_size_fn),
+            clickable_flex: f::<usize, ClickableMapFn>(plan.clickable_flex),
+            clickable_items_center: f::<usize, ClickableMapFn>(plan.clickable_items_center),
+            clickable_justify_center: f::<usize, ClickableMapFn>(plan.clickable_justify_center),
+            clickable_rounded: f::<usize, ClickableF32Fn>(plan.clickable_rounded),
+            clickable_child_svg: f::<usize, ClickableChildSvgFn>(plan.clickable_child_svg),
+            clickable_tooltip: f::<usize, ClickableTooltipFn>(plan.clickable_tooltip),
+            svg_new: f::<usize, SvgNewFn>(plan.svg_new),
+            svg_path: f::<usize, SvgPathFn>(plan.svg_path),
+            svg_size: f::<usize, SvgSizeFn>(plan.svg_size_fn),
+            svg_color: f::<usize, SvgColorFn>(plan.svg_color),
+            ui_scale: plan.ui_scale.map(|addr| f::<usize, UiScaleFn>(addr)),
+            svg_location: plan.svg_location,
+            div_size: plan.div_size,
+            clickable_on_click: plan.clickable_on_click,
+        }
+    };
+    STATE
+        .set(state)
+        .map_err(|_| "composer hook was installed twice".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Click handler (`Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>`).
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClickAction {
+    plugin: String,
+    channel: u64,
+}
+
+static CLICKS: Mutex<Vec<ClickAction>> = Mutex::new(Vec::new());
+
+fn register_click(plugin: &str, channel: u64) -> u64 {
+    let action = ClickAction {
+        plugin: plugin.to_owned(),
+        channel,
+    };
+    let mut list = CLICKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(index) = list.iter().position(|entry| *entry == action) {
+        return index as u64;
+    }
+    if list.len() >= 1024 {
+        // Keep bounded; reuse last slot rather than growing unboundedly.
+        list[0] = action;
+        return 0;
+    }
+    list.push(action);
+    (list.len() - 1) as u64
+}
+
+#[repr(C)]
+struct RcHandler {
+    strong: usize,
+    weak: usize,
+    index: u64,
+}
+
+#[repr(C)]
+struct HandlerVtable {
+    drop: unsafe extern "C" fn(*mut u64),
+    size: usize,
+    align: usize,
+    call: [unsafe extern "C" fn(*const u64, *const c_void, *mut c_void, *mut c_void); 3],
+}
+
+unsafe extern "C" fn drop_nothing(_: *mut u64) {}
+
+unsafe extern "C" fn on_composer_click(
+    index_ptr: *const u64,
+    _event: *const c_void,
+    _window: *mut c_void,
+    _app: *mut c_void,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Phoenix passes the `u64` inside our `RcHandler`.
+        let index = unsafe { index_ptr.read() } as usize;
+        let action = CLICKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(index)
+            .cloned();
+        if let Some(action) = action {
+            let opened = settings::toggle_composer_menu(&action.plugin, action.channel);
+            if opened {
+                settings::dispatch(&action.plugin, COMPOSER_EVENT_ID, action.channel, 1);
+            }
+            crate::window::refresh();
+        }
+    });
+}
+
+static CLICK_VTABLE: HandlerVtable = HandlerVtable {
+    drop: drop_nothing,
+    size: size_of::<u64>(),
+    align: align_of::<u64>(),
+    call: [on_composer_click; 3],
+};
+
+fn visual_for(state: u32) -> (&'static str, [f32; 4]) {
+    match state {
+        COMPOSER_ACTIVE => (ICON_LOCK, [0.39, 0.62, 0.48, 1.0]),
+        COMPOSER_WARNING => (ICON_WARNING, [0.11, 0.90, 0.56, 1.0]),
+        COMPOSER_DANGER => (ICON_LOCK, [0.99, 0.85, 0.60, 1.0]),
+        COMPOSER_NEUTRAL | _ => (ICON_UNLOCKED, [0.0, 0.0, 0.72, 1.0]),
+    }
+}
+
+fn build_button(
+    state: &State,
+    plugin: &str,
+    channel: u64,
+    button_state: u32,
+    tooltip: &str,
+) -> Option<Clickable> {
+    let handler_mem = phoenix_alloc(size_of::<RcHandler>())?.cast::<RcHandler>();
+    let scale = state
+        .ui_scale
+        .map(|f| {
+            let s = unsafe { f() };
+            if s.is_finite() && (0.5..=3.0).contains(&s) {
+                s
+            } else {
+                1.0
+            }
+        })
+        .unwrap_or(1.0);
+    let (icon_path, hsla) = visual_for(button_state);
+    let id = intern(&format!("protonncord-composer-{plugin}"));
+    let aria = if tooltip.is_empty() {
+        "Secure Messaging"
+    } else {
+        tooltip
+    };
+    let mut aria_ss = SharedString::from_str(aria);
+
+    // SAFETY: all buffers are validated to fit Phoenix's located sizes and every
+    // builder moves its input value into its `out` buffer.
+    unsafe {
+        let mut svg0 = Svg::new();
+        (state.svg_new)(&raw mut svg0, state.svg_location as *const c_void);
+        let mut svg1 = Svg::new();
+        (state.svg_path)(&raw mut svg1, &raw mut svg0, icon_path.as_ptr(), icon_path.len());
+        let mut svg2 = Svg::new();
+        (state.svg_size)(&raw mut svg2, &raw mut svg1, 20.0 * scale);
+        let mut svg3 = Svg::new();
+        (state.svg_color)(&raw mut svg3, &raw mut svg2, &hsla);
+
+        let mut c0 = Clickable::new();
+        (state.clickable_new)(&raw mut c0, id.as_ptr(), id.len(), &raw mut aria_ss);
+        let mut c1 = Clickable::new();
+        (state.clickable_relative)(&raw mut c1, &raw mut c0);
+        let mut c2 = Clickable::new();
+        (state.clickable_size)(&raw mut c2, &raw mut c1, 32.0 * scale);
+        let mut c3 = Clickable::new();
+        (state.clickable_flex)(&raw mut c3, &raw mut c2);
+        let mut c4 = Clickable::new();
+        (state.clickable_items_center)(&raw mut c4, &raw mut c3);
+        let mut c5 = Clickable::new();
+        (state.clickable_justify_center)(&raw mut c5, &raw mut c4);
+        let mut c6 = Clickable::new();
+        (state.clickable_rounded)(&raw mut c6, &raw mut c5, 8.0 * scale);
+        let mut c7 = Clickable::new();
+        (state.clickable_child_svg)(&raw mut c7, &raw mut c6, &raw mut svg3);
+
+        let mut final_btn = if !tooltip.is_empty() {
+            let mut tip_ss = SharedString::from_str(tooltip);
+            let mut c8 = Clickable::new();
+            (state.clickable_tooltip)(&raw mut c8, &raw mut c7, &raw mut tip_ss);
+            c8
+        } else {
+            c7
+        };
+
+        handler_mem.write(RcHandler {
+            strong: 1,
+            weak: 1,
+            index: register_click(plugin, channel),
+        });
+        final_btn.write(state.clickable_on_click, handler_mem);
+        final_btn.write(state.clickable_on_click + 8, &raw const CLICK_VTABLE);
+        Some(final_btn)
+    }
+}
+
+unsafe extern "C" fn composer_render_detour(
+    out: *mut c_void,
+    this: *mut c_void,
+    channel_id: u64,
+    props: *const c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) -> *mut c_void {
+    let Some(state) = STATE.get() else {
+        return out;
+    };
+    struct ChannelGuard(Option<u64>);
+    impl Drop for ChannelGuard {
+        fn drop(&mut self) {
+            CURRENT_CHANNEL.with(|slot| slot.set(self.0));
+        }
+    }
+    if channel_id != 0 {
+        LAST_CHANNEL.store(channel_id, Ordering::Relaxed);
+    }
+    let previous = CURRENT_CHANNEL.with(|slot| slot.replace((channel_id != 0).then_some(channel_id)));
+    let _guard = ChannelGuard(previous);
+    if channel_id != 0 {
+        settings::leave_composer_menu(channel_id);
+    }
+    if channel_id != 0
+        && !out.is_null()
+        && let Some((plugin, menu)) = settings::open_composer_menu(channel_id)
+    {
+        #[repr(C, align(16))]
+        struct AnySlot([u8; 32]);
+        let mut elem = AnySlot([0u8; 32]);
+        // SAFETY: `composer_render` writes a 32-byte `AnyElement` into `sret`.
+        unsafe {
+            (state.render_orig)(
+                (&raw mut elem.0).cast::<c_void>(),
+                this,
+                channel_id,
+                props,
+                window,
+                cx,
+            );
+        }
+        let wrapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            settings::wrap_composer_panel(
+                &plugin,
+                channel_id,
+                menu.as_ref(),
+                &mut elem.0,
+                state.div_child_any,
+                out.cast::<RawAnyElement>(),
+            )
+        }))
+        .unwrap_or(false);
+        if wrapped {
+            return out;
+        }
+        // Fallback if builders weren't ready: hand Phoenix the original `AnyElement`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(elem.0.as_ptr(), out.cast::<u8>(), 32);
+        }
+        return out;
+    }
+    // SAFETY: forwards exact Win64 ABI arguments to Phoenix's `composer_render`.
+    unsafe { (state.render_orig)(out, this, channel_id, props, window, cx) }
+}
+
+unsafe extern "C" fn when_apps_detour(
+    out: *mut Div,
+    parent: *mut Div,
+    cond: bool,
+    env: *mut c_void,
+) -> *mut Div {
+    let Some(state) = STATE.get() else {
+        return out;
+    };
+    let channel = CURRENT_CHANNEL.with(Cell::get);
+    let buttons = channel
+        .map(|cid| {
+            settings::composer_buttons(cid)
+                .into_iter()
+                .filter(|(_, button)| button.state != COMPOSER_HIDDEN)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if buttons.is_empty() {
+        // SAFETY: fast path — zero overhead when no plugin has a visible button.
+        return unsafe { (state.when_apps_orig)(out, parent, cond, env) };
+    }
+    let cid = channel.unwrap();
+    // SAFETY: calls original `when_apps` into a properly aligned temporary `Div`,
+    // appends each plugin's `Clickable` via `Div::child<Clickable>`, then moves
+    // the final `Div` bytes into `out`.
+    unsafe {
+        let mut current = Div::new();
+        (state.when_apps_orig)(&raw mut current, parent, cond, env);
+        for (plugin, button) in buttons {
+            let built = std::panic::catch_unwind(|| {
+                build_button(state, &plugin, cid, button.state, &button.tooltip)
+            })
+            .ok()
+            .flatten();
+            if let Some(mut clickable) = built {
+                let mut next = Div::new();
+                (state.div_child_clickable)(&raw mut next, &raw mut current, &raw mut clickable);
+                current = next;
+            }
+        }
+        std::ptr::copy_nonoverlapping(
+            current.0.as_ptr(),
+            out.cast::<u8>(),
+            state.div_size,
+        );
+        out
+    }
+}

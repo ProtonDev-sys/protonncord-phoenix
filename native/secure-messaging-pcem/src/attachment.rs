@@ -1,0 +1,730 @@
+//! Electron-compatible PCAF files. A PCEM-authenticated descriptor commits to
+//! the ordered ciphertexts. Only complete, verified bundles yield file bytes.
+use super::{Error, Result, aes_open, decode_fixed, encode, snowflake};
+use aes_gcm::{
+    Aes256Gcm, KeyInit,
+    aead::{Aead, Payload},
+};
+use hkdf::Hkdf;
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+pub const LIMIT: usize = 500 * 1024 * 1024;
+pub const MAX_FILES: usize = 10;
+pub const DETACHED_MIME: &str = "application/vnd.protonn-cord.secure-message";
+const META_LIMIT: usize = 8192;
+const ROOT: &[u8] = b"ProtonnCord/SecureMessaging/v1/attachment-root\0";
+const KDF: &[u8] = b"ProtonnCord/SecureMessaging/v1/attachment-kdf\0";
+
+pub struct File<'a> {
+    pub name: &'a str,
+    pub mime: &'a str,
+    pub data: &'a [u8],
+    pub spoiler: bool,
+}
+
+pub struct OpenFile {
+    pub name: String,
+    pub mime: String,
+    pub data: Zeroizing<Vec<u8>>,
+    pub spoiler: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration: Option<f64>,
+    pub waveform: Option<String>,
+    pub description: Option<String>,
+}
+
+fn valid_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    ((1..=32_768).contains(&width) && (1..=32_768).contains(&height)).then_some((width, height))
+}
+
+/// Extracts `(width, height)` from PNG, GIF, WebP, JPEG, BMP, or AVIF headers without decoding pixels.
+pub fn encoded_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        return valid_dimensions(w, h);
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes(bytes[6..8].try_into().ok()?));
+        let h = u32::from(u16::from_le_bytes(bytes[8..10].try_into().ok()?));
+        return valid_dimensions(w, h);
+    }
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8X" {
+            let w = 1 + u32::from(bytes[24]) + (u32::from(bytes[25]) << 8) + (u32::from(bytes[26]) << 16);
+            let h = 1 + u32::from(bytes[27]) + (u32::from(bytes[28]) << 8) + (u32::from(bytes[29]) << 16);
+            return valid_dimensions(w, h);
+        }
+        if &bytes[12..16] == b"VP8L" && bytes[20] == 0x2f {
+            let w = 1 + u32::from(bytes[21]) + ((u32::from(bytes[22] & 0x3f)) << 8);
+            let h = 1 + u32::from(bytes[22] >> 6) + (u32::from(bytes[23]) << 2) + ((u32::from(bytes[24] & 0x0f)) << 10);
+            return valid_dimensions(w, h);
+        }
+        if &bytes[12..16] == b"VP8 " && bytes[23..26] == [0x9d, 0x01, 0x2a] {
+            let w = u32::from(u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes(bytes[28..30].try_into().ok()?) & 0x3fff);
+            return valid_dimensions(w, h);
+        }
+    }
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let dib_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
+        if dib_size == 12 {
+            let w = u32::from(u16::from_le_bytes(bytes[18..20].try_into().ok()?));
+            let h = u32::from(u16::from_le_bytes(bytes[20..22].try_into().ok()?));
+            return valid_dimensions(w, h);
+        }
+        if dib_size >= 40 {
+            let w = i32::from_le_bytes(bytes[18..22].try_into().ok()?).unsigned_abs();
+            let h = i32::from_le_bytes(bytes[22..26].try_into().ok()?).unsigned_abs();
+            return valid_dimensions(w, h);
+        }
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1" | b"heic")
+    {
+        if let Some(dims) = ispe_dimensions(bytes, 0) {
+            return Some(dims);
+        }
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        let mut offset = 2usize;
+        while offset + 8 < bytes.len() {
+            if bytes[offset] != 0xff {
+                offset += 1;
+                continue;
+            }
+            while offset < bytes.len() && bytes[offset] == 0xff {
+                offset += 1;
+            }
+            if offset >= bytes.len() {
+                break;
+            }
+            let marker = bytes[offset];
+            offset += 1;
+            if matches!(marker, 0xd8 | 0xd9 | 0x01 | 0xd0..=0xd7) {
+                continue;
+            }
+            if offset + 2 > bytes.len() {
+                break;
+            }
+            let length = usize::from(u16::from_be_bytes([bytes[offset], bytes[offset + 1]]));
+            if length < 2 || offset + length > bytes.len() {
+                break;
+            }
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) && length >= 7 {
+                let h = u32::from(u16::from_be_bytes([bytes[offset + 3], bytes[offset + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[offset + 5], bytes[offset + 6]]));
+                return valid_dimensions(w, h);
+            }
+            offset += length;
+        }
+    }
+    None
+}
+
+fn ispe_dimensions(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
+    if depth > 6 {
+        return None;
+    }
+    while slice.len() >= 8 {
+        let mut size = u32::from_be_bytes(slice[0..4].try_into().ok()?) as usize;
+        let kind = &slice[4..8];
+        let header = if size == 1 {
+            if slice.len() < 16 {
+                return None;
+            }
+            size = usize::try_from(u64::from_be_bytes(slice[8..16].try_into().ok()?)).ok()?;
+            16
+        } else if size == 0 {
+            size = slice.len();
+            8
+        } else {
+            8
+        };
+        if size < header || size > slice.len() {
+            return None;
+        }
+        let body = &slice[header..size];
+        if kind == b"ispe" && body.len() >= 12 {
+            let w = u32::from_be_bytes(body[4..8].try_into().ok()?);
+            let h = u32::from_be_bytes(body[8..12].try_into().ok()?);
+            if let Some(dims) = valid_dimensions(w, h) {
+                return Some(dims);
+            }
+        } else if kind == b"meta" && body.len() >= 4 {
+            // `meta` is a FullBox (4-byte version+flags) before child boxes.
+            if let Some(dims) = ispe_dimensions(&body[4..], depth + 1) {
+                return Some(dims);
+            }
+        } else if matches!(kind, b"iprp" | b"ipco") {
+            if let Some(dims) = ispe_dimensions(body, depth + 1) {
+                return Some(dims);
+            }
+        }
+        slice = &slice[size..];
+    }
+    None
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    v: u8,
+    n: String,
+    m: String,
+    s: usize,
+    p: bool,
+    d: Option<String>,
+    w: Option<u32>,
+    h: Option<u32>,
+    t: Option<serde_json::Number>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+/// A displayable leaf filename on Windows. Never use a peer-supplied name as a save path.
+pub fn safe_filename(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && name.encode_utf16().count() <= 255
+        && !name.ends_with([' ', '.'])
+        && !name.chars().any(|c| {
+            c.is_control()
+                || r#"\/:*?"<>|"#.contains(c)
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(device_number)
+}
+
+fn device_number(s: &str) -> bool {
+    matches!(
+        s,
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+    )
+}
+
+impl Metadata {
+    fn validate(&self) -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if self.v != 1
+            || !safe_filename(&self.n)
+            || self.m.len() > 255
+            || !self.m.bytes().all(|b| (32..127).contains(&b))
+            || !(1..=LIMIT).contains(&self.s)
+            || self
+                .d
+                .as_ref()
+                .is_some_and(|s| s.contains('\0') || s.encode_utf16().count() > 1024)
+            || self.w.is_some() != self.h.is_some()
+            || [self.w, self.h]
+                .into_iter()
+                .flatten()
+                .any(|n| !(1..=32768).contains(&n))
+            || self
+                .t
+                .as_ref()
+                .is_some_and(|n| !n.as_f64().is_some_and(|v| (0.0..=604800.0).contains(&v)))
+            || self.q.as_deref().is_some_and(|q| {
+                q.len() > 344
+                    || self.t.is_none()
+                    || !self.m.to_ascii_lowercase().starts_with("audio/")
+                    || !STANDARD
+                        .decode(q)
+                        .is_ok_and(|v| (1..=256).contains(&v.len()) && STANDARD.encode(v) == q)
+            })
+        {
+            return Err(Error::Format);
+        }
+        Ok(())
+    }
+}
+
+struct Entry {
+    digest: [u8; 32],
+    size: usize,
+    spoiler: bool,
+    name: Option<String>,
+}
+
+pub struct Bundle {
+    id: [u8; 16],
+    key: Zeroizing<[u8; 32]>,
+    count: usize,
+    root: [u8; 32],
+    manifest: Option<Vec<Entry>>,
+}
+
+fn root(id: &[u8; 16], count: usize, digests: impl Iterator<Item = [u8; 32]>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(ROOT);
+    hash.update(id);
+    hash.update((count as u32).to_be_bytes());
+    for digest in digests {
+        hash.update(digest);
+    }
+    hash.finalize().into()
+}
+
+impl Bundle {
+    pub fn id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    pub fn root_hash(&self) -> [u8; 32] {
+        self.root
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn filename(&self, index: usize) -> String {
+        format!("pc-{}-{index}.pcaf", encode(self.id))
+    }
+
+    fn parse(value: &Value, manifest: bool) -> Result<Self> {
+        let parts = value.as_array().ok_or(Error::Format)?;
+        if parts.len() != if manifest { 5 } else { 4 } {
+            return Err(Error::Format);
+        }
+        let fixed = |i: usize| parts[i].as_str().ok_or(Error::Format);
+        let id = decode_fixed(fixed(0)?)?;
+        let key = Zeroizing::new(decode_fixed(fixed(1)?)?);
+        let count = parts[2]
+            .as_u64()
+            .filter(|n| (1..=10).contains(n))
+            .ok_or(Error::Format)? as usize;
+        let commitment = decode_fixed(fixed(3)?)?;
+        let manifest = if manifest {
+            let rows = parts[4].as_array().ok_or(Error::Format)?;
+            if rows.len() != count || parts[4].to_string().len() > 768 {
+                return Err(Error::Format);
+            }
+            let mut entries = Vec::new();
+            let mut total = 0usize;
+            for row in rows {
+                let cols = row
+                    .as_array()
+                    .filter(|r| matches!(r.len(), 3 | 4))
+                    .ok_or(Error::Format)?;
+                let size = cols[2]
+                    .as_u64()
+                    .filter(|n| (1..=LIMIT as u64).contains(n))
+                    .ok_or(Error::Format)? as usize;
+                let flags = cols[1].as_u64().filter(|n| *n < 4).ok_or(Error::Format)?;
+                total += size;
+                if total > LIMIT {
+                    return Err(Error::TooLong);
+                }
+                entries.push(Entry {
+                    digest: decode_fixed(cols[0].as_str().ok_or(Error::Format)?)?,
+                    size,
+                    spoiler: flags & 2 != 0,
+                    name: cols
+                        .get(3)
+                        .map(|v| {
+                            v.as_str()
+                                .filter(|s| safe_filename(s))
+                                .map(str::to_owned)
+                                .ok_or(Error::Format)
+                        })
+                        .transpose()?,
+                });
+            }
+            if root(&id, count, entries.iter().map(|e| e.digest)) != commitment {
+                return Err(Error::Authentication);
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        Ok(Self {
+            id,
+            key,
+            count,
+            root: commitment,
+            manifest,
+        })
+    }
+
+    fn material(
+        &self,
+        channel: &str,
+        author: &str,
+        index: usize,
+    ) -> Result<(String, Zeroizing<[u8; 44]>)> {
+        if !snowflake(channel) || !snowflake(author) || index >= self.count {
+            return Err(Error::Context);
+        }
+        let aad = format!(
+            r#"{{"v":1,"c":"{channel}","s":"{author}","b":"{}","i":{index},"n":{}}}"#,
+            encode(self.id),
+            self.count
+        );
+        let mut bits = Zeroizing::new([0; 44]);
+        Hkdf::<Sha256>::new(Some(&self.id), &*self.key)
+            .expand(&[KDF, aad.as_bytes()].concat(), &mut *bits)
+            .map_err(|_| Error::Format)?;
+        Ok((aad, bits))
+    }
+
+    /// Blobs must already be in authenticated filename order. No partial result is returned.
+    pub fn open(&self, channel: &str, author: &str, blobs: &[Vec<u8>]) -> Result<Vec<OpenFile>> {
+        if blobs.len() != self.count
+            || blobs
+                .iter()
+                .try_fold(0usize, |sum, b| sum.checked_add(b.len()))
+                .is_none_or(|n| n > LIMIT)
+            || blobs.iter().any(|b| b.len() < 21)
+        {
+            return Err(Error::Format);
+        }
+        let digests = blobs.iter().map(|b| Sha256::digest(b).into());
+        if root(&self.id, self.count, digests) != self.root {
+            return Err(Error::Authentication);
+        }
+        let mut files = Vec::new();
+        for (index, blob) in blobs.iter().enumerate() {
+            let (aad, material) = self.material(channel, author, index)?;
+            let data = aes_open(
+                &material[..32],
+                material[32..].try_into().unwrap(),
+                blob,
+                aad.as_bytes(),
+            )?;
+            let length = u32::from_be_bytes(data.get(..4).ok_or(Error::Format)?.try_into().unwrap())
+                as usize;
+            if !(1..=META_LIMIT).contains(&length) {
+                return Err(Error::Format);
+            }
+            let raw = data.get(4..4 + length).ok_or(Error::Format)?;
+            let meta: Metadata = serde_json::from_slice(raw).map_err(|_| Error::Format)?;
+            meta.validate()?;
+            let canonical = serde_json::to_string(&meta).map_err(|_| Error::Format)?;
+            let legacy = canonical
+                .strip_suffix(",\"q\":null}")
+                .map(|before| format!("{before}}}"));
+            if raw != canonical.as_bytes() && !legacy.as_ref().is_some_and(|s| s.as_bytes() == raw)
+            {
+                return Err(Error::Format);
+            }
+            let bytes = &data[4 + length..];
+            if bytes.len() != meta.s
+                || self.manifest.as_ref().is_some_and(|m| {
+                    let e = &m[index];
+                    e.size != meta.s
+                        || e.spoiler != meta.p
+                        || e.name.as_ref().is_some_and(|n| *n != meta.n)
+                })
+            {
+                return Err(Error::Format);
+            }
+            files.push(OpenFile {
+                name: meta.n,
+                mime: meta.m,
+                data: Zeroizing::new(bytes.to_vec()),
+                spoiler: meta.p,
+                width: meta.w,
+                height: meta.h,
+                duration: meta.t.and_then(|n| n.as_f64()),
+                waveform: meta.q,
+                description: meta.d,
+            });
+        }
+        Ok(files)
+    }
+}
+
+/// Generates fresh material for every bundle, including retries. The first result
+/// contains the secret descriptor and must be inside PCEM before transport.
+pub fn seal(
+    channel: &str,
+    author: &str,
+    caption: &str,
+    files: &[File<'_>],
+) -> Result<(Zeroizing<String>, Vec<Vec<u8>>)> {
+    if !(1..=MAX_FILES).contains(&files.len()) || caption.encode_utf16().count() > super::MAX_TEXT {
+        return Err(Error::Format);
+    }
+    let mut rng = StdRng::from_os_rng();
+    let bundle = Bundle {
+        id: rng.random(),
+        key: Zeroizing::new(rng.random()),
+        count: files.len(),
+        root: [0; 32],
+        manifest: None,
+    };
+    let mut blobs = Vec::new();
+    let mut remaining = LIMIT;
+    for (index, file) in files.iter().enumerate() {
+        let dims = if file.mime.to_ascii_lowercase().starts_with("image/") {
+            encoded_image_dimensions(file.data)
+        } else {
+            None
+        };
+        let meta = Metadata {
+            v: 1,
+            n: file.name.to_owned(),
+            m: file.mime.to_owned(),
+            s: file.data.len(),
+            p: file.spoiler,
+            d: None,
+            w: dims.map(|(w, _)| w),
+            h: dims.map(|(_, h)| h),
+            t: None,
+            q: None,
+        };
+        meta.validate()?;
+        let json = Zeroizing::new(serde_json::to_vec(&meta).map_err(|_| Error::Format)?);
+        remaining = remaining
+            .checked_sub(20 + json.len() + meta.s)
+            .ok_or(Error::TooLong)?;
+        let mut frame = Zeroizing::new(Vec::with_capacity(4 + json.len() + meta.s));
+        frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&json);
+        frame.extend_from_slice(file.data);
+        let (aad, material) = bundle.material(channel, author, index)?;
+        let cipher = Aes256Gcm::new_from_slice(&material[..32]).map_err(|_| Error::Format)?;
+        blobs.push(
+            cipher
+                .encrypt(
+                    material[32..].try_into().unwrap(),
+                    Payload {
+                        msg: &frame,
+                        aad: aad.as_bytes(),
+                    },
+                )
+                .map_err(|_| Error::Authentication)?,
+        );
+    }
+    let root = root(
+        &bundle.id,
+        bundle.count,
+        blobs.iter().map(|b| Sha256::digest(b).into()),
+    );
+    let compact = (
+        caption,
+        (
+            encode(bundle.id),
+            encode(*bundle.key),
+            bundle.count,
+            encode(root),
+        ),
+    );
+    Ok((
+        Zeroizing::new(format!("PCEA2:{}", super::json(&compact))),
+        blobs,
+    ))
+}
+
+pub struct Content {
+    pub text: String,
+    pub bundle: Option<Bundle>,
+    pub detached: Option<usize>,
+    pub stickers: Vec<String>,
+}
+
+/// Reserved namespaces are never displayed as raw strings, including future versions.
+pub fn reserved(s: &str) -> bool {
+    ["PCEA", "PCER", "PCET"].iter().any(|p| {
+        s.strip_prefix(p).is_some_and(|tail| {
+            tail.split_once(':')
+                .is_some_and(|(v, _)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
+
+pub fn escape_text(s: &str) -> String {
+    if reserved(s) {
+        format!("PCEA2:{}", super::json(&(s, Value::Null)))
+    } else {
+        s.to_owned()
+    }
+}
+
+pub fn parse(s: &str) -> Result<Content> {
+    let mut result = Content {
+        text: String::new(),
+        bundle: None,
+        detached: None,
+        stickers: Vec::new(),
+    };
+    if !reserved(s) {
+        result.text = s.to_owned();
+        return Ok(result);
+    }
+    let (prefix, body) = s.split_once(':').ok_or(Error::Format)?;
+    let rich = matches!(prefix, "PCER1" | "PCER2" | "PCER3");
+    let manifest = matches!(prefix, "PCEA3" | "PCER3" | "PCET2");
+    let detached = matches!(prefix, "PCET1" | "PCET2");
+    let parts = parts(prefix, body)?;
+    if !(parts.len() == 2 || parts.len() == 3) || (!detached && (parts.len() == 3) != rich) {
+        return Err(Error::Format);
+    }
+    let descriptor = &parts[usize::from(!detached)];
+    if !descriptor.is_null() {
+        result.bundle = Some(Bundle::parse(descriptor, manifest)?);
+    } else if detached || manifest {
+        return Err(Error::Format);
+    }
+    if detached {
+        let count = result.bundle.as_ref().ok_or(Error::Format)?.count;
+        result.detached = Some(
+            parts[1]
+                .as_u64()
+                .filter(|n| *n < count as u64)
+                .ok_or(Error::Format)? as usize,
+        );
+    } else {
+        result.text = parts[0].as_str().ok_or(Error::Format)?.to_owned();
+    }
+    if let Some(stickers) = parts.get(2) {
+        let rows = stickers
+            .as_array()
+            .filter(|s| (1..=3).contains(&s.len()))
+            .ok_or(Error::Format)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for row in rows {
+            let cols = row
+                .as_array()
+                .filter(|c| c.len() == 3)
+                .ok_or(Error::Format)?;
+            let id = cols[0]
+                .as_str()
+                .filter(|s| snowflake(s))
+                .ok_or(Error::Format)?;
+            let name = cols[1]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.encode_utf16().count() <= 100
+                        && !s.chars().any(char::is_control)
+                })
+                .ok_or(Error::Format)?;
+            if !ids.insert(id) || !cols[2].as_u64().is_some_and(|f| (1..=4).contains(&f)) {
+                return Err(Error::Format);
+            }
+            result.stickers.push(name.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+/// The plaintext body `body` with its text replaced by `text`, keeping its files
+/// and stickers: what an edit of the message seals. Written the way the Electron
+/// client writes an edit, so legacy bodies come back in the compact form.
+pub fn retext(body: &str, text: &str) -> Result<Zeroizing<String>> {
+    if text.encode_utf16().count() > super::MAX_TEXT {
+        return Err(Error::TooLong);
+    }
+    // The text of a detached message is a file of its bundle, not a field.
+    if parse(body)?.detached.is_some() {
+        return Err(Error::Format);
+    }
+    let mut kept = if reserved(body) {
+        let (prefix, tail) = body.split_once(':').ok_or(Error::Format)?;
+        parts(prefix, tail)?
+    } else {
+        vec![Value::Null, Value::Null]
+    };
+    if kept.len() == 2 && kept[1].is_null() {
+        if text.is_empty() {
+            return Err(Error::Format);
+        }
+        return Ok(Zeroizing::new(escape_text(text)));
+    }
+    let manifest = kept[1].as_array().is_some_and(|bundle| bundle.len() == 5);
+    let prefix = match (kept.len() == 3, manifest) {
+        (false, false) => "PCEA2",
+        (false, true) => "PCEA3",
+        (true, false) => "PCER2",
+        (true, true) => "PCER3",
+    };
+    kept[0] = Value::String(text.to_owned());
+    Ok(Zeroizing::new(format!("{prefix}:{}", Value::Array(kept))))
+}
+
+/// The fields of the reserved body `body` under `prefix`, in the compact order
+/// `[text, bundle, stickers?]` or, for detached text, `[bundle, index, stickers?]`.
+fn parts(prefix: &str, body: &str) -> Result<Vec<Value>> {
+    let payload: Value = serde_json::from_str(body).map_err(|_| Error::Format)?;
+    let rich = matches!(prefix, "PCER1" | "PCER2" | "PCER3");
+    let legacy = matches!(prefix, "PCEA1" | "PCER1");
+    if !matches!(
+        prefix,
+        "PCEA1" | "PCEA2" | "PCEA3" | "PCER1" | "PCER2" | "PCER3" | "PCET1" | "PCET2"
+    ) {
+        return Err(Error::Format);
+    }
+    if legacy {
+        // Reconstruct the original field order to reject extra or duplicate fields.
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldBundle {
+            i: String,
+            k: String,
+            c: usize,
+            r: String,
+        }
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Sticker {
+            i: String,
+            n: String,
+            f: u8,
+        }
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Old {
+            v: u8,
+            m: String,
+            a: Option<OldBundle>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            s: Option<Vec<Sticker>>,
+        }
+        let old: Old = serde_json::from_str(body).map_err(|_| Error::Format)?;
+        if old.v != 1 || old.s.is_some() != rich || super::json(&old) != body {
+            return Err(Error::Format);
+        }
+        let mut values = vec![
+            Value::String(old.m),
+            old.a
+                .map_or(Value::Null, |a| serde_json::json!([a.i, a.k, a.c, a.r])),
+        ];
+        if let Some(stickers) = old.s {
+            values.push(Value::Array(
+                stickers
+                    .into_iter()
+                    .map(|s| serde_json::json!([s.i, s.n, s.f]))
+                    .collect(),
+            ));
+        }
+        Ok(values)
+    } else {
+        if payload.to_string() != body {
+            return Err(Error::Format);
+        }
+        match payload {
+            Value::Array(parts) => Ok(parts),
+            _ => Err(Error::Format),
+        }
+    }
+}

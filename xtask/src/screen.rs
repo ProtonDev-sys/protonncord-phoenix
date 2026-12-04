@@ -1,0 +1,413 @@
+//! Drives a test Phoenix window without the desktop's mouse or keyboard.
+//!
+//! The window is kept behind every other window and disabled for real input,
+//! so a stray click from the user cannot reach it. Clicks are posted to it as
+//! window messages, and its pixels are read with `PrintWindow` and Windows
+//! OCR.
+
+use crate::files::Result;
+use std::{
+    fs,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+use windows::{
+    Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
+    Media::Ocr::OcrEngine,
+    Storage::Streams::DataWriter,
+    Win32::{
+        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+            ReleaseDC, SelectObject,
+        },
+        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
+        System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+        UI::{
+            Input::KeyboardAndMouse::EnableWindow,
+            WindowsAndMessaging::{
+                EnumWindows,
+                GW_OWNER,
+                GetWindow,
+                GetWindowRect,
+                GetWindowThreadProcessId,
+                HWND_BOTTOM,
+                IsIconic,
+                IsWindowVisible,
+                PostMessageW,
+                SWP_NOACTIVATE,
+                SWP_NOMOVE,
+                SWP_NOSIZE,
+                SW_SHOWNOACTIVATE,
+                SetWindowPos,
+                ShowWindow,
+                WM_CHAR,
+                WM_KEYDOWN,
+                WM_KEYUP,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONUP,
+                WM_MOUSEMOVE,
+                WM_MOUSEWHEEL,
+            },
+        },
+    },
+    core::BOOL,
+};
+
+/// PW_RENDERFULLCONTENT: captures composited content while occluded.
+const RENDER_FULL_CONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
+
+fn error(context: &str, error: windows::core::Error) -> String {
+    format!("{context}: {error}")
+}
+
+/// A visible top-level window of process `pid`. A minimized one (Phoenix can
+/// restore its last window state) is shown again without being activated.
+pub fn find_window(pid: u32) -> Option<HWND> {
+    find_window_of(pid, 200)
+}
+
+/// [`find_window`] for a window at least `smallest` wide and tall: a
+/// dialog is smaller than Phoenix ever is.
+pub fn find_window_of(pid: u32, smallest: i32) -> Option<HWND> {
+    struct Search {
+        pid: u32,
+        smallest: i32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(window: HWND, state: LPARAM) -> BOOL {
+        // SAFETY: state points at the Search below for this call.
+        let search = unsafe { &mut *(state.0 as *mut Search) };
+        let mut owner = 0;
+        // SAFETY: read-only queries of a window EnumWindows supplied.
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut owner));
+            if owner == search.pid
+                && IsWindowVisible(window).as_bool()
+                && GetWindow(window, GW_OWNER).is_err()
+            {
+                if IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                }
+                let mut rect = RECT::default();
+                if GetWindowRect(window, &mut rect).is_ok()
+                    && rect.right - rect.left >= search.smallest
+                    && rect.bottom - rect.top >= search.smallest
+                {
+                    search.found = Some(window);
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut search = Search { pid, smallest, found: None };
+    // SAFETY: the callback only uses `search` during this call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    search.found
+}
+
+pub fn wait_for_window(pid: u32, timeout: Duration) -> Result<HWND> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(window) = find_window(pid) {
+            return Ok(window);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("Phoenix {pid} did not show a window"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Puts the window behind every other window without activating it, and
+/// disables it for real input. Posted messages still arrive.
+pub fn send_to_back(window: HWND) {
+    // SAFETY: plain window management calls on a live window.
+    unsafe {
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = EnableWindow(window, false);
+    }
+}
+
+/// A window's pixels, as 32-bit BGRA rows from the top.
+pub struct Capture {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>,
+}
+
+impl Capture {
+    pub fn pixel(&self, x: i32, y: i32) -> [u8; 3] {
+        let at = ((y * self.width + x) * 4) as usize;
+        let bgra = &self.pixels[at..at + 4];
+        [bgra[2], bgra[1], bgra[0]]
+    }
+
+    /// Saves the capture as a BMP, for looking at a failed check.
+    pub fn save(&self, path: &Path) {
+        let size = self.pixels.len() as u32;
+        let mut bmp = Vec::with_capacity(54 + self.pixels.len());
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54 + size).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&self.width.to_le_bytes());
+        bmp.extend_from_slice(&(-self.height).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&size.to_le_bytes());
+        bmp.extend_from_slice(&[0; 16]);
+        bmp.extend_from_slice(&self.pixels);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, bmp);
+    }
+}
+
+pub fn capture(window: HWND) -> Result<Capture> {
+    let mut rect = RECT::default();
+    // SAFETY: GDI objects are created, used and released within this call.
+    unsafe {
+        GetWindowRect(window, &mut rect).map_err(|e| error("cannot read the window", e))?;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width <= 0 || height <= 0 {
+            return Err("the window has no area".into());
+        }
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let previous = SelectObject(memory, bitmap.into());
+        let printed = PrintWindow(window, memory, RENDER_FULL_CONTENT).as_bool();
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        SelectObject(memory, previous);
+        let rows = GetDIBits(
+            memory,
+            bitmap,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        if !printed || rows != height {
+            return Err("cannot capture the window".into());
+        }
+        Ok(Capture {
+            width,
+            height,
+            pixels,
+        })
+    }
+}
+
+/// A line of recognized text, with its box in capture coordinates.
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Line {
+    pub fn center(&self) -> (i32, i32) {
+        ((self.x + self.right) / 2, (self.y + self.bottom) / 2)
+    }
+}
+
+pub fn read_text(capture: &Capture) -> Result<Vec<Line>> {
+    // SAFETY: initializes WinRT for this thread; repeated calls are harmless.
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let ocr = |e| error("OCR failed", e);
+    let writer = DataWriter::new().map_err(ocr)?;
+    writer.WriteBytes(&capture.pixels).map_err(ocr)?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &writer.DetachBuffer().map_err(ocr)?,
+        BitmapPixelFormat::Bgra8,
+        capture.width,
+        capture.height,
+        BitmapAlphaMode::Ignore,
+    )
+    .map_err(ocr)?;
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(ocr)?;
+    let result = engine
+        .RecognizeAsync(&bitmap)
+        .map_err(ocr)?
+        .join()
+        .map_err(ocr)?;
+    // OCR straightens a picture it takes for tilted, by a degree or two on
+    // some of these captures, and places the words in the straightened one.
+    // Turning them back about the centre gives where they are in the capture:
+    // near the edges the two differ by a row of the sidebar.
+    let angle = result
+        .TextAngle()
+        .and_then(|angle| angle.Value())
+        .unwrap_or(0.0)
+        .to_radians();
+    let (sin, cos) = angle.sin_cos();
+    let centre = (f64::from(capture.width) / 2.0, f64::from(capture.height) / 2.0);
+    let place = |x: f32, y: f32| {
+        let (dx, dy) = (f64::from(x) - centre.0, f64::from(y) - centre.1);
+        (
+            (centre.0 + dx * cos - dy * sin).round() as i32,
+            (centre.1 + dx * sin + dy * cos).round() as i32,
+        )
+    };
+    let mut lines = Vec::new();
+    for line in result.Lines().map_err(ocr)? {
+        let words: Vec<_> = line.Words().map_err(ocr)?.into_iter().collect();
+        let (Some(first), Some(last)) = (words.first(), words.last()) else {
+            continue;
+        };
+        let (first, last) = (
+            first.BoundingRect().map_err(ocr)?,
+            last.BoundingRect().map_err(ocr)?,
+        );
+        // The last word places the line: a row's icon is sometimes read
+        // as a first word, with a box that reaches into the next row.
+        let (x, y) = place(first.X, last.Y);
+        let (right, bottom) = place(last.X + last.Width, last.Y + last.Height);
+        lines.push(Line {
+            text: line.Text().map_err(ocr)?.to_string(),
+            x,
+            y,
+            right,
+            bottom,
+        });
+    }
+    Ok(lines)
+}
+
+/// Posts a left click at a point of a capture; the real cursor never moves.
+/// The move comes first, as a mouse's would: Phoenix takes a click only
+/// while it believes the mouse is over its window. The host's test input
+/// keeps it believing so, and keeps the real cursor out of it.
+/// Every frame after the pause is the click's own, so a missing redraw
+/// still shows.
+pub fn click(window: HWND, x: i32, y: i32) {
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and posted messages to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+        let position = LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff));
+        let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), position);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(1), position);
+        let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), position);
+    }
+}
+
+/// Posts a mouse move to a point of a capture, so the window renders a
+/// frame; the real cursor never moves.
+pub fn hover(window: HWND, x: i32, y: i32) {
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and a posted message to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+        let position = LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff));
+        let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), position);
+    }
+}
+
+/// Posts mouse-wheel `notches` (negative scrolls down) at a point of a
+/// capture. WM_MOUSEWHEEL carries screen coordinates; the real cursor never
+/// moves.
+pub fn scroll(window: HWND, x: i32, y: i32, notches: i32) {
+    let mut rect = RECT::default();
+    // SAFETY: a read-only query and a posted message to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let (sx, sy) = (rect.left + x, rect.top + y);
+        let position = LPARAM(((sy as isize) << 16) | (sx as isize & 0xffff));
+        let delta = (notches * 120) as i16 as u16 as usize;
+        let _ = PostMessageW(Some(window), WM_MOUSEWHEEL, WPARAM(delta << 16), position);
+    }
+}
+
+/// Posts `text` as WM_CHAR messages to the focused control of a window; the
+/// real keyboard is never used.
+pub fn type_text(window: HWND, text: &str) {
+    for unit in text.encode_utf16() {
+        // SAFETY: posted messages to a live window.
+        unsafe {
+            let _ = PostMessageW(Some(window), WM_CHAR, WPARAM(unit as usize), LPARAM(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// Posts `count` Backspace presses, to clear a leftover draft.
+pub fn press_backspace(window: HWND, count: usize) {
+    const VK_BACK: usize = 0x08;
+    let down = LPARAM(1 | (0x0E << 16));
+    let up = LPARAM(1 | (0x0E << 16) | (1 << 30) | (1 << 31));
+    for _ in 0..count {
+        // SAFETY: posted messages to a live window.
+        unsafe {
+            let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(VK_BACK), down);
+            let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_BACK), up);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Posts an Enter key press and release.
+pub fn press_enter(window: HWND) {
+    const VK_RETURN: usize = 0x0D;
+    let down = LPARAM(1 | (0x1C << 16));
+    let up = LPARAM(1 | (0x1C << 16) | (1 << 30) | (1 << 31));
+    // SAFETY: posted messages to a live window.
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(VK_RETURN), down);
+        let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_RETURN), up);
+    }
+}
+
+/// Posts an Up arrow press and release: in an empty message box it starts
+/// editing the account's last message.
+pub fn press_up(window: HWND) {
+    const VK_UP: usize = 0x26;
+    let down = LPARAM(1 | (0x48 << 16) | (1 << 24));
+    let up = LPARAM(1 | (0x48 << 16) | (1 << 24) | (1 << 30) | (1 << 31));
+    // SAFETY: posted messages to a live window.
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(VK_UP), down);
+        let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_UP), up);
+    }
+}

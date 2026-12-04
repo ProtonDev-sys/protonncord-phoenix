@@ -1,0 +1,264 @@
+# ProtonnCord plugin API v1.7
+
+The runtime loads native 64-bit Windows plugins from `%APPDATA%\ProtonnCord\plugins`. Each plugin has its own folder, of any name, containing `plugin.json` and its DLLs. The host parses and validates the manifest before any of the plugin's code runs, and that code never runs inside Discord: every plugin gets a sandboxed process of its own (see [Sandbox and permissions](#sandbox-and-permissions)).
+
+## ABI contract
+
+- The only required export is `protoncord_plugin_query_v1`.
+- All boundary structs are C-compatible, size-tagged, and append-only within ABI major 1. Host ABI 1.7 loads plugins built for ABI 1.0 through 1.7.
+- Shared types: `pc_id` (Discord snowflake), `pc_handle` (opaque owner-scoped handle; `0` is invalid), `pc_op` (async operation or timer handle; `0` is invalid), `pc_str` (borrowed UTF-8 span, not NUL-terminated), `pc_bytes` (borrowed byte span), and `pc_drop_fn` (optional one-shot destructor).
+- Inputs are borrowed for the duration of a call; anything kept must be copied or retained. Plugins never free host memory and the host never frees plugin memory.
+- A panic, C++ exception, or SEH fault must never cross the ABI. The Rust SDK catches panics (including panics while dropping the caught payload) in lifecycle calls and all callback trampolines, returning `PC_PLUGIN_PANICKED`; panic recovery requires building plugin DLLs with `panic = "unwind"` (the workspace default). C and C++ plugins must provide their own guards.
+- `query`, `init`, `start`, `stop`, and `destroy` run in the plugin's own process, serialized for each plugin generation on one thread there, with bounded host timeouts. A plugin that does not answer in time, crashes, or goes over its memory limit (1 GiB) has its process ended: Phoenix carries on, every host call that was waiting on the plugin returns, and the plugin shows as `faulted` with the reason. A plugin can keep Phoenix's UI thread waiting for at most three seconds. Do no blocking work in `DllMain`. A failed `start` runs the same drain sequence followed by `stop`; only `PC_OK` from `stop` confirms plugin activity ended and allows `destroy`.
+
+The canonical C layout is [include/protoncord_plugin.h](../include/protoncord_plugin.h). Rust plugins should depend on `native/plugin-api` and use `Plugin` plus `export_plugin!`; [the diagnostics plugin](../native/plugins/diagnostics/src/lib.rs) exercises every ABI 1.2 interface.
+
+## Sandbox and permissions
+
+A plugin is a DLL, loaded by `protoncord-plugin.exe`, one process a plugin. That process runs in a Windows AppContainer of its own with no capabilities, opted out of what Windows opens to every app container, with win32k switched off, inside a job that allows one process and ends with Phoenix. What that leaves a plugin:
+
+- **Files**: its own data folder (`data_dir`) to read and write, and its own DLLs to read. Not the user's files, not other plugins' folders, not Discord's. `<data_dir>/storage`, where the host keeps `protoncord.storage`, is the host's alone. It can list the folders programs are installed in, which Windows opens to every sandboxed program; nothing of the user's is kept there.
+- **Network**: none. No sockets, not even to this PC, and no named pipes or shares.
+- **Processes**: none. It cannot start a program, or see or open another process, Discord included.
+- **Desktop**: none. `user32`, `gdiplus`, `shell32`, `ole32` and `comdlg32` do not load, so there are no windows, no clipboard, no keyboard or screen to read. A plugin DLL that links against them fails to load.
+- **Registry**: none, the user's part of it included.
+- **Windows' data protection**: none. `CryptProtectData` and `CryptUnprotectData` fail in the sandbox; `protoncord.secrets` and `protoncord.desktop` do it in the host.
+- **Environment**: `SystemRoot` and its own `LOCALAPPDATA`, plus the variables it was approved for.
+- **The plugin API**: every function is a message to the host, which does the work, checked against what the user allowed. The host treats everything a plugin sends as untrusted data: a malformed message ends the plugin, and a plugin gets at most 384 MiB of the host's memory for what it sends, 64 links to the host, 1024 handlers and 1024 tasks.
+
+The process is separate on purpose. Code loaded into Discord's own process shares its memory, its handles and the account's token, and nothing can take those away from it again; a process boundary is the only thing Windows enforces.
+
+The sandbox does not limit how much a plugin writes into its own data folder.
+
+### Permissions
+
+`capabilities` names the interfaces a plugin uses. They are plumbing: never shown, and they allow nothing by themselves. What a plugin may do is its `permissions`, drawn from one list that is the same for every plugin, and each API function checks the ones it needs.
+
+```json
+"capabilities": ["messaging", "settings", "tasks", "net", "desktop", "devices"],
+"permissions": {
+  "messages": ["read", "send", "display"],
+  "account": ["identity"],
+  "net": ["api.example.com"],
+  "desktop": ["clipboard", "dialogs", "save"],
+  "read": ["%APPDATA%\\Example\\export.json", "%EXAMPLE_HOME%\\data"],
+  "environment": ["EXAMPLE_API_KEY", "EXAMPLE_HOME"],
+  "security_key": ["example.com"],
+  "usb": ["1209:53c1"]
+}
+```
+
+| Entry | Shown as | Allows |
+|---|---|---|
+| `messages: read` | Read messages | Read messages in the conversations the user opens, and their history. |
+| `messages: read_selected` | Read picked messages | Be given the one message the user uses the plugin on. `read` includes it. |
+| `messages: send` | Send messages | Post messages as the user. |
+| `messages: rewrite` | Outgoing messages | Change what the user sends or edits before it leaves, and hold a conversation to that. |
+| `messages: display` | Message display | Change how messages are shown to the user. |
+| `messages: hide` | Hide messages | Take messages out of chat. |
+| `messages: files` | Attachments | Read and send attachments, with the permission for the message they belong to. |
+| `account: identity` | Identity | Learn which account is signed in. |
+| `account: conversations` | Conversations | Learn who is in a conversation. |
+| `api: quests` | Discord API | Make requests as the user to the quest routes. |
+| `discord: interface` | Interface | Add to Discord's interface or take parts of it away. |
+| `discord: notifications` | Notifications | Show notifications and play sounds. |
+| `discord: connections` | Connections | Change how linked accounts work. |
+| `net` | Internet | HTTPS requests to exactly these hosts. Whole public names only: no wildcards, no addresses, no single-label names. |
+| `desktop: clipboard` | Clipboard | Read the clipboard's text, within five seconds of a click on something of the plugin's. |
+| `desktop: dialogs` | Windows | Show its own windows. |
+| `desktop: save` | Save files | Save a file where the user chooses. |
+| `desktop: protected` | Windows encryption | Have Windows encrypt data for the user's account, and decrypt what it encrypted for that account, whichever program asked. |
+| `desktop: edit` | not shown | Open one of the plugin's own files in Notepad. Always allowed. |
+| `read` | Files | Read these files, or files in these folders. A whole path on a drive, or one starting with `%VARIABLE%`; an entry whose variable is not set allows nothing. |
+| `environment` | Environment | Be started with these environment variables, copied from Phoenix's. Uppercase names; not `PATH`, `TEMP`, `TMP`, `SYSTEMROOT` or `LOCALAPPDATA`. |
+| `security_key` | Security key | Ask a security key for a WebAuthn assertion for these relying parties. |
+| `usb` | USB | Open these WinUSB devices, each `vendor:product` in lowercase hexadecimal. |
+
+A manifest whose `permissions` are malformed or name something that is not on the list is refused before any code runs, and so is one that lists `net`, `desktop` or `read`, or `security_key` or `usb`, without the `net`, `desktop` or `devices` capability that carries it. A function called without a permission it needs returns `PC_DENIED`; each interface's section below says which it needs.
+
+**Allowing.** A plugin's page in **ProtonnCord → Plugins** lists what it asks for under **Permissions**, a switch beside each, with the sites, files, variables and devices exactly as the manifest names them. A plugin that asks for anything is off until the user has seen that list: switching it on opens its page, and **Turn on** there allows what is switched on and starts it. Any permission can be switched off later; the plugin restarts without it and the functions that need it return `PC_DENIED`. A plugin that asks for nothing switches on directly. What was allowed is kept in `data/protoncord-host/permissions.json`, which no plugin can reach. A plugin copied into the folder with `"enabled": true` does not start until it has been turned on that way, and an update that asks for more stops the plugin until the user has seen the new list; asking for the same or less needs nothing. `cargo xtask install` allows what the plugins it installs ask for; the setup program does not.
+
+## Registration ownership and hot unload
+
+Every registration a plugin makes (tasks, timers, open transactions, settings pages, and future hooks) belongs to its instance generation. When a plugin is disabled, removed, or replaced:
+
+1. The host tombstones the instance generation and stops admitting new calls or callbacks for it (new operations return `PC_INVALID_STATE`).
+2. The host revokes host-side registrations (such as its settings page) and cancels all pending tasks and timers.
+3. The host drains all in-flight callbacks and `drop_user` destructors up to a drain timeout. No task or timer callback runs after drain completes.
+4. If everything drains cleanly, the host rolls back any leaked transactions, calls `stop` (where logging, `window.reset_border_color`, and idempotent handle teardown remain permitted), and only when `stop` returns `PC_OK` calls `destroy`. It then ends the plugin's process and releases the host tables.
+5. A plugin that keeps the host waiting past the drain timeout, or does not answer a lifecycle call in time, has its process ended, which returns every call that was waiting on it. Unlike a DLL inside Discord, a plugin's process can always be ended, whatever it is doing. If `stop` returns an error or panics, the host does not call `destroy`; it revokes the plugin's storage (releasing idle writer locks so other Phoenix instances are not blocked), reports the plugin as `faulted`, and continues reconciling other plugins.
+
+## Manifest
+
+```json
+{
+  "id": "example.plugin",
+  "name": "Example Plugin",
+  "version": "1.0.0",
+  "library": "example_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 2,
+  "enabled": true,
+  "capabilities": ["window", "settings", "features", "tasks", "storage", "secrets"],
+  "permissions": {},
+  "description": "One sentence about what the plugin does.",
+  "authors": ["Your Name"]
+}
+```
+
+`description`, `authors` and `permissions` are optional (see [Sandbox and permissions](#sandbox-and-permissions) for the last): the description is shown on the plugin's row in **ProtonnCord → Plugins**, and the version and authors on its settings page. A plugin can live in a folder of any name under `plugins`; if two folders declare the same `id`, only the first, by folder name, loads. IDs use lowercase ASCII letters, digits, dots, and hyphens. The compiled descriptor must exactly match the manifest identity and capability list.
+
+ABI 1.6 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, and `devices`.
+
+## Host APIs
+
+The core table (`pc_host_api_v1`) stays minimal:
+
+- `log` writes a plugin-scoped line to `logs/latest.log` and is safe from any plugin thread.
+- `data_dir` returns the plugin's namespaced persistent directory using the standard two-call buffer pattern. It is the one place on the PC the plugin can write.
+- `get_interface` obtains a capability-gated, independently versioned extension table.
+
+### `protoncord.window` v1 (`window`)
+
+Sets or resets the Phoenix window border color (`set_border_color`, `reset_border_color`). In Rust: `host.window()?`.
+
+### `protoncord.settings` v1 (`settings`)
+
+A plugin's settings page and its composer button. Available when the native Phoenix sidebar integration succeeded on this build; otherwise `get_interface` returns `PC_UNSUPPORTED`.
+
+- `publish_page(title, description)` publishes the page. It is not listed in the sidebar: the plugin's row on the **Plugins** page gets a **Settings** button that opens it.
+- `set_items(items, count)` replaces the rows below the description (at most 64): text, buttons, switches and section headings (`pc_settings_item_v1`). A section heading (`PC_SETTINGS_ITEM_SECTION`, since 1.6) starts a group: its title and optional subtitle are shown above a card holding the rows up to the next heading. Rows before the first heading are grouped by the host, controls and information apart. Call it again whenever their state changes; the page redraws when they differ. The host adds the plugin's state, its switch and its permissions to the page itself.
+- `set_handler(handler, user)` receives events: a button's ID with value 0, a switch's ID with its new state, and `"composer"` with the conversation's channel ID when the plugin's composer button is clicked. Events run on a host worker thread, never Phoenix's UI thread, so the handler may block (for example on a hardware key); none are delivered once the plugin is draining.
+- `set_composer(channel, state, tooltip)` shows the plugin's button in the message composer of `channel`, or of every DM and group DM without a state of its own when `channel` is 0: `PC_COMPOSER_NEUTRAL`, `ACTIVE`, `WARNING` or `DANGER`, or `HIDDEN` to remove it.
+- `set_composer_menu(channel, title, subtitle, items, count)` sets what the button opens in `channel`: a dialog over the conversation with the title and subtitle beside **Close**, then the rows, grouped as on the settings page. The button opens and closes it, **Close** closes it, and so does leaving the conversation. Its buttons and switches send their IDs with the channel. Nothing in it scrolls: keep it to what fits a small window, and page long lists.
+
+The page, handler and composer buttons are removed when the plugin unloads. In Rust: `host.settings()?.publish_page(title, description)?`, `.set_items(&[SettingsItem::Section { .. }, SettingsItem::Button { .. }])?`, `unsafe { .set_handler(Some(on_event), user) }?` and `.set_composer(channel, COMPOSER_ACTIVE, "Encrypted")?`.
+
+### `protoncord.features` v1 (`features`)
+
+Reports which interfaces and Phoenix sites are available on this build, and why any unavailable or roadmap interfaces are not live (`list`, `get`). Each entry (`pc_feature_info_v1`) carries its kind (`PC_FEATURE_INTERFACE` or `PC_FEATURE_SITE`), state (`PC_FEATURE_AVAILABLE`, `PC_FEATURE_UNAVAILABLE`, or `PC_FEATURE_UNSUPPORTED`), highest live version, name, and reason string.
+
+In Rust: `host.features()?.list()?` and `host.features()?.get("protoncord.storage")?`.
+
+### `protoncord.tasks` v1 (`tasks`)
+
+Runs callbacks on the host worker lane (`PC_LANE_WORKER`), schedules one-shot and repeating monotonic timers (`pc_timer_spec_v1`), and cancels operations (`cancel`). Repeating timers serialize their ticks and stop if cancelled or if the callback returns any status other than `PC_OK` (such as `PC_CANCELLED` or `PC_PLUGIN_PANICKED`). Optional `drop_user` callbacks run exactly once after all callback invocations finish and before unload drain completes. `PC_LANE_UI` and `PC_LANE_EVENTS` currently return `PC_UNSUPPORTED`.
+
+In Rust: `host.tasks()?.spawn(...)`, `tasks.after(delay, ...)`, and `tasks.every(delay, interval, ...)` return an owner-scoped `TaskHandle` that cancels on drop (or call `detach()` to scope lifetime to the plugin instance instead).
+
+### `protoncord.storage` v1 (`storage`)
+
+Provides a per-plugin namespaced key-value store under `<data_dir>/storage/` with snapshot-isolated atomic transactions (`begin`, `get`, `put`, `delete_key`, `list_prefix`, `commit`, `abort`). Each namespace allows concurrent read transactions (`PC_TX_READ`) and a single active write transaction (`PC_TX_WRITE`; a second concurrent writer in the same or another Phoenix instance receives `PC_CONFLICT` via an OS-backed per-namespace lock file). Every transaction refreshes its snapshot from disk at `begin`. Commits enforce a namespace size limit, write a CRC32-checksummed temporary file created exclusively (`create_new`) beside the target, flush with `sync_all`, and atomically replace via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+
+In Rust: `host.storage()?.begin_read("ns")?` and `storage.begin_write("ns")?` return an owner-scoped `Transaction` that aborts automatically on drop unless `commit()` is called.
+
+### `protoncord.secrets` v1 (`secrets`)
+
+Wraps and unwraps sensitive bytes using Windows DPAPI (`CryptProtectData` / `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`) inside a versioned, HMAC-SHA256 authenticated envelope (`PCSE` v1) for the current Windows user, with length-prefixed entropy bound to both the calling plugin's ID and a caller-supplied `purpose` string. Unprotecting with the wrong plugin ID, wrong purpose, different Windows user, or any tampered, empty, truncated, or extended ciphertext (including legacy raw DPAPI blobs without the `PCSE` header; no automatic migration is performed) returns `PC_DENIED`. Plaintext buffers returned by Windows are zeroized before `LocalFree`, and temporary host buffers are zeroized on drop.
+
+In Rust: `host.secrets()?.protect("purpose", bytes)?` returns `Vec<u8>`, and `secrets.unprotect("purpose", &sealed)?` returns `SecretBytes` (zeroized on drop with redacted `Debug`).
+
+### `protoncord.messaging` v2 (`messaging`)
+
+The native composer supplies the account, channel and text for each user-initiated encryption callback. The plugin returns ciphertext and Phoenix owns delivery. `set_protected` puts a conversation on the host's protected list: from then on only what a plugin sealed for that conversation can be sent there, even after the plugin unloads.
+
+Account discovery (`account`), membership (`recipients`, `channel_info`), history (`fetch`) and programmatic posts (`post`, `post_file`) run on the session Phoenix signed in with, which the host recognises and never exposes. They return `INVALID_STATE` until Phoenix has made a signed-in request. `post` and `post_file` accept only Secure Messaging envelopes and only DMs and group DMs. Credential-free CDN downloads (`download_attachment`) validate the channel and attachment ID.
+
+One plugin at a time holds the encryptor. It can also register:
+
+- `set_file_sealer(seal)`: messages sent with files become one encrypted message. Passing `NULL` clears only the sealer; messages with files are then refused.
+- `set_editor(open, seal)`: `open` gives the editor of the account's own message its text, on Phoenix's UI thread; `seal` returns the envelope that replaces the message's. A plugin that does not hold the encryptor gets `UNSUPPORTED`. Without an editor, edits in protected conversations are refused.
+
+For display, `set_decryptor` is called on Phoenix's markdown path with an envelope's text, and `set_projector` in the background for each row holding an envelope. The projector returns JSON `{ text, attachments, embed_urls, replace_attachments, flags, row_only }`; `text` may be at most 256 KiB. With `"row_only": true` the text is drawn on that row alone, without attachments or embeds, and is not shown wherever else the envelope appears: use it to label a row whose envelope is not the message its author wrote there. `serve_media` registers decrypted bytes with the host's loopback media server and returns the URL to put in a projection; `reveal` and `invalidate_projections` update what is on screen.
+
+New Rust clients require version 2 before using messaging. The C table retains its v1 layout.
+
+| Function | Needs |
+|---|---|
+| `account` | `account: identity` |
+| `recipients`, `channel_info` | `account: conversations` |
+| `fetch` | `messages: read` |
+| `post` | `messages: send` |
+| `post_file` | `messages: send`, `files` |
+| `download_attachment` | `messages: read`, `files` |
+| `set_protected`, `is_protected`, `set_encryptor` | `messages: rewrite` |
+| `set_file_sealer` | `messages: rewrite`, `files` |
+| `set_editor` | `messages: read`, `rewrite` |
+| `set_decryptor`, `set_projector` | `messages: read`, `display` |
+| `reveal`, `invalidate_projections` | `messages: display` |
+| `serve_media` | `messages: files`, `display` |
+
+In Rust: `host.messaging()?`.
+
+### `protoncord.translation` v1 (`translation`)
+
+Registers a single generation-owned provider behind the native **Translate** message menu action. The handler receives an operation ID and borrowed UTF-8 text on the UI thread. It copies the text, queues work, and returns a status. `active` reports whether the request still belongs to the generation and signed-in account. `finish` consumes a pending request. An empty response clears the pending request after failure, and a non-empty response projects the matching message body locally until **Untranslate** or plugin unload. The host owns menu placement and retains the original text for matching message edits. Protected conversations are excluded.
+
+Needs `messages: read_selected` to register the provider and `messages: display` to finish a translation.
+
+In Rust, use `host.translation()?`.
+
+### `protoncord.quests` v2 (`quests`)
+
+Controls the visibility of the native Quest and Bounty bars through `hide_bar`. Each plugin generation contributes its own preference. The host removes it on unload.
+
+Version 2 appends `account`, `request`, `configure`, `publish`, and `notify` after the version 1 prefix. C plugins using these callbacks should request minimum interface version 2 and verify that `struct_size >= sizeof(pc_quests_api_v1)`. Existing binaries requesting version 1 can continue to call `hide_bar`.
+
+Needs: `account` `account: identity`; `request` `api: quests`; `hide_bar`, `configure` and `publish` `discord: interface`; `notify` `discord: notifications`.
+
+In Rust, `host.quests()?` requests version 2 and validates the table before use.
+
+Quest `request`s run as the signed-in account and are limited to the quest routes: `GET /quests/@me`, `/quests/@me/claimed`, `/quests/{id}` and `/users/@me/channels`; `POST /quests/{id}/enroll`, `video-progress`, `heartbeat` and `claim-reward`; and the OAuth and activity-proxy routes activity quests use.
+
+### `protoncord.spotify` v1 (`spotify`)
+
+Adjusts Phoenix's Spotify integration. `configure(flags)` replaces the plugin's flags: `SPOTIFY_PREMIUM` (`PC_SPOTIFY_PREMIUM`) makes Phoenix store the linked account as Premium whenever it refreshes it, so Listen Along is offered; `SPOTIFY_NO_AUTO_PAUSE` skips the routine that pauses Spotify, logs the event and shows the notice while you talk in voice. Flags from every plugin are combined and removed when a plugin unloads.
+
+Needs `discord: connections`.
+
+In Rust, `host.spotify()?.configure(SPOTIFY_PREMIUM | SPOTIFY_NO_AUTO_PAUSE)?`.
+
+### `protoncord.blocked_messages` v1 (`blocked_messages`)
+
+Filters blocked and ignored users' messages out of Phoenix's chat timeline and suppresses their unread indicators and notifications. `configure(flags, override_users)` replaces the plugin's filter configuration (`BLOCKED_ACTIVE`, `BLOCKED_HIDE_IGNORED`, `BLOCKED_DISABLE_NOTIFICATIONS`, `BLOCKED_ALLOW_AUTOMOD`, `BLOCKED_HIDE_REPLIES`, `BLOCKED_DEFAULT_HIDE`, plus optional user ID overrides). Passing `flags == 0` or unloading the plugin restores stock Phoenix behavior live without a restart.
+
+Needs `messages: hide`.
+
+In Rust, `host.blocked_messages()?.configure(flags, &override_users)?`.
+
+### `protoncord.net` v1 (`net`)
+
+`request(request, &status, sink)` sends one HTTPS request (`pc_net_request_v1`: method, `https://host/path?query` URL, `Name: value\r\n` header lines, body, timeout, largest answer) and writes the answer's body to the sink once it has all arrived. The URL's host must be listed under `permissions.net`, or the call returns `PC_DENIED`. Redirects are not followed; a 3xx comes back as it is, so a listed host cannot send a plugin somewhere unlisted. There is no cookie jar and no Windows sign-in: a request carries only the headers the plugin gives it. `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Expect`, `TE`, `Trailer` and the proxy headers are the host's to set and are refused, as are `CONNECT` and `TRACE`.
+
+The timeout defaults to 30 seconds and is at most 120; the answer may be at most 1 MiB unless the request raises that, up to 64 MiB. `PC_TIMEOUT` when no answer came in time, `PC_BUFFER_TOO_SMALL` when the answer was larger than allowed, `PC_INVALID_STATE` when the plugin was stopped meanwhile (unloading a plugin ends its requests). The call blocks: make it from a task, never from a UI callback.
+
+In Rust: `host.net()?.request(&Request { headers: &[("Authorization", key)], ..Request::post(url, body) })?` returns the HTTP status and the body.
+
+### `protoncord.desktop` v1 (`desktop`)
+
+What a sandboxed plugin can no longer do for itself, done by the host as far as `permissions.desktop` and `permissions.read` allow; anything else returns `PC_DENIED`.
+
+- `clipboard_text(sink)` (`clipboard`) writes the clipboard's text, or returns `PC_NOT_FOUND` if it holds none. It works only within five seconds of the user clicking one of the plugin's own buttons or switches, so a plugin cannot watch the clipboard.
+- `edit_file(name)` (`edit`) opens a file from the plugin's own data folder in Windows' Notepad, by its name there. The same five seconds apply.
+- `show(dialog, &outcome)` (`dialogs`) shows a read-only window of text with up to five buttons and waits for it to close: `PC_DIALOG_CLOSED`, `PC_DIALOG_INVALIDATED` or `PC_DIALOG_BUTTON + n`. With `PC_DIALOG_MARKDOWN` the body's bold, italic, strikethrough and code markdown is shown as formatting; nothing in the text can become a link or a control. An optional PNG or JPEG is shown under the text: at most 4 MiB, 4096 pixels a side and four million pixels, stripped to its picture data before it is decoded; `PC_UNSUPPORTED` if it cannot be shown. The optional `active` callback is asked about twice a second, on the thread that called `show`, whether the dialog is still wanted; 0 closes it.
+- `ask(title, accept, active, user, sink)` (`dialogs`) asks for one line of text; `PC_CANCELLED` if the user closed it instead.
+- `save_file(name, bytes)` (`save`) opens Windows' Save dialog starting from the suggested name and writes the bytes where the user chooses. The file keeps the suggested name's extension, is marked as coming from the internet, and cannot be something Windows runs (`.exe`, `.bat`, `.lnk`, `.js` and the like are `PC_INVALID_ARGUMENT`). `PC_CANCELLED` if the user chose nowhere.
+- `read_file(path, max, sink)` reads a file listed under `permissions.read`, or in a folder listed there. The path may start with a `%VARIABLE%` that one of the plugin's own `read` entries starts with: the host fills it in from Phoenix's environment, so the plugin needs neither the variable nor the `environment` permission to read there. `PC_NOT_FOUND` when there is no such file or the variable is not set, `PC_BUFFER_TOO_SMALL` when it is larger than `max`. Paths that pass through a link or junction are refused.
+- `protect(data, entropy, sink)` and `unprotect(data, entropy, sink)` (`protected`, since 1.7) have Windows encrypt bytes for the user's account on this PC, and decrypt what it encrypted for that account: `CryptProtectData` and `CryptUnprotectData` without any window, with `entropy` mixed in when it is not empty. `unprotect` opens what any program sealed for the account, which is what the permission says; `PC_ERROR` when Windows will not. For a plugin's own secrets `protoncord.secrets` needs no permission and binds them to the plugin.
+
+Every window says whose it is: the host adds the plugin's name to the title. A plugin can have two open at once (`PC_CONFLICT` beyond that), and they close when it unloads. `show`, `ask` and `save_file` block until the user answers: call them from a task.
+
+In Rust: `host.desktop()?`, then `.clipboard_text()?`, `.edit_file("settings.json")?`, `.show(&Dialog { .. })?`, `.ask(title, accept, None)?`, `.save_file(name, &bytes)?`, `.read_file(path, max)?`, `.protect(&bytes, entropy)?` and `.unprotect(&sealed, entropy)?`.
+
+### `protoncord.devices` v1 (`devices`)
+
+- `security_key(request, result)` asks a security key or Windows Hello for a WebAuthn assertion (`pc_security_key_request_v1`) and waits for the user. The relying party must be listed under `permissions.security_key`. The plugin supplies the client data JSON, the one credential allowed to answer, and either an hmac-secret (PRF) salt or a request for the credential's large blob; it receives the authenticator data, the signature, the credential ID and that secret. Windows shows its own prompt, so the user always sees what is being asked. `PC_UNSUPPORTED` when this Windows cannot do what was asked, `PC_CANCELLED` when the user declined, `PC_NOT_FOUND` when the key had no secret of the kind asked for. Verify the signature yourself: the host only carries it.
+- `usb_open(device, &handle, &os_error)` opens a WinUSB function by vendor, product, device interface GUID and interface number; the vendor and product must be listed under `permissions.usb`. `usb_describe` reports its class and endpoints; `usb_write` and `usb_read` transfer on an endpoint with a timeout of at most two minutes; `usb_reset` clears a stalled endpoint; `usb_close` closes it. Every function also stores Windows' own error code. `PC_NOT_FOUND` when no such device is plugged in, `PC_CONFLICT` when another program has it or the plugin already has eight devices open. Devices close when the plugin unloads.
+
+In Rust: `host.devices()?.security_key(&SecurityKeyRequest { .. })?` and `host.devices()?.usb(&UsbDevice { .. })?`, whose `Usb` closes on drop.
+
+## Lifecycle guidance
+
+Do no work in `DllMain`. Create resources in `init`, begin work in `start`, and make `stop` idempotent. Never leave plugin-created OS threads running after `stop` returns; prefer `protoncord.tasks` so the host can cancel and drain work automatically on hot swap.
+
+The host watches the plugins folder. Adding, removing, or replacing a plugin's files, or flipping its switch in settings, loads, unloads, or reloads it within about half a second, and the Plugins page updates on its own. Each plugin's process loads a private copy of its DLLs, so you can build straight into its folder while it runs. Every Phoenix hook an interface needs is installed at startup and passes through until a plugin uses it, so no plugin needs a restart to turn on. The themes folder is watched the same way.
