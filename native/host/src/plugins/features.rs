@@ -23,6 +23,7 @@ use protoncord_phoenix_api::{
     BLOCKED_MESSAGES_INTERFACE_NAME, BLOCKED_MESSAGES_INTERFACE_VERSION,
     DESKTOP_INTERFACE_NAME, DESKTOP_INTERFACE_VERSION, DEVICES_INTERFACE_NAME,
     DEVICES_INTERFACE_VERSION, NET_INTERFACE_NAME, NET_INTERFACE_VERSION,
+    REQUESTS_INTERFACE_NAME, REQUESTS_INTERFACE_VERSION, SEND_INTERFACE_NAME, SEND_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -42,6 +43,8 @@ pub(crate) enum LiveInterface {
     Net,
     Desktop,
     Devices,
+    Requests,
+    Send,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +130,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         capability: "devices",
         live: Some((LiveInterface::Devices, DEVICES_INTERFACE_VERSION)),
     },
+    InterfaceSpec {
+        name: REQUESTS_INTERFACE_NAME,
+        capability: "requests",
+        live: Some((LiveInterface::Requests, REQUESTS_INTERFACE_VERSION)),
+    },
     // Planned roadmap interfaces (see docs/plugin-api-roadmap.md).
     InterfaceSpec {
         name: "protoncord.session",
@@ -144,9 +152,9 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: None,
     },
     InterfaceSpec {
-        name: "protoncord.send",
+        name: SEND_INTERFACE_NAME,
         capability: "send",
-        live: None,
+        live: Some((LiveInterface::Send, SEND_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: "protoncord.policy",
@@ -290,7 +298,9 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         | LiveInterface::Net
         | LiveInterface::Desktop
         | LiveInterface::Devices => Ok(()),
-        LiveInterface::Messaging => startup::site_status(SiteKind::SendGuard),
+        LiveInterface::Messaging | LiveInterface::Requests | LiveInterface::Send => {
+            startup::site_status(SiteKind::SendGuard)
+        }
         LiveInterface::Translation => startup::site_status(SiteKind::Translation),
         LiveInterface::Quests => startup::site_status(SiteKind::QuestBar),
         LiveInterface::Spotify => startup::site_status(SiteKind::Spotify),
@@ -468,7 +478,7 @@ mod tests {
             assert!(entry.4.is_empty());
         }
 
-        for unsupported in ["protoncord.session", "protoncord.send", "protoncord.ui"] {
+        for unsupported in ["protoncord.session", "protoncord.ui"] {
             let entry = seen
                 .iter()
                 .find(|entry| entry.0 == unsupported)

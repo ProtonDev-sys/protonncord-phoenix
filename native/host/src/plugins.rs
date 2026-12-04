@@ -17,6 +17,7 @@
 //! and marks the plugin `faulted`, while reconciliation continues for all
 //! other plugins.
 
+mod check;
 mod extensions;
 mod features;
 mod generation;
@@ -34,6 +35,7 @@ use self::{
     storage::PluginStorage,
     tasks::TaskScheduler,
 };
+pub(crate) use self::check::{Check, run as run_checks};
 use crate::{Logger, send, settings, window};
 use protoncord_phoenix_api::{
     ABI_MAJOR, ABI_MINOR, ABI_VERSION, BUFFER_TOO_SMALL, COMPOSER_DANGER, COMPOSER_HIDDEN, DENIED,
@@ -49,7 +51,7 @@ use protoncord_phoenix_api::{
     StopFn, StorageApiV1, TASKS_INTERFACE_VERSION, TaskFn, TasksApiV1, TimerSpecV1,
     TranslationApiV1, UNSUPPORTED, UiEventFn, WINDOW_INTERFACE_VERSION, WindowApiV1,
     DESKTOP_INTERFACE_VERSION, DEVICES_INTERFACE_VERSION, DesktopApiV1, DevicesApiV1,
-    NET_INTERFACE_VERSION, NetApiV1,
+    NET_INTERFACE_VERSION, NetApiV1, REQUESTS_INTERFACE_VERSION, RequestsApiV1, SEND_INTERFACE_VERSION, SendApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -156,6 +158,11 @@ struct Manifest {
     /// from, with the hosts, files and devices it names.
     #[serde(default, skip_serializing_if = "Scopes::is_empty")]
     permissions: Scopes,
+    /// The settings page it publishes, as far as that is always the same:
+    /// its title, description and rows, with each switch as it starts out.
+    /// The host shows it for a plugin that has not run yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<settings::ExtensionPage>,
 }
 
 impl Manifest {
@@ -200,6 +207,8 @@ pub(crate) struct PluginReport {
     pub(crate) requested: BTreeSet<String>,
     /// Whether the user has turned it on with all of that shown.
     pub(crate) approved: bool,
+    /// The settings page its manifest declares, for before it has run.
+    pub(crate) settings: Option<settings::ExtensionPage>,
 }
 
 impl PluginReport {
@@ -217,6 +226,7 @@ impl PluginReport {
             permissions: grants::describe(&manifest.permissions),
             requested: manifest.requested(),
             approved: false,
+            settings: manifest.settings.clone(),
         }
     }
 
@@ -234,6 +244,7 @@ impl PluginReport {
             permissions: Vec::new(),
             requested: BTreeSet::new(),
             approved: false,
+            settings: None,
         }
     }
 }
@@ -307,6 +318,8 @@ struct PluginContext {
     net: NetApiV1,
     desktop: DesktopApiV1,
     devices: DevicesApiV1,
+    requests: RequestsApiV1,
+    send: SendApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -377,6 +390,7 @@ impl PluginContext {
                 set_handler: host_settings_set_handler,
                 set_composer: host_settings_set_composer,
                 set_composer_menu: host_settings_set_composer_menu,
+                set_composer_icon: host_settings_set_composer_icon,
             },
             features: FeaturesApiV1 {
                 struct_size: size_of::<FeaturesApiV1>() as u32,
@@ -496,6 +510,19 @@ impl PluginContext {
                 usb_reset: system::devices_usb_reset,
                 usb_close: system::devices_usb_close,
             },
+            requests: RequestsApiV1 {
+                struct_size: size_of::<RequestsApiV1>() as u32,
+                version: REQUESTS_INTERFACE_VERSION,
+                context: null_mut(),
+                set_rules: extensions::set_request_rules,
+                set_flags: extensions::set_request_flags,
+            },
+            send: SendApiV1 {
+                struct_size: size_of::<SendApiV1>() as u32,
+                version: SEND_INTERFACE_VERSION,
+                context: null_mut(),
+                set_hook: extensions::set_send_hook,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -524,6 +551,8 @@ impl PluginContext {
             (&raw mut (*raw).net.context).write(pointer);
             (&raw mut (*raw).desktop.context).write(pointer);
             (&raw mut (*raw).devices.context).write(pointer);
+            (&raw mut (*raw).requests.context).write(pointer);
+            (&raw mut (*raw).send.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -2641,7 +2670,51 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.capabilities.iter().collect::<BTreeSet<_>>().len() != manifest.capabilities.len() {
         return Err("manifest capabilities must be unique".into());
     }
+    if let Some(page) = &manifest.settings {
+        declared_page(page).map_err(|error| format!("settings: {error}"))?;
+    }
     manifest.permissions.validate(&manifest.capabilities)
+}
+
+/// Whether the settings page a manifest declares is one the plugin could
+/// publish: the same limits as `publish_page` and `set_items`.
+fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
+    let text = |value: &str, what: &str, limit: usize| {
+        let plain = value.len() <= limit && !value.chars().any(|character| character.is_control() && character != '\n');
+        plain.then_some(()).ok_or_else(|| format!("{what} is too long or has control characters"))
+    };
+    text(&page.title, "the title", 200)?;
+    text(&page.description, "the description", 4096)?;
+    if page.title.trim().is_empty() {
+        return Err("the title must not be empty".into());
+    }
+    if page.items.len() > MAX_SETTINGS_ITEMS {
+        return Err(format!("at most {MAX_SETTINGS_ITEMS} rows"));
+    }
+    let mut ids = BTreeSet::new();
+    for item in &page.items {
+        let (id, title, subtitle, label) = match item {
+            settings::PageItem::Text { title, subtitle } => (None, title, subtitle, None),
+            settings::PageItem::Section { title, subtitle } => (None, title, subtitle, None),
+            settings::PageItem::Button { id, title, subtitle, label } => (Some(id), title, subtitle, Some(label)),
+            settings::PageItem::Switch { id, title, subtitle, .. } => (Some(id), title, subtitle, None),
+        };
+        text(title, "a row's title", 200)?;
+        text(subtitle, "a row's subtitle", 4096)?;
+        if matches!(item, settings::PageItem::Section { .. }) && title.trim().is_empty() {
+            return Err("a section needs a title".into());
+        }
+        if let Some(label) = label {
+            text(label, "a button's label", 80)?;
+        }
+        if let Some(id) = id {
+            let plain = !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_graphic());
+            if !plain || !ids.insert(id.as_str()) {
+                return Err(format!("row id {id:?} is not 1 to 64 printable ASCII characters, or is used twice"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates a plugin-supplied descriptor by reading its size prefix, ABI
@@ -2876,6 +2949,8 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Net => (&raw const context.net).cast(),
                     LiveInterface::Desktop => (&raw const context.desktop).cast(),
                     LiveInterface::Devices => (&raw const context.devices).cast(),
+                    LiveInterface::Requests => (&raw const context.requests).cast(),
+                    LiveInterface::Send => (&raw const context.send).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };
@@ -2960,9 +3035,11 @@ unsafe extern "C" fn host_publish_settings(
             description: description.to_owned(),
             items,
         });
+        drop(page);
         context
             .logger
             .line(&context.id, "INFO", "published settings page");
+        settings::page_changed(&context.id);
         window::refresh();
         OK
     })
@@ -3055,14 +3132,16 @@ unsafe extern "C" fn host_settings_set_items(
         let Ok(parsed) = parsed else {
             return INVALID_ARGUMENT;
         };
-        let Ok(mut page) = context.settings_page.write() else {
+        let Ok(mut guard) = context.settings_page.write() else {
             return ERROR;
         };
-        let Some(page) = page.as_mut() else {
+        let Some(page) = guard.as_mut() else {
             return INVALID_STATE;
         };
         if page.items != parsed {
             page.items = parsed;
+            drop(guard);
+            settings::page_changed(&context.id);
             window::refresh();
         }
         OK
@@ -3149,6 +3228,33 @@ unsafe extern "C" fn host_settings_set_composer(
         let state =
             (state != COMPOSER_HIDDEN).then_some(settings::ComposerState { state, tooltip });
         settings::set_composer(&context.id, channel, state);
+        OK
+    })
+}
+
+unsafe extern "C" fn host_settings_set_composer_icon(context: *mut c_void, icon: PcStr) -> Status {
+    catch_host_status(|| {
+        // SAFETY: the interface table supplies its own context.
+        let Ok(context) = (unsafe { plugin_context(context) }) else {
+            return INVALID_ARGUMENT;
+        };
+        if !context.capabilities.contains("settings") {
+            return DENIED;
+        }
+        let Some(_guard) = context.generation.try_enter() else {
+            return INVALID_STATE;
+        };
+        let Ok(name) = ui_text(icon, "composer icon", 64) else {
+            return INVALID_ARGUMENT;
+        };
+        if name.is_empty() {
+            settings::set_composer_icon(&context.id, None);
+            return OK;
+        }
+        let Some(path) = crate::composer::icon_path(&name) else {
+            return NOT_FOUND;
+        };
+        settings::set_composer_icon(&context.id, Some(path));
         OK
     })
 }
@@ -4150,6 +4256,60 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_may_declare_the_settings_page_shown_before_the_plugin_has_run() {
+        let with = |settings: &str| {
+            let text = format!(
+                r#"{{"id":"example.plugin","name":"Example","version":"1.0.0","library":"example.dll","abi_major":{ABI_MAJOR},"min_abi_minor":0,"settings":{settings}}}"#
+            );
+            serde_json::from_str::<Manifest>(&text)
+                .map_err(|error| error.to_string())
+                .and_then(|manifest| validate_manifest(&manifest).map(|()| manifest))
+        };
+        let manifest = with(
+            r#"{"title":"Example","items":[{"kind":"section","title":"Options"},{"kind":"switch","id":"a","title":"A","checked":true},{"kind":"button","id":"go","title":"Go","label":"Go"}]}"#,
+        )
+        .unwrap();
+        let report = PluginReport::from_manifest(Path::new("example"), &manifest, "disabled");
+        let page = report.settings.expect("the declared page is reported");
+        assert_eq!(page.title, "Example");
+        assert_eq!(
+            page.items[1],
+            settings::PageItem::Switch { id: "a".into(), title: "A".into(), subtitle: String::new(), checked: true }
+        );
+        // It survives the manifest being written back, as a switch does it.
+        assert!(serde_json::to_string(&manifest).unwrap().contains(r#""settings""#));
+        for refused in [
+            r#"{"title":" "}"#,
+            r#"{"title":"Example","items":[{"kind":"switch","id":"","title":"A"}]}"#,
+            r#"{"title":"Example","items":[{"kind":"switch","id":"a b","title":"A"}]}"#,
+            r#"{"title":"Example","items":[{"kind":"switch","id":"a","title":"A"},{"kind":"button","id":"a","title":"B","label":"B"}]}"#,
+            r#"{"title":"Example","items":[{"kind":"section","title":""}]}"#,
+            r#"{"title":"Example","items":[{"kind":"slider","id":"a","title":"A"}]}"#,
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
+    }
+
+    /// Every bundled plugin's manifest is one this host loads, with the
+    /// settings page it declares.
+    #[test]
+    fn bundled_manifests_are_valid_and_declare_their_settings() {
+        let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("plugins");
+        let mut seen = 0;
+        for entry in fs::read_dir(&plugins).unwrap().flatten() {
+            let path = entry.path().join("plugin.json");
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            let manifest: Manifest = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            validate_manifest(&manifest).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let page = manifest.settings.unwrap_or_else(|| panic!("{} declares no settings", path.display()));
+            assert!(!page.items.is_empty(), "{}", path.display());
+            seen += 1;
+        }
+        assert!(seen >= 5, "found {seen} bundled plugins");
+    }
+
+    #[test]
     fn ids_are_conservative_and_path_safe() {
         assert!(valid_id("protoncord.diagnostics"));
         for invalid in [
@@ -4191,6 +4351,7 @@ mod tests {
             description: String::new(),
             authors: vec![],
             permissions: Scopes::default(),
+            settings: None,
         };
         assert!(validate_manifest(&manifest).is_err());
         manifest.library = "test.dll".into();
@@ -4469,6 +4630,7 @@ mod tests {
             description: String::new(),
             authors: vec![],
             permissions: Scopes::default(),
+            settings: None,
         };
 
         // 8-byte prefix-only descriptor must be rejected without reading past 8 bytes.

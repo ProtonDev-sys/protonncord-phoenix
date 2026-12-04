@@ -118,6 +118,10 @@ pub(crate) struct Spec {
     pub(crate) dim: f32,
     /// How opaque Phoenix's main surfaces stay over it, 0 to 1.
     pub(crate) surfaces: f32,
+    /// The colour (hue, saturation, lightness, each 0 to 1) to paint the
+    /// panels of a gradient client theme in. Those are not in any token
+    /// colour, so a theme's colours do not reach them.
+    pub(crate) panels: Option<[f32; 3]>,
 }
 
 /// Decoded frames, each `width * height` straight-alpha BGRA pixels.
@@ -856,17 +860,17 @@ unsafe extern "system" fn unmap_detour(context: *mut c_void, resource: *mut c_vo
             .map(|index| mapped.remove(index))
     };
     if let Some((_, data, count, (width, height))) = mapped
-        && let Some(surfaces) = ACTIVE
+        && let Some((surfaces, panels)) = ACTIVE
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|active| active.spec.surfaces)
+            .map(|active| (active.spec.surfaces, active.spec.panels))
     {
         // SAFETY: the buffer's mapped memory holds `count` quads until unmapped.
         let quads = unsafe {
             std::slice::from_raw_parts_mut(data as *mut u32, count as usize * QUAD_WORDS)
         };
-        fade_base_layer(quads, width, height, surfaces, crate::palette::surface_alphas());
+        fade_panels(quads, width, height, surfaces, crate::palette::surface_alphas(), panels);
     }
     // SAFETY: the slot held this function, and the arguments are the caller's.
     unsafe { std::mem::transmute::<usize, UnmapFn>(originals.unmap)(context, resource, subresource) };
@@ -920,9 +924,20 @@ struct Stack {
 ///
 /// `tokens` are the alphas an opaque surface colour comes with, as the
 /// palette has already lowered those: they count as opaque here. Anything
-/// else in such a colour, a card or a layer over the panels, gets its
-/// opacity back: only the panels are see-through.
-fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, tokens: [f32; 2]) {
+/// else in such a colour, a card or a layer over the panels such as User
+/// Settings, gets its opacity back: only the panels are see-through.
+///
+/// `panels`, where a theme gives it, is the colour a stack with a gradient
+/// gets in place of its own: a gradient client theme's panels are in the
+/// colours of that theme, which no token changes.
+fn fade_panels(
+    quads: &mut [u32],
+    width: f32,
+    height: f32,
+    surfaces: f32,
+    tokens: [f32; 2],
+    panels: Option<[f32; 3]>,
+) {
     /// What a panel spans of the window's width or height, at least.
     const SPAN: f32 = 0.4;
     /// Its least width and height, and the share of the window that makes
@@ -1145,8 +1160,11 @@ fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, to
             for end in 0..2 {
                 let at = if gradient.is_some() { QUAD_STOPS[end] } else { QUAD_SOLID };
                 if weight[end] > 1e-4 {
-                    let hsl = only[end]
-                        .unwrap_or_else(|| rgb_to_hsl(colour[end].map(|sum| sum / weight[end])).map(f32::to_bits));
+                    let hsl = match panels.filter(|_| gradient.is_some()) {
+                        Some(panels) => panels.map(f32::to_bits),
+                        None => only[end]
+                            .unwrap_or_else(|| rgb_to_hsl(colour[end].map(|sum| sum / weight[end])).map(f32::to_bits)),
+                    };
                     quad[at..at + 3].copy_from_slice(&hsl);
                 }
                 quad[at + 3] = (keep[end] * weight[end]).clamp(0.0, 1.0).to_bits();
@@ -1242,7 +1260,7 @@ fn hsl_to_rgb([hue, saturation, lightness]: [f32; 3]) -> [f32; 3] {
 }
 
 /// The reverse of `hsl_to_rgb`.
-fn rgb_to_hsl([red, green, blue]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_to_hsl([red, green, blue]: [f32; 3]) -> [f32; 3] {
     let (most, least) = (red.max(green).max(blue), red.min(green).min(blue));
     let (lightness, chroma) = ((most + least) / 2.0, most - least);
     if chroma <= f32::EPSILON {
@@ -2746,6 +2764,49 @@ mod tests {
         let mut tint = quad(1, CHAT, 0.2).to_vec();
         fade_base_layer(&mut tint, 1080.0, 1872.0, 0.75, tokens);
         assert!((word(&tint, 0, QUAD_SOLID + 3) - 0.19).abs() < 1e-4);
+    }
+
+    /// [`fade_panels`] for a theme that names no colour for the panels.
+    fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, tokens: [f32; 2]) {
+        fade_panels(quads, width, height, surfaces, tokens, None);
+    }
+
+    #[test]
+    fn a_themes_panel_colour_replaces_a_gradients_and_no_other() {
+        const PINE: [f32; 3] = [0.42, 0.44, 0.1];
+        let mut quads: Vec<u32> = [quad(1, CHAT, 1.0), gradient(CHAT, [0.0, 1.0])].concat();
+        fade_panels(&mut quads, 1080.0, 1872.0, 0.75, NO_TOKENS, Some(PINE));
+        // Both ends of the panel are the theme's colour, as see-through as
+        // the theme asks.
+        for end in 0..2 {
+            let stop = [0, 1, 2, 3].map(|index| word(&quads, 1, QUAD_STOPS[end] + index));
+            assert_eq!(stop, [PINE[0], PINE[1], PINE[2], 0.75]);
+        }
+        assert_eq!(word(&quads, 0, QUAD_SOLID + 3), 0.0);
+
+        // A panel in a token colour is the theme's already: it keeps it.
+        let mut solid = quad(1, CHAT, 1.0).to_vec();
+        fade_panels(&mut solid, 1080.0, 1872.0, 0.75, NO_TOKENS, Some(PINE));
+        let colour = [0, 1, 2, 3].map(|index| word(&solid, 0, QUAD_SOLID + index));
+        assert_eq!(colour, [0.6, 0.5, 0.1, 0.75]);
+    }
+
+    #[test]
+    fn a_layer_over_the_whole_window_hides_what_is_under_it() {
+        let tokens = [184.0 / 255.0, 182.0 / 255.0];
+        const WINDOW: [f32; 4] = [0.0, 0.0, 1080.0, 1872.0];
+        let mut quads: Vec<u32> = [
+            // User Settings: two fills over the window and its two panes.
+            quad(5, WINDOW, tokens[0]),
+            quad(6, WINDOW, tokens[1]),
+            quad(6, [0.0, 33.0, 253.0, 1839.0], tokens[0]),
+            // A dialog's shade is no surface colour, and stays.
+            quad(7, WINDOW, 0.7),
+        ]
+        .concat();
+        fade_base_layer(&mut quads, 1080.0, 1872.0, 0.72, tokens);
+        let alphas = [0, 1, 2, 3].map(|index| word(&quads, index, QUAD_SOLID + 3));
+        assert_eq!(alphas, [1.0, 1.0, 1.0, 0.7]);
     }
 
     #[test]

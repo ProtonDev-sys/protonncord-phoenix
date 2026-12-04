@@ -267,6 +267,14 @@ unsafe extern "C" fn settings_set_composer(_: *mut c_void, channel: u64, state: 
     })
 }
 
+unsafe extern "C" fn settings_set_composer_icon(_: *mut c_void, icon: PcStr) -> Status {
+    // SAFETY: the plugin lends the name for this call.
+    let icon = check!(unsafe { text(icon) });
+    status(host::SETTINGS_SET_COMPOSER_ICON, |request| {
+        request.str(icon);
+    })
+}
+
 unsafe extern "C" fn settings_set_composer_menu(
     _: *mut c_void,
     channel: u64,
@@ -921,6 +929,38 @@ unsafe extern "C" fn spotify_configure(_: *mut c_void, flags: u32) -> Status {
     })
 }
 
+unsafe extern "C" fn requests_set_rules(_: *mut c_void, rules: *const RequestRuleV1, count: usize) -> Status {
+    if (rules.is_null() && count != 0) || count > MAX_REQUEST_RULES {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends `count` rules for this call.
+    let rules = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(rules, count) } };
+    let mut routes = Vec::with_capacity(rules.len());
+    for rule in rules {
+        if (rule.struct_size as usize) < size_of::<RequestRuleV1>() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the plugin lends each route for this call.
+        routes.push((rule.action, check!(unsafe { text(rule.route) })));
+    }
+    status(host::REQUESTS_SET_RULES, |request| {
+        request.u32(routes.len() as u32);
+        for (action, route) in &routes {
+            request.u32(*action).str(route);
+        }
+    })
+}
+
+unsafe extern "C" fn send_set_hook(_: *mut c_void, hook: Option<SendHookFn>, user: *mut c_void) -> Status {
+    register(host::SEND_SET_HOOK, hook.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
+    status(host::REQUESTS_SET_FLAGS, |request| {
+        request.u32(flags);
+    })
+}
+
 unsafe extern "C" fn blocked_messages_configure(_: *mut c_void, flags: u32, users: *const PcId, count: usize) -> Status {
     if (users.is_null() && count != 0) || count > u16::MAX as usize {
         return INVALID_ARGUMENT;
@@ -1353,6 +1393,8 @@ struct Tables {
     net: NetApiV1,
     desktop: DesktopApiV1,
     devices: DevicesApiV1,
+    requests: RequestsApiV1,
+    send: SendApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1375,6 +1417,8 @@ impl Tables {
             protocol::NET => (&raw const self.net).cast(),
             protocol::DESKTOP => (&raw const self.desktop).cast(),
             protocol::DEVICES => (&raw const self.devices).cast(),
+            protocol::REQUESTS => (&raw const self.requests).cast(),
+            protocol::SEND => (&raw const self.send).cast(),
             _ => null(),
         }
     }
@@ -1405,6 +1449,7 @@ static TABLES: Tables = Tables {
         set_handler: settings_set_handler,
         set_composer: settings_set_composer,
         set_composer_menu: settings_set_composer_menu,
+        set_composer_icon: settings_set_composer_icon,
     },
     features: FeaturesApiV1 {
         struct_size: size_of::<FeaturesApiV1>() as u32,
@@ -1523,6 +1568,19 @@ static TABLES: Tables = Tables {
         usb_read: devices_usb_read,
         usb_reset: devices_usb_reset,
         usb_close: devices_usb_close,
+    },
+    requests: RequestsApiV1 {
+        struct_size: size_of::<RequestsApiV1>() as u32,
+        version: REQUESTS_INTERFACE_VERSION,
+        context: null_mut(),
+        set_rules: requests_set_rules,
+        set_flags: requests_set_flags,
+    },
+    send: SendApiV1 {
+        struct_size: size_of::<SendApiV1>() as u32,
+        version: SEND_INTERFACE_VERSION,
+        context: null_mut(),
+        set_hook: send_set_hook,
     },
 };
 

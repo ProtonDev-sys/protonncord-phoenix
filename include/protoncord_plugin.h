@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define PC_ABI_MAJOR 1u
-#define PC_ABI_MINOR 7u
+#define PC_ABI_MINOR 8u
 #define PC_ABI_VERSION ((PC_ABI_MAJOR << 16) | PC_ABI_MINOR)
 
 typedef int32_t pc_status;
@@ -147,6 +147,10 @@ typedef struct pc_settings_api_v1 {
         const pc_settings_item_v1 *items,
         size_t count
     );
+    /* Since ABI 1.8, so check struct_size: gives the plugin's composer
+       buttons one of Phoenix's icons by name, such as "Keyboard"; an empty
+       name restores the lock. PC_NOT_FOUND when Phoenix has no such icon. */
+    pc_status (PC_CALL *set_composer_icon)(void *context, pc_str icon);
 } pc_settings_api_v1;
 
 /* Lookup "protoncord.features", version 1, with the "features" capability. */
@@ -442,6 +446,58 @@ typedef struct pc_spotify_api_v1 {
     pc_status (PC_CALL *configure)(void *context, uint32_t flags);
 } pc_spotify_api_v1;
 
+/* Lookup "protoncord.requests" (since 1.8) with the "requests" capability:
+ * rules for the requests Discord itself makes to its API. A route such as
+ * "/science" must match the whole path, the query aside; a segment that is
+ * a lone asterisk matches any one segment. set_rules replaces this plugin's
+ * rules (at most PC_MAX_REQUEST_RULES); none, or unloading, removes them.
+ * Needs the discord:requests permission. */
+#define PC_REQUEST_EMPTY 1u /* Keep it, with the lists in its JSON body emptied. */
+#define PC_REQUEST_STOP 2u  /* Send it nowhere, its body blanked. */
+#define PC_MAX_REQUEST_RULES 64u
+/* set_flags: replaces this plugin's flags; PC_UNSUPPORTED when this Phoenix
+ * build cannot do what one asks. */
+#define PC_REQUESTS_NO_METRICS 1u /* Discord records no performance metrics. */
+typedef struct pc_request_rule_v1 {
+    uint32_t struct_size;
+    uint32_t action;
+    pc_str route;
+} pc_request_rule_v1;
+typedef struct pc_requests_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_rules)(void *context, const pc_request_rule_v1 *rules, size_t count);
+    pc_status (PC_CALL *set_flags)(void *context, uint32_t flags);
+} pc_requests_api_v1;
+
+/* Lookup "protoncord.send" with the "send" capability; needs the
+ * messages: rewrite permission. The hook is called with each message the
+ * user sends or edits, before it leaves: message is the edited message's
+ * ID, 0 for a new one, and body the JSON object Phoenix is about to send.
+ * It returns PC_SEND_PASS, or PC_SEND_REPLACE having written the JSON object
+ * to send instead (at most PC_MAX_SEND_BODY bytes). The host keeps nonce as
+ * Phoenix set it. Conversations Secure Messaging protects are not given to
+ * hooks. Since ABI 1.8. */
+#define PC_SEND_PASS 0u
+#define PC_SEND_REPLACE 1u
+#define PC_MAX_SEND_BODY (256u << 10)
+typedef uint8_t (PC_CALL *pc_send_hook_fn)(
+    void *user,
+    uint64_t account,
+    uint64_t channel,
+    uint64_t message,
+    pc_str body,
+    const pc_text_sink_v1 *sink
+);
+typedef struct pc_send_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Sets, or with NULL removes, this plugin's send hook. */
+    pc_status (PC_CALL *set_hook)(void *context, pc_send_hook_fn hook, void *user);
+} pc_send_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -669,7 +725,7 @@ static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
 static_assert(sizeof(pc_bytes) == 16, "unexpected pc_bytes layout");
 static_assert(sizeof(pc_host_api_v1) == 40, "unexpected pc_host_api_v1 layout");
 static_assert(sizeof(pc_window_api_v1) == 32, "unexpected pc_window_api_v1 layout");
-static_assert(sizeof(pc_settings_api_v1) == 56, "unexpected pc_settings_api_v1 layout");
+static_assert(sizeof(pc_settings_api_v1) == 64, "unexpected pc_settings_api_v1 layout");
 static_assert(sizeof(pc_settings_item_v1) == 80, "unexpected pc_settings_item_v1 layout");
 static_assert(sizeof(pc_feature_info_v1) == 56, "unexpected pc_feature_info_v1 layout");
 static_assert(sizeof(pc_features_api_v1) == 32, "unexpected pc_features_api_v1 layout");
@@ -695,13 +751,16 @@ static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_k
 static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
 static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v1 layout");
 static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
+static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
+static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
+static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
 _Static_assert(sizeof(pc_bytes) == 16, "unexpected pc_bytes layout");
 _Static_assert(sizeof(pc_host_api_v1) == 40, "unexpected pc_host_api_v1 layout");
 _Static_assert(sizeof(pc_window_api_v1) == 32, "unexpected pc_window_api_v1 layout");
-_Static_assert(sizeof(pc_settings_api_v1) == 56, "unexpected pc_settings_api_v1 layout");
+_Static_assert(sizeof(pc_settings_api_v1) == 64, "unexpected pc_settings_api_v1 layout");
 _Static_assert(sizeof(pc_settings_item_v1) == 80, "unexpected pc_settings_item_v1 layout");
 _Static_assert(sizeof(pc_feature_info_v1) == 56, "unexpected pc_feature_info_v1 layout");
 _Static_assert(sizeof(pc_features_api_v1) == 32, "unexpected pc_features_api_v1 layout");
@@ -726,6 +785,9 @@ _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_
 _Static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
 _Static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v1 layout");
 _Static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
+_Static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
+_Static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
+_Static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

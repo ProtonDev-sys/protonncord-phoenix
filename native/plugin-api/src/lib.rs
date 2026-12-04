@@ -26,10 +26,11 @@ use std::{
 pub const ABI_MAJOR: u16 = 1;
 mod extensions;
 pub use extensions::*;
+pub mod options;
 mod system;
 pub use system::*;
 
-pub const ABI_MINOR: u16 = 7;
+pub const ABI_MINOR: u16 = 8;
 pub const ABI_VERSION: u32 = ((ABI_MAJOR as u32) << 16) | ABI_MINOR as u32;
 pub const QUERY_SYMBOL: &[u8] = b"protoncord_plugin_query_v1\0";
 
@@ -275,6 +276,7 @@ pub type SettingsSetItemsFn =
 pub type SettingsSetHandlerFn =
     unsafe extern "C" fn(*mut c_void, Option<UiEventFn>, *mut c_void) -> Status;
 pub type SettingsSetComposerFn = unsafe extern "C" fn(*mut c_void, u64, u32, PcStr) -> Status;
+pub type SettingsSetComposerIconFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
 pub type SettingsSetComposerMenuFn = unsafe extern "C" fn(
     *mut c_void,
     u64,
@@ -301,6 +303,10 @@ pub struct SettingsApiV1 {
     /// Sets the menu the plugin's composer button opens in `channel`, a
     /// dialog over the conversation.
     pub set_composer_menu: SettingsSetComposerMenuFn,
+    /// Gives the plugin's composer buttons one of Phoenix's icons by name,
+    /// such as `Keyboard`; empty restores the lock. Since ABI 1.8: check
+    /// `struct_size` first.
+    pub set_composer_icon: SettingsSetComposerIconFn,
 }
 
 pub const FEATURE_KIND_INTERFACE: u32 = 1;
@@ -697,7 +703,8 @@ impl Host {
             self.lookup::<SettingsApiV1>(SETTINGS_INTERFACE_NAME, SETTINGS_INTERFACE_VERSION)?;
         // SAFETY: read `struct_size` prefix first, then validate version and fn pointers.
         let struct_size = unsafe { (&raw const (*table).struct_size).read() };
-        if struct_size < size_of::<SettingsApiV1>() as u32 {
+        // Hosts before ABI 1.8 end the table before `set_composer_icon`.
+        if struct_size < std::mem::offset_of!(SettingsApiV1, set_composer_icon) as u32 {
             return Err(INCOMPATIBLE_ABI);
         }
         let valid = unsafe {
@@ -1058,6 +1065,23 @@ impl Settings {
                 raw.as_ptr(),
                 raw.len(),
             ))
+        }
+    }
+
+    /// Gives the plugin's composer buttons one of Phoenix's icons by name,
+    /// such as `Keyboard`; `""` restores the lock. `NOT_FOUND` when this
+    /// Phoenix has no such icon, `UNSUPPORTED` on hosts before ABI 1.8.
+    pub fn set_composer_icon(self, icon: &str) -> Result<(), Status> {
+        // SAFETY: the validated interface outlives the plugin; the prefix up
+        // to `struct_size` is readable, and the field is read only when the
+        // table holds it.
+        unsafe {
+            let size = (&raw const (*self.table).struct_size).read() as usize;
+            if size < size_of::<SettingsApiV1>() {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            status_result((table.set_composer_icon)(table.context, PcStr::from_borrowed(icon)))
         }
     }
 }
@@ -2554,7 +2578,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_major_minor_packed() {
-        assert_eq!(ABI_VERSION, 0x0001_0007);
+        assert_eq!(ABI_VERSION, 0x0001_0008);
     }
 
     #[test]
@@ -2573,7 +2597,8 @@ mod tests {
         assert_eq!(size_of::<PcBytes>(), 16);
         assert_eq!(size_of::<HostApiV1>(), 40);
         assert_eq!(size_of::<WindowApiV1>(), 32);
-        assert_eq!(size_of::<SettingsApiV1>(), 56);
+        assert_eq!(size_of::<SettingsApiV1>(), 64);
+        assert_eq!(std::mem::offset_of!(SettingsApiV1, set_composer_icon), 56);
         assert_eq!(size_of::<SettingsItemV1>(), 80);
         assert_eq!(size_of::<FeatureInfoV1>(), 56);
         assert_eq!(size_of::<FeaturesApiV1>(), 32);
@@ -2614,6 +2639,11 @@ mod tests {
         assert_eq!(size_of::<UsbInterfaceV1>(), 72);
         assert_eq!(std::mem::offset_of!(DevicesApiV1, usb_close), 64);
         assert_eq!(size_of::<DevicesApiV1>(), 72);
+        assert_eq!(std::mem::offset_of!(RequestRuleV1, route), 8);
+        assert_eq!(size_of::<RequestRuleV1>(), 24);
+        assert_eq!(std::mem::offset_of!(RequestsApiV1, set_rules), 16);
+        assert_eq!(std::mem::offset_of!(RequestsApiV1, set_flags), 24);
+        assert_eq!(size_of::<RequestsApiV1>(), 32);
         assert_eq!(size_of::<PluginDescriptorV1>(), 104);
     }
 

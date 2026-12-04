@@ -3,13 +3,20 @@
 use super::{PAGE_OFFSET, PAGE_READY, PROTONNCORD_PAGE, SIDEBAR_TITLE, gpui};
 use protoncord_hook::{Image, Pattern};
 use std::{
-    cell::Cell, ffi::c_void, mem::MaybeUninit, slice, sync::OnceLock, sync::atomic::Ordering,
+    cell::Cell,
+    ffi::c_void,
+    mem::MaybeUninit,
+    slice,
+    sync::OnceLock,
+    sync::atomic::{AtomicU16, Ordering},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Page {
     Plugins,
     Themes,
+    /// What ProtonnCord found in this Phoenix, and its own checks.
+    Developer,
     Extension(&'static str),
 }
 
@@ -182,8 +189,68 @@ struct Link {
 struct Backend {
     push: Push,
     drop_list: DropList,
+    /// Phoenix's Developer page's: angle brackets.
     plugin_icon: u16,
+    /// Its Appearance page's: a palette.
     theme_icon: u16,
+    /// Its Accessibility page's. With `plugin_icon`, one of the two icons
+    /// that [`icon_named`] measures Phoenix's table of icons by.
+    accessibility_icon: u16,
+}
+
+/// The Developer link's icon, a wrench, once [`find_icons`] has found it.
+/// None of Phoenix's own pages has one, so it is not in the table the
+/// other two come from. Zero until it is found: the link then has the
+/// plugins' icon.
+static DEVELOPER_ICON: AtomicU16 = AtomicU16::new(0);
+
+/// The ID of the icon named `name`. Phoenix keeps a table with an entry
+/// for each of its icons, in ID order, and each entry points at its icon's
+/// name; the name is followed by the icon's file, which is what is looked
+/// for. `known` is two icons whose IDs the sidebar's pages give: where
+/// their entries are says how large an entry is and which one is first.
+fn icon_named(image: &Image, name: &str, known: [(&str, u16); 2]) -> Result<u16, String> {
+    let names = [name, known[0].0, known[1].0];
+    let texts: Vec<Vec<u8>> = names.iter().map(|name| format!("{name}icons/{name}.svg").into_bytes()).collect();
+    let texts: Vec<&[u8]> = texts.iter().map(Vec::as_slice).collect();
+    let mut pointers = Vec::new();
+    for (name, found) in names.iter().zip(image.find_data_all(&texts)) {
+        // A `&str`: where the name is, then how long.
+        let mut pointer = unique(found, "icon name")?.to_le_bytes().to_vec();
+        pointer.extend(name.len().to_le_bytes());
+        pointers.push(pointer);
+    }
+    let pointers: Vec<&[u8]> = pointers.iter().map(Vec::as_slice).collect();
+    let mut entries = Vec::new();
+    for found in image.find_data_all(&pointers) {
+        entries.push(unique(found, "icon entry")? as isize);
+    }
+    let (wanted, first, second) = (entries[0], entries[1], entries[2]);
+    let (first_id, second_id) = (known[0].1 as isize, known[1].1 as isize);
+    let (bytes, ids) = (first - second, first_id - second_id);
+    if ids == 0 || bytes % ids != 0 || !(16..=512).contains(&(bytes / ids)) {
+        return Err("Phoenix's icon table is not laid out as expected".into());
+    }
+    let size = bytes / ids;
+    if (wanted - first) % size != 0 {
+        return Err(format!("the {name} icon is not in Phoenix's icon table"));
+    }
+    u16::try_from(first_id + (wanted - first) / size).map_err(|_| format!("the {name} icon has no ID"))
+}
+
+impl Backend {
+    fn wrench(&self, image: &Image) -> Result<u16, String> {
+        icon_named(image, "Wrench", [("AngleBrackets", self.plugin_icon), ("Accessibility", self.accessibility_icon)])
+    }
+}
+
+/// Finds the icons that are not in the sidebar's own table. It reads all
+/// of Phoenix's data once, so it runs off the UI thread, after startup.
+pub(super) fn find_icons() -> Result<(), String> {
+    let backend = BACKEND.get().ok_or("the settings sidebar is not installed")?;
+    let icon = backend.wrench(&Image::main_module()?)?;
+    DEVELOPER_ICON.store(icon, Ordering::Release);
+    Ok(())
 }
 
 static BACKEND: OnceLock<Backend> = OnceLock::new();
@@ -277,6 +344,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
             drop_list: std::mem::transmute::<usize, DropList>(drop_list),
             plugin_icon: icon(16)?,
             theme_icon: icon(11)?,
+            accessibility_icon: icon(12)?,
         }
     };
     Ok(Located {
@@ -288,6 +356,12 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
 }
 
 impl Located {
+    /// The Developer link's icon in `image`, as [`find_icons`] finds it.
+    #[cfg(test)]
+    pub(super) fn developer_icon(&self, image: &Image) -> Result<u16, String> {
+        self.backend.wrench(image)
+    }
+
     /// The old "Other" group's row count, which the caller patches.
     pub(super) fn old_row_count(&self) -> usize {
         self.old_row_count
@@ -445,6 +519,15 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
             page: Page::Themes,
             icon: backend.theme_icon,
         },
+        Link {
+            id: "protonncord-sidebar-developer",
+            title: "Developer".into(),
+            page: Page::Developer,
+            icon: match DEVELOPER_ICON.load(Ordering::Acquire) {
+                0 => backend.plugin_icon,
+                wrench => wrench,
+            },
+        },
     ];
     // Phoenix ends with the Developer / Log Out group. Place ProtonnCord
     // before that group's divider so Log Out stays at the bottom.
@@ -487,11 +570,12 @@ pub(super) fn verify_entries() -> bool {
     unsafe {
         insert_group(&raw mut rows, backend);
         let entries = slice::from_raw_parts(rows.entries, rows.length);
-        let ok = matches!(entries, [divider, heading, plugins, themes, ..]
+        let ok = matches!(entries, [divider, heading, plugins, themes, developer, ..]
             if divider.tag() == DIVIDER
                 && heading.tag() == HEADING && heading.string_eq(8, SIDEBAR_TITLE)
                 && plugins.tag() == 0 && plugins.string_eq(0x20, "Plugins")
-                && themes.tag() == 0 && themes.string_eq(0x20, "Themes"));
+                && themes.tag() == 0 && themes.string_eq(0x20, "Themes")
+                && developer.tag() == 0 && developer.string_eq(0x20, "Developer"));
         (backend.drop_list)(&raw mut rows);
         ok
     }

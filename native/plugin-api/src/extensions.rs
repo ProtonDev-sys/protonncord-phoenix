@@ -12,6 +12,27 @@ pub const SPOTIFY_PREMIUM: u32 = 1;
 /// Phoenix no longer pauses Spotify while you talk in voice.
 pub const SPOTIFY_NO_AUTO_PAUSE: u32 = 2;
 
+pub const REQUESTS_INTERFACE_NAME: &str = "protoncord.requests";
+pub const REQUESTS_INTERFACE_VERSION: u32 = 1;
+/// Keep the request, with every list at the top of its JSON body emptied.
+pub const REQUEST_EMPTY: u32 = 1;
+/// Send the request to a path Discord does not serve, with its body blanked.
+pub const REQUEST_STOP: u32 = 2;
+/// The most rules one plugin may set.
+pub const MAX_REQUEST_RULES: usize = 64;
+/// Discord records no performance metrics, so its `/metrics` reports are
+/// empty.
+pub const REQUESTS_NO_METRICS: u32 = 1;
+
+pub const SEND_INTERFACE_NAME: &str = "protoncord.send";
+pub const SEND_INTERFACE_VERSION: u32 = 1;
+/// A send hook's answer: leave the message as it is.
+pub const SEND_PASS: u8 = 0;
+/// A send hook's answer: send what it wrote to the sink instead.
+pub const SEND_REPLACE: u8 = 1;
+/// The largest body a send hook may write.
+pub const MAX_SEND_BODY: usize = 256 << 10;
+
 pub const BLOCKED_MESSAGES_INTERFACE_NAME: &str = "protoncord.blocked_messages";
 pub const BLOCKED_MESSAGES_INTERFACE_VERSION: u32 = 1;
 /// Enables blocked/ignored message filtering in the chat timeline and notifications.
@@ -46,6 +67,15 @@ pub type QuestRequestFn = unsafe extern "C" fn(*mut c_void, PcId, PcStr, PcStr, 
 pub type QuestPublishFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
 pub type QuestNotifyFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr, PcStr, u32) -> Status;
 pub type SpotifyConfigureFn = unsafe extern "C" fn(*mut c_void, u32) -> Status;
+/// Called with each message the user sends or edits, before it leaves:
+/// `(user, account, channel, message, body, sink)`. `message` is the edited
+/// message's ID, 0 for a new one; `body` is the JSON object Phoenix is about
+/// to send. Returns `SEND_PASS`, or `SEND_REPLACE` having written the JSON
+/// object to send instead.
+pub type SendHookFn = unsafe extern "C" fn(*mut c_void, u64, u64, u64, PcStr, *const TextSinkV1) -> u8;
+pub type SendSetHookFn = unsafe extern "C" fn(*mut c_void, Option<SendHookFn>, *mut c_void) -> Status;
+pub type RequestsSetRulesFn = unsafe extern "C" fn(*mut c_void, *const RequestRuleV1, usize) -> Status;
+pub type RequestsSetFlagsFn = unsafe extern "C" fn(*mut c_void, u32) -> Status;
 pub type BlockedMessagesConfigureFn =
     unsafe extern "C" fn(*mut c_void, u32, *const PcId, usize) -> Status;
 
@@ -82,6 +112,42 @@ pub struct SpotifyApiV1 {
 }
 
 #[repr(C)]
+pub struct SendApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub context: *mut c_void,
+    /// Sets, or with `None` removes, this plugin's send hook; unloading
+    /// removes it.
+    pub set_hook: SendSetHookFn,
+}
+
+/// One rule for the requests Discord itself makes to its API.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RequestRuleV1 {
+    pub struct_size: u32,
+    /// `REQUEST_EMPTY` or `REQUEST_STOP`.
+    pub action: u32,
+    /// The API path it applies to, such as `/science` or
+    /// `/channels/*/typing`: `*` is any one segment, and the whole path must
+    /// match. The query is ignored.
+    pub route: PcStr,
+}
+
+#[repr(C)]
+pub struct RequestsApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub context: *mut c_void,
+    /// Replaces this plugin's rules (at most `MAX_REQUEST_RULES`); none
+    /// removes them, as does unloading.
+    pub set_rules: RequestsSetRulesFn,
+    /// Replaces this plugin's `REQUESTS_*` flags; unloading removes them.
+    /// `PC_UNSUPPORTED` when this Phoenix build cannot do what a flag asks.
+    pub set_flags: RequestsSetFlagsFn,
+}
+
+#[repr(C)]
 pub struct BlockedMessagesApiV1 {
     pub struct_size: u32,
     pub version: u32,
@@ -92,6 +158,29 @@ pub struct BlockedMessagesApiV1 {
 }
 
 impl Host {
+    pub fn requests(self) -> Result<Requests, Status> {
+        let table = self.lookup::<RequestsApiV1>(REQUESTS_INTERFACE_NAME, REQUESTS_INTERFACE_VERSION)?;
+        // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
+        let valid = unsafe {
+            (*table).struct_size as usize >= size_of::<RequestsApiV1>()
+                && (*table).version >= REQUESTS_INTERFACE_VERSION
+                && (&raw const (*table).set_rules).cast::<Option<RequestsSetRulesFn>>().read().is_some()
+                && (&raw const (*table).set_flags).cast::<Option<RequestsSetFlagsFn>>().read().is_some()
+        };
+        valid.then_some(Requests { table }).ok_or(INCOMPATIBLE_ABI)
+    }
+
+    pub fn send_hooks(self) -> Result<SendHooks, Status> {
+        let table = self.lookup::<SendApiV1>(SEND_INTERFACE_NAME, SEND_INTERFACE_VERSION)?;
+        // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
+        let valid = unsafe {
+            (*table).struct_size as usize >= size_of::<SendApiV1>()
+                && (*table).version >= SEND_INTERFACE_VERSION
+                && (&raw const (*table).set_hook).cast::<Option<SendSetHookFn>>().read().is_some()
+        };
+        valid.then_some(SendHooks { table }).ok_or(INCOMPATIBLE_ABI)
+    }
+
     pub fn blocked_messages(self) -> Result<BlockedMessages, Status> {
         let table = self.lookup::<BlockedMessagesApiV1>(
             BLOCKED_MESSAGES_INTERFACE_NAME,
@@ -280,6 +369,107 @@ impl Spotify {
         let table = unsafe { &*self.table };
         status_result(unsafe { (table.configure)(table.context, flags) })
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct Requests {
+    table: *const RequestsApiV1,
+}
+
+// SAFETY: the host owns the immutable table for the plugin's lifetime.
+unsafe impl Send for Requests {}
+unsafe impl Sync for Requests {}
+
+impl Requests {
+    /// Replaces this plugin's rules: each a route, such as `/science` or
+    /// `/channels/*/typing`, and `REQUEST_EMPTY` or `REQUEST_STOP`.
+    pub fn set_rules(self, rules: &[(&str, u32)]) -> Result<(), Status> {
+        let rules: Vec<RequestRuleV1> = rules
+            .iter()
+            .map(|&(route, action)| RequestRuleV1 {
+                struct_size: size_of::<RequestRuleV1>() as u32,
+                action,
+                route: PcStr::from_borrowed(route),
+            })
+            .collect();
+        let table = unsafe { &*self.table };
+        // SAFETY: the rules and the routes they borrow live for this call.
+        status_result(unsafe { (table.set_rules)(table.context, rules.as_ptr(), rules.len()) })
+    }
+
+    /// Replaces this plugin's `REQUESTS_*` flags.
+    pub fn set_flags(self, flags: u32) -> Result<(), Status> {
+        let table = unsafe { &*self.table };
+        status_result(unsafe { (table.set_flags)(table.context, flags) })
+    }
+}
+
+/// A message on its way out, as a send hook sees it.
+pub struct Outgoing<'a> {
+    pub account: u64,
+    pub channel: u64,
+    /// The edited message's ID; 0 for a new message.
+    pub message: u64,
+    /// The JSON object Phoenix is about to send: `content`, `flags`,
+    /// `allowed_mentions`, `message_reference` and the rest.
+    pub body: &'a str,
+}
+
+type BoxedSendHook = Box<dyn Fn(&Outgoing<'_>) -> Option<String> + Send + Sync>;
+
+#[derive(Clone, Copy)]
+pub struct SendHooks {
+    table: *const SendApiV1,
+}
+
+// SAFETY: the host owns the immutable table for the plugin's lifetime.
+unsafe impl Send for SendHooks {}
+unsafe impl Sync for SendHooks {}
+
+impl SendHooks {
+    /// Sets this plugin's send hook: given each message on its way out, it
+    /// returns the JSON object to send instead, or `None` to leave it. The
+    /// host keeps the message's `nonce` as Phoenix set it. It runs while
+    /// Phoenix waits to send, so it must be quick.
+    pub fn set(self, hook: impl Fn(&Outgoing<'_>) -> Option<String> + Send + Sync + 'static) -> Result<(), Status> {
+        // The hook lives until the plugin unloads; replacing it keeps the
+        // old one, which the host may still be calling.
+        let user: *mut BoxedSendHook = Box::into_raw(Box::new(Box::new(hook)));
+        let table = unsafe { &*self.table };
+        // SAFETY: the trampoline matches the hook's type and `user` lives
+        // for as long as the plugin.
+        status_result(unsafe { (table.set_hook)(table.context, Some(send_trampoline), user.cast()) })
+    }
+
+    /// Removes this plugin's send hook.
+    pub fn clear(self) -> Result<(), Status> {
+        let table = unsafe { &*self.table };
+        status_result(unsafe { (table.set_hook)(table.context, None, std::ptr::null_mut()) })
+    }
+}
+
+unsafe extern "C" fn send_trampoline(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: u64,
+    body: PcStr,
+    sink: *const TextSinkV1,
+) -> u8 {
+    catch_boundary(|| {
+        // SAFETY: `user` is the hook `SendHooks::set` registered; the body
+        // and sink are lent for this call.
+        let hook = unsafe { &*user.cast::<BoxedSendHook>() };
+        let Ok(body) = (unsafe { body.as_str() }) else { return SEND_PASS };
+        let Some(replacement) = hook(&Outgoing { account, channel, message, body }) else { return SEND_PASS };
+        if sink.is_null() {
+            return SEND_PASS;
+        }
+        // SAFETY: the host's sink lives for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&replacement)) };
+        SEND_REPLACE
+    })
+    .unwrap_or(SEND_PASS)
 }
 
 #[derive(Clone, Copy)]

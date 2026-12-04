@@ -27,7 +27,7 @@ use protoncord_phoenix_api::{
 };
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ffi::c_void,
     sync::{
         Mutex, OnceLock, PoisonError,
@@ -274,6 +274,9 @@ pub(crate) struct Plan {
     clickable_size: usize,
     clickable_on_click: usize,
     svg_size: usize,
+    /// The names of Phoenix's icons, such as `Lock`, a plugin can give its
+    /// button.
+    icons: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,6 +347,7 @@ pub(crate) fn plan(
     let icon_table =
         find_icon_table(image, attach_calls[icon_idx].target).ok_or("missing icon table")?;
     verify_icons(image, icon_table, &[ICON_LOCK, ICON_UNLOCKED, ICON_WARNING])?;
+    let icons = icon_names(image, icon_table);
 
     if icon_idx == 0 || icon_idx + 1 >= attach_calls.len() {
         return Err("attach button svg sequence has unexpected bounds".into());
@@ -512,6 +516,7 @@ pub(crate) fn plan(
         clickable_size,
         clickable_on_click,
         svg_size,
+        icons,
     })
 }
 
@@ -590,6 +595,27 @@ fn find_icon_table(image: &Image, function: usize) -> Option<usize> {
 
 fn verify_icons(image: &Image, table: usize, required: &[&str]) -> Result<(), String> {
     let mut remaining: HashSet<&str> = required.iter().copied().collect();
+    for path in icon_paths(image, table) {
+        remaining.remove(path.as_str());
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(format!("Phoenix icon table is missing {:?}", remaining))
+}
+
+/// Every icon's name in Phoenix's icon table: `Lock` for `icons/Lock.svg`.
+fn icon_names(image: &Image, table: usize) -> Vec<String> {
+    icon_paths(image, table)
+        .into_iter()
+        .filter_map(|path| Some(path.strip_prefix("icons/")?.strip_suffix(".svg")?.to_owned()))
+        .collect()
+}
+
+/// The paths in Phoenix's icon table, in order, up to the first entry that
+/// is not an icon.
+fn icon_paths(image: &Image, table: usize) -> Vec<String> {
+    let mut paths = Vec::new();
     for i in 0..2048usize {
         let Some(desc) = image.read_usize(table + i * 0x50 + 0x10) else {
             break;
@@ -610,12 +636,18 @@ fn verify_icons(image: &Image, table: usize, required: &[&str]) -> Result<(), St
         if !path.starts_with("icons/") {
             break;
         }
-        remaining.remove(path);
-        if remaining.is_empty() {
-            return Ok(());
-        }
+        paths.push(path.to_owned());
     }
-    Err(format!("Phoenix icon table is missing {:?}", remaining))
+    paths
+}
+
+/// Phoenix's icon paths by name, once the composer button is installed.
+static ICONS: OnceLock<BTreeMap<String, &'static str>> = OnceLock::new();
+
+/// The path of Phoenix's icon named `name`, for a plugin's composer button:
+/// `None` when Phoenix has no such icon or the button is not installed.
+pub(crate) fn icon_path(name: &str) -> Option<&'static str> {
+    ICONS.get()?.get(name).copied()
 }
 
 fn is_svg_hsla_color(
@@ -790,6 +822,16 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             clickable_on_click: plan.clickable_on_click,
         }
     };
+    // Phoenix keeps the path an icon is drawn from, so it must live forever.
+    let _ = ICONS.set(
+        plan.icons
+            .into_iter()
+            .map(|name| {
+                let path = intern(&format!("icons/{name}.svg"));
+                (name, path)
+            })
+            .collect(),
+    );
     STATE
         .set(state)
         .map_err(|_| "composer hook was installed twice".to_owned())
@@ -901,6 +943,7 @@ fn build_button(
         })
         .unwrap_or(1.0);
     let (icon_path, hsla) = visual_for(button_state);
+    let icon_path = settings::composer_icon(plugin).unwrap_or(icon_path);
     let id = intern(&format!("protonncord-composer-{plugin}"));
     let aria = if tooltip.is_empty() {
         "Secure Messaging"

@@ -3,10 +3,10 @@ use super::{
     generation::{catch_host_status, catch_plugin_status},
     pc_str,
 };
-use crate::{blocked_messages, quests, spotify, translation};
+use crate::{blocked_messages, quests, requests, spotify, translation};
 use protoncord_phoenix_api::{
     BLOCKED_KNOWN_FLAGS, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, OK, PcId, PcOp, PcStr,
-    Status, TextSinkV1, TranslateFn,
+    Status, TextSinkV1, TranslateFn, RequestRuleV1, MAX_REQUEST_RULES, UNSUPPORTED,
 };
 use std::{ffi::c_void, slice, sync::Arc};
 
@@ -16,6 +16,9 @@ pub(super) fn revoke(owner: u64) {
     quests::revoke(owner);
     spotify::revoke(owner);
     blocked_messages::revoke(owner);
+    requests::revoke(owner);
+    crate::send::set_send_hook(owner, None);
+    crate::metrics::revoke(owner);
     crate::net::revoke(owner);
     crate::devices::revoke(owner);
 }
@@ -50,6 +53,115 @@ pub(super) unsafe extern "C" fn configure_blocked_messages(
         blocked_messages::configure(owner, flags, overrides);
         if !context.generation.is_active() {
             blocked_messages::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn set_request_rules(
+    context: *mut c_void,
+    rules: *const RequestRuleV1,
+    count: usize,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "requests", &["discord:requests"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if count > MAX_REQUEST_RULES || (count > 0 && (rules.is_null() || !rules.is_aligned())) {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the caller lends `count` rules for this call.
+        let rules = if count == 0 { &[][..] } else { unsafe { slice::from_raw_parts(rules, count) } };
+        let mut parsed = Vec::with_capacity(rules.len());
+        for rule in rules {
+            if (rule.struct_size as usize) < size_of::<RequestRuleV1>() {
+                return INVALID_ARGUMENT;
+            }
+            // SAFETY: the caller lends each route for this call.
+            let Ok(route) = pc_str(rule.route, "route") else { return INVALID_ARGUMENT };
+            let Some(rule) = requests::Rule::new(route, rule.action) else { return INVALID_ARGUMENT };
+            parsed.push(rule);
+        }
+        let owner = context.generation.id();
+        requests::set(owner, parsed);
+        if !context.generation.is_active() {
+            requests::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn set_send_hook(
+    context: *mut c_void,
+    hook: Option<protoncord_phoenix_api::SendHookFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "send", &["messages:rewrite"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(hook) = hook else {
+            crate::send::set_send_hook(owner, None);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let call: crate::send::SendHook = Box::new(move |account, channel, message, body| {
+            // A draining or faulted plugin changes nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_text };
+            // SAFETY: the plugin registered `hook` with `user`; the body and
+            // sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(hook(user as *mut c_void, account, channel, message, PcStr::from_borrowed(body), &sink))
+            });
+            (answer == i32::from(protoncord_phoenix_api::SEND_REPLACE)).then_some(output)
+        });
+        crate::send::set_send_hook(owner, Some(call));
+        if !context.generation.is_active() {
+            crate::send::set_send_hook(owner, None);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+/// Collects what a plugin writes to a text sink into the `String` at
+/// `context`.
+unsafe extern "C" fn write_text(context: *mut c_void, part: PcStr) {
+    // SAFETY: the sink's context is the `String` the host lent with it;
+    // the part is lent for the call.
+    let (output, part) = unsafe { (&mut *context.cast::<String>(), part.as_str()) };
+    if let Ok(part) = part
+        && output.len() + part.len() <= protoncord_phoenix_api::MAX_SEND_BODY
+    {
+        output.push_str(part);
+    }
+}
+
+pub(super) unsafe extern "C" fn set_request_flags(context: *mut c_void, flags: u32) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "requests", &["discord:requests"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if flags & !protoncord_phoenix_api::REQUESTS_NO_METRICS != 0 {
+            return INVALID_ARGUMENT;
+        }
+        let no_metrics = flags & protoncord_phoenix_api::REQUESTS_NO_METRICS != 0;
+        if no_metrics && crate::tweaks::status(crate::metrics::TWEAK.title).is_err() {
+            return UNSUPPORTED;
+        }
+        let owner = context.generation.id();
+        crate::metrics::set(owner, no_metrics);
+        if !context.generation.is_active() {
+            crate::metrics::revoke(owner);
             return INVALID_STATE;
         }
         OK

@@ -72,10 +72,16 @@ pub(crate) struct Sites {
     pub(crate) blocked_should_notify: Site,
     pub(crate) blocked_should_sound: Site,
     pub(crate) blocked_user_serialize: Site,
+    pub(crate) blocked_reply_quote: Site,
+    pub(crate) blocked_reply_call: Site,
+    pub(crate) deferred_any: Site,
+    pub(crate) hitbox_insert: Site,
+    /// Every tweak's sites, in the order of `tweaks::names`.
+    pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 15";
-const NAMES: [&str; 54] = [
+const FORMAT: &str = "protoncord-sites 18";
+const NAMES: [&str; 58] = [
     "gate",
     "label",
     "visibility",
@@ -130,7 +136,17 @@ const NAMES: [&str; 54] = [
     "blocked_should_notify",
     "blocked_should_sound",
     "blocked_user_serialize",
+    "blocked_reply_quote",
+    "blocked_reply_call",
+    "deferred_any",
+    "hitbox_insert",
 ];
+
+/// The names of the sites every build has a line for, before the tweaks'.
+#[cfg(test)]
+pub(crate) fn fixed_names() -> &'static [&'static str] {
+    &NAMES
+}
 
 fn selected_site<T>(group: Option<&T>, field: impl FnOnce(&T) -> &Site) -> Site {
     group
@@ -165,7 +181,7 @@ impl Sites {
         let blocked = blocked_messages::find(&anchors);
         let send_rest = send::find_rest(&anchors);
         let send_executor = send::find_executor(image, &send_rest);
-        Self {
+        let mut sites = Self {
             gate: gate::find(image),
             label: settings::find_label(&anchors),
             visibility: settings::find_visibility(image),
@@ -231,7 +247,15 @@ impl Sites {
             blocked_should_notify: blocked.should_notify,
             blocked_should_sound: blocked.should_sound,
             blocked_user_serialize: blocked.user_serialize,
-        }
+            blocked_reply_quote: blocked.reply_quote,
+            blocked_reply_call: blocked.reply_call,
+            deferred_any: Err("not searched for".into()),
+            hitbox_insert: Err("not searched for".into()),
+            tweaks: crate::tweaks::find(image),
+        };
+        // These start from the page builders, which the sites above place.
+        (sites.deferred_any, sites.hitbox_insert) = settings::find_overlay(image, &sites);
+        sites
     }
 
     fn fields(&self) -> [&Site; NAMES.len()] {
@@ -290,6 +314,10 @@ impl Sites {
             &self.blocked_should_notify,
             &self.blocked_should_sound,
             &self.blocked_user_serialize,
+            &self.blocked_reply_quote,
+            &self.blocked_reply_call,
+            &self.deferred_any,
+            &self.hitbox_insert,
         ]
     }
 
@@ -350,6 +378,11 @@ impl Sites {
             blocked_should_notify: next()?,
             blocked_should_sound: next()?,
             blocked_user_serialize: next()?,
+            blocked_reply_quote: next()?,
+            blocked_reply_call: next()?,
+            deferred_any: next()?,
+            hitbox_insert: next()?,
+            tweaks: fields.collect(),
         })
     }
 }
@@ -388,7 +421,8 @@ pub(crate) fn load(path: &Path, image: &Image, key: &str) -> Option<Sites> {
     if lines.next()? != FORMAT || lines.next()?.strip_prefix("build ")? != key {
         return None;
     }
-    let values = NAMES.iter().zip(&mut lines).map(|(name, line)| {
+    let names: Vec<&str> = NAMES.iter().copied().chain(crate::tweaks::names()).collect();
+    let values = names.iter().zip(&mut lines).map(|(name, line)| {
         let value = line.strip_prefix(name)?.strip_prefix(' ')?;
         Some(match value {
             "-" => Err(format!("{name} is not in this Phoenix build")),
@@ -398,7 +432,7 @@ pub(crate) fn load(path: &Path, image: &Image, key: &str) -> Option<Sites> {
         })
     });
     let values: Option<Vec<Site>> = values.collect();
-    if lines.next().is_some() {
+    if lines.next().is_some() || values.as_ref().is_none_or(|values| values.len() != names.len()) {
         return None;
     }
     Sites::from_fields(values?.into_iter())
@@ -408,7 +442,9 @@ pub(crate) fn load(path: &Path, image: &Image, key: &str) -> Option<Sites> {
 /// filesystem, so the write can be deferred off the loader path.
 pub(crate) fn format(image: &Image, key: &str, sites: &Sites) -> String {
     let mut text = format!("{FORMAT}\nbuild {key}\n");
-    for (name, site) in NAMES.iter().zip(sites.fields()) {
+    let names = NAMES.iter().copied().chain(crate::tweaks::names());
+    let fields = sites.fields().into_iter().chain(&sites.tweaks);
+    for (name, site) in names.zip(fields) {
         let _ = match site {
             Ok(address) => match address.checked_sub(image.base()) {
                 Some(rva) => writeln!(text, "{name} {rva:x}"),

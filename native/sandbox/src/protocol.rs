@@ -111,10 +111,15 @@ pub mod host {
     pub const DEVICES_USB_READ: u16 = 144;
     pub const DEVICES_USB_RESET: u16 = 145;
     pub const DEVICES_USB_CLOSE: u16 = 146;
+
+    pub const REQUESTS_SET_RULES: u16 = 150;
+    pub const REQUESTS_SET_FLAGS: u16 = 151;
+    pub const SETTINGS_SET_COMPOSER_ICON: u16 = 152;
+    pub const SEND_SET_HOOK: u16 = 153;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 14] = [
+pub const INTERFACES: [&str; 16] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -129,6 +134,8 @@ pub const INTERFACES: [&str; 14] = [
     protoncord_phoenix_api::NET_INTERFACE_NAME,
     protoncord_phoenix_api::DESKTOP_INTERFACE_NAME,
     protoncord_phoenix_api::DEVICES_INTERFACE_NAME,
+    protoncord_phoenix_api::REQUESTS_INTERFACE_NAME,
+    protoncord_phoenix_api::SEND_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -145,3 +152,5 @@ pub const BLOCKED_MESSAGES: usize = 10;
 pub const NET: usize = 11;
 pub const DESKTOP: usize = 12;
 pub const DEVICES: usize = 13;
+pub const REQUESTS: usize = 14;
+pub const SEND: usize = 15;

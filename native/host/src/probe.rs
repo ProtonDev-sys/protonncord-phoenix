@@ -22,6 +22,14 @@ const BLOCKED_PATH: &[u8] = b"/protoncord-blocked";
 static MARKED: AtomicBool = AtomicBool::new(false);
 
 pub fn install() {
+    if std::env::var_os("PROTONCORD_PROBE_TELEMETRY").is_some() {
+        let _ = send::OBSERVERS.set(send::Observers {
+            body: |_| {},
+            before_request: observe_telemetry_description,
+            after_request: observe_telemetry,
+        });
+        return;
+    }
     if std::env::var_os("PROTONCORD_PROBE_SEND").is_none() {
         return;
     }
@@ -92,6 +100,95 @@ fn find(address: usize, len: usize, needle: &[u8], path: &str, depth: u32, found
         if depth > 0 {
             find(pointer, 0x100, needle, &format!("{path}+{offset:#x}->"), depth - 1, found);
         }
+    }
+}
+
+/// Every distinct buffer, up to `depth` pointers from `address`, holding
+/// `needle`: (address, length, the 2 bytes after the needle).
+fn buffers_with(address: usize, len: usize, needle: &[u8], depth: u32, found: &mut std::collections::BTreeSet<(usize, usize, String)>) {
+    let Some(bytes) = memory::read(address, len) else { return };
+    for offset in (0..len.saturating_sub(16)).step_by(8) {
+        let word = |i: usize| usize::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let (pointer, next) = (word(offset), word(offset + 8));
+        if pointer < 0x10000 || pointer >> 47 != 0 {
+            continue;
+        }
+        if (needle.len()..=1 << 22).contains(&next)
+            && let Some(buffer) = memory::read(pointer, next)
+            && let Some(at) = buffer.windows(needle.len()).position(|window| window == needle)
+        {
+            let after = String::from_utf8_lossy(&buffer[at + needle.len()..(at + needle.len() + 2).min(buffer.len())]).into_owned();
+            found.insert((pointer, next, after));
+            continue;
+        }
+        if depth > 0 {
+            buffers_with(pointer, 0x100, needle, depth - 1, found);
+        }
+    }
+}
+
+/// Where a telemetry request's description keeps its body: for metrics,
+/// every (pointer, length) pair in it with the first bytes it points to.
+fn observe_telemetry_description(request: usize) {
+    let Some(path) = route(request) else { return };
+    if !path.starts_with("/metrics") {
+        return;
+    }
+    let Some(bytes) = memory::read(request, 0x240) else { return };
+    let word = |i: usize| usize::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+    let pairs: Vec<String> = (0..0x238)
+        .step_by(8)
+        .filter(|&at| at != 0x1F0 && at != 0x1E8)
+        .filter_map(|at| {
+            let (pointer, length) = (word(at), word(at + 8));
+            let head = memory::read(pointer, length.min(12)).filter(|_| (2..=1 << 24).contains(&length))?;
+            Some(format!("+{at:#x}/{length}:{head:02x?}"))
+        })
+        .collect();
+    log("probe", "INFO", &format!("telemetry description {path}: {}", pairs.join(" ")));
+}
+
+/// `PROTONCORD_PROBE_TELEMETRY`: whether the body Phoenix built for a
+/// telemetry request is the description's body, and what its lists hold.
+/// Logs addresses and two bytes, never contents, and skips the built
+/// request's first word (the HTTP client).
+fn observe_telemetry(out: usize, request: usize) {
+    let Some(path) = route(request) else { return };
+    if path.starts_with("/metrics") {
+        let mut built = std::collections::BTreeSet::new();
+        buffers_with(out, 0x100, b"\"metrics\":[", 3, &mut built);
+        let found: Vec<String> = built
+            .iter()
+            .map(|(at, length, after)| {
+                let head = memory::read(*at, 24).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+                format!("{at:x}/{length}:{after:?} head {head:?}")
+            })
+            .collect();
+        let mut chains = Vec::new();
+        find(out, 0x100, b"\"metrics\":[", "out", 4, &mut chains);
+        log("probe", "INFO", &format!("telemetry chains {path}: {}", chains.join(" | ")));
+        let emptied = !built.is_empty() && built.iter().all(|(_, _, after)| after.starts_with(']'));
+        log("probe", "INFO", &format!("telemetry request {path}: built buffers with metrics lists: {}; metrics body empty: {emptied}", found.join(" | ")));
+        return;
+    }
+    if !path.starts_with("/science") {
+        return;
+    }
+    let needle = b"\"events\":[";
+    let mut built = std::collections::BTreeSet::new();
+    buffers_with(out + 8, 0xF8, needle, 3, &mut built);
+    let mut described = std::collections::BTreeSet::new();
+    buffers_with(request, 0x240, needle, 2, &mut described);
+    // Heap buffers only: the needle itself is in this DLL's data.
+    let shared: Vec<String> =
+        built.intersection(&described).map(|(_, length, after)| format!("{length} bytes, lists start {after:?}")).collect();
+    let emptied = !shared.is_empty() && built.intersection(&described).all(|(_, _, after)| after.starts_with(']'));
+    log("probe", "INFO", &format!("telemetry request {path}: built from the described body: {}; body events empty: {emptied}", shared.join(", ")));
+    if shared.is_empty() {
+        let show = |set: &std::collections::BTreeSet<(usize, usize, String)>| {
+            set.iter().map(|(at, length, after)| format!("{at:x}/{length}:{after:?}")).collect::<Vec<_>>().join(" ")
+        };
+        log("probe", "INFO", &format!("telemetry buffers {path}: built [{}] described [{}]", show(&built), show(&described)));
     }
 }
 
