@@ -13,7 +13,7 @@
   "permissions": {
     "messages": ["read", "send", "rewrite", "display", "files"],
     "account": ["identity", "conversations"],
-    "environment": ["PROTONCORD_LIVE_CHANNEL", "PROTONCORD_LIVE_PROJECT_IMAGE", "PROTONCORD_LIVE_EDIT"]
+    "environment": ["PROTONCORD_LIVE_CHANNEL", "PROTONCORD_LIVE_PROJECT_IMAGE", "PROTONCORD_LIVE_EDIT", "PROTONCORD_LIVE_ATTACH", "PROTONCORD_LIVE_FORWARD"]
   },
   "description": "Test only: a live round trip of the messaging API in the @Protonn DM.",
   "authors": [

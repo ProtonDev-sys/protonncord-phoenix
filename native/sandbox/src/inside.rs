@@ -720,6 +720,10 @@ unsafe extern "C" fn messaging_set_file_sealer(_: *mut c_void, seal: Option<Seal
     register(host::MESSAGING_SET_FILE_SEALER, seal.map(|call| call as usize), user)
 }
 
+unsafe extern "C" fn messaging_set_forwarder(_: *mut c_void, forward: Option<ForwardFn>, user: *mut c_void) -> Status {
+    register(host::MESSAGING_SET_FORWARDER, forward.map(|call| call as usize), user)
+}
+
 unsafe extern "C" fn messaging_set_editor(
     _: *mut c_void,
     open: Option<EditFn>,
@@ -2177,6 +2181,7 @@ static TABLES: Tables = Tables {
         set_file_sealer: messaging_set_file_sealer,
         invalidate_projections: messaging_invalidate_projections,
         set_editor: messaging_set_editor,
+        set_forwarder: messaging_set_forwarder,
     },
     translation: TranslationApiV1 {
         struct_size: size_of::<TranslationApiV1>() as u32,
@@ -2816,6 +2821,26 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
                     PcStr::from_borrowed(message),
                     files.as_ptr(),
                     files.len(),
+                    &name_sink,
+                    &blob_sink,
+                )
+            };
+            reply.u8(done);
+            names.reply(reply);
+            blobs.reply(reply);
+        }
+        plugin::FORWARD => {
+            let (forward, user) = (call.u64()?, call.u64()?);
+            let (account, destination, source) = (call.u64()?, call.u64()?, call.str()?);
+            let (mut names, mut blobs) = (Written::default(), Written::default());
+            let (name_sink, blob_sink) = (names.text_sink(), blobs.bytes_sink());
+            // SAFETY: as for a task; everything lent lives for the call.
+            let done = unsafe {
+                transmute::<usize, ForwardFn>(forward as usize)(
+                    user as *mut c_void,
+                    account,
+                    destination,
+                    PcStr::from_borrowed(source),
                     &name_sink,
                     &blob_sink,
                 )

@@ -10,7 +10,7 @@ use crate::{
 };
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DecryptFn, ERROR, EditFn,
-    EncryptFn, INVALID_ARGUMENT, INVALID_STATE, OK, PcBytes, PcFileV1, PcStr, ProjectFn, SealFilesFn, Status, TIMEOUT,
+    EncryptFn, ForwardFn, INVALID_ARGUMENT, INVALID_STATE, OK, PcBytes, PcFileV1, PcStr, ProjectFn, SealFilesFn, Status, TIMEOUT,
     TextSinkV1, UNSUPPORTED,
 };
 use protonncord_pcem::upload;
@@ -881,6 +881,70 @@ pub(super) unsafe extern "C" fn set_file_sealer(
             })
         });
         match send::set_sealer(context.generation.id(), seal) {
+            Ok(()) => OK,
+            Err(error) => {
+                context.logger.line("messaging", "ERROR", &error);
+                UNSUPPORTED
+            }
+        }
+    })
+}
+
+struct Forwarder {
+    function: ForwardFn,
+    user: usize,
+}
+
+pub(super) unsafe extern "C" fn set_forwarder(
+    context: *mut c_void,
+    function: Option<ForwardFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let Ok((context, _guard)) = enter(context, &["messages:read", "messages:rewrite", "messages:files"]) else {
+            return DENIED;
+        };
+        let generation = context.generation.clone();
+        let Some(function) = function else {
+            send::clear_forwarder(generation.id());
+            return OK;
+        };
+        let forwarder = Forwarder {
+            function,
+            user: user as usize,
+        };
+        let forward: send::Forward = Box::new(move |account, destination, source| {
+            let _guard = generation.try_enter()?;
+            let (mut texts, mut blobs) = (Vec::<String>::new(), Vec::<Vec<u8>>::new());
+            let names = TextSinkV1 {
+                context: (&raw mut texts).cast(),
+                write: collect_text,
+            };
+            let bytes = BytesSinkV1 {
+                context: (&raw mut blobs).cast(),
+                write: collect_bytes,
+            };
+            // SAFETY: the plugin registered `function` with `user`; the
+            // message and sinks outlive the call.
+            let sealed = unsafe {
+                (forwarder.function)(
+                    forwarder.user as *mut c_void,
+                    account,
+                    destination,
+                    PcStr::from_borrowed(source),
+                    &names,
+                    &bytes,
+                )
+            };
+            let mut texts = texts.into_iter();
+            let envelope = texts.next()?;
+            let names: Vec<String> = texts.collect();
+            (sealed == 1 && names.len() == blobs.len()).then(|| send::Sealed {
+                envelope,
+                files: names.into_iter().zip(blobs).collect(),
+            })
+        });
+        match send::set_forwarder(context.generation.id(), forward) {
             Ok(()) => OK,
             Err(error) => {
                 context.logger.line("messaging", "ERROR", &error);

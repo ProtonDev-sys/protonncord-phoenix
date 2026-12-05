@@ -3337,7 +3337,7 @@ fn send_in_the_test_dm(phoenix: &Phoenix, captures: &Path) -> Result {
 
 /// Sends `text` and a stamp in the @Protonn DM, and returns the stamped
 /// text and what the window shows once it has been sent.
-fn send_a_line(phoenix: &Phoenix, captures: &Path, name: &str, text: &str) -> Result<(String, Vec<screen::Line>)> {
+pub(crate) fn send_a_line(phoenix: &Phoenix, captures: &Path, name: &str, text: &str) -> Result<(String, Vec<screen::Line>)> {
     let window = open_the_test_dm(phoenix, captures, name)?;
     send_another(window, captures, name, text)
 }
@@ -5307,7 +5307,7 @@ fn search_for_an_image(phoenix: &Phoenix, captures: &Path) -> Result {
 /// DM: Upload a File from the message box's + opens Windows' Open dialog,
 /// where its path is typed. Returns the line and what the window shows
 /// once it is sent.
-fn send_a_file(phoenix: &Phoenix, captures: &Path, name: &str, file: &str, contents: &[u8], text: &str) -> Result<(String, Vec<screen::Line>)> {
+pub(crate) fn send_a_file(phoenix: &Phoenix, captures: &Path, name: &str, file: &str, contents: &[u8], text: &str) -> Result<(String, Vec<screen::Line>)> {
     let path = captures.join(file);
     std::fs::write(&path, contents).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     let window = open_the_test_dm(phoenix, captures, name)?;
@@ -5374,6 +5374,90 @@ fn send_a_file(phoenix: &Phoenix, captures: &Path, name: &str, file: &str, conte
         thread::sleep(Duration::from_secs(1));
     }
     send_another(window, captures, name, text)
+}
+
+/// Forwards the lowest shown line holding `stamp` to the @Protonn DM
+/// itself, from its menu and Phoenix's forward dialog. The Phoenix it runs
+/// in must end itself on a message for any other conversation
+/// (`PROTONCORD_PROBE_CHANNEL`): the dialog lists them all.
+pub(crate) fn forward_a_shown_line(phoenix: &Phoenix, captures: &Path, name: &str, stamp: &str) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    pick_on_a_shown_line(window, captures, name, stamp, "Forward")?;
+    thread::sleep(Duration::from_secs(2));
+    // Only the dialog's own words and the test conversation's name are
+    // ever printed: it lists the account's other conversations.
+    let conversation = crate::live::CONVERSATION.to_lowercase();
+    let own = |line: &&screen::Line| {
+        let text = squeezed(&line.text);
+        ["forward", "send", "search", "optional", "select", "share", conversation.as_str()]
+            .iter()
+            .any(|word| text.contains(word))
+    };
+    let read = |lines: &[screen::Line]| -> Vec<String> {
+        lines.iter().filter(own).map(|line| format!("{:?}@{},{}", line.text, line.x, line.y)).collect()
+    };
+    // The dialog, from its title to its Send button: the title, the button
+    // and, between them and in the title's column, the conversation's row,
+    // which is below `under` (the search field holding the typed name).
+    type Dialog = (screen::Line, Option<screen::Line>, Option<screen::Line>);
+    let dialog = |lines: &[screen::Line], under: Option<i32>| -> Option<Dialog> {
+        let title = lines.iter().find(|line| squeezed(&line.text) == "forwardto")?.clone();
+        let send = lines.iter().filter(|line| line.y > title.y && squeezed(&line.text) == "send").max_by_key(|line| line.y);
+        let row = lines
+            .iter()
+            .filter(|line| crate::live::names_the_conversation(&line.text))
+            .filter(|line| line.y > under.unwrap_or(title.y) && send.is_none_or(|send| line.y < send.y))
+            .filter(|line| line.x > title.x - 20 && line.x < title.x + 200)
+            .min_by_key(|line| line.y);
+        Some((title, send.cloned(), row.cloned()))
+    };
+    let opened = screen::capture(window)?;
+    opened.save(&captures.join(format!("{name}-dialog.bmp")));
+    let mut listed = screen::read_text(&opened)?;
+    let Some((title, mut send, mut row)) = dialog(&listed, None) else {
+        screen::press_escape(window);
+        return Err(format!("the forward dialog did not open; the window reads {:?}", read(&listed)));
+    };
+    if row.is_none() {
+        // Not among the recent conversations it lists: found by name, in
+        // the dialog's own search field and not the conversation's.
+        let field = listed
+            .iter()
+            .find(|line| line.y > title.y && squeezed(&line.text) == "search")
+            .ok_or("the forward dialog has no search field")?;
+        let (x, y) = field.center();
+        let under = field.y + 20;
+        screen::click(window, x, y);
+        thread::sleep(Duration::from_secs(1));
+        screen::type_text(window, crate::live::CONVERSATION);
+        thread::sleep(Duration::from_secs(4));
+        let found = screen::capture(window)?;
+        found.save(&captures.join(format!("{name}-found.bmp")));
+        listed = screen::read_text(&found)?;
+        if let Some((_, found_send, found_row)) = dialog(&listed, Some(under)) {
+            (send, row) = (found_send, found_row);
+        }
+    }
+    let (Some(row), Some(send)) = (row, send) else {
+        screen::press_escape(window);
+        return Err(format!("the forward dialog does not list the test conversation; it reads {:?}", read(&listed)));
+    };
+    let (x, y) = row.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    screen::capture(window)?.save(&captures.join(format!("{name}-picked.bmp")));
+    let (x, y) = send.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(8));
+    let after = screen::capture(window)?;
+    after.save(&captures.join(format!("{name}-forwarded.bmp")));
+    // A dialog left open would take what is typed next.
+    if dialog(&screen::read_text(&after)?, None).is_some() {
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        return Err(format!("the forward dialog stayed open after Send; see {name}-forwarded.bmp"));
+    }
+    Ok(())
 }
 
 /// Sends a line, whose menu must not have the items, then a text file

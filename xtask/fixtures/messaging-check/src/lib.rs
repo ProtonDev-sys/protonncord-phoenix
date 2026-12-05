@@ -230,6 +230,216 @@ fn edit(host: Host, mode: &str) -> Result<()> {
     Err("the message was never edited".into())
 }
 
+/// A short checksum of a file, for the harness to compare with its own.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// A text and files sealed as one message of the test DM: the envelope, and
+/// each encrypted file under its bundle name.
+fn seal_bundle(
+    identity: &pcem::Identity,
+    counter: u64,
+    local: &str,
+    channel: &str,
+    text: &str,
+    files: &[attachment::File],
+) -> Option<protoncord_phoenix_api::SealedFiles> {
+    let (descriptor, blobs) = attachment::seal(channel, local, text, files).ok()?;
+    let bundle = attachment::parse(&descriptor).ok()?.bundle?;
+    let envelope = pcem::encrypt(identity, local, channel, &[], &descriptor, &[], pcem::now(), counter).ok()?;
+    Some(protoncord_phoenix_api::SealedFiles {
+        envelope,
+        files: blobs.into_iter().enumerate().map(|(index, blob)| (bundle.filename(index), blob)).collect(),
+    })
+}
+
+/// For `cargo xtask live-attach` and `live-forward`: protects the test DM
+/// with a throwaway key, so what the harness types, attaches and forwards
+/// there in Phoenix's own windows must leave sealed, and reads back every
+/// message the account posts from then on. One that is not an envelope, or
+/// has a file that is not part of its sealed bundle, fails the check.
+fn attach(host: Host) -> Result<()> {
+    use protoncord_phoenix_api::SealedFiles;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let messaging = host.messaging().map_err(|s| format!("messaging interface: {s}"))?;
+    let log = |text: &str| host.log(LogLevel::INFO, text);
+    let (account, _) = confirm(host)?;
+    let (local, channel) = (account.to_string(), CHANNEL.to_string());
+    messaging
+        .set_protected(account, *CHANNEL, true)
+        .map_err(|s| format!("set_protected: status {s}"))?;
+
+    let identity = Arc::new(pcem::Identity::generate(pcem::now()).map_err(|_| "identity")?);
+    let counter = Arc::new(AtomicU64::new(1));
+    let (sending, sent) = (identity.clone(), counter.clone());
+    messaging
+        .set_encryptor(move |account, channel, text| {
+            if channel != *CHANNEL {
+                return None;
+            }
+            let next = sent.fetch_add(1, Ordering::Relaxed);
+            let envelope =
+                pcem::encrypt(&sending, &account.to_string(), &channel.to_string(), &[], text, &[], pcem::now(), next)
+                    .ok()?;
+            // Shown as its text, so the harness can find the message.
+            let _ = messaging.reveal(&envelope, text);
+            Some(envelope)
+        })
+        .map_err(|s| format!("set_encryptor: status {s}"))?;
+    let (sealing, sealed) = (identity.clone(), counter.clone());
+    messaging
+        .set_file_sealer(move |account, channel, text, files| {
+            if channel != *CHANNEL {
+                return None;
+            }
+            let (local, id) = (account.to_string(), channel.to_string());
+            let files: Vec<_> = files
+                .iter()
+                .map(|file| attachment::File {
+                    name: file.name,
+                    mime: if file.mime.is_empty() { "application/octet-stream" } else { file.mime },
+                    data: file.data,
+                    spoiler: file.spoiler,
+                })
+                .collect();
+            let sealed = seal_bundle(&sealing, sealed.fetch_add(1, Ordering::Relaxed), &local, &id, text, &files)?;
+            let _ = messaging.reveal(&sealed.envelope, text);
+            Some(sealed)
+        })
+        .map_err(|s| format!("set_file_sealer: status {s}"))?;
+    let own = identity.public(&local).map_err(|_| "public identity")?;
+    // A forward of one of this run's own messages, which its key opens,
+    // becomes a copy the way Secure Messaging writes one.
+    let (forwarding, forwarded, opener) = (identity.clone(), counter.clone(), own.clone());
+    messaging
+        .set_forwarder(move |account, destination, source| {
+            if destination != *CHANNEL {
+                return None;
+            }
+            let (local, id) = (account.to_string(), destination.to_string());
+            let message: Value = serde_json::from_str(source).ok()?;
+            let (from, author) = (message["channel_id"].as_str()?, message["author"]["id"].as_str()?);
+            let plain = pcem::Envelope::parse(message["content"].as_str()?, from, author)
+                .and_then(|envelope| envelope.decrypt(&forwarding, &local, &opener))
+                .ok()?;
+            let opened = attachment::parse(&plain).ok()?;
+            let files = match &opened.bundle {
+                None => Vec::new(),
+                Some(bundle) => {
+                    let mut blobs = Vec::new();
+                    for (index, row) in message["attachments"].as_array()?.iter().enumerate() {
+                        if row["filename"].as_str() != Some(bundle.filename(index).as_str()) {
+                            return None;
+                        }
+                        let file: u64 = row["id"].as_str()?.parse().ok()?;
+                        blobs.push(
+                            messaging.download_attachment(from.parse().ok()?, file, row["url"].as_str()?, 8 << 20).ok()?,
+                        );
+                    }
+                    bundle.open(from, author, &blobs).ok()?
+                }
+            };
+            let label = message["author"]["username"].as_str().unwrap_or("Unknown sender");
+            let copy = pcem::forward::compose(label, None, &opened.text, &[], &|_, _| None);
+            let next = forwarded.fetch_add(1, Ordering::Relaxed);
+            let sealed = if files.is_empty() {
+                let envelope = pcem::encrypt(&forwarding, &local, &id, &[], &copy, &[], pcem::now(), next).ok()?;
+                SealedFiles { envelope, files: Vec::new() }
+            } else {
+                let files: Vec<_> = files
+                    .iter()
+                    .map(|file| attachment::File {
+                        name: &file.name,
+                        mime: &file.mime,
+                        data: &file.data,
+                        spoiler: file.spoiler,
+                    })
+                    .collect();
+                seal_bundle(&forwarding, next, &local, &id, &copy, &files)?
+            };
+            let _ = messaging.reveal(&sealed.envelope, &copy);
+            Some(sealed)
+        })
+        .map_err(|s| format!("set_forwarder: status {s}"))?;
+
+    let history = |after: u64| -> Result<Vec<Value>> {
+        serde_json::from_str(&messaging.fetch(*CHANNEL, after).map_err(|s| format!("fetch: status {s}"))?)
+            .map_err(|_| "fetch: not a JSON array".to_owned())
+    };
+    let id_of = |row: &Value| row["id"].as_str().and_then(|id| id.parse::<u64>().ok());
+    let mut seen = history(0)?.iter().filter_map(id_of).max().unwrap_or(0);
+    // A forwarded copy is logged by the first line of what it copies.
+    let said = |text: &str| match pcem::forward::parse(text) {
+        Some(copy) => format!("forwarded copy {}", copy.content.lines().next().unwrap_or_default()),
+        None => text.to_owned(),
+    };
+    log("attach: ready");
+
+    // The harness ends this Phoenix when it has seen what it waits for.
+    let deadline = Instant::now() + Duration::from_secs(900);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(2));
+        let mut rows = history(seen)?;
+        rows.sort_by_key(|row| id_of(row));
+        for row in rows {
+            let Some(id) = id_of(&row).filter(|id| *id > seen) else { continue };
+            seen = id;
+            if row["author"]["id"].as_str() != Some(&local) {
+                continue;
+            }
+            let content = row["content"].as_str().unwrap_or_default();
+            let files = row["attachments"].as_array().cloned().unwrap_or_default();
+            let forwarded = row["message_snapshots"].as_array().is_some_and(|snapshots| !snapshots.is_empty());
+            // Anything but an envelope here is a leak.
+            let plain = pcem::Envelope::parse(content, &channel, &local)
+                .and_then(|envelope| envelope.decrypt(&identity, &local, &own))
+                .map_err(|_| {
+                    format!(
+                        "a message reached Discord unsealed: {} bytes of text, {} attachment(s), forwarded: {forwarded}",
+                        content.len(),
+                        files.len()
+                    )
+                })?;
+            if forwarded {
+                return Err("a sealed message carries a forwarded copy".into());
+            }
+            let opened = attachment::parse(&plain).map_err(|_| "a sealed message's body is unreadable")?;
+            if files.is_empty() {
+                if opened.bundle.is_some() {
+                    return Err("a sealed bundle arrived without its files".into());
+                }
+                log(&format!("attach: text envelope {}", said(&opened.text)));
+                continue;
+            }
+            let bundle = opened.bundle.ok_or("a sealed text arrived with files it does not name")?;
+            let mut blobs = Vec::new();
+            for (index, file) in files.iter().enumerate() {
+                if file["filename"].as_str() != Some(bundle.filename(index).as_str()) {
+                    return Err("a file of a sealed message is not part of its bundle".into());
+                }
+                let file_id: u64 = file["id"].as_str().and_then(|id| id.parse().ok()).ok_or("attachment ID")?;
+                let url = file["url"].as_str().ok_or("attachment URL")?;
+                blobs.push(
+                    messaging
+                        .download_attachment(*CHANNEL, file_id, url, 8 << 20)
+                        .map_err(|s| format!("download_attachment: status {s}"))?,
+                );
+            }
+            let files = bundle.open(&channel, &local, &blobs).map_err(|_| "open downloaded files")?;
+            let listed: Vec<String> = files
+                .iter()
+                .map(|file| format!("{}:{}:{}:{:016x}", file.name, file.mime, file.data.len(), checksum(&file.data)))
+                .collect();
+            log(&format!("attach: sealed {} | {}", said(&opened.text), listed.join(" ")));
+        }
+    }
+    Ok(())
+}
+
 fn run(host: Host) -> Result<()> {
     let messaging = host.messaging().map_err(|s| format!("messaging interface: {s}"))?;
     let log = |text: &str| host.log(LogLevel::INFO, text);
@@ -368,6 +578,16 @@ impl Plugin for Check {
                 )
             })?;
             host.log(LogLevel::INFO, "image projector registered");
+            return Ok(());
+        }
+        if std::env::var_os("PROTONCORD_LIVE_ATTACH").is_some() {
+            self.host
+                .tasks()?
+                .spawn(move || match attach(host) {
+                    Ok(()) => host.log(LogLevel::INFO, "PASS"),
+                    Err(step) => host.log(LogLevel::ERROR, &format!("FAIL: {step}")),
+                })?
+                .detach();
             return Ok(());
         }
         if let Ok(mode) = std::env::var("PROTONCORD_LIVE_EDIT") {

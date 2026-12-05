@@ -51,6 +51,12 @@ Usage: cargo xtask <command>
                        that the media viewer opens; sends nothing
   live-edit            Edit an encrypted message in the @Protonn test DM with
                        Phoenix's own editor and check what was saved
+  live-attach          Send a line, a text file and an image in the protected
+                       @Protonn test DM from Phoenix's composer and check each
+                       arrived sealed
+  live-forward         Forward a message and a message with a file into the
+                       protected @Protonn test DM and check each arrived as an
+                       encrypted copy
   live-menu            Open Secure Messaging's menu from the lock in the @Protonn
                        test DM: a dialog over the dimmed window that keeps the
                        mouse from what is under it, and scrolls; sends nothing
@@ -75,7 +81,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-menu" | "live-translate" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -104,6 +110,8 @@ fn main() -> ExitCode {
         ["live-messaging"] => live::run(),
         ["live-image"] => live::image(),
         ["live-edit"] => live::edit(),
+        ["live-attach"] => live::attach(),
+        ["live-forward"] => live::forward(),
         ["live-menu"] => live::menu(),
         ["live-translate"] => live::translate(),
         ["e2e"] => e2e::run(),

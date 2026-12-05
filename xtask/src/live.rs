@@ -402,6 +402,164 @@ pub fn edit() -> Result {
     Ok(())
 }
 
+/// The fixture's checksum of a file.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// An uncompressed PNG of one colour.
+fn solid_png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        !crc
+    }
+    fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        let sum = crc(&png[start..]);
+        png.extend_from_slice(&sum.to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for _ in 0..height {
+        raw.push(0);
+        for _ in 0..width {
+            raw.extend_from_slice(&color);
+        }
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(0xFFFF).peekable();
+    while let Some(block) = blocks.next() {
+        zlib.push(u8::from(blocks.peek().is_none()));
+        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &header);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// `live-attach`: the fixture protects the @Protonn test DM with a
+/// throwaway key; this sends a line, then a text file and an image with a
+/// line each, from Phoenix's own message box, as a user does. The fixture
+/// reads each message back from Discord: it must be an envelope, and its
+/// files the sealed bundle of the file that was attached.
+pub fn attach() -> Result {
+    sealed_sends("live-attach", attach_steps)
+}
+
+/// `cargo xtask live-forward`: forwards a message and a message with a file
+/// into the protected test DM from Phoenix's forward dialog, and has the
+/// test plugin read back what arrived: a new envelope holding a copy, with
+/// its file sealed again, and no forward of Discord's.
+pub fn forward() -> Result {
+    sealed_sends("live-forward", forward_steps)
+}
+
+/// Starts a Phoenix whose test plugin protects the test DM and reads back
+/// what the account posts there, and runs `steps` in it. That Phoenix ends
+/// itself before a message for any other conversation can leave.
+fn sealed_sends(name: &str, steps: fn(&Phoenix, &Path) -> Result) -> Result {
+    let channel = channel()?;
+    files::build()?;
+    let home = files::test_home(name)?;
+    let plugin = install::install_plugin(
+        &files::root().join("xtask").join("fixtures").join("messaging-check"),
+        &home.join("plugins"),
+    )?;
+    set_enabled(&plugin, true)?;
+    let environment = [
+        ("PROTONCORD_LIVE_CHANNEL", channel.as_str()),
+        ("PROTONCORD_LIVE_ATTACH", "1"),
+        ("PROTONCORD_PROBE_TRACE", "1"),
+        ("PROTONCORD_PROBE_CHANNEL", channel.as_str()),
+    ];
+    let phoenix = Phoenix::launch(&home, &environment)?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    wait_for_step(&phoenix, "attach: ready", Duration::from_secs(180))?;
+    let captures = home.join("captures");
+    std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let result = steps(&phoenix, &captures);
+    // The trace names the conversation in each route; it is not printed.
+    let shown = if std::env::var_os("PROTONCORD_PROBE_TRACE").is_some() { "[trace]" } else { "[probe]" };
+    for line in phoenix.log().lines().filter(|line| ["[send]", "[drafts]", "[probe]", shown, "FAIL"].iter().any(|tag| line.contains(tag))) {
+        println!("  {}", line.replace(&channel, "<the test DM>"));
+    }
+    println!("Screenshots: {}", captures.display());
+    result
+}
+
+fn attach_steps(phoenix: &Phoenix, captures: &Path) -> Result {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let (line, _) = crate::catalogue::send_a_line(phoenix, captures, "attach-text", "attach text check")?;
+    wait_for_step(phoenix, &format!("attach: text envelope {line}"), Duration::from_secs(60))?;
+    println!("A typed line left as an envelope: {line}");
+
+    let text = format!("ProtonnCord attach check {stamp}\n").repeat(40).into_bytes();
+    let name = format!("attach-{stamp}.txt");
+    let (line, _) = crate::catalogue::send_a_file(phoenix, captures, "attach-file", &name, &text, "attach file check")?;
+    let files = wait_for_step(phoenix, &format!("attach: sealed {line} | "), Duration::from_secs(90))?;
+    let expected = format!("{name}:text/plain:{}:{:016x}", text.len(), checksum(&text));
+    if !files.starts_with(&format!("{name}:")) || !files.ends_with(&format!(":{}:{:016x}", text.len(), checksum(&text))) {
+        return Err(format!("the sealed file is {files}, not {expected}"));
+    }
+    println!("A text file and its line left sealed: {files}");
+
+    // Phoenix may convert an image before it uploads it.
+    let image = solid_png(320, 200, [255, 0, 255]);
+    let name = format!("attach-{stamp}.png");
+    let (line, _) = crate::catalogue::send_a_file(phoenix, captures, "attach-image", &name, &image, "attach image check")?;
+    let files = wait_for_step(phoenix, &format!("attach: sealed {line} | "), Duration::from_secs(90))?;
+    if !files.starts_with(&format!("{name}:image/")) {
+        return Err(format!("the sealed image is {files}, not {name} as an image"));
+    }
+    println!("An image and its line left sealed: {files}");
+    Ok(())
+}
+
+fn forward_steps(phoenix: &Phoenix, captures: &Path) -> Result {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let (line, _) = crate::catalogue::send_a_line(phoenix, captures, "forward-text", "forward text check")?;
+    wait_for_step(phoenix, &format!("attach: text envelope {line}"), Duration::from_secs(60))?;
+    crate::catalogue::forward_a_shown_line(phoenix, captures, "forward-text", &line)?;
+    wait_for_step(phoenix, &format!("attach: text envelope forwarded copy {line}"), Duration::from_secs(90))?;
+    println!("A forwarded line arrived as an encrypted copy: {line}");
+
+    let text = format!("ProtonnCord forward check {stamp}\n").repeat(40).into_bytes();
+    let name = format!("forward-{stamp}.txt");
+    let (line, _) = crate::catalogue::send_a_file(phoenix, captures, "forward-file", &name, &text, "forward file check")?;
+    wait_for_step(phoenix, &format!("attach: sealed {line} | "), Duration::from_secs(90))?;
+    crate::catalogue::forward_a_shown_line(phoenix, captures, "forward-file", &line)?;
+    let files = wait_for_step(phoenix, &format!("attach: sealed forwarded copy {line} | "), Duration::from_secs(120))?;
+    let expected = format!("{name}:text/plain:{}:{:016x}", text.len(), checksum(&text));
+    if files != expected {
+        return Err(format!("the forwarded file is {files}, not {expected}"));
+    }
+    println!("A forwarded message's file arrived sealed again: {files}");
+    Ok(())
+}
+
 /// Whether process `pid` is still running.
 fn alive(pid: u32) -> bool {
     use windows::Win32::{

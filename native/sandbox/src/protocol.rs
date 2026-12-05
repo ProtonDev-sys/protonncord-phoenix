@@ -21,6 +21,8 @@ pub mod plugin {
     /// same three numbers and a text, and write a text.
     pub const REWRITE: u16 = 15;
     pub const SEAL_FILES: u16 = 16;
+    /// Making the sealed copy of a forwarded message.
+    pub const FORWARD: u16 = 19;
     pub const TRANSLATE: u16 = 17;
     /// Whether the thread that is waiting on a dialog still wants it.
     pub const ACTIVE: u16 = 18;
@@ -90,6 +92,7 @@ pub mod host {
     pub const MESSAGING_SET_FILE_SEALER: u16 = 84;
     pub const MESSAGING_INVALIDATE_PROJECTIONS: u16 = 85;
     pub const MESSAGING_SET_EDITOR: u16 = 86;
+    pub const MESSAGING_SET_FORWARDER: u16 = 87;
 
     pub const TRANSLATION_SET_HANDLER: u16 = 90;
     pub const TRANSLATION_ACTIVE: u16 = 91;
