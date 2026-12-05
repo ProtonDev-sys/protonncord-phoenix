@@ -230,9 +230,9 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned: Phoenix's role editor is not mapped yet, and a check needs a server where the test account manages roles |
 | PermissionFreeWill | Change permissions that lock you out, without the warning | planned: a check would change a server's permissions, which tests may not do |
 | BetterRoleContext | Copy a role's colour, icon or ID from its menu | planned: waits for a role menu in `protoncord.menus` |
-| ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned: waits for roles in profile popouts (Users and profiles) and for the member list's rows |
+| ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned: `protoncord.profiles` can add lines to a profile but not catch a click on Phoenix's role pills, and the member list's rows are not mapped yet |
 | InRole | See who has a role from its menu | planned: waits for a role menu in `protoncord.menus` |
-| AlwaysExpandRoles | Show all of someone's roles in their profile | planned: waits for profile popouts (Users and profiles) |
+| AlwaysExpandRoles | Show all of someone's roles in their profile | planned: `protoncord.profiles` can add lines to a profile but not change Phoenix's own role list, and no collapsed role list was found in Phoenix yet |
 | NoRoleHeaders | Member list without role headings | planned: needs Phoenix's member list (`state-core\member_list.rs`), which groups rows by role, found on both builds |
 | ServerInfo | A server's details from its menu | done: **Server Info** on a server's menu shows its ID, age, owner, members, roles, boosts, verification and invite link, with **Copy** |
 | MemberCount | Show member count on the server tooltip | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and member counts, which no interface gives plugins yet |
