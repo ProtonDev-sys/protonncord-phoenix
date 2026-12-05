@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.notification-volume",
+  "name": "NotificationVolume",
+  "version": "0.1.0",
+  "library": "protonncord_notification_volume_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["notifications"], "desktop": ["dialogs"] },
+  "description": "Notification sounds play quieter.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Notifications"],
+  "settings": {
+    "title": "NotificationVolume",
+    "description": "Notification sounds play quieter.",
+    "items": [
+      {"kind": "section", "title": "Volume"}
+    ]
+  }
+}

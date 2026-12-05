@@ -1063,6 +1063,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-ignore-calls-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-image-link-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1205,6 +1214,13 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "regex",
+]
+
+[[package]]
+name = "protonncord-notification-volume-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
 ]
 
 [[package]]

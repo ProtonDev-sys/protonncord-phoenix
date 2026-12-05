@@ -208,12 +208,12 @@ Needs: `events`, which has notifications
 | OnePingPerDM | Select the type of DM for the plugin to affect | done |
 | SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | done |
 | NotificationTitle | Makes desktop notifications more informative | planned: the hook Phoenix asks only decides whether a message notifies; where it builds the notification's title and text is not found yet |
-| NotificationVolume | Notification volume | planned: needs the place where Phoenix plays its sounds, not found yet; the hook Phoenix asks only decides whether one plays |
+| NotificationVolume | Plays notification sounds, and their previews in settings, at a volume you set | done |
 | ToastNotifications | Show notifications as toasts inside the client | planned: needs a place to draw toasts over the client, which plugins do not have |
 | ReadAllNotificationsButton | Read all server notifications with a single button click! | planned: needs a button in the server list and a way to mark servers read, which plugins do not have |
 | Ghosted | Count the DMs you have left unanswered | done |
 | VoiceJoinMessages | Notify when friends join or leave voice | done |
-| IgnoreCalls | User IDs for direct messages, or DM/group channel IDs, whose calls should be permanently ignored (comma-separated) | planned: needs Phoenix's ringing for incoming calls, not found yet; `CALL_CREATE` only says a call started |
+| IgnoreCalls | Calls from the people, DMs and group chats you list do not ring | done |
 | MessagePeek | Hide message previews and timestamps for muted DMs and group chats | planned: needs the DM list's previews, which plugins cannot change |
 | IRememberYou | Keeps a local record of everyone you've talked to | done |
 
