@@ -33,6 +33,7 @@ mod session;
 mod settings;
 mod sites;
 mod spotify;
+mod spotify_sync;
 mod startup;
 mod test_input;
 mod theme;

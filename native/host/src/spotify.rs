@@ -254,6 +254,11 @@ fn enabled(flag: u32) -> bool {
     FLAGS.load(Ordering::Acquire) & flag != 0
 }
 
+/// Whether a plugin has the linked account treated as Premium.
+pub(crate) fn premium_enabled() -> bool {
+    enabled(SPOTIFY_PREMIUM)
+}
+
 unsafe extern "C" fn auto_pause_detour(this: *mut c_void) {
     if enabled(SPOTIFY_NO_AUTO_PAUSE) {
         return;
