@@ -174,6 +174,10 @@ struct Builders {
     deferred: Option<DeferredAny>,
     hitbox_behavior: Option<usize>,
     scroll: Option<(usize, usize)>,
+    /// Mana `Button`'s `full_width` byte, for text fields.
+    full_width: Option<usize>,
+    /// Mana `Button`'s size byte, for small buttons.
+    size: Option<usize>,
 }
 
 // SAFETY: immutable after install; only function pointers and offsets.
@@ -220,6 +224,16 @@ pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
     };
     let deferred = overlay.deferred.inspect_err(|error| missing("covering the window", error)).ok();
     let hitbox_behavior = overlay.hitbox_behavior.inspect_err(|error| missing("taking the mouse", error)).ok();
+    let full_width = overlay
+        .full_width
+        .inspect_err(|error| crate::log("settings", "WARN", &format!("text fields are drawn narrow: {error}")))
+        .ok()
+        .filter(|&offset| fits(offset, 1, found.button_size));
+    let size = overlay
+        .button_size
+        .inspect_err(|error| crate::log("settings", "WARN", &format!("small buttons are drawn at the usual size: {error}")))
+        .ok()
+        .filter(|&offset| fits(offset, 1, found.button_size));
     let scroll = match (overlay.element_id, found.overflow) {
         (Ok(element_id), Some(overflow)) if fits(overflow, 2, MAX_STYLE_SIZE) => Some((element_id, overflow)),
         (Err(error), _) => {
@@ -238,6 +252,8 @@ pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
             deferred: deferred.map(|address| function::<usize, DeferredAny>(address)),
             hitbox_behavior,
             scroll,
+            full_width,
+            size,
             div_new: function::<usize, DivNew>(found.div_new),
             flex: function::<usize, DivMap>(found.flex),
             flex_col: function::<usize, DivMap>(found.flex_col),
@@ -771,6 +787,24 @@ enum Action {
         account: u64,
         item: String,
     },
+    /// A text field, clicked: it takes the keyboard. A plugin's input row
+    /// is sent to the plugin when it is left.
+    Focus {
+        key: &'static str,
+        input: bool,
+    },
+    /// An option of a plugin's choice row: sent to the plugin as its index.
+    PluginChoice {
+        plugin: &'static str,
+        channel: u64,
+        item: String,
+        index: u8,
+    },
+    /// One of All, On and Off above the plugins.
+    ShowPlugins(Shown),
+    /// A tag above the plugins: only those with it are listed, until it is
+    /// clicked again.
+    Tag(&'static str),
     /// A row on a plugin's settings page or composer menu: sent to the plugin.
     PluginItem {
         plugin: &'static str,
@@ -935,8 +969,23 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             }
         }
         Some(Action::Show(page)) => {
+            super::field::blur();
             sidebar::open(page);
             return;
+        }
+        Some(Action::Focus { key, input }) => {
+            super::field::focus(key, input.then_some(super::commit_input as super::field::Commit));
+            return;
+        }
+        Some(Action::PluginChoice { plugin, channel, item, index }) => {
+            if !super::dispatch(plugin, &item, channel, index) {
+                set_action_error(Some("The plugin is not responding to its settings.".into()));
+            }
+        }
+        Some(Action::ShowPlugins(shown)) => FILTER.lock().unwrap_or_else(PoisonError::into_inner).shown = shown,
+        Some(Action::Tag(tag)) => {
+            let mut filter = FILTER.lock().unwrap_or_else(PoisonError::into_inner);
+            filter.tag = (filter.tag != Some(tag)).then_some(tag);
         }
         Some(Action::DefaultTheme) => {
             // Switching the default off has nothing to fall back to: the
@@ -1077,6 +1126,7 @@ mod tests {
             version: None,
             description: "Translates messages.".into(),
             authors: vec![],
+            tags: vec![],
             state: "needs approval",
             error: None,
             permissions: vec![asks_for("messages:read_selected", "Read picked messages"), asks_for("net", "Internet")],
@@ -1144,6 +1194,7 @@ mod tests {
             version: None,
             description: String::new(),
             authors: vec![],
+            tags: vec![],
             state,
             error: None,
             permissions: vec![],
@@ -1305,6 +1356,100 @@ impl Builders {
         button.write(self.found.on_click, self.handler(action));
         button.write(self.found.on_click + 8, &raw const HANDLER_VTABLE);
         button
+    }
+
+    /// A text field, `key` in [`super::field`]: a full-width button, so
+    /// all of it takes the click that focuses it, with the text over it.
+    /// The text shows `placeholder` while there is none, and dots for a
+    /// `secret`.
+    fn field(&self, key: &'static str, placeholder: &str, secret: bool, input: bool) -> Div {
+        // Taffy's JustifyContent::FlexStart and AlignItems::Center.
+        const START: u8 = 2;
+        const CENTER: u8 = 4;
+        const POSITION_ABSOLUTE: u8 = 1;
+        /// The characters shown of a long text: its end, where it is typed.
+        const SHOWN: usize = 64;
+        let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
+        let focused = super::field::is_focused(key);
+        let text = super::field::text(key);
+        let holder = self.column(0.0);
+        self.set_edges(&holder, self.found.corner_radii, 8.0);
+        self.outline(&holder, 1.0, if focused { tone::chosen() } else { hsla(0.0, 0.0, 0.5, 0.0) });
+        let mut button = self.button(&format!("protonncord-field-{key}"), " ", Action::Focus { key, input });
+        if let Some(offset) = self.full_width {
+            button.write(offset, 1u8);
+        }
+        let holder = self.child_button(holder, button);
+        // Over the button and as big as it; it has no hitbox, so the
+        // button under it takes the mouse.
+        let layer = self.row(0.0);
+        self.set_style(&layer, self.found.position, POSITION_ABSOLUTE);
+        // Top, right, bottom, left.
+        self.set_style(&layer, self.found.inset, [px(0.0), px(14.0), px(0.0), px(14.0)]);
+        self.set_style(&layer, self.found.justify_content, START);
+        self.align(&layer, CENTER);
+        let count = text.chars().count();
+        let shown = match (secret, count) {
+            (_, 0) => None,
+            (true, count) => Some("•".repeat(count.min(32))),
+            (false, count) if count > SHOWN => Some(format!("…{}", text.chars().skip(count - SHOWN + 1).collect::<String>())),
+            (false, _) => Some(text),
+        };
+        let layer = match shown {
+            Some(shown) => self.child(layer, self.words(&shown, "")),
+            None => self.child(layer, self.small(placeholder)),
+        };
+        let layer = if focused { self.child(layer, self.bar(2.0, 18.0, hsla(0.0, 0.0, 0.95, 1.0))) } else { layer };
+        self.child(holder, layer)
+    }
+
+    /// One line of Phoenix's small, faint text by itself, as tall as it.
+    fn small(&self, text: &str) -> Div {
+        // Taffy's JustifyContent::FlexEnd: the text block's empty title
+        // line hangs out above, as in `tag`.
+        const END: u8 = 3;
+        let holder = self.column(0.0);
+        self.set_style(&holder, self.found.justify_content, END);
+        self.size(&holder, None, Some(20.0));
+        self.child(holder, self.text("", text))
+    }
+
+    /// A small button that is one of a set, such as a filter: in the
+    /// accent when it is the one chosen.
+    fn chip(&self, id: &str, label: &str, chosen: bool, action: Action) -> Div {
+        // Mana's ButtonSize::Small.
+        const SMALL: u8 = 1;
+        let mut button = if chosen { self.primary(id, label, action) } else { self.button(id, label, action) };
+        if let Some(offset) = self.size {
+            button.write(offset, SMALL);
+        }
+        self.child_button(self.map(self.flex, self.div()), button)
+    }
+
+    /// `chips`, each with its label, on as many lines as it takes to fit
+    /// `width` pixels.
+    fn chip_lines(&self, chips: Vec<(String, Div)>, width: f32) -> Div {
+        // A small button's letters, its padding and its least width; at
+        // the usual size where small buttons are not to be had.
+        let (letter, padding, least) = if self.size.is_some() { (7.0, 24.0, 60.0) } else { (8.0, 32.0, 100.0) };
+        const GAP: f32 = 8.0;
+        let mut lines: Vec<(f32, Div)> = Vec::new();
+        for (label, chip) in chips {
+            let wide = (label.chars().count() as f32 * letter + padding).max(least);
+            match lines.last_mut() {
+                Some((used, line)) if *used + GAP + wide <= width => {
+                    *used += GAP + wide;
+                    let taken = std::mem::replace(line, Div::new());
+                    *line = self.child(taken, chip);
+                }
+                _ => {
+                    let line = self.map(self.flex, self.div());
+                    self.gap(&line, GAP);
+                    lines.push((wide, self.child(line, chip)));
+                }
+            }
+        }
+        lines.into_iter().fold(self.column(GAP), |column, (_, line)| self.child(column, line))
     }
 
     /// A few words in a faint rounded box: one thing among several.
@@ -1476,34 +1621,31 @@ fn plugin_problem(plugin: &PluginReport) -> Option<(&'static str, String, [u32; 
 /// The width a card's rows have for tags under their text.
 const TAGS_WIDTH: f32 = 600.0;
 
-/// A plugin in the grid: its name and a line about it beside its switch,
-/// and under them the way to its page. One that is waiting or stopped says
-/// so in a word.
-fn plugin_card(ui: &Builders, plugin: &PluginReport) -> Div {
-    // Taffy's AlignItems::FlexStart: the switch stays level with the name
-    // however long the line under it runs.
-    const START: u8 = 2;
+/// A plugin in the list: its name and a line about it, then a word if it
+/// is waiting or stopped, the way to its page and its switch.
+fn plugin_row(ui: &Builders, plugin: &PluginReport) -> Div {
     let title = plugin_name(plugin);
-    let card = ui.card();
     let Some(_) = &plugin.name else {
         let error = plugin.error.as_deref().unwrap_or("unknown error");
-        ui.outline(&card, 1.0, tone::problem());
-        return ui.child(card, ui.text(&title, &format!("plugin.json: {error}")));
+        let text = ui.words(&title, &format!("plugin.json: {error}"));
+        ui.fill(&text);
+        return ui.child(ui.child(ui.row(12.0), text), ui.tag("Broken", soft(tone::problem())));
     };
-    let flag = plugin_flag(plugin);
-    if let Some((_, colour)) = flag {
-        ui.outline(&card, 1.0, colour);
-    }
-    let text = ui.text(&title, &plugin_line(plugin));
+    let text = ui.words(&title, &plugin_line(plugin));
     ui.fill(&text);
-    let top = ui.row(12.0);
-    ui.align(&top, START);
-    // Cards in a row are one height: the room that leaves is above the
-    // button, not under it.
-    ui.grow(&top);
-    let top = ui.child(top, text);
-    let top = ui.child(
-        top,
+    let row = ui.child(ui.row(12.0), text);
+    let row = match plugin_flag(plugin) {
+        Some((label, colour)) => ui.child(row, ui.tag(label, soft(colour))),
+        None => row,
+    };
+    let button = ui.button(
+        &format!("protonncord-plugin-settings-{}", plugin.id),
+        "Settings",
+        Action::Show(Page::Extension(intern(&plugin.id))),
+    );
+    let row = ui.child_button(row, button);
+    ui.child(
+        row,
         ui.toggle(
             &format!("protonncord-plugin-{}", plugin.id),
             plugin.enabled,
@@ -1511,18 +1653,7 @@ fn plugin_card(ui: &Builders, plugin: &PluginReport) -> Div {
                 id: plugin.id.clone(),
             },
         ),
-    );
-    let button = ui.button(
-        &format!("protonncord-plugin-settings-{}", plugin.id),
-        "Settings",
-        Action::Show(Page::Extension(intern(&plugin.id))),
-    );
-    let bottom = ui.child(ui.row(8.0), ui.child_button(ui.map(ui.flex, ui.div()), button));
-    let bottom = match flag {
-        Some((label, colour)) => ui.child(bottom, ui.tag(label, soft(colour))),
-        None => bottom,
-    };
-    ui.child(ui.child(card, top), bottom)
+    )
 }
 
 /// `colour` as a background for words.
@@ -1573,32 +1704,138 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
             *checked,
             action(id),
         ),
+        // With nobody to send them to, an input and a choice say what they
+        // hold.
+        PageItem::Input { title, subtitle, value, secret, .. } if !running => {
+            ui.words(title, if value.is_empty() || *secret { subtitle } else { value })
+        }
+        PageItem::Choice { title, options, chosen, .. } if !running => {
+            ui.words(title, options.get(*chosen).map_or("", String::as_str))
+        }
+        PageItem::Input { id, title, subtitle, secret, .. } => {
+            let key = intern(&super::input_key(plugin, channel, id));
+            let field = ui.field(key, if *secret { "Paste it here" } else { "" }, *secret, true);
+            ui.child(ui.child(ui.column(8.0), ui.words(title, subtitle)), field)
+        }
+        PageItem::Choice { id, title, subtitle, options, chosen } => {
+            let chips = options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| {
+                    let action = Action::PluginChoice { plugin, channel, item: id.clone(), index: index as u8 };
+                    (option.clone(), ui.chip(&format!("{prefix}-{id}-{index}"), option, index == *chosen, action))
+                })
+                .collect();
+            ui.child(ui.child(ui.column(10.0), ui.words(title, subtitle)), ui.chip_lines(chips, TAGS_WIDTH))
+        }
     }
+}
+
+/// Which plugins the Plugins page lists, by their switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Shown {
+    #[default]
+    All,
+    On,
+    Off,
+}
+
+/// What the Plugins page lists besides what is searched for.
+struct Filter {
+    shown: Shown,
+    /// Only plugins with this tag.
+    tag: Option<&'static str>,
+}
+
+static FILTER: Mutex<Filter> = Mutex::new(Filter { shown: Shown::All, tag: None });
+
+/// The text fields of the Plugins and Themes pages.
+const PLUGIN_SEARCH: &str = "plugins-search";
+const THEME_SEARCH: &str = "themes-search";
+
+/// The width of a page's content, for what is laid out in lines by hand.
+const PAGE_WIDTH: f32 = 680.0;
+
+/// Whether every word of `query` is in one of `texts`, ignoring case.
+fn found_in(texts: &[&str], query: &str) -> bool {
+    let texts: Vec<String> = texts.iter().map(|text| text.to_lowercase()).collect();
+    query.to_lowercase().split_whitespace().all(|word| texts.iter().any(|text| text.contains(word)))
+}
+
+/// Whether the Plugins page lists `plugin`: it is what the filter shows,
+/// and what is searched for is in its name, its line, its ID or its tags.
+fn listed(plugin: &PluginReport, query: &str, filter: &Filter) -> bool {
+    let switch = match filter.shown {
+        Shown::All => true,
+        Shown::On => plugin.enabled,
+        Shown::Off => !plugin.enabled,
+    };
+    let tagged = filter.tag.is_none_or(|tag| plugin.tags.iter().any(|own| own == tag));
+    let mut texts = vec![plugin.name.as_deref().unwrap_or(&plugin.id), plugin.description.as_str(), plugin.id.as_str()];
+    texts.extend(plugin.tags.iter().map(String::as_str));
+    switch && tagged && found_in(&texts, query)
+}
+
+/// The tags the plugins have, in Equicord's order.
+fn tags_in_use(plugins: &[PluginReport]) -> Vec<&'static str> {
+    crate::plugins::PLUGIN_TAGS
+        .iter()
+        .copied()
+        .filter(|tag| plugins.iter().any(|plugin| plugin.tags.iter().any(|own| own == tag)))
+        .collect()
 }
 
 fn plugins_page(ui: &Builders, root: Div, mut plugins: Vec<PluginReport>) -> Div {
     let root = ui.heading(root, "Plugins");
-    // A stable order, so cards never trade places.
+    // A stable order, so rows never trade places.
     plugins.sort_by_key(|plugin| plugin_name(plugin).to_lowercase());
+    let search = ui.field(PLUGIN_SEARCH, "Search plugins", false, false);
+    ui.fill(&search);
+    let top = ui.child(ui.row(12.0), search);
+    let folder = ui.button("protonncord-plugins-folder", "Open folder", Action::OpenFolder(Folder::Plugins));
+    let root = ui.child(root, ui.child_button(top, folder));
+    if plugins.is_empty() {
+        return ui.child(root, ui.words("None installed", "Plugins dropped in their folder show up here."));
+    }
+
+    let (shown, tag) = {
+        let filter = FILTER.lock().unwrap_or_else(PoisonError::into_inner);
+        (filter.shown, filter.tag)
+    };
+    let filter = Filter { shown, tag };
+    let query = super::field::text(PLUGIN_SEARCH);
     let readable = plugins.iter().filter(|plugin| plugin.name.is_some());
     let on = readable.clone().filter(|plugin| plugin.enabled).count();
-    let title = match readable.count() {
-        0 => "None installed".to_owned(),
-        count => format!("{on} of {count} on"),
-    };
-    let root = ui.child(
-        root,
-        ui.header(
-            &title,
-            "",
-            ui.button("protonncord-plugins-folder", "Open folder", Action::OpenFolder(Folder::Plugins)),
-        ),
+    let count = readable.count();
+    let switches = [(Shown::All, "All"), (Shown::On, "On"), (Shown::Off, "Off")].into_iter().fold(
+        ui.map(ui.flex, ui.div()),
+        |line, (choice, label)| {
+            ui.gap(&line, 8.0);
+            let id = format!("protonncord-plugins-{choice:?}");
+            ui.child(line, ui.chip(&id, label, choice == shown, Action::ShowPlugins(choice)))
+        },
     );
-    if plugins.is_empty() {
-        return root;
+    let line = ui.child(ui.row(12.0), switches);
+    let root = ui.child(root, ui.child(line, ui.words(&format!("{on} of {count} on"), "")));
+    let tags = tags_in_use(&plugins)
+        .into_iter()
+        .map(|name| {
+            let chip = ui.chip(&format!("protonncord-tag-{name}"), name, tag == Some(name), Action::Tag(name));
+            (name.to_owned(), chip)
+        })
+        .collect();
+    let root = ui.child(root, ui.chip_lines(tags, PAGE_WIDTH));
+
+    let rows: Vec<Div> = plugins.iter().filter(|plugin| listed(plugin, &query, &filter)).map(|plugin| plugin_row(ui, plugin)).collect();
+    if rows.is_empty() {
+        let line = match (query.trim().is_empty(), tag) {
+            (true, None) => "Change the filter above to see them.".to_owned(),
+            (true, Some(tag)) => format!("None of them is tagged {tag} here."),
+            (false, _) => format!("Nothing matches “{}”.", query.trim()),
+        };
+        return ui.child(root, ui.words("No plugins", &line));
     }
-    let cards = plugins.iter().map(|plugin| plugin_card(ui, plugin)).collect();
-    ui.child(root, ui.grid(COLUMNS, 12.0, cards))
+    ui.child(root, lined(ui, ui.card(), rows))
 }
 
 /// What a theme's card shows.
@@ -1664,15 +1901,16 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
             Err(reason) => format!("{} selected. {reason}", theme.name),
         },
     };
-    let root = ui.child(
-        root,
-        ui.header(
-            &title,
-            "",
-            ui.button("protonncord-themes-folder", "Open folder", Action::OpenFolder(Folder::Themes)),
-        ),
-    );
-    let mut cards = vec![theme_card(
+    let search = ui.field(THEME_SEARCH, "Search themes", false, false);
+    ui.fill(&search);
+    let top = ui.child(ui.row(12.0), search);
+    let folder = ui.button("protonncord-themes-folder", "Open folder", Action::OpenFolder(Folder::Themes));
+    let root = ui.child(root, ui.child_button(top, folder));
+    let root = ui.child(root, ui.words(&title, ""));
+    let query = super::field::text(THEME_SEARCH);
+    let mut cards = Vec::new();
+    if found_in(&["Discord", "Default"], &query) {
+        cards.push(theme_card(
         ui,
         ThemeCard {
             id: "protonncord-theme-default",
@@ -1684,8 +1922,10 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
             broken: false,
             action: Action::DefaultTheme,
         },
-    )];
-    cards.extend(catalog.themes.iter().map(|theme| {
+    ));
+    }
+    let themes = catalog.themes.iter().filter(|theme| found_in(&[&theme.name, &theme.description, &theme.id], &query));
+    cards.extend(themes.map(|theme| {
         let active = catalog.active_theme.as_deref() == Some(theme.id.as_str());
         // A theme that says nothing about itself still gets a line, so
         // every card has the same two.
@@ -1728,6 +1968,9 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
             },
         )
     }));
+    if cards.is_empty() {
+        return ui.child(root, ui.words("No themes", &format!("Nothing matches “{}”.", query.trim())));
+    }
     ui.child(root, ui.grid(COLUMNS, 12.0, cards))
 }
 
@@ -1859,16 +2102,31 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
         (None, Some(plugin)) => (name, plugin.description.clone()),
         (None, None) => (name, "Not installed".to_owned()),
     };
-    let root = ui.heading(root, &title);
-    let back = ui.button(
-        "protonncord-plugin-settings-back",
-        "Back",
-        Action::Show(Page::Plugins),
-    );
-    let mut root = ui.child(root, ui.header(&description, &about.unwrap_or_default(), back));
+    // The way back above everything, small, as a crumb.
+    let back = ui.chip("protonncord-plugin-settings-back", "Back", false, Action::Show(Page::Plugins));
+    let root = ui.child(root, ui.child(ui.map(ui.flex, ui.div()), back));
+    // The name beside the plugin's own switch.
+    let top = ui.heading(ui.row(16.0), &title);
+    let top = match plugin {
+        Some(plugin) => ui.child(
+            top,
+            ui.toggle(
+                &format!("protonncord-plugin-page-{}", plugin.id),
+                plugin.enabled,
+                Action::TogglePlugin { id: plugin.id.clone() },
+            ),
+        ),
+        None => top,
+    };
+    let root = ui.child(root, top);
+    let about = ui.words(&description, &about.unwrap_or_default());
+    let mut root = ui.child(root, about);
     let Some(plugin) = plugin else {
         return root;
     };
+    if !plugin.tags.is_empty() {
+        root = ui.child(root, ui.tags(&plugin.tags, TAGS_WIDTH));
+    }
     if asks(plugin) {
         root = ui.child(root, review_card(ui, plugin));
     } else if let Some(problem) = plugin_problem(plugin) {
@@ -2113,6 +2371,10 @@ fn menu_height(items: &[super::PageItem]) -> f32 {
                 | PageItem::Button { subtitle, .. }
                 | PageItem::Switch { subtitle, .. } => {
                     ROW + if subtitle.chars().count() > LINE { WRAPPED } else { 0.0 }
+                }
+                // A field or a line of buttons under the words.
+                PageItem::Input { subtitle, .. } | PageItem::Choice { subtitle, .. } => {
+                    ROW + 48.0 + if subtitle.chars().count() > LINE { WRAPPED } else { 0.0 }
                 }
             })
             .sum::<f32>();

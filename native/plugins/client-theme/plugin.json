@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
   "description": "One colour tints the whole client.",
   "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Customisation"],
   "settings": {
     "title": "ClientTheme",
     "description": "One colour tints the whole client.",

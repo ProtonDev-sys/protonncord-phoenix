@@ -18,6 +18,7 @@
     "discord": ["interface", "notifications"]
   },
   "description": "Completes your Discord Quests in the background and hides the Quest Bar.",
+  "tags": ["Utility", "Customisation"],
   "authors": [
     "ProtonnCord",
     "Questify contributors"

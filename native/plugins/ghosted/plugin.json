@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read"], "account": ["conversations"], "desktop": ["dialogs"] },
   "description": "Counts the DMs you have left unanswered.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "Ghosted",
     "description": "Counts the DMs you have left unanswered.",

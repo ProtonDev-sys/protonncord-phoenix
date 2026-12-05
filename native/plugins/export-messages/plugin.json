@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read_selected"], "discord": ["interface"], "desktop": ["save"] },
   "description": "Save a message to a file.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "ExportMessages",
     "description": "Save a message to a file.",

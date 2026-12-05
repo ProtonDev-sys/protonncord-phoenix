@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
   "description": "Fixes apostrophes, capitals and full stops in the messages you send.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat"],
   "settings": {
     "title": "PolishWording",
     "description": "Fixes apostrophes, capitals and full stops in the messages you send.",

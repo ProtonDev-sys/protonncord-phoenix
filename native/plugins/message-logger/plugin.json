@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read"], "desktop": ["dialogs"] },
   "description": "Keeps what deleted and edited messages said.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "MessageLogger",
     "description": "Keeps what deleted and edited messages said.",

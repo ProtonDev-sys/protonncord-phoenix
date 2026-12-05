@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read"], "discord": ["notifications"], "desktop": ["edit"] },
   "description": "Notifies you of messages that match your keywords.",
   "authors": ["ProtonnCord"],
+  "tags": ["Notifications", "Chat"],
   "settings": {
     "title": "KeywordNotify",
     "description": "Notifies you of messages that match your keywords.",

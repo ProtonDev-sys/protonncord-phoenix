@@ -10,6 +10,7 @@
   "permissions": { "discord": ["connections"] },
   "description": "Listen along without Spotify Premium, and keep Spotify playing while you talk in voice.",
   "authors": ["ProtonnCord", "Vencord contributors"],
+  "tags": ["Media", "Utility", "Activity"],
   "settings": {
     "title": "SpotifyCrack",
     "description": "For your linked Spotify account.",

@@ -250,6 +250,19 @@ pub const SETTINGS_ITEM_SWITCH: u32 = 2;
 /// A heading that starts a group of rows, with an optional line under it.
 /// Since ABI 1.6.
 pub const SETTINGS_ITEM_SECTION: u32 = 3;
+/// A row with a line of text the user types in it: `label` is the text it
+/// starts with, and `checked` 1 makes it a secret, shown as dots and never
+/// shown back (its `label` is ignored). When the user leaves it having
+/// changed the text, it sends the item's ID with value 0; read the text
+/// with [`Settings::input_text`]. Since ABI 1.9.
+pub const SETTINGS_ITEM_INPUT: u32 = 4;
+/// A row with a few options, one of them chosen: `label` is their names,
+/// one per line ([`MAX_CHOICES`] at most), and `checked` the index of the
+/// chosen one. Choosing one sends the item's ID with its index. Since ABI
+/// 1.9.
+pub const SETTINGS_ITEM_CHOICE: u32 = 5;
+/// The most options a choice row has.
+pub const MAX_CHOICES: usize = 16;
 
 /// One row of a plugin's settings page, below its description.
 #[repr(C)]
@@ -291,6 +304,7 @@ pub type SettingsSetHandlerFn =
     unsafe extern "C" fn(*mut c_void, Option<UiEventFn>, *mut c_void) -> Status;
 pub type SettingsSetComposerFn = unsafe extern "C" fn(*mut c_void, u64, u32, PcStr) -> Status;
 pub type SettingsSetComposerIconFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
+pub type SettingsInputTextFn = unsafe extern "C" fn(*mut c_void, PcStr, u64, *const TextSinkV1) -> Status;
 pub type SettingsSetComposerMenuFn = unsafe extern "C" fn(
     *mut c_void,
     u64,
@@ -321,6 +335,10 @@ pub struct SettingsApiV1 {
     /// such as `Keyboard`; empty restores the lock. Since ABI 1.8: check
     /// `struct_size` first.
     pub set_composer_icon: SettingsSetComposerIconFn,
+    /// Writes the text in the plugin's input row `id` (in the composer menu
+    /// of `channel`, or 0 for its page) to the sink. Since ABI 1.9: check
+    /// `struct_size` first.
+    pub input_text: SettingsInputTextFn,
 }
 
 pub const FEATURE_KIND_INTERFACE: u32 = 1;
@@ -1013,7 +1031,9 @@ impl Settings {
 
     /// Replaces the rows below the page's description.
     pub fn set_items(self, items: &[SettingsItem<'_>]) -> Result<(), Status> {
-        let raw = encode_settings_items(items);
+        // The rows point into the names, which stay where they are on the
+        // heap while the vector holding them lives.
+        let (raw, _names) = encode_settings_items(items);
         // SAFETY: the validated interface outlives the plugin; the rows and
         // their strings are readable until the call returns.
         unsafe {
@@ -1066,7 +1086,9 @@ impl Settings {
         subtitle: &str,
         items: &[SettingsItem<'_>],
     ) -> Result<(), Status> {
-        let raw = encode_settings_items(items);
+        // The rows point into the names, which stay where they are on the
+        // heap while the vector holding them lives.
+        let (raw, _names) = encode_settings_items(items);
         // SAFETY: the validated interface outlives the plugin; the strings and
         // items remain readable until the call returns.
         unsafe {
@@ -1091,45 +1113,60 @@ impl Settings {
         // table holds it.
         unsafe {
             let size = (&raw const (*self.table).struct_size).read() as usize;
-            if size < size_of::<SettingsApiV1>() {
+            if size < std::mem::offset_of!(SettingsApiV1, set_composer_icon) + size_of::<usize>() {
                 return Err(UNSUPPORTED);
             }
             let table = &*self.table;
             status_result((table.set_composer_icon)(table.context, PcStr::from_borrowed(icon)))
         }
     }
+
+    /// The text in the input row `id`: on the plugin's page with `channel`
+    /// 0, or in its composer menu for `channel`. `NOT_FOUND` when there is
+    /// no such row, `UNSUPPORTED` on hosts before ABI 1.9.
+    pub fn input_text(self, id: &str, channel: u64) -> Result<String, Status> {
+        let mut text = String::new();
+        let sink = system::text_sink(&mut text);
+        // SAFETY: as in `set_composer_icon`; the sink lives for the call.
+        unsafe {
+            let size = (&raw const (*self.table).struct_size).read() as usize;
+            if size < std::mem::offset_of!(SettingsApiV1, input_text) + size_of::<usize>() {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            status_result((table.input_text)(table.context, PcStr::from_borrowed(id), channel, &raw const sink))?;
+        }
+        Ok(text)
+    }
 }
 
-fn encode_settings_items(items: &[SettingsItem<'_>]) -> Vec<SettingsItemV1> {
-    let empty = PcStr::from_borrowed("");
-    items
+fn encode_settings_items(items: &[SettingsItem<'_>]) -> (Vec<SettingsItemV1>, Vec<String>) {
+    // A choice's names joined into one label, kept alive with the rows.
+    let joined: Vec<String> = items
         .iter()
-        .map(|item| {
+        .map(|item| match item {
+            SettingsItem::Choice { options, .. } => options.join("\n"),
+            _ => String::new(),
+        })
+        .collect();
+    let empty = PcStr::from_borrowed("");
+    let text = |value: &str| if value.is_empty() { empty } else { PcStr::from_borrowed(value) };
+    let rows = items
+        .iter()
+        .zip(&joined)
+        .map(|(item, joined)| {
             let (kind, id, title, subtitle, label, checked) = match *item {
-                SettingsItem::Text { title, subtitle } => {
-                    (SETTINGS_ITEM_TEXT, "", title, subtitle, "", false)
+                SettingsItem::Text { title, subtitle } => (SETTINGS_ITEM_TEXT, "", title, subtitle, "", 0),
+                SettingsItem::Section { title, subtitle } => (SETTINGS_ITEM_SECTION, "", title, subtitle, "", 0),
+                SettingsItem::Button { id, title, subtitle, label } => (SETTINGS_ITEM_BUTTON, id, title, subtitle, label, 0),
+                SettingsItem::Switch { id, title, subtitle, checked } => {
+                    (SETTINGS_ITEM_SWITCH, id, title, subtitle, "", u8::from(checked))
                 }
-                SettingsItem::Section { title, subtitle } => {
-                    (SETTINGS_ITEM_SECTION, "", title, subtitle, "", false)
+                SettingsItem::Input { id, title, subtitle, value, secret } => {
+                    (SETTINGS_ITEM_INPUT, id, title, subtitle, if secret { "" } else { value }, u8::from(secret))
                 }
-                SettingsItem::Button {
-                    id,
-                    title,
-                    subtitle,
-                    label,
-                } => (SETTINGS_ITEM_BUTTON, id, title, subtitle, label, false),
-                SettingsItem::Switch {
-                    id,
-                    title,
-                    subtitle,
-                    checked,
-                } => (SETTINGS_ITEM_SWITCH, id, title, subtitle, "", checked),
-            };
-            let text = |value: &str| {
-                if value.is_empty() {
-                    empty
-                } else {
-                    PcStr::from_borrowed(value)
+                SettingsItem::Choice { id, title, subtitle, chosen, .. } => {
+                    (SETTINGS_ITEM_CHOICE, id, title, subtitle, joined.as_str(), u8::try_from(chosen).unwrap_or(u8::MAX))
                 }
             };
             SettingsItemV1 {
@@ -1139,11 +1176,12 @@ fn encode_settings_items(items: &[SettingsItem<'_>]) -> Vec<SettingsItemV1> {
                 title: text(title),
                 subtitle: text(subtitle),
                 label: text(label),
-                checked: u8::from(checked),
+                checked,
                 reserved: [0; 7],
             }
         })
-        .collect()
+        .collect();
+    (rows, joined)
 }
 
 /// A row of a plugin's settings page; see [`Settings::set_items`].
@@ -1170,6 +1208,24 @@ pub enum SettingsItem<'a> {
         title: &'a str,
         subtitle: &'a str,
         checked: bool,
+    },
+    /// A line of text the user types; see [`SETTINGS_ITEM_INPUT`]. Hosts
+    /// before ABI 1.9 refuse a page with one.
+    Input {
+        id: &'a str,
+        title: &'a str,
+        subtitle: &'a str,
+        value: &'a str,
+        secret: bool,
+    },
+    /// A few options, one chosen; see [`SETTINGS_ITEM_CHOICE`]. Hosts before
+    /// ABI 1.9 refuse a page with one.
+    Choice {
+        id: &'a str,
+        title: &'a str,
+        subtitle: &'a str,
+        options: &'a [&'a str],
+        chosen: usize,
     },
 }
 
@@ -2611,8 +2667,9 @@ mod tests {
         assert_eq!(size_of::<PcBytes>(), 16);
         assert_eq!(size_of::<HostApiV1>(), 40);
         assert_eq!(size_of::<WindowApiV1>(), 32);
-        assert_eq!(size_of::<SettingsApiV1>(), 64);
+        assert_eq!(size_of::<SettingsApiV1>(), 72);
         assert_eq!(std::mem::offset_of!(SettingsApiV1, set_composer_icon), 56);
+        assert_eq!(std::mem::offset_of!(SettingsApiV1, input_text), 64);
         assert_eq!(size_of::<SettingsItemV1>(), 80);
         assert_eq!(size_of::<FeatureInfoV1>(), 56);
         assert_eq!(size_of::<FeaturesApiV1>(), 32);

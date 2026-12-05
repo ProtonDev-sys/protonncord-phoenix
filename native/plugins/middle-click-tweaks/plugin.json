@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"] },
   "description": "Middle-clicking a link or an image does not open it in the browser.",
   "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
   "settings": {
     "title": "MiddleClickTweaks",
     "description": "Middle-clicking a link or an image does not open it in the browser.",

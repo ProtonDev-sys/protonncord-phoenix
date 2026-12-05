@@ -95,7 +95,14 @@ enum {
     PC_SETTINGS_ITEM_TEXT = 0,   /* a line of text */
     PC_SETTINGS_ITEM_BUTTON = 1, /* clicking sends the item's id with value 0 */
     PC_SETTINGS_ITEM_SWITCH = 2, /* flipping sends the item's id with the new state */
-    PC_SETTINGS_ITEM_SECTION = 3 /* a heading that starts a group of rows; since 1.6 */
+    PC_SETTINGS_ITEM_SECTION = 3, /* a heading that starts a group of rows; since 1.6 */
+    /* A line of text the user types, label holding it; checked marks a
+       secret, whose text is never shown. Leaving it changed sends its id
+       with value 0; input_text reads the text. Since 1.9. */
+    PC_SETTINGS_ITEM_INPUT = 4,
+    /* 2 to 16 options, the lines of label, with the one numbered checked
+       chosen. Choosing one sends its id with the option's number. Since 1.9. */
+    PC_SETTINGS_ITEM_CHOICE = 5
 };
 
 /* One row of a plugin's settings page, below its description. */
@@ -105,8 +112,8 @@ typedef struct pc_settings_item_v1 {
     pc_str id;       /* ASCII, at most 64 bytes; unused for text */
     pc_str title;
     pc_str subtitle;
-    pc_str label;    /* a button's label */
-    uint8_t checked; /* a switch's state */
+    pc_str label;    /* a button's label, an input's text, a choice's options */
+    uint8_t checked; /* a switch's state, a secret input, a choice's option */
     uint8_t reserved[7];
 } pc_settings_item_v1;
 
@@ -123,6 +130,8 @@ enum {
    block. Composer clicks use the id "composer" and their channel; settings
    items use channel 0. value is a switch's new state, 0 otherwise. */
 typedef void (PC_CALL *pc_ui_event_fn)(void *user, pc_str id, uint64_t channel, uint8_t value);
+
+struct pc_text_sink_v1; /* below, with protoncord.messaging */
 
 typedef struct pc_settings_api_v1 {
     uint32_t struct_size;
@@ -151,6 +160,10 @@ typedef struct pc_settings_api_v1 {
        buttons one of Phoenix's icons by name, such as "Keyboard"; an empty
        name restores the lock. PC_NOT_FOUND when Phoenix has no such icon. */
     pc_status (PC_CALL *set_composer_icon)(void *context, pc_str icon);
+    /* Since ABI 1.9, so check struct_size: what was typed into the text
+       field id on the page (channel 0) or in channel's composer menu.
+       PC_NOT_FOUND when there is no such field. */
+    pc_status (PC_CALL *input_text)(void *context, pc_str id, uint64_t channel, const struct pc_text_sink_v1 *sink);
 } pc_settings_api_v1;
 
 /* Lookup "protoncord.features", version 1, with the "features" capability. */
@@ -1034,7 +1047,7 @@ static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
 static_assert(sizeof(pc_bytes) == 16, "unexpected pc_bytes layout");
 static_assert(sizeof(pc_host_api_v1) == 40, "unexpected pc_host_api_v1 layout");
 static_assert(sizeof(pc_window_api_v1) == 32, "unexpected pc_window_api_v1 layout");
-static_assert(sizeof(pc_settings_api_v1) == 64, "unexpected pc_settings_api_v1 layout");
+static_assert(sizeof(pc_settings_api_v1) == 72, "unexpected pc_settings_api_v1 layout");
 static_assert(sizeof(pc_settings_item_v1) == 80, "unexpected pc_settings_item_v1 layout");
 static_assert(sizeof(pc_feature_info_v1) == 56, "unexpected pc_feature_info_v1 layout");
 static_assert(sizeof(pc_features_api_v1) == 32, "unexpected pc_features_api_v1 layout");
@@ -1081,7 +1094,7 @@ _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
 _Static_assert(sizeof(pc_bytes) == 16, "unexpected pc_bytes layout");
 _Static_assert(sizeof(pc_host_api_v1) == 40, "unexpected pc_host_api_v1 layout");
 _Static_assert(sizeof(pc_window_api_v1) == 32, "unexpected pc_window_api_v1 layout");
-_Static_assert(sizeof(pc_settings_api_v1) == 64, "unexpected pc_settings_api_v1 layout");
+_Static_assert(sizeof(pc_settings_api_v1) == 72, "unexpected pc_settings_api_v1 layout");
 _Static_assert(sizeof(pc_settings_item_v1) == 80, "unexpected pc_settings_item_v1 layout");
 _Static_assert(sizeof(pc_feature_info_v1) == 56, "unexpected pc_feature_info_v1 layout");
 _Static_assert(sizeof(pc_features_api_v1) == 32, "unexpected pc_features_api_v1 layout");

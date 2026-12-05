@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
   "description": "Choose when Discord shows you as idle, or never.",
   "authors": ["ProtonnCord"],
+  "tags": ["Activity", "Customisation"],
   "settings": {
     "title": "CustomIdle",
     "description": "Choose when Discord shows you as idle, or never.",

@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"] },
   "description": "Turns a time you write in backticks into a timestamp everyone sees in their own time zone.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Commands"],
   "settings": {
     "title": "SendTimestamps",
     "description": "Turns a time you write in backticks into a timestamp everyone sees in their own time zone.",

@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "messages": ["send"], "desktop": ["edit"] },
   "description": "Your own slash commands that send saved text.",
   "authors": ["ProtonnCord"],
+  "tags": ["Commands", "Customisation", "Utility"],
   "settings": {
     "title": "CustomCommands",
     "description": "Your own slash commands that send saved text.",

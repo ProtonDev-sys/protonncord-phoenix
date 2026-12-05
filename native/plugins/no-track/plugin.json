@@ -10,6 +10,7 @@
   "permissions": { "discord": ["requests"] },
   "description": "Removes what Discord collects from its analytics and performance reports.",
   "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
   "settings": {
     "title": "NoTrack",
     "description": "Removes what Discord collects from the reports it sends.",

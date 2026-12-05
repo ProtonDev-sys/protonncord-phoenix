@@ -10,6 +10,7 @@
   "permissions": { "discord": ["notifications"] },
   "description": "No unread badge on Discord's taskbar button.",
   "authors": ["ProtonnCord"],
+  "tags": ["Notifications", "Appearance"],
   "settings": {
     "title": "NoSystemBadge",
     "description": "No unread badge on Discord's taskbar button.",

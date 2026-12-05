@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read"], "account": ["conversations"], "discord": ["notifications"], "desktop": ["dialogs"] },
   "description": "Notifies you when the users you list send a message.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Notifications"],
   "settings": {
     "title": "MessageNotifier",
     "description": "Notifies you when the users you list send a message.",

@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
   "description": "Ends each message you send with your signature.",
   "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Chat"],
   "settings": {
     "title": "Signature",
     "description": "Ends each message you send with your signature.",

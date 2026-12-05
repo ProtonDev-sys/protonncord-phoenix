@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
   "description": "Puts a name of your own in the window title where it says Discord.",
   "authors": ["ProtonnCord"],
+  "tags": ["Customisation"],
   "settings": {
     "title": "Title",
     "description": "Puts a name of your own in the window title where it says Discord.",

@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"] },
   "description": "A button beside the message box sends your next messages without notifying anyone.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Notifications"],
   "settings": {
     "title": "SilentMessageToggle",
     "description": "A button beside the message box sends your next messages without notifying anyone.",

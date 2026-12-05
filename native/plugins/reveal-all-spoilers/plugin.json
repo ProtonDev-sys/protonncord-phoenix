@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display"], "discord": ["interface"] },
   "description": "Reveal every spoiler in a message, or in the whole chat.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Accessibility", "Utility"],
   "settings": {
     "title": "RevealAllSpoilers",
     "description": "Reveal every spoiler in a message, or in the whole chat.",

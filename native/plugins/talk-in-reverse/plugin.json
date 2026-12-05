@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"] },
   "description": "Sends your messages backwards.",
   "authors": ["ProtonnCord"],
+  "tags": ["Fun", "Chat"],
   "settings": {
     "title": "TalkInReverse",
     "description": "Sends your messages backwards.",

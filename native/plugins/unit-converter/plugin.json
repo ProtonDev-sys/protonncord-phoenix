@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display"] },
   "description": "Converts amounts into your own units, under the message.",
   "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
   "settings": {
     "title": "UnitConverter",
     "description": "Converts amounts into your own units, under the message.",

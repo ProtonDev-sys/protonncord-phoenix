@@ -10,6 +10,7 @@
   "permissions": { "messages": ["hide"], "desktop": ["clipboard", "edit"] },
   "description": "Hide all blocked/ignored messages from chat completely.",
   "authors": ["ProtonnCord", "Vencord contributors", "Equicord contributors"],
+  "tags": ["Accessibility", "Chat"],
   "settings": {
     "title": "NoBlockedMessages",
     "description": "Hide messages from blocked and ignored users completely.",

@@ -10,6 +10,7 @@
   "permissions": { "discord": ["requests"], "desktop": ["dialogs"] },
   "description": "Others see you on the platform you choose: mobile, the web or a console.",
   "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
   "settings": {
     "title": "PlatformSpoofer",
     "description": "Others see you on the platform you choose.",

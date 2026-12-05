@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display", "hide"], "discord": ["interface"] },
   "description": "Hide messages from chat.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "HideMessages",
     "description": "Hide messages from chat.",

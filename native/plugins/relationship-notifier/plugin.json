@@ -10,6 +10,7 @@
   "permissions": { "account": ["conversations"], "discord": ["notifications"] },
   "description": "Tells you when a friend, server or group DM is gone.",
   "authors": ["ProtonnCord"],
+  "tags": ["Friends", "Notifications"],
   "settings": {
     "title": "RelationshipNotifier",
     "description": "Tells you when a friend, server or group DM is gone.",

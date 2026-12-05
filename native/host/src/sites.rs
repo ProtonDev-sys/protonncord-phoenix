@@ -76,13 +76,18 @@ pub(crate) struct Sites {
     pub(crate) blocked_reply_call: Site,
     pub(crate) deferred_any: Site,
     pub(crate) hitbox_insert: Site,
+    /// Mana's `Button` render, where its `full_width` flag is read.
+    pub(crate) button_render: Site,
+    /// The offset of a Mana `Button`'s size, past the image's base: not
+    /// code.
+    pub(crate) button_size: Site,
     pub(crate) font_resolve: Site,
     /// Every tweak's sites, in the order of `tweaks::names`.
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 19";
-const NAMES: [&str; 59] = [
+const FORMAT: &str = "protoncord-sites 21";
+const NAMES: [&str; 61] = [
     "gate",
     "label",
     "visibility",
@@ -141,6 +146,8 @@ const NAMES: [&str; 59] = [
     "blocked_reply_call",
     "deferred_any",
     "hitbox_insert",
+    "button_render",
+    "button_size",
     "font_resolve",
 ];
 
@@ -257,6 +264,8 @@ impl Sites {
             blocked_reply_call: blocked.reply_call,
             deferred_any: Err("not searched for".into()),
             hitbox_insert: Err("not searched for".into()),
+            button_render: settings::find_button_render(&anchors),
+            button_size: Err("not searched for".into()),
             font_resolve: if ui.theme {
                 crate::fonts::find(&anchors)
             } else {
@@ -266,6 +275,7 @@ impl Sites {
         };
         // These start from the page builders, which the sites above place.
         (sites.deferred_any, sites.hitbox_insert) = settings::find_overlay(image, &sites);
+        sites.button_size = settings::find_button_size(image, &sites);
         sites
     }
 
@@ -329,6 +339,8 @@ impl Sites {
             &self.blocked_reply_call,
             &self.deferred_any,
             &self.hitbox_insert,
+            &self.button_render,
+            &self.button_size,
             &self.font_resolve,
         ]
     }
@@ -394,6 +406,8 @@ impl Sites {
             blocked_reply_call: next()?,
             deferred_any: next()?,
             hitbox_insert: next()?,
+            button_render: next()?,
+            button_size: next()?,
             font_resolve: next()?,
             tweaks: fields.collect(),
         })

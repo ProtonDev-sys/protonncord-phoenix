@@ -47,7 +47,8 @@ use protoncord_phoenix_api::{
     QUESTS_INTERFACE_VERSION, QueryV1, QuestsApiV1, SECRETS_INTERFACE_VERSION,
     SPOTIFY_INTERFACE_VERSION, SpotifyApiV1,
     BLOCKED_MESSAGES_INTERFACE_VERSION, BlockedMessagesApiV1,
-    SETTINGS_INTERFACE_VERSION, SETTINGS_ITEM_BUTTON, SETTINGS_ITEM_SECTION, SETTINGS_ITEM_SWITCH, SETTINGS_ITEM_TEXT,
+    SETTINGS_INTERFACE_VERSION, SETTINGS_ITEM_BUTTON, SETTINGS_ITEM_CHOICE, SETTINGS_ITEM_INPUT, SETTINGS_ITEM_SECTION,
+    SETTINGS_ITEM_SWITCH, SETTINGS_ITEM_TEXT, MAX_CHOICES, TextSinkV1,
     STORAGE_INTERFACE_VERSION, SecretsApiV1, SettingsApiV1, SettingsItemV1, StartFn, Status,
     StopFn, StorageApiV1, TASKS_INTERFACE_VERSION, TaskFn, TasksApiV1, TimerSpecV1,
     TranslationApiV1, UNSUPPORTED, UiEventFn, WINDOW_INTERFACE_VERSION, WindowApiV1,
@@ -180,7 +181,7 @@ struct Manifest {
 
 /// The tags a plugin may have: Equicord's plugin tags, so a ported plugin
 /// keeps the ones it had.
-const PLUGIN_TAGS: &[&str] = &[
+pub(crate) const PLUGIN_TAGS: &[&str] = &[
     "Accessibility",
     "Activity",
     "Appearance",
@@ -239,6 +240,8 @@ pub(crate) struct PluginReport {
     pub(crate) version: Option<String>,
     pub(crate) description: String,
     pub(crate) authors: Vec<String>,
+    /// What kind of plugin it is, from [`TAGS`].
+    pub(crate) tags: Vec<String>,
     pub(crate) state: &'static str,
     pub(crate) error: Option<String>,
     /// What it asks to be allowed, each as the user has it: on or off.
@@ -261,6 +264,7 @@ impl PluginReport {
             version: Some(manifest.version.clone()),
             description: manifest.description.clone(),
             authors: manifest.authors.clone(),
+            tags: manifest.tags.clone(),
             state,
             error: None,
             permissions: grants::describe(&manifest.permissions),
@@ -279,6 +283,7 @@ impl PluginReport {
             version: None,
             description: String::new(),
             authors: Vec::new(),
+            tags: Vec::new(),
             state: "failed",
             error: Some(error),
             permissions: Vec::new(),
@@ -439,6 +444,7 @@ impl PluginContext {
                 set_composer: host_settings_set_composer,
                 set_composer_menu: host_settings_set_composer_menu,
                 set_composer_icon: host_settings_set_composer_icon,
+                input_text: host_settings_input_text,
             },
             features: FeaturesApiV1 {
                 struct_size: size_of::<FeaturesApiV1>() as u32,
@@ -2824,6 +2830,19 @@ fn declared_page(page: &settings::ExtensionPage) -> Result<(), String> {
             settings::PageItem::Section { title, subtitle } => (None, title, subtitle, None),
             settings::PageItem::Button { id, title, subtitle, label } => (Some(id), title, subtitle, Some(label)),
             settings::PageItem::Switch { id, title, subtitle, .. } => (Some(id), title, subtitle, None),
+            settings::PageItem::Input { id, title, subtitle, value, secret } => {
+                text(value, "an input's text", MAX_INPUT)?;
+                if *secret && !value.is_empty() {
+                    return Err(format!("secret input {id:?} cannot declare its text"));
+                }
+                (Some(id), title, subtitle, None)
+            }
+            settings::PageItem::Choice { id, title, subtitle, options, chosen } => {
+                if !choices_fit(options) || *chosen >= options.len() {
+                    return Err(format!("choice {id:?} needs 2 to {MAX_CHOICES} options of up to 60 characters, one chosen"));
+                }
+                (Some(id), title, subtitle, None)
+            }
         };
         text(title, "a row's title", 200)?;
         text(subtitle, "a row's subtitle", 4096)?;
@@ -3209,6 +3228,16 @@ fn ui_id(value: PcStr) -> Result<String, Status> {
     Ok(id)
 }
 
+/// The longest text an input row holds.
+const MAX_INPUT: usize = 4000;
+
+/// Whether a choice row's options can be shown: two to [`MAX_CHOICES`],
+/// each 1 to 60 characters.
+fn choices_fit(options: &[String]) -> bool {
+    (2..=MAX_CHOICES).contains(&options.len())
+        && options.iter().all(|option| !option.trim().is_empty() && option.chars().count() <= 60)
+}
+
 fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
     if (item.struct_size as usize) < size_of::<SettingsItemV1>() {
         return Err(INVALID_ARGUMENT);
@@ -3237,6 +3266,27 @@ fn settings_item(item: &SettingsItemV1) -> Result<settings::PageItem, Status> {
             subtitle,
             checked: item.checked != 0,
         },
+        SETTINGS_ITEM_INPUT => {
+            let secret = item.checked != 0;
+            let value = ui_text(item.label, "settings input text", MAX_INPUT)?;
+            settings::PageItem::Input {
+                id: ui_id(item.id)?,
+                title,
+                subtitle,
+                // A secret is never shown back, whatever the plugin sends.
+                value: if secret { String::new() } else { value },
+                secret,
+            }
+        }
+        SETTINGS_ITEM_CHOICE => {
+            let names = ui_text(item.label, "settings choice options", MAX_CHOICES * 61)?;
+            let options: Vec<String> = names.split('\n').map(str::to_owned).collect();
+            let chosen = usize::from(item.checked);
+            if !choices_fit(&options) || chosen >= options.len() {
+                return Err(INVALID_ARGUMENT);
+            }
+            settings::PageItem::Choice { id: ui_id(item.id)?, title, subtitle, options, chosen }
+        }
         _ => return Err(UNSUPPORTED),
     })
 }
@@ -3276,6 +3326,7 @@ unsafe extern "C" fn host_settings_set_items(
         let Some(page) = guard.as_mut() else {
             return INVALID_STATE;
         };
+        settings::show_inputs(&context.id, 0, &parsed);
         if page.items != parsed {
             page.items = parsed;
             drop(guard);
@@ -3397,6 +3448,35 @@ unsafe extern "C" fn host_settings_set_composer_icon(context: *mut c_void, icon:
     })
 }
 
+unsafe extern "C" fn host_settings_input_text(
+    context: *mut c_void,
+    id: PcStr,
+    channel: u64,
+    sink: *const TextSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        // SAFETY: the interface table supplies its own context.
+        let Ok(context) = (unsafe { plugin_context(context) }) else {
+            return INVALID_ARGUMENT;
+        };
+        if !context.capabilities.contains("settings") {
+            return DENIED;
+        }
+        let Some(_guard) = context.generation.try_enter() else {
+            return INVALID_STATE;
+        };
+        let (Ok(id), false) = (ui_id(id), sink.is_null()) else {
+            return INVALID_ARGUMENT;
+        };
+        let Some(text) = settings::input_text(&context.id, channel, &id) else {
+            return NOT_FOUND;
+        };
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&text)) };
+        OK
+    })
+}
+
 unsafe extern "C" fn host_settings_set_composer_menu(
     context: *mut c_void,
     channel: u64,
@@ -3439,6 +3519,7 @@ unsafe extern "C" fn host_settings_set_composer_menu(
         let Ok(parsed) = parsed else {
             return INVALID_ARGUMENT;
         };
+        settings::show_inputs(&context.id, channel, &parsed);
         settings::set_composer_menu(
             &context.id,
             channel,
@@ -4456,6 +4537,7 @@ mod tests {
             let manifest: Manifest = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             validate_manifest(&manifest).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert!(!manifest.tags.is_empty(), "{} has no tags", path.display());
             let page = manifest.settings.unwrap_or_else(|| panic!("{} declares no settings", path.display()));
             assert!(!page.items.is_empty(), "{}", path.display());
             seen += 1;

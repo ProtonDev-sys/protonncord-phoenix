@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display", "hide"], "desktop": ["dialogs"] },
   "description": "Hides messages holding words you block.",
   "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Customisation", "Privacy"],
   "settings": {
     "title": "BlockKeywords",
     "description": "Hides messages holding words you block.",

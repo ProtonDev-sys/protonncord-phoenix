@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "messages": ["send"] },
   "description": "Adds slash commands that change or add to the text you send.",
   "authors": ["ProtonnCord"],
+  "tags": ["Commands", "Fun", "Shortcuts"],
   "settings": {
     "title": "MoreCommands",
     "description": "Adds slash commands that change or add to the text you send.",

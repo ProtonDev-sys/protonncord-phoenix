@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "messages": ["send"] },
   "description": "Adds /googlethat, which sends a search link for what you type.",
   "authors": ["ProtonnCord"],
+  "tags": ["Commands", "Utility"],
   "settings": {
     "title": "GoogleThat",
     "description": "Adds /googlethat, which sends a search link for what you type.",

@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
   "description": "Starts each sentence you send with a capital letter.",
   "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Customisation", "Chat"],
   "settings": {
     "title": "WriteUpperCase",
     "description": "Starts each sentence you send with a capital letter.",

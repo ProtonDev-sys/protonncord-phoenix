@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"] },
   "description": "Links open without asking whether you want to leave Discord.",
   "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
   "settings": {
     "title": "AlwaysTrust",
     "description": "Links open without asking whether you want to leave Discord.",

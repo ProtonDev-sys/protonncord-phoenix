@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
   "description": "Hides messages holding your trigger words behind a spoiler.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Accessibility"],
   "settings": {
     "title": "ContentWarning",
     "description": "Hides messages holding your trigger words behind a spoiler.",

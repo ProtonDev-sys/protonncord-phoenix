@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display", "rewrite"] },
   "description": "Turns Canary and PTB links into discord.com links.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat"],
   "settings": {
     "title": "NormalizeMessageLinks",
     "description": "Turns Canary and PTB links into discord.com links.",
