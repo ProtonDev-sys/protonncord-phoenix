@@ -12,6 +12,7 @@ mod editing;
 mod fonts;
 mod gate;
 mod media;
+mod menus;
 mod metrics;
 mod net;
 mod palette;

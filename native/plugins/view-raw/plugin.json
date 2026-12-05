@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.view-raw",
+  "name": "ViewRaw",
+  "version": "0.1.0",
+  "library": "protonncord_view_raw_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["dialogs", "clipboard"] },
+  "description": "Shows a message's text as it was written, and its data.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ViewRaw",
+    "description": "Shows a message's text as it was written, and its data.",
+    "items": [
+      {"kind": "section", "title": "Window", "subtitle": "What View Raw shows"},
+      {"kind": "switch", "id": "data", "title": "The message's data", "subtitle": "As JSON, below its text", "checked": true}
+    ]
+  }
+}

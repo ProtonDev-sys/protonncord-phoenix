@@ -130,6 +130,13 @@ pub type DesktopProtectFn =
 /// `desktop` in the manifest's `permissions`. Since ABI 1.7.
 pub type DesktopUnprotectFn =
     unsafe extern "C" fn(*mut c_void, PcBytes, PcBytes, *const BytesSinkV1) -> Status;
+/// Puts text on the clipboard. Needs `clipboard` under `desktop` in the
+/// manifest's `permissions`, and works only within a few seconds of the user
+/// clicking something of the plugin's, such as its menu item; `PC_DENIED`
+/// otherwise. At most `MAX_CLIPBOARD_TEXT` bytes. Since ABI 1.9.
+pub type DesktopSetClipboardTextFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
+/// The most text a plugin may put on the clipboard at once.
+pub const MAX_CLIPBOARD_TEXT: usize = 1 << 20;
 
 #[repr(C)]
 pub struct DesktopApiV1 {
@@ -144,6 +151,8 @@ pub struct DesktopApiV1 {
     pub read_file: DesktopReadFileFn,
     pub protect: DesktopProtectFn,
     pub unprotect: DesktopUnprotectFn,
+    /// Since ABI 1.9: check `struct_size` first.
+    pub set_clipboard_text: DesktopSetClipboardTextFn,
 }
 
 /// Read the credential's large blob.
@@ -293,8 +302,9 @@ impl Host {
     pub fn desktop(self) -> Result<Desktop, Status> {
         let table = self.lookup::<DesktopApiV1>(DESKTOP_INTERFACE_NAME, DESKTOP_INTERFACE_VERSION)?;
         // SAFETY: as in `net`.
+        // Hosts before ABI 1.9 end the table before `set_clipboard_text`.
         let valid = unsafe {
-            (*table).struct_size as usize >= size_of::<DesktopApiV1>()
+            (*table).struct_size as usize >= std::mem::offset_of!(DesktopApiV1, set_clipboard_text)
                 && complete((&raw const (*table).clipboard_text).cast(), 8)
         };
         valid.then_some(Desktop { table }).ok_or(INCOMPATIBLE_ABI)
@@ -458,6 +468,21 @@ impl Desktop {
             OK => Ok(Some(text)),
             NOT_FOUND => Ok(None),
             status => Err(status),
+        }
+    }
+
+    /// Puts `text` on the clipboard. Works only within a few seconds of the
+    /// user clicking something of the plugin's, such as its menu item.
+    /// `UNSUPPORTED` on hosts before ABI 1.9.
+    pub fn set_clipboard_text(self, text: &str) -> Result<(), Status> {
+        // SAFETY: the validated table outlives the plugin; the field is read
+        // only when the table holds it.
+        unsafe {
+            if ((*self.table).struct_size as usize) < size_of::<DesktopApiV1>() {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            status_result((table.set_clipboard_text)(table.context, PcStr::from_borrowed(text)))
         }
     }
 

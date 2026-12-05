@@ -471,6 +471,50 @@ typedef struct pc_requests_api_v1 {
     pc_status (PC_CALL *set_flags)(void *context, uint32_t flags);
 } pc_requests_api_v1;
 
+/* Lookup "protoncord.menus" (since 1.9) with the "menus" capability: items
+ * a plugin adds to Phoenix's menus, and a handler told which was clicked on
+ * what. set_items replaces this plugin's items (at most PC_MAX_MENU_ITEMS)
+ * and needs the discord:interface permission; PC_UNSUPPORTED when this
+ * Phoenix build has no place for a kind of menu asked for. The handler runs
+ * on a host worker thread with the item's ID and target, a JSON object
+ * describing what the menu was opened on: for a message
+ * {"message":{"id","channel_id","author":{"id","username","global_name"},
+ * "content","timestamp","type","flags"}}, IDs as strings. Without the
+ * messages:read_selected permission a message is only its id and
+ * channel_id. A click lets the plugin use the clipboard for a few seconds. */
+#define PC_MENU_MESSAGE 1u
+#define PC_MENU_USER 2u
+#define PC_MENU_CHANNEL 3u
+#define PC_MENU_GUILD 4u
+#define PC_MENU_MEDIA 5u
+#define PC_MENU_EMOJI 6u
+#define PC_MAX_MENU_ITEMS 32u
+#define PC_MENU_ITEM_NEEDS_TEXT 1u /* Only on messages that have text. */
+#define PC_MENU_ICON_NONE 0u
+#define PC_MENU_ICON_COPY 1u    /* As on Copy Text. */
+#define PC_MENU_ICON_LINK 2u    /* As on Copy Message Link. */
+#define PC_MENU_ICON_ID 3u      /* As on Copy Message ID. */
+#define PC_MENU_ICON_SEARCH 4u  /* As on Search with Google. */
+#define PC_MENU_ICON_OPEN 5u    /* An arrow out of a box: opens outside Phoenix. */
+#define PC_MENU_ICON_DETAILS 6u /* An i in a circle. */
+typedef struct pc_menu_item_v1 {
+    uint32_t struct_size;
+    uint32_t menu;     /* PC_MENU_* */
+    uint32_t flags;    /* PC_MENU_ITEM_* */
+    uint32_t icon;     /* PC_MENU_ICON_*; one the host does not know shows none. */
+    pc_str id;         /* 1 to 64 printable ASCII characters, passed back on a click. */
+    pc_str label;      /* 1 to 64 characters. */
+} pc_menu_item_v1;
+typedef void (PC_CALL *pc_menu_click_fn)(void *user, uint32_t menu, pc_str item, pc_str target);
+typedef struct pc_menus_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_items)(void *context, const pc_menu_item_v1 *items, size_t count);
+    /* Sets, or with NULL removes, the click handler. */
+    pc_status (PC_CALL *set_handler)(void *context, pc_menu_click_fn handler, void *user);
+} pc_menus_api_v1;
+
 /* Lookup "protoncord.send" with the "send" capability; needs the
  * messages: rewrite permission. The hook is called with each message the
  * user sends or edits, before it leaves: message is the edited message's
@@ -687,7 +731,13 @@ typedef struct pc_desktop_api_v1 {
      * program asked; PC_ERROR when Windows will not. */
     pc_status (PC_CALL *protect)(void *context, pc_bytes data, pc_bytes entropy, const pc_bytes_sink_v1 *sink);
     pc_status (PC_CALL *unprotect)(void *context, pc_bytes data, pc_bytes entropy, const pc_bytes_sink_v1 *sink);
+    /* Since ABI 1.9, so check struct_size: puts text on the clipboard, at
+     * most PC_MAX_CLIPBOARD_TEXT bytes. Needs "clipboard" under
+     * permissions.desktop and works only within a few seconds of the user
+     * clicking something of the plugin's, such as its menu item. */
+    pc_status (PC_CALL *set_clipboard_text)(void *context, pc_str text);
 } pc_desktop_api_v1;
+#define PC_MAX_CLIPBOARD_TEXT (1u << 20)
 
 /* Lookup "protoncord.devices" with the "devices" capability. */
 #define PC_SECURITY_KEY_LARGE_BLOB 1u  /* Read the credential's large blob. */
@@ -822,7 +872,7 @@ static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 lay
 static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-static_assert(sizeof(pc_desktop_api_v1) == 80, "unexpected pc_desktop_api_v1 layout");
+static_assert(sizeof(pc_desktop_api_v1) == 88, "unexpected pc_desktop_api_v1 layout");
 static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
@@ -834,6 +884,8 @@ static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
 static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
+static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
+static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -859,7 +911,7 @@ _Static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 la
 _Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 _Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 _Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-_Static_assert(sizeof(pc_desktop_api_v1) == 80, "unexpected pc_desktop_api_v1 layout");
+_Static_assert(sizeof(pc_desktop_api_v1) == 88, "unexpected pc_desktop_api_v1 layout");
 _Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 _Static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
@@ -871,6 +923,8 @@ _Static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout")
 _Static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 _Static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 _Static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
+_Static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
+_Static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

@@ -36,6 +36,25 @@ pub fn edit_body(body: &str, change: impl FnOnce(&mut Map<String, Value>) -> boo
     change(&mut fields).then(|| Value::Object(fields).to_string())
 }
 
+/// When a Discord ID (a snowflake) was made, in milliseconds since 1970.
+pub fn snowflake_millis(id: u64) -> u64 {
+    (id >> 22) + 1_420_070_400_000
+}
+
+/// The message a menu item was clicked on, from the click's target.
+pub fn clicked_message(target: &str) -> Option<Map<String, Value>> {
+    let Value::Object(mut target) = serde_json::from_str(target).ok()? else { return None };
+    match target.remove("message")? {
+        Value::Object(message) => Some(message),
+        _ => None,
+    }
+}
+
+/// A snowflake given as a string in a JSON object, such as a message's `id`.
+pub fn id_field(object: &Map<String, Value>, key: &str) -> Option<u64> {
+    object.get(key)?.as_str()?.parse().ok()
+}
+
 /// Discord's message flag that sends without notifying anyone.
 pub const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 
@@ -78,6 +97,15 @@ mod tests {
         assert_eq!(value["nonce"], "1");
         assert_eq!(edit_content(body, |text| Some(text.to_owned())), None);
         assert_eq!(edit_content(r#"{"content":""}"#, |_| Some("x".into())), None);
+    }
+
+    #[test]
+    fn clicked_messages_and_their_ids_are_read() {
+        let message = clicked_message(r#"{"message":{"id":"175928847299117063","channel_id":"2"}}"#).unwrap();
+        assert_eq!(id_field(&message, "id"), Some(175_928_847_299_117_063));
+        assert_eq!(snowflake_millis(175_928_847_299_117_063), 1_462_015_105_796);
+        assert!(clicked_message("{}").is_none());
+        assert!(clicked_message("not json").is_none());
     }
 
     #[test]

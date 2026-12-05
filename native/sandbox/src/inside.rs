@@ -1115,6 +1115,44 @@ unsafe extern "C" fn desktop_clipboard_text(_: *mut c_void, sink: *const TextSin
     unsafe { written(ask(host::DESKTOP_CLIPBOARD_TEXT, |_| {}), sink) }
 }
 
+unsafe extern "C" fn desktop_set_clipboard_text(_: *mut c_void, text_: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let value = check!(unsafe { text(text_) });
+    if value.len() > MAX_CLIPBOARD_TEXT {
+        return INVALID_ARGUMENT;
+    }
+    status(host::DESKTOP_SET_CLIPBOARD_TEXT, |request| {
+        request.str(value);
+    })
+}
+
+unsafe extern "C" fn menus_set_items(_: *mut c_void, items: *const MenuItemV1, count: usize) -> Status {
+    if (items.is_null() && count != 0) || count > MAX_MENU_ITEMS {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends `count` items for this call.
+    let items = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(items, count) } };
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        if (item.struct_size as usize) < size_of::<MenuItemV1>() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the plugin lends each item's text for this call.
+        let (id, label) = (check!(unsafe { text(item.id) }), check!(unsafe { text(item.label) }));
+        parsed.push((item.menu, item.flags, item.icon, id, label));
+    }
+    status(host::MENUS_SET_ITEMS, |request| {
+        request.u32(parsed.len() as u32);
+        for (menu, flags, icon, id, label) in &parsed {
+            request.u32(*menu).u32(*flags).u32(*icon).str(id).str(label);
+        }
+    })
+}
+
+unsafe extern "C" fn menus_set_handler(_: *mut c_void, handler: Option<MenuClickFn>, user: *mut c_void) -> Status {
+    register(host::MENUS_SET_HANDLER, handler.map(|call| call as usize), user)
+}
+
 unsafe extern "C" fn desktop_edit_file(_: *mut c_void, name: PcStr) -> Status {
     // SAFETY: the plugin lends the name for this call.
     let name = check!(unsafe { text(name) });
@@ -1463,6 +1501,7 @@ struct Tables {
     client: ClientApiV1,
     render: RenderApiV1,
     theme: ThemeApiV1,
+    menus: MenusApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1490,6 +1529,7 @@ impl Tables {
             protocol::CLIENT => (&raw const self.client).cast(),
             protocol::RENDER => (&raw const self.render).cast(),
             protocol::THEME => (&raw const self.theme).cast(),
+            protocol::MENUS => (&raw const self.menus).cast(),
             _ => null(),
         }
     }
@@ -1627,6 +1667,7 @@ static TABLES: Tables = Tables {
         read_file: desktop_read_file,
         protect: desktop_protect,
         unprotect: desktop_unprotect,
+        set_clipboard_text: desktop_set_clipboard_text,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,
@@ -1659,6 +1700,13 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set: client_set,
         clear: client_clear,
+    },
+    menus: MenusApiV1 {
+        struct_size: size_of::<MenusApiV1>() as u32,
+        version: MENUS_INTERFACE_VERSION,
+        context: null_mut(),
+        set_items: menus_set_items,
+        set_handler: menus_set_handler,
     },
     render: RenderApiV1 {
         struct_size: size_of::<RenderApiV1>() as u32,
@@ -1894,6 +1942,19 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
                     PcStr::from_borrowed(id),
                     channel,
                     value,
+                )
+            };
+        }
+        plugin::MENU_CLICK => {
+            let (handler, user) = (call.u64()?, call.u64()?);
+            let (menu, item, target) = (call.u32()?, call.str()?, call.str()?);
+            // SAFETY: as for a task; the text is lent for the call.
+            unsafe {
+                transmute::<usize, MenuClickFn>(handler as usize)(
+                    user as *mut c_void,
+                    menu,
+                    PcStr::from_borrowed(item),
+                    PcStr::from_borrowed(target),
                 )
             };
         }

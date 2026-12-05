@@ -189,6 +189,24 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(switch_themes_from_the_composer),
 }, Check {
+    folder: "copy-message-timestamp",
+    lines: &["[protonncord.copy-message-timestamp] active", "copied <t:"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(copy_a_timestamp),
+}, Check {
+    folder: "view-raw",
+    lines: &["[protonncord.view-raw] active", "showing a message's raw data", "copied from the raw message"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(view_a_raw_message),
+}, Check {
+    folder: "base-decoder",
+    lines: &["[protonncord.base-decoder] active", "that decode to text", "copied the decoded text"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(decode_a_message),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -823,6 +841,156 @@ fn send_with_a_signature(phoenix: &Phoenix, captures: &Path) -> Result {
         Some(next) if next.text.contains("a chronic discord user") => Ok(()),
         next => Err(format!("the line after the sent one reads {:?}, not the signature", next.map(|line| &line.text))),
     }
+}
+
+/// `text` without spaces, in lower case: OCR splits and joins words.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<String>().to_lowercase()
+}
+
+/// Sends a line in the @Protonn DM, opens its menu with a right-click and
+/// clicks `item` on it. Returns the sent line.
+fn pick_from_a_message_menu(phoenix: &Phoenix, captures: &Path, name: &str, text: &str, item: &str) -> Result<String> {
+    let (line, lines) = send_a_line(phoenix, captures, name, text)?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    let (x, y) = sent.center();
+    screen::right_click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let menu = screen::capture(window)?;
+    menu.save(&captures.join(format!("{name}-menu.bmp")));
+    let shown = screen::read_text(&menu)?;
+    // The item's icon is sometimes read as a letter or two before it.
+    let wanted = squeezed(item);
+    let is_item = |text: &str| {
+        let text = squeezed(text);
+        text.ends_with(&wanted) && text.len() <= wanted.len() + 2
+    };
+    let Some(entry) = shown.iter().find(|shown| is_item(&shown.text)) else {
+        let read: Vec<&str> = shown.iter().map(|shown| shown.text.as_str()).collect();
+        return Err(format!("the message's menu has no \"{item}\"; the window reads {read:?}"));
+    };
+    let (x, y) = entry.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    screen::capture(window)?.save(&captures.join(format!("{name}-clicked.bmp")));
+    Ok(line)
+}
+
+/// Waits for the clipboard to hold text other than `before`.
+fn copied(before: &Option<String>) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match crate::clipboard::text() {
+            Some(text) if Some(&text) != before.as_ref() => return Ok(text),
+            _ if Instant::now() > deadline => return Err("nothing new was copied".into()),
+            _ => thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
+/// Waits for the plugin's window titled `title`, saves a capture of it and
+/// returns it with what it reads.
+fn plugin_window(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<(HWND, Vec<screen::Line>)> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let window = loop {
+        if let Some(window) = screen::find_titled(phoenix.pid, title) {
+            break window;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("no window titled \"{title}\" opened"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    thread::sleep(Duration::from_secs(1));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    Ok((window, screen::read_text(&capture)?))
+}
+
+/// Presses `button` in the plugin's window and checks that it closed.
+fn press(phoenix: &Phoenix, window: HWND, title: &str, button: &str) -> Result {
+    if !screen::press_button(window, button) {
+        return Err(format!("the window has no \"{button}\" button"));
+    }
+    thread::sleep(Duration::from_secs(2));
+    if screen::find_titled(phoenix.pid, title).is_some() {
+        return Err(format!("the window stayed open after \"{button}\""));
+    }
+    Ok(())
+}
+
+/// Copies a sent line's timestamp from its menu and checks the clipboard
+/// holds Discord's markdown for about when it was sent.
+fn copy_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    let before = crate::clipboard::text();
+    let line = pick_from_a_message_menu(phoenix, captures, "timestamp", "timestamp check", "Copy Timestamp")?;
+    let sent: u64 = line.rsplit(' ').next().and_then(|stamp| stamp.parse().ok()).unwrap_or_default();
+    let text = copied(&before)?;
+    let seconds: u64 = text
+        .strip_prefix("<t:")
+        .and_then(|rest| rest.strip_suffix(":f>"))
+        .and_then(|seconds| seconds.parse().ok())
+        .ok_or_else(|| format!("the clipboard holds {text:?}, not a timestamp"))?;
+    // The stamp is taken before the line is typed and sent.
+    if !(sent..sent + 60).contains(&seconds) {
+        return Err(format!("copied {text} for a line sent at {sent}"));
+    }
+    println!("Copied {text} for a line sent at {sent}.");
+    Ok(())
+}
+
+/// Opens View Raw on a sent line with markdown in it, checks the window
+/// shows it, and copies its text exactly as written.
+fn view_a_raw_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    const TITLE: &str = "Raw message";
+    let _saved = crate::clipboard::Saved::take();
+    let before = crate::clipboard::text();
+    let line = pick_from_a_message_menu(phoenix, captures, "raw", "view raw check **bold**", "View Raw")?;
+    let (window, lines) = plugin_window(phoenix, captures, TITLE, "raw-window")?;
+    // OCR splits the window's small text at random, so it is read as one.
+    // What it reads is never printed: the data holds the DM's channel ID.
+    let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
+    for wanted in ["content:", "\"global_name\":"] {
+        if !read.contains(wanted) {
+            return Err(format!("the window does not show {wanted}; see raw-window.bmp"));
+        }
+    }
+    press(phoenix, window, TITLE, "Copy Content")?;
+    let text = copied(&before)?;
+    if text != line {
+        return Err(format!("copied {text:?}, not the line as written, {line:?}"));
+    }
+    println!("View Raw showed the line and copied it as written: {text:?}.");
+    Ok(())
+}
+
+/// Sends a line with Base64 in it, decodes it from its menu, checks the
+/// window shows the decoded text, and copies it.
+fn decode_a_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    const TITLE: &str = "Decoded Base64";
+    const DECODED: &str = "hello from base64";
+    let _saved = crate::clipboard::Saved::take();
+    let before = crate::clipboard::text();
+    pick_from_a_message_menu(phoenix, captures, "base64", "base64 check aGVsbG8gZnJvbSBiYXNlNjQ=", "Decode Base64")?;
+    let (window, lines) = plugin_window(phoenix, captures, TITLE, "base64-window")?;
+    let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
+    if !read.contains(&squeezed(DECODED)) {
+        return Err(format!("the window does not show \"{DECODED}\"; see base64-window.bmp"));
+    }
+    press(phoenix, window, TITLE, "Copy")?;
+    let text = copied(&before)?;
+    if !text.lines().any(|line| line == DECODED) {
+        return Err(format!("copied {text:?}, not \"{DECODED}\""));
+    }
+    println!("Decode Base64 showed and copied {DECODED:?}.");
+    Ok(())
 }
 
 /// Opens the @Protonn DM and types in its message box without sending,

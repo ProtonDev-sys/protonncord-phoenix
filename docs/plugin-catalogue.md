@@ -113,8 +113,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | Plugin | What it does | Status |
 |---|---|---|
 | MessageLogger | Deleted and edited messages, edit history, ghost pings. Folds in MessageLoggerEnhanced | planned |
-| ViewRaw | Folds in the ViewRaw variant | planned |
-| BaseDecoder | Decode Base64 text in messages | planned |
+| ViewRaw | View Raw on a message's menu shows its text as written and its data as JSON, with buttons that copy either | done |
+| BaseDecoder | Decode Base64 on a message's menu shows the Base64 in it decoded, with a button that copies it | done |
 | MessageLinkEmbeds | Background color for messages in rich embeds | planned |
 | MessageLinkTooltip | Show tooltip when hovering over message links | planned |
 | NormalizeMessageLinks | Turns Canary and PTB links into discord.com links, in what you send and what chat shows | done |
@@ -164,7 +164,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ExportMessages | Open the exported file in the default file handler after export | planned |
 | MessageImage | Copy a message as a PNG | planned |
 | Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned |
-| CopyMessageTimestamp | Adds message context menu items to copy Discord timestamp markdown | planned |
+| CopyMessageTimestamp | Items on a message's menu copy when it was sent as Discord timestamp markdown | done |
 | CopyAttachmentLinks | Adds message context menu items to copy attachment URLs or Markdown links | planned |
 | DownloadAllAttachments | Adds a popover button to download all attachments in a message at once | planned |
 | ReverseImageSearch | Adds ImageSearch to image context menus | planned |

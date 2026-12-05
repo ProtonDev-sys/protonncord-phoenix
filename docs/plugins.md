@@ -110,6 +110,18 @@ A button beside the message box lists Discord's own colours and every theme that
 
 Draws Phoenix's text in fonts installed on your PC: one for text (and headings, unless switched off) and one for code. Name a font as Settings > Fonts in Windows shows it. A font that is not installed is not used, and the settings page says so.
 
+## CopyMessageTimestamp
+
+A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which copy when it was sent as Discord timestamp markdown, such as `<t:1796427351:f>`. Pasted into a message, everyone sees it in their own time zone. **Copy Date** and **Copy Time** can be switched on as well, and any of them off.
+
+## ViewRaw
+
+**View Raw** on a message's menu opens a window with the message's text exactly as it was written, markdown and all, and below it what Phoenix knows of the message as JSON: its ID, channel, author, time, type and flags. **Copy Content** and **Copy Data** copy either. The data can be switched off.
+
+## BaseDecoder
+
+**Decode Base64** on the menu of a message with text decodes the Base64 in it and shows what decodes to readable text, with **Copy**. Runs of fewer than four characters are skipped, as in the original. It can show each piece of Base64 above what it decodes to.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

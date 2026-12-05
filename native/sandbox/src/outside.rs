@@ -1075,6 +1075,44 @@ impl Inner {
                 reply.i32(status).str(&output.0);
                 erase(output.0.into_bytes());
             }
+            host::DESKTOP_SET_CLIPBOARD_TEXT => {
+                let text = call.str()?;
+                reply.i32(self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    (table.set_clipboard_text)(table.context, PcStr::from_borrowed(text))
+                }));
+            }
+            host::MENUS_SET_ITEMS => {
+                // Three numbers and two lengths at the least.
+                let count = call.count(20)?;
+                let mut parsed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    parsed.push((call.u32()?, call.u32()?, call.u32()?, call.str()?, call.str()?));
+                }
+                let items: Vec<MenuItemV1> = parsed
+                    .iter()
+                    .map(|&(menu, flags, icon, id, label)| MenuItemV1 {
+                        struct_size: size_of::<MenuItemV1>() as u32,
+                        menu,
+                        flags,
+                        icon,
+                        id: PcStr::from_borrowed(id),
+                        label: PcStr::from_borrowed(label),
+                    })
+                    .collect();
+                reply.i32(self.with(protocol::MENUS, |table: &MenusApiV1| unsafe {
+                    (table.set_items)(table.context, items.as_ptr(), items.len())
+                }));
+            }
+            host::MENUS_SET_HANDLER => {
+                let (handler, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::MENUS, |table: &MenusApiV1| unsafe {
+                    if handler == 0 {
+                        (table.set_handler)(table.context, None, null_mut())
+                    } else {
+                        (table.set_handler)(table.context, Some(remote_menu_click), self.remember([handler, 0], user))
+                    }
+                }));
+            }
             host::DESKTOP_EDIT_FILE => {
                 let name = call.str()?;
                 reply.i32(self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
@@ -1350,6 +1388,19 @@ unsafe extern "C" fn remote_ui_event(user: *mut c_void, id: PcStr, channel: u64,
         };
         let _ = remote.ask(plugin::UI_EVENT, |request| {
             request.u64(remote.functions[0]).u64(remote.user).str(id).u64(channel).u8(value);
+        });
+    });
+}
+
+unsafe extern "C" fn remote_menu_click(user: *mut c_void, menu: u32, item: PcStr, target: PcStr) {
+    contained((), || {
+        // SAFETY: the host passes back what was registered, and lends the
+        // text for this call.
+        let (Some(remote), Ok(item), Ok(target)) = (unsafe { (remote(user), item.as_str(), target.as_str()) }) else {
+            return;
+        };
+        let _ = remote.ask(plugin::MENU_CLICK, |request| {
+            request.u64(remote.functions[0]).u64(remote.user).u32(menu).str(item).str(target);
         });
     });
 }

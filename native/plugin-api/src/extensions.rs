@@ -24,6 +24,39 @@ pub const MAX_REQUEST_RULES: usize = 64;
 /// empty.
 pub const REQUESTS_NO_METRICS: u32 = 1;
 
+pub const MENUS_INTERFACE_NAME: &str = "protoncord.menus";
+pub const MENUS_INTERFACE_VERSION: u32 = 1;
+/// A message's menu: right-click on a message.
+pub const MENU_MESSAGE: u32 = 1;
+/// A user's menu: right-click on a name or an avatar.
+pub const MENU_USER: u32 = 2;
+/// A channel's menu: right-click on a channel or a DM in the list.
+pub const MENU_CHANNEL: u32 = 3;
+/// A server's menu: right-click on a server's icon.
+pub const MENU_GUILD: u32 = 4;
+/// The menu of an image, attachment or link.
+pub const MENU_MEDIA: u32 = 5;
+/// An emoji's menu.
+pub const MENU_EMOJI: u32 = 6;
+/// The most items one plugin may add.
+pub const MAX_MENU_ITEMS: usize = 32;
+/// Show the item only on messages that have text.
+pub const MENU_ITEM_NEEDS_TEXT: u32 = 1;
+/// No icon beside the item.
+pub const MENU_ICON_NONE: u32 = 0;
+/// Phoenix's Copy icon, as on Copy Text.
+pub const MENU_ICON_COPY: u32 = 1;
+/// Phoenix's link icon, as on Copy Message Link.
+pub const MENU_ICON_LINK: u32 = 2;
+/// Phoenix's ID icon, as on Copy Message ID.
+pub const MENU_ICON_ID: u32 = 3;
+/// Phoenix's search icon, as on Search with Google.
+pub const MENU_ICON_SEARCH: u32 = 4;
+/// Phoenix's arrow out of a box, for opening something outside Phoenix.
+pub const MENU_ICON_OPEN: u32 = 5;
+/// Phoenix's i in a circle, for details.
+pub const MENU_ICON_DETAILS: u32 = 6;
+
 pub const SEND_INTERFACE_NAME: &str = "protoncord.send";
 pub const SEND_INTERFACE_VERSION: u32 = 1;
 /// A send hook's answer: leave the message as it is.
@@ -111,6 +144,44 @@ pub struct SpotifyApiV1 {
     pub configure: SpotifyConfigureFn,
 }
 
+/// Called on a host worker thread when the user clicks one of the plugin's
+/// menu items: `(user, menu, item, target)`. `menu` is the `MENU_*` kind,
+/// `item` the item's ID and `target` a JSON object describing what the menu
+/// was opened on.
+pub type MenuClickFn = unsafe extern "C" fn(*mut c_void, u32, PcStr, PcStr);
+pub type MenusSetItemsFn = unsafe extern "C" fn(*mut c_void, *const MenuItemV1, usize) -> Status;
+pub type MenusSetHandlerFn = unsafe extern "C" fn(*mut c_void, Option<MenuClickFn>, *mut c_void) -> Status;
+
+/// One item a plugin adds to Phoenix's menus.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MenuItemV1 {
+    pub struct_size: u32,
+    /// The `MENU_*` kind of menu it is added to.
+    pub menu: u32,
+    /// `MENU_ITEM_*` flags.
+    pub flags: u32,
+    /// The `MENU_ICON_*` beside it. A host that does not know the icon
+    /// shows none.
+    pub icon: u32,
+    /// Passed back on a click: 1 to 64 printable ASCII characters.
+    pub id: PcStr,
+    /// What the menu shows: 1 to 64 characters.
+    pub label: PcStr,
+}
+
+#[repr(C)]
+pub struct MenusApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub context: *mut c_void,
+    /// Replaces this plugin's items (at most `MAX_MENU_ITEMS`); none removes
+    /// them, as does unloading.
+    pub set_items: MenusSetItemsFn,
+    /// Sets, or with `None` removes, the handler told about clicks.
+    pub set_handler: MenusSetHandlerFn,
+}
+
 #[repr(C)]
 pub struct SendApiV1 {
     pub struct_size: u32,
@@ -158,6 +229,18 @@ pub struct BlockedMessagesApiV1 {
 }
 
 impl Host {
+    pub fn menus(self) -> Result<Menus, Status> {
+        let table = self.lookup::<MenusApiV1>(MENUS_INTERFACE_NAME, MENUS_INTERFACE_VERSION)?;
+        // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
+        let valid = unsafe {
+            (*table).struct_size as usize >= size_of::<MenusApiV1>()
+                && (*table).version >= MENUS_INTERFACE_VERSION
+                && (&raw const (*table).set_items).cast::<Option<MenusSetItemsFn>>().read().is_some()
+                && (&raw const (*table).set_handler).cast::<Option<MenusSetHandlerFn>>().read().is_some()
+        };
+        valid.then_some(Menus { table }).ok_or(INCOMPATIBLE_ABI)
+    }
+
     pub fn requests(self) -> Result<Requests, Status> {
         let table = self.lookup::<RequestsApiV1>(REQUESTS_INTERFACE_NAME, REQUESTS_INTERFACE_VERSION)?;
         // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
@@ -416,6 +499,92 @@ pub struct Outgoing<'a> {
 }
 
 type BoxedSendHook = Box<dyn Fn(&Outgoing<'_>) -> Option<String> + Send + Sync>;
+
+/// An item for [`Menus::set_items`].
+#[derive(Clone, Copy, Debug)]
+pub struct MenuItem<'a> {
+    /// The `MENU_*` kind of menu it is added to.
+    pub menu: u32,
+    /// Passed back on a click.
+    pub id: &'a str,
+    /// What the menu shows.
+    pub label: &'a str,
+    /// `MENU_ITEM_*` flags.
+    pub flags: u32,
+    /// The `MENU_ICON_*` beside it.
+    pub icon: u32,
+}
+
+/// A click on one of the plugin's menu items.
+pub struct MenuClick<'a> {
+    /// The `MENU_*` kind of menu.
+    pub menu: u32,
+    /// The item's ID.
+    pub item: &'a str,
+    /// What the menu was opened on, as a JSON object: for a message,
+    /// `{"message": {"id", "channel_id", "author", "content", "timestamp", ...}}`.
+    pub target: &'a str,
+}
+
+type BoxedMenuHandler = Box<dyn Fn(&MenuClick<'_>) + Send + Sync>;
+
+#[derive(Clone, Copy)]
+pub struct Menus {
+    table: *const MenusApiV1,
+}
+
+// SAFETY: the host owns the immutable table for the plugin's lifetime.
+unsafe impl Send for Menus {}
+unsafe impl Sync for Menus {}
+
+impl Menus {
+    /// Replaces this plugin's menu items.
+    pub fn set_items(self, items: &[MenuItem<'_>]) -> Result<(), Status> {
+        let items: Vec<MenuItemV1> = items
+            .iter()
+            .map(|item| MenuItemV1 {
+                struct_size: size_of::<MenuItemV1>() as u32,
+                menu: item.menu,
+                flags: item.flags,
+                icon: item.icon,
+                id: PcStr::from_borrowed(item.id),
+                label: PcStr::from_borrowed(item.label),
+            })
+            .collect();
+        let table = unsafe { &*self.table };
+        // SAFETY: the items and the text they borrow live for this call.
+        status_result(unsafe { (table.set_items)(table.context, items.as_ptr(), items.len()) })
+    }
+
+    /// Sets the handler told about clicks on the plugin's items. It runs on
+    /// a host worker thread, so it may block, show a dialog or put text on
+    /// the clipboard.
+    pub fn set_handler(self, handler: impl Fn(&MenuClick<'_>) + Send + Sync + 'static) -> Result<(), Status> {
+        // The handler lives until the plugin unloads; replacing it keeps the
+        // old one, which the host may still be calling.
+        let user: *mut BoxedMenuHandler = Box::into_raw(Box::new(Box::new(handler)));
+        let table = unsafe { &*self.table };
+        // SAFETY: the trampoline matches the handler's type and `user` lives
+        // for as long as the plugin.
+        status_result(unsafe { (table.set_handler)(table.context, Some(menu_trampoline), user.cast()) })
+    }
+
+    /// Removes the click handler.
+    pub fn clear_handler(self) -> Result<(), Status> {
+        let table = unsafe { &*self.table };
+        status_result(unsafe { (table.set_handler)(table.context, None, std::ptr::null_mut()) })
+    }
+}
+
+unsafe extern "C" fn menu_trampoline(user: *mut c_void, menu: u32, item: PcStr, target: PcStr) {
+    let _ = catch_boundary(|| {
+        // SAFETY: `user` is the handler `Menus::set_handler` registered; the
+        // text is lent for this call.
+        let handler = unsafe { &*user.cast::<BoxedMenuHandler>() };
+        let (Ok(item), Ok(target)) = (unsafe { item.as_str() }, unsafe { target.as_str() }) else { return };
+        handler(&MenuClick { menu, item, target });
+    });
+}
 
 #[derive(Clone, Copy)]
 pub struct SendHooks {

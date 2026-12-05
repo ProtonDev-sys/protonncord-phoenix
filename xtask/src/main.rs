@@ -2,6 +2,7 @@
 
 mod backdrop;
 mod catalogue;
+mod clipboard;
 mod e2e;
 mod files;
 mod headless;

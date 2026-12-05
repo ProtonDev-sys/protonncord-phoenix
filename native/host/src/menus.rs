@@ -1,0 +1,410 @@
+//! `protoncord.menus`: items plugins add to Phoenix's menus, and what each
+//! click was on. The menu hooks (for a message's menu, the one Translate
+//! uses in `translation::phoenix`) ask here which items to add when a menu is
+//! built, and pass a click back with what the menu was opened on.
+//!
+//! Every plugin's items come after Phoenix's own, in the order the plugins
+//! first set them, below a separator of their own.
+
+use protoncord_phoenix_api::{MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE};
+use serde_json::{Map, Value, json};
+use std::{
+    ffi::c_void,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+
+/// The kinds of menu this build can add to.
+pub(crate) const SUPPORTED: &[u32] = &[MENU_MESSAGE];
+/// The most characters of an item's label.
+pub(crate) const MAX_LABEL: usize = 64;
+/// The most bytes of a message's text given to a plugin.
+const MAX_CONTENT: usize = 64 * 1024;
+
+/// One item a plugin adds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Item {
+    pub(crate) menu: u32,
+    pub(crate) flags: u32,
+    pub(crate) id: String,
+    pub(crate) label: String,
+    /// The `MENU_ICON_*` beside it.
+    pub(crate) icon: u32,
+}
+
+impl Item {
+    /// The item with the `MENU_ICON_*` beside it. An icon the host does not
+    /// know shows none.
+    pub(crate) fn with_icon(self, icon: u32) -> Self {
+        Self { icon, ..self }
+    }
+
+    /// The item as the plugin set it, if it is one a menu can show.
+    pub(crate) fn new(menu: u32, flags: u32, id: &str, label: &str) -> Result<Self, bool> {
+        let id_ok = (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic());
+        let label = label.trim();
+        let label_ok = (1..=MAX_LABEL).contains(&label.chars().count()) && !label.chars().any(char::is_control);
+        if !id_ok || !label_ok || !(MENU_MESSAGE..=protoncord_phoenix_api::MENU_EMOJI).contains(&menu) || flags & !MENU_ITEM_NEEDS_TEXT != 0 {
+            return Err(false);
+        }
+        if !SUPPORTED.contains(&menu) {
+            // A kind of menu this build has no place for.
+            return Err(true);
+        }
+        Ok(Self { menu, flags, id: id.to_owned(), label: label.to_owned(), icon: 0 })
+    }
+}
+
+/// What a click is told about the plugin: the item's menu and ID, and what
+/// the menu was opened on.
+pub(crate) type Handler = Arc<dyn Fn(u32, &str, &Target) + Send + Sync>;
+
+struct Registration {
+    owner: u64,
+    items: Vec<Item>,
+    handler: Option<Handler>,
+}
+
+static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+/// A bit for each kind of menu some plugin has items for, so building a
+/// menu no plugin adds to costs nothing.
+static KINDS: AtomicU32 = AtomicU32::new(0);
+
+fn registrations() -> std::sync::MutexGuard<'static, Vec<Registration>> {
+    REGISTRATIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn update(registrations: &mut Vec<Registration>) {
+    registrations.retain(|registration| !registration.items.is_empty() || registration.handler.is_some());
+    let kinds = registrations
+        .iter()
+        .flat_map(|registration| &registration.items)
+        .fold(0, |kinds, item| kinds | 1 << item.menu);
+    KINDS.store(kinds, Ordering::Release);
+}
+
+fn with_owner(owner: u64, change: impl FnOnce(&mut Registration)) {
+    let mut registrations = registrations();
+    if let Some(registration) = registrations.iter_mut().find(|registration| registration.owner == owner) {
+        change(registration);
+    } else {
+        let mut registration = Registration { owner, items: Vec::new(), handler: None };
+        change(&mut registration);
+        registrations.push(registration);
+    }
+    update(&mut registrations);
+}
+
+pub(crate) fn set_items(owner: u64, items: Vec<Item>) {
+    with_owner(owner, |registration| registration.items = items);
+}
+
+pub(crate) fn set_handler(owner: u64, handler: Option<Handler>) {
+    with_owner(owner, |registration| registration.handler = handler);
+}
+
+pub(crate) fn revoke(owner: u64) {
+    let mut registrations = registrations();
+    registrations.retain(|registration| registration.owner != owner);
+    update(&mut registrations);
+}
+
+/// Whether any plugin adds to menus of this kind.
+pub(crate) fn wanted(menu: u32) -> bool {
+    KINDS.load(Ordering::Acquire) & 1 << menu != 0
+}
+
+/// One item to add to a menu being built.
+pub(crate) struct Shown {
+    pub(crate) owner: u64,
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) icon: u32,
+}
+
+/// The items to add to a menu of this kind opened on `target`, in order.
+pub(crate) fn items(menu: u32, target: &Target) -> Vec<Shown> {
+    let has_text = target.has_text();
+    registrations()
+        .iter()
+        .flat_map(|registration| {
+            registration
+                .items
+                .iter()
+                .filter(move |item| item.menu == menu && (has_text || item.flags & MENU_ITEM_NEEDS_TEXT == 0))
+                .map(|item| Shown {
+                    owner: registration.owner,
+                    id: item.id.clone(),
+                    label: item.label.clone(),
+                    icon: item.icon,
+                })
+        })
+        .collect()
+}
+
+/// Tells the plugin that owns the item that it was clicked. Called on
+/// Phoenix's UI thread; the plugin is told on a thread of its own.
+pub(crate) fn click(owner: u64, menu: u32, id: &str, target: &Arc<Target>) {
+    let handler = registrations()
+        .iter()
+        .find(|registration| registration.owner == owner)
+        .and_then(|registration| registration.handler.clone());
+    let Some(handler) = handler else { return };
+    let (id, target) = (id.to_owned(), Arc::clone(target));
+    let _ = std::thread::Builder::new().name("protoncord-menu-click".into()).spawn(move || {
+        handler(menu, &id, &target);
+    });
+}
+
+/// What a menu was opened on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub(crate) message: Option<MessageTarget>,
+}
+
+impl Target {
+    fn has_text(&self) -> bool {
+        self.message.as_ref().is_some_and(|message| message.content.as_deref().is_some_and(|text| !text.is_empty()))
+    }
+
+    /// The JSON object a plugin is given. Without `read_selected` a
+    /// message is only where it is.
+    pub(crate) fn json(&self, read_selected: bool) -> String {
+        let mut object = Map::new();
+        if let Some(message) = &self.message {
+            object.insert("message".into(), message.json(read_selected));
+        }
+        Value::Object(object).to_string()
+    }
+}
+
+/// A message, as far as its menu knows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MessageTarget {
+    pub(crate) id: u64,
+    pub(crate) channel_id: u64,
+    pub(crate) author_id: u64,
+    pub(crate) username: Option<String>,
+    pub(crate) global_name: Option<String>,
+    /// `None` where it is not the plugin's to read, such as a conversation
+    /// Secure Messaging protects.
+    pub(crate) content: Option<String>,
+    pub(crate) kind: u8,
+    pub(crate) flags: u32,
+}
+
+impl MessageTarget {
+    fn json(&self, read_selected: bool) -> Value {
+        let mut object = Map::new();
+        object.insert("id".into(), self.id.to_string().into());
+        object.insert("channel_id".into(), self.channel_id.to_string().into());
+        if read_selected {
+            if self.author_id != 0 {
+                object.insert(
+                    "author".into(),
+                    json!({
+                        "id": self.author_id.to_string(),
+                        "username": self.username,
+                        "global_name": self.global_name,
+                    }),
+                );
+            }
+            if let Some(content) = &self.content {
+                object.insert("content".into(), content.clone().into());
+            }
+            object.insert("timestamp".into(), timestamp(self.id).into());
+            object.insert("type".into(), self.kind.into());
+            object.insert("flags".into(), self.flags.into());
+        }
+        Value::Object(object)
+    }
+}
+
+/// When a snowflake was made, as ISO 8601 in UTC with milliseconds.
+pub(crate) fn timestamp(id: u64) -> String {
+    let millis = (id >> 22) + 1_420_070_400_000;
+    let (seconds, millis) = (millis / 1000, millis % 1000);
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Howard Hinnant's days-to-civil.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+/// Whether `length` bytes at `pointer` are committed memory that can be
+/// read: for fields whose layout was learned rather than checked.
+pub(crate) fn readable(pointer: usize, length: usize) -> bool {
+    if pointer == 0 || length == 0 {
+        return pointer != 0;
+    }
+    let Some(end) = pointer.checked_add(length) else { return false };
+    let mut at = pointer;
+    while at < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries only; `info` is a valid output.
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return false;
+        }
+        if info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || info.Protect == 0 {
+            return false;
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+    true
+}
+
+/// The text of an `Arc<str>` stored as its inner pointer and length, if it
+/// is readable UTF-8 of at most `max` bytes.
+///
+/// # Safety
+/// `pair` must be readable for 16 bytes.
+pub(crate) unsafe fn arc_str(pair: *const [usize; 2], max: usize) -> Option<String> {
+    // SAFETY: guaranteed by the caller.
+    let [arc, length] = unsafe { pair.read() };
+    if arc == 0 || length > max || !readable(arc, 16 + length) {
+        return None;
+    }
+    // SAFETY: the range was checked to be committed memory.
+    let bytes = unsafe { std::slice::from_raw_parts((arc + 16) as *const u8, length) };
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+// `Message` (see docs/phoenix-internals.md).
+const MESSAGE_AUTHOR: usize = 0x1c0;
+const MESSAGE_CONTENT: usize = 0x1c8;
+const MESSAGE_ID: usize = 0x1d8;
+const MESSAGE_CHANNEL: usize = 0x1e0;
+const MESSAGE_FLAGS: usize = 0x200;
+const MESSAGE_KIND: usize = 0x29d;
+// `User`, after `ArcInner`'s two counts: from its serializer.
+const USER_ID: usize = 0x10 + 0x40;
+const USER_USERNAME: usize = 0x10 + 0x30;
+const USER_GLOBAL_NAME: usize = 0x10 + 0x48;
+
+/// What a message's menu tells a plugin about the message.
+///
+/// # Safety
+/// `message` must be a live `Message`.
+pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<Target> {
+    if message.is_null() || !readable(message as usize, 0x2a0) {
+        return None;
+    }
+    // SAFETY: the message was checked to be readable for its whole size.
+    unsafe {
+        let id = message.add(MESSAGE_ID).cast::<u64>().read();
+        let channel_id = message.add(MESSAGE_CHANNEL).cast::<u64>().read();
+        if id == 0 || channel_id == 0 {
+            return None;
+        }
+        // A conversation Secure Messaging protects holds envelopes, not
+        // what was written; its text is not the plugin's to read.
+        let protected = account == 0 || crate::policy::try_is_protected(account, channel_id) != Some(false);
+        let content = if protected { None } else { arc_str(message.add(MESSAGE_CONTENT).cast(), MAX_CONTENT) };
+        let author = message.add(MESSAGE_AUTHOR).cast::<usize>().read();
+        let (author_id, username, global_name) = if readable(author, USER_GLOBAL_NAME + 16) {
+            let user = author as *const u8;
+            (
+                user.add(USER_ID).cast::<u64>().read(),
+                arc_str(user.add(USER_USERNAME).cast(), 64),
+                arc_str(user.add(USER_GLOBAL_NAME).cast(), 128),
+            )
+        } else {
+            (0, None, None)
+        };
+        Some(Target {
+            message: Some(MessageTarget {
+                id,
+                channel_id,
+                author_id,
+                username,
+                global_name,
+                content,
+                kind: message.add(MESSAGE_KIND).read(),
+                flags: message.add(MESSAGE_FLAGS).cast::<u32>().read(),
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snowflakes_tell_their_time() {
+        // Discord's own example snowflake.
+        assert_eq!(timestamp(175_928_847_299_117_063), "2016-04-30T11:18:25.796Z");
+        assert_eq!(timestamp(0), "2015-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn items_are_checked() {
+        assert!(Item::new(MENU_MESSAGE, 0, "copy", "Copy").is_ok());
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "", "Copy"), Err(false));
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "has space", "Copy"), Err(false));
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", ""), Err(false));
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", "a\nb"), Err(false));
+        assert_eq!(Item::new(MENU_MESSAGE, 8, "copy", "Copy"), Err(false));
+        assert_eq!(Item::new(99, 0, "copy", "Copy"), Err(false));
+        assert_eq!(Item::new(protoncord_phoenix_api::MENU_EMOJI, 0, "copy", "Copy"), Err(true));
+    }
+
+    #[test]
+    fn a_message_without_read_selected_is_only_where_it_is() {
+        let target = Target {
+            message: Some(MessageTarget {
+                id: 175_928_847_299_117_063,
+                channel_id: 2,
+                author_id: 3,
+                username: Some("someone".into()),
+                global_name: None,
+                content: Some("hello".into()),
+                kind: 0,
+                flags: 4,
+            }),
+        };
+        let bare: Value = serde_json::from_str(&target.json(false)).unwrap();
+        assert_eq!(bare, json!({"message": {"id": "175928847299117063", "channel_id": "2"}}));
+        let full: Value = serde_json::from_str(&target.json(true)).unwrap();
+        assert_eq!(full["message"]["content"], "hello");
+        assert_eq!(full["message"]["author"]["username"], "someone");
+        assert_eq!(full["message"]["timestamp"], "2016-04-30T11:18:25.796Z");
+        assert_eq!(full["message"]["flags"], 4);
+    }
+
+    #[test]
+    fn items_follow_registration_order_and_need_text_when_asked() {
+        let owners = [0xfeed_0001, 0xfeed_0002];
+        set_items(owners[1], vec![Item::new(MENU_MESSAGE, MENU_ITEM_NEEDS_TEXT, "b", "B").unwrap()]);
+        set_items(owners[0], vec![Item::new(MENU_MESSAGE, 0, "a", "A").unwrap()]);
+        assert!(wanted(MENU_MESSAGE));
+        let with_text = Target {
+            message: Some(MessageTarget { id: 1, channel_id: 1, content: Some("x".into()), ..Default::default() }),
+        };
+        let ids: Vec<String> = items(MENU_MESSAGE, &with_text)
+            .into_iter()
+            .filter(|shown| owners.contains(&shown.owner))
+            .map(|shown| shown.id)
+            .collect();
+        assert_eq!(ids, ["b", "a"]);
+        let without = Target { message: Some(MessageTarget { id: 1, channel_id: 1, ..Default::default() }) };
+        assert!(items(MENU_MESSAGE, &without).iter().all(|shown| shown.id != "b"));
+        revoke(owners[0]);
+        revoke(owners[1]);
+    }
+}

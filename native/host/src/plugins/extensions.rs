@@ -24,6 +24,7 @@ pub(super) fn revoke(owner: u64) {
     crate::net::revoke(owner);
     crate::devices::revoke(owner);
     crate::client::revoke(owner);
+    crate::menus::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -91,6 +92,87 @@ pub(super) unsafe extern "C" fn set_request_rules(
         requests::set(owner, parsed);
         if !context.generation.is_active() {
             requests::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn set_menu_items(
+    context: *mut c_void,
+    items: *const protoncord_phoenix_api::MenuItemV1,
+    count: usize,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "menus", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if count > protoncord_phoenix_api::MAX_MENU_ITEMS || (count > 0 && (items.is_null() || !items.is_aligned())) {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the caller lends `count` items for this call.
+        let items = if count == 0 { &[][..] } else { unsafe { slice::from_raw_parts(items, count) } };
+        let mut parsed = Vec::with_capacity(items.len());
+        for item in items {
+            if (item.struct_size as usize) < size_of::<protoncord_phoenix_api::MenuItemV1>() {
+                return INVALID_ARGUMENT;
+            }
+            let (Ok(id), Ok(label)) = (pc_str(item.id, "menu item ID"), pc_str(item.label, "menu item label")) else {
+                return INVALID_ARGUMENT;
+            };
+            match crate::menus::Item::new(item.menu, item.flags, id, label) {
+                Ok(shown) => parsed.push(shown.with_icon(item.icon)),
+                Err(true) => return UNSUPPORTED,
+                Err(false) => return INVALID_ARGUMENT,
+            }
+        }
+        let owner = context.generation.id();
+        crate::menus::set_items(owner, parsed);
+        if !context.generation.is_active() {
+            crate::menus::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn set_menu_handler(
+    context: *mut c_void,
+    handler: Option<protoncord_phoenix_api::MenuClickFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "menus", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(handler) = handler else {
+            crate::menus::set_handler(owner, None);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let clicked = Arc::clone(&context.clicked);
+        let read_selected = context.granted().scopes.holds("messages:read_selected");
+        let user = user as usize;
+        let call: crate::menus::Handler = Arc::new(move |menu, item: &str, target: &crate::menus::Target| {
+            // A draining or faulted plugin is told nothing.
+            let Some(_guard) = generation.try_enter() else { return };
+            // The click is what lets the plugin use the clipboard for the
+            // next few seconds.
+            clicked.store(super::now_ms(), std::sync::atomic::Ordering::Relaxed);
+            let target = target.json(read_selected);
+            // SAFETY: the plugin registered `handler` with `user`; the text
+            // outlives the call.
+            let _ = catch_plugin_status(|| unsafe {
+                handler(user as *mut c_void, menu, PcStr::from_borrowed(item), PcStr::from_borrowed(&target));
+                OK
+            });
+        });
+        crate::menus::set_handler(owner, Some(call));
+        if !context.generation.is_active() {
+            crate::menus::revoke(owner);
             return INVALID_STATE;
         }
         OK

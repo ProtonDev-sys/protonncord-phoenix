@@ -65,7 +65,7 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `discord: connections` | Connections | Change how linked accounts work. |
 | `discord: requests` | Requests | Change or stop what Discord sends to its servers. |
 | `net` | Internet | HTTPS requests to exactly these hosts. Whole public names only: no wildcards, no addresses, no single-label names. |
-| `desktop: clipboard` | Clipboard | Read the clipboard's text, within five seconds of a click on something of the plugin's. |
+| `desktop: clipboard` | Clipboard | Read the clipboard's text or put text on it, within five seconds of a click on something of the plugin's. |
 | `desktop: dialogs` | Windows | Show its own windows. |
 | `desktop: save` | Save files | Save a file where the user chooses. |
 | `desktop: protected` | Windows encryption | Have Windows encrypt data for the user's account, and decrypt what it encrypted for that account, whichever program asked. |
@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render` and `theme`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus` and `theme`.
 
 ## Host APIs
 
@@ -261,7 +261,8 @@ In Rust: `host.net()?.request(&Request { headers: &[("Authorization", key)], ..R
 
 What a sandboxed plugin can no longer do for itself, done by the host as far as `permissions.desktop` and `permissions.read` allow; anything else returns `PC_DENIED`.
 
-- `clipboard_text(sink)` (`clipboard`) writes the clipboard's text, or returns `PC_NOT_FOUND` if it holds none. It works only within five seconds of the user clicking one of the plugin's own buttons or switches, so a plugin cannot watch the clipboard.
+- `clipboard_text(sink)` (`clipboard`) writes the clipboard's text, or returns `PC_NOT_FOUND` if it holds none. It works only within five seconds of the user clicking something of the plugin's: one of its settings buttons or switches, one of its menu items, or a button of one of its windows. So a plugin cannot watch the clipboard.
+- `set_clipboard_text(text)` (`clipboard`, since 1.9) puts text on the clipboard, at most `PC_MAX_CLIPBOARD_TEXT` (1 MiB). The same five seconds apply, so a plugin copies only when the user asked it to. It is at the end of the table: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on older hosts).
 - `edit_file(name)` (`edit`) opens a file from the plugin's own data folder in Windows' Notepad, by its name there. The same five seconds apply.
 - `show(dialog, &outcome)` (`dialogs`) shows a read-only window of text with up to five buttons and waits for it to close: `PC_DIALOG_CLOSED`, `PC_DIALOG_INVALIDATED` or `PC_DIALOG_BUTTON + n`. With `PC_DIALOG_MARKDOWN` the body's bold, italic, strikethrough and code markdown is shown as formatting; nothing in the text can become a link or a control. An optional PNG or JPEG is shown under the text: at most 4 MiB, 4096 pixels a side and four million pixels, stripped to its picture data before it is decoded; `PC_UNSUPPORTED` if it cannot be shown. The optional `active` callback is asked about twice a second, on the thread that called `show`, whether the dialog is still wanted; 0 closes it.
 - `ask(title, accept, active, user, sink)` (`dialogs`) asks for one line of text; `PC_CANCELLED` if the user closed it instead.
@@ -271,7 +272,7 @@ What a sandboxed plugin can no longer do for itself, done by the host as far as 
 
 Every window says whose it is: the host adds the plugin's name to the title. A plugin can have two open at once (`PC_CONFLICT` beyond that), and they close when it unloads. `show`, `ask` and `save_file` block until the user answers: call them from a task.
 
-In Rust: `host.desktop()?`, then `.clipboard_text()?`, `.edit_file("settings.json")?`, `.show(&Dialog { .. })?`, `.ask(title, accept, None)?`, `.save_file(name, &bytes)?`, `.read_file(path, max)?`, `.protect(&bytes, entropy)?` and `.unprotect(&sealed, entropy)?`.
+In Rust: `host.desktop()?`, then `.clipboard_text()?`, `.set_clipboard_text(text)?`, `.edit_file("settings.json")?`, `.show(&Dialog { .. })?`, `.ask(title, accept, None)?`, `.save_file(name, &bytes)?`, `.read_file(path, max)?`, `.protect(&bytes, entropy)?` and `.unprotect(&sealed, entropy)?`.
 
 ### `protoncord.devices` v1 (`devices`)
 
@@ -279,6 +280,23 @@ In Rust: `host.desktop()?`, then `.clipboard_text()?`, `.edit_file("settings.jso
 - `usb_open(device, &handle, &os_error)` opens a WinUSB function by vendor, product, device interface GUID and interface number; the vendor and product must be listed under `permissions.usb`. `usb_describe` reports its class and endpoints; `usb_write` and `usb_read` transfer on an endpoint with a timeout of at most two minutes; `usb_reset` clears a stalled endpoint; `usb_close` closes it. Every function also stores Windows' own error code. `PC_NOT_FOUND` when no such device is plugged in, `PC_CONFLICT` when another program has it or the plugin already has eight devices open. Devices close when the plugin unloads.
 
 In Rust: `host.devices()?.security_key(&SecurityKeyRequest { .. })?` and `host.devices()?.usb(&UsbDevice { .. })?`, whose `Usb` closes on drop.
+
+### `protoncord.menus` v1 (`menus`, since 1.9)
+
+Adds items to Phoenix's menus, and tells the plugin which was clicked on what.
+
+- `set_items(items, count)` replaces the plugin's items, at most `PC_MAX_MENU_ITEMS` (32); none removes them. An item (`pc_menu_item_v1`) names the kind of menu (`PC_MENU_*`), an ID of 1 to 64 printable ASCII characters that comes back on a click, a label of 1 to 64 characters, and an icon. Items go at the end of the menu, below a line, in the order plugins set them.
+- `PC_MENU_ITEM_NEEDS_TEXT` shows the item only on messages that have text.
+- The icon is one of Phoenix's own, as on its items: `PC_MENU_ICON_COPY` (Copy Text), `_LINK` (Copy Message Link), `_ID` (Copy Message ID), `_SEARCH` (Search with Google), `_OPEN` (an arrow out of a box, as on opening a link outside Phoenix) and `_DETAILS` (an i in a circle). `PC_MENU_ICON_NONE` leaves the label where an icon would be. An icon this host does not know shows none.
+- `set_handler(handler, user)` sets the function told about clicks: the kind of menu, the item's ID and a JSON object for what the menu was opened on. It runs on a host worker thread, so it may block, show a window or copy. A click starts the five seconds in which the plugin may use the clipboard.
+
+This Phoenix build has a place for `PC_MENU_MESSAGE` only, the menu of a message. `set_items` with any other kind returns `PC_UNSUPPORTED` and sets nothing; the other kinds (`USER`, `CHANNEL`, `GUILD`, `MEDIA`, `EMOJI`) are defined so a later host can add them without a new ABI.
+
+For a message the object is `{"message": {"id", "channel_id"}}`, with IDs as strings. With `messages: read_selected` it also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type` and `flags`. Conversations Secure Messaging protects never give their `content`.
+
+Items and the handler end when the plugin unloads. Needs `discord: interface`.
+
+In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `id_field` and `snowflake_millis` for reading the object.
 
 ### `protoncord.send` v1 (`send`, since 1.8)
 
