@@ -311,7 +311,7 @@ export_plugin! {
     id: "protonncord.custom-sounds",
     name: "CustomSounds",
     version: "0.1.0",
-    capabilities: ["audio", "settings"]
+    capabilities: ["audio", "settings", "desktop"]
 }
 
 #[cfg(test)]
