@@ -39,9 +39,9 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | SendTimestamps | A time written in backticks is sent as a timestamp in everyone's own time zone | done |
 | SilentTyping | Toggle functionality of your own typing indicator globally | done |
 | SilentMessageToggle | A composer button that sends without notifying anyone | done |
-| NoReplyMention | Replies do not ping by default | planned: Phoenix keeps the reply's ping in the composer's reply state, read through an indirect call; the code that starts a reply and sets it is not found yet |
+| NoReplyMention | Replies do not ping by default | done |
 | QuickReply | Keyboard reply and edit | planned |
-| ReplyPingControl | Always get pinged when someone replies to your messages | planned |
+| ReplyPingControl | Notify you of replies to your messages sent without a ping | done |
 | CharacterCounter | Enable yellow/red colouring as you get closer to the character limit | planned |
 | PreviewMessage | Lets you preview your message before sending it | planned |
 | Signature | Ends each message you send with a line of your own | done |

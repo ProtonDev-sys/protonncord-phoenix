@@ -238,6 +238,14 @@ Keeps the names and IDs of your friends and of everyone in your DMs and group DM
 
 Counts the DMs whose last message is from the other person. Its settings page lists them, each with **Done** to take it off; answering takes it off by itself. Group DMs and bots are left out unless you switch them on, and you can list users never to count. It learns from what arrives while Discord is open, so an answer sent from another device while Discord was closed needs **Done**.
 
+## NoReplyMention
+
+Replies you send do not ping the person you reply to. Mentions you write in the text still ping. Discord already sends a reply to your own message without a ping, so the plugin leaves those as they are. Edits are left alone.
+
+## ReplyPingControl
+
+Shows a notification for a reply to one of your messages that was sent without a ping, so you still hear about it. With **Every reply** off, only replies from the user IDs in **Always from** notify. Replies that ping you notify as before. The original also takes the ping off everyone else's replies; that needs Phoenix's mention state, which plugins cannot change yet, so this part is not ported.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

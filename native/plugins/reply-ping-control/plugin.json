@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.reply-ping-control",
+  "name": "ReplyPingControl",
+  "version": "0.1.0",
+  "library": "protonncord_reply_ping_control_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read"], "discord": ["notifications"], "desktop": ["dialogs"] },
+  "description": "Notifies you of replies to your messages that were sent without a ping.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ReplyPingControl",
+    "description": "Notifies you of replies to your messages that were sent without a ping.",
+    "items": [
+      {"kind": "section", "title": "Replies to you", "subtitle": "Replies that ping you notify as before"},
+      {"kind": "switch", "id": "always", "title": "Every reply", "subtitle": "Notify for replies from everyone", "checked": true},
+      {"kind": "switch", "id": "sound", "title": "Sound", "subtitle": "With each notification", "checked": true}
+    ]
+  }
+}

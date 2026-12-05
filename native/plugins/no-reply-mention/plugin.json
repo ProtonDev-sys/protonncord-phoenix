@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.no-reply-mention",
+  "name": "NoReplyMention",
+  "version": "0.1.0",
+  "library": "protonncord_no_reply_mention_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["send", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"] },
+  "description": "Replies you send do not ping the person you reply to.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "NoReplyMention",
+    "description": "Replies you send do not ping the person you reply to.",
+    "items": [
+      {"kind": "section", "title": "Replies"},
+      {"kind": "text", "title": "Replies do not ping", "subtitle": "Mentions you write in the text still ping"}
+    ]
+  }
+}
