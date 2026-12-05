@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus` and `theme`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme` and `events`.
 
 ## Host APIs
 
@@ -374,6 +374,37 @@ Reads the themes and draws Phoenix differently on top of the active one. Phoenix
 The layer ends when the plugin unloads. Needs `discord: interface`.
 
 In Rust: `host.theme()?.read()?`, `.select("Midnight Orchid")?`, `.color("text-default")?` and `.set_layer(r#"{"saturation": 0.5}"#)?`.
+
+### `protoncord.events` v1 (`events`, since 1.9)
+
+What Discord's gateway tells Phoenix, and notifications.
+
+`subscribe(kinds, handler, user)` replaces the plugin's subscription. `kinds` is `PC_EVENT_BIT(kind)` for each kind, ORed together. No kinds or no handler ends it, and so does unloading. Each event (`pc_event_v1`) has the account, channel, server, user and message it is about (0 where there is none), a `text` and a `previous` that depend on the kind, and `json`, the event's `d` as Discord sent it.
+
+| Kind | `user` | `text` | Permission |
+|---|---|---|---|
+| `MESSAGE_CREATE` | author | content | `messages: read` |
+| `MESSAGE_UPDATE` | author | new content; `previous` is the old | `messages: read` |
+| `MESSAGE_DELETE` | author, if known | `previous` is the content | `messages: read` |
+| `READ_STATE` | | `message` is the last one read | `messages: read` |
+| `TYPING_START` | typer | | `account: conversations` |
+| `PRESENCE_UPDATE` | user | `online`, `idle`, `dnd` or `offline` | `account: conversations` |
+| `RELATIONSHIP_ADD`, `_REMOVE` | friend | name, if known | `account: conversations` |
+| `GUILD_REMOVE` | | | `account: conversations` |
+| `CHANNEL_RECIPIENT_ADD`, `_REMOVE` | member | name, if known | `account: conversations` |
+| `CHANNEL_DELETE` | | name, if known | `account: conversations` |
+| `VOICE_STATE` | user | name, if known; `channel` is 0 once they left | `account: conversations` |
+| `CALL_CREATE` | | | `account: conversations` |
+
+`previous` is set, with `PC_EVENT_PREVIOUS_KNOWN` in `flags`, when Phoenix had the message loaded or the host saw it arrive or change while a plugin wanted edits or deletes. A message the account deletes is gone from Phoenix before Discord's event comes, so only the second applies to it. A bulk delete arrives as one event a message. Subscribing to a kind the plugin lacks the permission for returns `PC_DENIED`.
+
+Events arrive in the order Phoenix applied them, one at a time, on a thread of the plugin's own; Phoenix never waits for them. A plugin that falls more than 4096 events behind misses the newest, and the log says so.
+
+`notify(title, body, sound, volume)` shows a Windows notification. With `volume` above 0 it also plays `sound`, a file in Windows' Media folder by name, such as `Windows Notify.wav`. A plugin may show 5 notifications in 10 seconds; past that, `PC_CONFLICT`. Needs `discord: notifications`. Under `cargo xtask` tests it only logs.
+
+`PC_UNSUPPORTED` when this Phoenix build has no place to read events from: **ProtonnCord → Developer** says why.
+
+In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, and `.notify(title, body, sound, volume)`.
 
 ## Options in Rust
 

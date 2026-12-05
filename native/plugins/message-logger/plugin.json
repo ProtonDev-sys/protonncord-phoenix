@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.message-logger",
+  "name": "MessageLogger",
+  "version": "0.1.0",
+  "library": "protonncord_message_logger_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "desktop", "tasks"],
+  "permissions": { "messages": ["read"], "desktop": ["dialogs"] },
+  "description": "Keeps what deleted and edited messages said.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "MessageLogger",
+    "description": "Keeps what deleted and edited messages said.",
+    "items": [
+      {"kind": "section", "title": "Keep"},
+      {"kind": "switch", "id": "deletes", "title": "Deleted messages", "subtitle": "What they said", "checked": true},
+      {"kind": "switch", "id": "edits", "title": "Edited messages", "subtitle": "What they said before", "checked": true}
+    ]
+  }
+}

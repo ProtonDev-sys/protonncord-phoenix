@@ -1171,6 +1171,18 @@ fn filtering() -> bool {
     ACTIVE.load(Ordering::Acquire) || crate::render::hiding()
 }
 
+/// The message Phoenix's store holds, as `MessageStore::get_message`
+/// finds it, or null; `None` when that function was not located.
+///
+/// # Safety
+/// `store` must be Phoenix's message store, used on a thread that may read
+/// it (such as one applying a gateway dispatch to it).
+pub(crate) unsafe fn find_message(store: *const c_void, channel: u64, message: u64) -> Option<*const u8> {
+    let hooks = HOOKS.get()?;
+    // SAFETY: guaranteed by the caller.
+    Some(unsafe { (hooks.get_message)(store, channel, message) })
+}
+
 fn active_config() -> Option<Arc<Config>> {
     if !ACTIVE.load(Ordering::Acquire) {
         return None;

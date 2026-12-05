@@ -1016,6 +1016,28 @@ impl Inner {
                     (table.clear)(table.context, PcStr::from_borrowed(tweak))
                 }));
             }
+            host::EVENTS_SUBSCRIBE => {
+                let (kinds, handler, user) = (call.u64()?, call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::EVENTS, |table: &EventsApiV1| unsafe {
+                    if handler == 0 {
+                        (table.subscribe)(table.context, kinds, None, null_mut())
+                    } else {
+                        (table.subscribe)(table.context, kinds, Some(remote_event), self.remember([handler, 0], user))
+                    }
+                }));
+            }
+            host::EVENTS_NOTIFY => {
+                let (title, body, sound, volume) = (call.str()?, call.str()?, call.str()?, call.u32()?);
+                reply.i32(self.with(protocol::EVENTS, |table: &EventsApiV1| unsafe {
+                    (table.notify)(
+                        table.context,
+                        PcStr::from_borrowed(title),
+                        PcStr::from_borrowed(body),
+                        PcStr::from_borrowed(sound),
+                        volume,
+                    )
+                }));
+            }
             host::SEND_SET_HOOK => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {
@@ -1403,6 +1425,29 @@ unsafe extern "C" fn remote_menu_click(user: *mut c_void, menu: u32, item: PcStr
             request.u64(remote.functions[0]).u64(remote.user).u32(menu).str(item).str(target);
         });
     });
+}
+
+/// A gateway event, delivered on the host thread that serves this
+/// plugin's subscription.
+unsafe extern "C" fn remote_event(user: *mut c_void, event: *const EventV1) -> Status {
+    contained(PLUGIN_PANICKED, || {
+        // SAFETY: the host passes back what was registered, and lends the
+        // event and its texts for this call.
+        let (Some(remote), Some(event)) = (unsafe { (remote(user), event.as_ref()) }) else {
+            return INVALID_ARGUMENT;
+        };
+        // SAFETY: as above.
+        let text = |value: PcStr| unsafe { value.as_str() }.unwrap_or_default();
+        remote
+            .ask(plugin::EVENT, |request| {
+                request.u64(remote.functions[0]).u64(remote.user);
+                request.u32(event.kind).u64(event.account).u64(event.channel).u64(event.guild);
+                request.u64(event.user).u64(event.message).u32(event.flags);
+                request.str(text(event.text)).str(text(event.previous)).str(text(event.json));
+            })
+            .and_then(|reply| Reader::new(&reply).i32().ok())
+            .unwrap_or(INVALID_STATE)
+    })
 }
 
 /// Reads what a callback wrote, write by write.

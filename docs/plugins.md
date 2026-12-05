@@ -122,6 +122,14 @@ A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which 
 
 **Decode Base64** on the menu of a message with text decodes the Base64 in it and shows what decodes to readable text, with **Copy**. Runs of fewer than four characters are skipped, as in the original. It can show each piece of Base64 above what it decodes to.
 
+## MessageLogger
+
+Keeps what deleted messages said, and what edited ones said before. Its settings page lists the newest 30 of up to 1000 kept, with who wrote them and when; **Clear** forgets them all. You can leave out bots, your own messages, and users, channels or servers by ID. A message is known if Phoenix had loaded it, or it arrived while the plugin was on. Showing deleted messages and old edits in the chat itself is not done yet.
+
+## KeywordNotify
+
+Shows a notification for each message that matches one of your keywords, and keeps the last 50 in an inbox on its settings page. The keywords are regular expressions in `keywords.json` in the plugin's data folder: **Edit keywords** opens it. Each keyword can ignore case, leave out bots, and look only in, or never in, the channels, users or servers whose IDs it lists, as in Equicord. Your own messages never notify you.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

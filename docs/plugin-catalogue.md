@@ -112,7 +112,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 
 | Plugin | What it does | Status |
 |---|---|---|
-| MessageLogger | Deleted and edited messages, edit history, ghost pings. Folds in MessageLoggerEnhanced | planned |
+| MessageLogger | Keeps what deleted and edited messages said, listed on its settings page. Showing them in chat is not done yet. Folds in MessageLoggerEnhanced | done |
 | ViewRaw | View Raw on a message's menu shows its text as written and its data as JSON, with buttons that copy either | done |
 | BaseDecoder | Decode Base64 on a message's menu shows the Base64 in it decoded, with a button that copies it | done |
 | MessageLinkEmbeds | Background color for messages in rich embeds | planned |
@@ -195,11 +195,11 @@ Needs: author-line decorations from `render` and `profiles`
 
 ## Notifications
 
-Needs: `events`, plus notifications from `desktop`
+Needs: `events`, which has notifications
 
 | Plugin | What it does | Status |
 |---|---|---|
-| KeywordNotify | Ignore messages from bots | planned |
+| KeywordNotify | A notification and an inbox for messages that match your keywords | done |
 | MessageNotifier | Comma separated list of user ids to get message toasts for | planned |
 | PingNotifications | Notify when friends send messages in servers | planned |
 | RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | planned |

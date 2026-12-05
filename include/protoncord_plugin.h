@@ -562,6 +562,55 @@ typedef struct pc_client_api_v1 {
     pc_status (PC_CALL *set)(void *context, pc_str tweak, pc_str value);
     pc_status (PC_CALL *clear)(void *context, pc_str tweak);
 } pc_client_api_v1;
+/* Lookup "protoncord.events" with the "events" capability. subscribe
+ * replaces this plugin's subscription: kinds is PC_EVENT_BIT(kind) ORed
+ * together; 0 kinds or a NULL handler ends it, and so does unloading.
+ * Message kinds and PC_EVENT_READ_STATE need messages: read; the others
+ * need account: conversations. Events arrive in the order Phoenix applied
+ * them, one at a time, on a host thread of the plugin's own. notify shows
+ * a notification and, with volume above 0, plays one of the sounds in
+ * Windows' Media folder by file name; it needs discord: notifications and
+ * returns PC_CONFLICT past 5 notifications in 10 seconds. Since ABI 1.9. */
+#define PC_EVENT_MESSAGE_CREATE 1u          /* text: content; user: author. */
+#define PC_EVENT_MESSAGE_UPDATE 2u          /* text: new content; previous: old. */
+#define PC_EVENT_MESSAGE_DELETE 3u          /* previous: content; user: author. */
+#define PC_EVENT_TYPING_START 4u
+#define PC_EVENT_PRESENCE_UPDATE 5u         /* text: online, idle, dnd or offline. */
+#define PC_EVENT_RELATIONSHIP_ADD 6u        /* text: the user's name. */
+#define PC_EVENT_RELATIONSHIP_REMOVE 7u     /* text: the name Phoenix knew. */
+#define PC_EVENT_GUILD_REMOVE 8u
+#define PC_EVENT_CHANNEL_RECIPIENT_ADD 9u   /* text: the user's name. */
+#define PC_EVENT_CHANNEL_RECIPIENT_REMOVE 10u
+#define PC_EVENT_CHANNEL_DELETE 11u         /* text: the channel's name. */
+#define PC_EVENT_VOICE_STATE 12u            /* channel: 0 once they left. */
+#define PC_EVENT_CALL_CREATE 13u
+#define PC_EVENT_READ_STATE 14u             /* message: read up to. */
+#define PC_EVENT_LAST 14u
+#define PC_EVENT_BIT(kind) (1ull << ((kind) - 1u))
+#define PC_EVENTS_ALL ((1ull << PC_EVENT_LAST) - 1u)
+#define PC_EVENT_PREVIOUS_KNOWN 1u          /* previous holds what Phoenix had. */
+typedef struct pc_event_v1 {
+    uint32_t struct_size;
+    uint32_t kind;
+    pc_id account;
+    pc_id channel;
+    pc_id guild;
+    pc_id user;
+    pc_id message;
+    uint32_t flags;
+    uint32_t reserved;
+    pc_str text;
+    pc_str previous;
+    pc_str json;                            /* The event's d, as Discord sent it. */
+} pc_event_v1;
+typedef pc_status (PC_CALL *pc_event_fn)(void *user, const pc_event_v1 *event);
+typedef struct pc_events_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *subscribe)(void *context, uint64_t kinds, pc_event_fn handler, void *user);
+    pc_status (PC_CALL *notify)(void *context, pc_str title, pc_str body, pc_str sound, uint32_t volume);
+} pc_events_api_v1;
 
 /* Lookup "protoncord.render" (since 1.9) with the "render" capability:
  * how messages are drawn in Phoenix's chat. The renderer is called on a
@@ -886,6 +935,8 @@ static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layou
 static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
 static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
 static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
+static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
+static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -925,6 +976,8 @@ _Static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layo
 _Static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
 _Static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
 _Static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
+_Static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
+_Static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

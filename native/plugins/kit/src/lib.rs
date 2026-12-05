@@ -84,9 +84,60 @@ pub fn outside_code(text: &str, mut change: impl FnMut(&str) -> String) -> Strin
     code_spans(text).into_iter().map(|(code, part)| if code { part.to_owned() } else { change(part) }).collect()
 }
 
+/// The local time, as `14:02, 4 Dec`.
+pub fn local_time() -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    // SAFETY: GetLocalTime fills the structure it is given.
+    let time = unsafe {
+        let mut time = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);
+        time
+    };
+    let month = MONTHS.get(usize::from(time.wMonth).wrapping_sub(1)).copied().unwrap_or("");
+    format!("{:02}:{:02}, {} {month}", time.wHour, time.wMinute, time.wDay)
+}
+
+/// `text` on one line and at most `most` characters, for a settings row.
+pub fn one_line(text: &str, most: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return "(no text)".to_owned();
+    }
+    let mut cut: String = line.chars().take(most).collect();
+    if cut.len() < line.len() {
+        cut.push('…');
+    }
+    cut
+}
+
+/// IDs written in a line of text, separated by commas or spaces.
+pub fn ids(text: &str) -> std::collections::HashSet<u64> {
+    text.split([',', ' ', '\n']).filter_map(|id| id.trim().parse().ok()).collect()
+}
+
+/// The name Discord shows for a user object: their display name, or else
+/// their username.
+pub fn user_name(user: &Value) -> Option<&str> {
+    user["global_name"].as_str().or(user["username"].as_str()).filter(|name| !name.is_empty())
+}
+
+/// A snowflake written as a string in Discord's JSON.
+pub fn snowflake(value: &Value) -> u64 {
+    value.as_str().and_then(|id| id.parse().ok()).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_one_short_line() {
+        assert_eq!(one_line("", 10), "(no text)");
+        assert_eq!(one_line("a  b\nc", 10), "a b c");
+        assert_eq!(one_line(&"a".repeat(20), 10).chars().count(), 11);
+        assert_eq!(ids("1, 2,x\n3"), std::collections::HashSet::from([1, 2, 3]));
+        assert_eq!(user_name(&serde_json::json!({"username": "ann", "global_name": null})), Some("ann"));
+    }
 
     #[test]
     fn content_is_changed_and_other_fields_kept() {

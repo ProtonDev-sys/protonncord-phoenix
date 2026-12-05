@@ -42,7 +42,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.uploads` | Upload interception and streaming, authenticated attachment download. | P0 |
 | `protoncord.render` | Message content projections: replace, decorate or hide what a message shows, everywhere it is shown. Text, small lines under a message and hiding are live (v1). Next: tags and colours on the author line. | P0 |
 | `protoncord.ui` | Native widget builder, settings pages, message accessories, composer and header buttons, dialogs, toasts. | P0 |
-| `protoncord.events` | Typed subscriptions: messages, members, presence, typing, voice, reactions, read state, relationships. | P1 |
+| `protoncord.events` | Typed subscriptions: messages, typing, presence, relationships, group DM members, voice, calls, read state; notifications (live, v1). Next: reactions, server members, and names for every ID. | P1 |
 | `protoncord.users` | Users, profiles, relationships, presence, notes. | P1 |
 | `protoncord.menus` | Items on a message's menu, with Phoenix's icons, told what they were clicked on (live, v1). Next: the menus of users, channels, servers, images and links, and emoji. | P1 |
 | `protoncord.commands` | Local slash commands with autocomplete, and keybinds. | P1 |
