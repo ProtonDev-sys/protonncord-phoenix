@@ -176,8 +176,8 @@ pub(crate) struct Snapshot {
 /// One of a message's stickers: its ID and name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Sticker {
-    id: u64,
-    name: String,
+    pub(crate) id: u64,
+    pub(crate) name: String,
 }
 
 impl Snapshot {
@@ -531,7 +531,7 @@ pub(crate) unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
 ///
 /// # Safety
 /// As [`identify`].
-unsafe fn stickers(msg: *const u8) -> Vec<Sticker> {
+pub(crate) unsafe fn stickers(msg: *const u8) -> Vec<Sticker> {
     let [capacity, pointer, length] = unsafe { msg.add(OFF_STICKERS).cast::<[usize; 3]>().read() };
     if length == 0 || length > MAX_STICKERS || length > capacity || !menus::readable(pointer, length * STICKER_SIZE) {
         return Vec::new();

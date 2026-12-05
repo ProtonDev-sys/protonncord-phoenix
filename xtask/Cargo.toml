@@ -12,6 +12,7 @@ ed25519-dalek = "2.2"
 sha2 = "0.10"
 protoncord-installer = { path = "../native/installer" }
 protoncord-sandbox.workspace = true
+protonncord-plugin-kit.workspace = true
 serde_json.workspace = true
 windows = { version = "0.62", features = [
     "Foundation",

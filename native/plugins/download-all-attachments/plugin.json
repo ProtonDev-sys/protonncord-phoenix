@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.download-all-attachments",
+  "name": "DownloadAllAttachments",
+  "version": "0.1.0",
+  "library": "protonncord_download_all_attachments_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "messaging", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read", "read_selected", "files"], "desktop": ["save"] },
+  "description": "Save all of a message's attachments at once.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility", "Chat"],
+  "settings": {
+    "title": "DownloadAllAttachments",
+    "description": "Save all of a message's attachments at once.",
+    "items": [
+      {"kind": "text", "title": "Download All Attachments", "subtitle": "On a message with attachments: one file is saved as itself, several in a ZIP archive"}
+    ]
+  }
+}

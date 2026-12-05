@@ -911,7 +911,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-copy-attachment-links-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-copy-channel-mention-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-copy-file-contents-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -987,6 +1003,14 @@ name = "protonncord-disable-call-idle-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-download-all-attachments-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1553,6 +1577,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-write-upper-case-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-zip-preview-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -2247,6 +2279,7 @@ dependencies = [
  "ed25519-dalek",
  "protoncord-installer",
  "protoncord-sandbox",
+ "protonncord-plugin-kit",
  "serde_json",
  "sha2 0.10.9",
  "windows",

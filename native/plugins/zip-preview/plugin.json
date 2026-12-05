@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.zip-preview",
+  "name": "ZipPreview",
+  "version": "0.1.0",
+  "library": "protonncord_zip_preview_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "messaging", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read", "read_selected", "files"], "desktop": ["dialogs"] },
+  "description": "See what a ZIP archive sent in a message holds.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "ZipPreview",
+    "description": "See what a ZIP archive sent in a message holds.",
+    "items": [
+      {"kind": "text", "title": "Show ZIP Contents", "subtitle": "On a message with a ZIP archive up to 64 MB: lists its files and their sizes"}
+    ]
+  }
+}

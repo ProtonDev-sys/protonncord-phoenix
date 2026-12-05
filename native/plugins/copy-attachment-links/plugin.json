@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.copy-attachment-links",
+  "name": "CopyAttachmentLinks",
+  "version": "0.1.0",
+  "library": "protonncord_copy_attachment_links_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["clipboard"] },
+  "description": "Copy the links of a message's attachments.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "CopyAttachmentLinks",
+    "description": "Copy the links of a message's attachments.",
+    "items": [
+      {"kind": "text", "title": "Copy Attachment Links", "subtitle": "On a message with attachments: their links, one per line"},
+      {"kind": "text", "title": "Copy as Markdown Links", "subtitle": "Each as [name](link), one per line"}
+    ]
+  }
+}

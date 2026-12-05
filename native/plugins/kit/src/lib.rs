@@ -6,6 +6,7 @@ pub mod commands;
 pub mod render;
 pub mod header;
 pub mod presence;
+pub mod zip;
 use serde_json::{Map, Value};
 
 /// The `content` of a message body, if it has text.
@@ -81,6 +82,55 @@ pub fn clicked_media(target: &str) -> Option<ClickedMedia> {
         content_type: media.get("content_type").and_then(Value::as_str).map(str::to_owned),
         attachment_id: media.get("attachment_id").and_then(Value::as_str).and_then(|id| id.parse().ok()),
     })
+}
+
+/// One of the attachments of the message a menu was opened on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: u64,
+    pub filename: String,
+    pub url: String,
+    pub content_type: Option<String>,
+    pub size: u64,
+}
+
+impl Attachment {
+    /// Whether it is text to read: a `text/` type, or a name with a
+    /// source or text file's extension where Discord gave no type.
+    pub fn is_text(&self) -> bool {
+        const EXTENSIONS: &[&str] = &[
+            "txt", "md", "log", "json", "csv", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "rs", "py", "js", "ts",
+            "tsx", "jsx", "c", "h", "cpp", "hpp", "cs", "java", "kt", "go", "lua", "sh", "ps1", "bat", "html", "css", "sql",
+        ];
+        let kind = self.content_type.as_deref().unwrap_or_default();
+        let kind = kind.split(';').next().unwrap_or_default().trim();
+        if kind.starts_with("text/") || matches!(kind, "application/json" | "application/xml" | "application/x-sh") {
+            return true;
+        }
+        let extension = self.filename.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+        (kind.is_empty() || kind == "application/octet-stream")
+            && extension.is_some_and(|extension| EXTENSIONS.contains(&extension.as_str()))
+    }
+}
+
+/// The attachments of the message a menu was opened on, from the click's
+/// target. Given only to a plugin with `messages: read_selected`, and never
+/// in a conversation Secure Messaging protects.
+pub fn clicked_attachments(target: &str) -> Vec<Attachment> {
+    let Some(message) = clicked_message(target) else { return Vec::new() };
+    let Some(Value::Array(list)) = message.get("attachments") else { return Vec::new() };
+    list.iter()
+        .filter_map(|item| {
+            Some(Attachment {
+                id: snowflake(item.get("id")?),
+                filename: item.get("filename")?.as_str()?.to_owned(),
+                url: item.get("url")?.as_str()?.to_owned(),
+                content_type: item.get("content_type").and_then(Value::as_str).map(str::to_owned),
+                size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
+            })
+        })
+        .filter(|attachment| attachment.id != 0)
+        .collect()
 }
 
 /// The link a message's menu was opened on, from the click's target. Given
@@ -286,6 +336,21 @@ mod tests {
         assert!(clicked_media(r#"{"message":{"id":"1"}}"#).is_none());
         assert_eq!(clicked_link(r#"{"link":{"url":"https://example.com/"}}"#).as_deref(), Some("https://example.com/"));
         assert!(clicked_link("not json").is_none());
+    }
+
+    #[test]
+    fn clicked_attachments_are_read_and_text_is_told_apart() {
+        let target = r#"{"message":{"id":"1","channel_id":"2","attachments":[
+            {"id":"5","filename":"notes.txt","url":"https://cdn.discordapp.com/a/notes.txt","content_type":"text/plain; charset=utf-8","size":12},
+            {"id":"6","filename":"main.rs","url":"https://cdn.discordapp.com/a/main.rs","content_type":null,"size":3},
+            {"id":"7","filename":"cat.png","url":"https://cdn.discordapp.com/a/cat.png","content_type":"image/png","size":9},
+            {"id":"0","filename":"x","url":"https://x"}]}}"#;
+        let attachments = clicked_attachments(target);
+        assert_eq!(attachments.len(), 3);
+        assert_eq!((attachments[0].id, attachments[0].size), (5, 12));
+        let text: Vec<bool> = attachments.iter().map(Attachment::is_text).collect();
+        assert_eq!(text, [true, true, false]);
+        assert!(clicked_attachments(r#"{"message":{"id":"1"}}"#).is_empty());
     }
 
     #[test]
