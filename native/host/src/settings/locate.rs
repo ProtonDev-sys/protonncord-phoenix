@@ -83,7 +83,6 @@ pub(crate) struct Anchors<'a> {
 const SPOTIFY: &[&[u8]] = &[
     crate::spotify::AUTO_PAUSE_ANCHOR,
     crate::spotify::ACCOUNT_ANCHOR,
-    crate::spotify::PREMIUM_ANCHOR,
 ];
 
 /// Phoenix's chat timeline and notification hooks, adjusted by `protoncord.blocked_messages`.
