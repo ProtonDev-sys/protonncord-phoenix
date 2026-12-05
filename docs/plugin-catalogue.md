@@ -19,7 +19,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | NoNitroUpsell | Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro | planned: Phoenix has a developer override of the account's Nitro type (`premium_type_override`) that could carry it, but faking Nitro also changes what Phoenix lets you send, and which upsells it hides is not mapped yet |
 | NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned: Phoenix has the server onboarding cover, but a check would need joining a server with onboarding, which tests may not do |
 | NoF1 | F1 no longer opens the help centre | done |
-| NoPendingCount | Hide incoming friend requests count | planned: where Phoenix gets the counts on Friends and Message Requests is not found yet; the test account has both, so a capture can check it |
+| NoPendingCount | No count of incoming friend requests or message requests in the DM list; the Home button and the Pending tab still count them | done |
 | NoSystemBadge | No unread badge on the taskbar button | done |
 | UnreadBadgeCount | Unread counts on muted channels | planned |
 | StopAutoUnread | Stops Discord from automatically bumping a channels notification setting to "All Messages" | planned: no counterpart of the web client's `maybeAutoUpgradeChannel` is found in Phoenix, so it is not known that Phoenix does this |
