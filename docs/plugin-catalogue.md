@@ -405,12 +405,12 @@ Needs: `protoncord.theme`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| ClientTheme | One colour tints the client | planned |
-| ThemeLibrary | A library of themes for Vencord | planned |
-| QuickThemeSwitcher | Switch themes from a menu | planned |
-| FontLoader | Currently selected font | planned |
-| AlwaysAnimate | Always animate server icons, avatars, decor and more | planned |
-| Snowfall | Change the type of snow displayed (Affects performance) | planned |
+| ClientTheme | One colour tints the client | done |
+| ThemeLibrary | A library of themes for Vencord | left out: there is no library of themes made for Phoenix, and Vencord's CSS themes do not apply to it |
+| QuickThemeSwitcher | Switch themes from a menu | done |
+| FontLoader | Draw the client in installed fonts | done |
+| AlwaysAnimate | Always animate server icons, avatars, decor and more | planned: needs the place in Phoenix that pauses animated avatars and icons until hovered, not found yet |
+| Snowfall | Change the type of snow displayed (Affects performance) | left out: Phoenix draws a frame only when something changes, so falling snow would keep it drawing every frame |
 
 ## Developer
 

@@ -163,6 +163,32 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(90),
     action: None,
 }, Check {
+    folder: "client-theme",
+    lines: &["[protonncord.client-theme] active", "protonncord.client-theme set its theme layer"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(tinted_green),
+}, Check {
+    folder: "font-loader",
+    lines: &[
+        "[protonncord.font-loader] active",
+        "protonncord.font-loader set its theme layer",
+        "fonts: text Courier New, code Times New Roman, headings Courier New",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(capture_the_fonts),
+}, Check {
+    folder: "quick-theme-switcher",
+    lines: &[
+        "[protonncord.quick-theme-switcher] active",
+        "protonncord.quick-theme-switcher chose the theme check-green",
+        "protonncord.quick-theme-switcher chose Discord's colours",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(switch_themes_from_the_composer),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -224,6 +250,8 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("normalize-message-links", "protonncord.normalize-message-links", &[("sent", &[0])]),
     ("block-keywords", "protonncord.block-keywords", &[("words", b"blockedcheck")]),
     ("content-warning", "protonncord.content-warning", &[("words", b"warningcheck")]),
+    ("client-theme", "protonncord.client-theme", &[("colour", b"#1f2b22")]),
+    ("font-loader", "protonncord.font-loader", &[("text", b"Courier New"), ("code", b"Times New Roman")]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -496,6 +524,120 @@ fn click_a_masked_link(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
+/// What a plugin's check sets up in its home before Phoenix starts, beside
+/// the options `SEEDS` saves: themes to choose from.
+const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
+    ("quick-theme-switcher", |home| {
+        let folder = home.join("themes").join("check-green");
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        std::fs::write(folder.join("theme.json"), CHECK_GREEN).map_err(|error| error.to_string())
+    }),
+];
+
+/// A theme whose surfaces are green.
+const CHECK_GREEN: &str = r##"{ "name": "Check Green", "colors": {
+  "background-base-lowest": "#003300", "background-base-lower": "#004400", "background-base-low": "#005500",
+  "background-surface-high": "#006600", "background-surface-higher": "#007700", "background-surface-highest": "#008800" } }"##;
+
+/// The share of the window drawn in a dark green, as the Forest colour or
+/// the green theme paints the surfaces.
+fn green_share(capture: &screen::Capture) -> f64 {
+    let mut green = 0u32;
+    let mut all = 0u32;
+    for y in (0..capture.height).step_by(4) {
+        for x in (0..capture.width).step_by(4) {
+            let [r, g, b] = capture.pixel(x, y);
+            all += 1;
+            green += u32::from(g > r.saturating_add(6) && g > b.saturating_add(4) && g < 160);
+        }
+    }
+    f64::from(green) / f64::from(all.max(1))
+}
+
+/// Waits up to 20 seconds for `test` to accept the window, saving each
+/// capture under `name`.
+fn capture_until(window: HWND, captures: &Path, name: &str, test: impl Fn(&screen::Capture) -> bool) -> Result<screen::Capture> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("{name}.bmp")));
+        if test(&capture) {
+            return Ok(capture);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("timed out waiting for {name}; see {}", captures.join(format!("{name}.bmp")).display()));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// ClientTheme with the Forest colour saved: the window's surfaces turn
+/// dark green, over the account's gradient client theme.
+fn tinted_green(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
+    screen::send_to_back(window);
+    let capture = capture_until(window, captures, "client-theme", |capture| green_share(capture) > 0.5)?;
+    println!("ClientTheme tinted {:.0}% of the window green.", green_share(&capture) * 100.0);
+    Ok(())
+}
+
+/// FontLoader with fonts saved: keeps a capture of the window drawn in
+/// them, for looking at.
+fn capture_the_fonts(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
+    screen::send_to_back(window);
+    thread::sleep(Duration::from_secs(5));
+    screen::capture(window)?.save(&captures.join("fonts.bmp"));
+    Ok(())
+}
+
+/// Opens QuickThemeSwitcher's menu in the @Protonn DM, without typing,
+/// chooses the green theme from it, then Discord's colours.
+fn switch_themes_from_the_composer(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "switcher")?;
+    let opened = screen::capture(window)?;
+    let (field, x) = crate::live::lock(&opened)?;
+    let choose = |row: &str, name: &str| -> Result {
+        screen::click(window, x, field.center().1);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let capture = screen::capture(window)?;
+            capture.save(&captures.join(format!("{name}.bmp")));
+            let lines = screen::read_text(&capture)?;
+            // The row's name can be elsewhere too, as the Discord DM is:
+            // the row is the one with a button beside it.
+            let button = lines.iter().filter(|line| line.text == row).find_map(|title| {
+                lines
+                    .iter()
+                    .filter(|line| matches!(line.text.as_str(), "Use" | "In use") && (line.center().1 - title.center().1).abs() < 30)
+                    .max_by_key(|line| line.x)
+            });
+            let close = lines.iter().find(|line| line.text == "Close");
+            if let (Some(button), Some(close)) = (button, close) {
+                let (bx, by) = button.center();
+                screen::click(window, bx, by);
+                thread::sleep(Duration::from_secs(2));
+                let (cx, cy) = close.center();
+                screen::click(window, cx, cy);
+                thread::sleep(Duration::from_secs(1));
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                let shown: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+                return Err(format!("the Themes menu has no {row} row with a Use button: it reads {shown:?}"));
+            }
+        }
+    };
+    choose("Check Green", "switcher-menu")?;
+    let capture = capture_until(window, captures, "switcher-green", |capture| green_share(capture) > 0.3)?;
+    println!("Choosing Check Green from the menu turned {:.0}% of the window green.", green_share(&capture) * 100.0);
+    choose("Discord", "switcher-menu-back")?;
+    capture_until(window, captures, "switcher-back", |capture| green_share(capture) < 0.05)?;
+    println!("Choosing Discord from the menu took the green away.");
+    Ok(())
+}
+
 /// Sends a line in the @Protonn DM, which the requests check stops, and
 /// checks that Phoenix says it could not be delivered.
 fn send_in_the_test_dm(phoenix: &Phoenix, captures: &Path) -> Result {
@@ -747,6 +889,9 @@ pub fn plugin_check(folder: &str) -> Result {
     protoncord_sandbox::grants::approve_manifest(&home.join("data"), &plugin)?;
     set_enabled(&plugin, true)?;
     seed_options(folder, &home)?;
+    if let Some((_, prepare)) = PREPARE.iter().find(|(known, _)| *known == folder) {
+        prepare(&home)?;
+    }
     let phoenix = Phoenix::launch(&home, check.environment)?;
     println!("Started Phoenix PID {}", phoenix.pid);
     if let Some(action) = check.action {
