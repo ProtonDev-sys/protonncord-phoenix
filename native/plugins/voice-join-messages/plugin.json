@@ -10,6 +10,7 @@
   "permissions": { "account": ["conversations"], "discord": ["notifications"], "desktop": ["dialogs"] },
   "description": "Tells you when a friend joins or leaves a voice channel.",
   "authors": ["ProtonnCord"],
+  "tags": ["Servers", "Utility", "Voice"],
   "settings": {
     "title": "VoiceJoinMessages",
     "description": "Tells you when a friend joins or leaves a voice channel.",

@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display"] },
   "description": "Highlights code blocks sent without a language.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "AutoCodeblockLanguage",
     "description": "Highlights code blocks sent without a language.",

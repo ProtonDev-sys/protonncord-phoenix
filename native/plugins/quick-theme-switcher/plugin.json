@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"] },
   "description": "A button beside the message box switches between your themes.",
   "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Utility"],
   "settings": {
     "title": "QuickThemeSwitcher",
     "description": "A button beside the message box switches between your themes.",

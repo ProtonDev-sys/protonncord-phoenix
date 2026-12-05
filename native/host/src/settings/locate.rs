@@ -28,6 +28,7 @@ const COMMON: &[&[u8]] = &[
     b"voice-loading",
     b"accessibility-loading",
     b"phoenix-upload-logs",
+    BUTTON_RENDER,
     b"StyleRefinement",
     b"SizeRefinement",
     crate::send::BODY_ANCHOR,
@@ -726,6 +727,14 @@ pub(crate) fn find_upload_row(anchors: &Anchors) -> Result<(usize, usize), Strin
         .load_site(page, UPLOAD)
         .ok_or("debug log upload ID is not loaded")?;
     Ok((page, site))
+}
+
+/// A style name only Mana's `Button` render uses, for a disabled button.
+const BUTTON_RENDER: &[u8] = b"disabled-fade";
+
+/// Mana's `Button` render: what turns a button's fields into its `Div`.
+pub(crate) fn find_button_render(anchors: &Anchors) -> Result<usize, String> {
+    unique(anchors.functions_loading(BUTTON_RENDER), "button render")
 }
 
 /// Reads the builders from Phoenix's debug-log upload row, which builds a

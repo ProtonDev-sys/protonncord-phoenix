@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
   "description": "Copy when a message was sent, as a timestamp everyone sees in their own time.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "CopyMessageTimestamp",
     "description": "Copy when a message was sent, as a timestamp everyone sees in their own time.",

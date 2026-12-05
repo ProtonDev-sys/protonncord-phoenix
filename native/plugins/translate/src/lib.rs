@@ -3,8 +3,8 @@
 mod provider;
 
 use protoncord_phoenix_api::{
-    Desktop, ERROR, Host, INVALID_ARGUMENT, LogLevel, Net, OK, PLUGIN_PANICKED, PcOp, PcStr, Plugin,
-    Settings, SettingsItem, Status, TaskHandle, TimerAction, Translation, export_plugin,
+    ERROR, Host, INVALID_ARGUMENT, LogLevel, Net, OK, PLUGIN_PANICKED, PcOp, PcStr, Plugin, Settings,
+    SettingsItem, Status, TaskHandle, TimerAction, Translation, export_plugin,
 };
 use provider::{Config, Provider};
 use std::{
@@ -27,7 +27,6 @@ struct State {
     settings: Settings,
     translation: Translation,
     net: Net,
-    desktop: Desktop,
     config: PathBuf,
     status: Mutex<String>,
     /// What the page last showed, so unchanged refreshes are skipped.
@@ -45,7 +44,6 @@ impl Plugin for Translate {
             settings: host.settings()?,
             translation: host.translation()?,
             net: host.net()?,
-            desktop: host.desktop()?,
             config: host.data_dir()?.join(CONFIG),
             status: Mutex::new(String::new()),
             shown: Mutex::new(String::new()),
@@ -159,82 +157,111 @@ impl State {
         let mut config = self.load()?;
         config.provider = provider;
         self.store(&config)?;
-        Ok(format!("Translating with {}.", provider.label()))
+        Ok(String::new())
     }
 
     fn refresh(&self) -> Result<(), Status> {
         let config = self.load();
-        let languages = match &config {
-            Ok(config) => format!(
-                "{} → {}{}",
-                config.source_language,
-                config.target_language,
-                if matches!(config.provider, Provider::OpenAi) {
-                    format!(" · model {}", config.openai_model)
-                } else {
-                    String::new()
-                }
-            ),
-            Err(error) => (*error).to_owned(),
-        };
-        let current = config.as_ref().ok().map(|config| config.provider);
-        let credential = current.map(|provider| self.credential_status(provider));
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let (provider, credential) = match &config {
+            Ok(config) => (config.provider, self.credential_status(config.provider)),
+            Err(_) => (Provider::default(), ""),
+        };
         let key = format!(
-            "{:?}|{languages}|{credential:?}|{status}",
-            current.map(Provider::id)
+            "{:?}|{credential}|{status}",
+            config.as_ref().map(|config| (
+                config.provider.id(),
+                &config.source_language,
+                &config.target_language,
+                &config.openai_model,
+                &config.openai_reasoning_effort
+            ))
         );
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         if *shown == key {
             return Ok(());
         }
-        let mut items = vec![SettingsItem::Section {
-            title: "Provider",
-            subtitle: "",
-        }];
-        items.extend(Provider::ALL.iter().map(|&provider| SettingsItem::Switch {
-            id: provider.id(),
-            title: provider.label(),
-            subtitle: provider.about(),
-            checked: current.is_some_and(|current| current.id() == provider.id()),
-        }));
-        items.push(SettingsItem::Section {
-            title: "Options",
-            subtitle: "",
-        });
-        items.push(SettingsItem::Button {
-            id: "config",
-            title: "Languages",
-            subtitle: &languages,
-            label: "Edit settings file",
-        });
-        if let (Some(provider), Some(credential)) = (current, credential)
-            && provider.needs_credential()
-        {
-            items.push(SettingsItem::Button {
-                id: "save",
-                title: "Key",
+        let labels: Vec<&str> = Provider::ALL.iter().map(|provider| provider.label()).collect();
+        let chosen = Provider::ALL.iter().position(|each| each.id() == provider.id()).unwrap_or(0);
+        let key_title = format!("{} key", provider.label());
+        let mut items = vec![
+            SettingsItem::Section { title: "Service", subtitle: "" },
+            SettingsItem::Choice {
+                id: "provider",
+                title: "Translate with",
+                subtitle: provider.about(),
+                options: &labels,
+                chosen,
+            },
+        ];
+        if provider.needs_credential() {
+            items.push(SettingsItem::Input {
+                id: "key",
+                title: &key_title,
                 subtitle: credential,
-                label: "Save from clipboard",
+                value: "",
+                secret: true,
             });
-            items.push(SettingsItem::Button {
-                id: "remove",
-                title: "Remove saved key",
-                subtitle: "",
-                label: "Remove",
-            });
+            if matches!(self.saved(provider), Ok(Some(_))) {
+                items.push(SettingsItem::Button {
+                    id: "remove",
+                    title: "Forget the saved key",
+                    subtitle: "",
+                    label: "Forget",
+                });
+            }
         }
-        if !status.is_empty() {
-            items.push(SettingsItem::Text {
-                title: "Latest action",
-                subtitle: &status,
-            });
+        let (source, target, model, effort) = match &config {
+            Ok(config) => (
+                config.source_language.as_str(),
+                config.target_language.as_str(),
+                config.openai_model.as_str(),
+                config.openai_reasoning_effort.as_deref(),
+            ),
+            Err(_) => ("auto", "en", "", None),
+        };
+        items.extend([
+            SettingsItem::Section { title: "Languages", subtitle: "Codes such as en, de or pt-BR." },
+            SettingsItem::Input {
+                id: "source",
+                title: "From",
+                subtitle: "auto works out the message's own language.",
+                value: source,
+                secret: false,
+            },
+            SettingsItem::Input { id: "target", title: "To", subtitle: "", value: target, secret: false },
+        ]);
+        if matches!(provider, Provider::OpenAi) {
+            items.extend([
+                SettingsItem::Section { title: "OpenAI", subtitle: "" },
+                SettingsItem::Input { id: "model", title: "Model", subtitle: "", value: model, secret: false },
+                SettingsItem::Choice {
+                    id: "effort",
+                    title: "Reasoning",
+                    subtitle: "Less is quicker.",
+                    options: &EFFORT_LABELS,
+                    chosen: EFFORTS.iter().position(|each| *each == effort).unwrap_or(0),
+                },
+            ]);
+        }
+        let problem = config.as_ref().err().map(|error| (*error).to_owned()).unwrap_or(status);
+        if !problem.is_empty() {
+            items.push(SettingsItem::Text { title: "", subtitle: &problem });
         }
         let result = self.settings.set_items(&items);
         if result.is_ok() {
             *shown = key;
         }
         result
+    }
+
+    /// Changes the settings file with `change`, then says what it did.
+    fn change(&self, change: impl FnOnce(&mut Config), done: &str) -> Result<String, String> {
+        let mut config = self.load()?;
+        change(&mut config);
+        config.validate()?;
+        self.store(&config)?;
+        Ok(done.to_owned())
     }
 
     fn saved(&self, provider: Provider) -> Result<Option<Vec<u8>>, Status> {
@@ -249,12 +276,12 @@ impl State {
             return "No key needed";
         }
         match self.saved(provider) {
-            Ok(Some(_)) => "Saved",
+            Ok(Some(_)) => "Saved. Paste another to replace it.",
             Ok(None) if std::env::var_os(provider.environment()).is_some() => {
-                "Set in the environment"
+                "Read from the environment. Paste one to use it instead."
             }
-            Ok(None) => "Copy it, then save",
-            Err(_) => "Couldn't read the saved key",
+            Ok(None) => "Not set: paste yours here.",
+            Err(_) => "The saved key could not be read.",
         }
     }
 
@@ -285,18 +312,12 @@ impl State {
         Ok(value)
     }
 
-    fn save(&self, provider: Provider) -> Result<(), String> {
-        let text = Zeroizing::new(
-            self.desktop
-                .clipboard_text()
-                .map_err(|_| "Could not read the clipboard.")?
-                .ok_or("Copy a provider credential to the clipboard first.")?,
-        );
+    fn save(&self, provider: Provider, text: &str) -> Result<(), String> {
         let text = text.trim();
         if !provider.valid_credential(text) {
-            return Err("The clipboard does not contain a valid credential.".into());
+            return Err(format!("That is not a {} key.", provider.label()));
         }
-        let failed = |_| "Could not store the provider credential.".to_owned();
+        let failed = |_| "Could not store the key.".to_owned();
         let secrets = self.host.secrets().map_err(failed)?;
         let sealed = secrets
             .protect(provider.secret(), text.as_bytes())
@@ -313,7 +334,7 @@ impl State {
     }
 
     fn remove(&self, provider: Provider) -> Result<(), String> {
-        let failed = |_| "Could not remove the saved credential.".to_owned();
+        let failed = |_| "Could not forget the saved key.".to_owned();
         let mut tx = self
             .host
             .storage()
@@ -380,6 +401,11 @@ unsafe extern "C" fn on_translate(user: *mut c_void, request: PcOp, text: PcStr)
     .unwrap_or(PLUGIN_PANICKED)
 }
 
+/// The reasoning efforts offered for OpenAI, `None` leaving it to the model.
+const EFFORTS: [Option<&str>; 7] =
+    [None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh")];
+const EFFORT_LABELS: [&str; 7] = ["Default", "None", "Minimal", "Low", "Medium", "High", "Highest"];
+
 unsafe extern "C" fn on_settings(user: *mut c_void, id: PcStr, _: u64, value: u8) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the lifecycle keeps the state and borrowed input alive.
@@ -387,32 +413,46 @@ unsafe extern "C" fn on_settings(user: *mut c_void, id: PcStr, _: u64, value: u8
         let Ok(id) = (unsafe { id.as_str() }) else {
             return;
         };
+        let typed = || {
+            state
+                .settings
+                .input_text(id, 0)
+                .map(|text| Zeroizing::new(text.trim().to_owned()))
+                .map_err(|_| "Could not read what you typed.".to_owned())
+        };
         let result = match id {
-            "config" => state
-                .desktop
-                .edit_file(CONFIG)
-                .map(|()| String::new())
-                .map_err(|_| "Could not open the settings file.".into()),
-            _ if let Some(provider) = Provider::ALL.into_iter().find(|provider| provider.id() == id) => {
-                // Switching the current provider off leaves it selected: one
-                // is always in use, so redraw its switch as on.
-                if value == 0 {
-                    state.shown.lock().unwrap_or_else(PoisonError::into_inner).clear();
-                    let _ = state.refresh();
-                    return;
+            "provider" => match Provider::ALL.get(usize::from(value)) {
+                Some(&provider) => state.set_provider(provider),
+                None => return,
+            },
+            "key" => state.load().map_err(str::to_owned).and_then(|config| {
+                let text = typed()?;
+                if text.is_empty() {
+                    return Ok(String::new());
                 }
-                state.set_provider(provider)
-            }
-            "save" => state
-                .load()
-                .map_err(str::to_owned)
-                .and_then(|config| state.save(config.provider))
-                .map(|()| "Saved the provider credential.".into()),
+                state.save(config.provider, &text)?;
+                Ok(format!("Saved your {} key.", config.provider.label()))
+            }),
             "remove" => state
                 .load()
                 .map_err(str::to_owned)
                 .and_then(|config| state.remove(config.provider))
-                .map(|()| "Removed the saved credential.".into()),
+                .map(|()| String::new()),
+            "source" | "target" | "model" => typed().and_then(|text| {
+                let text = text.to_string();
+                state.change(
+                    |config| match id {
+                        "source" => config.source_language = text,
+                        "target" => config.target_language = text,
+                        _ => config.openai_model = text,
+                    },
+                    "",
+                )
+            }),
+            "effort" => match EFFORTS.get(usize::from(value)) {
+                Some(effort) => state.change(|config| config.openai_reasoning_effort = effort.map(str::to_owned), ""),
+                None => return,
+            },
             _ => return,
         };
         state.report(result.unwrap_or_else(|error| error));
@@ -424,5 +464,5 @@ export_plugin! {
     id: "protonncord.translate",
     name: "Translate",
     version: "0.3.0",
-    capabilities: ["translation", "settings", "storage", "secrets", "tasks", "net", "desktop"]
+    capabilities: ["translation", "settings", "storage", "secrets", "tasks", "net"]
 }

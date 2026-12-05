@@ -40,6 +40,11 @@ pub(crate) struct Overlay {
     pub(crate) hitbox_behavior: Result<usize, String>,
     /// `Interactivity::element_id`, an `Option<ElementId>`.
     pub(crate) element_id: Result<usize, String>,
+    /// Mana `Button`'s `full_width` flag, a byte: 1 has the button fill
+    /// the width it is given.
+    pub(crate) full_width: Result<usize, String>,
+    /// Mana `Button`'s size, a byte: 1 is small, 2 the default.
+    pub(crate) button_size: Result<usize, String>,
 }
 
 /// Where the `jmp rel32` at `address` goes, or `address` itself: some of
@@ -398,18 +403,114 @@ fn element_id(image: &Image, into_any: usize, div_new: usize) -> Result<usize, S
 
 /// Everything a dialog needs, from the cached sites of what took a search
 /// to find. Nothing here fails the page builders.
-pub(crate) fn overlay_at(image: &Image, into_any: usize, div_new: usize, deferred: &Site, hitbox: &Site) -> Overlay {
+pub(crate) fn overlay_at(
+    image: &Image,
+    gpui: &super::locate::Gpui,
+    deferred: &Site,
+    hitbox: &Site,
+    (render, size): (&Site, &Site),
+) -> Overlay {
     Overlay {
         deferred: deferred.clone().and_then(|site| deferred_at(image, site)),
-        hitbox_behavior: hitbox.clone().and_then(|site| hitbox_at(image, site, div_new)),
-        element_id: element_id(image, into_any, div_new),
+        hitbox_behavior: hitbox.clone().and_then(|site| hitbox_at(image, site, gpui.div_new)),
+        element_id: element_id(image, gpui.into_any, gpui.div_new),
+        full_width: render.clone().and_then(|site| {
+            let body = code::function(image, site).ok_or("the button render is unmapped")?;
+            full_width_in(&body, gpui.button_size, gpui.button_variant)
+        }),
+        // The site is the offset past the image's base, so the cache moves
+        // it with the base like any other: the search reads every caller.
+        button_size: size.clone().and_then(|site| {
+            let offset = site.wrapping_sub(image.base());
+            (offset < gpui.button_size && offset != gpui.button_variant)
+                .then_some(offset)
+                .ok_or_else(|| "the cached button size is outside the button".to_owned())
+        }),
     }
 }
 
 impl Overlay {
     /// Whether what was found at a cached site no longer is what it was.
-    pub(crate) fn changed(&self, deferred: &Site, hitbox: &Site) -> bool {
-        (deferred.is_ok() && self.deferred.is_err()) || (hitbox.is_ok() && self.hitbox_behavior.is_err())
+    pub(crate) fn changed(&self, deferred: &Site, hitbox: &Site, render: &Site) -> bool {
+        (deferred.is_ok() && self.deferred.is_err())
+            || (hitbox.is_ok() && self.hitbox_behavior.is_err())
+            || (render.is_ok() && self.full_width.is_err())
+    }
+}
+
+/// Mana `Button`'s size byte, from Phoenix's own buttons: after
+/// `Button::new`, the field its callers set most, besides the variant, is
+/// the size. It must be set far more often than any other. The site is the
+/// offset past the image's base.
+pub(crate) fn find_button_size(image: &Image, gpui: &super::locate::Gpui) -> Site {
+    // How many instructions after the call the fields are set, and how
+    // often the size must be set for the count to mean something.
+    const AFTER: usize = 8;
+    const ENOUGH: usize = 20;
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    for (_, site) in image.call_references(&[gpui.button_new]) {
+        let Some(code) = image.read(site + 5, 64) else { continue };
+        for instruction in code::instructions(code, site + 5).take(AFTER) {
+            if matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Ret | Mnemonic::Jmp) {
+                break;
+            }
+            let store = instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_size() == iced_x86::MemorySize::UInt8;
+            if let Some(offset) = store.then(|| code::displacement(&instruction, Register::RAX)).flatten()
+                && offset < gpui.button_size
+                && offset >= gpui.button_size.saturating_sub(0x40)
+                && offset != gpui.button_variant
+            {
+                *counts.entry(offset).or_default() += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<(usize, usize)> = counts.into_iter().map(|(offset, count)| (count, offset)).collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    match ranked[..] {
+        [(count, offset), ..] if count >= ENOUGH && ranked.get(1).is_none_or(|&(next, _)| count >= 2 * next) => Ok(image.base() + offset),
+        [(count, _), ..] => Err(format!("no field of Phoenix's buttons is set often enough to be their size ({count} times)")),
+        [] => Err("Phoenix sets no field of its buttons".into()),
+    }
+}
+
+/// GPUI's `relative(1.0)` as a `Length`, the width `w_full()` gives: tag 2
+/// (a fraction), then 1.0's bits.
+const FULL: u64 = 0x3f80_0000_0000_0002;
+
+/// The `full_width` byte of a Mana `Button`, `size` bytes with its variant
+/// at `variant`, from its render: each time it writes `w_full()` it has
+/// just read the flag through the button's pointer. Every such read must
+/// agree, and there must be one.
+fn full_width_in(body: &[Instruction], size: usize, variant: usize) -> Result<usize, String> {
+    // How far back the flag is read; the render copies its style between.
+    const WITHIN: usize = 64;
+    let mut found = HashSet::new();
+    for (at, instruction) in body.iter().enumerate() {
+        if instruction.code() != Code::Mov_r64_imm64 || instruction.immediate64() != FULL {
+            continue;
+        }
+        let flag = body[at.saturating_sub(WITHIN)..at].iter().rev().find_map(|read| {
+            let byte = (0..read.op_count()).any(|operand| read.op_kind(operand) == OpKind::Memory)
+                && read.memory_size() == iced_x86::MemorySize::UInt8;
+            let base = read.memory_base();
+            let offset = byte
+                .then(|| code::displacement(read, base))
+                .flatten()
+                .filter(|_| base.is_gpr64() && !matches!(base, Register::RSP | Register::RBP))?;
+            // In the button's last bytes, where its flags are, and not its
+            // variant.
+            (offset >= size.saturating_sub(0x40) && offset < size && offset != variant).then_some(offset)
+        });
+        if let Some(offset) = flag {
+            found.insert(offset);
+        }
+    }
+    match found.len() {
+        1 => Ok(found.into_iter().next().unwrap_or_default()),
+        0 => Err("the button render gives no button the full width".into()),
+        _ => Err(format!("the button render reads {} flags before the full width", found.len())),
     }
 }
 

@@ -110,7 +110,7 @@ Every registration a plugin makes (tasks, timers, open transactions, settings pa
 
 `description`, `authors` and `permissions` are optional (see [Sandbox and permissions](#sandbox-and-permissions) for the last): the description is shown on the plugin's row in **ProtonnCord → Plugins**, and the version and authors on its settings page. A plugin can live in a folder of any name under `plugins`; if two folders declare the same `id`, only the first, by folder name, loads. IDs use lowercase ASCII letters, digits, dots, and hyphens. The compiled descriptor must exactly match the manifest identity and capability list.
 
-`tags` is optional too: one to three of Equicord's plugin tags, such as `["Chat", "Utility"]`, for filtering the Plugins page. A ported plugin keeps the tags it had. The allowed tags are Accessibility, Activity, Appearance, Chat, Commands, Console, Customisation, Developers, Emotes, Friends, Fun, Media, Notifications, Organisation, Privacy, Reactions, Roles, Servers, Shortcuts, Utility and Voice; a manifest with any other is refused.
+`tags` is optional too: one to three of Equicord's plugin tags, such as `["Chat", "Utility"]`, for filtering the Plugins page; they are also shown on the plugin's settings page. A ported plugin keeps the tags it had. The allowed tags are Accessibility, Activity, Appearance, Chat, Commands, Console, Customisation, Developers, Emotes, Friends, Fun, Media, Notifications, Organisation, Privacy, Reactions, Roles, Servers, Shortcuts, Utility and Voice; a manifest with any other is refused.
 
 ### Declared settings
 
@@ -124,12 +124,14 @@ A manifest may also declare the plugin's settings page, so it is there, with its
     { "kind": "section", "title": "Options" },
     { "kind": "switch", "id": "loud", "title": "Be loud", "subtitle": "Optional.", "checked": true },
     { "kind": "button", "id": "check", "title": "Check now", "label": "Check" },
+    { "kind": "choice", "id": "speed", "title": "Speed", "options": ["Slow", "Fast"], "chosen": 0 },
+    { "kind": "input", "id": "name", "title": "Name", "value": "Default" },
     { "kind": "text", "title": "A line of words" }
   ]
 }
 ```
 
-The rows are the ones `set_items` takes, and `checked` is what a switch shows until the plugin has run: give it the plugin's default. `description`, `items`, `subtitle` and `checked` are optional. At most 64 rows; IDs are 1 to 64 printable ASCII characters without spaces and unique on the page. Once the plugin has run, what it last published replaces the declared page, so declare the rows the plugin publishes in `start` and leave out what it only knows when running.
+The rows are the ones `set_items` takes, and `checked` is what a switch shows until the plugin has run: give it the plugin's default. A choice lists its `options` and the number of the `chosen` one, and a text field its `value`, or `"secret": true` for one whose text is never shown (see `set_items` below). `description`, `items`, `subtitle` and `checked` are optional. At most 64 rows; IDs are 1 to 64 printable ASCII characters without spaces and unique on the page. Once the plugin has run, what it last published replaces the declared page, so declare the rows the plugin publishes in `start` and leave out what it only knows when running.
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
@@ -152,7 +154,9 @@ Sets or resets the Phoenix window border color (`set_border_color`, `reset_borde
 A plugin's settings page and its composer button. Available when the native Phoenix sidebar integration succeeded on this build; otherwise `get_interface` returns `PC_UNSUPPORTED`.
 
 - `publish_page(title, description)` publishes the page. It is not listed in the sidebar: the plugin's row on the **Plugins** page gets a **Settings** button that opens it.
-- `set_items(items, count)` replaces the rows below the description (at most 64): text, buttons, switches and section headings (`pc_settings_item_v1`). A section heading (`PC_SETTINGS_ITEM_SECTION`, since 1.6) starts a group: its title and optional subtitle are shown above a card holding the rows up to the next heading. Rows before the first heading are grouped by the host, controls and information apart. Call it again whenever their state changes; the page redraws when they differ. The host adds the plugin's permissions to the page itself; the plugin's own switch is on the **Plugins** page.
+- `set_items(items, count)` replaces the rows below the description (at most 64): text, buttons, switches, section headings, and since 1.9 text fields and choices (`pc_settings_item_v1`). A section heading (`PC_SETTINGS_ITEM_SECTION`, since 1.6) starts a group: its title and optional subtitle are shown above a card holding the rows up to the next heading. Rows before the first heading are grouped by the host, controls and information apart. Call it again whenever their state changes; the page redraws when they differ. The host adds the plugin's permissions to the page itself; the plugin's own switch is on the **Plugins** page.
+- A text field (`PC_SETTINGS_ITEM_INPUT`, since 1.9) shows `label` as its text, or nothing when `checked` is set: a secret, such as a key, is never shown or published back. Clicking it lets the user type one line of up to 4000 characters; Enter, Tab, Escape or a click elsewhere leaves it, and when its text changed the handler gets its ID with value 0. `input_text(id, channel, sink)` then reads what was typed (`PC_NOT_FOUND` for an ID that is not a field on the page or menu). It is the only way the text reaches the plugin, so a secret field's text is read once and kept by the plugin, not the page.
+- A choice (`PC_SETTINGS_ITEM_CHOICE`, since 1.9) shows 2 to 16 options, the lines of `label` (each 1 to 60 characters), as buttons in a row, with the one numbered `checked` (from 0) chosen. Picking another sends its ID with the option's number. Publish the rows again with the new choice, as for a switch.
 - `set_handler(handler, user)` receives events: a button's ID with value 0, a switch's ID with its new state, and `"composer"` with the conversation's channel ID when the plugin's composer button is clicked. Events run on a host worker thread, never Phoenix's UI thread, so the handler may block (for example on a hardware key); none are delivered once the plugin is draining.
 - `set_composer(channel, state, tooltip)` shows the plugin's button in the message composer of `channel`, or of every DM and group DM without a state of its own when `channel` is 0: `PC_COMPOSER_NEUTRAL`, `ACTIVE`, `WARNING` or `DANGER`, or `HIDDEN` to remove it.
 - `set_composer_icon(icon)` (since 1.8) gives the plugin's composer buttons one of Phoenix's own icons by name, such as `Keyboard` or `EyeSlash`; an empty name restores the lock. `PC_NOT_FOUND` when this Phoenix has no icon of that name. The table ends before it on older hosts: check `struct_size` (the Rust SDK returns `UNSUPPORTED`). The state still sets the colour.

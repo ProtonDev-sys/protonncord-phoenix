@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display"] },
   "description": "A message that is only a link to an image shows the link as well as the image.",
   "authors": ["ProtonnCord"],
+  "tags": ["Media", "Appearance"],
   "settings": {
     "title": "ImageLink",
     "description": "A message that is only a link to an image shows the link as well as the image.",

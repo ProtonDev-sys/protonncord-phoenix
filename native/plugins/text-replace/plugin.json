@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"], "desktop": ["edit"] },
   "description": "Replaces text in the messages you send, by your own rules.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Customisation", "Utility"],
   "settings": {
     "title": "TextReplace",
     "description": "Replaces text in the messages you send, by your own rules.",

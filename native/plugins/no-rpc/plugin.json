@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"] },
   "description": "Other programs on this computer cannot talk to Discord through its local RPC.",
   "authors": ["ProtonnCord"],
+  "tags": ["Privacy", "Servers"],
   "settings": {
     "title": "NoRPC",
     "description": "Other programs on this computer cannot talk to Discord through its local RPC.",

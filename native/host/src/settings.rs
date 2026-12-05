@@ -4,6 +4,7 @@
 //! page: it is made visible, relabelled, given its own sidebar group, and
 //! rendered with Phoenix's own GPUI and Mana builders.
 
+mod field;
 mod gpui;
 pub(crate) use gpui::{
     DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel,
@@ -145,6 +146,75 @@ pub(crate) enum PageItem {
         #[serde(default)]
         checked: bool,
     },
+    /// A line of text the user types, sent to the plugin when they leave
+    /// it having changed it. A secret's text is never kept here.
+    Input {
+        id: String,
+        title: String,
+        #[serde(default)]
+        subtitle: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        secret: bool,
+    },
+    /// A few options, one chosen, as buttons.
+    Choice {
+        id: String,
+        title: String,
+        #[serde(default)]
+        subtitle: String,
+        options: Vec<String>,
+        #[serde(default)]
+        chosen: usize,
+    },
+}
+
+/// The key of plugin `plugin`'s input row `id`, on its page (`channel` 0)
+/// or in its composer menu, among [`field`]'s text fields.
+pub(crate) fn input_key(plugin: &str, channel: u64, id: &str) -> String {
+    format!("item:{plugin}:{channel}:{id}")
+}
+
+/// The plugin, channel and row of an input's key.
+fn input_of(key: &str) -> Option<(&str, u64, &str)> {
+    let mut parts = key.strip_prefix("item:")?.splitn(3, ':');
+    Some((parts.next()?, parts.next()?.parse().ok()?, parts.next()?))
+}
+
+/// Sends an input row's new text to its plugin: the row's ID, which it
+/// answers by reading the text.
+pub(crate) fn commit_input(key: &str, _: &str) {
+    if let Some((plugin, channel, id)) = input_of(key)
+        && !dispatch(plugin, id, channel, 0)
+    {
+        set_action_error(Some("The plugin is not responding to its settings.".into()));
+    }
+}
+
+/// Shows the text `items` give their input rows, as a plugin publishes
+/// them; a field being typed in keeps what is typed.
+pub(crate) fn show_inputs(plugin: &str, channel: u64, items: &[PageItem]) {
+    for item in items {
+        if let PageItem::Input { id, value, .. } = item {
+            field::set_text(&input_key(plugin, channel, id), value);
+        }
+    }
+}
+
+/// The text in plugin `plugin`'s input row `id`, if it has that row.
+pub(crate) fn input_text(plugin: &str, channel: u64, id: &str) -> Option<String> {
+    let has = |items: &[PageItem]| items.iter().any(|item| matches!(item, PageItem::Input { id: own, .. } if own == id));
+    let found = if channel == 0 {
+        shown_page(plugin).is_some_and(|(page, _)| has(&page.items))
+    } else {
+        COMPOSER_MENUS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(plugin.to_owned(), channel))
+            .is_some_and(|menu| has(&menu.items))
+    };
+    found.then(|| field::text(&input_key(plugin, channel, id)))
 }
 
 /// Delivers a plugin's UI event: item ID, channel and value. Returns at
@@ -515,7 +585,7 @@ impl Plan {
 
     /// Whether what a dialog needs is no longer at its cached sites.
     pub(crate) fn overlay_changed(&self, sites: &Sites) -> bool {
-        self.overlay.changed(&sites.deferred_any, &sites.hitbox_insert)
+        self.overlay.changed(&sites.deferred_any, &sites.hitbox_insert, &sites.button_render)
     }
 }
 
@@ -534,6 +604,15 @@ fn builders_at(image: &Image, sites: &Sites) -> Result<(locate::Section, locate:
 
 /// Where a dialog's deferred element is made and where a `Div`'s hitbox is
 /// inserted, searched for from the page builders at `sites`.
+pub(crate) use locate::find_button_render;
+
+/// The offset of a Mana `Button`'s size, from Phoenix's own buttons.
+pub(crate) fn find_button_size(image: &Image, sites: &Sites) -> crate::sites::Site {
+    builders_at(image, sites)
+        .map_err(|error| format!("page builders unavailable: {error}"))
+        .and_then(|(_, gpui)| overlay::find_button_size(image, &gpui))
+}
+
 pub(crate) fn find_overlay(image: &Image, sites: &Sites) -> (crate::sites::Site, crate::sites::Site) {
     match builders_at(image, sites) {
         Ok((_, gpui)) => (
@@ -552,7 +631,13 @@ pub(crate) fn plan(image: &Image, sites: &Sites) -> Result<Plan, String> {
     Ok(Plan {
         label: sidebar_label(image, sites.label.clone()?)?,
         visibility: locate::visibility_at(image, sites.visibility.clone()?)?,
-        overlay: overlay::overlay_at(image, gpui.into_any, gpui.div_new, &sites.deferred_any, &sites.hitbox_insert),
+        overlay: overlay::overlay_at(
+            image,
+            &gpui,
+            &sites.deferred_any,
+            &sites.hitbox_insert,
+            (&sites.button_render, &sites.button_size),
+        ),
         gpui,
         sidebar: sidebar::locate_at(image, sites.sidebar_call.clone()?)?,
         section,

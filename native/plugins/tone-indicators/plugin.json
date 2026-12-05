@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
   "description": "Spells out tone indicators such as /j under the message.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "ToneIndicators",
     "description": "Spells out tone indicators such as /j under the message.",

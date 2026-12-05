@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read"], "account": ["conversations"], "discord": ["notifications"] },
   "description": "Notifies you of mentions, direct messages and friends.",
   "authors": ["ProtonnCord"],
+  "tags": ["Notifications", "Chat", "Friends"],
   "settings": {
     "title": "PingNotifications",
     "description": "Notifies you of mentions, direct messages and friends.",

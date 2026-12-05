@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"] },
   "description": "Only standard emojis when you type :name in the message box.",
   "authors": ["ProtonnCord"],
+  "tags": ["Emotes", "Servers"],
   "settings": {
     "title": "NoServerEmojis",
     "description": "Only standard emojis when you type :name in the message box.",

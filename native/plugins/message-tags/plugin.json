@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "messages": ["send"] },
   "description": "Saves messages as tags, each sent with a slash command of its own.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Commands"],
   "settings": {
     "title": "MessageTags",
     "description": "Saves messages as tags, each sent with a slash command of its own.",

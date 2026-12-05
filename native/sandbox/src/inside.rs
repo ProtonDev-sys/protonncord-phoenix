@@ -275,6 +275,23 @@ unsafe extern "C" fn settings_set_composer_icon(_: *mut c_void, icon: PcStr) -> 
     })
 }
 
+unsafe extern "C" fn settings_input_text(_: *mut c_void, id: PcStr, channel: u64, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the ID for this call.
+    let id = check!(unsafe { text(id) });
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::SETTINGS_INPUT_TEXT, |request| {
+                request.str(id).u64(channel);
+            }),
+            sink,
+        )
+    }
+}
+
 unsafe extern "C" fn settings_set_composer_menu(
     _: *mut c_void,
     channel: u64,
@@ -1695,6 +1712,7 @@ static TABLES: Tables = Tables {
         set_composer: settings_set_composer,
         set_composer_menu: settings_set_composer_menu,
         set_composer_icon: settings_set_composer_icon,
+        input_text: settings_input_text,
     },
     features: FeaturesApiV1 {
         struct_size: size_of::<FeaturesApiV1>() as u32,

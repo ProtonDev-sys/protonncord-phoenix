@@ -121,6 +121,8 @@ pub mod host {
     pub const REQUESTS_SET_RULES: u16 = 150;
     pub const REQUESTS_SET_FLAGS: u16 = 151;
     pub const SETTINGS_SET_COMPOSER_ICON: u16 = 152;
+    /// The settings interface's further calls.
+    pub const SETTINGS_INPUT_TEXT: u16 = 500;
     pub const SEND_SET_HOOK: u16 = 153;
 
     pub const RENDER_SET_RENDERER: u16 = 200;

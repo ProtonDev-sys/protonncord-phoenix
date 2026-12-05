@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["dialogs", "clipboard"] },
   "description": "Shows a message's text as it was written, and its data.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Developers"],
   "settings": {
     "title": "ViewRaw",
     "description": "Shows a message's text as it was written, and its data.",

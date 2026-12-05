@@ -139,7 +139,7 @@ impl Config {
             || !language(&self.target_language)
             || self.target_language.eq_ignore_ascii_case("auto")
         {
-            return Err("Check the source and target languages in Translate settings.");
+            return Err("Languages are codes such as en, and To cannot be auto.");
         }
         if matches!(self.provider, Provider::OpenAi)
             && (self.openai_model.is_empty()
@@ -158,7 +158,7 @@ impl Config {
                         )
                     }))
         {
-            return Err("Check the OpenAI model and reasoning effort in Translate settings.");
+            return Err("That is not an OpenAI model name.");
         }
         Ok(())
     }

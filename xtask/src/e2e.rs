@@ -97,7 +97,7 @@ impl Ui<'_> {
         for _ in 0..30 {
             let (_, lines) = self.read("sidebar")?;
             let heading = lines.iter().find(|line| loose(&line.text) == "protonncord");
-            let logout = lines.iter().find(|line| loose(&line.text).ends_with("logout"));
+            let logout = lines.iter().find(|line| loose(&line.text).ends_with(&loose("logout")));
             let row = match (heading, logout) {
                 // The first such row: Phoenix has a Developer row of its
                 // own, under the group's.
@@ -166,7 +166,7 @@ impl Ui<'_> {
 
     fn open(&self, label: &str) -> Result {
         let row = self.sidebar_row(label)?;
-        if loose(&row.text).contains("logout") {
+        if loose(&row.text).contains(&loose("logout")) {
             return Err("refusing to click Log Out".into());
         }
         let (x, y) = row.center();
@@ -270,17 +270,43 @@ impl Ui<'_> {
         Ok(())
     }
 
-    /// Clicks Settings on the plugin titled `title`: the button at the
-    /// foot of its card, under its name and the line about it.
+    /// Types `text` into the search field that shows `shown`, its
+    /// placeholder or what was typed in it before: a click on it, as many
+    /// Backspaces as it holds, then the characters.
+    fn search(&self, shown: &str, text: &str, name: &str) -> Result {
+        let (x, y) = self.wait_for(|line| line == shown, &format!("the field that shows {shown}"), name)?.center();
+        screen::click(self.window, x, y);
+        thread::sleep(Duration::from_millis(400));
+        if !shown.starts_with("Search") {
+            screen::press_backspace(self.window, shown.chars().count());
+        }
+        screen::type_text(self.window, text);
+        Ok(())
+    }
+
+    /// Types `text` into the field titled `title`, a row with no line
+    /// under its title, in place of the `erase` characters it holds: for
+    /// text too short for OCR to read in the field itself.
+    fn type_under(&self, title: &str, erase: usize, text: &str, name: &str) -> Result {
+        let title = self.wait_for(|line| line == title, &format!("the field titled {title}"), name)?;
+        // The field's middle is 42 pixels below its title's.
+        let (x, y) = title.center();
+        screen::click(self.window, x, y + 42);
+        thread::sleep(Duration::from_millis(400));
+        screen::press_backspace(self.window, erase);
+        screen::type_text(self.window, text);
+        Ok(())
+    }
+
+    /// Clicks Settings on the plugin titled `title`: the button on its
+    /// row, right of its name and the line about it.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
         let title = self.wait_for(|text| text.eq_ignore_ascii_case(title), &format!("{title} on the Plugins page"), name)?;
         let (_, lines) = self.read(name)?;
         let (x, y) = lines
             .iter()
-            .filter(|line| {
-                line.text == "Settings" && line.y > title.y && line.y - title.y < 200 && (line.x - title.x).abs() < 80
-            })
-            .min_by_key(|line| line.y)
+            .filter(|line| line.text == "Settings" && line.x > title.x && (line.y - title.y).abs() < 40)
+            .min_by_key(|line| line.x)
             .ok_or_else(|| self.failure(&format!("no Settings button under {}", title.text), name, &lines))?
             .center();
         screen::click(self.window, x, y);
@@ -321,8 +347,16 @@ impl Ui<'_> {
 
 /// A line as OCR may as well have read it: it takes a capital for its small
 /// letter where the two differ only in size, and drops or adds spaces.
+/// Text as compared with what OCR reads: no spaces, any case, and an l the
+/// same as an I, which OCR mixes up in small type ("OpenAl").
 fn loose(text: &str) -> String {
-    text.chars().filter(|letter| !letter.is_whitespace()).map(|letter| letter.to_ascii_lowercase()).collect()
+    text.chars()
+        .filter(|letter| !letter.is_whitespace())
+        .map(|letter| match letter.to_ascii_lowercase() {
+            'l' => 'i',
+            letter => letter,
+        })
+        .collect()
 }
 
 /// The centre of the best match for the gear, if it is close enough. Only
@@ -455,14 +489,14 @@ pub fn run() -> Result {
     ui.open("Developer")?;
     ui.expect(|text| text == "Phoenix hooks", "the Developer page", "developer")?;
     let (_, lines) = ui.read("developer")?;
-    if lines.iter().any(|line| loose(&line.text) == "unavailable") {
+    if lines.iter().any(|line| loose(&line.text) == loose("unavailable")) {
         return Err(ui.failure("the Developer page reports a hook that is not installed", "developer", &lines));
     }
     ui.press("Run checks", "developer")?;
     ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
     let (_, lines) = ui.read("developer-checked")?;
     let passed = lines.iter().filter(|line| loose(&line.text) == "passed").count();
-    if passed != 3 || lines.iter().any(|line| loose(&line.text) == "failed") {
+    if passed != 3 || lines.iter().any(|line| loose(&line.text) == loose("failed")) {
         return Err(ui.failure(&format!("{passed} of the 3 runtime checks passed"), "developer-checked", &lines));
     }
     for check in ["Plugin storage", "Windows encryption", "Plugin sandbox"] {
@@ -558,7 +592,7 @@ pub fn run() -> Result {
         "dropped-plugin",
     )?;
     ui.expect(
-        |text| loose(text).contains("needsapproval"),
+        |text| loose(text).contains(&loose("needsapproval")),
         "that the dropped plugin waits for approval",
         "dropped-asks",
     )?;
@@ -635,7 +669,7 @@ fn broken_themes(ui: &Ui, themes: &std::path::Path) -> Result {
     }
     println!("Theme folders that cannot be used are listed with why: bad JSON, no name, a wrong colour, a CSS theme.");
     ui.toggle("Damaged Image", "broken-damaged")?;
-    ui.wait_for(|text| loose(text).contains("couldn'tshowthebackground"), "the damaged image's error", "broken-damaged-on")?;
+    ui.wait_for(|text| loose(text).contains(&loose("couldn'tshowthebackground")), "the damaged image's error", "broken-damaged-on")?;
     ui.phoenix.wait_for_log("could not load", 1, Duration::from_secs(10))?;
     ui.toggle("Damaged Image", "broken-damaged-off")?;
     println!("A theme whose image is damaged applies without it, and its card says why.");
@@ -723,7 +757,10 @@ pub fn shots() -> Result {
     ui.open_settings()?;
     ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", "settings")?;
     ui.open("Plugins")?;
-    ui.wait_for(|text| text == "Translate", "the Plugins page", "plugins")?;
+    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins")?;
+    // Most plugins are further down: the search brings Translate up.
+    ui.search("Search plugins", "transl", "plugins")?;
+    ui.wait_for(|text| text == "Translate", "Translate found by the search", "plugins-search")?;
     ui.open("Developer")?;
     ui.wait_for(|text| text == "Phoenix hooks", "the Developer page", "developer")?;
     ui.press("Run checks", "developer")?;
@@ -734,20 +771,46 @@ pub fn shots() -> Result {
     // Taking a permission away restarts the plugin. Its page stays as it
     // is the whole time: the settings it published are not taken down and
     // put back.
-    ui.toggle("Clipboard", "translate-settings")?;
+    ui.toggle("Environment", "translate-settings")?;
     for frame in 0..8 {
         let name = format!("translate-restarting-{frame}");
         let (_, lines) = ui.read(&name)?;
-        for row in ["Google Translate", "Languages", "Permissions"] {
+        for row in ["Translate with", "Languages", "Permissions"] {
             if !lines.iter().any(|line| line.text == row) {
                 return Err(ui.failure(&format!("{row} left Translate's page while the plugin restarted"), &name, &lines));
             }
         }
     }
     ui.phoenix.wait_for_log("[protonncord.translate] active", 2, Duration::from_secs(20))?;
-    ui.toggle("Clipboard", "translate-restarted")?;
+    ui.toggle("Environment", "translate-restarted")?;
     ui.phoenix.wait_for_log("[protonncord.translate] active", 3, Duration::from_secs(20))?;
     println!("Translate's settings stayed on its page while a permission change restarted it.");
+    // Its settings are chosen and typed on its page: a provider's key
+    // field comes with it, and a language is sent when Enter leaves it.
+    let saved = home.join("data").join("protonncord.translate").join("settings.json");
+    let saved_has = |wanted: &str, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = fs::read_to_string(&saved).unwrap_or_default();
+            if text.contains(wanted) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("Translate did not save {what}: {text:?}"));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    ui.press("OpenAI", "translate-restarted")?;
+    ui.wait_for(|text| loose(text) == loose("OpenAI key"), "the key field OpenAI asks for", "translate-openai")?;
+    saved_has("\"provider\": \"openai\"", "the provider chosen")?;
+    ui.type_under("To", 2, "de", "translate-openai")?;
+    screen::press_enter(ui.window);
+    saved_has("\"target_language\": \"de\"", "the language typed")?;
+    ui.read("translate-typed")?;
+    ui.press("Google Translate", "translate-typed")?;
+    saved_has("\"provider\": \"google-free\"", "Google Translate chosen again")?;
+    println!("Translate's provider is chosen and its language typed on its page.");
     ui.press("Back", "translate-settings")?;
     // Switched off, its page is the same: its settings stay where they were.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
@@ -756,7 +819,8 @@ pub fn shots() -> Result {
     ui.plugin_settings("Translate", "plugins-translate-off")?;
     ui.wait_for(|text| text == "Permissions", "Translate's page while it is off", "translate-off")?;
     ui.press("Back", "translate-off")?;
-    ui.plugin_settings("Questify", "plugins-back")?;
+    ui.search("transl", "questify", "plugins-back")?;
+    ui.plugin_settings("Questify", "plugins-questify")?;
     // Questify has never run here: its page is the one its manifest
     // declares, and a switch on it can be changed for when it does run.
     ui.wait_for(|text| text == "Hide the Quest Bar", "the settings a plugin that never ran declares", "plugin-off")?;
@@ -782,7 +846,9 @@ pub fn shots() -> Result {
     ui.press("Back", "plugin-off")?;
     // Nobody has approved Secure Messaging here: its switch asks first.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
-    ui.toggle("Secure Messaging", "plugins-back")?;
+    ui.search("questify", "secure", "plugins-back")?;
+    ui.wait_for(|text| text == "Secure Messaging", "Secure Messaging found by the search", "plugins-secure")?;
+    ui.toggle("Secure Messaging", "plugins-secure")?;
     ui.wait_for(|text| loose(text) == "turnon", "what Secure Messaging asks for", "plugin-review")?;
     ui.press("Not now", "plugin-review")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page after declining", "plugins-declined")?;

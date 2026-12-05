@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"] },
   "description": "F1 no longer opens Discord's help centre. Ctrl+Shift+H still does.",
   "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
   "settings": {
     "title": "NoF1",
     "description": "F1 no longer opens Discord's help centre.",

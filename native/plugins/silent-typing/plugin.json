@@ -10,6 +10,7 @@
   "permissions": { "discord": ["requests"] },
   "description": "Hides that you are typing.",
   "authors": ["ProtonnCord"],
+  "tags": ["Privacy", "Chat"],
   "settings": {
     "title": "SilentTyping",
     "description": "Hides that you are typing.",

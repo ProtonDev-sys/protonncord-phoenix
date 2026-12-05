@@ -576,6 +576,17 @@ impl Inner {
                     (table.set_composer_icon)(table.context, PcStr::from_borrowed(icon))
                 }));
             }
+            host::SETTINGS_INPUT_TEXT => {
+                let (id, channel) = (call.str()?, call.u64()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::SETTINGS, |table: &SettingsApiV1| unsafe {
+                    (table.input_text)(table.context, PcStr::from_borrowed(id), channel, &sink)
+                });
+                reply.i32(status).str(&output.0);
+                // What was typed may be a key.
+                erase(output.0.into_bytes());
+            }
             host::SETTINGS_SET_COMPOSER_MENU => {
                 let (channel, title, subtitle) = (call.u64()?, call.str()?, call.str()?);
                 let items = read_items(call)?;

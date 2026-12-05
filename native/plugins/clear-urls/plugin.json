@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"], "net": ["raw.githubusercontent.com"] },
   "description": "Removes tracking from links in the messages you send.",
   "authors": ["ProtonnCord"],
+  "tags": ["Privacy", "Utility"],
   "settings": {
     "title": "ClearURLs",
     "description": "Removes tracking from links in the messages you send.",

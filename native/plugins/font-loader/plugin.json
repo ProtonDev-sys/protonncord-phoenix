@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
   "description": "Draws Phoenix's text in fonts installed on your PC.",
   "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Customisation"],
   "settings": {
     "title": "FontLoader",
     "description": "Draws Phoenix's text in fonts installed on your PC.",

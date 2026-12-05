@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display"], "discord": ["interface"] },
   "description": "Hide a message's attachments and embeds.",
   "authors": ["ProtonnCord"],
+  "tags": ["Media", "Chat"],
   "settings": {
     "title": "HideAttachments",
     "description": "Hide a message's attachments and embeds.",

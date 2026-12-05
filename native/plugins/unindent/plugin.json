@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read", "display", "rewrite"] },
   "description": "Trims the indentation code blocks share.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "Unindent",
     "description": "Trims the indentation code blocks share.",
