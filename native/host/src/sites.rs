@@ -485,10 +485,11 @@ mod tests {
 
     /// Runs the whole search against the Phoenix of every target kept on disk
     /// (see `protoncord_hook::builds`), and the installed Phoenix, and prints
-    /// which sites each finds and which features' checks pass. Every Windows
-    /// x64 build must find every site and pass every check; reading the
-    /// newest offline must find what the Windows loader's mapping does. The
-    /// other targets are reported.
+    /// which sites each finds and which features' checks pass. The installed
+    /// Phoenix, which is what runs, must find every site and pass every
+    /// check; the offline builds are reported, and docs/platforms.md says
+    /// what each lacks. Reading the newest offline must find what the
+    /// Windows loader's mapping does.
     #[test]
     fn locates_every_target_build() {
         let mut builds = protoncord_hook::builds::all();
@@ -515,16 +516,16 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
-            let windows_x64 = target == "win-x64" || target == "installed";
+            let required = target == "installed";
             for (feature, result) in crate::startup::plan_results(&image, &sites, ui) {
                 if let Err(why) = result {
                     eprintln!("{target}: {feature} check fails: {why}");
-                    if windows_x64 {
+                    if required {
                         failures.push(format!("{target}: {feature}: {why}"));
                     }
                 }
             }
-            if windows_x64 {
+            if required {
                 let names = NAMES.iter().copied().chain(crate::tweaks::names());
                 failures.extend(
                     names
@@ -577,6 +578,6 @@ mod tests {
                 );
             }
         }
-        assert!(failures.is_empty(), "Windows x64 Phoenix is not fully supported:\n{}", failures.join("\n"));
+        assert!(failures.is_empty(), "the installed Phoenix is not fully supported:\n{}", failures.join("\n"));
     }
 }

@@ -29,12 +29,14 @@ Two tests use these builds:
 
 | Target | Sites found | What stands in the way |
 |---|---|---|
-| windows-x64 | 31 of 60 | 2498 changed code that 29 locators rely on (they were written against 2208) |
-| macos-x64 | 19 of 60 | the same, plus code laid out for the System V calling convention |
-| linux-x64 | 16 of 60 | the same as macos-x64 |
-| windows-arm64 | 0 of 60 | locators decode x86-64 only; arm64 code also reaches strings through `&str` tables rather than direct address loads |
-| macos-arm64 | 0 of 60 | the same as windows-arm64 |
-| linux-arm64 | 0 of 60 | the same as windows-arm64 |
+| windows-x64 | 62 of 67 | the message row (`row_body.rs`) no longer prepares the message itself: it takes the `PreparedMessage` from a cache through a trait object, and the content builder is reached through a function table. Secure Messaging's row projection (`translation_row`, `translation_content`, `message_clone`, `arc_message_new`, `arc_prepared_new`) needs that path worked out; every other feature's checks pass |
+| macos-x64 | 34 of 67 | code laid out for the System V calling convention; the Windows-only tweaks have nothing to find |
+| linux-x64 | 18 of 67 | the same as macos-x64 |
+| windows-arm64 | 2 of 67 | locators decode x86-64 only; arm64 code also reaches strings through `&str` tables rather than direct address loads |
+| macos-arm64 | 1 of 67 | the same as windows-arm64 |
+| linux-arm64 | 0 of 67 | the same as windows-arm64 |
+
+The installed Phoenix (2208 at the time of writing) finds all 67 and passes every check; `locates_every_target_build` fails if it does not.
 
 Still to do outside the locators:
 
