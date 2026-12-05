@@ -716,6 +716,17 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(120),
     action: Some(show_zip_contents),
+}, Check {
+    // The test account has pending friend requests and message requests.
+    folder: "no-pending-count",
+    lines: &[
+        "[protonncord.no-pending-count] active",
+        "no-pending-count is on, as a plugin asked",
+        "the DM list hides its count of",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(no_counts_beside_friends),
 }];
 
 /// What the host logs when Discord says which activities everyone sees.
@@ -2211,6 +2222,37 @@ fn ignore_your_own_calls(phoenix: &Phoenix, captures: &Path) -> Result {
     let account = account_id(phoenix)?;
     set_text_option(phoenix, captures, "IgnoreCalls", "Calls from", &account, "ignore-calls")?;
     phoenix.wait_for_log("calls ignored from 1", 1, Duration::from_secs(15))
+}
+
+/// Waits for the DM list to hide both of the test account's counts, and
+/// checks no number shows beside Friends or Message Requests.
+fn no_counts_beside_friends(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("pending friend requests", 1, Duration::from_secs(60))?;
+    phoenix.wait_for_log("message requests", 1, Duration::from_secs(30))?;
+    // The badges fade out.
+    thread::sleep(Duration::from_secs(2));
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let capture = screen::capture(window)?;
+    let path = captures.join("dm-list.bmp");
+    capture.save(&path);
+    let lines = screen::read_text(&capture)?;
+    let side = capture.width / 3;
+    let friends = lines
+        .iter()
+        .find(|line| line.text == "Friends" && line.x < side)
+        .ok_or_else(|| format!("no Friends row in the DM list; see {}", path.display()))?;
+    for row in [Some(friends), lines.iter().find(|line| line.text == "Message Requests" && line.x < side)].into_iter().flatten() {
+        let count = lines.iter().find(|line| {
+            line.x > row.right
+                && line.x < side
+                && (line.center().1 - row.center().1).abs() < 20
+                && line.text.chars().all(|c| c.is_ascii_digit())
+        });
+        if let Some(count) = count {
+            return Err(format!("{} still shows {}; see {}", row.text, count.text, path.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Opens OnePingPerDM's page.

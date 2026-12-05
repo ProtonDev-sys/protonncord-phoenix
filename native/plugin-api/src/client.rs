@@ -41,6 +41,10 @@ pub const TWEAK_OPEN_IN_APP: &str = "open-in-app";
 /// Notification sounds play at the value's percentage of their volume,
 /// from 0 to 100. Needs `discord: notifications`.
 pub const TWEAK_NOTIFICATION_VOLUME: &str = "notification-volume";
+/// The DM list shows no count of pending friend requests, message
+/// requests, or both: the value is `friends`, `requests`, or both separated
+/// by a comma. Needs `discord: interface`.
+pub const TWEAK_NO_PENDING_COUNT: &str = "no-pending-count";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

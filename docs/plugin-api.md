@@ -370,6 +370,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `no-middle-click-open` | none | `discord: interface` | Middle-clicking a link or an image does not open it in the browser. A left click still does. |
 | `open-in-app` | apps, comma-separated: `spotify`, `steam`, `epic`, `tidal`, `itunes`, `vrcx`, `telegram` | `discord: interface` | Links Discord opens for those apps open in the app instead of the browser: Spotify pages of tracks, albums, artists, playlists, shows and episodes (`spotify://`), Steam store, community and help pages (`steam://openurl/`), Epic store pages, TIDAL tracks, albums, artists, playlists, videos and mixes, Apple Music albums, artists, playlists and songs (`itunes://`), VRChat worlds and users through VRCX, and Telegram `t.me` names (`tg:`). Other links open as before. Short links such as `spotify.link` are not followed. |
 | `notification-volume` | `0` to `100` | `discord: notifications` | Notification sounds, and their preview in Discord's settings, play at that percentage of their volume. Ringing and voice sounds are left. |
+| `no-pending-count` | `friends`, `requests`, or `friends,requests` | `discord: interface` | The DM list shows no count beside Friends (incoming friend requests) or Message Requests, as the value names. The Home button and the Pending tab still count them. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
 ### `protoncord.commands` v1 (`commands`, since 1.9)

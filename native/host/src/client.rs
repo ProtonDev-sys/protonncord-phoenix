@@ -14,6 +14,7 @@ mod no_f1;
 mod no_rpc;
 mod platform_spoofer;
 mod no_middle_click_open;
+mod no_pending_count;
 mod no_system_badge;
 mod open_in_app;
 mod notification_volume;
@@ -34,6 +35,7 @@ pub(crate) use no_f1::{
 pub(crate) use no_rpc::TWEAK as NO_RPC_TWEAK;
 pub(crate) use platform_spoofer::TWEAK as PLATFORM_TWEAK;
 pub(crate) use no_middle_click_open::TWEAK as NO_MIDDLE_CLICK_OPEN_TWEAK;
+pub(crate) use no_pending_count::TWEAK as NO_PENDING_COUNT_TWEAK;
 pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
 pub(crate) use open_in_app::TWEAK as OPEN_IN_APP_TWEAK;
 pub(crate) use notification_volume::TWEAK as NOTIFICATION_VOLUME_TWEAK;
@@ -67,6 +69,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &no_middle_click_open::CLIENT,
     &open_in_app::CLIENT,
     &notification_volume::CLIENT,
+    &no_pending_count::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.

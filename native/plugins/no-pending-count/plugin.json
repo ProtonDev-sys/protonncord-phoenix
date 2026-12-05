@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.no-pending-count",
+  "name": "NoPendingCount",
+  "version": "0.1.0",
+  "library": "protonncord_no_pending_count_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["interface"] },
+  "description": "No count of pending requests in the DM list.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Friends", "Appearance"],
+  "settings": {
+    "title": "NoPendingCount",
+    "description": "No count of pending requests in the DM list.",
+    "items": [
+      {"kind": "section", "title": "Hide"},
+      {"kind": "switch", "id": "friends", "title": "Friend requests", "subtitle": "The count beside Friends", "checked": true},
+      {"kind": "switch", "id": "requests", "title": "Message requests", "subtitle": "The count beside Message Requests", "checked": true}
+    ]
+  }
+}

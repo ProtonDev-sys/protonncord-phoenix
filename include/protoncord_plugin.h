@@ -594,6 +594,7 @@ typedef struct pc_send_api_v1 {
 #define PC_TWEAK_NO_MIDDLE_CLICK_OPEN "no-middle-click-open" /* A middle click does not open links or images; discord: interface. */
 #define PC_TWEAK_OPEN_IN_APP "open-in-app" /* Links open in the apps the value names (spotify,steam,epic,tidal,itunes,vrcx,telegram); discord: interface. */
 #define PC_TWEAK_NOTIFICATION_VOLUME "notification-volume" /* Notification sounds at the value's percent (0 to 100); discord: notifications. */
+#define PC_TWEAK_NO_PENDING_COUNT "no-pending-count" /* No count of "friends", "requests" or "friends,requests" in the DM list; discord: interface. */
 typedef struct pc_client_api_v1 {
     uint32_t struct_size;
     uint32_t version;

@@ -39,6 +39,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::PLATFORM_TWEAK,
     &crate::client::OPEN_IN_APP_TWEAK,
     &crate::client::NOTIFICATION_VOLUME_TWEAK,
+    &crate::client::NO_PENDING_COUNT_TWEAK,
 
     &crate::expressions::EMOJI_AUTOCOMPLETE_TWEAK,
     &crate::reactions::TWEAK,
