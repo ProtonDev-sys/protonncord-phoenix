@@ -19,7 +19,8 @@ use windows::Win32::Foundation::HWND;
 /// The bundled themes, and Discord's own look first.
 const THEMES: [Option<&str>; 4] = [None, Some("aurora"), Some("midnight-orchid"), Some("christmas-cat")];
 
-/// Tours the themes named, or Discord's own look and every bundled theme.
+/// Tours the themes named, or Discord's own look and every bundled theme;
+/// or with `keys`, checks the keys that change shapes and text.
 pub fn run(only: &[&str]) -> Result {
     files::build()?;
     let home = files::test_home("themes")?;
@@ -41,6 +42,11 @@ pub fn run(only: &[&str]) -> Result {
     let captures = home.join("captures");
     fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
     let ui = Ui { window, captures: captures.clone(), phoenix: &phoenix };
+    if only == ["keys"] {
+        let result = keys(&ui, &themes);
+        println!("Captures: {}", captures.display());
+        return result;
+    }
     for theme in THEMES {
         let name = theme.unwrap_or("discord");
         if !only.is_empty() && !only.contains(&name) {
@@ -276,6 +282,116 @@ fn flicker(ui: &Ui, folder: &Path, theme: &str) -> Result<String> {
 /// real cursor never moves.
 fn drag(window: HWND, from: (i32, i32), to: (i32, i32)) {
     screen::press_and_move(window, from, to);
+}
+
+/// `themes keys`: shows that `radius`, `shadows` and `text-size` each change
+/// what Phoenix draws, live, and that an out-of-range value is reported on
+/// the theme's card. Midnight Orchid's `theme.json` is rewritten with each
+/// key in turn, and the home view and
+/// the account's pop-out are captured as `keys-<variant>-home.bmp` and
+/// `keys-<variant>-popout.bmp`.
+fn keys(ui: &Ui, themes: &Path) -> Result {
+    let window = ui.window;
+    let path = themes.join("midnight-orchid").join("theme.json");
+    let original = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&original).map_err(|error| error.to_string())?;
+    let with = |keys: &[(&str, serde_json::Value)]| -> Result<String> {
+        let mut value = value.clone();
+        let object = value.as_object_mut().ok_or("theme.json is not an object")?;
+        for key in ["radius", "shadows", "text-size"] {
+            object.remove(key);
+        }
+        for (key, setting) in keys {
+            object.insert((*key).to_owned(), setting.clone());
+        }
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())
+    };
+    activate(themes, Some("midnight-orchid"))?;
+    let variants: [(&str, Vec<(&str, serde_json::Value)>); 7] = [
+        ("plain", vec![]),
+        ("square", vec![("radius", serde_json::json!(0))]),
+        ("round", vec![("radius", serde_json::json!(3))]),
+        ("no-shadows", vec![("shadows", serde_json::json!("none"))]),
+        ("red-shadows", vec![("shadows", serde_json::json!("#ff0000"))]),
+        ("big-text", vec![("text-size", serde_json::json!(1.4))]),
+        ("small-text", vec![("text-size", serde_json::json!(0.8))]),
+    ];
+    let mut plain: Option<(Capture, Capture)> = None;
+    let mut failures = Vec::new();
+    for (name, settings) in &variants {
+        fs::write(&path, with(settings)?).map_err(|error| error.to_string())?;
+        thread::sleep(Duration::from_secs(3));
+        screen::click(window, 44, 60);
+        thread::sleep(Duration::from_millis(1500));
+        screen::hover(window, 700, 1400);
+        thread::sleep(Duration::from_millis(500));
+        let (home, lines) = ui.read(&format!("keys-{name}-home"))?;
+        let search = lines.iter().find(|line| line.text.starts_with("Find or start")).map(|line| line.right - line.x);
+        screen::click(window, 44, home.height - 45);
+        thread::sleep(Duration::from_millis(1500));
+        let (popout, popout_lines) = ui.read(&format!("keys-{name}-popout"))?;
+        // Text is drawn in records of a shadow's size: it must stay. (At
+        // 0.8 it is too small for Windows to read.)
+        if *name != "small-text" && !popout_lines.iter().any(|line| line.text.contains("Edit Profile")) {
+            failures.push(format!("{name}: the pop-out has no readable Edit Profile"));
+        }
+        screen::press_escape(window);
+        thread::sleep(Duration::from_millis(800));
+        let Some((plain_home, plain_popout)) = &plain else {
+            println!("keys: plain: the search box's text is {search:?} pixels wide");
+            plain = Some((home, popout));
+            continue;
+        };
+        let changed = |a: &Capture, b: &Capture| -> usize {
+            if a.width != b.width || a.height != b.height {
+                return usize::MAX;
+            }
+            a.pixels
+                .chunks_exact(4)
+                .zip(b.pixels.chunks_exact(4))
+                .filter(|(a, b)| (0..3).map(|at| i32::from(a[at]).abs_diff(i32::from(b[at]))).sum::<u32>() > 24)
+                .count()
+        };
+        let red = |capture: &Capture| -> usize {
+            capture
+                .pixels
+                .chunks_exact(4)
+                .filter(|pixel| i32::from(pixel[2]) > i32::from(pixel[1]) + 40 && i32::from(pixel[2]) > i32::from(pixel[0]) + 40)
+                .count()
+        };
+        let (home_changed, popout_changed) = (changed(&home, plain_home), changed(&popout, plain_popout));
+        let report = match *name {
+            "red-shadows" => format!(
+                "{popout_changed} pixels of the pop-out changed; red pixels {} -> {}",
+                red(plain_popout),
+                red(&popout)
+            ),
+            "big-text" | "small-text" => format!("the search box's text is {search:?} pixels wide; {home_changed} pixels of home changed"),
+            _ => format!("{home_changed} pixels of home and {popout_changed} of the pop-out changed"),
+        };
+        println!("keys: {name}: {report}");
+        if home_changed == 0 && popout_changed == 0 {
+            failures.push(format!("{name} changed nothing"));
+        }
+    }
+    // An out-of-range value: the theme's card says why.
+    fs::write(&path, with(&[("text-size", serde_json::json!(5))])?).map_err(|error| error.to_string())?;
+    let card = (|| -> Result {
+        ui.open_settings()?;
+        ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", "keys-invalid")?;
+        ui.open("Themes")?;
+        ui.wait_for(|text| text.contains("text-size must be"), "text-size's error on the card", "keys-invalid")?;
+        Ok(())
+    })();
+    screen::press_escape(window);
+    thread::sleep(Duration::from_millis(1200));
+    fs::write(&path, &original).map_err(|error| error.to_string())?;
+    match card {
+        Ok(()) => println!("keys: text-size 5: the card says \"text-size must be from 0.5 to 2\""),
+        Err(error) => failures.push(format!("text-size 5: {error}")),
+    }
+    activate(themes, None)?;
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
 }
 
 fn activate(themes: &Path, id: Option<&str>) -> Result {

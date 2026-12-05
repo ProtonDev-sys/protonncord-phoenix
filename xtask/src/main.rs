@@ -44,6 +44,7 @@ Usage: cargo xtask <command>
   looks                Check theme colours, bases and saturation on a separate Phoenix
   themes [theme...]    Capture every kind of surface under each bundled theme on a
                        separate Phoenix, for looking at; sends nothing
+  themes keys          Check radius, shadows and text-size on a separate Phoenix
   live-messaging       Send, read back and decrypt an encrypted text and file
                        in the @Protonn test DM only
   live-image           Click a decrypted image in the @Protonn test DM and check

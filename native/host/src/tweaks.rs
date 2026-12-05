@@ -42,6 +42,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::reactions::TWEAK,
     &crate::spotify_sync::TWEAK,
     &crate::header::TWEAK,
+    &crate::text_size::TWEAK,
     &crate::profiles::TWEAK,
     &crate::navigation::TWEAK,
 ];

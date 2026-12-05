@@ -21,13 +21,20 @@
 //!
 //! `base` names the Phoenix theme the colours it leaves out come from,
 //! `saturation` (0 to 1) lowers every colour's saturation, and `panels` is
-//! one colour for a gradient client theme's panels. docs/themes.md has
-//! every key. A folder whose `theme.json` cannot be used is still listed,
+//! one colour for a gradient client theme's panels. `radius`, `shadows`
+//! and `text-size` change corners, shadows and the size of text.
+//! docs/themes.md has every key. A folder whose `theme.json` cannot be used is still listed,
 //! with why.
 //!
 //! One theme is active at a time; its ID is kept in `themes\.active`.
 
-use crate::{backdrop, fonts::Fonts, palette, plugins};
+use crate::{
+    backdrop,
+    fonts::Fonts,
+    palette, plugins,
+    shapes::{self, Radius, Shadows, Shapes},
+    text_size,
+};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -56,6 +63,10 @@ pub(crate) struct Look {
     /// The focus ring's colour, where the theme or a layer sets
     /// `border-focus`: Phoenix draws the ring in a colour of its own.
     pub(crate) focus: Option<u32>,
+    /// Corner radii and shadows.
+    pub(crate) shapes: Shapes,
+    /// How large all text is, 1 as Phoenix draws it.
+    pub(crate) text_size: f32,
 }
 
 impl Look {
@@ -75,11 +86,15 @@ impl Look {
         let mut saturation = theme.and_then(|theme| theme.saturation).unwrap_or(1.0);
         let mut panels = theme.and_then(|theme| theme.panels);
         let mut fonts = theme.map(|theme| theme.fonts.clone()).unwrap_or_default();
+        let mut shapes = theme.map(|theme| theme.shapes).unwrap_or_default();
+        let mut text_size = theme.and_then(|theme| theme.text_size);
         for layer in layers {
             colors.extend(layer.colors.iter().map(|(token, &colour)| (token.clone(), colour)));
             saturation = layer.saturation.unwrap_or(saturation);
             panels = layer.panels.or(panels);
             fonts = layer.fonts.clone().over(&fonts);
+            shapes = Shapes { radius: layer.shapes.radius.or(shapes.radius), shadows: layer.shapes.shadows.or(shapes.shadows) };
+            text_size = layer.text_size.or(text_size);
         }
         Self {
             colors,
@@ -95,6 +110,8 @@ impl Look {
                 .map(|layer| &layer.colors)
                 .chain(theme.map(|theme| &*theme.colors))
                 .find_map(|colors| colors.get(FOCUS).copied()),
+            shapes,
+            text_size: text_size.unwrap_or(1.0),
         }
         .with_recolour(panels)
     }
@@ -127,6 +144,8 @@ pub(crate) struct Layer {
     pub(crate) saturation: Option<f32>,
     pub(crate) panels: Option<u32>,
     pub(crate) fonts: Fonts,
+    pub(crate) shapes: Shapes,
+    pub(crate) text_size: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -142,11 +161,18 @@ struct LayerManifest {
     panels: Option<String>,
     #[serde(default)]
     fonts: FontsManifest,
+    #[serde(default)]
+    radius: Option<serde_json::Value>,
+    #[serde(default)]
+    shadows: Option<serde_json::Value>,
+    #[serde(default, rename = "text-size")]
+    text_size: Option<serde_json::Value>,
 }
 
 impl Layer {
-    /// A layer from its JSON: `base`, `colors`, `saturation`, `panels` and
-    /// `fonts` as in `theme.json`. Empty text is an empty layer.
+    /// A layer from its JSON: `base`, `colors`, `saturation`, `panels`,
+    /// `fonts`, `radius`, `shadows` and `text-size` as in `theme.json`.
+    /// Empty text is an empty layer.
     pub(crate) fn parse(json: &str) -> Result<Self, String> {
         if json.trim().is_empty() {
             return Ok(Self::default());
@@ -173,7 +199,9 @@ impl Layer {
         if let Some(base) = base.as_deref().filter(|base| !BASES.contains(base)) {
             return Err(format!("base must be dark, darker, midnight or light, not {base}"));
         }
-        Ok(Self { base, colors, saturation, panels, fonts: manifest.fonts.read()? })
+        let shapes = read_shapes(manifest.radius.as_ref(), manifest.shadows.as_ref())?;
+        let text_size = manifest.text_size.as_ref().map(read_text_size).transpose()?;
+        Ok(Self { base, colors, saturation, panels, fonts: manifest.fonts.read()?, shapes, text_size })
     }
 }
 
@@ -234,6 +262,10 @@ pub(crate) struct ThemeEntry {
     pub(crate) panels: Option<u32>,
     /// The fonts it draws Phoenix's text in.
     pub(crate) fonts: Fonts,
+    /// Its corner radii and shadows.
+    pub(crate) shapes: Shapes,
+    /// How large it draws all text, 1 as Phoenix does.
+    pub(crate) text_size: Option<f32>,
     /// Those of its fonts Windows does not have, as of when it was read.
     pub(crate) missing_fonts: Vec<String>,
     /// Why the theme cannot be applied, if it cannot.
@@ -258,6 +290,12 @@ struct Manifest {
     panels: Option<String>,
     #[serde(default)]
     fonts: FontsManifest,
+    #[serde(default)]
+    radius: Option<serde_json::Value>,
+    #[serde(default)]
+    shadows: Option<serde_json::Value>,
+    #[serde(default, rename = "text-size")]
+    text_size: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -541,6 +579,8 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
         .transpose();
     let base = manifest.base.as_deref().map(str::trim).map(str::to_ascii_lowercase);
     let fonts = manifest.fonts.read();
+    let shapes = read_shapes(manifest.radius.as_ref(), manifest.shadows.as_ref());
+    let text_size = manifest.text_size.as_ref().map(read_text_size).transpose();
     let errors = [
         fonts.as_ref().err().map(|error| format!("fonts: {error}")),
         background.as_ref().err().cloned(),
@@ -552,6 +592,8 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
             .saturation
             .filter(|saturation| !(0.0..=1.0).contains(saturation))
             .map(|_| "saturation must be from 0 to 1".to_owned()),
+        shapes.as_ref().err().cloned(),
+        text_size.as_ref().err().cloned(),
         (!invalid.is_empty()).then(|| unreadable(&invalid)),
     ];
     Some(ThemeEntry {
@@ -565,8 +607,64 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
         panels: panels.ok().flatten(),
         missing_fonts: fonts.as_ref().map(|fonts| fonts.missing().into_iter().map(str::to_owned).collect()).unwrap_or_default(),
         fonts: fonts.unwrap_or_default(),
+        shapes: shapes.unwrap_or_default(),
+        text_size: text_size.ok().flatten(),
         error: errors.into_iter().flatten().next(),
     })
+}
+
+/// What `radius` says: a number scales every rounded corner, from 0
+/// (square) to 3; pixels, such as `"4px"`, are the most any corner is
+/// rounded, from 0 to 64.
+pub(crate) fn read_radius(value: &serde_json::Value) -> Result<Radius, String> {
+    let wrong = || {
+        format!(
+            "radius must be a scale from 0 to {}, such as 0.5, or pixels from 0px to {}px, such as \"4px\"",
+            shapes::MAX_SCALE,
+            shapes::MAX_CAP
+        )
+    };
+    match value {
+        serde_json::Value::Number(number) => {
+            let scale = number.as_f64().ok_or_else(wrong)? as f32;
+            (0.0..=shapes::MAX_SCALE).contains(&scale).then_some(Radius::Scale(scale)).ok_or_else(wrong)
+        }
+        serde_json::Value::String(text) => {
+            let pixels: f32 = text.trim().strip_suffix("px").ok_or_else(wrong)?.trim().parse().map_err(|_| wrong())?;
+            (0.0..=shapes::MAX_CAP).contains(&pixels).then_some(Radius::Cap(pixels)).ok_or_else(wrong)
+        }
+        _ => Err(wrong()),
+    }
+}
+
+/// What `shadows` says: `false` or `"none"` turns them off, a colour paints
+/// them in it, its alpha times their own, and `true` leaves them be.
+pub(crate) fn read_shadows(value: &serde_json::Value) -> Result<Option<Shadows>, String> {
+    let wrong = || "shadows must be false, \"none\" or a colour".to_owned();
+    match value {
+        serde_json::Value::Bool(false) => Ok(Some(Shadows::Off)),
+        serde_json::Value::Bool(true) => Ok(None),
+        serde_json::Value::String(text) if text.trim().eq_ignore_ascii_case("none") => Ok(Some(Shadows::Off)),
+        serde_json::Value::String(text) => {
+            let colour = parse_color(text).ok_or_else(|| format!("shadows is not a colour: {text}"))?;
+            Ok(Some(Shadows::Colour { hsl: hsl_of(colour), alpha: f32::from((colour & 0xff) as u8) / 255.0 }))
+        }
+        _ => Err(wrong()),
+    }
+}
+
+fn read_shapes(radius: Option<&serde_json::Value>, shadows: Option<&serde_json::Value>) -> Result<Shapes, String> {
+    Ok(Shapes {
+        radius: radius.map(read_radius).transpose()?,
+        shadows: shadows.map(read_shadows).transpose()?.flatten(),
+    })
+}
+
+/// What `text-size` says: a scale for all text, from 0.5 to 2.
+pub(crate) fn read_text_size(value: &serde_json::Value) -> Result<f32, String> {
+    let wrong = || format!("text-size must be from {} to {}", text_size::RANGE.start(), text_size::RANGE.end());
+    let scale = value.as_f64().ok_or_else(wrong)? as f32;
+    text_size::RANGE.contains(&scale).then_some(scale).ok_or_else(wrong)
 }
 
 /// Phoenix's own themes, which a theme can name as its `base`.
@@ -824,6 +922,55 @@ mod tests {
     }
 
     #[test]
+    fn reads_radius_shadows_and_text_size() {
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(read_radius(&json("0.5")), Ok(Radius::Scale(0.5)));
+        assert_eq!(read_radius(&json("0")), Ok(Radius::Scale(0.0)));
+        assert_eq!(read_radius(&json(r#"" 4px ""#)), Ok(Radius::Cap(4.0)));
+        for wrong in ["-1", "3.5", r#""4""#, r#""65px""#, r#""-2px""#, "true", "[]"] {
+            assert!(read_radius(&json(wrong)).unwrap_err().starts_with("radius must be"), "{wrong}");
+        }
+        assert_eq!(read_shadows(&json("false")), Ok(Some(Shadows::Off)));
+        assert_eq!(read_shadows(&json(r#""None""#)), Ok(Some(Shadows::Off)));
+        assert_eq!(read_shadows(&json("true")), Ok(None));
+        let Ok(Some(Shadows::Colour { hsl, alpha })) = read_shadows(&json(r##""#ff000080""##)) else { panic!() };
+        assert_eq!(hsl, [0.0, 1.0, 0.5]);
+        assert!((alpha - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(read_shadows(&json(r#""soft""#)), Err("shadows is not a colour: soft".into()));
+        assert!(read_shadows(&json("0")).is_err());
+        assert_eq!(read_text_size(&json("1.25")), Ok(1.25));
+        for wrong in ["0.4", "2.5", r#""1.2""#] {
+            assert_eq!(read_text_size(&json(wrong)), Err("text-size must be from 0.5 to 2".into()), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_theme_card_says_which_size_is_wrong_and_layers_win() {
+        let root = std::env::temp_dir().join(format!("protoncord-theme-sizes-{}", std::process::id()));
+        let write = |id: &str, json: &str| {
+            fs::create_dir_all(root.join(id)).unwrap();
+            fs::write(root.join(id).join("theme.json"), json).unwrap();
+            read_theme(&root.join(id), id.to_owned()).unwrap()
+        };
+        let good = write("good", r#"{ "name": "Good", "radius": "2px", "shadows": "none", "text-size": 1.1 }"#);
+        assert_eq!(good.error, None);
+        assert_eq!(good.shapes, Shapes { radius: Some(Radius::Cap(2.0)), shadows: Some(Shadows::Off) });
+        assert_eq!(good.text_size, Some(1.1));
+        let big = write("big", r#"{ "name": "Big", "text-size": 3 }"#);
+        assert_eq!(big.error.as_deref(), Some("text-size must be from 0.5 to 2"));
+        let round = write("round", r#"{ "name": "Round", "radius": 9 }"#);
+        assert!(round.error.as_deref().is_some_and(|error| error.starts_with("radius must be")));
+        let look = Look::of(Some(&good), &[]);
+        assert_eq!((look.shapes, look.text_size), (good.shapes, 1.1));
+        assert_eq!(Look::of(None, &[]).text_size, 1.0);
+        let layer = Layer::parse(r#"{"radius": 0, "text-size": 1.5}"#).unwrap();
+        let look = Look::of(Some(&good), &[layer]);
+        assert_eq!(look.shapes, Shapes { radius: Some(Radius::Scale(0.0)), shadows: Some(Shadows::Off) });
+        assert_eq!(look.text_size, 1.5);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_layer_is_checked_like_a_theme() {
         assert_eq!(Layer::parse("").unwrap(), Layer::default());
         assert_eq!(Layer::parse(" {} ").unwrap(), Layer::default());
@@ -833,6 +980,10 @@ mod tests {
         assert!(Layer::parse(r#"{"base": "sepia"}"#).is_err());
         assert_eq!(Layer::parse(r#"{"base": " Light "}"#).unwrap().base.as_deref(), Some("light"));
         assert!(Layer::parse(r#"{"fonts": {"text": "a\nb"}}"#).is_err());
+        assert!(Layer::parse(r#"{"radius": 4}"#).is_err());
+        assert!(Layer::parse(r#"{"shadows": 1}"#).is_err());
+        assert!(Layer::parse(r#"{"text-size": 0.1}"#).is_err());
+        assert_eq!(Layer::parse(r#"{"shadows": false}"#).unwrap().shapes.shadows, Some(Shadows::Off));
     }
 
     #[test]

@@ -90,7 +90,7 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 22";
+const FORMAT: &str = "protoncord-sites 23";
 const NAMES: [&str; 64] = [
     "gate",
     "label",

@@ -27,6 +27,18 @@ pub(crate) fn handle() -> HWND {
     FOUND.load(Ordering::Acquire) as HWND
 }
 
+/// The dots per inch of the display Phoenix's window is on: 96 at 100%
+/// scaling.
+pub(crate) fn dpi() -> Option<u32> {
+    let window = handle();
+    if window.is_null() {
+        return None;
+    }
+    // SAFETY: only reads the window's DPI.
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window) };
+    (dpi > 0).then_some(dpi)
+}
+
 /// How tall the inside of Phoenix's window is, in the pixels its layout
 /// counts in: the screen's, less the display's scaling.
 pub(crate) fn client_height() -> Option<f32> {
