@@ -481,6 +481,15 @@ fn is_message_box(line: &screen::Line) -> bool {
 /// The message box of the open @Protonn conversation in `capture`, and the
 /// middle of the lock: the last button in the composer's row.
 pub(crate) fn lock(capture: &screen::Capture) -> Result<(screen::Line, i32)> {
+    let (field, buttons) = composer_row(capture)?;
+    let &(left, right) = buttons.last().ok_or("no buttons in the composer's row")?;
+    Ok((field, (left + right) / 2))
+}
+
+/// The @Protonn message box's placeholder and the buttons right of it,
+/// from left to right: the gift, GIF, sticker, emoji and apps buttons, then
+/// any plugin's.
+pub(crate) fn composer_row(capture: &screen::Capture) -> Result<(screen::Line, Vec<(i32, i32)>)> {
     let lines = screen::read_text(capture)?;
     let field = lines.iter().find(|line| is_message_box(line)).cloned().ok_or_else(|| {
         let foot: Vec<&str> = lines
@@ -491,8 +500,7 @@ pub(crate) fn lock(capture: &screen::Capture) -> Result<(screen::Line, i32)> {
         format!("the open conversation is not @{CONVERSATION}: the foot of the window reads {foot:?}")
     })?;
     let buttons = composer_buttons(capture, field.right + 20, field.center().1);
-    let &(left, right) = buttons.last().ok_or("no buttons in the composer's row")?;
-    Ok((field, (left + right) / 2))
+    Ok((field, buttons))
 }
 
 /// A test Phoenix's window with the @Protonn conversation open in it, found

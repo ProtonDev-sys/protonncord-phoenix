@@ -31,6 +31,7 @@ mod plugins;
 mod policy;
 mod presence;
 mod probe;
+mod picks;
 mod probe_open;
 mod profiles;
 mod projection;
