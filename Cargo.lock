@@ -866,6 +866,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-anonymise-file-names-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-at-someone-plugin"
 version = "0.3.0"
 dependencies = [
@@ -880,6 +887,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "regex",
+]
+
+[[package]]
+name = "protonncord-auto-zipper-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1144,6 +1159,13 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-fix-file-extensions-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
 ]
 
 [[package]]
@@ -1739,6 +1761,13 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-secret-ring-tone-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
 ]
 
 [[package]]

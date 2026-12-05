@@ -5595,10 +5595,31 @@ fn file_under(lines: &[screen::Line], line: &str, file: &str) -> Result<(i32, i3
 }
 
 /// Whether text read off the screen shows `file`, named `{kind}-{stamp}.{ext}`.
-/// The small type of file names reads unreliably, so only the stamp counts.
+/// The small type of file names reads unreliably, so only the stamp counts,
+/// and in a word with digits the letters OCR mistakes for them count as
+/// those digits: `179650SOOO` is `1796505000`.
 fn shows_file(text: &str, file: &str) -> bool {
     let stamp: String = file.chars().filter(char::is_ascii_digit).collect();
-    !stamp.is_empty() && text.chars().filter(char::is_ascii_digit).collect::<String>().contains(&stamp)
+    if stamp.is_empty() {
+        return false;
+    }
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    digits.contains(&stamp)
+        || text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+            word.chars().filter(char::is_ascii_digit).count() >= 3
+                && word
+                    .chars()
+                    .filter_map(|c| match c {
+                        'O' | 'o' => Some('0'),
+                        'S' | 's' => Some('5'),
+                        'I' | 'l' => Some('1'),
+                        'B' => Some('8'),
+                        c if c.is_ascii_digit() => Some(c),
+                        _ => None,
+                    })
+                    .collect::<String>()
+                    .contains(&stamp)
+        })
 }
 
 /// Waits for the clipboard to hold text other than `before`.
