@@ -1078,6 +1078,24 @@ impl Inner {
                 });
                 reply.i32(status).str(&output.0);
             }
+            host::PRESENCE_SET_HOOK => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::PRESENCE, |table: &PresenceApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_hook)(table.context, set.then_some(remote_presence_hook as PresenceHookFn), user)
+                }));
+            }
+            host::PRESENCE_REFRESH => {
+                reply.i32(self.with(protocol::PRESENCE, |table: &PresenceApiV1| unsafe { (table.refresh)(table.context) }));
+            }
+            host::PRESENCE_GET => {
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status =
+                    self.with(protocol::PRESENCE, |table: &PresenceApiV1| unsafe { (table.get)(table.context, &sink) });
+                reply.i32(status).str(&output.0);
+            }
             host::EVENTS_LOOKUP => {
                 let (kind, id) = (call.u32()?, call.u64()?);
                 let mut output = Gathered(String::new());
@@ -1834,6 +1852,28 @@ unsafe extern "C" fn remote_profile_hook(
                 .ask(plugin::REWRITE, Some(UI_LIMIT), |request| {
                     request.u64(remote.functions[0]).u64(remote.user);
                     request.u64(account).u64(profile_user).u64(guild).str(json);
+                })
+                .ok();
+            pass_text(reply, sink)
+        }
+    })
+}
+
+/// A presence hook. Phoenix's gateway waits for it before the presence
+/// leaves, so one that takes longer than a plugin may keep the UI thread
+/// waiting is ended, and the presence is sent as it is.
+unsafe extern "C" fn remote_presence_hook(user: *mut c_void, account: u64, json: PcStr, sink: *const TextSinkV1) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_encrypt`.
+        unsafe {
+            let (Some(remote), Ok(json)) = (remote(user), json.as_str()) else {
+                return 0;
+            };
+            let Some(sandbox) = remote.sandbox.upgrade() else { return 0 };
+            let reply = sandbox
+                .ask(plugin::PRESENCE, Some(UI_LIMIT), |request| {
+                    request.u64(remote.functions[0]).u64(remote.user);
+                    request.u64(account).str(json);
                 })
                 .ok();
             pass_text(reply, sink)

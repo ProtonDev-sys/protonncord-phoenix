@@ -880,6 +880,39 @@ typedef struct pc_profiles_api_v1 {
     pc_status (PC_CALL *get)(void *context, pc_id user, const pc_text_sink_v1 *sink);
 } pc_profiles_api_v1;
 
+/* Lookup "protoncord.presence" (since 1.9) with the "presence" capability:
+ * the activities the account shows. The hook is called with each presence
+ * Phoenix sends to Discord's gateway, before it leaves: the account and the
+ * presence as JSON ("status", "since", "activities", "afk"), with what
+ * earlier hooks changed. It returns PC_PRESENCE_PASS, or PC_PRESENCE_CHANGE
+ * having written {"activities": [...]} (at most PC_MAX_PRESENCE_OUTPUT
+ * bytes, PC_MAX_PRESENCE_ACTIVITIES activities), the activities to send
+ * instead. Phoenix's gateway waits for it. Setting or removing the hook, and
+ * refresh, send the presence again. Every function needs
+ * discord: requests. */
+#define PC_PRESENCE_PASS 0u
+#define PC_PRESENCE_CHANGE 1u
+#define PC_MAX_PRESENCE_OUTPUT (64u << 10)
+#define PC_MAX_PRESENCE_ACTIVITIES 16u
+typedef uint8_t (PC_CALL *pc_presence_hook_fn)(
+    void *user,
+    uint64_t account,
+    pc_str json,
+    const pc_text_sink_v1 *sink
+);
+typedef struct pc_presence_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Sets, or with NULL removes, this plugin's hook. */
+    pc_status (PC_CALL *set_hook)(void *context, pc_presence_hook_fn hook, void *user);
+    /* The hook's answers changed: the presence is sent again soon. */
+    pc_status (PC_CALL *refresh)(void *context);
+    /* Writes the presence last sent, with the hooks' changes; PC_NOT_FOUND
+     * before Phoenix has sent one. */
+    pc_status (PC_CALL *get)(void *context, const pc_text_sink_v1 *sink);
+} pc_presence_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -1163,6 +1196,7 @@ static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_ap
 static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
+static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1211,6 +1245,7 @@ _Static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_a
 _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
+_Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

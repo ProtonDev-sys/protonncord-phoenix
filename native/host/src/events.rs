@@ -132,7 +132,7 @@ fn find(image: &Image) -> Vec<Site> {
 }
 
 /// The handler each of `names` has in Phoenix's registry.
-fn locate(image: &Image, names: &[&str]) -> Vec<Site> {
+pub(crate) fn locate(image: &Image, names: &[&str]) -> Vec<Site> {
     // Every place each name's text starts. Names run into each other, so a
     // name is also found inside longer ones; the entry's length tells.
     let needles: Vec<&[u8]> = names.iter().map(|name| name.as_bytes()).collect();

@@ -387,7 +387,7 @@ Needs: `protoncord.presence`, `net`, and the companion-process bridges in `captu
 | Plugin | What it does | Status |
 |---|---|---|
 | MusicControls | Control Spotify and other players, with lyrics | planned |
-| CustomRPC | Add a fully customisable Rich Presence (Game status) to your Discord profile | planned |
+| CustomRPC | Add a fully customisable Rich Presence (Game status) to your Discord profile | done |
 | RpcEditor | Edit the type and content of any Rich Presence | planned |
 | RichPresence hub | Folds in AppleMusic, LastFM and MusicRichPresence | planned |
 | SteamStatusSync | Match your Steam status to your Discord status | planned |

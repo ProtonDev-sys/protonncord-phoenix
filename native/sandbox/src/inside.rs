@@ -1163,6 +1163,22 @@ unsafe extern "C" fn navigation_set_start_channel(_: *mut c_void, channel: u64) 
     })
 }
 
+unsafe extern "C" fn presence_set_hook(_: *mut c_void, hook: Option<PresenceHookFn>, user: *mut c_void) -> Status {
+    register(host::PRESENCE_SET_HOOK, hook.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn presence_refresh(_: *mut c_void) -> Status {
+    status(host::PRESENCE_REFRESH, |_| {})
+}
+
+unsafe extern "C" fn presence_get(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe { written(ask(host::PRESENCE_GET, |_| {}), sink) }
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1714,6 +1730,7 @@ struct Tables {
     header: HeaderApiV1,
     profiles: ProfilesApiV1,
     navigation: NavigationApiV1,
+    presence: PresenceApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1748,6 +1765,7 @@ impl Tables {
             protocol::HEADER => (&raw const self.header).cast(),
             protocol::PROFILES => (&raw const self.profiles).cast(),
             protocol::NAVIGATION => (&raw const self.navigation).cast(),
+            protocol::PRESENCE => (&raw const self.presence).cast(),
             _ => null(),
         }
     }
@@ -1989,6 +2007,14 @@ static TABLES: Tables = Tables {
         current: navigation_current,
         watch: navigation_watch,
         set_start_channel: navigation_set_start_channel,
+    },
+    presence: PresenceApiV1 {
+        struct_size: size_of::<PresenceApiV1>() as u32,
+        version: PRESENCE_INTERFACE_VERSION,
+        context: null_mut(),
+        set_hook: presence_set_hook,
+        refresh: presence_refresh,
+        get: presence_get,
     },
 };
 
@@ -2308,6 +2334,23 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
             // SAFETY: as for a task.
             let status = unsafe { transmute::<usize, NavigationFn>(handler as usize)(user as *mut c_void, channel) };
             reply.i32(status);
+        }
+        plugin::PRESENCE => {
+            let (hook, user) = (call.u64()?, call.u64()?);
+            let (account, presence) = (call.u64()?, call.str()?);
+            let mut written = Written::default();
+            let sink = written.text_sink();
+            // SAFETY: as for a task; the text and sink live for the call.
+            let done = unsafe {
+                transmute::<usize, PresenceHookFn>(hook as usize)(
+                    user as *mut c_void,
+                    account,
+                    PcStr::from_borrowed(presence),
+                    &sink,
+                )
+            };
+            reply.u8(done);
+            written.reply(reply);
         }
         plugin::COMMAND => {
             let (run, user) = (call.u64()?, call.u64()?);

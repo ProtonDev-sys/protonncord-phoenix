@@ -958,6 +958,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-custom-rpc-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-custom-timestamps-plugin"
 version = "0.3.0"
 dependencies = [

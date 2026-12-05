@@ -59,7 +59,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.navigation` | The channel open in the main view and each change, and the channel Phoenix starts in (live, v1). Next: opening a channel in the running window; server, channel, DM and member list decorations, ordering and badges. | P2 |
 | `protoncord.profiles` | The profiles Phoenix receives: lines under the bio and theme colours (live, v1). Next: banners, avatars and decorations from other services, badges, and sections of their own. | P2 |
 | `protoncord.media` | Media viewers, audio playback, voice and screenshare controls. | P2 |
-| `protoncord.presence` | Rich presence publishing and local provider integrations. | P3 |
+| `protoncord.presence` | The activities the account sends: add, change or hide them before they go, and send them again (live, v1). Next: what others see of the account, and local providers such as games and media players. | P3 |
 | `protoncord.capture` | Recording, export and companion process bridges. | P3 |
 
 Each interface is built on a Phoenix site the host finds itself (see `native/host/src/settings/locate.rs` for the approach), cached per build, and covered by an offline locator test and, where it affects what users see, an end-to-end test.

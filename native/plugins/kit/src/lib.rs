@@ -5,6 +5,7 @@ pub use serde_json;
 pub mod commands;
 pub mod render;
 pub mod header;
+pub mod presence;
 use serde_json::{Map, Value};
 
 /// The `content` of a message body, if it has text.
