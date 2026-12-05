@@ -225,6 +225,103 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
         .map(|&(_, argument)| argument)
 }
 
+/// The fields read through the function's incoming argument `register`: the
+/// displacement of each `mov reg, [copy + disp]`. Copies are
+/// followed through `mov reg, reg` and through frame slots it is stored in
+/// and loaded back from, in a straight walk from the entry.
+pub(crate) fn argument_fields(body: &[Instruction], register: Register) -> Vec<usize> {
+    let mut info = InstructionInfoFactory::new();
+    let mut holders = vec![register];
+    let mut slots: Vec<(Register, u64)> = Vec::new();
+    let mut fields = Vec::new();
+    for (index, instruction) in body.iter().enumerate() {
+        if instruction.mnemonic() == Mnemonic::Call {
+            // `__chkstk`, followed by `sub rsp, rax`, keeps every register.
+            let probe = body.get(index + 1).is_some_and(|next| {
+                next.mnemonic() == Mnemonic::Sub
+                    && next.op0_register() == Register::RSP
+                    && next.op1_register() == Register::RAX
+            });
+            if !probe {
+                holders.retain(|held| !VOLATILE.contains(held));
+            }
+            continue;
+        }
+        let mov = instruction.mnemonic() == Mnemonic::Mov;
+        let memory = (instruction.op0_kind() == OpKind::Memory
+            || instruction.op1_kind() == OpKind::Memory)
+            && instruction.memory_index() == Register::None;
+        let base = instruction.memory_base();
+        let slot = (base, instruction.memory_displacement64());
+        let mut held = None;
+        if mov && memory && instruction.op1_kind() == OpKind::Memory {
+            if holders.contains(&base) {
+                fields.push(instruction.memory_displacement64() as usize);
+            } else if slots.contains(&slot) {
+                held = Some(instruction.op0_register().full_register());
+            }
+        }
+        if mov && instruction.op0_kind() == OpKind::Register && instruction.op1_kind() == OpKind::Register
+            && holders.contains(&instruction.op1_register().full_register())
+        {
+            held = Some(instruction.op0_register().full_register());
+        }
+        if mov && memory && instruction.op0_kind() == OpKind::Memory {
+            if instruction.op1_kind() == OpKind::Register
+                && holders.contains(&instruction.op1_register().full_register())
+                && matches!(base, Register::RBP | Register::RSP)
+            {
+                slots.push(slot);
+            } else {
+                slots.retain(|&known| known != slot);
+            }
+        }
+        for used in info.info(instruction).used_registers() {
+            if is_write(used.access()) {
+                let written = used.register().full_register();
+                holders.retain(|&holder| holder != written);
+            }
+        }
+        holders.extend(held);
+    }
+    fields
+}
+
+const VOLATILE: [Register; 7] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+
+fn is_write(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+    )
+}
+
+/// The index of the last instruction before `body[index]` that writes
+/// `register`, in a straight walk back.
+pub(crate) fn last_write(body: &[Instruction], index: usize, register: Register) -> Option<usize> {
+    let mut info = InstructionInfoFactory::new();
+    let register = register.full_register();
+    (0..index.min(body.len())).rev().find(|&at| {
+        let instruction = &body[at];
+        // A call returns in rax and may change the other volatile registers.
+        if instruction.mnemonic() == Mnemonic::Call {
+            return VOLATILE.contains(&register);
+        }
+        info.info(instruction)
+            .used_registers()
+            .iter()
+            .any(|used| is_write(used.access()) && used.register().full_register() == register)
+    })
+}
+
 /// The displacement of a memory operand, if it is `[base + disp]`.
 pub(crate) fn displacement(instruction: &Instruction, base: Register) -> Option<usize> {
     (instruction.memory_base() == base && instruction.memory_index() == Register::None)
@@ -253,5 +350,21 @@ mod tests {
         assert_eq!(found[0].args[2], Value::Immediate(0xb));
         assert_eq!(found[1].args[0], Value::Frame(Register::RBP, 0x260));
         assert_eq!(found[1].args[1], Value::Unknown);
+    }
+
+    #[test]
+    fn follows_an_argument_through_the_frame() {
+        // mov [rbp+0x10],rdx; call +0; mov rax,[rdx+0x20]; mov rcx,[rbp+0x10];
+        // mov rax,[rcx+0x7c0]
+        let code = [
+            0x48, 0x89, 0x55, 0x10, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x42, 0x20, 0x48,
+            0x8b, 0x4d, 0x10, 0x48, 0x8b, 0x81, 0xc0, 0x07, 0x00, 0x00,
+        ];
+        let body: Vec<_> = instructions(&code, 0x1000).collect();
+        // The call ends rdx; the copy kept in the frame outlives it.
+        assert_eq!(argument_fields(&body, Register::RDX), [0x7c0]);
+        assert_eq!(last_write(&body, 4, Register::RCX), Some(3));
+        assert_eq!(last_write(&body, 2, Register::RAX), Some(1));
+        assert_eq!(last_write(&body, 2, Register::RBX), None);
     }
 }

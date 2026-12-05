@@ -13,7 +13,7 @@
 //! same projection for the length of that one call.
 
 use crate::{code, log, media, settings, sites::Site, unfurl, window};
-use iced_x86::{Mnemonic, Register};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,7 +31,10 @@ use std::{
 
 pub(crate) const MESSAGE_FIELDS_ANCHOR: &[u8] =
     b"Messagemembertimestampttsreactionsnoncewebhook_id";
-pub(crate) const CONTENT_ID: &[u8] = b"\x10message-content-\xc0\x00";
+/// The element ID format of a message row; only the row renderer loads it.
+pub(crate) const ROW_ANCHOR: &[u8] = b"chat-visit-{}";
+/// What the message content builder shows for a reply to a deleted message.
+const DELETED_REPLY: &[u8] = b"[Original Message Deleted]";
 /// The format template of the error logged when the media viewer is asked
 /// for a message the store does not hold. The function that logs it calls
 /// the viewer's content builder.
@@ -39,26 +42,21 @@ pub(crate) const VIEWER_NOT_CACHED: &[u8] = b"\x08message \xc0\x0e is not cached
 /// The source file of the content builder, as its panic locations name it.
 const VIEWER_SOURCE: &[u8] = b"media_viewer.rs";
 
-const LARGE_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
-const MESSAGE_ARC: Pattern =
-    Pattern::new("48 8B 85 B0 70 00 00 48 8B 80 C0 07 00 00 48 89 85 08 71 00 00");
-const ROW_EQUALITY: Pattern = Pattern::new(
-    "48 83 C1 08 48 8B 85 D0 72 00 00 48 8D 90 30 01 00 00 E8 ?? ?? ?? ?? 90 84 C0",
+/// The row renderer's entry: eight pushes, `__chkstk` for its frame, `sub
+/// rsp, rax` and `lea rbp, [rsp + 0x80]`.
+const ROW_ENTRY: Pattern = Pattern::new(
+    "55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00",
 );
 const EQUAL_PROLOGUE: Pattern = Pattern::new("56 57 48 83 EC 28 48 89 D6 48 89 CF E8");
 const ARC_COPY_2A0: Pattern = Pattern::new("B9 A0 02 00 00 F3 A4");
 const ARC_ALLOC_2B0: Pattern = Pattern::new("BA B0 02 00 00");
 const SIZE_2A0: Pattern = Pattern::new("41 B8 A0 02 00 00");
-const PREPARE_PAIR: Pattern = Pattern::new(
-    "E8 ?? ?? ?? ?? 90 48 8B 8D ?? ?? 00 00 48 8B 95 ?? ?? 00 00 E8 ?? ?? ?? ?? 90 48 8D B5 ?? ?? 00 00 B9 58 08 00 00 4C 89 F7 F3 A4",
-);
-const ARC_COPY_858: Pattern = Pattern::new("B9 58 08 00 00 F3 A4");
-const ARC_ALLOC_868: Pattern = Pattern::new("BA 68 08 00 00");
 
-/// Field offsets inside Phoenix's `Message` struct (`sizeof == 0x2a0`) and
-/// `PreparedMessage` struct (`sizeof == 0x858`).
+/// Field offsets inside Phoenix's `Message` struct (`sizeof == 0x2a0`).
+/// `PreparedMessage` changes size between builds (0x858 in 2208, 0x870 in
+/// 2498); the plan reads its size from the row renderer.
 const MESSAGE_SIZE: usize = 0x2a0;
-const PREPARED_SIZE: usize = 0x858;
+const MAX_PREPARED: usize = 0x1000;
 const OFF_ATTACHMENTS: usize = 0x90; // Vec<Attachment> (24 bytes)
 const OFF_EMBEDS: usize = 0xa8; // Vec<Embed> (24 bytes)
 const OFF_AUTHOR: usize = 0x1c0; // Arc<User> (8 bytes; user_id at +0x50)
@@ -67,8 +65,6 @@ const OFF_MESSAGE_ID: usize = 0x1d8; // u64
 const OFF_CHANNEL_ID: usize = 0x1e0; // u64
 pub(crate) const OFF_FLAGS: usize = 0x200; // u32
 const OFF_ROW_ARC: usize = 0x7c0; // Arc<Message> inside row `this`
-const OFF_PREP_MEDIA_PTR: usize = 0x130; // Vec<MediaItem>.ptr inside PreparedMessage
-const OFF_PREP_MEDIA_LEN: usize = 0x138; // Vec<MediaItem>.len inside PreparedMessage
 
 const MAX_TEXT: usize = protonncord_pcem::MAX_TEXT;
 const MAX_CACHE: usize = 512;
@@ -92,6 +88,14 @@ type PrepareMessageFn = unsafe extern "C" fn(
     u64,
 ) -> *mut u8;
 type PostPrepareMediaFn = unsafe extern "C" fn(*mut u8, usize);
+/// `fn(row_ctx) -> &context`: the context the row prepares messages with.
+type ContextFn = unsafe extern "C" fn(Ptr) -> *const u8;
+/// `fn(row_ctx) -> stamp`.
+type StampFn = unsafe extern "C" fn(Ptr) -> u64;
+/// `<dyn Any>::type_id(&self)`, returned through `out`.
+type TypeIdFn = unsafe extern "C" fn(*mut [u8; 16], Ptr);
+/// Frees a `Box<PreparedMessage>` whose value was moved out: `fn(&box)`.
+type FreeBoxFn = unsafe extern "C" fn(*mut usize);
 /// `fn(out, store, &Message, &source, &context) -> out`.
 type ViewerFn = unsafe extern "C" fn(Ptr, Ptr, *const u8, Ptr, Ptr) -> Ptr;
 
@@ -125,9 +129,65 @@ struct OpsAddrs {
     drop_message: usize,
     clone_message: usize,
     arc_message_new: usize,
-    prepare_message: usize,
-    post_prepare_media: usize,
     arc_prepared_new: usize,
+    prepared: Prepared,
+}
+
+/// How the row renderer builds a `PreparedMessage`, read from its code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prepared {
+    prepare: PrepareAt,
+    /// `post_prepare_media(ptr, len)`, given the media `Vec` at `media`.
+    post: usize,
+    size: usize,
+    media: usize,
+    /// The function giving the row context's prepare context, and where the
+    /// theme is in that.
+    context: usize,
+    theme: usize,
+    stamp: StampAt,
+    /// Where the client context is in the app context.
+    client: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareAt {
+    /// `prepare(out, &Message, ctx0, ctx1, client, theme, stamp)` (2208).
+    Direct(usize),
+    /// `lookup(&Message, ctx0, ctx1, client, theme, stamp)` returns an
+    /// `Option<Box<dyn Any>>`, a `PreparedMessage` once its type ID matches
+    /// (2498).
+    Boxed {
+        lookup: usize,
+        type_id: [u8; 16],
+        type_id_slot: usize,
+        free: usize,
+    },
+}
+
+/// The stamp argument: a field of the row context (2208) or what one of
+/// its methods returns (2498).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StampAt {
+    Field(usize),
+    Call(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Prepare {
+    Direct(PrepareMessageFn),
+    Boxed {
+        lookup: usize,
+        type_id: [u8; 16],
+        type_id_slot: usize,
+        free: FreeBoxFn,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Stamp {
+    Field(usize),
+    Call(StampFn),
 }
 
 struct Hooks {
@@ -151,9 +211,15 @@ pub(crate) struct MessageOps {
     clone: CloneMessageFn,
     drop: DropMessageFn,
     arc_new: ArcNewFn,
-    prepare: PrepareMessageFn,
+    prepare: Prepare,
     post_prepare: PostPrepareMediaFn,
     arc_prepared_new: ArcNewFn,
+    context: ContextFn,
+    theme: usize,
+    stamp: Stamp,
+    client: usize,
+    prepared_size: usize,
+    media: usize,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -186,17 +252,366 @@ fn unique(candidates: impl IntoIterator<Item = usize>, name: &str) -> Site {
     }
 }
 
+/// The message row renderer: the function that loads [`ROW_ANCHOR`], and
+/// whose checked shape [`row`] gives.
 pub(crate) fn find_row(anchors: &settings::Anchors) -> Site {
     let image = anchors.image;
     unique(
         anchors
-            .functions_loading(CONTENT_ID)
+            .functions_loading(ROW_ANCHOR)
             .into_iter()
-            .flat_map(|site| image.call_references(&[site]))
-            .filter_map(|(_, at)| image.function(at).map(|(start, _)| start))
-            .filter(|&site| has(image, site, MESSAGE_ARC)),
+            .filter(|&site| row(image, site).is_ok()),
         "message row renderer",
     )
+}
+
+/// The row renderer's code and frame size, if it is
+/// `fn(out, this, prepared, _, row_ctx, _, _, app_cx, ...)` reading the row's
+/// `Arc<Message>` from `this`.
+pub(crate) fn row(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize), String> {
+    if !at(image, row, ROW_ENTRY) {
+        return Err("message row ABI changed".into());
+    }
+    let frame = image.read_u32(row + 13).ok_or("message row is missing")? as usize;
+    let body = code::function(image, row).ok_or("message row is missing")?;
+    if !code::argument_fields(&body, Register::RDX).contains(&OFF_ROW_ARC) {
+        return Err("message row no longer reads its message".into());
+    }
+    Ok((body, frame))
+}
+
+/// Where the row renderer's stack argument `index` (from 0) is, from rbp:
+/// past eight pushes, the frame, the return address and the shadow space,
+/// with rbp 0x80 above rsp.
+fn row_argument(frame: usize, index: usize) -> u64 {
+    (frame + 8 * 8 + 8 + 8 * index - 0x80) as u64
+}
+
+/// Whether `register` holds the row context (the fifth argument) just
+/// before `body[index]`: loaded from its slot, directly or through copies.
+fn holds_row_context(body: &[Instruction], index: usize, register: Register, frame: usize) -> bool {
+    let Some(write) = code::last_write(body, index, register) else {
+        return false;
+    };
+    let load = &body[write];
+    if load.code() == Code::Mov_r64_rm64 && load.op1_kind() == OpKind::Memory {
+        return load.memory_base() == Register::RBP
+            && load.memory_index() == Register::None
+            && load.memory_displacement64() == row_argument(frame, 4);
+    }
+    load.mnemonic() == Mnemonic::Mov
+        && load.op0_kind() == OpKind::Register
+        && load.op1_kind() == OpKind::Register
+        && load.op1_register().is_gpr64()
+        && load.op1_register() != register
+        && holds_row_context(body, write, load.op1_register(), frame)
+}
+
+fn is_call(instruction: &Instruction) -> Option<usize> {
+    (instruction.mnemonic() == Mnemonic::Call && instruction.op0_kind() == OpKind::NearBranch64)
+        .then(|| instruction.near_branch64() as usize)
+}
+
+/// `mov r64, [base + disp]`, as `(register, base, disp)`.
+fn load(instruction: &Instruction) -> Option<(Register, Register, u64)> {
+    (instruction.code() == Code::Mov_r64_rm64
+        && instruction.op1_kind() == OpKind::Memory
+        && instruction.memory_index() == Register::None)
+        .then(|| {
+            (
+                instruction.op0_register(),
+                instruction.memory_base(),
+                instruction.memory_displacement64(),
+            )
+        })
+}
+
+/// The row's comparison of its cached state with the row context: a call
+/// to a function with [`EQUAL_PROLOGUE`], given `&cache + 8`, whose result
+/// is tested at once.
+fn equality(image: &Image, body: &[Instruction]) -> Result<usize, String> {
+    let found = body.iter().enumerate().filter_map(|(index, instruction)| {
+        let target = is_call(instruction)?;
+        let adds = body[index.saturating_sub(3)..index].iter().any(|before| {
+            before.code() == Code::Add_rm64_imm8
+                && before.op0_register() == Register::RCX
+                && before.immediate(1) == 8
+        });
+        let tested = body[index + 1..(index + 3).min(body.len())].iter().any(|after| {
+            after.code() == Code::Test_rm8_r8
+                && after.op0_register() == Register::AL
+                && after.op1_register() == Register::AL
+        });
+        (adds && tested && at(image, target, EQUAL_PROLOGUE)).then_some(target)
+    });
+    match unique(found, "message row comparison") {
+        Ok(equal) => Ok(equal),
+        Err(_) => Err("message row cache comparison changed".into()),
+    }
+}
+
+/// How the row renderer prepares a message when it does not take the one it
+/// is given. It hands the prepared media to `post_prepare_media(ptr, len)`
+/// and copies the whole `PreparedMessage` out with `mov ecx, size; rep
+/// movsb`. Before that it either calls `prepare(out, ...)` on a frame buffer
+/// (2208), or gets a `Box<dyn Any>` from a lookup and checks its type ID
+/// (2498).
+fn prepared(image: &Image, body: &[Instruction], frame: usize) -> Result<Prepared, String> {
+    let changed = |what: &str| format!("message row {what} changed");
+    // The copy, the call just before it and the media loads for that call.
+    let copies: Vec<(usize, usize, usize, usize)> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| instruction.mnemonic() == Mnemonic::Movsb && instruction.has_rep_prefix())
+        .filter_map(|(copy, _)| {
+            let window = copy.saturating_sub(8)..copy;
+            let size = body[window.clone()].iter().rev().find_map(|instruction| {
+                (instruction.code() == Code::Mov_r32_imm32 && instruction.op0_register() == Register::ECX)
+                    .then(|| instruction.immediate(1) as usize)
+            })?;
+            let post = window.rev().find(|&at| is_call(&body[at]).is_some())?;
+            let rcx = load(&body[code::last_write(body, post, Register::RCX)?])?;
+            let rdx = load(&body[code::last_write(body, post, Register::RDX)?])?;
+            (rcx.1 == rdx.1 && rdx.2 == rcx.2.wrapping_add(8) && (0x400..=MAX_PREPARED).contains(&size))
+                .then_some((copy, post, size, rcx.2 as usize))
+        })
+        .collect();
+    // Only one of them copies out a message the row prepared.
+    let (prepared, failed): (Vec<_>, Vec<_>) = copies
+        .into_iter()
+        .map(|(copy, post, size, media)| prepare_at(image, body, copy, post, size, media))
+        .partition(Result::is_ok);
+    let (prepare, first, post, size, media) = match (prepared.as_slice(), failed.first()) {
+        ([Ok(found)], _) => *found,
+        ([], Some(Err(why))) => return Err(why.clone()),
+        _ => return Err(changed("prepare")),
+    };
+    // The prepare context comes from a method of the row context; the
+    // theme is copied out of it with `movdqu`.
+    let theme_load = body[first.saturating_sub(40)..first]
+        .iter()
+        .rposition(|instruction| {
+            instruction.code() == Code::Movdqu_xmm_xmmm128
+                && instruction.memory_base() == Register::RAX
+                && instruction.memory_index() == Register::None
+        })
+        .map(|at| at + first.saturating_sub(40))
+        .ok_or(changed("prepare context"))?;
+    let theme = body[theme_load].memory_displacement64() as usize;
+    let accessor = body[..theme_load]
+        .iter()
+        .rposition(|instruction| is_call(instruction).is_some())
+        .ok_or(changed("prepare context"))?;
+    if !holds_row_context(body, accessor, Register::RCX, frame) {
+        return Err(changed("prepare context"));
+    }
+    let context = is_call(&body[accessor]).ok_or(changed("prepare context"))?;
+    let stamp = stamp(body, accessor, first, frame).ok_or(changed("prepare stamp"))?;
+    let client = client(image, body, frame).ok_or(changed("client context"))?;
+    Ok(Prepared {
+        prepare,
+        post: is_call(&body[post]).ok_or(changed("prepare"))?,
+        size,
+        media,
+        context,
+        theme,
+        stamp,
+        client,
+    })
+}
+
+/// What the call before the copy at `copy` is: `prepare(out, ...)` writing
+/// the buffer copied, or the lookup whose box the media are read from. As
+/// `(prepare, its index, post_prepare_media's index, size, media offset)`.
+fn prepare_at(
+    image: &Image,
+    body: &[Instruction],
+    copy: usize,
+    post: usize,
+    size: usize,
+    media: usize,
+) -> Result<(PrepareAt, usize, usize, usize, usize), String> {
+    let changed = |what: &str| format!("message row {what} changed");
+    let base = load(&body[code::last_write(body, post, Register::RCX).ok_or(changed("prepare"))?])
+        .ok_or(changed("prepare"))?
+        .1;
+    let first = body[..post]
+        .iter()
+        .rposition(|instruction| is_call(instruction).is_some())
+        .ok_or(changed("prepare"))?;
+    let target = is_call(&body[first]).ok_or(changed("prepare"))?;
+    let (prepare, media) = if base == Register::RBP {
+        // The copy's source is the buffer `prepare` wrote.
+        let source = &body[code::last_write(body, copy, Register::RSI).ok_or(changed("prepare"))?];
+        if source.code() != Code::Lea_r64_m || source.memory_base() != Register::RBP {
+            return Err(changed("prepare"));
+        }
+        let buffer = source.memory_displacement64();
+        let out = &body[code::last_write(body, first, Register::RCX).ok_or(changed("prepare"))?];
+        if out.code() != Code::Lea_r64_m
+            || out.memory_base() != Register::RBP
+            || out.memory_displacement64() != buffer
+        {
+            return Err(changed("prepare"));
+        }
+        let media = (media as u64).wrapping_sub(buffer) as usize;
+        (PrepareAt::Direct(target), media)
+    } else {
+        // The media are read from the box the lookup returned.
+        let boxed = code::last_write(body, post, base).ok_or(changed("prepare"))?;
+        if body[boxed].mnemonic() != Mnemonic::Mov
+            || body[boxed].op1_kind() != OpKind::Register
+            || body[boxed].op1_register() != Register::RAX
+            || code::last_write(body, boxed, Register::RAX) != Some(first)
+        {
+            return Err(changed("prepared message lookup"));
+        }
+        let between = &body[first + 1..post];
+        let type_id = between
+            .iter()
+            .find(|instruction| instruction.code() == Code::Pcmpeqb_xmm_xmmm128 && instruction.is_ip_rel_memory_operand())
+            .and_then(|instruction| image.read(instruction.ip_rel_memory_address() as usize, 16))
+            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+            .ok_or(changed("prepared message type check"))?;
+        let type_id_slot = between
+            .iter()
+            .find_map(|instruction| {
+                load(instruction).filter(|&(_, base, _)| base == Register::RDX).map(|(_, _, slot)| slot as usize)
+            })
+            .ok_or(changed("prepared message type check"))?;
+        // The box is freed once its value is copied out.
+        let free = body[copy + 1..]
+            .iter()
+            .find_map(is_call)
+            .filter(|&free| {
+                at(image, free, Pattern::new("48 8B 09 BA"))
+                    && image.read_u32(free + 4) == Some(size as u32)
+            })
+            .ok_or(changed("prepared message box"))?;
+        (
+            PrepareAt::Boxed {
+                lookup: target,
+                type_id,
+                type_id_slot,
+                free,
+            },
+            media,
+        )
+    };
+    Ok((prepare, first, post, size, media))
+}
+
+/// The last stack argument stored between the context accessor and the
+/// prepare call, the stamp: what a row context method returned, or a field
+/// of the row context kept in the frame.
+fn stamp(body: &[Instruction], accessor: usize, first: usize, frame: usize) -> Option<StampAt> {
+    let (store, _) = body[accessor..first]
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| {
+            instruction.code() == Code::Mov_rm64_r64
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RSP
+        })
+        .max_by_key(|(_, instruction)| instruction.memory_displacement64())?;
+    let store = accessor + store;
+    let value = body[store].op1_register();
+    let write = code::last_write(body, store, value)?;
+    if let Some(method) = is_call(&body[write]) {
+        return holds_row_context(body, write, Register::RCX, frame).then_some(StampAt::Call(method));
+    }
+    let (_, slot_base, slot) = load(&body[write]).filter(|&(_, base, _)| base == Register::RBP)?;
+    // The first store to that slot, of a field loaded from the row context.
+    let kept = body.iter().position(|instruction| {
+        instruction.code() == Code::Mov_rm64_r64
+            && instruction.memory_base() == slot_base
+            && instruction.memory_index() == Register::None
+            && instruction.memory_displacement64() == slot
+    })?;
+    let field = code::last_write(body, kept, body[kept].op1_register())?;
+    let (_, context, offset) = load(&body[field])?;
+    holds_row_context(body, field, context, frame).then_some(StampAt::Field(offset as usize))
+}
+
+/// Where the client context is in the app context (the eighth argument):
+/// the row's first call after `__chkstk` is `lea rax, [rcx + offset]; ret`
+/// on it.
+fn client(image: &Image, body: &[Instruction], frame: usize) -> Option<usize> {
+    let call = body.iter().enumerate().filter(|(_, instruction)| is_call(instruction).is_some()).nth(1)?.0;
+    let target = is_call(&body[call])?;
+    let app = load(&body[code::last_write(body, call, Register::RCX)?])?;
+    (at(image, target, Pattern::new("48 8D 41 ?? C3"))
+        && app.1 == Register::RBP
+        && app.2 == row_argument(frame, 7))
+    .then(|| image.read(target + 3, 1).map(|byte| byte[0] as usize))
+    .flatten()
+}
+
+/// Whether `function` is `Arc::<T>::new` for a `T` of `size` bytes: a short
+/// function copying `size` bytes and allocating `size + 0x10`.
+fn arc_new_of(image: &Image, function: usize, size: usize) -> bool {
+    let Some((start, end)) = image.function(function) else {
+        return false;
+    };
+    if start != function || end - start >= 160 {
+        return false;
+    }
+    let Some(body) = code::function(image, function) else {
+        return false;
+    };
+    let moves = |register: Register, value: usize| {
+        body.iter().any(|instruction| {
+            instruction.code() == Code::Mov_r32_imm32
+                && instruction.op0_register() == register
+                && instruction.immediate(1) as usize == value
+        })
+    };
+    moves(Register::ECX, size) && moves(Register::EDX, size + 0x10)
+}
+
+/// The message content builder: it loads [`DELETED_REPLY`] and its
+/// `useMessageRenderedContent` toggle, itself (2208) or through a short
+/// function returning it (2498).
+pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
+    let image = anchors.image;
+    let anchor = crate::translation::CONTENT_ANCHOR;
+    let loaders = anchors.functions_loading(anchor);
+    let mut candidates = loaders.clone();
+    for loader in loaders {
+        if image.function(loader).is_some_and(|(start, end)| end - start < 0x80) {
+            candidates.extend(
+                image
+                    .call_references(&[loader])
+                    .into_iter()
+                    .filter_map(|(_, site)| image.function(site).map(|(start, _)| start)),
+            );
+        }
+    }
+    unique(
+        candidates
+            .into_iter()
+            .filter(|&site| code::loads_text(image, site, DELETED_REPLY).is_some()),
+        "message content builder",
+    )
+}
+
+/// In the message content builder, the call that gives the
+/// `useMessageRenderedContent` toggle: the call after its load (2208), or
+/// the call to the short function that loads it (2498).
+pub(crate) fn content_toggle(image: &Image, content: usize) -> Option<usize> {
+    let anchor = crate::translation::CONTENT_ANCHOR;
+    let calls = code::calls(&code::function(image, content)?);
+    if let Some(load) = code::loads_text(image, content, anchor) {
+        return calls.iter().find(|call| call.at > load).map(|call| call.at);
+    }
+    calls
+        .iter()
+        .find(|call| {
+            image.function(call.target).is_some_and(|(start, end)| {
+                start == call.target && end - start < 0x80 && code::loads_text(image, start, anchor).is_some()
+            })
+        })
+        .map(|call| call.at)
 }
 
 /// Whether `function` is the media viewer's content builder: it starts a
@@ -233,7 +648,7 @@ pub(crate) fn find_viewer(anchors: &settings::Anchors) -> Site {
     )
 }
 
-pub(crate) fn find(anchors: &settings::Anchors, row: Site) -> Found {
+pub(crate) fn find(anchors: &settings::Anchors, row: Site, content: Site) -> Found {
     let image = anchors.image;
 
     // 1. Locate `serde_json` Message wrapper (`0x7fc5cf0`) via `MESSAGE_FIELDS_ANCHOR` + `mov r8d, 0x2a0`.
@@ -313,16 +728,22 @@ pub(crate) fn find(anchors: &settings::Anchors, row: Site) -> Found {
         Err("Arc::<Message>::new was not found".into())
     });
 
-    // 6. `Arc::<PreparedMessage>::new` (< 160 bytes, copies 0x858 & allocs 0x868).
-    let arc_prepared_new = unique(
-        image
-            .scan(ARC_COPY_858)
-            .into_iter()
-            .filter_map(|hit| image.function(hit))
-            .filter(|&(s, e)| e - s < 160 && has(image, s, ARC_ALLOC_868))
-            .map(|(s, _)| s),
-        "Arc::<PreparedMessage>::new",
-    );
+    // 6. `Arc::<PreparedMessage>::new`, for the size the row copies, is
+    // called by a caller of the content builder, which prepares messages.
+    let arc_prepared_new = row.as_ref().map_err(Clone::clone).and_then(|&row_fn| {
+        let (body, frame) = self::row(image, row_fn)?;
+        let size = prepared(image, &body, frame)?.size;
+        let content = content.clone()?;
+        unique(
+            image
+                .call_references(&[content])
+                .into_iter()
+                .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+                .flat_map(|caller| code::call_targets(image, caller).unwrap_or_default())
+                .filter(|&callee| arc_new_of(image, callee, size)),
+            "Arc::<PreparedMessage>::new",
+        )
+    });
 
     Found {
         parse_message,
@@ -346,49 +767,35 @@ pub(crate) fn plan(
     need_projection: bool,
 ) -> Result<Plan, String> {
     let row = row.clone()?;
-    if !at(image, row, LARGE_ENTRY) || !has(image, row, MESSAGE_ARC) {
-        return Err("message row ABI changed".into());
-    }
-    let body = image.function_code(row).ok_or("message row is missing")?;
-    let sites = ROW_EQUALITY.find_in(body);
-    let [offset] = sites.as_slice() else {
-        return Err("message row cache comparison changed".into());
-    };
-    let equal = image
-        .rel32(row + offset + 19)
-        .ok_or("message row comparison is missing")?;
-    if !at(image, equal, EQUAL_PROLOGUE) {
-        return Err("message row comparison ABI changed".into());
-    }
+    let (body, frame) = self::row(image, row)?;
+    let equal = equality(image, &body)?;
     let ops = if need_projection {
         let p = parse_message.clone()?;
         let d = drop_message.clone()?;
         let c = clone_message.clone()?;
         let a = arc_message_new.clone()?;
         let ap = arc_prepared_new.clone()?;
-        let prep_sites = PREPARE_PAIR.find_in(body);
-        let [prep_off] = prep_sites.as_slice() else {
-            return Err("message row prepare pair changed".into());
+        let prepared = prepared(image, &body, frame)?;
+        let starts = |address: usize| image.function(address).is_some_and(|(s, _)| s == address);
+        // Leaf functions (the accessors, the box's free) have no unwind
+        // entry to start; they are direct call targets in the code.
+        let code = |address: usize| image.is_code(address);
+        let prepare_starts = match prepared.prepare {
+            PrepareAt::Direct(prepare) => starts(prepare),
+            PrepareAt::Boxed { lookup, free, .. } => starts(lookup) && code(free),
         };
-        let prepare_message = image
-            .rel32(row + prep_off + 1)
-            .ok_or("prepare_message target is missing")?;
-        let post_prepare_media = image
-            .rel32(row + prep_off + 21)
-            .ok_or("post_prepare_media target is missing")?;
         if image.function(p).is_none_or(|(s, e)| s != p || e - s >= 100)
             || image.function(d).is_none_or(|(s, e)| s != d || e - s <= 1800)
             || image.function(c).is_none_or(|(s, e)| s != c || e - s <= 9000)
             || !has(image, a, ARC_COPY_2A0)
             || !has(image, a, ARC_ALLOC_2B0)
-            || !has(image, ap, ARC_COPY_858)
-            || !has(image, ap, ARC_ALLOC_868)
-            || image
-                .function(prepare_message)
-                .is_none_or(|(s, _)| s != prepare_message)
-            || image
-                .function(post_prepare_media)
-                .is_none_or(|(s, _)| s != post_prepare_media)
+            || !arc_new_of(image, ap, prepared.size)
+            || !prepare_starts
+            || !starts(prepared.post)
+            || !code(prepared.context)
+            || matches!(prepared.stamp, StampAt::Call(method) if !code(method))
+            || prepared.media + 16 > prepared.size
+            || prepared.theme > 0x400
         {
             return Err("message projection helper ABI changed".into());
         }
@@ -397,9 +804,8 @@ pub(crate) fn plan(
             drop_message: d,
             clone_message: c,
             arc_message_new: a,
-            prepare_message,
-            post_prepare_media,
             arc_prepared_new: ap,
+            prepared,
         })
     } else {
         None
@@ -437,15 +843,42 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             std::mem::transmute::<usize, EqualFn>(equal),
         )
     };
+    // SAFETY: `plan` checked that each address starts the function it is
+    // called as.
     let ops = plan.ops.map(|a| unsafe {
+        let prepared = a.prepared;
         MessageOps {
             parse: std::mem::transmute::<usize, ParseMessageFn>(a.parse_message),
             clone: std::mem::transmute::<usize, CloneMessageFn>(a.clone_message),
             drop: std::mem::transmute::<usize, DropMessageFn>(a.drop_message),
             arc_new: std::mem::transmute::<usize, ArcNewFn>(a.arc_message_new),
-            prepare: std::mem::transmute::<usize, PrepareMessageFn>(a.prepare_message),
-            post_prepare: std::mem::transmute::<usize, PostPrepareMediaFn>(a.post_prepare_media),
+            prepare: match prepared.prepare {
+                PrepareAt::Direct(prepare) => {
+                    Prepare::Direct(std::mem::transmute::<usize, PrepareMessageFn>(prepare))
+                }
+                PrepareAt::Boxed {
+                    lookup,
+                    type_id,
+                    type_id_slot,
+                    free,
+                } => Prepare::Boxed {
+                    lookup,
+                    type_id,
+                    type_id_slot,
+                    free: std::mem::transmute::<usize, FreeBoxFn>(free),
+                },
+            },
+            post_prepare: std::mem::transmute::<usize, PostPrepareMediaFn>(prepared.post),
             arc_prepared_new: std::mem::transmute::<usize, ArcNewFn>(a.arc_prepared_new),
+            context: std::mem::transmute::<usize, ContextFn>(prepared.context),
+            theme: prepared.theme,
+            stamp: match prepared.stamp {
+                StampAt::Field(offset) => Stamp::Field(offset),
+                StampAt::Call(method) => Stamp::Call(std::mem::transmute::<usize, StampFn>(method)),
+            },
+            client: prepared.client,
+            prepared_size: prepared.size,
+            media: prepared.media,
         }
     });
     if ops.is_some() {
@@ -1056,8 +1489,96 @@ fn build_synthetic_message_json(
 #[repr(C, align(16))]
 struct MessageBuf([u8; MESSAGE_SIZE]);
 
+/// Room for the largest `PreparedMessage` a plan accepts; only the build's
+/// own size is written and copied.
 #[repr(C, align(16))]
-struct PreparedBuf([u8; PREPARED_SIZE]);
+struct PreparedBuf([u8; MAX_PREPARED]);
+
+/// Calls Phoenix's prepared message lookup. It returns an
+/// `Option<Box<dyn Any>>` as a pointer pair in rax and rdx, which no
+/// `extern "C"` signature describes.
+///
+/// # Safety
+/// `lookup` is the checked lookup, called with the arguments the row gives it.
+unsafe fn lookup_boxed(
+    lookup: usize,
+    msg: *const u8,
+    ctx0: u64,
+    ctx1: u64,
+    client: *const u8,
+    theme: *const u8,
+    stamp: u64,
+) -> (usize, usize) {
+    let (data, vtable): (usize, usize);
+    // SAFETY: rsp is aligned for a call on entry to an asm block; the frame
+    // gives the shadow space and the two stack arguments.
+    unsafe {
+        std::arch::asm!(
+            "sub rsp, 0x30",
+            "mov [rsp + 0x20], {theme}",
+            "mov [rsp + 0x28], {stamp}",
+            "call {lookup}",
+            "add rsp, 0x30",
+            lookup = in(reg) lookup,
+            theme = in(reg) theme,
+            stamp = in(reg) stamp,
+            inout("rcx") msg => _,
+            inout("rdx") ctx0 => vtable,
+            inout("r8") ctx1 => _,
+            inout("r9") client => _,
+            lateout("rax") data,
+            clobber_abi("C"),
+        );
+    }
+    (data, vtable)
+}
+
+/// Prepares `msg` as the row would into `out`. False if the build's
+/// lookup gave nothing or something other than a `PreparedMessage`.
+///
+/// # Safety
+/// As `materialize`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_into(
+    ops: MessageOps,
+    out: *mut u8,
+    msg: *const u8,
+    ctx0: u64,
+    ctx1: u64,
+    client: *const u8,
+    theme: *const u8,
+    stamp: u64,
+) -> bool {
+    match ops.prepare {
+        Prepare::Direct(prepare) => {
+            unsafe { prepare(out, msg, ctx0, ctx1, client, theme, stamp) };
+            true
+        }
+        Prepare::Boxed {
+            lookup,
+            type_id,
+            type_id_slot,
+            free,
+        } => unsafe {
+            let (mut data, vtable) = lookup_boxed(lookup, msg, ctx0, ctx1, client, theme, stamp);
+            if data == 0 || vtable < 0x10000 {
+                return false;
+            }
+            let method = (vtable as *const usize).add(type_id_slot / 8).read();
+            let mut id = [0u8; 16];
+            std::mem::transmute::<usize, TypeIdFn>(method)(&mut id, data as Ptr);
+            if id != type_id {
+                // Not a `PreparedMessage`: the row would not draw it either.
+                // Its type is unknown, so it cannot be dropped here.
+                log("projection", "WARN", "the prepared message lookup gave another type");
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data as *const u8, out, ops.prepared_size);
+            free(&mut data);
+            true
+        },
+    }
+}
 
 unsafe fn try_parse(ops: MessageOps, json: &str) -> Option<MessageBuf> {
     let mut buf = MessageBuf([0u8; MESSAGE_SIZE]);
@@ -1086,8 +1607,8 @@ unsafe fn materialize(
     if (row_ctx as usize) < 0x10000 || app_cx < 0x10000 {
         return None;
     }
-    let ctx_arc = unsafe { row_ctx.cast::<u8>().add(0x130).cast::<usize>().read() };
-    if ctx_arc < 0x10000 {
+    let ctx_info = unsafe { (ops.context)(row_ctx) };
+    if (ctx_info as usize) < 0x10000 {
         return None;
     }
     let (mut dummy, used_embeds) = match unsafe { try_parse(ops, &payload.json_full) } {
@@ -1146,31 +1667,35 @@ unsafe fn materialize(
         let strong_msg = &*(arc_msg as *const AtomicUsize);
         strong_msg.fetch_add(1, Ordering::Relaxed);
 
-        // Build matching `PreparedMessage` (0x858 bytes) containing parsed
-        // markdown AST, native MediaMosaic items, and native EmbedView items.
-        let ctx_info = (ctx_arc + 0x10) as *const u8;
-        let arg_r8 = ctx_info.cast::<u64>().read();
-        let arg_r9 = ctx_info.add(8).cast::<u64>().read();
-        let mut theme_cfg = [0u8; 32];
-        std::ptr::copy_nonoverlapping(ctx_info.add(0x80), theme_cfg.as_mut_ptr(), 32);
-        let client_ctx = (app_cx as *const u8).add(0x20);
-        let ts = row_ctx.cast::<u8>().add(0x1a0).cast::<u64>().read();
+        // Build the matching `PreparedMessage`, with the parsed markdown,
+        // native media mosaic items and embed views, as the row would.
+        let ctx0 = ctx_info.cast::<u64>().read();
+        let ctx1 = ctx_info.add(8).cast::<u64>().read();
+        let mut theme = [0u8; 32];
+        std::ptr::copy_nonoverlapping(ctx_info.add(ops.theme), theme.as_mut_ptr(), 32);
+        let client = (app_cx as *const u8).add(ops.client);
+        let stamp = match ops.stamp {
+            Stamp::Field(offset) => row_ctx.cast::<u8>().add(offset).cast::<u64>().read(),
+            Stamp::Call(method) => method(row_ctx),
+        };
 
-        let mut prep = PreparedBuf([0u8; PREPARED_SIZE]);
-        (ops.prepare)(
+        let mut prep = PreparedBuf([0u8; MAX_PREPARED]);
+        if !prepare_into(
+            ops,
             prep.0.as_mut_ptr(),
             arc_msg.add(16),
-            arg_r8,
-            arg_r9,
-            client_ctx,
-            theme_cfg.as_ptr(),
-            ts,
-        );
-        let media_ptr = prep.0.as_ptr().add(OFF_PREP_MEDIA_PTR).cast::<usize>().read();
-        let media_len = prep.0.as_ptr().add(OFF_PREP_MEDIA_LEN).cast::<usize>().read();
+            ctx0,
+            ctx1,
+            client,
+            theme.as_ptr(),
+            stamp,
+        ) {
+            return None;
+        }
+        let media_ptr = prep.0.as_ptr().add(ops.media).cast::<usize>().read();
+        let media_len = prep.0.as_ptr().add(ops.media + 8).cast::<usize>().read();
         (ops.post_prepare)(media_ptr as *mut u8, media_len);
 
-        let emb_prep_len = prep.0.as_ptr().add(0x1b0).cast::<usize>().read();
         let arc_prep = (ops.arc_prepared_new)(prep.0.as_mut_ptr());
         if arc_prep.is_null() {
             return None;
@@ -1181,7 +1706,7 @@ unsafe fn materialize(
         log(
             "projection",
             "INFO",
-            &format!("materialized media={media_len} emb={emb_prep_len}"),
+            &format!("materialized media={media_len}"),
         );
         Some((arc_msg as usize, arc_prep as usize))
     }
