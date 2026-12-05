@@ -336,7 +336,7 @@ const fn kind(key: &'static str, group: &'static str, title: &'static str, detai
 /// Every permission there is, in the order they are shown. What is not
 /// here every plugin may do: keep settings and data of its own, run in the
 /// background, colour the window's border, open its own files in Notepad.
-pub const KINDS: [Kind; 24] = [
+pub const KINDS: [Kind; 25] = [
     kind("messages:read", "Messages", "Read messages", "Read messages in the conversations you open"),
     kind("messages:read_selected", "Messages", "Read picked messages", "Read a message when you use it on one"),
     kind("messages:send", "Messages", "Send messages", "Send messages as you"),
