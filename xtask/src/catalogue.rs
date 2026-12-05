@@ -808,11 +808,11 @@ fn send_a_time(phoenix: &Phoenix, captures: &Path) -> Result {
     }
 }
 
-/// Opens the editor of the account's last message in the @Protonn DM with
-/// the Up arrow, and checks that it holds `stamp`: other checks may send in
-/// the same DM, and their messages are never changed.
-fn open_the_last_message(phoenix: &Phoenix, captures: &Path, name: &str, stamp: &str) -> Result<HWND> {
-    let window = open_the_test_dm(phoenix, captures, name)?;
+/// In the open @Protonn DM, clicks the message box and opens the editor of
+/// the account's last message with the Up arrow, checking that it holds
+/// `stamp`: other checks may send in the same DM, and their messages are
+/// never changed.
+fn edit_the_last_message(window: HWND, captures: &Path, name: &str, stamp: &str) -> Result {
     // With the conversation already open, its row keeps the focus: the Up
     // arrow would move along the DM list.
     let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
@@ -840,27 +840,34 @@ fn open_the_last_message(phoenix: &Phoenix, captures: &Path, name: &str, stamp: 
         screen::press_escape(window);
         return Err(format!("the last message is not this check's: another was sent since; see {name}-editing.bmp"));
     }
-    Ok(window)
+    Ok(())
 }
 
 /// Sends a line in the @Protonn DM, edits it, then deletes it, and checks
 /// that MessageLogger kept what it said each time.
 fn edit_and_delete_a_line(phoenix: &Phoenix, captures: &Path) -> Result {
-    let (line, lines) = send_a_line(phoenix, captures, "logger", "logger check")?;
+    // Each step goes on in the same window at once, so another check's line
+    // is less likely to come in between.
+    let window = open_the_test_dm(phoenix, captures, "logger")?;
+    let (line, lines) = send_another(window, captures, "logger", "logger check")?;
     stamped_line(&lines, &line)?;
     let length = line.chars().count();
     let stamp = line.rsplit(' ').next().unwrap_or_default();
 
-    let window = open_the_last_message(phoenix, captures, "logger-edit", stamp)?;
+    edit_the_last_message(window, captures, "logger-edit", stamp)?;
     screen::type_text(window, " edited");
     thread::sleep(Duration::from_millis(800));
     screen::press_enter(window);
-    let edited = format!("logged an edited message ({length} characters before)");
-    phoenix.wait_for_log(&edited, 1, Duration::from_secs(30))?;
+    thread::sleep(Duration::from_secs(2));
     screen::capture(window)?.save(&captures.join("logger-edited.bmp"));
 
     // An editor emptied and saved asks whether to delete the message.
-    let window = open_the_last_message(phoenix, captures, "logger-delete", stamp)?;
+    edit_the_last_message(window, captures, "logger-delete", stamp)?;
+    let edited = format!("logged an edited message ({length} characters before)");
+    if let Err(error) = phoenix.wait_for_log(&edited, 1, Duration::from_secs(30)) {
+        screen::press_escape(window);
+        return Err(error);
+    }
     screen::press_backspace(window, length + 20);
     thread::sleep(Duration::from_secs(1));
     screen::press_enter(window);
