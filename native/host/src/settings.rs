@@ -309,10 +309,11 @@ pub(crate) fn leave_composer_menu(channel: u64) {
 /// The colour Phoenix draws `token` in now, `0xRRGGBBAA`: the active
 /// theme's where it sets one, otherwise Phoenix's own.
 pub(crate) fn colour(token: &str) -> Option<u32> {
-    let catalog = CATALOG.read().unwrap_or_else(PoisonError::into_inner);
-    catalog
-        .selected_theme()
-        .and_then(|theme| theme.colors.get(token).copied())
+    APPLIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|look| look.colors.get(token).copied())
         .or_else(|| crate::palette::base_color(token))
 }
 
@@ -784,22 +785,44 @@ pub(crate) fn set_folders(plugins: &Path, themes: &Path) {
 /// none or one that is not installed.
 fn update_active_colors(catalog: &Catalog) -> bool {
     // Callers repaint whenever this applies, which covers the surfaces too.
-    apply_background(catalog);
-    if crate::startup::palette_status().is_err() {
-        return false;
-    }
-    let empty = BTreeMap::new();
-    crate::palette::set_active_colors(catalog.selected_theme().map_or(&empty, |theme| &theme.colors));
-    true
+    apply_look(catalog);
+    crate::startup::palette_status().is_ok()
 }
 
-/// Shows the active theme's background image, or none, and lowers Phoenix's
-/// surface opacity to match. Returns whether the palette needs re-resolving.
-fn apply_background(catalog: &Catalog) -> bool {
-    let background = catalog.selected_theme().and_then(|theme| theme.background.clone());
-    let surfaces = background.as_ref().map_or(1.0, |background| background.surfaces);
-    crate::backdrop::set(background);
-    crate::palette::set_surface_opacity(surfaces)
+/// The active theme's image could not be shown: the theme goes on without
+/// it, and the Themes page says why.
+pub(crate) fn background_failed() {
+    let catalog = CATALOG.read().unwrap_or_else(PoisonError::into_inner);
+    let changed = apply_look(&catalog);
+    drop(catalog);
+    if changed && crate::startup::palette_status().is_ok() {
+        crate::theme::repaint(None);
+    }
+    crate::window::refresh();
+}
+
+/// The colours, saturation and background last given to the palette and
+/// the backdrop, to tell whether anything changed.
+static APPLIED: Mutex<Option<crate::theme::Look>> = Mutex::new(None);
+
+/// Gives the palette and the backdrop what the active theme asks for, or
+/// Discord's own look. Returns whether any of it changed.
+fn apply_look(catalog: &Catalog) -> bool {
+    let look = crate::theme::Look::of(catalog.selected_theme());
+    let mut applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
+    if applied.as_ref() == Some(&look) {
+        return false;
+    }
+    let mut changed = crate::palette::set_surface_opacity(look.surfaces());
+    changed |= crate::palette::set_saturation(look.saturation);
+    crate::backdrop::set(look.background.clone());
+    crate::backdrop::set_recolour(look.recolour);
+    if crate::startup::palette_status().is_ok() {
+        crate::palette::set_active_colors(&look.colors);
+    }
+    changed |= applied.as_ref().is_none_or(|before| before.colors != look.colors || before.background != look.background);
+    *applied = Some(look);
+    changed
 }
 
 /// Applies the theme switch to the running palette when available.
@@ -972,15 +995,10 @@ pub(crate) fn watch_themes() {
 /// Rereads every theme; re-applies colours only if the active theme's changed.
 fn reload_theme_catalog() -> Result<(), String> {
     let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
-    let previous = catalog
-        .selected_theme()
-        .map(|theme| Arc::clone(&theme.colors));
     catalog.reload_themes()?;
-    let surfaces_changed = apply_background(&catalog);
-    let active = catalog.selected_theme().map(|theme| theme.colors.as_ref());
-    if crate::startup::palette_status().is_ok() && (surfaces_changed || previous.as_deref() != active) {
-        crate::palette::set_active_colors(active.unwrap_or(&BTreeMap::new()));
-        drop(catalog);
+    let changed = apply_look(&catalog);
+    drop(catalog);
+    if changed && crate::startup::palette_status().is_ok() {
         crate::theme::repaint(None);
     }
     Ok(())

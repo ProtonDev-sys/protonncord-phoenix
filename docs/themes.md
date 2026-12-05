@@ -1,6 +1,6 @@
 # ProtonnCord themes
 
-A theme is a folder in `%APPDATA%\ProtonnCord\themes` with a `theme.json` in it. It recolours Phoenix's design tokens and can draw an image behind the interface. The folder's name is the theme's ID; any name works.
+A theme is a folder in `%APPDATA%\ProtonnCord\themes` with a `theme.json` in it. It recolours Phoenix's design tokens, can base itself on one of Phoenix's own themes, set how saturated Phoenix's colours are, and draw an image behind the interface. The folder's name is the theme's ID; any name works.
 
 ```text
 themes\midnight-orchid\theme.json
@@ -17,28 +17,46 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
   "description": "Deep purple surfaces",
   "version": "1.0.0",
   "authors": ["Protonn"],
+  "base": "darker",
   "colors": { "background-base-lowest": "#0f0b1a", "text-default": "#ece6ff" },
-  "background": { "image": "sky.gif", "fit": "cover", "opacity": 1.0, "dim": 0.3, "surfaces": 0.7, "panels": "#130f20" }
+  "saturation": 1,
+  "panels": "#130f20",
+  "background": { "image": "sky.gif", "fit": "cover", "opacity": 1.0, "dim": 0.3, "surfaces": 0.7 }
 }
 ```
 
-| Key | Value |
-| --- | --- |
-| `name` | Shown on the Themes page. Required. |
-| `description` | Shown under the name. |
-| `version`, `authors` | For readers of the file; not shown. |
-| `colors` | Token names to colours. Optional. |
-| `background` | An image behind the interface. Optional. |
-
-A folder whose `theme.json` is not valid JSON or has no `name` is not listed. A theme with a colour that cannot be read, or a background that cannot be used, is listed with the reason.
+| Key | Value | Default |
+| --- | --- | --- |
+| `name` | Shown on the Themes page. | required |
+| `description` | Shown under the name. | the number of colours |
+| `version`, `authors` | For readers of the file; not shown. | |
+| `base` | `dark`, `darker`, `midnight` or `light`: the Phoenix theme the colours the theme does not set come from. | the one the account uses |
+| `colors` | Token names to colours. | none |
+| `saturation` | 0 to 1, how saturated Phoenix's colours are: 0 is grey. | 1 |
+| `panels` | One colour for the panels of a gradient client theme. | see below |
+| `background` | An image behind the interface. | none |
 
 ## Colours
 
-`colors` overrides any of Phoenix's design tokens. A colour is `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`. Tokens a theme does not name keep Discord's colour, so a theme can be two lines or all of them.
+`colors` overrides any of Phoenix's design tokens. A colour is `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, CSS's `rgb()`, `rgba()`, `hsl()` or `hsla()` (`rgb(88 101 242 / 50%)`, `hsl(235, 86%, 65%)`), or `transparent`. Tokens a theme does not name keep the colour of its `base`, or of the theme the account uses, so a theme can be two lines or all of them.
 
-Phoenix has about 750 tokens, named as in Discord's design system: `background-base-lowest`, `background-surface-high`, `text-default`, `border-subtle`, `interactive-text-hover`, `status-danger` and so on. [themes/aurora/theme.json](../themes/aurora/theme.json) sets every one and is the list to copy from; [themes/midnight-orchid/theme.json](../themes/midnight-orchid/theme.json) is a short theme that sets only the main surfaces and text. [themes/christmas-cat](../themes/christmas-cat) is a whole theme: every colour, a photograph behind the interface, and `panels`. A token Phoenix does not have is ignored.
+Phoenix has about 750 tokens, named as in Discord's design system: `background-base-lowest`, `background-surface-high`, `text-default`, `border-subtle`, `interactive-text-hover`, `status-danger` and so on. Hover, selected and pressed states are tokens too (`background-modifier-hover`, `interactive-background-selected`, ...). [themes/aurora/theme.json](../themes/aurora/theme.json) sets every one and is the list to copy from; [themes/midnight-orchid/theme.json](../themes/midnight-orchid/theme.json) is a short theme that sets only the main surfaces and text. [themes/christmas-cat](../themes/christmas-cat) is a whole theme: every colour, a photograph behind the interface, and `panels`.
 
-Colours apply over whichever of Discord's themes the account uses, including gradient client themes.
+A token Phoenix does not have is ignored, and the theme's card says so ("2 colours Phoenix does not have"), so a misspelt name is easy to find.
+
+The colours reach every window Phoenix draws: the main window, pop-outs, menus, tooltips, dialogs and User Settings, including the ProtonnCord pages, whose accents follow `background-brand`, `status-positive`, `status-warning` and `status-danger`.
+
+### Light and dark
+
+Without `base`, a theme's colours go over whichever of Phoenix's themes the account uses, so a short theme made for a dark theme looks different over the light one. With `base` set, every token the theme leaves out comes from that Phoenix theme instead, whatever the account uses. A theme that sets every colour needs no `base`.
+
+### Gradient client themes
+
+An account with one of Discord's gradient client themes has its window, server list, sidebar and chat painted in that gradient's colours, which are not tokens. While a theme colours any of the surfaces (`background-base-*`, `background-surface-*`, `bg-base-*`, `chat-background` and the like, from its own `colors` or from its `base`), those panels show the theme's surface colours in place of the gradient. `panels` paints them in one colour of the theme's instead. A theme that colours no surfaces and has no `panels` leaves the gradient as it is. The account panel in the corner is too small to count as a panel and keeps the gradient's colour.
+
+### Saturation
+
+`saturation` lowers the saturation of every token colour and of a gradient client theme's panels, on top of the account's own Saturation setting in Accessibility. Like that setting, it does not change images, avatars, role colours or other content.
 
 ## Background
 
@@ -51,15 +69,23 @@ Colours apply over whichever of Discord's themes the account uses, including gra
 | `opacity` | 0 to 1, how strongly the image shows | 1 |
 | `dim` | 0 to 1, how much the image is darkened | 0 |
 | `surfaces` | 0 to 1, how opaque Phoenix's sidebars, chat and panels stay over the image | 0.75 |
-| `panels` | a colour for the panels of a gradient client theme | their own |
+| `panels` | as the top-level `panels`, which it is the older spelling of | |
 
 The host lowers the surfaces itself, so a theme with a background need not set any colours, and it lowers them evenly: with `surfaces` at 0.75 the title bar, server list, sidebar and chat each show a quarter of the image, however many layers Phoenix or a gradient client theme paints them in. Text, avatars, controls and cards over the panels stay solid.
 
 A layer over the whole window, such as User Settings, stays solid: the text of what is under it would show through it otherwise.
 
-An account with one of Discord's gradient client themes has its title bar, server list, sidebar and chat painted in that gradient's colours, which are not tokens, so `colors` does not reach them. `panels` paints those panels in one colour of the theme's instead, as see-through as `surfaces` says. It does nothing on an account with a standard theme, where the panels are already in the theme's token colours, and nothing where `surfaces` is 1. The account panel in the corner is too small to count as a panel and keeps the gradient's colour.
-
 A background shows in the windows Phoenix fills with its base colour, such as the main window; a window Phoenix leaves see-through gets none.
+
+Images are decoded off Phoenix's thread. One larger than 8192 pixels on a side is scaled down, a file over 64 MB is not read, and an animation keeps as many frames as fit in 512 MB once decoded. An image that cannot be decoded is not shown: the theme applies without it, and its card says why.
+
+## When a theme cannot be used
+
+The Themes page lists every folder with a `theme.json`, and says on its card what is wrong with one that cannot be used: JSON that does not parse (with the line and column), no `name`, a colour that cannot be read, a value out of range, a `base` Phoenix does not have, or a background image that is missing or not an image. Such a theme cannot be switched on; fixing the file brings it back at once. A Vencord or BetterDiscord `.css` theme, a theme still in its `.zip`, or a `theme.json` dropped straight into the themes folder is listed with what to do instead.
+
+## What a theme cannot change
+
+Corner radii, spacing, shadows and the size of text are built into Phoenix's code rather than read from data, so no theme changes them. Phoenix's own **Appearance** settings (zoom, chat font scaling, density) still apply under any theme.
 
 ## Sharing a theme
 

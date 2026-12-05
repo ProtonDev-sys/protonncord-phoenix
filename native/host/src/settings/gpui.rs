@@ -1158,10 +1158,7 @@ mod tests {
         catalog.themes.push(crate::theme::ThemeEntry {
             id: "orchid".into(),
             name: "Orchid".into(),
-            description: String::new(),
-            colors: Default::default(),
-            background: None,
-            error: None,
+            ..Default::default()
         });
         catalog.active_theme = Some("orchid".into());
         assert_eq!(
@@ -1212,25 +1209,32 @@ fn tag_lines(labels: &[String], width: f32) -> Vec<usize> {
     tag_lines_of(labels.iter().map(String::as_str), width)
 }
 
-/// Colours for a card's edge and the pages' accents.
+/// Colours for a card's edge and the pages' accents: Phoenix's own, so a
+/// theme recolours them too, and Discord's dark theme's until Phoenix has
+/// resolved its palette.
 mod tone {
-    use super::hsla;
+    use super::rgba_to_hsla;
+
+    fn token(name: &str, fallback: u32) -> [u32; 4] {
+        // Solid, whatever alpha the theme gives the token.
+        rgba_to_hsla(crate::settings::colour(name).unwrap_or(fallback) | 0xff)
+    }
 
     /// Running.
     pub(super) fn active() -> [u32; 4] {
-        hsla(0.39, 0.6, 0.5, 1.0)
+        token("status-positive", 0x23a5_59ff)
     }
     /// Needs a restart.
     pub(super) fn waiting() -> [u32; 4] {
-        hsla(0.11, 0.88, 0.5, 1.0)
+        token("status-warning", 0xf0b2_32ff)
     }
     /// Failed or faulted.
     pub(super) fn problem() -> [u32; 4] {
-        hsla(0.0, 0.75, 0.58, 1.0)
+        token("status-danger", 0xda37_3cff)
     }
-    /// The chosen theme's edge: Phoenix's blurple.
+    /// The chosen theme's edge: the accent.
     pub(super) fn chosen() -> [u32; 4] {
-        hsla(0.653, 0.86, 0.65, 1.0)
+        token("background-brand", 0x5865_f2ff)
     }
 }
 
@@ -1599,6 +1603,9 @@ struct ThemeCard<'a> {
     name: &'a str,
     /// The line under the name.
     line: &'a str,
+    /// A tag under it: something about the theme worth knowing that does
+    /// not stop it.
+    note: Option<&'a str>,
     colours: Preview,
     active: bool,
     /// The theme could not be applied.
@@ -1614,6 +1621,7 @@ fn theme_card(ui: &Builders, theme: ThemeCard) -> Div {
         id,
         name,
         line,
+        note,
         colours,
         active,
         broken,
@@ -1634,7 +1642,11 @@ fn theme_card(ui: &Builders, theme: ThemeCard) -> Div {
     let row = ui.row(12.0);
     ui.align(&row, START);
     let row = ui.child(row, text);
-    ui.child(card, ui.child(row, ui.toggle(id, active, action)))
+    let card = ui.child(card, ui.child(row, ui.toggle(id, active, action)));
+    match note {
+        Some(note) => ui.child(card, ui.child(ui.row(8.0), ui.tag(note, soft(tone::waiting())))),
+        None => card,
+    }
 }
 
 fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
@@ -1661,6 +1673,7 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
             id: "protonncord-theme-default",
             name: "Discord",
             line: "Default",
+            note: None,
             colours: Preview::of(None),
             active: selected.is_none(),
             broken: false,
@@ -1676,9 +1689,21 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
             (true, 1) => "1 colour".to_owned(),
             (true, count) => format!("{count} colours"),
         };
-        let line = match &theme.error {
-            Some(error) => format!("Couldn't apply: {error}"),
-            None => about,
+        // The image is only tried once the theme is chosen.
+        let background = theme
+            .background
+            .as_ref()
+            .and_then(|background| crate::backdrop::failure(&background.path));
+        let line = match (&theme.error, background) {
+            (Some(error), _) => format!("Couldn't apply: {error}"),
+            (None, Some(error)) => format!("Couldn't show the background: {error}"),
+            (None, None) => about,
+        };
+        let unknown = crate::palette::unknown_tokens(theme.colors.keys());
+        let note = match unknown.len() {
+            0 => None,
+            1 => Some(format!("{} is not a Phoenix colour", unknown[0])),
+            count => Some(format!("{count} colours Phoenix does not have")),
         };
         theme_card(
             ui,
@@ -1686,9 +1711,10 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
                 id: &format!("protonncord-theme-{}", theme.id),
                 name: &theme.name,
                 line: &line,
+                note: note.as_deref(),
                 colours: Preview::of(Some(theme)),
                 active,
-                broken: theme.error.is_some(),
+                broken: theme.error.is_some() || line.starts_with("Couldn't"),
                 action: Action::ToggleTheme {
                     id: theme.id.clone(),
                 },

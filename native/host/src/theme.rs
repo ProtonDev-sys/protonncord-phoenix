@@ -19,18 +19,82 @@
 //! panels stay over the image; the host lowers them itself, whatever the
 //! base theme, so a theme need not list every surface colour.
 //!
+//! `base` names the Phoenix theme the colours it leaves out come from,
+//! `saturation` (0 to 1) lowers every colour's saturation, and `panels` is
+//! one colour for a gradient client theme's panels. docs/themes.md has
+//! every key. A folder whose `theme.json` cannot be used is still listed,
+//! with why.
+//!
 //! One theme is active at a time; its ID is kept in `themes\.active`.
 
 use crate::{backdrop, palette, plugins};
 use serde::Deserialize;
 use std::{collections::BTreeMap, ffi::c_void, fs, io, path::Path, sync::Arc};
 
+/// What Phoenix is given to draw with: the active theme's colours over
+/// those of the Phoenix theme it is based on, its saturation and its
+/// background.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Look {
+    pub(crate) colors: BTreeMap<String, u32>,
+    pub(crate) saturation: f32,
+    pub(crate) background: Option<backdrop::Spec>,
+    /// How the panels of a gradient client theme are painted, where the
+    /// theme colours its panels.
+    pub(crate) recolour: Option<backdrop::Recolour>,
+}
+
+impl Look {
+    /// What `theme` asks for; Discord's own look without one.
+    pub(crate) fn of(theme: Option<&ThemeEntry>) -> Self {
+        let mut colors = theme
+            .and_then(|theme| theme.base.as_deref())
+            .and_then(palette::builtin)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(theme) = theme {
+            colors.extend(theme.colors.iter().map(|(token, &colour)| (token.clone(), colour)));
+        }
+        Self {
+            colors,
+            saturation: theme.and_then(|theme| theme.saturation).unwrap_or(1.0),
+            background: theme
+                .and_then(|theme| theme.background.clone())
+                .filter(|background| backdrop::failure(&background.path).is_none()),
+            recolour: None,
+        }
+        .with_recolour(theme.and_then(|theme| theme.panels))
+    }
+
+    /// Works out how the panels of a gradient client theme are painted:
+    /// in `panels`, in the surface colours this look gives, and at its
+    /// saturation. Their colours are not tokens, so nothing else reaches
+    /// them.
+    pub(crate) fn with_recolour(mut self, panels: Option<u32>) -> Self {
+        let surfaces = self.colors.keys().any(|token| palette::is_surface(token));
+        self.recolour = (surfaces || panels.is_some() || self.saturation < 1.0).then(|| backdrop::Recolour {
+            panels: panels.map(hsl_of),
+            surfaces,
+            saturation: self.saturation,
+        });
+        self
+    }
+
+    /// How opaque Phoenix's surfaces stay: lowered only for a background.
+    pub(crate) fn surfaces(&self) -> f32 {
+        self.background.as_ref().map_or(1.0, |background| background.surfaces)
+    }
+}
+
 /// The file, beside the theme folders, naming the active theme.
 const ACTIVE_FILE: &str = ".active";
 /// Tokens a theme may set; Phoenix has about 750.
 const MAX_COLORS: usize = 2048;
+/// The largest `theme.json` read. A theme that sets every colour is under
+/// 40 KB.
+const MAX_MANIFEST: u64 = 1 << 20;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ThemeEntry {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -39,23 +103,39 @@ pub(crate) struct ThemeEntry {
     pub(crate) colors: Arc<BTreeMap<String, u32>>,
     /// The image drawn behind Phoenix, if the theme has one.
     pub(crate) background: Option<backdrop::Spec>,
+    /// Which of Phoenix's own themes the colours the theme does not set
+    /// come from; none keeps the one the account uses.
+    pub(crate) base: Option<String>,
+    /// How saturated Phoenix's colours are, 0 (grey) to 1, on top of the
+    /// account's own Saturation setting.
+    pub(crate) saturation: Option<f32>,
+    /// One colour for the panels of a gradient client theme.
+    pub(crate) panels: Option<u32>,
     /// Why the theme cannot be applied, if it cannot.
     pub(crate) error: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Manifest {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     description: String,
     #[serde(default)]
-    colors: BTreeMap<String, String>,
+    colors: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     background: Option<BackgroundManifest>,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    saturation: Option<f32>,
+    #[serde(default)]
+    panels: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct BackgroundManifest {
+    #[serde(default)]
     image: String,
     #[serde(default)]
     fit: Option<String>,
@@ -74,7 +154,7 @@ const IMAGE_TYPES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
 /// The background image inside `folder`, checked: a plain file name or
 /// relative path that stays in the theme folder, of a known image type.
-fn background(folder: &Path, manifest: &BackgroundManifest) -> Result<backdrop::Spec, String> {
+fn background(folder: &Path, manifest: &BackgroundManifest, panels: Option<u32>) -> Result<backdrop::Spec, String> {
     let relative = Path::new(manifest.image.trim());
     let inside = relative
         .components()
@@ -97,27 +177,94 @@ fn background(folder: &Path, manifest: &BackgroundManifest) -> Result<backdrop::
         None => backdrop::Fit::Cover,
         Some(fit) => backdrop::Fit::parse(fit).ok_or("background fit must be cover, contain, stretch or tile")?,
     };
-    let unit = |value: Option<f32>, default: f32| value.unwrap_or(default).clamp(0.0, 1.0);
+    let unit = |what: &str, value: Option<f32>, default: f32| match value {
+        Some(value) if !(0.0..=1.0).contains(&value) => Err(format!("background {what} must be from 0 to 1")),
+        value => Ok(value.unwrap_or(default)),
+    };
+    // `panels` inside `background` is how themes said it first.
     let panels = match manifest.panels.as_deref() {
-        None => None,
-        Some(colour) => {
-            let rgba = parse_color(colour).ok_or_else(|| format!("background panels is not a colour: {colour}"))?;
-            Some(backdrop::rgb_to_hsl([24, 16, 8].map(|shift| f32::from((rgba >> shift) as u8) / 255.0)))
-        }
+        None => panels,
+        Some(colour) => Some(parse_color(colour).ok_or_else(|| format!("background panels is not a colour: {colour}"))?),
     };
     Ok(backdrop::Spec {
         path,
         fit,
-        opacity: unit(manifest.opacity, 1.0),
-        dim: unit(manifest.dim, 0.0),
-        surfaces: unit(manifest.surfaces, 0.75),
-        panels,
+        opacity: unit("opacity", manifest.opacity, 1.0)?,
+        dim: unit("dim", manifest.dim, 0.0)?,
+        surfaces: unit("surfaces", manifest.surfaces, 0.75)?,
+        panels: panels.map(hsl_of),
     })
 }
 
-/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` as packed `0xRRGGBBAA`.
+/// An `0xRRGGBBAA` colour's hue, saturation and lightness, each 0 to 1.
+pub(crate) fn hsl_of(rgba: u32) -> [f32; 3] {
+    backdrop::rgb_to_hsl([24, 16, 8].map(|shift| f32::from((rgba >> shift) as u8) / 255.0))
+}
+
+/// A colour as packed `0xRRGGBBAA`: `#rgb`, `#rgba`, `#rrggbb`,
+/// `#rrggbbaa`, CSS's `rgb()`, `rgba()`, `hsl()` and `hsla()` (with commas
+/// or spaces, the alpha after a comma or a slash), or `transparent`.
 pub(crate) fn parse_color(text: &str) -> Option<u32> {
-    let hex = text.trim().strip_prefix('#')?;
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("transparent") {
+        return Some(0);
+    }
+    if let Some(open) = text.find('(') {
+        return parse_function(&text[..open], text[open + 1..].strip_suffix(')')?);
+    }
+    parse_hex(text)
+}
+
+/// `rgb(…)`, `rgba(…)`, `hsl(…)` or `hsla(…)`, given the name and what is
+/// between the brackets.
+fn parse_function(name: &str, arguments: &str) -> Option<u32> {
+    let name = name.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = arguments
+        .split([',', ' ', '/'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if !(3..=4).contains(&parts.len()) {
+        return None;
+    }
+    // A number, or a percentage of `whole`.
+    let number = |text: &str, whole: f32| -> Option<f32> {
+        let value = match text.strip_suffix('%') {
+            Some(percent) => percent.parse::<f32>().ok()? / 100.0 * whole,
+            None => text.parse::<f32>().ok()?,
+        };
+        value.is_finite().then_some(value)
+    };
+    let alpha = match parts.get(3) {
+        Some(alpha) => number(alpha, 1.0)?.clamp(0.0, 1.0),
+        None => 1.0,
+    };
+    let [red, green, blue] = match name.as_str() {
+        "rgb" | "rgba" => {
+            let mut channels = [0.0; 3];
+            for (channel, part) in channels.iter_mut().zip(&parts) {
+                *channel = (number(part, 255.0)? / 255.0).clamp(0.0, 1.0);
+            }
+            channels
+        }
+        "hsl" | "hsla" => {
+            let hue = number(parts[0].trim_end_matches("deg"), 1.0)? / 360.0;
+            let saturation = number(parts[1], 1.0)?.clamp(0.0, 1.0);
+            let lightness = number(parts[2], 1.0)?.clamp(0.0, 1.0);
+            if !parts[1].ends_with('%') || !parts[2].ends_with('%') {
+                return None;
+            }
+            backdrop::hsl_to_rgb([hue.rem_euclid(1.0), saturation, lightness])
+        }
+        _ => return None,
+    };
+    let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(u32::from_be_bytes([byte(red), byte(green), byte(blue), byte(alpha)]))
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
+fn parse_hex(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix('#')?;
     if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
@@ -143,59 +290,170 @@ pub(crate) fn parse_color(text: &str) -> Option<u32> {
     Some(u32::from_be_bytes([r, g, b, a]))
 }
 
-/// Every theme folder with a readable `theme.json`, by name.
+/// Every theme in the themes folder, by name: each folder with a
+/// `theme.json`, whether it can be used or not, and what was dropped in
+/// that is not a theme but looks meant as one, with why.
 pub(crate) fn load(root: &Path) -> io::Result<Vec<ThemeEntry>> {
     fs::create_dir_all(root)?;
     let mut themes = Vec::new();
     for entry in fs::read_dir(root)?.filter_map(Result::ok) {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.starts_with('.') {
             continue;
         }
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if let Some(theme) = read_theme(&entry.path(), id) {
-            themes.push(theme);
-        }
+        let theme = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            read_theme(&entry.path(), id)
+        } else {
+            not_a_theme(&id)
+        };
+        themes.extend(theme);
     }
-    themes.sort_by(|left, right| left.name.cmp(&right.name));
+    themes.sort_by(|left, right| {
+        left.name.to_lowercase().cmp(&right.name.to_lowercase()).then_with(|| left.id.cmp(&right.id))
+    });
     Ok(themes)
 }
 
+/// A file in the themes folder that someone meant as a theme: a
+/// stylesheet for Discord's web app, or a theme still in its zip.
+fn not_a_theme(file: &str) -> Option<ThemeEntry> {
+    let lower = file.to_ascii_lowercase();
+    let error = if lower.ends_with(".css") {
+        "a CSS theme is for Discord's web app. Phoenix themes are a folder with a theme.json"
+    } else if lower.ends_with(".zip") {
+        "unzip it into a folder of its own"
+    } else if lower == "theme.json" {
+        "theme.json goes in a folder of its own, inside the themes folder"
+    } else {
+        return None;
+    };
+    Some(ThemeEntry {
+        id: file.to_owned(),
+        name: file.to_owned(),
+        error: Some(error.to_owned()),
+        ..ThemeEntry::default()
+    })
+}
+
+/// The theme in `folder`, or why it cannot be used. A folder with no
+/// `theme.json` is not a theme, unless it holds a stylesheet.
 fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
-    let source = fs::read_to_string(folder.join("theme.json")).ok()?;
-    let manifest: Manifest = serde_json::from_str(plugins::without_bom(&source)).ok()?;
+    let broken = |error: String| ThemeEntry {
+        name: id.clone(),
+        id: id.clone(),
+        error: Some(error),
+        ..ThemeEntry::default()
+    };
+    let path = folder.join("theme.json");
+    let size = match fs::metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(_) => {
+            let css = fs::read_dir(folder).into_iter().flatten().filter_map(Result::ok).any(|file| {
+                file.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".css")
+            });
+            return css.then(|| {
+                broken("this is a CSS theme, for Discord's web app. Phoenix themes have a theme.json".into())
+            });
+        }
+    };
+    if size > MAX_MANIFEST {
+        return Some(broken("theme.json is over 1 MB".into()));
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => return Some(broken(format!("theme.json cannot be read: {error}"))),
+    };
+    let Ok(source) = String::from_utf8(bytes) else {
+        return Some(broken("theme.json is not saved as UTF-8 text".into()));
+    };
+    let manifest: Manifest = match serde_json::from_str(plugins::without_bom(&source)) {
+        Ok(manifest) => manifest,
+        Err(error) => return Some(broken(format!("theme.json {}", json_error(&error)))),
+    };
     let name = manifest.name.trim();
     if name.is_empty() {
-        return None;
+        return Some(broken("theme.json has no name".into()));
     }
     let mut colors = BTreeMap::new();
     let mut invalid = Vec::new();
     for (token, value) in manifest.colors.iter().take(MAX_COLORS) {
-        match parse_color(value) {
+        match value.as_str().and_then(parse_color) {
             Some(color) => {
                 colors.insert(token.trim().to_owned(), color);
             }
-            None if invalid.len() < 3 => invalid.push(token.as_str()),
-            None => {}
+            None => invalid.push(token.as_str()),
         }
     }
+    let panels = manifest
+        .panels
+        .as_deref()
+        .map(|colour| parse_color(colour).ok_or_else(|| format!("panels is not a colour: {colour}")))
+        .transpose();
     let background = manifest
         .background
         .as_ref()
-        .map(|spec| background(folder, spec))
+        .map(|spec| background(folder, spec, panels.clone().ok().flatten()))
         .transpose();
-    let error = match &background {
-        Err(error) => Some(error.clone()),
-        Ok(_) => (!invalid.is_empty())
-            .then(|| format!("unreadable colour for {}", invalid.join(", "))),
-    };
+    let base = manifest.base.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+    let errors = [
+        background.as_ref().err().cloned(),
+        panels.as_ref().err().cloned(),
+        base.as_ref()
+            .filter(|base| !BASES.contains(&base.as_str()))
+            .map(|base| format!("base must be dark, darker, midnight or light, not {base}")),
+        manifest
+            .saturation
+            .filter(|saturation| !(0.0..=1.0).contains(saturation))
+            .map(|_| "saturation must be from 0 to 1".to_owned()),
+        (!invalid.is_empty()).then(|| unreadable(&invalid)),
+    ];
     Some(ThemeEntry {
         id,
         name: name.to_owned(),
         description: manifest.description.trim().to_owned(),
         colors: Arc::new(colors),
         background: background.ok().flatten(),
-        error,
+        base,
+        saturation: manifest.saturation,
+        panels: panels.ok().flatten(),
+        error: errors.into_iter().flatten().next(),
     })
+}
+
+/// Phoenix's own themes, which a theme can name as its `base`.
+pub(crate) const BASES: [&str; 4] = ["dark", "darker", "midnight", "light"];
+
+/// Where a `theme.json` stopped parsing, and why, in plain words.
+fn json_error(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let at = format!("line {}, column {}", error.line(), error.column());
+    match error.classify() {
+        Category::Eof => format!("ends too early, at {at}: a bracket or quote is not closed"),
+        Category::Syntax => format!("is not valid JSON at {at}: {}", without_position(error)),
+        Category::Data => format!("has a wrong value at {at}: {}", without_position(error)),
+        Category::Io => format!("cannot be read: {error}"),
+    }
+}
+
+/// serde_json's message without the position it ends with.
+fn without_position(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    match text.rfind(" at line ") {
+        Some(at) => text[..at].to_owned(),
+        None => text,
+    }
+}
+
+/// The colours that could not be read, by token, a few of them.
+fn unreadable(tokens: &[&str]) -> String {
+    let shown: Vec<&str> = tokens.iter().take(3).copied().collect();
+    let more = tokens.len() - shown.len();
+    let list = shown.join(", ");
+    match (tokens.len(), more) {
+        (1, _) => format!("{list} is not a colour"),
+        (_, 0) => format!("{list} are not colours"),
+        _ => format!("{list} and {more} more are not colours"),
+    }
 }
 
 /// Reads only the saved folder at startup. Use the catalog's directory type
@@ -282,5 +540,103 @@ mod tests {
         for bad in ["fff", "#ff", "#ggg", "#12345", "#1234567", "#+12"] {
             assert!(parse_color(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parses_css_colours() {
+        assert_eq!(parse_color("rgb(255, 0, 128)"), Some(0xff00_80ff));
+        assert_eq!(parse_color("rgba(255,0,128,0.5)"), Some(0xff00_8080));
+        assert_eq!(parse_color("rgb(100% 0% 0% / 50%)"), Some(0xff00_0080));
+        assert_eq!(parse_color("hsl(120, 100%, 50%)"), Some(0x00ff_00ff));
+        assert_eq!(parse_color("HSLA(240deg 100% 50% / 1)"), Some(0x0000_ffff));
+        assert_eq!(parse_color("transparent"), Some(0));
+        for bad in ["rgb(1, 2)", "rgb(a, b, c)", "hsl(120, 1, 0.5)", "cmyk(1, 2, 3, 4)", "rgb(1, 2, 3", "white"] {
+            assert!(parse_color(bad).is_none(), "{bad}");
+        }
+    }
+
+    /// A themes folder of its own under the temp folder, with `themes` in it.
+    fn folder(name: &str, themes: &[(&str, &str, &[u8])]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("protoncord-theme-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (folder, file, bytes) in themes {
+            let path = if folder.is_empty() { root.clone() } else { root.join(folder) };
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(file), bytes).unwrap();
+        }
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn lists_broken_themes_with_why() {
+        let root = folder(
+            "broken",
+            &[
+                ("good", "theme.json", br##"{ "name": "Good", "colors": { "text-default": "rgb(1, 2, 3)" } }"##),
+                ("unclosed", "theme.json", br#"{ "name": "Unclosed", "#),
+                ("syntax", "theme.json", b"{ name: 1 }"),
+                ("nameless", "theme.json", br#"{ "description": "no name" }"#),
+                ("typed", "theme.json", br#"{ "name": "Typed", "colors": [] }"#),
+                ("colours", "theme.json", br##"{ "name": "Colours", "colors": { "a": "white", "b": 3, "c": "#fff" } }"##),
+                ("based", "theme.json", br#"{ "name": "Based", "base": "sepia" }"#),
+                ("grey", "theme.json", br#"{ "name": "Grey", "saturation": 1.5 }"#),
+                ("dim", "theme.json", br#"{ "name": "Dim", "background": { "image": "x.png", "dim": 2 } }"#),
+                ("dim", "x.png", b"png"),
+                ("utf16", "theme.json", b"\xff\xfe{\0}\0"),
+                ("web", "style.theme.css", b"body {}"),
+                ("empty", "readme.txt", b"not a theme"),
+                ("", "loose.theme.css", b"body {}"),
+                ("", "zipped.zip", b"PK"),
+                ("", "notes.txt", b"text"),
+            ],
+        );
+        let themes = load(&root).unwrap();
+        let error = |id: &str| {
+            let theme = themes.iter().find(|theme| theme.id == id).unwrap_or_else(|| panic!("{id} is not listed"));
+            theme.error.clone().unwrap_or_default()
+        };
+        assert_eq!(error("good"), "");
+        assert!(error("unclosed").starts_with("theme.json ends too early, at line 1"), "{}", error("unclosed"));
+        assert!(error("syntax").starts_with("theme.json is not valid JSON at line 1, column 3"), "{}", error("syntax"));
+        assert_eq!(error("nameless"), "theme.json has no name");
+        assert!(error("typed").starts_with("theme.json has a wrong value"), "{}", error("typed"));
+        assert_eq!(error("colours"), "a, b are not colours");
+        assert!(error("based").starts_with("base must be"), "{}", error("based"));
+        assert_eq!(error("grey"), "saturation must be from 0 to 1");
+        assert_eq!(error("dim"), "background dim must be from 0 to 1");
+        assert_eq!(error("utf16"), "theme.json is not saved as UTF-8 text");
+        assert!(error("web").contains("CSS theme"));
+        assert!(error("loose.theme.css").contains("CSS theme"));
+        assert!(error("zipped.zip").contains("unzip"));
+        // A broken theme is shown under its folder's name.
+        assert_eq!(themes.iter().find(|theme| theme.id == "unclosed").unwrap().name, "unclosed");
+        for absent in ["empty", "notes.txt"] {
+            assert!(themes.iter().all(|theme| theme.id != absent), "{absent}");
+        }
+        assert_eq!(themes.iter().find(|theme| theme.id == "colours").unwrap().colors["c"], 0xffff_ffff);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_look_recolours_gradient_panels_only_when_the_theme_colours_them() {
+        let theme = |colors: &[(&str, u32)], saturation: Option<f32>, panels: Option<u32>| ThemeEntry {
+            id: "t".into(),
+            name: "T".into(),
+            colors: Arc::new(colors.iter().map(|&(token, colour)| (token.to_owned(), colour)).collect()),
+            saturation,
+            panels,
+            ..ThemeEntry::default()
+        };
+        assert_eq!(Look::of(None).recolour, None);
+        assert_eq!(Look::of(None).saturation, 1.0);
+        assert_eq!(Look::of(Some(&theme(&[("text-default", 0xffff_ffff)], None, None))).recolour, None);
+        let surfaces = Look::of(Some(&theme(&[("background-base-low", 0x0055_00ff)], None, None)));
+        assert_eq!(surfaces.recolour, Some(backdrop::Recolour { panels: None, surfaces: true, saturation: 1.0 }));
+        let grey = Look::of(Some(&theme(&[], Some(0.0), None)));
+        assert_eq!(grey.recolour, Some(backdrop::Recolour { panels: None, surfaces: false, saturation: 0.0 }));
+        let panels = Look::of(Some(&theme(&[], None, Some(0xff00_00ff)))).recolour.unwrap();
+        assert_eq!(panels.panels, Some([0.0, 1.0, 0.5]));
+        assert_eq!(surfaces.surfaces(), 1.0);
     }
 }
