@@ -14,6 +14,7 @@ mod expressions;
 mod fonts;
 mod events;
 mod gate;
+mod header;
 mod media;
 mod menus;
 mod metrics;

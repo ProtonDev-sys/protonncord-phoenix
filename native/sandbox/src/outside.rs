@@ -1140,6 +1140,18 @@ impl Inner {
                     )
                 }));
             }
+            host::HEADER_SET_DECORATOR => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::HEADER, |table: &HeaderApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    // A decorator is called as a renderer is: one signature.
+                    (table.set_decorator)(table.context, set.then_some(remote_render as HeaderFn), user)
+                }));
+            }
+            host::HEADER_REFRESH => {
+                reply.i32(self.with(protocol::HEADER, |table: &HeaderApiV1| unsafe { (table.refresh)(table.context) }));
+            }
             host::BLOCKED_MESSAGES_CONFIGURE => {
                 let flags = call.u32()?;
                 let count = call.count(8)?;

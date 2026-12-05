@@ -31,6 +31,7 @@ use protoncord_phoenix_api::{
     MENUS_INTERFACE_NAME, MENUS_INTERFACE_VERSION,
     EVENTS_INTERFACE_NAME, EVENTS_INTERFACE_VERSION,
     COMMANDS_INTERFACE_NAME, COMMANDS_INTERFACE_VERSION,
+    HEADER_INTERFACE_NAME, HEADER_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -59,6 +60,7 @@ pub(crate) enum LiveInterface {
     Menus,
     Events,
     Commands,
+    Header,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,6 +208,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: Some((LiveInterface::Events, EVENTS_INTERFACE_VERSION)),
     },
     InterfaceSpec {
+        name: HEADER_INTERFACE_NAME,
+        capability: "header",
+        live: Some((LiveInterface::Header, HEADER_INTERFACE_VERSION)),
+    },
+    InterfaceSpec {
         name: "protoncord.users",
         capability: "users",
         live: None,
@@ -337,6 +344,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Render => startup::site_status(SiteKind::Render),
         LiveInterface::Events => crate::tweaks::status(crate::events::TWEAK.title),
         LiveInterface::Commands => crate::commands::available_here(),
+        LiveInterface::Header => crate::tweaks::status(crate::header::TWEAK.title),
     }
 }
 

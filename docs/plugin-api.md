@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands` and `expressions`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header` and `expressions`.
 
 ## Host APIs
 
@@ -390,6 +390,33 @@ Keys the host does not know are ignored. Renderers from several plugins run in t
 Chat never waits for a renderer. It is asked on the host's own threads once for each revision of a message (its text, flags, attachments and embeds), and the message is drawn as it is until the answer arrives, then drawn again. Answers are kept, so a renderer is not asked again when the user scrolls back. `refresh()` asks again about every message on screen: call it when the plugin's options change, or whatever its answers depend on, such as a menu item that marks a message. A plugin that keeps a renderer waiting more than three seconds is ended. Conversations Secure Messaging protects are drawn by it and not given to renderers. The renderer ends when the plugin unloads, and chat is drawn as it was. Needs `messages: read` and `messages: display`; `refresh` needs `messages: display`.
 
 In Rust: `host.render()?.set(|shown| ...)` with `Shown { channel, message, guild, json }`, returning `Option<String>`, and `host.render()?.refresh()`. The `render` module of `protonncord-plugin-kit` reads the JSON into a `Message` and writes answers with `Change` (`Change::hide()`, `Change::hide_media()`, `Change::accessory(..)`, `Change::content(..)`); `change_content(json, |message| ...)` covers a renderer that only changes the text.
+
+### `protoncord.header` v1 (`header`, since 1.9)
+
+Changes the author line above a group of messages in chat: the name, its colour, short tags after it, and the time. Nothing is sent or saved; only this window draws them differently.
+
+`set_decorator(decorator, user)` sets, or with `NULL` removes, the plugin's decorator. It is called with each message whose author line chat is about to draw: the channel, the message's ID, the server (0 outside one) and a JSON object describing it. The object holds what a renderer is told (see `protoncord.render`), with `guild_id` filled in, and:
+
+```json
+{"name": "Some One", "time": "Today at 12:00", "color": "#e91e63",
+ "pinned": false, "nonce": "1300000000000000000", "webhook_id": null,
+ "utc_offset": 60}
+```
+
+`name` and `time` are what the line shows, as decorators before this one left them. `color` is the name's colour, the first of them for a gradient, or `null` when it has none (outside servers it never has). `nonce` is the number the sender's client gave the message, when Phoenix kept it, which is seldom; otherwise `null`. `utc_offset` is the local time zone's offset from UTC, in minutes, at the message's time.
+
+It returns `PC_HEADER_PASS`, or `PC_HEADER_CHANGE` having written a JSON object, at most `PC_MAX_HEADER_OUTPUT` (16 KiB), with any of:
+
+- `name`: text to show in place of the name (one line, at most 128 bytes);
+- `color`: `"#rrggbb"` for the name;
+- `tags`: short texts shown after the name, before the time (at most 4, each at most 32 bytes);
+- `time`: text to show in place of the time (one line, at most 128 bytes).
+
+Decorators from several plugins run in the order they were set, each given the name and time the one before it left; a later colour wins, and tags are drawn in order. A name a decorator changes is drawn in the theme's `text-strong` colour when no decorator gives it one, so it loses the author's display name colours or effect.
+
+Chat never waits for a decorator. It is asked on the host's own threads once for each revision of a message (what a renderer's answer depends on, and the name, time, colour and pin), and the line is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every line on screen: call it when the plugin's options change. A plugin that keeps a decorator waiting more than three seconds is ended. Only the first message of a group has an author line, so only it is asked about; the compact message layout is not decorated yet. The decorator ends when the plugin unloads. Needs `messages: read` and `messages: display`; `refresh` needs `messages: display`.
+
+In Rust: `host.header()?.set(|line| ...)` with `Headed { channel, message, guild, json }`, returning `Option<String>`, and `host.header()?.refresh()`. The `header` module of `protonncord-plugin-kit` reads the JSON into a `Headed` and writes answers with `Decoration`; `Moment` breaks a time into its parts, and `assignments` and `assigned` read `who=value` settings.
 
 ### `protoncord.theme` v1 (`theme`, since 1.9)
 

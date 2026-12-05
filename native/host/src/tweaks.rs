@@ -40,6 +40,7 @@ const TWEAKS: &[&Tweak] = &[
 
     &crate::expressions::EMOJI_AUTOCOMPLETE_TWEAK,
     &crate::spotify_sync::TWEAK,
+    &crate::header::TWEAK,
 ];
 
 /// What became of each tweak at startup.

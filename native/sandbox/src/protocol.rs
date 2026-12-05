@@ -145,6 +145,8 @@ pub mod host {
     pub const COMMANDS_SET: u16 = 350;
 
     pub const EXPRESSIONS_SET_RULES: u16 = 410;
+    pub const HEADER_SET_DECORATOR: u16 = 380;
+    pub const HEADER_REFRESH: u16 = 381;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
@@ -171,8 +173,7 @@ pub const INTERFACES: [&str; 24] = [
     protoncord_phoenix_api::THEME_INTERFACE_NAME,
     protoncord_phoenix_api::CLIENT_INTERFACE_NAME,
     protoncord_phoenix_api::COMMANDS_INTERFACE_NAME,
-    // 22 is another interface's place in ABI 1.9.
-    "protoncord.reserved-22",
+    protoncord_phoenix_api::HEADER_INTERFACE_NAME,
     protoncord_phoenix_api::EXPRESSIONS_INTERFACE_NAME,
 ];
 
@@ -198,4 +199,5 @@ pub const MENUS: usize = 18;
 pub const THEME: usize = 19;
 pub const CLIENT: usize = 20;
 pub const COMMANDS: usize = 21;
+pub const HEADER: usize = 22;
 pub const EXPRESSIONS: usize = 23;

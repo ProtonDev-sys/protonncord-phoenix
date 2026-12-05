@@ -114,7 +114,24 @@ Observed with a drop probe, since removed, which dropped a test PNG on the @Prot
 - `Message` fields read for the renderer's JSON (offsets in the `Message`, which is `ArcInner` + 0x10): attachments `Vec` length `+0xa0`, embeds `Vec` length `+0xb8`, author `Arc<User>` `+0x1c0`, content `Arc<str>` `+0x1c8`, ID `+0x1d8`, channel `+0x1e0`, flags (`u32`) `+0x200`, type (`u8`) `+0x29d`. The server is not found yet, so `guild_id` is always null.
 - `User` (from its serializer, the largest function loading the run `"Useridusernamediscriminator"`, RVA `0x7f4fab0` in 0.1.0.2208), offsets in the `ArcInner<User>`: username `Arc<str>` `+0x40`, ID `+0x50`, `global_name` `Option<Arc<str>>` `+0x58`; `bot` comes from `blocked_messages.rs`. The serializer in 0.1.0.2498 (RVA `0xc98c8f0`) reads the same offsets.
 - Small lines under a message are drawn by appending them to the text as Discord subtext (`-# line`).
-- Leads for tags and colours on the author line, not used yet: the row renderer calls a function loading `"message-edited-"`, which calls the header builder (loads `"message-header-"`, `"name-{}"`, `"role-dot-"`, `"message-avatar-trigger-"`). The name element is built by a function the compact header calls too, given `(out, ElementId, name: Arc<str>)` the name read at `+0x1c8` of the header builder's fifth argument; the element is then pushed into the header's container as a child. The timestamp builder loads `"message-time-"`.
+
+## Author lines (implemented: native/host/src/header.rs)
+
+- The row renderer calls the message content function (the largest function loading `"message-edited-"`), which builds the message header. The cozy author line (name, role dot, time) is built by a closure the header hands on: `fn(out, env)`, opening with the one-shot gate `mov rax,[rdx]; cmp byte [rax],1` (the gate byte is 0 for messages without an author line, the rest of a group). It runs while the row is drawn, on the UI thread.
+- Anchor: among the functions loading the `"\x05name-"` element ID prefix (followed in the binary by `"role-dot-"`) and their callers, the one with that gate. 0.1.0.2208: RVA `0x423b74e`, which loads the prefix itself; 0.1.0.2498: RVA `0x77dcc4e`, which calls the name builder (RVA `0x7896393`) that loads it.
+- `env` holds a pointer to the header props. The props layout differs between builds, so it is read from the closure: the prologue's `mov reg,[rdx+S]` gives the props' slot; the name is the `lea rcx,[props+N]` given to the `Arc<str>` clone (`mov rax,[rcx]; lock inc qword [rax]; jle; mov rdx,[rcx+8]; ret`); the time is the `lea rdx,[props+T]` given to a `String` clone (reads `[rdx+0x10]`, allocates with alignment 1); the name colours are the `lea rdx,[reg+C]` given to an `Option<Vec<Hsla>>` clone, in the closure or a function it calls (a clone allocating 16-byte items aligned to 4, behind `cmp qword [..],-1`). The message ID is `+0x1f8` in both builds.
+
+  | | env slot | name `Arc<str>` | time `String` | colours `Option<Vec<Hsla>>` |
+  |---|---|---|---|---|
+  | 0.1.0.2208 | `+0x8` | `+0x1c8` | `+0x18` | `+0x80` |
+  | 0.1.0.2498 | `+0x10` | `+0x1e0` | `+0x30` | `+0x98` |
+
+- `String` is `{cap, ptr, len}`; colours are `{cap, ptr, len}` with a capacity of `-1` for none; `Hsla` is four `f32`s (h, s, l, a, each 0 to 1); several colours draw a gradient (`"role-gradient-"`).
+- The closure only clones these fields, so the host puts its own values in for the call and Phoenix's back after it. A name is an `Arc<str>` made once per text with a strong count no clone can take to zero, since Phoenix keeps clones of it.
+- With no colours the name is not drawn from the props: a callback in `env` draws it from the user (with the display name font and effects). A changed name is therefore always given a colour.
+- The row being drawn is known from `projection.rs`'s row hook (the row's `Arc<Message>` at `+0x7c0`), so the props' message ID is checked against it before the message is read. `Message` fields read for the JSON besides the renderer's: `guild_id` `Option<u64>` at `+0x0` (tag, value at `+0x8`), `webhook_id` `Option<u64>` at `+0x10`, `nonce` at `+0x168` (`-1` for none; seen once as the tag `0x8000000000000003` followed by a `String` of digits, on a message loaded minutes after it was sent, and absent from messages received live in other runs), `pinned` (`bool`) at `+0x29a`. These are the same in 0.1.0.2208 and 0.1.0.2498 (from the `Message` serializer, which loads the run `"Messageidchannel_idguild_idauthormember"`).
+- The compact layout's header is built inside the header builder (RVA `0x4c492b0` in 0.1.0.2208) and inlined into the content function in 0.1.0.2498; it is not decorated yet.
+- Server roles: leads, not used yet. The `Role` serializer loads the run `"Rolecolorhoistpositionpermissionsmentionableunicode_emojiflagscolorstags"` (RVA `0xfcdc920` in 0.1.0.2208, `0x9b24140` in 0.1.0.2498); a member's roles come with `"rolemoderatorblockedignoredboostingglobal_namehoisted_role_position"` (RVA `0x484c320` in 0.1.0.2208). Nothing ties a message's author to its member and roles yet.
 
 ## Window frames (implemented: native/host/src/backdrop.rs)
 

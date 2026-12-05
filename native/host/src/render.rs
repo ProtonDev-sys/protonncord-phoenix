@@ -60,11 +60,11 @@ const OFF_ATTACHMENTS_LEN: usize = 0x90 + 0x10;
 const OFF_EMBEDS_LEN: usize = 0xa8 + 0x10;
 const OFF_AUTHOR: usize = 0x1c0;
 const OFF_CONTENT: usize = projection::OFF_CONTENT;
-const OFF_MESSAGE_ID: usize = 0x1d8;
+pub(crate) const OFF_MESSAGE_ID: usize = 0x1d8;
 const OFF_CHANNEL_ID: usize = 0x1e0;
 const OFF_FLAGS: usize = projection::OFF_FLAGS;
 const OFF_KIND: usize = 0x29d;
-const OFF_ROW_MESSAGE: usize = 0x7c0;
+pub(crate) const OFF_ROW_MESSAGE: usize = 0x7c0;
 const OFF_USER_ID: usize = 0x50;
 const OFF_USER_NAME: usize = 0x40;
 const OFF_USER_GLOBAL_NAME: usize = 0x58;
@@ -149,15 +149,15 @@ pub(crate) fn hiding() -> bool {
 
 /// A message as read from Phoenix's memory, owned.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Snapshot {
-    id: u64,
-    channel: u64,
-    guild: u64,
+pub(crate) struct Snapshot {
+    pub(crate) id: u64,
+    pub(crate) channel: u64,
+    pub(crate) guild: u64,
     author: u64,
     username: String,
     global_name: Option<String>,
     bot: bool,
-    content: String,
+    pub(crate) content: String,
     kind: u8,
     flags: u32,
     attachments: usize,
@@ -165,9 +165,27 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn for_tests(id: u64, channel: u64, content: &str) -> Self {
+        Self {
+            id,
+            channel,
+            guild: 0,
+            author: 3,
+            username: "someone".into(),
+            global_name: None,
+            bot: false,
+            content: content.into(),
+            kind: 0,
+            flags: 0,
+            attachments: 0,
+            embeds: 0,
+        }
+    }
+
     /// The JSON a renderer is given, with `content` as the renderers
     /// before it left the text.
-    fn describe(&self, content: &str) -> String {
+    pub(crate) fn describe(&self, content: &str) -> String {
         serde_json::json!({
             "id": self.id.to_string(),
             "channel_id": self.channel.to_string(),
@@ -423,7 +441,7 @@ unsafe fn arc_str<'a>(at: *const u8, limit: usize) -> Option<&'a [u8]> {
 ///
 /// # Safety
 /// `msg` must point at a live Phoenix `Message`.
-unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
+pub(crate) unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
     let id = unsafe { msg.add(OFF_MESSAGE_ID).cast::<u64>().read() };
     let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
     let author = unsafe { msg.add(OFF_AUTHOR).cast::<usize>().read() };
@@ -450,7 +468,7 @@ unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
 
 /// # Safety
 /// As [`identify`].
-unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
+pub(crate) unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
     let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
     let user = unsafe { msg.add(OFF_AUTHOR).cast::<*const u8>().read() };
     let text = |bytes: Option<&[u8]>| bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
