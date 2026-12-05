@@ -480,7 +480,7 @@ unsafe fn ignore_call(dispatch: &Dispatch) {
 }
 
 /// Whether `len` bytes from `address` are committed memory Phoenix can write.
-fn writable(address: *mut u8, len: usize) -> bool {
+pub(crate) fn writable(address: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery,
     };

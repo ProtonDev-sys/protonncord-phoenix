@@ -6,7 +6,13 @@
 //! function, `fn(&Request, cx)`, that logs `notification sound: playing`
 //! and hands the request's volume, an `f32` the function reads with
 //! `movss xmm6, [rdi + offset]` after `mov rdi, rcx`, to the sound player.
-//! The tweak hooks it and scales that volume before Phoenix reads it.
+//! It takes those two arguments only and returns nothing; on 2208 and 2498
+//! one caller builds the request on its stack for the call, and the other
+//! passes on one it was given, so the request may outlive the call. The
+//! tweak's detour scales that volume, calls the function, and puts the
+//! volume back as it was, so a request played again is scaled from its own
+//! volume each time and none is left changed. It changes nothing in memory
+//! Phoenix cannot write.
 //!
 //! The preview in Settings > Notifications is another function, which logs
 //! `preview` and plays at a constant volume:
@@ -17,6 +23,7 @@
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
 use protoncord_hook::{Image, Pattern};
+use std::ffi::c_void;
 use std::sync::{
     Mutex, PoisonError,
     atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -144,36 +151,34 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     OFFSET.store(volume_offset(image, sites[0])?, Ordering::Release);
-    // SAFETY: the caller guarantees no thread runs the functions; each stub
+    // SAFETY: the caller guarantees no thread runs the functions. `play`
+    // takes and passes on the function's two arguments; the preview's stub
     // keeps every register and stack argument for the original.
     unsafe {
-        PLAY_ORIGINAL.store(protoncord_hook::hook(image, sites[0], play_stub as *const () as usize)?, Ordering::Release);
+        PLAY_ORIGINAL.store(protoncord_hook::hook(image, sites[0], play as *const () as usize)?, Ordering::Release);
         PREVIEW_ORIGINAL.store(protoncord_hook::hook(image, sites[1], preview_stub as *const () as usize)?, Ordering::Release);
     }
     *PREVIEW_SITE.lock().unwrap_or_else(PoisonError::into_inner) = Some(sites[2]);
     Ok(())
 }
 
-/// Hands the request to [`scale`], then runs the notification sound
-/// function with every register and stack argument as it was given.
-#[unsafe(naked)]
-unsafe extern "C" fn play_stub() {
-    std::arch::naked_asm!(
-        "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "sub rsp, 0x28",
-        "call {scale}",
-        "add rsp, 0x28",
-        "pop r9",
-        "pop r8",
-        "pop rdx",
-        "pop rcx",
-        "jmp qword ptr [rip + {original}]",
-        scale = sym scale,
-        original = sym PLAY_ORIGINAL,
-    )
+/// The notification sound function: `fn(&Request, cx)`. It may unwind.
+type PlayFn = unsafe extern "C-unwind" fn(*mut u8, *mut c_void);
+
+/// Plays the request at the scaled volume, then puts its volume back.
+unsafe extern "C-unwind" fn play(request: *mut u8, cx: *mut c_void) {
+    let scaled = std::panic::catch_unwind(|| scale(request)).ok().flatten();
+    // SAFETY: the original function, installed before Phoenix ran, called
+    // with the arguments Phoenix gave.
+    unsafe {
+        let original: PlayFn = std::mem::transmute(PLAY_ORIGINAL.load(Ordering::Acquire));
+        original(request, cx);
+    }
+    if let Some(scaled) = scaled {
+        // SAFETY: the request was borrowed for the call and is still the
+        // caller's; the volume was checked writable before.
+        unsafe { scaled.undo() };
+    }
 }
 
 /// Tells [`previewed`], then runs the preview as it was called.
@@ -197,24 +202,62 @@ unsafe extern "C" fn preview_stub() {
     )
 }
 
+/// A volume [`scale_volume`] changed, to put back after the sound.
+struct Scaled {
+    at: *mut f32,
+    original: f32,
+    scaled: f32,
+}
+
+impl Scaled {
+    /// Puts the original volume back, unless something else changed it
+    /// since.
+    ///
+    /// # Safety
+    /// `at` must still be the volume [`scale_volume`] changed.
+    unsafe fn undo(&self) {
+        // SAFETY: as the caller guarantees; it was writable when scaled.
+        unsafe {
+            if self.at.read_unaligned().to_bits() == self.scaled.to_bits() {
+                self.at.write_unaligned(self.original);
+            }
+        }
+    }
+}
+
+/// Scales the volume at `at` to `percent` of itself, when it is memory
+/// Phoenix can write.
+///
+/// # Safety
+/// `at` must be readable for four bytes if it is committed memory.
+unsafe fn scale_volume(at: *mut f32, percent: u32) -> Option<Scaled> {
+    if at.is_null() || !crate::events::writable(at.cast(), size_of::<f32>()) {
+        return None;
+    }
+    // SAFETY: committed, writable memory the caller vouches for.
+    unsafe {
+        let original = at.read_unaligned();
+        let scaled = original * percent as f32 / 100.0;
+        at.write_unaligned(scaled);
+        Some(Scaled { at, original, scaled })
+    }
+}
+
 /// Scales the volume of the request Phoenix is about to play.
-unsafe extern "C" fn scale(request: *mut u8) {
+fn scale(request: *mut u8) -> Option<Scaled> {
     if !ON.load(Ordering::Acquire) || request.is_null() {
-        return;
+        return None;
     }
     let percent = PERCENT.load(Ordering::Relaxed);
     let offset = OFFSET.load(Ordering::Acquire);
     // SAFETY: the request Phoenix passes the function, whose volume is the
-    // `f32` it reads at `offset`; it plays from it once this returns.
-    let volume = unsafe {
-        let volume = request.add(offset).cast::<f32>();
-        let scaled = volume.read_unaligned() * percent as f32 / 100.0;
-        volume.write_unaligned(scaled);
-        scaled
+    // `f32` it reads at `offset`.
+    let Some(scaled) = (unsafe { scale_volume(request.add(offset).cast::<f32>(), percent) }) else {
+        crate::log("client", "WARN", "a notification sound's volume cannot be changed; it plays as it is");
+        return None;
     };
-    let _ = std::panic::catch_unwind(|| {
-        crate::log("client", "INFO", &format!("a notification sound plays at {percent}% (volume {volume:.2})"));
-    });
+    crate::log("client", "INFO", &format!("a notification sound plays at {percent}% (volume {:.2})", scaled.scaled));
+    Some(scaled)
 }
 
 unsafe extern "C" fn previewed() {
@@ -268,6 +311,36 @@ mod tests {
         for bad in ["101", "-1", "50%", "", "half", "4.5"] {
             assert!(!accepts(bad), "{bad}");
         }
+    }
+
+    /// Kept in read-only data.
+    static READ_ONLY: f32 = 0.8;
+
+    #[test]
+    fn a_request_played_again_is_scaled_from_its_own_volume() {
+        let mut volume = Box::new(0.8f32);
+        let at: *mut f32 = &mut *volume;
+        for _ in 0..3 {
+            // SAFETY: a live, writable `f32`.
+            let scaled = unsafe { scale_volume(at, 50) }.expect("heap memory is writable");
+            assert_eq!(unsafe { at.read() }, 0.4);
+            unsafe { scaled.undo() };
+            assert_eq!(unsafe { at.read() }, 0.8);
+        }
+        // A volume Phoenix changed during the sound is left as it is.
+        let scaled = unsafe { scale_volume(at, 50) }.unwrap();
+        unsafe { at.write(0.3) };
+        unsafe { scaled.undo() };
+        assert_eq!(*volume, 0.3);
+    }
+
+    #[test]
+    fn read_only_memory_is_left() {
+        let at = (&raw const READ_ONLY).cast_mut();
+        // SAFETY: readable; it is not written, as it cannot be.
+        assert!(unsafe { scale_volume(at, 50) }.is_none());
+        assert!(unsafe { scale_volume(std::ptr::null_mut(), 50) }.is_none());
+        assert_eq!(READ_ONLY, 0.8);
     }
 
     #[test]
