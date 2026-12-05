@@ -4112,6 +4112,8 @@ fn pick_a_gif(phoenix: &Phoenix, captures: &Path) -> Result {
     let lines = screen::read_text(&capture)?;
     let heading = lines.iter().find(|line| line.text.contains("Trending")).ok_or("Trending GIFs did not open")?;
     // The first GIF is under the heading, on the left; its star is on the right.
+    screen::hover(window, heading.x + 20, heading.bottom + 110);
+    thread::sleep(Duration::from_millis(500));
     screen::click(window, heading.x + 20, heading.bottom + 110);
     phoenix.wait_for_log("a picked GIF's link goes into the message box", 1, Duration::from_secs(10))?;
     thread::sleep(Duration::from_secs(2));
@@ -4152,7 +4154,13 @@ fn pick_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
     let lines = screen::read_text(&capture)?;
     let search = lines.iter().find(|line| line.text.contains("perfect sticker")).ok_or("the sticker picker did not open")?;
     // The first sticker, under the search box and the first row's heading.
-    screen::click(window, search.x + 75, search.y + 120);
+    let (x, y_sticker) = (search.x + 75, search.y + 120);
+    println!("picking the sticker at {x},{y_sticker}, under {:?} at {},{}", search.text, search.x, search.y);
+    screen::hover(window, x, y_sticker);
+    thread::sleep(Duration::from_millis(500));
+    screen::click(window, x, y_sticker);
+    thread::sleep(Duration::from_secs(2));
+    screen::capture(window)?.save(&captures.join("sticker-clicked.bmp"));
     phoenix.wait_for_log("a picked sticker's link goes into the message box", 1, Duration::from_secs(10))?;
     phoenix.wait_for_log("characters into the message box", 1, Duration::from_secs(10))?;
     thread::sleep(Duration::from_secs(2));

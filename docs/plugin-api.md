@@ -541,15 +541,17 @@ In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)
 
 How Phoenix offers emojis, stickers and GIFs, changed by rules. The host applies them in Phoenix's own code, so nothing waits on the plugin while the user types or picks.
 
-`set_rules(json)` replaces the plugin's rules with a JSON object, at most `PC_MAX_EXPRESSION_RULES` (64 KiB). Empty text removes them, and so does unloading. Version 1 knows one place:
+`set_rules(json)` replaces the plugin's rules with a JSON object, at most `PC_MAX_EXPRESSION_RULES` (64 KiB). Empty text removes them, and so does unloading. Version 1 knows these keys:
 
 | Key | Value | What it does |
 |---|---|---|
 | `emoji_autocomplete` | `{"servers": "none"}` | Typing `:name` in the message box offers only standard emojis. The list is as long as before. `"all"` is Phoenix's own way. |
+| `gif_picker` | `{"pick": "insert"}` | Picking a GIF puts its link in the message box at the cursor, and nothing is sent. Phoenix puts it in itself. `"send"` is Phoenix's own way. |
+| `sticker_picker` | `{"pick": "insert"}` | Picking a sticker, in the picker or from the suggestions while typing, closes the picker, sends nothing and types the sticker's link (`https://media.discordapp.net/stickers/<id>.<png, gif or json>`) into the message box a moment later. The pick is the user's click: the plugin needs neither `messages: rewrite` nor a click of its own, as `insert_text` does. `"send"` is Phoenix's own way. |
 
-When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for text that is not such an object, such as an unknown key; `PC_UNSUPPORTED` when this Phoenix build has no place for a rule (**ProtonnCord → Developer** says why, and `protoncord.features` reports the site `expressions.emoji_autocomplete`). Needs `discord: interface`.
+When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for text that is not such an object, such as an unknown key; `PC_UNSUPPORTED` when this Phoenix build has no place for a rule (**ProtonnCord → Developer** says why, and `protoncord.features` reports the sites `expressions.emoji_autocomplete`, `expressions.gif_pick` and `expressions.sticker_pick`). Needs `discord: interface`.
 
-In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "none"}}"#)?` and `.clear()?`.
+In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "none"}, "gif_picker": {"pick": "insert"}}"#)?` and `.clear()?`.
 
 `react(channel, message, emoji, flags)` adds a reaction to a message as the user, or takes the user's reaction off with `PC_REACT_REMOVE`. Phoenix does it with its own reaction action, the one its hover bar and picker use, so the reaction shows at once and Phoenix sends it. The emoji is a standard emoji as text (`💀`), or a server emoji as `name:id`, `a:name:id` for an animated one, or its markdown `<:name:id>`. The call returns when Phoenix has been asked; Phoenix reacts on its own thread a moment later and logs it.
 
