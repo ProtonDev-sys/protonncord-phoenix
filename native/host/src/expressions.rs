@@ -588,7 +588,11 @@ mod tests {
     }
 
     /// Finds the sites in the installed Phoenix and in every kept build.
+    /// `sites::tests::locates_every_target_build` already finds them in the
+    /// newest; this also reads the installed one, which takes memory and
+    /// time the timing tests run beside it do not have.
     #[test]
+    #[ignore = "reads two whole Phoenix builds; run with --ignored"]
     fn finds_the_emoji_search_in_every_build() {
         let mut paths: Vec<std::path::PathBuf> =
             protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
