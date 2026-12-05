@@ -74,6 +74,18 @@ Links open without Discord asking whether you want to leave it. Your list of tru
 
 Discord's taskbar button shows no unread badge. Switched off, the badge comes back the next time your unread count changes.
 
+## Unindent
+
+Code blocks lose the indentation all their lines share, so code pasted from deep inside a file starts at the left edge. It works on the code blocks you send and edit, and on the ones chat shows you; each has a switch. Tabs count as four spaces.
+
+## NormalizeMessageLinks
+
+Links into Discord Canary and PTB (`canary.discord.com`, `ptb.discord.com`) become plain `discord.com` links, so they open in whichever Discord the reader uses. It works on the links you send and the links chat shows you; each has a switch.
+
+## BlockKeywords
+
+Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Patterns** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

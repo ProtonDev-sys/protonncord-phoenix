@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["native/launcher", "native/installer", "native/hook", "native/host", "native/plugin-api", "native/sandbox", "native/sandbox/fixtures/escape", "native/secure-messaging-pcem", "native/plugins/*", "xtask", "xtask/fixtures/diagnostics", "xtask/fixtures/messaging-check", "xtask/fixtures/menu-check", "xtask/fixtures/requests-check"]
+members = ["native/launcher", "native/installer", "native/hook", "native/host", "native/plugin-api", "native/sandbox", "native/sandbox/fixtures/escape", "native/secure-messaging-pcem", "native/plugins/*", "xtask", "xtask/fixtures/diagnostics", "xtask/fixtures/messaging-check", "xtask/fixtures/menu-check", "xtask/fixtures/requests-check", "xtask/fixtures/render-check"]
 
 [workspace.package]
 version = "0.3.0"

@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.block-keywords",
+  "name": "BlockKeywords",
+  "version": "0.1.0",
+  "library": "protonncord_block_keywords_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read", "display", "hide"], "desktop": ["dialogs"] },
+  "description": "Hides messages holding words you block.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "BlockKeywords",
+    "description": "Hides messages holding words you block.",
+    "items": [
+      {"kind": "section", "title": "Blocking"},
+      {"kind": "switch", "id": "regex", "title": "Patterns", "subtitle": "Each entry is a regular expression", "checked": false},
+      {"kind": "switch", "id": "case", "title": "Match case", "subtitle": "Upper and lower case count as different", "checked": false}
+    ]
+  }
+}

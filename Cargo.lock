@@ -802,6 +802,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protoncord-render-check"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protoncord-requests-check"
 version = "0.3.0"
 dependencies = [
@@ -830,6 +838,15 @@ name = "protonncord-always-trust-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-block-keywords-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
 ]
 
 [[package]]
@@ -871,6 +888,15 @@ name = "protonncord-no-track-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-normalize-message-links-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
 ]
 
 [[package]]
@@ -1001,6 +1027,14 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "protonncord-unindent-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

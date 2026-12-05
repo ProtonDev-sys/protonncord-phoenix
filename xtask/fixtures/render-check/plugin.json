@@ -1,0 +1,13 @@
+{
+  "id": "protoncord.render-check",
+  "name": "Render check",
+  "version": "0.1.0",
+  "library": "protoncord_render_check.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render"],
+  "permissions": { "messages": ["read", "display", "hide"] },
+  "description": "Test only: draws \"render check\" lines changed, with a line under them, and hides \"hide check\" lines.",
+  "authors": ["ProtonnCord"]
+}
