@@ -178,7 +178,7 @@ fn apply_with(shapes: Shapes, words: &mut [u32], stride: u32, dpi: f32) {
     }
 }
 
-//// Whether a 112-byte record is a shadow. Path fills and text (a
+/// Whether a 112-byte record is a shadow. Path fills and text (a
 /// monochrome sprite: order, padding, bounds, content mask, colour, then
 /// its atlas tile's texture index, kind, tile ID and padding, all whole
 /// numbers, at +56) share the size. A shadow's first word is its draw
@@ -194,7 +194,7 @@ fn is_shadow(record: &[u32]) -> bool {
         && colour[3] != 0
 }
 
-// Rounds the four corners at `radii` of the shape whose bounds (x, y,
+/// Rounds the four corners at `radii` of the shape whose bounds (x, y,
 /// width, height) are at `bounds`, as `radius` says.
 fn round(record: &mut [u32], bounds: usize, radii: usize, radius: Radius, pixels: f32) {
     let (width, height) = (f32::from_bits(record[bounds + 2]), f32::from_bits(record[bounds + 3]));
