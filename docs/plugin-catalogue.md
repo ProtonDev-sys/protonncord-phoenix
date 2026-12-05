@@ -54,13 +54,13 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned |
 | NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | planned |
 | ScheduledMessages | Max scheduled messages per channel that can fire in the same minute | planned |
-| MessageTags | Saved snippets | planned |
-| CustomCommands | Your own slash commands that send saved text | planned |
+| MessageTags | Saved snippets | done |
+| CustomCommands | Your own slash commands that send saved text | done |
 | MoreCommands | Adds various fun and useful commands | done |
 | BetterCommands | Fills in optional arguments too | planned |
-| SpotifyShareCommands | `/track`, `/album`, `/artist` | planned |
-| FriendInvites | Create and manage friend invite links via slash commands (/create friend invite, /view friend invites, /revoke friend invites) | planned |
-| AtSomeone | Mention someone randomly | planned |
+| SpotifyShareCommands | `/track`, `/album`, `/artist` | planned: needs what Spotify is playing, which no interface gives plugins yet |
+| FriendInvites | Create and manage friend invite links via slash commands (/create friend invite, /view friend invites, /revoke friend invites) | planned: needs a way for plugins to ask Discord for friend invites, which no interface gives yet |
+| AtSomeone | Mention someone randomly | planned: needs the members of the conversation; where Phoenix keeps them is not found yet |
 | UniversalMention | Mention users from any server | planned |
 | FullUserInChatbox | Makes the user mention in the chatbox have more functionalities, like left/right clicking | planned |
 | FakeNitro | Emojis and stickers as links, and stream quality | planned |
@@ -438,7 +438,7 @@ Small, but people install them:
 | Equissant | Click the Equicord logo enough and something happens | planned |
 | SecretRingTone | Always play Discord's secret ringtone | planned |
 | HopOn | Replies "hop on" when someone mentions a game | planned |
-| Petpet | Adds a /petpet slash command to create headpet gifs from any image | planned |
+| Petpet | Adds a /petpet slash command to create headpet gifs from any image | left out: a command can only send text, and this needs to fetch an image, draw a GIF and upload it |
 | TalkInReverse | Reverses the message content before sending it | done |
 | Remix | Edit images before you send them | planned |
 | LoadingQuotes | Your own quotes on the loading screen | planned |

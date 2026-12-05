@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.custom-commands",
+  "name": "CustomCommands",
+  "version": "0.1.0",
+  "library": "protonncord_custom_commands_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["commands", "settings", "storage", "desktop", "tasks"],
+  "permissions": { "discord": ["interface"], "messages": ["send"], "desktop": ["edit"] },
+  "description": "Your own slash commands that send saved text.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "CustomCommands",
+    "description": "Your own slash commands that send saved text.",
+    "items": [
+      {"kind": "section", "title": "Commands"},
+      {"kind": "button", "id": "edit", "title": "commands.json", "label": "Edit commands"}
+    ]
+  }
+}

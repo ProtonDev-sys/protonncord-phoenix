@@ -302,6 +302,27 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(90),
     action: Some(switch_off_disable_call_idle),
 }, Check {
+    folder: "custom-commands",
+    lines: &[
+        "[protonncord.custom-commands] active",
+        "protonncord.custom-commands added /customcheck",
+        "protonncord.custom-commands ran /customcheck: sending its text",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_custom_command),
+}, Check {
+    folder: "message-tags",
+    lines: &[
+        "[protonncord.message-tags] active",
+        "protonncord.message-tags ran /tags-create: a notice",
+        "protonncord.message-tags added /tags-create, /tags-list, /tags-preview, /tags-delete, /tagcheck",
+        "protonncord.message-tags ran /tagcheck: sending its text",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(create_and_send_a_tag),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -723,6 +744,90 @@ fn send_a_search(phoenix: &Phoenix, captures: &Path) -> Result {
 fn switch_off_disable_call_idle(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("an idle DM call now stays", 1, STARTUP)?;
     switch_off(phoenix, captures, "protonncord.disable-call-idle", "an idle DM call ends again")
+}
+
+/// Writes a command to CustomCommands' file, waits for Phoenix to list it,
+/// and sends it in the @Protonn DM with its option filled in.
+fn send_a_custom_command(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "custom")?;
+    let folder = captures.parent().ok_or("the captures have no home")?.join("data").join("protonncord.custom-commands");
+    let file = r#"{"commands": [{"name": "customcheck", "description": "Sends the custom check", "text": "custom check {stamp}", "options": {"stamp": "The stamp"}}]}"#;
+    let partial = folder.join("commands.json.partial");
+    std::fs::write(&partial, file).map_err(|error| error.to_string())?;
+    std::fs::rename(&partial, folder.join("commands.json")).map_err(|error| error.to_string())?;
+    phoenix.wait_for_log("protonncord.custom-commands added /customcheck", 1, Duration::from_secs(15))?;
+    let stamp = stamp().to_string();
+    let lines = send_a_command(window, captures, "/customch", "custom check", &stamp)?;
+    let sent = format!("custom check {stamp}");
+    if !lines.iter().any(|shown| shown.text.contains(&sent)) {
+        return Err(format!("\"{sent}\" is not shown as sent"));
+    }
+    Ok(())
+}
+
+/// The text of the notice window titled `title`, which it closes, once it
+/// opens.
+fn read_notice(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<Vec<String>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let notice = loop {
+        if let Some(notice) = screen::find_window_titled(phoenix.pid, title) {
+            break notice;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("no window shows {title}'s notice"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    thread::sleep(Duration::from_secs(1));
+    let capture = screen::capture(notice)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    let text = screen::read_text(&capture)?.into_iter().map(|line| line.text).collect();
+    screen::close(notice);
+    Ok(text)
+}
+
+/// Creates a tag with `/tags-create`, both options typed in turn, checks
+/// its notice, then sends the tag by its own command in the @Protonn DM.
+fn create_and_send_a_tag(phoenix: &Phoenix, captures: &Path) -> Result {
+    const VK_TAB: usize = 0x09;
+    const SCAN_TAB: isize = 0x0F;
+    let window = open_the_test_dm(phoenix, captures, "tags")?;
+    let message = format!("tag check {}", stamp());
+    screen::type_text(window, "/tags-cr");
+    let lines = shown(window, captures, "tags-create-listed")?;
+    if !lines.iter().any(|line| line.text.contains("tags-create name")) {
+        let near: Vec<&str> = lines.iter().filter(|line| line.text.contains("tag")).map(|line| line.text.as_str()).collect();
+        return Err(format!("Phoenix does not list /tags-create while typing it: the window shows {near:?}"));
+    }
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(1));
+    // An option is typed after a space, its name and a colon; Tab ends it.
+    screen::type_text(window, "name:tagcheck");
+    thread::sleep(Duration::from_secs(1));
+    screen::press_key(window, VK_TAB, SCAN_TAB);
+    thread::sleep(Duration::from_secs(1));
+    screen::type_text(window, &format!(" message:{message}"));
+    shown(window, captures, "tags-create-typed")?;
+    screen::press_enter(window);
+    let notice = read_notice(phoenix, captures, "/tags-create", "tags-created")?;
+    if !notice.iter().any(|line| line.contains("Saved the tag tagcheck")) {
+        return Err(format!("the notice reads {notice:?}, not that the tag was saved"));
+    }
+    phoenix.wait_for_log("added /tags-create, /tags-list, /tags-preview, /tags-delete, /tagcheck", 1, Duration::from_secs(10))?;
+    screen::type_text(window, "/tagch");
+    let lines = shown(window, captures, "tagcheck-listed")?;
+    if !lines.iter().any(|line| line.text.contains("tagcheck")) {
+        return Err("Phoenix does not list /tagcheck while typing it".into());
+    }
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(8));
+    let lines = shown(window, captures, "tagcheck-sent")?;
+    if !lines.iter().any(|shown| shown.text.contains(&message)) {
+        return Err(format!("\"{message}\" is not shown as sent"));
+    }
+    Ok(())
 }
 
 /// The shell opens of the trust check's link the probe refused so far. The

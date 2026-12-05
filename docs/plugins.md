@@ -84,6 +84,24 @@ The plugin's page lists them too.
 
 Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Link text** on, the message shows what you searched for, linked to the search.
 
+## CustomCommands
+
+Your own slash commands that send saved text. They are kept in `commands.json` in the plugin's data folder: **Edit commands** opens it.
+
+```json
+{
+  "commands": [
+    { "name": "hello", "description": "Greets someone", "text": "Hello, {who}!", "options": { "who": "Who to greet" } }
+  ]
+}
+```
+
+Each `{word}` in the text is an option the command asks for, filled in with what you type. `name` and `text` are needed; `description`, `options` and `enabled` are not. Changes to the file apply within two seconds. A command that cannot be used is named on the settings page.
+
+## MessageTags
+
+Saves messages as tags. `/tags-create` saves one under a name, and the tag becomes a command of its own: `/name` sends its message. `/tags-list` and `/tags-preview` show your tags to you alone, and `/tags-delete` removes one. Type `\n` in a message for a line break. There can be 21 tags.
+
 ## AlwaysTrust
 
 Links open without Discord asking whether you want to leave it. Your list of trusted sites is not changed, so switching the plugin off brings the question back.

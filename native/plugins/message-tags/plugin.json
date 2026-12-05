@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.message-tags",
+  "name": "MessageTags",
+  "version": "0.1.0",
+  "library": "protonncord_message_tags_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["commands", "settings", "storage", "tasks"],
+  "permissions": { "discord": ["interface"], "messages": ["send"] },
+  "description": "Saves messages as tags, each sent with a slash command of its own.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "MessageTags",
+    "description": "Saves messages as tags, each sent with a slash command of its own.",
+    "items": [
+      {"kind": "section", "title": "Commands"},
+      {"kind": "text", "title": "/tags-create", "subtitle": "Saves a message as a tag"},
+      {"kind": "text", "title": "/tags-list", "subtitle": "Lists your tags, shown to you alone"},
+      {"kind": "text", "title": "/tags-preview", "subtitle": "Shows a tag's message to you alone"},
+      {"kind": "text", "title": "/tags-delete", "subtitle": "Deletes a tag"}
+    ]
+  }
+}
