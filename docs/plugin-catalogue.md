@@ -436,7 +436,7 @@ Small, but people install them:
 | Ingtoninator | Adds -ington to a random word of each message you send | done |
 | Jumpscare | A rare jumpscare when you open a channel | planned: plugins can play its sound now, but have no surface to draw the scare on |
 | Equissant | Click the Equicord logo enough and something happens | left out: Phoenix has no Equicord logo to click |
-| SecretRingTone | Always play Discord's secret ringtone | planned: where Phoenix picks its ringtone is not found yet, and only an incoming call would show it works |
+| SecretRingTone | Always play Discord's secret ringtone | planned: Phoenix has it built in (`call_ringing_beat`) and `protoncord.audio` can replace `call_ringing`, but only with a plugin's own file; it needs `set_sound` to take another of Phoenix's sounds by name, and only an incoming call would show it works |
 | HopOn | Replies "hop on" when someone mentions a game | planned: kept for later, as the user asked |
 | Petpet | Adds a /petpet slash command to create headpet gifs from any image | left out: a command can only send text, and this needs to fetch an image, draw a GIF and upload it |
 | TalkInReverse | Reverses the message content before sending it | done |
