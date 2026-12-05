@@ -257,18 +257,20 @@ static BACKEND: OnceLock<Backend> = OnceLock::new();
 static ORIGINAL_RENDER: OnceLock<Render> = OnceLock::new();
 static ORIGINAL_NAV: OnceLock<BuildNav> = OnceLock::new();
 
-const HOST_RENDER: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 A8 11 00 00");
+/// The renderer's prologue: eight pushes, then a frame large enough for
+/// `__chkstk` (0x11A8 bytes in 2208, 0x1898 in 2498).
+const HOST_RENDER: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
 const NAV_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 81 EC B0 00 00 00 48 8D AC 24 80 00 00 00");
-const NAV_CALL: Pattern =
-    Pattern::new("48 8D 8D E0 09 00 00 48 8D 95 B8 0F 00 00 49 89 D8 E8 ?? ?? ?? ?? 90");
-const PUSH_CALL: Pattern = Pattern::new("48 8D 8D E8 0F 00 00 48 89 FA E8 ?? ?? ?? ?? 90");
 const PUSH_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF");
-const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78 4C 89 74 24 30");
+/// `lea rax, [icons]; movzx r9d, word [rax + rdi*2]`: a page's icon.
+const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78");
 const GROUP_LOAD: Pattern =
     Pattern::new("48 8D 0D ?? ?? ?? ?? 48 8B 44 0E 30 48 8B 4C 0E 38 48 01 C1");
 const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D 18 E8 ?? ?? ?? ??");
+/// A sidebar row's size, which the row list's push copies.
+const NAV_ROW_SIZE: u64 = 0xa8;
 
 /// The sidebar code [`install_hooks`] changes, found without changing it.
 pub(super) struct Located {
@@ -278,36 +280,80 @@ pub(super) struct Located {
     backend: Backend,
 }
 
-/// The sidebar builder's call into the row list, found by scanning.
+/// The sidebar builder's call into the row list: in the one renderer that
+/// walks the page groups' table, the call that hands the built rows (in
+/// r9) to the builder.
 pub(crate) fn find_call(image: &Image) -> Result<usize, String> {
-    unique(image.scan(NAV_CALL), "settings sidebar list call")
+    let mut found: Vec<usize> = image
+        .scan(GROUP_LOAD)
+        .into_iter()
+        .filter_map(|site| image.function(site).map(|(start, _)| start))
+        .filter_map(|render| nav_call(image, render).ok())
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    unique(found, "settings sidebar list call")
+}
+
+/// In `render`, the call of the row builder: its output, state and rows are
+/// in the frame, and the builder drops the rows when it has nothing to add.
+fn nav_call(image: &Image, render: usize) -> Result<usize, String> {
+    if !image
+        .read(render, HOST_RENDER.span())
+        .is_some_and(|code| HOST_RENDER.matches(code))
+    {
+        return Err("settings sidebar renderer changed".into());
+    }
+    let body = crate::code::function(image, render).ok_or("missing settings host function")?;
+    let calls: Vec<usize> = crate::code::calls(&body)
+        .into_iter()
+        .filter(|call| {
+            use crate::code::Value::Frame;
+            matches!(call.args, [Frame(..), Frame(..), _, Frame(..)])
+                && image
+                    .read(call.target, NAV_PROLOGUE.span())
+                    .is_some_and(|code| NAV_PROLOGUE.matches(code))
+                && image
+                    .function_code(call.target)
+                    .is_some_and(|code| !NAV_DROP.find_in(code).is_empty())
+        })
+        .map(|call| call.at)
+        .collect();
+    unique(calls, "settings sidebar list call")
+}
+
+/// Whether the function at `target` copies one sidebar row into a list.
+fn is_row_push(image: &Image, target: usize) -> bool {
+    image
+        .read(target, PUSH_PROLOGUE.span())
+        .is_some_and(|code| PUSH_PROLOGUE.matches(code))
+        && crate::code::function(image, target).is_some_and(|body| {
+            body.iter().any(|instruction| {
+                instruction.mnemonic() == iced_x86::Mnemonic::Imul
+                    && instruction.op_count() == 3
+                    && instruction.immediate(2) == NAV_ROW_SIZE
+            })
+        })
 }
 
 pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, String> {
-    if !image
-        .read(nav_site, NAV_CALL.span())
-        .is_some_and(|code| NAV_CALL.matches(code))
-    {
-        return Err("settings sidebar list call changed".into());
-    }
     let (render, _) = image
         .function(nav_site)
         .ok_or("missing settings host function")?;
+    if nav_call(image, render) != Ok(nav_site) {
+        return Err("settings sidebar list call changed".into());
+    }
     let code = function_code(image, render)?;
-    let nav = direct_target(image, nav_site + 17)?;
+    let nav = direct_target(image, nav_site)?;
     let group_load = unique(GROUP_LOAD.find_in(code), "settings sidebar group table")?;
     let table = relative(image, render + group_load + 3)?;
     let count = old_phoenix_group_count(image, table)?;
-    let mut pushes = PUSH_CALL
-        .find_in(code)
+    let body = crate::code::function(image, render).ok_or("missing settings host function")?;
+    let mut pushes: Vec<usize> = crate::code::calls(&body)
         .into_iter()
-        .filter_map(|site| direct_target(image, render + site + 10).ok())
-        .filter(|&target| {
-            image
-                .read(target, 24)
-                .is_some_and(|code| PUSH_PROLOGUE.find_in(code).first() == Some(&0))
-        })
-        .collect::<Vec<_>>();
+        .map(|call| call.target)
+        .filter(|&target| is_row_push(image, target))
+        .collect();
     pushes.sort_unstable();
     pushes.dedup();
     let push = unique(pushes, "settings sidebar list insertion")?;

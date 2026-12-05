@@ -96,14 +96,20 @@ static REFRESH_TOKEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 /// Phoenix's window procedure only accepts its forced redraw message,
 /// `WM_USER + 5`, when wParam equals a per-window validation number. Find the
-/// message-range check followed by `cmp r14, [rdx + offset]` and keep that
-/// field offset. Without it, a redraw only repaints the previous frame.
-const CHECK: Pattern = Pattern::new(
-    "8D 83 FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ?? 4C 3B B2",
-);
+/// message-range check (`lea eax, [msg - 0x401]; cmp eax, 0x13; ja; bt`)
+/// followed by a compare of wParam with a field of the window's state
+/// (`cmp r14, [rdx + offset]` in 2208; 2498 first reloads the state from
+/// its frame) and keep that field offset. Without it, a redraw only
+/// repaints the previous frame.
+const CHECK: Pattern =
+    Pattern::new("8D ?? FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ??");
 
 pub(crate) fn find_refresh_check(image: &Image) -> Result<usize, String> {
-    let sites = image.scan(CHECK);
+    let sites: Vec<usize> = image
+        .scan(CHECK)
+        .into_iter()
+        .filter(|&site| refresh_token_offset(image, site).is_ok())
+        .collect();
     match sites[..] {
         [site] => Ok(site),
         _ => Err(format!(
@@ -122,9 +128,22 @@ pub(crate) fn refresh_token_offset(image: &Image, site: usize) -> Result<usize, 
     {
         return Err("GPUI window validation check changed".into());
     }
-    let offset = image
-        .read_u32(site + 32)
-        .ok_or("GPUI window validation offset is unreadable")? as usize;
+    // The state is in a register, or loaded into one from the frame first.
+    let after = site + CHECK.span();
+    let code = image
+        .read(after, 32)
+        .ok_or("GPUI window validation check is unreadable")?;
+    let offset = crate::code::instructions(code, after)
+        .take(2)
+        .find(|instruction| instruction.mnemonic() == iced_x86::Mnemonic::Cmp)
+        .filter(|compare| {
+            compare.op0_kind() == iced_x86::OpKind::Register
+                && compare.op0_register().is_gpr64()
+                && compare.op1_kind() == iced_x86::OpKind::Memory
+                && !matches!(compare.memory_base(), iced_x86::Register::RBP | iced_x86::Register::RSP)
+        })
+        .and_then(|compare| crate::code::displacement(&compare, compare.memory_base()))
+        .ok_or("GPUI window validation check does not compare a state field")?;
     if !(0x400..=0x4000).contains(&offset) {
         return Err(format!(
             "GPUI window validation offset out of range ({offset:#x})"
