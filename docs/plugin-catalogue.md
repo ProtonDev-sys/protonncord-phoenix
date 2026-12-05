@@ -176,7 +176,7 @@ Needs: author-line decorations from `header` (live), and `profiles`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | planned: mentions are drawn in the message text, not the author line, and server roles are not read yet |
+| RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | done for author lines: names Phoenix draws plain get their top role's colour. Mentions, member list headers, voice users, reactors, polls and message text are not coloured: none of them can be changed by a plugin yet |
 | IrcColors | Gives every user's name a colour of its own, from their user ID | done |
 | BetterRoleDot | Show both role dot and coloured names | planned |
 | CustomUserColors | Draws the names of users you list in colours you pick | done |
@@ -184,8 +184,8 @@ Needs: author-line decorations from `header` (live), and `profiles`
 | ShowMeYourName | Shows the username beside the display name or nickname on author lines | done |
 | UserMessagesPronouns | Adds pronouns to chat user messages | planned |
 | ShowBadgesInChat | Shows the message author's badges beside their name in chat | planned |
-| ShowRolesInChat | Show people's highest role in chat | planned: needs each author's server roles, which are not read yet (leads in phoenix-internals.md) |
-| MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | planned: needs each author's server roles and permissions, which are not read yet |
+| ShowRolesInChat | Show people's highest role in chat | done: the role is a plain text tag, without Equicord's icon or colour, and roles are hidden from a setting rather than a role's menu |
+| MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | done for author lines: server-wide permissions, without channel overwrites; the member list and profiles are not tagged |
 | FriendshipRanks | Show a friend icon on messages from friends | planned |
 | FriendTags | Tag friends and filter the friends list by tag | planned |
 | Timezones | Shows what time it was for a message's author on its author line | done |

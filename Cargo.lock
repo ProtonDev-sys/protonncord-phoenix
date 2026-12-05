@@ -1138,6 +1138,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-more-user-tags-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-no-blocked-messages-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1315,6 +1323,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-role-color-everywhere-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-secure-messaging-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1347,6 +1363,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-show-me-your-name-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-show-roles-in-chat-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",

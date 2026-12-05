@@ -515,6 +515,119 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     Ok((window, opened))
 }
 
+/// The server a check that needs server roles reads: `PROTONCORD_LIVE_SERVER`,
+/// else the file `.protonncord\live-server` in the user's profile, else the
+/// first server in the server list that opens a text channel. Only its name
+/// is used, to find it in the server list by its tooltip.
+pub(crate) fn server_wanted() -> Option<String> {
+    let kept = std::env::var_os("USERPROFILE").map(|profile| PathBuf::from(profile).join(".protonncord").join("live-server"));
+    std::env::var("PROTONCORD_LIVE_SERVER")
+        .ok()
+        .or_else(|| kept.and_then(|path| fs::read_to_string(path).ok()))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// A test Phoenix's window with a text channel of a server open in it, for
+/// reading only: nothing is typed, sent or clicked in the channel.
+///
+/// The server list is hovered from the top, one icon at a time, and each
+/// tooltip read. The server is the one named by [`server_wanted`], or the
+/// first that is not a folder. Clicking a server opens the text channel last
+/// read in it (never a voice channel); the window's title, `#channel |
+/// Server - Discord`, must then name a text channel of that server, or
+/// nothing more is done. Folders are never clicked, since opening one is
+/// kept in the account's settings. Returns the window and the title.
+pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, String)> {
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    thread::sleep(Duration::from_secs(20));
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    screen::send_to_back(window);
+    let home = screen::capture(window)?;
+    home.save(&captures.join(format!("{name}-home.bmp")));
+    let before = screen::read_text(&home)?;
+    let wanted = server_wanted();
+    // The server list is the column left of the DM list, whose search box
+    // ("Find or start a conversation") starts a little right of it.
+    let search = before
+        .iter()
+        .find(|line| line.text.contains("Find or start"))
+        .ok_or("the DM list is not showing; the server list cannot be found")?;
+    let rail = (search.x - 60).max(20) / 2;
+    let mut seen = Vec::new();
+    // Servers start below the short line under Direct Messages and its
+    // unread DMs, which are never hovered: clicking one would open a DM.
+    let separator = rail_separator(&home, rail, search.y - 60, search.y + 400)
+        .ok_or("the line above the servers in the server list was not found")?;
+    let mut y = separator + 28;
+    while y < home.height - 120 {
+        screen::hover(window, rail, y);
+        thread::sleep(Duration::from_millis(600));
+        let hovered = screen::capture(window)?;
+        let lines = screen::read_text(&hovered)?;
+        let tip: Vec<&screen::Line> = lines
+            .iter()
+            .filter(|line| line.x > rail + 20 && line.x < home.width / 2 && (line.center().1 - y).abs() < 24)
+            .filter(|line| !before.iter().any(|old| old.text == line.text && (old.y - line.y).abs() < 4))
+            .collect();
+        let tip = tip.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ");
+        if !tip.is_empty() && seen.last().is_none_or(|(_, last): &(i32, String)| *last != tip) {
+            // A folder's tooltip lists its servers, separated by commas.
+            let folder = tip.contains(", ");
+            let chosen = !folder && wanted.as_ref().is_none_or(|wanted| tip.to_lowercase().contains(&wanted.to_lowercase()));
+            seen.push((y, tip.clone()));
+            if chosen {
+                screen::click(window, rail, y);
+                // The title follows the channel a moment after it opens.
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut title = String::new();
+                while Instant::now() < deadline {
+                    thread::sleep(Duration::from_secs(1));
+                    title = screen::title(window);
+                    if title.starts_with('#') {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_secs(2));
+                let opened = screen::capture(window)?;
+                opened.save(&captures.join(format!("{name}-server.bmp")));
+                let text_channel = title.starts_with('#') && title.contains(" | ");
+                if !text_channel {
+                    return Err(format!("the server \"{tip}\" opened \"{title}\", not a text channel; nothing more was done"));
+                }
+                println!("{name}: opened {title}");
+                return Ok((window, title));
+            }
+        }
+        y += 24;
+    }
+    Err(format!("no server {} in the server list, whose tooltips read {seen:?}", wanted.as_deref().unwrap_or("that is not a folder")))
+}
+
+/// The row of the short line between Direct Messages (and its unread DMs)
+/// and the servers in the server list centred on `rail`, looked for from
+/// `top` to `bottom`: one to three rows that are each one even colour
+/// across the middle of the column, unlike the even background just above
+/// and below.
+fn rail_separator(capture: &screen::Capture, rail: i32, top: i32, bottom: i32) -> Option<i32> {
+    let row = |y: i32| -> Option<[i32; 3]> {
+        if y < 0 || y >= capture.height {
+            return None;
+        }
+        let pixels: Vec<[u8; 3]> = (rail - 12..=rail + 12).map(|x| capture.pixel(x, y)).collect();
+        let first = pixels[0];
+        let even = pixels.iter().all(|pixel| pixel.iter().zip(first).all(|(&a, b)| (i32::from(a) - i32::from(b)).abs() <= 6));
+        even.then(|| first.map(i32::from))
+    };
+    let differs = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<i32>() > 18;
+    (top.max(4)..bottom.min(capture.height - 8)).find(|&y| {
+        let (Some(above), Some(line)) = (row(y - 3), row(y)) else { return false };
+        // The line is at most three rows thick, with background under it.
+        let below = (1..=3).find_map(|thick| row(y + thick).filter(|&under| !differs(under, above) && differs(line, under)));
+        differs(line, above) && below.is_some() && row(y - 1).is_some_and(|before| !differs(before, above))
+    })
+}
+
 fn shows(lines: &[screen::Line], text: &str) -> bool {
     lines.iter().any(|line| line.text.contains(text))
 }

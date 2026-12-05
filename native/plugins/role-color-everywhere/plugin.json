@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.role-color-everywhere",
+  "name": "RoleColorEverywhere",
+  "version": "0.1.0",
+  "library": "protonncord_role_color_everywhere_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Draws author names in their top role's colour wherever Phoenix draws them plain.",
+  "tags": ["Appearance", "Roles"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "RoleColorEverywhere",
+    "description": "Draws author names in their top role's colour wherever Phoenix draws them plain.",
+    "items": [
+      {"kind": "text", "title": "Where", "subtitle": "Author lines only. Mentions, the member list, voice, reactions and polls are not coloured yet"}
+    ]
+  }
+}

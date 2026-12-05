@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.show-roles-in-chat",
+  "name": "ShowRolesInChat",
+  "version": "0.1.0",
+  "library": "protonncord_show_roles_in_chat_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "description": "Shows the author's highest server role on their messages.",
+  "tags": ["Chat", "Roles", "Servers"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ShowRolesInChat",
+    "description": "Shows the author's highest server role on their messages.",
+    "items": [
+      {"kind": "section", "title": "Roles"},
+      {"kind": "switch", "id": "bots", "title": "Bots", "subtitle": "Show the highest role of bots too", "checked": false}
+    ]
+  }
+}

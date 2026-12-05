@@ -653,6 +653,24 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(send_a_song_link),
+}, Check {
+    folder: "show-roles-in-chat",
+    lines: &["[protonncord.show-roles-in-chat] active", "[tweaks] Server roles: installed", "a plugin decorated an author line"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(show_highest_roles),
+}, Check {
+    folder: "more-user-tags",
+    lines: &["[protonncord.more-user-tags] active", "[tweaks] Server roles: installed", "a plugin decorated an author line"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(tag_moderators),
+}, Check {
+    folder: "role-color-everywhere",
+    lines: &["[protonncord.role-color-everywhere] active", "[tweaks] Server roles: installed", "a plugin decorates message author lines"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(colour_as_roles),
 }];
 
 /// What the host logs when Discord says which activities everyone sees.
@@ -727,6 +745,8 @@ const SEEDS: &[(&str, &str, Values)] = &[
         "protonncord.custom-rpc",
         &[("name", b"Presence Check"), ("details", b"Checking activities"), ("type", b"Playing")],
     ),
+    // Bots' roles too, so a channel where bots post has roles to show.
+    ("show-roles-in-chat", "protonncord.show-roles-in-chat", &[("bots", &[1])]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -1000,6 +1020,108 @@ fn pin_nothing_unpinned(phoenix: &Phoenix, captures: &Path) -> Result {
     } else {
         Err(format!("the author lines read {authors:?}"))
     }
+}
+
+/// Opens a server channel (read only, see [`crate::live::open_server_channel`])
+/// and returns what the plugin logged after `prefix`, in quotes, once it
+/// has, and the channel as drawn then.
+fn read_server_channel(
+    phoenix: &Phoenix,
+    captures: &Path,
+    name: &str,
+    prefix: &str,
+) -> Result<(Vec<String>, screen::Capture, Vec<screen::Line>)> {
+    let (window, title) = crate::live::open_server_channel(phoenix, captures, name)?;
+    let quoted = |log: &str| -> Vec<String> {
+        log.lines()
+            .filter_map(|line| line.split_once(prefix))
+            .filter_map(|(_, rest)| rest.strip_prefix('"')?.split_once('"').map(|(text, _)| text.to_owned()))
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while quoted(&phoenix.log()).is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_secs(1));
+    }
+    // The answers are drawn a frame after they come.
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    let lines = screen::read_text(&capture)?;
+    let logged = quoted(&phoenix.log());
+    if logged.is_empty() {
+        return Err(format!("{title}: the plugin never logged \"{prefix}\""));
+    }
+    Ok((logged, capture, lines))
+}
+
+/// The first of `texts` the OCR read as a tag on an author line: right
+/// before the time, with only the dot between. Case and spaces are
+/// ignored, which the OCR drops and adds in small text, and so is anything
+/// that is not a letter or digit, such as the dot.
+fn tag_drawn(lines: &[screen::Line], texts: &[String]) -> Option<String> {
+    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let read: Vec<String> = lines.iter().map(|line| squash(&line.text)).collect();
+    texts
+        .iter()
+        .find(|text| {
+            let text = squash(text);
+            !text.is_empty()
+                && read.iter().any(|line| {
+                    line.match_indices(&text).any(|(at, _)| {
+                        let after = &line[at + text.len()..];
+                        after.starts_with(|c: char| c.is_ascii_digit()) || after.starts_with("today") || after.starts_with("yesterday")
+                    })
+                })
+        })
+        .cloned()
+}
+
+/// ShowRolesInChat, seeded to show bots' roles too: in a server channel,
+/// a role it logged showing is drawn before an author line's time.
+fn show_highest_roles(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (roles, _, lines) = read_server_channel(phoenix, captures, "show-roles-in-chat", "showed the role ")?;
+    match tag_drawn(&lines, &roles) {
+        Some(role) => {
+            println!("show-roles-in-chat: logged {roles:?}; \"{role}\" is drawn");
+            Ok(())
+        }
+        None => Err(format!("the roles {roles:?} were shown, but none is drawn")),
+    }
+}
+
+/// MoreUserTags: in a server channel, a tag it logged is drawn before an
+/// author line's time.
+fn tag_moderators(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (tags, _, lines) = read_server_channel(phoenix, captures, "more-user-tags", "tagged an author line ")?;
+    match tag_drawn(&lines, &tags) {
+        Some(tag) => {
+            println!("more-user-tags: logged {tags:?}; \"{tag}\" is drawn");
+            Ok(())
+        }
+        None => Err(format!("the tags {tags:?} were given, but none is drawn")),
+    }
+}
+
+/// RoleColorEverywhere: in a server channel, the roles read from Phoenix's
+/// client state agree with the colours Phoenix gives names itself. (Phoenix
+/// colours every name whose member it has loaded, so a plain name to colour
+/// is covered by the unit tests.)
+fn colour_as_roles(phoenix: &Phoenix, captures: &Path) -> Result {
+    crate::live::open_server_channel(phoenix, captures, "role-color-everywhere")?;
+    const AGREES: &str = "a name's own colour is its top role's";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !phoenix.log().contains(AGREES) && Instant::now() < deadline {
+        thread::sleep(Duration::from_secs(1));
+    }
+    let log = phoenix.log();
+    if let Some(differs) = log.lines().find(|line| line.contains("is not its top role's")) {
+        return Err(format!("a role colour read differs from Phoenix's: {differs}"));
+    }
+    if !log.contains(AGREES) {
+        return Err("no coloured name was checked against its roles".into());
+    }
+    println!("role-color-everywhere: {AGREES}");
+    Ok(())
 }
 
 /// ShowMeYourName: every author line shows a name and, in brackets, a
