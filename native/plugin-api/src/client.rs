@@ -16,6 +16,8 @@ pub const TWEAK_TITLE: &str = "title";
 /// Links open without asking whether to leave Discord. Needs `discord:
 /// interface`.
 pub const TWEAK_ALWAYS_TRUST: &str = "always-trust";
+/// No unread badge on the taskbar button. Needs `discord: notifications`.
+pub const TWEAK_NO_SYSTEM_BADGE: &str = "no-system-badge";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

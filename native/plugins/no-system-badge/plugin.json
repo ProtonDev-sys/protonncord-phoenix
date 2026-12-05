@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.no-system-badge",
+  "name": "NoSystemBadge",
+  "version": "0.1.0",
+  "library": "protonncord_no_system_badge_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings"],
+  "permissions": { "discord": ["notifications"] },
+  "description": "No unread badge on Discord's taskbar button.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "NoSystemBadge",
+    "description": "No unread badge on Discord's taskbar button.",
+    "items": [
+      {"kind": "text", "title": "Badge", "subtitle": "Switched off, it comes back with the next unread change"}
+    ]
+  }
+}

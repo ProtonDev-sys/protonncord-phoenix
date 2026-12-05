@@ -314,6 +314,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 |---|---|---|---|
 | `no-f1` | none | `discord: interface` | F1 does not open the help centre. Ctrl+Shift+H still does. |
 | `title` | text | `discord: interface` | The window title says the text where it says "Discord": `#general \| Server - Text`. |
+| `no-system-badge` | none | `discord: notifications` | No unread badge on the taskbar button. Turned off, the badge comes back with Discord's next change to it. |
 | `always-trust` | none | `discord: interface` | Links to websites and applications open without the "Leaving Discord" dialog. The list of trusted sites is not changed. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.

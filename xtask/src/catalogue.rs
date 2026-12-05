@@ -151,6 +151,18 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(90),
     action: Some(click_a_masked_link),
 }, Check {
+    // The test account has unread mentions, so Phoenix badges its taskbar
+    // button once it has logged in.
+    folder: "no-system-badge",
+    lines: &[
+        "[protonncord.no-system-badge] active",
+        "no-system-badge is on, as a plugin asked",
+        "kept the unread badge off the taskbar",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: None,
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],

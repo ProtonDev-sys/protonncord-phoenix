@@ -9,6 +9,7 @@
 
 mod always_trust;
 mod no_f1;
+mod no_system_badge;
 mod title;
 
 use crate::tweaks::Tweak;
@@ -19,6 +20,7 @@ use std::{
 
 pub(crate) use always_trust::TWEAK as ALWAYS_TRUST_TWEAK;
 pub(crate) use no_f1::TWEAK as NO_F1_TWEAK;
+pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
 pub(crate) use title::TWEAK as TITLE_TWEAK;
 
 pub(crate) struct ClientTweak {
@@ -37,7 +39,7 @@ pub(crate) struct ClientTweak {
     pub(crate) apply: fn(Option<&str>),
 }
 
-const CLIENT_TWEAKS: &[&ClientTweak] = &[&no_f1::CLIENT, &title::CLIENT, &always_trust::CLIENT];
+const CLIENT_TWEAKS: &[&ClientTweak] = &[&no_f1::CLIENT, &title::CLIENT, &always_trust::CLIENT, &no_system_badge::CLIENT];
 
 /// Who asked for each tweak and with what value, oldest first.
 static ASKED: Mutex<BTreeMap<&'static str, Vec<(u64, String)>>> = Mutex::new(BTreeMap::new());
