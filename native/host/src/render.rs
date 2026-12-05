@@ -90,6 +90,9 @@ pub(crate) fn set_renderer(owner: u64, may_hide: bool, render: Option<Renderer>)
     }
     if set {
         log("render", "INFO", &format!("a plugin draws messages{}", if may_hide { " and may hide them" } else { "" }));
+        if may_hide && !blocked_messages::installed() {
+            log("render", "WARN", "this Phoenix build's chat timeline is not hooked, so no message can be hidden");
+        }
     }
 }
 

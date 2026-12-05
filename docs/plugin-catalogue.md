@@ -117,7 +117,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | BaseDecoder | Decode Base64 text in messages | planned |
 | MessageLinkEmbeds | Background color for messages in rich embeds | planned |
 | MessageLinkTooltip | Show tooltip when hovering over message links | planned |
-| NormalizeMessageLinks | Strip canary/ptb from message links | planned |
+| NormalizeMessageLinks | Turns Canary and PTB links into discord.com links, in what you send and what chat shows | done |
 | ReplyTimestamp | Shows a timestamp on replied-message previews | planned |
 | ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned |
 | ValidUser | Active Developer | planned |
@@ -131,7 +131,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ImageLink | Never hide image links in messages, even if it's the only content | planned |
 | MessageColors | Show hex codes as colour swatches | planned |
 | MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned |
-| Unindent | Trims leading indentation from codeblocks | planned |
+| Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
 | AutoCodeblockLanguage | Detects languages for fenced code blocks that were sent without a language tag | planned |
 | Code highlighting | Replaces ShikiCodeblocks | planned |
 | CopyFileContents | Adds a button to text file attachments to copy their contents | planned |
@@ -158,7 +158,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | HomeTyping | Changes the home button to a typing indicator if someone in your dms is typing | planned |
 | NoTypingAnimation | Disables the CPU-intensive typing dots animation | planned |
 | Declutter | Remove avatar decorations. This is/will be disabled if Decor is enabled | planned |
-| BlockKeywords | Comma-separated list of words to block | planned |
+| BlockKeywords | Hides messages holding words or patterns you block | done |
 | MessageBurst | Merge quick follow-up messages into the one before | planned |
 | Streaks | Shows a streak next to a user when you exchange DMs with them on consecutive days | planned |
 | ExportMessages | Open the exported file in the default file handler after export | planned |
