@@ -500,7 +500,9 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     let home_view = screen::capture(window)?;
     home_view.save(&captures.join(format!("{name}-home.bmp")));
     let lines = screen::read_text(&home_view)?;
-    let row = lines.iter().find(|line| line.text == CONVERSATION && line.x < home_view.width / 3).ok_or_else(|| {
+    // OCR sometimes splits the name on the highlighted row ("Proton n").
+    let is_row = |line: &screen::Line| line.text.replace(' ', "") == CONVERSATION && line.x < home_view.width / 3;
+    let row = lines.iter().find(|line| is_row(line)).ok_or_else(|| {
         let list: Vec<&str> =
             lines.iter().filter(|line| line.x < home_view.width / 3).map(|line| line.text.as_str()).take(30).collect();
         format!("no \"{CONVERSATION}\" row in the DM list, which reads {list:?}")
