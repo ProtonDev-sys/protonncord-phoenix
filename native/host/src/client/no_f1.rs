@@ -13,6 +13,14 @@
 //! `al` and `rdx`; `al == 1` with `rdx == 0` means it took the key, and the
 //! loop drops the message. While a plugin asks, F1 is answered that way
 //! without reaching the handler. `mod+shift+h` still opens help.
+//!
+//! The same hook serves `composer::type_text`. A key press that the host
+//! posts with `FOCUS_PRESS` as its `lparam` goes to the handler, which
+//! notes the handler's answer and then answers it as taken. Outside a text
+//! field, Phoenix moves the focus to the message box and types the key's
+//! letter there itself, and the handler answers taken. In the message box,
+//! the handler leaves the key to be translated into a character. Answering
+//! taken stops that, so nothing is typed.
 
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
@@ -44,6 +52,16 @@ pub(super) const CLIENT: ClientTweak = ClientTweak {
     accepts: super::no_value,
     apply,
 };
+
+/// The key and `lparam` of the press that moves the focus to the message
+/// box: Q, which no keybinding uses, with its scan code, and a mark in the
+/// high half that no key press from Windows has.
+pub(crate) const FOCUS_KEY: usize = 0x51;
+pub(crate) const FOCUS_PRESS: isize = (0x5043_4B59 << 32) | (0x10 << 16) | 1;
+
+/// How Phoenix answered the last focus press: 0 not yet, 1 it took it, 2
+/// it left it.
+static FOCUS_ANSWER: AtomicU8 = AtomicU8::new(0);
 
 /// 1 while a plugin asks.
 static ON: AtomicU8 = AtomicU8::new(0);
@@ -123,11 +141,40 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     Ok(())
 }
 
-/// Answers F1 as taken while a plugin asks, so the loop drops it;
-/// otherwise continues into the handler with its arguments untouched.
+/// Whether the key handler is hooked, so `FOCUS_PRESS` works.
+pub(crate) fn installed() -> bool {
+    ORIGINAL.load(Ordering::Acquire) != 0
+}
+
+/// Forgets the answer to the last focus press, before posting another.
+pub(crate) fn forget_focus_answer() {
+    FOCUS_ANSWER.store(0, Ordering::Release);
+}
+
+/// Whether Phoenix took the last focus press, once it has answered: taken,
+/// it typed the key's letter in the message box.
+pub(crate) fn focus_answer() -> Option<bool> {
+    match FOCUS_ANSWER.load(Ordering::Acquire) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Called by the stub with the handler's answer to a focus press.
+extern "C" fn noted(taken: u32, rest: usize) {
+    FOCUS_ANSWER.store(if taken == 1 && rest == 0 { 1 } else { 2 }, Ordering::Release);
+}
+
+/// Answers F1 as taken while a plugin asks, so the loop drops it. Runs the
+/// host's focus press through the handler and then answers it as taken.
+/// Otherwise continues into the handler with its arguments untouched.
 #[unsafe(naked)]
 unsafe extern "C" fn key_down_entry() {
     std::arch::naked_asm!(
+        "mov rax, {mark}",
+        "cmp r8, rax",
+        "je 3f",
         "cmp byte ptr [rip + {on}], 0",
         "je 2f",
         "cmp rdx, 0x70",
@@ -140,6 +187,17 @@ unsafe extern "C" fn key_down_entry() {
         "ret",
         "2:",
         "jmp qword ptr [rip + {original}]",
+        "3:",
+        "sub rsp, 0x28",
+        "call qword ptr [rip + {original}]",
+        "movzx ecx, al",
+        "call {noted}",
+        "add rsp, 0x28",
+        "mov eax, 1",
+        "xor edx, edx",
+        "ret",
+        mark = const FOCUS_PRESS,
+        noted = sym noted,
         on = sym ON,
         kept = sym kept_f1,
         original = sym ORIGINAL,

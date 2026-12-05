@@ -148,6 +148,7 @@ pub mod host {
     pub const MENUS_SET_HANDLER: u16 = 262;
     pub const DESKTOP_SET_CLIPBOARD_TEXT: u16 = 263;
     pub const COMMANDS_SET: u16 = 350;
+    pub const SEND_INSERT_TEXT: u16 = 352;
 
     pub const EXPRESSIONS_SET_RULES: u16 = 410;
     pub const HEADER_SET_DECORATOR: u16 = 380;

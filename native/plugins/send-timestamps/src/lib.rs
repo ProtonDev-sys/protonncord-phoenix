@@ -1,9 +1,14 @@
 //! SendTimestamps: Vencord's plugin of the same name for Phoenix. A time
 //! written in backticks, such as `` `18:30` `` or `` `6:30 pm` ``, is sent
 //! as a Discord timestamp for the next time the clock shows it where the
-//! user is, so everyone reads it in their own time zone.
+//! user is, so everyone reads it in their own time zone. A button beside
+//! the message box puts the time now there, in a format the user picks.
 
-use protoncord_phoenix_api::{Host, Plugin, Settings, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{
+    COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, Dialog, DialogOutcome, Host, LogLevel, PcStr, Plugin, Settings,
+    SettingsItem, Status, export_plugin,
+};
+use std::ffi::c_void;
 use protonncord_plugin_kit::edit_content;
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
@@ -88,9 +93,47 @@ fn next_local(hour: u16, minute: u16) -> Option<i64> {
     utc(&tomorrow)
 }
 
+/// The formats the button offers: each button's label and Discord's
+/// letter for it.
+const FORMATS: [(&str, char); 4] = [("Time", 't'), ("Date", 'd'), ("Date and time", 'f'), ("Relative", 'R')];
+
+/// The timestamp for `unix` in the format at `index` of `FORMATS`.
+fn timestamp(unix: i64, index: usize) -> Option<String> {
+    FORMATS.get(index).map(|&(_, style)| format!("<t:{unix}:{style}>"))
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64)
+}
+
 struct SendTimestamps {
     host: Host,
     settings: Settings,
+}
+
+impl SendTimestamps {
+    /// Asks which format to use, then puts the time now in the message box
+    /// of `channel`.
+    fn insert(&self, channel: u64) {
+        let Ok(desktop) = self.host.desktop() else { return };
+        let labels = FORMATS.map(|(label, _)| label);
+        let dialog = Dialog {
+            title: "Timestamp",
+            body: "Puts the time now in the message box. Everyone sees it in their own time zone.",
+            markdown: false,
+            buttons: &labels,
+            image: None,
+            active: None,
+        };
+        let Ok(DialogOutcome::Button(index)) = desktop.show(&dialog) else { return };
+        let Some(text) = timestamp(now_unix(), index) else { return };
+        match self.host.send_hooks().and_then(|send| send.insert_text(channel, &text)) {
+            Ok(()) => self.host.log(LogLevel::INFO, "put a timestamp in the message box"),
+            Err(status) => {
+                self.host.log(LogLevel::WARN, &format!("could not put the timestamp in the message box: {status}"));
+            }
+        }
+    }
 }
 
 impl Plugin for SendTimestamps {
@@ -109,7 +152,18 @@ impl Plugin for SendTimestamps {
                 title: "`18:30` or `6:30 pm`",
                 subtitle: "Becomes the next time it is 18:30 where you are",
             },
+            SettingsItem::Section { title: "The time now", subtitle: "" },
+            SettingsItem::Text {
+                title: "The calendar button beside the message box",
+                subtitle: "Puts the time now in the message box, as a time, a date or how long ago",
+            },
         ])?;
+        let user: *mut c_void = (self as *mut Self).cast();
+        // SAFETY: the plugin instance outlives the registration; the host
+        // drains events before dropping it.
+        unsafe { self.settings.set_handler(Some(on_event), user)? };
+        let _ = self.settings.set_composer_icon("Calendar");
+        let _ = self.settings.set_composer(0, COMPOSER_NEUTRAL, "Put a timestamp in the message box");
         self.host.send_hooks()?.set(|outgoing| {
             if outgoing.message != 0 {
                 return None;
@@ -119,12 +173,22 @@ impl Plugin for SendTimestamps {
     }
 }
 
+unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, channel: u64, _value: u8) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the user pointer is the plugin instance.
+        let plugin = unsafe { &*user.cast::<SendTimestamps>() };
+        if unsafe { id.as_str() } == Ok(COMPOSER_EVENT_ID) {
+            plugin.insert(channel);
+        }
+    });
+}
+
 export_plugin! {
     type: SendTimestamps,
     id: "protonncord.send-timestamps",
     name: "SendTimestamps",
     version: "0.1.0",
-    capabilities: ["send", "settings"]
+    capabilities: ["send", "settings", "desktop"]
 }
 
 #[cfg(test)]
@@ -138,6 +202,14 @@ mod tests {
         assert_eq!(stamped("`6:05 pm` and `6:05AM`", next), "<t:1805:t> and <t:605:t>");
         assert_eq!(stamped("`12:00 am` `12:00 pm`", next), "<t:0:t> <t:1200:t>");
         assert_eq!(stamped("`25:00` `13:00 pm` `9:60` 18:30", next), "`25:00` `13:00 pm` `9:60` 18:30");
+    }
+
+    #[test]
+    fn the_button_makes_each_format() {
+        let made: Vec<String> = (0..FORMATS.len()).filter_map(|index| timestamp(1_800_000_000, index)).collect();
+        assert_eq!(made, ["<t:1800000000:t>", "<t:1800000000:d>", "<t:1800000000:f>", "<t:1800000000:R>"]);
+        assert_eq!(timestamp(1, FORMATS.len()), None);
+        assert!(now_unix() > 1_700_000_000);
     }
 
     #[test]

@@ -539,6 +539,8 @@ typedef struct pc_menus_api_v1 {
 #define PC_SEND_PASS 0u
 #define PC_SEND_REPLACE 1u
 #define PC_MAX_SEND_BODY (256u << 10)
+/* The most text insert_text types, in bytes. Since ABI 1.9. */
+#define PC_MAX_INSERT_TEXT 4000u
 typedef uint8_t (PC_CALL *pc_send_hook_fn)(
     void *user,
     uint64_t account,
@@ -553,6 +555,10 @@ typedef struct pc_send_api_v1 {
     void *context;
     /* Sets, or with NULL removes, this plugin's send hook. */
     pc_status (PC_CALL *set_hook)(void *context, pc_send_hook_fn hook, void *user);
+    /* Types one line of text into the message box of channel, which Phoenix
+     * must be showing, within five seconds of the user clicking something
+     * of the plugin's. Since ABI 1.9: check struct_size. */
+    pc_status (PC_CALL *insert_text)(void *context, uint64_t channel, pc_str text);
 } pc_send_api_v1;
 
 /* Lookup "protoncord.client" (since 1.9) with the "client" capability: small
@@ -1127,7 +1133,7 @@ static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v1
 static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
 static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
 static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
-static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
+static_assert(sizeof(pc_send_api_v1) == 32, "unexpected pc_send_api_v1 layout");
 static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
@@ -1175,7 +1181,7 @@ _Static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v
 _Static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
 _Static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
 _Static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
-_Static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
+_Static_assert(sizeof(pc_send_api_v1) == 32, "unexpected pc_send_api_v1 layout");
 _Static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 _Static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 _Static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");

@@ -65,6 +65,8 @@ pub const SEND_PASS: u8 = 0;
 pub const SEND_REPLACE: u8 = 1;
 /// The largest body a send hook may write.
 pub const MAX_SEND_BODY: usize = 256 << 10;
+/// The most text `insert_text` types, in bytes. Since ABI 1.9.
+pub const MAX_INSERT_TEXT: usize = 4000;
 
 pub const BLOCKED_MESSAGES_INTERFACE_NAME: &str = "protoncord.blocked_messages";
 pub const BLOCKED_MESSAGES_INTERFACE_VERSION: u32 = 1;
@@ -107,6 +109,9 @@ pub type SpotifyConfigureFn = unsafe extern "C" fn(*mut c_void, u32) -> Status;
 /// object to send instead.
 pub type SendHookFn = unsafe extern "C" fn(*mut c_void, u64, u64, u64, PcStr, *const TextSinkV1) -> u8;
 pub type SendSetHookFn = unsafe extern "C" fn(*mut c_void, Option<SendHookFn>, *mut c_void) -> Status;
+/// `(context, channel, text)`: types one line of text into the message box
+/// of the conversation Phoenix shows. Since ABI 1.9.
+pub type SendInsertTextFn = unsafe extern "C" fn(*mut c_void, u64, PcStr) -> Status;
 pub type RequestsSetRulesFn = unsafe extern "C" fn(*mut c_void, *const RequestRuleV1, usize) -> Status;
 pub type RequestsSetFlagsFn = unsafe extern "C" fn(*mut c_void, u32) -> Status;
 pub type BlockedMessagesConfigureFn =
@@ -190,6 +195,9 @@ pub struct SendApiV1 {
     /// Sets, or with `None` removes, this plugin's send hook; unloading
     /// removes it.
     pub set_hook: SendSetHookFn,
+    /// Types text into the message box. Hosts before ABI 1.9 end the table
+    /// before it: check `struct_size`.
+    pub insert_text: SendInsertTextFn,
 }
 
 /// One rule for the requests Discord itself makes to its API.
@@ -257,7 +265,7 @@ impl Host {
         let table = self.lookup::<SendApiV1>(SEND_INTERFACE_NAME, SEND_INTERFACE_VERSION)?;
         // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
         let valid = unsafe {
-            (*table).struct_size as usize >= size_of::<SendApiV1>()
+            (*table).struct_size as usize >= std::mem::offset_of!(SendApiV1, insert_text)
                 && (*table).version >= SEND_INTERFACE_VERSION
                 && (&raw const (*table).set_hook).cast::<Option<SendSetHookFn>>().read().is_some()
         };
@@ -614,6 +622,23 @@ impl SendHooks {
     pub fn clear(self) -> Result<(), Status> {
         let table = unsafe { &*self.table };
         status_result(unsafe { (table.set_hook)(table.context, None, std::ptr::null_mut()) })
+    }
+
+    /// Types `text`, one line, into the message box of `channel`, at its
+    /// cursor, as typing it would. Phoenix must be showing that
+    /// conversation, and the user must have clicked something of the
+    /// plugin's in the last five seconds. `UNSUPPORTED` on hosts before ABI
+    /// 1.9.
+    pub fn insert_text(self, channel: u64, text: &str) -> Result<(), Status> {
+        // SAFETY: the validated table outlives the plugin; the field is read
+        // only when the table holds it.
+        unsafe {
+            if ((*self.table).struct_size as usize) < size_of::<SendApiV1>() {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            status_result((table.insert_text)(table.context, channel, PcStr::from_borrowed(text)))
+        }
     }
 }
 

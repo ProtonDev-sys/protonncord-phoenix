@@ -62,6 +62,8 @@ Replaces text in the messages you send by your own rules, kept in `rules.json` i
 
 Write a time in backticks, such as `` `18:30` `` or `` `6:30 pm` ``, and it is sent as a Discord timestamp for the next time it is that time where you are. Everyone sees it in their own time zone.
 
+The calendar button beside the message box puts the time now in the message box, as a time, a date, both, or how long ago it was. Nothing is sent until you send it.
+
 ## NoF1
 
 F1 no longer opens Discord's help centre in your browser. Ctrl+Shift+H still does.

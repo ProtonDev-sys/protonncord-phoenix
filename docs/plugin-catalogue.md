@@ -36,7 +36,7 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | Plugin | What it does | Status |
 |---|---|---|
 | TextReplace | Find/replace and regex rules | done |
-| SendTimestamps | A time written in backticks is sent as a timestamp in everyone's own time zone | done |
+| SendTimestamps | A time written in backticks is sent as a timestamp in everyone's own time zone, and a composer button puts the time now in the message box | done |
 | SilentTyping | Toggle functionality of your own typing indicator globally | done |
 | SilentMessageToggle | A composer button that sends without notifying anyone | done |
 | NoReplyMention | Replies do not ping by default | planned: Phoenix keeps the reply's ping in the composer's reply state, read through an indirect call; the code that starts a reply and sets it is not found yet |

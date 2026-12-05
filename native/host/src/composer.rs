@@ -132,10 +132,120 @@ unsafe impl Sync for State {}
 
 static STATE: OnceLock<State> = OnceLock::new();
 static LAST_CHANNEL: AtomicU64 = AtomicU64::new(0);
+/// How many times Phoenix has drawn a conversation's message box.
+static RENDERS: AtomicU64 = AtomicU64::new(0);
 
 /// The most recent non-zero channel rendered by Phoenix's chat composer.
 pub(crate) fn last_channel() -> u64 {
     LAST_CHANNEL.load(Ordering::Relaxed)
+}
+
+/// The most text `type_text` takes, in bytes.
+pub(crate) const MAX_TYPED_TEXT: usize = 4000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TypeError {
+    /// Empty, too long, or holding a line break or another control
+    /// character, which typing cannot give the message box.
+    Text,
+    /// The message box Phoenix shows last is another conversation's.
+    NotOpen,
+    /// The key handler is not hooked, there is no window yet, or Phoenix
+    /// did not answer the focus press in time.
+    Unavailable,
+    /// Called on Phoenix's own thread, which would have to answer it.
+    PhoenixThread,
+}
+
+/// Whether `text` can be typed: one line, without control characters.
+pub(crate) fn typable(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_TYPED_TEXT && !text.chars().any(char::is_control)
+}
+
+/// Waits up to `limit` for `ready` to give a value.
+fn wait_for<T>(limit: std::time::Duration, ready: impl Fn() -> Option<T>) -> Option<T> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(value) = ready() {
+            return Some(value);
+        }
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Types `text` into the message box of `channel`, at its cursor, as typing
+/// on the keyboard does. Phoenix must be showing that conversation. Blocks
+/// for up to about a second and a half; never call it on Phoenix's thread.
+///
+/// Clicking a button, such as a composer button, takes the keyboard focus,
+/// and characters then go nowhere. So a key press goes first, marked for
+/// the key handler's hook (see `client::no_f1`). Outside a text field,
+/// Phoenix moves the focus to the message box and types the key's letter
+/// there, which a Backspace then takes away. In the message box, the hook
+/// keeps the key from typing anything. The message box takes characters
+/// once it has been drawn with the focus, so they are posted after that
+/// draw, as `WM_CHAR`. If the user is typing in another text field, such
+/// as the search box, the text goes there.
+pub(crate) fn type_text(channel: u64, text: &str) -> Result<(), TypeError> {
+    use std::time::Duration;
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP},
+    };
+    const VK_BACK: usize = 0x08;
+    const BACK_DOWN: isize = (0x0E << 16) | 1;
+    const BACK_UP: isize = BACK_DOWN | (1 << 30) | (1 << 31);
+    static TYPING: Mutex<()> = Mutex::new(());
+    if !typable(text) {
+        return Err(TypeError::Text);
+    }
+    if channel == 0 || last_channel() != channel {
+        return Err(TypeError::NotOpen);
+    }
+    let window = crate::window::handle();
+    if window.is_null() || !crate::client::focus_press_installed() {
+        return Err(TypeError::Unavailable);
+    }
+    // SAFETY: a query about a window handle.
+    if unsafe { GetWindowThreadProcessId(window, std::ptr::null_mut()) == GetCurrentThreadId() } {
+        return Err(TypeError::PhoenixThread);
+    }
+    let _one_at_a_time = TYPING.lock().unwrap_or_else(PoisonError::into_inner);
+    let drawn = RENDERS.load(Ordering::Acquire);
+    crate::client::forget_focus_answer();
+    // SAFETY: a message posted to Phoenix's own window.
+    if unsafe { PostMessageW(window, WM_KEYDOWN, crate::client::FOCUS_KEY, crate::client::FOCUS_PRESS) } == 0 {
+        return Err(TypeError::Unavailable);
+    }
+    let Some(typed_its_letter) = wait_for(Duration::from_secs(1), crate::client::focus_answer) else {
+        return Err(TypeError::Unavailable);
+    };
+    // Without a change of focus nothing is drawn, and the wait runs out.
+    let redrawn = wait_for(Duration::from_millis(500), || (RENDERS.load(Ordering::Acquire) != drawn).then_some(())).is_some();
+    // SAFETY: messages posted to Phoenix's own window, in order.
+    unsafe {
+        if typed_its_letter {
+            PostMessageW(window, WM_KEYDOWN, VK_BACK, BACK_DOWN);
+            PostMessageW(window, WM_KEYUP, VK_BACK, BACK_UP);
+        }
+        for unit in text.encode_utf16() {
+            PostMessageW(window, WM_CHAR, usize::from(unit), 1);
+        }
+    }
+    crate::log(
+        "composer",
+        "INFO",
+        &format!(
+            "typed {} characters into the message box ({}, {})",
+            text.chars().count(),
+            if typed_its_letter { "the focus moved to it" } else { "it had the focus" },
+            if redrawn { "drawn again" } else { "not drawn again" }
+        ),
+    );
+    Ok(())
 }
 
 thread_local! {
@@ -1020,6 +1130,7 @@ unsafe extern "C" fn composer_render_detour(
     }
     if channel_id != 0 {
         LAST_CHANNEL.store(channel_id, Ordering::Relaxed);
+        RENDERS.fetch_add(1, Ordering::Release);
     }
     let previous = CURRENT_CHANNEL.with(|slot| slot.replace((channel_id != 0).then_some(channel_id)));
     let _guard = ChannelGuard(previous);
@@ -1115,5 +1226,28 @@ unsafe extern "C" fn when_apps_detour(
             state.div_size,
         );
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_line_of_text_up_to_the_limit_is_typed() {
+        assert!(typable("<t:1800000000:R>"));
+        assert!(typable("é 😀"));
+        assert!(typable(&"a".repeat(MAX_TYPED_TEXT)));
+        assert!(!typable(""));
+        assert!(!typable(&"a".repeat(MAX_TYPED_TEXT + 1)));
+        assert!(!typable("two\nlines"));
+        assert!(!typable("a\ttab"));
+        assert!(!typable("\u{7f}"));
+    }
+
+    #[test]
+    fn waiting_gives_the_value_or_runs_out() {
+        assert_eq!(wait_for(std::time::Duration::ZERO, || Some(3)), Some(3));
+        assert_eq!(wait_for(std::time::Duration::from_millis(20), || None::<u8>), None);
     }
 }
