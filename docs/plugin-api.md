@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client` and `render`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render` and `theme`.
 
 ## Host APIs
 
@@ -344,6 +344,19 @@ Chat never waits for a renderer. It is asked on the host's own threads once for 
 
 In Rust: `host.render()?.set(|shown| ...)` with `Shown { channel, message, guild, json }`, returning `Option<String>`, and `host.render()?.refresh()`. The `render` module of `protonncord-plugin-kit` reads the JSON into a `Message` and writes answers with `Change`; `change_content(json, |message| ...)` covers a renderer that only changes the text.
 
+### `protoncord.theme` v1 (`theme`, since 1.9)
+
+Reads the themes and draws Phoenix differently on top of the active one. Phoenix's own colours come first, then the active theme's, then each plugin's layer, later plugins over earlier ones.
+
+- `read(sink)` writes JSON: `{"active": "midnight-orchid", "themes": [{"id", "name", "description", "usable"}], "saturation": 1, "fonts": {"text", "code", "headings"}}`. `active` is `null` with Discord's own colours. `saturation` and `fonts` are what Phoenix is drawn with now, every layer applied. A font is `null` where Phoenix's own is used.
+- `select(theme)` switches to the theme with that ID or name, ignoring case. An empty name switches to Discord's own colours. The choice is saved, as the Themes page saves it. Returns `PC_NOT_FOUND` when no theme has that name, and `PC_INVALID_STATE` for a theme that cannot be used.
+- `color(token, rgba)` gives the colour a token is drawn in now, as `0xRRGGBBAA`, every layer applied. Returns `PC_NOT_FOUND` for a token Phoenix does not have.
+- `set_layer(json)` replaces the plugin's layer. A layer takes these keys from [theme.json](themes.md#themejson): `base`, `colors`, `saturation`, `panels` and `fonts`. A layer's `base` replaces the theme's, under the theme's colours. An example is `{"colors": {"background-brand": "#e91e63"}, "fonts": {"text": "Segoe UI"}}`. Empty text removes the layer. Returns `PC_INVALID_ARGUMENT` for JSON that is not a layer, such as an unknown key or a colour that cannot be read.
+
+The layer ends when the plugin unloads. Needs `discord: interface`.
+
+In Rust: `host.theme()?.read()?`, `.select("Midnight Orchid")?`, `.color("text-default")?` and `.set_layer(r#"{"saturation": 0.5}"#)?`.
+
 ## Options in Rust
 
 Most plugins' settings are a few switches and lines of text. `protoncord_phoenix_api::options` keeps them in the plugin's storage and shows them on its page, so a plugin declares them once:
@@ -360,7 +373,7 @@ options.publish("Signature", "Ends each message you send with a line of your own
 options.handle(id, value)?;
 ```
 
-`on(id)` and `text(id)` read the values. A text option is changed with a **Change** button that asks for the new line in a window of the host's, so it needs the `desktop` capability and `desktop: dialogs`. `set_extra(rows)` adds the plugin's own rows after the options, `set_switch(id, on)` changes a switch from the plugin's own code (such as its composer button), and `set_notice(text)` shows what went wrong at the foot of the page until it is cleared. Values live in the storage namespace `options`, keyed by ID.
+`on(id)` and `text(id)` read the values. A text option is changed with a **Change** button that asks for the new line in a window of the host's, so it needs the `desktop` capability and `desktop: dialogs`. `set_extra(rows)` adds the plugin's own rows after the options, `set_switch(id, on)` and `set_text(id, text)` change a switch or a text option from the plugin's own code (such as its composer button or a preset), and `set_notice(text)` shows what went wrong at the foot of the page until it is cleared. Values live in the storage namespace `options`, keyed by ID.
 
 ## Lifecycle guidance
 

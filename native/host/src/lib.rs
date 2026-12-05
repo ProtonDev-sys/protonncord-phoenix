@@ -9,6 +9,7 @@ mod desktop;
 mod devices;
 mod drafts;
 mod editing;
+mod fonts;
 mod gate;
 mod media;
 mod metrics;

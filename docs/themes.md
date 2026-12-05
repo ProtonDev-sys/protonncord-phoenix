@@ -1,6 +1,6 @@
 # ProtonnCord themes
 
-A theme is a folder in `%APPDATA%\ProtonnCord\themes` with a `theme.json` in it. It recolours Phoenix's design tokens, can base itself on one of Phoenix's own themes, set how saturated Phoenix's colours are, and draw an image behind the interface. The folder's name is the theme's ID; any name works.
+A theme is a folder in `%APPDATA%\ProtonnCord\themes` with a `theme.json` in it. It recolours Phoenix's design tokens, can base itself on one of Phoenix's own themes, set how saturated Phoenix's colours are, choose the fonts, and draw an image behind the interface. The folder's name is the theme's ID; any name works.
 
 ```text
 themes\midnight-orchid\theme.json
@@ -21,6 +21,7 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
   "colors": { "background-base-lowest": "#0f0b1a", "text-default": "#ece6ff" },
   "saturation": 1,
   "panels": "#130f20",
+  "fonts": { "text": "Segoe UI", "code": "Cascadia Code" },
   "background": { "image": "sky.gif", "fit": "cover", "opacity": 1.0, "dim": 0.3, "surfaces": 0.7 }
 }
 ```
@@ -34,6 +35,7 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
 | `colors` | Token names to colours. | none |
 | `saturation` | 0 to 1, how saturated Phoenix's colours are: 0 is grey. | 1 |
 | `panels` | One colour for the panels of a gradient client theme. | see below |
+| `fonts` | The fonts for text, code and headings. | Phoenix's |
 | `background` | An image behind the interface. | none |
 
 ## Colours
@@ -57,6 +59,16 @@ An account with one of Discord's gradient client themes has its window, server l
 ### Saturation
 
 `saturation` lowers the saturation of every token colour and of a gradient client theme's panels, on top of the account's own Saturation setting in Accessibility. Like that setting, it does not change images, avatars, role colours or other content.
+
+## Fonts
+
+| Key | Replaces | Default |
+| --- | --- | --- |
+| `text` | `gg sans`, the font of almost all of Phoenix's text | `gg sans` |
+| `code` | `gg sans mono`, in code blocks and inline code | `gg sans mono` |
+| `headings` | `ABC Ginto Nord`, in large headings | `ABC Ginto Nord` |
+
+A font is a family installed in Windows, named as the Fonts settings page shows it, such as `Segoe UI` or `Cascadia Code`. A family that is not installed is left out and Phoenix's own font is used, and the theme's card says so ("Inter is not installed"). Text that names another font, such as emoji, is not changed. Phoenix's bold and other weights use the family's nearest weight.
 
 ## Background
 
@@ -86,6 +98,8 @@ The Themes page lists every folder with a `theme.json`, and says on its card wha
 ## What a theme cannot change
 
 Corner radii, spacing, shadows and the size of text are built into Phoenix's code rather than read from data, so no theme changes them. Phoenix's own **Appearance** settings (zoom, chat font scaling, density) still apply under any theme.
+
+Plugins can lay colours, saturation, `panels` and fonts over the active theme with [`protoncord.theme`](plugin-api.md#protoncordtheme-v1-theme-since-19). What a plugin sets wins over the theme.
 
 ## Sharing a theme
 

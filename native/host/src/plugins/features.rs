@@ -26,6 +26,7 @@ use protoncord_phoenix_api::{
     REQUESTS_INTERFACE_NAME, REQUESTS_INTERFACE_VERSION, SEND_INTERFACE_NAME, SEND_INTERFACE_VERSION,
     CLIENT_INTERFACE_NAME, CLIENT_INTERFACE_VERSION,
     RENDER_INTERFACE_NAME, RENDER_INTERFACE_VERSION,
+    THEME_INTERFACE_NAME, THEME_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -49,6 +50,7 @@ pub(crate) enum LiveInterface {
     Send,
     Client,
     Render,
+    Theme,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,9 +213,9 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: None,
     },
     InterfaceSpec {
-        name: "protoncord.theme",
+        name: THEME_INTERFACE_NAME,
         capability: "theme",
-        live: None,
+        live: Some((LiveInterface::Theme, THEME_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: "protoncord.navigation",
@@ -312,6 +314,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Messaging | LiveInterface::Requests | LiveInterface::Send => {
             startup::site_status(SiteKind::SendGuard)
         }
+        LiveInterface::Theme => crate::startup::palette_status().map_err(str::to_owned),
         LiveInterface::Translation => startup::site_status(SiteKind::Translation),
         LiveInterface::Quests => startup::site_status(SiteKind::QuestBar),
         LiveInterface::Spotify => startup::site_status(SiteKind::Spotify),

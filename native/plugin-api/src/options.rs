@@ -223,6 +223,17 @@ impl Options {
         }
     }
 
+    /// Changes a text option from the plugin's own code, such as a preset
+    /// button, and saves it.
+    pub fn set_text(&self, id: &str, text: &str) -> Result<bool, Status> {
+        match self.index(id) {
+            Some(at) if matches!(self.options[at], Opt::Text { .. }) => {
+                self.set(at, Value::Text(text.trim().chars().take(MAX_TEXT).collect()))
+            }
+            _ => Err(INVALID_ARGUMENT),
+        }
+    }
+
     /// Shows `notice` at the foot of the page until it is cleared with "".
     pub fn set_notice(&self, notice: &str) {
         *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = notice.to_owned();

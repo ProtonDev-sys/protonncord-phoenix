@@ -38,6 +38,7 @@ const THEME: &[&[u8]] = &[
     crate::palette::MANA_THEME_TYPE,
     crate::palette::WINDOW_THEME_OWNERS,
     crate::palette::BUILTIN_THEME_PARSES,
+    crate::fonts::RESOLVE_PANIC,
 ];
 const MESSAGING: &[&[u8]] = &[
     crate::composer::GIFT_WRAP,

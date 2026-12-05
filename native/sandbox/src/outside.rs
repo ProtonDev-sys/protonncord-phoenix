@@ -970,6 +970,34 @@ impl Inner {
                     (table.set_rules)(table.context, rules.as_ptr(), rules.len())
                 }));
             }
+            host::THEME_READ => {
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::THEME, |table: &ThemeApiV1| unsafe {
+                    (table.read)(table.context, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
+            host::THEME_SELECT => {
+                let theme = call.str()?;
+                reply.i32(self.with(protocol::THEME, |table: &ThemeApiV1| unsafe {
+                    (table.select)(table.context, PcStr::from_borrowed(theme))
+                }));
+            }
+            host::THEME_COLOR => {
+                let token = call.str()?;
+                let mut rgba = 0u32;
+                let status = self.with(protocol::THEME, |table: &ThemeApiV1| unsafe {
+                    (table.color)(table.context, PcStr::from_borrowed(token), &mut rgba)
+                });
+                reply.i32(status).u64(u64::from(rgba));
+            }
+            host::THEME_SET_LAYER => {
+                let layer = call.str()?;
+                reply.i32(self.with(protocol::THEME, |table: &ThemeApiV1| unsafe {
+                    (table.set_layer)(table.context, PcStr::from_borrowed(layer))
+                }));
+            }
             host::REQUESTS_SET_FLAGS => {
                 let flags = call.u32()?;
                 reply.i32(self.with(protocol::REQUESTS, |table: &RequestsApiV1| unsafe {

@@ -63,6 +63,10 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// Fonts every Windows has.
+const FONTS: &str =
+    r#"{ "name": "Fonts", "fonts": { "text": "Courier New", "code": "Times New Roman", "headings": "Courier New" } }"#;
+
 pub fn run() -> Result {
     files::build()?;
     let home = files::test_home("looks")?;
@@ -70,6 +74,7 @@ pub fn run() -> Result {
     for case in CASES {
         write(&themes, case.id, case.manifest)?;
     }
+    write(&themes, "fonts", FONTS)?;
     let phoenix = Phoenix::launch(&home, &[])?;
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
     screen::send_to_back(window);
@@ -102,6 +107,13 @@ pub fn run() -> Result {
         wait(&captures, &name, &read, &|capture| changed(&plain, capture) <= 0.01)?;
     }
     println!("Clearing each theme gave Phoenix's own look back, live.");
+    // Fonts change the text, not the surfaces: much of the window's text
+    // moves, and clearing the theme puts every glyph back.
+    activate(&themes, Some("fonts"))?;
+    let seen = wait(&captures, "fonts", &read, &|capture| changed(&plain, capture) >= 0.02)?;
+    println!("A theme's fonts redraw Phoenix's text in them ({:.1}% of the window changed).", changed(&plain, &seen) * 100.0);
+    activate(&themes, None)?;
+    wait(&captures, "fonts-off", &read, &|capture| changed(&plain, capture) <= 0.01)?;
     // The two themes that change the most, one after the other.
     activate(&themes, Some("green"))?;
     wait(&captures, "switch-green", &read, &|capture| report(capture, green) >= 0.8)?;

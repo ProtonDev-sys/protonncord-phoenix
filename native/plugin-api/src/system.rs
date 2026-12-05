@@ -335,7 +335,7 @@ fn bytes_sink(output: &mut Vec<u8>) -> BytesSinkV1 {
     BytesSinkV1 { context: (&raw mut *output).cast(), write: gather_bytes }
 }
 
-fn text_sink(output: &mut String) -> TextSinkV1 {
+pub(crate) fn text_sink(output: &mut String) -> TextSinkV1 {
     TextSinkV1 { context: (&raw mut *output).cast(), write: gather_text }
 }
 

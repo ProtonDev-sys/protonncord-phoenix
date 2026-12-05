@@ -33,6 +33,8 @@ mod render;
 pub use render::*;
 mod system;
 pub use system::*;
+mod theme;
+pub use theme::*;
 
 pub const ABI_MINOR: u16 = 9;
 pub const ABI_VERSION: u32 = ((ABI_MAJOR as u32) << 16) | ABI_MINOR as u32;
@@ -2651,6 +2653,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ClientApiV1, set), 16);
         assert_eq!(std::mem::offset_of!(ClientApiV1, clear), 24);
         assert_eq!(size_of::<ClientApiV1>(), 32);
+        assert_eq!(std::mem::offset_of!(ThemeApiV1, read), 16);
+        assert_eq!(std::mem::offset_of!(ThemeApiV1, set_layer), 40);
+        assert_eq!(size_of::<ThemeApiV1>(), 48);
         assert_eq!(size_of::<PluginDescriptorV1>(), 104);
     }
 
