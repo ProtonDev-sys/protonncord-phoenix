@@ -944,6 +944,49 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(choose_sounds),
+}, Check {
+    folder: "no-masked-url-paste",
+    lines: &[
+        "[protonncord.no-masked-url-paste] active",
+        "no-masked-paste is on, as a plugin asked",
+        "a link pasted over a selection was pasted as it is",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(paste_a_link_over_text),
+}, Check {
+    folder: "split-large-messages",
+    lines: &[
+        "[protonncord.split-large-messages] active",
+        "long-messages is on, as a plugin asked",
+        "a message over the length limit goes on to the send hooks",
+        "sent a long message in 2 parts",
+    ],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(send_just_over_the_limit),
+}, Check {
+    folder: "message-compression",
+    lines: &[
+        "[protonncord.message-compression] active",
+        "long-messages is on, as a plugin asked",
+        "compressed a message of 4",
+        "a message over the length limit goes on to the send hooks",
+        "expanded a compressed message",
+    ],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(send_a_compressed_message),
+}, Check {
+    folder: "invisible-chat",
+    lines: &[
+        "[protonncord.invisible-chat] active",
+        "hid 21 characters in the message box",
+        "opened a hidden message with a saved password",
+    ],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(send_a_hidden_message),
 }];
 
 /// A game the probe gives Phoenix's presence, as if it were playing one.
@@ -1201,6 +1244,133 @@ fn send_with_ington(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
+/// Types a word, selects it, pastes a link over it and sends it: the link
+/// goes as it is, not as `[word](link)`.
+fn paste_a_link_over_text(phoenix: &Phoenix, captures: &Path) -> Result {
+    const VK_A: usize = 0x41;
+    const VK_V: usize = 0x56;
+    let window = open_the_test_dm(phoenix, captures, "paste")?;
+    let stamp = stamp().to_string();
+    let link = format!("https://example.com/maskcheck/{stamp}");
+    let _saved = crate::clipboard::Saved::take();
+    if !crate::clipboard::set_text(&link) {
+        return Err("the clipboard is busy".into());
+    }
+    screen::type_text(window, "linktext");
+    thread::sleep(Duration::from_secs(1));
+    screen::press_with_control(phoenix.pid, window, VK_A, 0x1e)?;
+    screen::press_with_control(phoenix.pid, window, VK_V, 0x2f)?;
+    thread::sleep(Duration::from_secs(1));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("paste-typed.bmp"));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("paste-sent.bmp"));
+    let lines = screen::read_text(&capture)?;
+    let shown = stamped_line(&lines, &stamp)?;
+    if !shown.contains("maskcheck") || shown.contains("linktext") {
+        return Err(format!("the sent line reads \"{shown}\", not the link alone"));
+    }
+    Ok(())
+}
+
+/// The test account's limit on a message: it has Nitro.
+const ACCOUNT_LIMIT: usize = 4000;
+
+/// Sends a message one character over the account's limit, ending in a
+/// word of its own: it arrives as two messages, the second that word.
+fn send_just_over_the_limit(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "split")?;
+    let stamp = stamp();
+    let (head, tail) = (format!("splitcheck {stamp} "), format!(" tail{stamp}"));
+    let mut filler = "word ".repeat(ACCOUNT_LIMIT / 5);
+    filler.truncate(ACCOUNT_LIMIT + 1 - head.len() - tail.len());
+    let text = format!("{head}{filler}{tail}");
+    if text.chars().count() != ACCOUNT_LIMIT + 1 {
+        return Err(format!("made a message of {} characters, not {}", text.chars().count(), ACCOUNT_LIMIT + 1));
+    }
+    screen::type_text(window, &text);
+    thread::sleep(Duration::from_secs(2));
+    screen::capture(window)?.save(&captures.join("split-typed.bmp"));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(15));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("split-sent.bmp"));
+    let lines = screen::read_text(&capture)?;
+    if lines.iter().any(|line| line.text.contains("could not be delivered")) {
+        return Err("Phoenix says a part could not be delivered".into());
+    }
+    let last = lines
+        .iter()
+        .filter(|line| line.text.contains(&format!("tail{stamp}")) || line.text.contains(&format!("tai1{stamp}")))
+        .max_by_key(|line| line.y)
+        .ok_or("the second part is not shown")?;
+    println!("split: the second part reads \"{}\"", last.text);
+    Ok(())
+}
+
+/// Sends a long message that compresses well: Discord gets it compressed,
+/// and chat draws what Discord sent back expanded.
+fn send_a_compressed_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "compress")?;
+    let stamp = stamp();
+    let mut text = format!("compresscheck {stamp}");
+    while text.chars().count() <= ACCOUNT_LIMIT + 100 {
+        text.push_str(" the same few words again");
+    }
+    screen::type_text(window, &text);
+    thread::sleep(Duration::from_secs(2));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(15));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("compress-sent.bmp"));
+    let lines = screen::read_text(&capture)?;
+    if lines.iter().any(|line| line.text.contains("could not be delivered")) {
+        return Err("Phoenix says the message could not be delivered".into());
+    }
+    let shown = stamped_line(&lines, &format!("compresscheck {stamp}"))?;
+    if !shown.contains("compresscheck") {
+        return Err(format!("the sent message reads \"{shown}\", not expanded"));
+    }
+    Ok(())
+}
+
+/// Hides a secret in a cover line with the composer button and sends it:
+/// chat draws the cover with the secret opened under it.
+fn send_a_hidden_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "hidden")?;
+    let stamp = stamp();
+    let (secret, cover) = (format!("secretcheck{stamp}"), format!("cover check {stamp}"));
+    click_the_composer_button(window, captures, "hidden-button")?;
+    for (title, text, button, name) in [
+        ("Hidden message", secret.as_str(), "Next", "hidden-secret"),
+        ("Message everyone sees, two words or more", cover.as_str(), "Hide", "hidden-cover"),
+    ] {
+        let (dialog, _) = plugin_window(phoenix, captures, title, name)?;
+        if !screen::type_in_dialog(dialog, text) {
+            return Err(format!("the \"{title}\" window has no text box"));
+        }
+        thread::sleep(Duration::from_secs(1));
+        press(phoenix, dialog, title, button)?;
+    }
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("hidden-typed.bmp"));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("hidden-sent.bmp"));
+    let lines = screen::read_text(&capture)?;
+    stamped_line(&lines, &cover)?;
+    let under = below(&lines, &format!("check {stamp}"))?;
+    if !under.iter().take(3).any(|line| line.text.contains(&secret)) {
+        let read: Vec<&str> = under.iter().take(3).map(|line| line.text.as_str()).collect();
+        return Err(format!("the secret is not drawn under the cover: below it reads {read:?}"));
+    }
+    Ok(())
+}
+
 /// A plugin's options as saved: each option's ID and value.
 type Values = &'static [(&'static str, &'static [u8])];
 
@@ -1224,6 +1394,9 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ),
     // Bots' roles too, so a channel where bots post has roles to show.
     ("show-roles-in-chat", "protonncord.show-roles-in-chat", &[("bots", &[1])]),
+    // The test account has Nitro, so its limit is 4000 characters.
+    ("split-large-messages", "protonncord.split-large-messages", &[("nitro", &[1])]),
+    ("message-compression", "protonncord.message-compression", &[("nitro", &[1])]),
     // Silent, so a check plays nothing out loud.
     ("notification-volume", "protonncord.notification-volume", &[("volume", b"0")]),
     ("ignore-activities", "protonncord.ignore-activities", &[("names", b"Probe Game")]),

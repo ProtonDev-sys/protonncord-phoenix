@@ -9,8 +9,70 @@
 //! fails, as it does on a desktop without one: Phoenix then goes by the
 //! positions of the posted messages, wherever the user's mouse is.
 
+//!
+//! Posted key presses carry no modifiers: Phoenix asks `GetKeyState`
+//! whether Ctrl is down, and the real keyboard says no. While the test
+//! sets the event `Local\ProtonCordTestControl-<pid>`, Ctrl reads as held,
+//! so a posted V pastes and a posted A selects everything.
+
 use crate::log;
-use std::ffi::c_void;
+use std::{
+    ffi::c_void,
+    sync::OnceLock,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+/// The event that says Ctrl is held, and `GetKeyState` as Phoenix imported it.
+static CONTROL: OnceLock<usize> = OnceLock::new();
+static GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
+
+/// What the event is called for the Phoenix of `pid`.
+fn control_event_name(pid: u32) -> String {
+    format!("Local\\ProtonCordTestControl-{pid}")
+}
+
+/// Ctrl is down while the test says so; everything else as Windows says.
+unsafe extern "system" fn get_key_state(key: i32) -> i16 {
+    const VK_CONTROL: i32 = 0x11;
+    const VK_LCONTROL: i32 = 0xa2;
+    const DOWN: i16 = i16::MIN;
+    if matches!(key, VK_CONTROL | VK_LCONTROL)
+        && let Some(&event) = CONTROL.get()
+        // SAFETY: the event handle lives for the process.
+        && unsafe { WaitForSingleObject(event as _, 0) } == 0
+    {
+        return DOWN;
+    }
+    let original = GET_KEY_STATE.load(Ordering::Acquire);
+    // SAFETY: Phoenix's own import, of this signature, saved before the
+    // slot was replaced.
+    let original: unsafe extern "system" fn(i32) -> i16 = unsafe { std::mem::transmute(original) };
+    unsafe { original(key) }
+}
+
+/// Makes the event and puts `get_key_state` in Phoenix's import of it.
+fn hold_control(image: &protoncord_hook::Image) {
+    let Some(slot) = image.find_import("user32.dll", "GetKeyState") else {
+        log("test-input", "ERROR", "Phoenix does not import GetKeyState");
+        return;
+    };
+    let name: Vec<u16> = control_event_name(std::process::id()).encode_utf16().chain([0]).collect();
+    // SAFETY: a manual-reset event, not signalled, with a valid name.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if event.is_null() {
+        log("test-input", "ERROR", "cannot make the event that holds Ctrl");
+        return;
+    }
+    let _ = CONTROL.set(event as usize);
+    // SAFETY: the import slot is a readable pointer-sized word of the image.
+    GET_KEY_STATE.store(unsafe { (slot as *const usize).read_unaligned() }, Ordering::Release);
+    // SAFETY: replaces an import slot with a function of the same signature,
+    // before Phoenix has started; the original is saved above.
+    if let Err(error) = unsafe { image.patch(slot, &(get_key_state as *const () as usize).to_le_bytes()) } {
+        log("test-input", "ERROR", &format!("cannot hook GetKeyState: {error}"));
+    }
+}
 
 /// Claims the mouse will be reported leaving, and never reports it.
 unsafe extern "system" fn track_mouse_event(_: *mut c_void) -> i32 {
@@ -44,5 +106,6 @@ pub fn install() {
             return;
         }
     }
+    hold_control(&image);
     log("test-input", "INFO", "posted mouse input is taken as the mouse's own");
 }

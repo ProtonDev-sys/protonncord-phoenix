@@ -52,6 +52,12 @@ pub const TWEAK_IMAGE_QUALITY: &str = "image-quality";
 /// YouTube embeds play without ads: the host adds a script of its own to
 /// the player's view. Needs `discord: interface`.
 pub const TWEAK_YOUTUBE_ADBLOCK: &str = "youtube-adblock";
+/// Pasting a link over selected text in the message box pastes the link,
+/// not a masked link. Needs `discord: interface`.
+pub const TWEAK_NO_MASKED_PASTE: &str = "no-masked-paste";
+/// A message over Discord's length limit goes on to the send hooks instead
+/// of being refused; a hook must make it fit. Needs `messages: rewrite`.
+pub const TWEAK_LONG_MESSAGES: &str = "long-messages";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

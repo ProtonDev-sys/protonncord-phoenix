@@ -743,6 +743,36 @@ pub fn press_key(window: HWND, vk: usize, scan: isize) {
     }
 }
 
+/// Posts a press of the key `vk` with Ctrl held, as Phoenix sees it: the
+/// host's test input reads Ctrl as down while its event is set (see
+/// native/host/src/test_input.rs). The real keyboard is never used.
+pub fn press_with_control(pid: u32, window: HWND, vk: usize, scan: isize) -> Result {
+    use windows::{
+        Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SetEvent},
+        },
+        core::HSTRING,
+    };
+    let name = HSTRING::from(format!("Local\\ProtonCordTestControl-{pid}"));
+    // SAFETY: opens a named event of the test Phoenix for setting.
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) }
+        .map_err(|error| format!("the test Phoenix cannot be told Ctrl is held: {error}"))?;
+    // SAFETY: the event was opened above and is closed below.
+    unsafe {
+        let _ = SetEvent(event);
+    }
+    thread::sleep(Duration::from_millis(100));
+    press_key(window, vk, scan);
+    thread::sleep(Duration::from_millis(500));
+    // SAFETY: as above.
+    unsafe {
+        let _ = ResetEvent(event);
+        let _ = CloseHandle(event);
+    }
+    Ok(())
+}
+
 /// The window's title.
 pub fn title(window: HWND) -> String {
     let mut text = [0u16; 512];

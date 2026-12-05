@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.message-compression",
+  "name": "MessageCompression",
+  "version": "0.1.0",
+  "library": "protonncord_message_compression_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["send", "render", "client", "settings", "storage"],
+  "permissions": { "messages": ["read", "display", "rewrite"] },
+  "description": "Compresses a message longer than Discord allows so it fits, and expands such messages when shown.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "MessageCompression",
+    "description": "Compresses a message longer than Discord allows so it fits, and expands such messages when shown.",
+    "items": [
+      {"kind": "section", "title": "Compressing"},
+      {"kind": "switch", "id": "nitro", "title": "Nitro's limit", "subtitle": "Compress only past 4000 characters, which Discord allows with Nitro", "checked": false}
+    ]
+  }
+}

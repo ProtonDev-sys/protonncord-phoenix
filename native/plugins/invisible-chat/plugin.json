@@ -1,0 +1,26 @@
+{
+  "id": "protonncord.invisible-chat",
+  "name": "InvisibleChat",
+  "version": "0.1.0",
+  "library": "protonncord_invisible_chat_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["send", "render", "menus", "desktop", "settings", "storage"],
+  "permissions": {
+    "discord": ["interface"],
+    "messages": ["read", "display", "rewrite", "read_selected"],
+    "desktop": ["dialogs"]
+  },
+  "description": "Hides an encrypted message inside an ordinary-looking one.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "InvisibleChat",
+    "description": "Hides an encrypted message inside an ordinary-looking one.",
+    "items": [
+      {"kind": "section", "title": "Passwords", "subtitle": "Each opens hidden messages; the first hides yours"},
+      {"kind": "button", "id": "passwords.change", "title": "Passwords", "subtitle": "Separated by commas · “password, Password”", "label": "Change"}
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "id": "protonncord.split-large-messages",
+  "name": "SplitLargeMessages",
+  "version": "0.1.0",
+  "library": "protonncord_split_large_messages_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["send", "actions", "client", "tasks", "desktop", "settings", "storage"],
+  "permissions": {
+    "discord": ["interface"],
+    "messages": ["rewrite", "send"],
+    "desktop": ["dialogs", "clipboard"]
+  },
+  "description": "Sends a message longer than Discord allows in parts.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "SplitLargeMessages",
+    "description": "Sends a message longer than Discord allows in parts.",
+    "items": [
+      {"kind": "section", "title": "Splitting"},
+      {"kind": "switch", "id": "lines", "title": "At line ends first", "subtitle": "Off, at spaces first; either way a part may end mid-word only when it has to", "checked": true},
+      {"kind": "switch", "id": "nitro", "title": "Nitro's limit", "subtitle": "Parts of up to 4000 characters, which Discord allows with Nitro", "checked": false},
+      {"kind": "button", "id": "wait.change", "title": "Seconds between parts", "subtitle": "From 0.5 to 10 · “1”", "label": "Change"}
+    ]
+  }
+}

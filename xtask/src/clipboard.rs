@@ -126,6 +126,22 @@ pub fn empty() {
     }
 }
 
+/// Puts `text` on the clipboard, for a check that pastes. Take a [`Saved`]
+/// copy first.
+pub fn set_text(text: &str) -> bool {
+    if !open() {
+        return false;
+    }
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    // SAFETY: the clipboard is open, and closed again at once.
+    unsafe {
+        let _ = EmptyClipboard();
+        put(UNICODE_TEXT, &bytes);
+        let _ = CloseClipboard();
+    }
+    true
+}
+
 /// The text on the clipboard, if it holds text.
 pub fn text() -> Option<String> {
     if !open() {
