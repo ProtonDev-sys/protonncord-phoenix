@@ -386,18 +386,18 @@ Needs: `protoncord.presence`, `net`, and the companion-process bridges in `captu
 
 | Plugin | What it does | Status |
 |---|---|---|
-| MusicControls | Control Spotify and other players, with lyrics | planned |
+| MusicControls | Control Spotify and other players, with lyrics | planned: no interface gives plugins the system's media session, what a player is playing or control of it |
 | CustomRPC | Add a fully customisable Rich Presence (Game status) to your Discord profile | done |
-| RpcEditor | Edit the type and content of any Rich Presence | planned |
-| RichPresence hub | Folds in AppleMusic, LastFM and MusicRichPresence | planned |
-| SteamStatusSync | Match your Steam status to your Discord status | planned |
-| RpcStats | Rich presence showing your message stats | planned |
-| SpotifyActivityToggle | A button to turn showing Spotify on and off | planned |
-| GameActivityToggle | A button to turn showing your game on and off | planned |
+| RpcEditor | Change the type and text of any activity your profile shows | done |
+| RichPresence hub | Folds in AppleMusic, LastFM and MusicRichPresence | planned: AppleMusic and MusicRichPresence need the system's media session, which no interface gives; LastFM needs a Last.fm API key, which a check does not have |
+| SteamStatusSync | Match your Steam status to your Discord status | planned: it tells Steam through `steam://` links on each status change, and a plugin may open only web links, just after a click |
+| RpcStats | An activity counting the messages you sent today, or since it started | done |
+| SpotifyActivityToggle | A button beside the message box turns showing your Spotify activity on and off | done |
+| GameActivityToggle | A button beside the message box turns showing your game on and off | done |
 | XSOverlay | Discord notifications in the XSOverlay VR overlay | planned: the events are there, but XSOverlay listens on a local UDP port and `net` only makes HTTPS requests |
-| OrbolayBridge | Connect to the Orbolay overlay | planned |
-| DiscordMCP | A local MCP server for AI tools to use your Discord | planned |
-| TriviaAI | A plugin that helps you answer trivia questions using AI | planned |
+| OrbolayBridge | Connect to the Orbolay overlay | planned: Orbolay listens on a local WebSocket, and `net` only makes HTTPS requests to public hosts |
+| DiscordMCP | A local MCP server for AI tools to use your Discord | planned: a plugin cannot run a server; the sandbox has no sockets |
+| TriviaAI | A plugin that helps you answer trivia questions using AI | planned: needs an AI service's API key, which a check does not have |
 
 ## Appearance
 
@@ -426,22 +426,22 @@ Small, but people install them:
 
 | Plugin | What it does | Status |
 |---|---|---|
-| Moyai | 🗿 sound when someone sends 🗿 | planned |
-| Soggy | A soggy cat that plays a song when clicked | planned |
-| Animalese | Read messages out in Animal Crossing voices | planned |
-| KeyboardSounds | Typewriter sounds as you type | planned |
-| WigglyText | Wiggly text with ~~ marks | planned |
-| PartyMode | Everything spins and shakes | planned |
-| CursorBuddy | A pet that follows your cursor | planned |
-| Ingtoninator | Adds -ington to the end of words | planned |
-| Jumpscare | A rare jumpscare when you open a channel | planned |
-| Equissant | Click the Equicord logo enough and something happens | planned |
-| SecretRingTone | Always play Discord's secret ringtone | planned |
-| HopOn | Replies "hop on" when someone mentions a game | planned |
+| Moyai | 🗿 sound when someone sends 🗿 | planned: a plugin can play only a sound from Windows' Media folder, with a notification, so not the boom |
+| Soggy | A soggy cat that plays a song when clicked | planned: plugins have no surface to draw on, and cannot play a song |
+| Animalese | Read messages out in Animal Crossing voices | planned: a plugin cannot play sound of its own |
+| KeyboardSounds | Typewriter sounds as you type | planned: a plugin cannot play sound of its own, and is not told of keys typed |
+| WigglyText | Wiggly text with ~~ marks | planned: a renderer changes a message's text but cannot animate it |
+| PartyMode | Everything spins and shakes | planned: plugins have no surface to draw on and cannot move Phoenix's |
+| CursorBuddy | A pet that follows your cursor | planned: plugins have no surface to draw on |
+| Ingtoninator | Adds -ington to a random word of each message you send | done |
+| Jumpscare | A rare jumpscare when you open a channel | planned: plugins have no surface to draw on, and cannot play sound of their own |
+| Equissant | Click the Equicord logo enough and something happens | left out: Phoenix has no Equicord logo to click |
+| SecretRingTone | Always play Discord's secret ringtone | planned: where Phoenix picks its ringtone is not found yet |
+| HopOn | Replies "hop on" when someone mentions a game | planned: kept for later, as the user asked |
 | Petpet | Adds a /petpet slash command to create headpet gifs from any image | left out: a command can only send text, and this needs to fetch an image, draw a GIF and upload it |
 | TalkInReverse | Reverses the message content before sending it | done |
-| Remix | Edit images before you send them | planned |
-| LoadingQuotes | Your own quotes on the loading screen | planned |
+| Remix | Edit images before you send them | planned: the screen where Phoenix shows a file before it is sent is not found yet |
+| LoadingQuotes | Your own quotes on the loading screen | planned: where Phoenix draws its loading screen's quotes is not found yet |
 
 ## Built into the host
 
