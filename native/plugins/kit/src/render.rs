@@ -35,6 +35,14 @@ pub struct Message {
     pub timestamp: u64,
     pub attachments: usize,
     pub embeds: usize,
+    pub stickers: Vec<Sticker>,
+}
+
+/// One of a message's stickers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sticker {
+    pub id: u64,
+    pub name: String,
 }
 
 fn id(value: &Value) -> u64 {
@@ -61,6 +69,16 @@ pub fn message(json: &str) -> Option<Message> {
         timestamp: value["timestamp"].as_u64().unwrap_or(0),
         attachments: value["attachments"].as_u64().unwrap_or(0) as usize,
         embeds: value["embeds"].as_u64().unwrap_or(0) as usize,
+        stickers: value["stickers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|sticker| Sticker {
+                id: id(&sticker["id"]),
+                name: sticker["name"].as_str().unwrap_or_default().to_owned(),
+            })
+            .filter(|sticker| sticker.id != 0)
+            .collect(),
     })
 }
 
@@ -75,6 +93,8 @@ pub struct Change {
     pub hide: bool,
     /// Draw the message without its attachments and embeds.
     pub hide_media: bool,
+    /// Draw the message without its stickers.
+    pub hide_stickers: bool,
 }
 
 impl Change {
@@ -95,7 +115,7 @@ impl Change {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.content.is_none() && self.accessories.is_empty() && !self.hide && !self.hide_media
+        self.content.is_none() && self.accessories.is_empty() && !self.hide && !self.hide_media && !self.hide_stickers
     }
 
     /// The renderer's answer, or `None` when it changes nothing.
@@ -116,6 +136,9 @@ impl Change {
         if self.hide_media {
             answer["hide_media"] = json!(true);
         }
+        if self.hide_stickers {
+            answer["hide_stickers"] = json!(true);
+        }
         Some(answer.to_string())
     }
 }
@@ -132,7 +155,7 @@ pub fn change_content(json: &str, change: impl FnOnce(&Message) -> Option<String
 mod tests {
     use super::*;
 
-    const SHOWN: &str = r#"{"id":"12","channel_id":"34","guild_id":null,"author":{"id":"56","username":"someone","global_name":null,"bot":false},"content":"hi","type":19,"flags":4,"timestamp":1700000000000,"attachments":1,"embeds":0}"#;
+    const SHOWN: &str = r#"{"id":"12","channel_id":"34","guild_id":null,"author":{"id":"56","username":"someone","global_name":null,"bot":false},"content":"hi","type":19,"flags":4,"timestamp":1700000000000,"attachments":1,"embeds":0,"stickers":[{"id":"78","name":"Wave"}]}"#;
 
     #[test]
     fn the_message_is_read() {
@@ -141,6 +164,7 @@ mod tests {
         assert_eq!(message.author.shown_name(), "someone");
         assert_eq!((message.kind, message.flags, message.attachments), (19, 4, 1));
         assert_eq!(message.content, "hi");
+        assert_eq!(message.stickers, vec![Sticker { id: 78, name: "Wave".into() }]);
     }
 
     #[test]
@@ -148,6 +172,8 @@ mod tests {
         assert_eq!(Change::default().answer(), None);
         assert_eq!(Change::hide().answer().as_deref(), Some(r#"{"hide":true}"#));
         assert_eq!(Change::hide_media().answer().as_deref(), Some(r#"{"hide_media":true}"#));
+        let stickers = Change { hide_stickers: true, ..Change::default() };
+        assert_eq!(stickers.answer().as_deref(), Some(r#"{"hide_stickers":true}"#));
         assert_eq!(change_content(SHOWN, |_| Some("hi".into())), None);
         assert_eq!(change_content(SHOWN, |_| Some("ho".into())).as_deref(), Some(r#"{"content":"ho"}"#));
     }

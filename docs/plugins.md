@@ -308,6 +308,10 @@ Each message's menu gets **Husk**, which reacts to the message as you with the h
 
 Discord opens the channel or DM you last had open when it starts, instead of Friends. It opens it the way a `discord://` link would, once you are signed in. Starting Discord from a link keeps the link's channel. Switching accounts is not followed yet.
 
+## StickerBlocker
+
+**Block Sticker** on a message's menu blocks the message's stickers. Every message with a blocked sticker is then drawn without it, with a small line naming it. **Unblock Sticker** on the menu unblocks a message's stickers, and the plugin's page lists the blocked ones, each with **Unblock**. Block Sticker shows on every message's menu and does nothing on one without a sticker. Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

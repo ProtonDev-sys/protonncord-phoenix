@@ -604,6 +604,17 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(reopen_the_test_dm),
+}, Check {
+    folder: "sticker-blocker",
+    lines: &[
+        "[protonncord.sticker-blocker] active",
+        "blocked a sticker",
+        "a plugin changed how a message is drawn",
+        "unblocked a sticker",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(block_a_sticker),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -2105,6 +2116,12 @@ fn pick_from_the_menu(window: HWND, captures: &Path, name: &str, line: &str, lin
     click_in_menu(window, captures, name, sent.center(), None, item)
 }
 
+/// Opens the menu of what is drawn at `(x, y)` with a right-click and
+/// clicks `item` on it.
+fn pick_from_the_menu_at(window: HWND, captures: &Path, name: &str, at: (i32, i32), item: &str) -> Result {
+    click_in_menu(window, captures, name, at, None, item)
+}
+
 /// Right-clicks `at` and clicks `item` on the menu that opens, if it reads
 /// `confirm`, saving captures of the menu and of what followed.
 fn click_in_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), confirm: Option<&str>, item: &str) -> Result {
@@ -2721,6 +2738,93 @@ fn react_from_the_menu(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err("the reaction is still shown after clicking it; see husk-removed.bmp".into());
     }
     println!("Clicking the reaction took it off again.");
+    Ok(())
+}
+
+/// How much of the band under the shown line holding `stamp` is in bright
+/// colour, as a sticker is: chat's text is white or grey and its
+/// background dark.
+fn colour_under(capture: &screen::Capture, lines: &[screen::Line], stamp: &str) -> Result<f64> {
+    let line = lines
+        .iter()
+        .filter(|line| line.text.contains(stamp))
+        .max_by_key(|line| line.y)
+        .ok_or_else(|| format!("the line with {stamp} is not shown"))?;
+    let (mut colour, mut all) = (0u32, 0u32);
+    for y in (line.bottom..(line.bottom + 180).min(capture.height)).step_by(2) {
+        for x in ((line.x - 10).max(0)..(line.x + 200).min(capture.width)).step_by(2) {
+            let [r, g, b] = capture.pixel(x, y);
+            let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+            all += 1;
+            colour += u32::from(high > 120 && high - low > 60);
+        }
+    }
+    Ok(f64::from(colour) / f64::from(all.max(1)))
+}
+
+/// Sends a stamped line, then the standard sticker Wave under it, blocks
+/// the sticker from its menu and checks it is gone with a line naming it,
+/// then unblocks it and checks it is back.
+fn block_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "sticker")?;
+    let (line, _) = send_another(window, captures, "sticker", "sticker check")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default().to_owned();
+    // The sticker button is the third of the message box's five, at a fixed
+    // distance from the window's bottom right.
+    let size = screen::capture(window)?;
+    screen::click(window, size.width - 125, size.height - 45);
+    thread::sleep(Duration::from_secs(3));
+    screen::type_text(window, "wave");
+    thread::sleep(Duration::from_secs(3));
+    let picker = screen::capture(window)?;
+    picker.save(&captures.join("sticker-picker.bmp"));
+    let read: String = screen::read_text(&picker)?.iter().map(|shown| squeezed(&shown.text)).collect();
+    if !read.contains("fromcheerfulchoco") {
+        screen::press_key(window, 0x1b, 0x01);
+        return Err("the sticker picker does not offer Wave from Cheerful Choco; see sticker-picker.bmp".into());
+    }
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(8));
+    let (capture, lines) = at_present(window, captures, "sticker-shown")?;
+    let before = colour_under(&capture, &lines, &stamp)?;
+    if before < 0.05 {
+        return Err(format!("no sticker is shown under the line ({:.1}%); see sticker-shown.bmp", before * 100.0));
+    }
+    let sent = lines.iter().filter(|shown| shown.text.contains(&stamp)).max_by_key(|shown| shown.y).ok_or("the line is gone")?;
+    pick_from_the_menu_at(window, captures, "sticker-block", (sent.x + 80, sent.bottom + 80), "Block Sticker")?;
+    thread::sleep(Duration::from_secs(3));
+    let (capture, lines) = at_present(window, captures, "sticker-blocked")?;
+    let blocked = colour_under(&capture, &lines, &stamp)?;
+    if blocked > before / 4.0 {
+        return Err(format!("the sticker is still shown ({:.1}%, was {:.1}%); see sticker-blocked.bmp", blocked * 100.0, before * 100.0));
+    }
+    let named = below(&lines, &stamp)?
+        .into_iter()
+        .find(|next| next.text.contains("Blocked sticker"))
+        .ok_or("no line under the sent one reads \"Blocked sticker\"; see sticker-blocked.bmp")?;
+    if !named.text.contains("Wave") {
+        return Err(format!("the line reads \"{}\", not the sticker's name", named.text));
+    }
+    // The plugin's page lists it, with Unblock.
+    let page = crate::e2e::plugin_page(phoenix, window, captures, "StickerBlocker", |text| text == "Wave", "sticker-page")?;
+    if !page.iter().any(|shown| shown.text == "Unblock") {
+        return Err("the page lists Wave without Unblock; see sticker-page.bmp".into());
+    }
+    screen::press_key(window, 0x1b, 0x01);
+    thread::sleep(Duration::from_secs(3));
+    let (_, lines) = at_present(window, captures, "sticker-closed")?;
+    let named = below(&lines, &stamp)?
+        .into_iter()
+        .find(|next| next.text.contains("Blocked sticker"))
+        .ok_or("the chat is not shown again after the page; see sticker-closed.bmp")?;
+    pick_from_the_menu_at(window, captures, "sticker-unblock", named.center(), "Unblock Sticker")?;
+    thread::sleep(Duration::from_secs(3));
+    let (capture, lines) = at_present(window, captures, "sticker-back")?;
+    let back = colour_under(&capture, &lines, &stamp)?;
+    if back < before / 2.0 {
+        return Err(format!("the sticker did not come back ({:.1}%, was {:.1}%); see sticker-back.bmp", back * 100.0, before * 100.0));
+    }
+    println!("The sticker under the line: {:.1}%, blocked {:.1}%, back {:.1}%.", before * 100.0, blocked * 100.0, back * 100.0);
     Ok(())
 }
 
