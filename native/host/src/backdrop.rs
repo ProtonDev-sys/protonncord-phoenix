@@ -160,6 +160,9 @@ static PATCHED: RwLock<Vec<Originals>> = RwLock::new(Vec::new());
 /// Quad instance buffers mapped for writing, with their data and the size of
 /// the window they are laid out in, until unmapped.
 static MAPPED: Mutex<Vec<(usize, usize, u32, (f32, f32))>> = Mutex::new(Vec::new());
+/// The buffers of records GPUI maps in any window, to be changed as they
+/// are unmapped: resource, mapped memory, record count and size.
+static SCENE: Mutex<Vec<(usize, usize, u32, u32)>> = Mutex::new(Vec::new());
 /// What GPUI is drawing on each of its contexts while a background is shown.
 static FRAMES: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 /// Whether `FRAMES` holds anything, so the hooks pass through without a lock
@@ -883,39 +886,78 @@ unsafe extern "system" fn map_detour(
     let result = unsafe {
         std::mem::transmute::<usize, MapFn>(originals.map)(context, resource, subresource, kind, flags, mapped)
     };
-    if result >= 0
-        && !mapped.is_null()
-        && let Some(target) = target_of(context)
-    {
-        let _ = std::panic::catch_unwind(|| {
-            // SAFETY: a live resource just mapped; `mapped` was filled in.
-            unsafe {
-                let Some(buffer) = ID3D11Resource::from_raw_borrowed(&resource)
-                    .and_then(|resource| resource.cast::<ID3D11Buffer>().ok())
-                else {
-                    return;
-                };
-                let mut desc = D3D11_BUFFER_DESC::default();
-                buffer.GetDesc(&mut desc);
-                if desc.StructureByteStride == QUAD_SIZE && kind == MAP_WRITE_DISCARD && !(*mapped).pData.is_null() {
-                    let mut known = MAPPED.lock().unwrap_or_else(PoisonError::into_inner);
-                    // An earlier mapping of this buffer is over, seen or not.
-                    known.retain(|&(known, ..)| known != resource as usize);
-                    let orders = (*mapped).pData.cast::<u32>();
-                    for quad in 0..(desc.ByteWidth / QUAD_SIZE) as usize {
-                        orders.add(quad * QUAD_WORDS).write_unaligned(QUAD_UNUSED);
-                    }
-                    known.push((
-                        resource as usize,
-                        (*mapped).pData as usize,
-                        desc.ByteWidth / QUAD_SIZE,
-                        target,
-                    ));
-                }
-            }
-        });
+    if result < 0 || mapped.is_null() || kind != MAP_WRITE_DISCARD {
+        return result;
     }
+    let target = target_of(context);
+    let scene = changes_scene() && !away(context);
+    if target.is_none() && !scene {
+        return result;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: a live resource just mapped; `mapped` was filled in.
+        unsafe {
+            let Some(buffer) = ID3D11Resource::from_raw_borrowed(&resource)
+                .and_then(|resource| resource.cast::<ID3D11Buffer>().ok())
+            else {
+                return;
+            };
+            let mut desc = D3D11_BUFFER_DESC::default();
+            buffer.GetDesc(&mut desc);
+            let stride = desc.StructureByteStride;
+            let data = (*mapped).pData;
+            let target = target.filter(|_| stride == QUAD_SIZE);
+            let scene = scene && scene_handles(stride);
+            if data.is_null() || (target.is_none() && !scene) {
+                return;
+            }
+            let count = desc.ByteWidth / stride;
+            // GPUI writes its records from the first on; the rest keep this.
+            let orders = data.cast::<u32>();
+            for record in 0..count as usize {
+                orders.add(record * stride as usize / 4).write_unaligned(QUAD_UNUSED);
+            }
+            // An earlier mapping of this buffer is over, seen or not.
+            if let Some(target) = target {
+                let mut known = MAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+                known.retain(|&(known, ..)| known != resource as usize);
+                known.push((resource as usize, data as usize, count, target));
+            }
+            if scene {
+                let mut known = SCENE.lock().unwrap_or_else(PoisonError::into_inner);
+                known.retain(|&(known, ..)| known != resource as usize);
+                // A buffer never unmapped, such as one whose device went,
+                // is not kept for ever.
+                if known.len() >= 64 {
+                    known.remove(0);
+                }
+                known.push((resource as usize, data as usize, count, stride));
+            }
+        }
+    });
     result
+}
+
+/// Whether anything changes GPUI's records in every window, background or
+/// not.
+fn changes_scene() -> bool {
+    crate::focus::active()
+}
+
+/// Whether the records of a buffer `stride` bytes apart are changed for
+/// every window.
+fn scene_handles(stride: u32) -> bool {
+    stride == QUAD_SIZE
+}
+
+/// Changes GPUI's records for every window: the focus ring.
+fn change_scene(data: usize, count: u32, stride: u32) {
+    // SAFETY: the buffer's mapped memory holds `count` records until
+    // unmapped.
+    let records = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, count as usize * stride as usize / 4) };
+    if stride == QUAD_SIZE {
+        crate::focus::apply(records);
+    }
 }
 
 /// Fades GPUI's base layer before its upload reaches the GPU.
@@ -957,6 +999,13 @@ unsafe extern "system" fn unmap_detour(context: *mut c_void, resource: *mut c_vo
                 fade_panels(quads, width, height, surfaces, crate::palette::surface_alphas(), panels);
             }
         }));
+    }
+    let scene = {
+        let mut scene = SCENE.lock().unwrap_or_else(PoisonError::into_inner);
+        scene.iter().rposition(|&(known, ..)| known == resource as usize).map(|index| scene.remove(index))
+    };
+    if let Some((_, data, count, stride)) = scene {
+        let _ = std::panic::catch_unwind(|| change_scene(data, count, stride));
     }
     // SAFETY: the slot held this function, and the arguments are the caller's.
     unsafe { std::mem::transmute::<usize, UnmapFn>(originals.unmap)(context, resource, subresource) };
@@ -1313,6 +1362,38 @@ fn panel_stacks(quads: &[u32], width: f32, height: f32) -> Vec<([f32; 4], Vec<us
     stacks
 }
 
+/// The hues and saturations of a gradient client theme's fills, as last
+/// seen in the panels: its opaque colours and its gradients.
+static CLIENT: Mutex<ClientColours> =
+    Mutex::new(ClientColours { solids: Vec::new(), gradients: Vec::new(), surfaces: Vec::new() });
+
+struct ClientColours {
+    solids: Vec<[f32; 2]>,
+    gradients: Vec<[f32; 2]>,
+    /// The panels in the theme's own surface colours, as last seen: what
+    /// each covers, and the colour it shows (hue, saturation, lightness).
+    surfaces: Vec<([f32; 4], [u32; 3])>,
+}
+
+/// How many of each `CLIENT` keeps: a client theme has a few.
+const CLIENT_KEPT: usize = 8;
+/// How far a hue or saturation may be from one of the client theme's.
+const CLIENT_NEAR: f32 = 0.004;
+
+fn near_any(known: &[[f32; 2]], colour: [f32; 2]) -> bool {
+    known.iter().any(|known| (known[0] - colour[0]).abs() <= CLIENT_NEAR && (known[1] - colour[1]).abs() <= CLIENT_NEAR)
+}
+
+fn learn(known: &mut Vec<[f32; 2]>, colour: [f32; 2]) {
+    if !colour.iter().all(|value| value.is_finite()) || near_any(known, colour) {
+        return;
+    }
+    if known.len() >= CLIENT_KEPT {
+        known.remove(0);
+    }
+    known.push(colour);
+}
+
 /// Paints the panels of a gradient client theme as a theme asks: in one
 /// colour, `panels`, where it gives one; otherwise in the surface colours
 /// the gradient covers, where the theme sets those; and at its saturation.
@@ -1322,14 +1403,26 @@ fn panel_stacks(quads: &[u32], width: f32, height: f32) -> Vec<([f32; 4], Vec<us
 /// from the opaque fill under the first gradient up is the client theme's.
 /// A panel that is only the client theme's, such as the server list, lies
 /// over one painted before it; without its fills that one shows.
+///
+/// The account panel in the corner is a card over the sidebar, too small
+/// to count as a panel, painted only in the client theme's opaque colour
+/// and gradient. Those fills, and any others outside the panels in the
+/// client theme's colours (an opaque fill, or a gradient from clear to
+/// opaque, of a hue and saturation the panels' had), are painted as the
+/// panels are, but stay solid: the opaque fill takes `panels`, or the
+/// colour of the theme's panel it lies over, and the gradient goes.
 fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolour) {
     if !(width >= 1.0 && height >= 1.0) {
         return;
     }
     let alpha = |quad: &[u32], at: usize| f32::from_bits(quad[at + 3]);
+    let hue = |quad: &[u32], at: usize| [f32::from_bits(quad[at]), f32::from_bits(quad[at + 1])];
     let stacks = panel_stacks(quads, width, height);
-    // The stacks with surfaces of the theme's, by what they cover.
+    let mut client = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
+    // The stacks with surfaces of the theme's, by what they cover, and the
+    // colour each shows.
     let mut themed: Vec<[f32; 4]> = Vec::new();
+    let mut surfaces: Vec<([f32; 4], [u32; 3])> = Vec::new();
     for (rect, fills) in &stacks {
         let Some(first) = fills.iter().position(|&start| quads[start + QUAD_TAG] == 1) else {
             themed.push(*rect);
@@ -1340,43 +1433,116 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
             quad[QUAD_TAG] == 0 && alpha(quad, QUAD_SOLID) >= 0.999
         });
         let theirs = under.unwrap_or(first);
-        let mine = fills[..theirs].iter().any(|&start| alpha(&quads[start..], QUAD_SOLID) > 0.0);
+        let shown = fills[..theirs].iter().rev().find(|&&start| alpha(&quads[start..], QUAD_SOLID) > 0.0);
         let over_mine = themed.iter().any(|known| {
             known[0] <= rect[0] + 1.0 && known[1] <= rect[1] + 1.0 && known[2] >= rect[2] - 1.0 && known[3] >= rect[3] - 1.0
         });
-        if mine {
+        if let Some(&start) = shown {
             themed.push(*rect);
+            surfaces.push((*rect, [0, 1, 2].map(|at| quads[start + QUAD_SOLID + at])));
         }
         for (count, &start) in fills[theirs..].iter().enumerate() {
             let quad = &mut quads[start..start + QUAD_WORDS];
-            let colours = [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]];
-            match recolour.panels {
-                // The client theme's first fill takes the one colour, solid.
-                Some(colour) if count == 0 => {
-                    for at in colours {
-                        quad[at..at + 3].copy_from_slice(&colour.map(f32::to_bits));
-                        quad[at + 3] = 1.0f32.to_bits();
-                    }
-                }
-                Some(_) => {
-                    for at in colours {
-                        quad[at + 3] = 0;
-                    }
-                }
-                None if recolour.surfaces && (mine || over_mine) => {
-                    for at in colours {
-                        quad[at + 3] = 0;
-                    }
-                }
-                None => {}
+            match quad[QUAD_TAG] {
+                0 => learn(&mut client.solids, hue(quad, QUAD_SOLID)),
+                _ => learn(&mut client.gradients, hue(quad, QUAD_STOPS[0])),
             }
-            if recolour.saturation < 1.0 {
+            recolour_fill(quad, count == 0, recolour.surfaces && (shown.is_some() || over_mine), recolour);
+        }
+    }
+    if !surfaces.is_empty() {
+        client.surfaces = surfaces;
+    }
+    if client.solids.is_empty() && client.gradients.is_empty() {
+        return;
+    }
+    let mut in_panels: Vec<usize> = stacks.iter().flat_map(|(_, fills)| fills.iter().copied()).collect();
+    in_panels.sort_unstable();
+    for (index, quad) in quads.chunks_exact_mut(QUAD_WORDS).enumerate() {
+        if quad[QUAD_ORDER] == QUAD_UNUSED || quad[QUAD_TAG] > 1 || in_panels.binary_search(&(index * QUAD_WORDS)).is_ok() {
+            continue;
+        }
+        let solid = quad[QUAD_TAG] == 0;
+        let theirs = if solid {
+            alpha(quad, QUAD_SOLID) >= 0.999 && near_any(&client.solids, hue(quad, QUAD_SOLID))
+        } else {
+            alpha(quad, QUAD_STOPS[0]) <= 0.001
+                && alpha(quad, QUAD_STOPS[1]) >= 0.999
+                && near_any(&client.gradients, hue(quad, QUAD_STOPS[0]))
+        };
+        if !theirs {
+            continue;
+        }
+        // The colour of the theme's panel under the fill's middle: the last
+        // painted of those that cover it.
+        let [x, y, w, h] = [0, 1, 2, 3].map(|at| f32::from_bits(quad[QUAD_BOUNDS + at]));
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        let over = client
+            .surfaces
+            .iter()
+            .rev()
+            .find(|(rect, _)| x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3])
+            .map(|&(_, colour)| colour);
+        let colour = match (recolour.panels, over) {
+            (Some([hue, saturation, lightness]), _) => Some([hue, saturation * recolour.saturation, lightness].map(f32::to_bits)),
+            (None, Some(over)) if recolour.surfaces => Some(over),
+            _ => None,
+        };
+        let colours = [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]];
+        match colour {
+            Some(colour) if solid => {
+                quad[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&colour);
+                quad[QUAD_SOLID + 3] = 1.0f32.to_bits();
+            }
+            Some(_) => {
+                for at in colours {
+                    quad[at + 3] = 0;
+                }
+            }
+            None if recolour.saturation < 1.0 => {
                 for at in colours {
                     let saturation = f32::from_bits(quad[at + 1]);
                     if saturation.is_finite() {
                         quad[at + 1] = (saturation * recolour.saturation).to_bits();
                     }
                 }
+            }
+            None => {}
+        }
+    }
+}
+
+/// Paints one of a client theme's fills: the first of a panel's takes the
+/// theme's `panels` colour and the rest go, or all of them go where the
+/// theme's own surfaces are under them (`hide`); and at the theme's
+/// saturation.
+fn recolour_fill(quad: &mut [u32], first: bool, hide: bool, recolour: Recolour) {
+    let colours = [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]];
+    match recolour.panels {
+        // The client theme's first fill takes the one colour, solid.
+        Some(colour) if first => {
+            for at in colours {
+                quad[at..at + 3].copy_from_slice(&colour.map(f32::to_bits));
+                quad[at + 3] = 1.0f32.to_bits();
+            }
+        }
+        Some(_) => {
+            for at in colours {
+                quad[at + 3] = 0;
+            }
+        }
+        None if hide => {
+            for at in colours {
+                quad[at + 3] = 0;
+            }
+        }
+        None => {}
+    }
+    if recolour.saturation < 1.0 {
+        for at in colours {
+            let saturation = f32::from_bits(quad[at + 1]);
+            if saturation.is_finite() {
+                quad[at + 1] = (saturation * recolour.saturation).to_bits();
             }
         }
     }
@@ -1689,6 +1855,7 @@ fn redraw_windows() {
 fn unhooked() {
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
     MAPPED.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    SCENE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     redraw_windows();
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
         crate::log("theme", "INFO", "Direct3D replaced the frame hooks; installed them again");

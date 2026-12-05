@@ -407,6 +407,33 @@ pub fn click(window: HWND, x: i32, y: i32) {
     }
 }
 
+/// Posts a left-button drag from one point of a capture to another, in a
+/// few steps, as a mouse selecting text would; the real cursor never moves.
+pub fn press_and_move(window: HWND, from: (i32, i32), to: (i32, i32)) {
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and posted messages to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let at = |x: i32, y: i32| {
+            let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+            LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff))
+        };
+        let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), at(from.0, from.1));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(1), at(from.0, from.1));
+        for step in 1..=8 {
+            let x = from.0 + (to.0 - from.0) * step / 8;
+            let y = from.1 + (to.1 - from.1) * step / 8;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(1), at(x, y));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), at(to.0, to.1));
+    }
+}
+
 /// Posts a right click at a point of a capture, as [`click`] posts a left
 /// one: it opens the menu of what is there.
 pub fn right_click(window: HWND, x: i32, y: i32) {
