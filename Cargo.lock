@@ -1014,6 +1014,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-platform-spoofer-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-plugin-kit"
 version = "0.3.0"
 dependencies = [

@@ -558,6 +558,7 @@ typedef struct pc_send_api_v1 {
 #define PC_TWEAK_CUSTOM_IDLE "custom-idle" /* Idle after the value's minutes (10 to 1440), "0" never; discord: interface. */
 #define PC_TWEAK_DISABLE_CALL_IDLE "disable-call-idle" /* DM calls are not ended when idle; discord: interface. */
 #define PC_TWEAK_NO_RPC "no-rpc" /* Other programs cannot reach the local RPC; discord: interface. */
+#define PC_TWEAK_PLATFORM "platform" /* Shown as web, android, ios, xbox, playstation or vr; discord: requests. */
 typedef struct pc_client_api_v1 {
     uint32_t struct_size;
     uint32_t version;

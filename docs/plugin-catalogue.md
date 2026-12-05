@@ -12,7 +12,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 |---|---|---|
 | NoTrack | Block Discord's telemetry requests | done |
 | NoRPC | Other programs cannot reach Discord's local RPC | done |
-| PlatformSpoofer | Show as mobile, web or console | planned |
+| PlatformSpoofer | Show as mobile, web or console | done |
 | ClearURLs | Strip tracking parameters from links you send | done |
 | AnonymiseFileNames | Random file names on upload | planned |
 | AlwaysTrust | Links open without asking whether you want to leave Discord | done |

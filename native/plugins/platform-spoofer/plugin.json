@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.platform-spoofer",
+  "name": "PlatformSpoofer",
+  "version": "0.1.0",
+  "library": "protonncord_platform_spoofer_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["requests"], "desktop": ["dialogs"] },
+  "description": "Others see you on the platform you choose: mobile, the web or a console.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "PlatformSpoofer",
+    "description": "Others see you on the platform you choose.",
+    "items": [
+      {"kind": "section", "title": "Platform", "subtitle": "Shows from Discord's next connection"}
+    ]
+  }
+}
