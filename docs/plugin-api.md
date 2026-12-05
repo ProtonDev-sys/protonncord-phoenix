@@ -423,15 +423,26 @@ In Rust: `host.render()?.set(|shown| ...)` with `Shown { channel, message, guild
 
 Changes the author line above a group of messages in chat: the name, its colour, short tags after it, and the time. Nothing is sent or saved; only this window draws them differently.
 
-`set_decorator(decorator, user)` sets, or with `NULL` removes, the plugin's decorator. It is called with each message whose author line chat is about to draw: the channel, the message's ID, the server (0 outside one) and a JSON object describing it. The object holds what a renderer is told (see `protoncord.render`), with `guild_id` filled in, and:
+`set_decorator(decorator, user)` sets, or with `NULL` removes, the plugin's decorator. It is called with each message whose author line chat is about to draw: the channel, the message's ID, the server (0 outside one) and a JSON object describing it. The object holds what a renderer is told (see `protoncord.render`), with `guild_id` filled in (from the channel for messages loaded from history, which carry none), and:
 
 ```json
 {"name": "Some One", "time": "Today at 12:00", "color": "#e91e63",
  "pinned": false, "nonce": "1300000000000000000", "webhook_id": null,
- "utc_offset": 60}
+ "utc_offset": 60, "owner": false, "permissions": "1099511627775",
+ "roles": [{"id": "1300000000000000001", "name": "Mods", "color": "#e91e63",
+            "position": 4, "permissions": "8192", "hoist": true,
+            "managed": false, "mentionable": true}]}
 ```
 
 `name` and `time` are what the line shows, as decorators before this one left them. `color` is the name's colour, the first of them for a gradient, or `null` when it has none (outside servers it never has). `nonce` is the number the sender's client gave the message, when Phoenix kept it, which is seldom; otherwise `null`. `utc_offset` is the local time zone's offset from UTC, in minutes, at the message's time.
+
+`owner`, `roles` and `permissions` describe the author in the message's server, as Phoenix's client state has them:
+
+- `owner`: whether the author owns the server. Always `false` outside a server.
+- `roles`: the author's roles, highest first (by `position`, then the lower ID), without `@everyone`. A role's `color` is `null` when it has none, and `permissions` is Discord's permission bits as a decimal string. `null` outside a server, and while Phoenix has not loaded the author as a member, which it does for authors of messages on screen soon after the channel opens; the line is asked about again once it has.
+- `permissions`: `@everyone`'s permissions and the roles' together, as a decimal string, or `null` when `roles` is. Channel overwrites are not counted, and the owner and administrators are not given every permission: a decorator that wants that checks `owner` and the administrator bit (`1 << 3`).
+
+Hosts from before `owner`, `roles` and `permissions` were added leave them out; read that as outside a server.
 
 It returns `PC_HEADER_PASS`, or `PC_HEADER_CHANGE` having written a JSON object, at most `PC_MAX_HEADER_OUTPUT` (16 KiB), with any of:
 
@@ -444,7 +455,7 @@ Decorators from several plugins run in the order they were set, each given the n
 
 Chat never waits for a decorator. It is asked on the host's own threads once for each revision of a message (what a renderer's answer depends on, and the name, time, colour and pin), and the line is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every line on screen: call it when the plugin's options change. A plugin that keeps a decorator waiting more than three seconds is ended. Only the first message of a group has an author line, so only it is asked about; the compact message layout is not decorated yet. The decorator ends when the plugin unloads. Needs `messages: read` and `messages: display`; `refresh` needs `messages: display`.
 
-In Rust: `host.header()?.set(|line| ...)` with `Headed { channel, message, guild, json }`, returning `Option<String>`, and `host.header()?.refresh()`. The `header` module of `protonncord-plugin-kit` reads the JSON into a `Headed` and writes answers with `Decoration`; `Moment` breaks a time into its parts, and `assignments` and `assigned` read `who=value` settings.
+In Rust: `host.header()?.set(|line| ...)` with `Headed { channel, message, guild, json }`, returning `Option<String>`, and `host.header()?.refresh()`. The `header` module of `protonncord-plugin-kit` reads the JSON into a `Headed` (with `owner`, `roles` as `Role`s and `permissions`; `permission::*` names the bits) and writes answers with `Decoration`; `Moment` breaks a time into its parts, and `assignments` and `assigned` read `who=value` settings.
 
 ### `protoncord.theme` v1 (`theme`, since 1.9)
 

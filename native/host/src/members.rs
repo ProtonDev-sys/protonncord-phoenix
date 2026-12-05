@@ -1,0 +1,765 @@
+//! Server members and roles, read from Phoenix's client state for
+//! `header.rs`.
+//!
+//! Phoenix keeps its servers in a hash map in the client state that gateway
+//! dispatches are applied to (`events::store`): `HashMap<GuildId, Guild>`,
+//! whose `Guild` starts with the server's properties (its ID and owner),
+//! holds the members Phoenix has loaded as an index map of user ID to
+//! `Member` (with the member's role IDs), and the server's roles behind an
+//! `Arc` as `HashMap<RoleId, Role>`. Both maps hash a `u64` key with one
+//! function: `(key ^ seed) * K`, the high and low halves of the product
+//! XORed, `K` a global.
+//!
+//! Dispatches are applied on another thread than the UI's, so every read
+//! here goes through `memory::read`, which fails instead of faulting on
+//! memory freed meanwhile, and everything read is checked for sense.
+//!
+//! Where each part is differs between builds, so it is read from code:
+//! the member update the `GUILD_MEMBER_UPDATE` handler makes (the server's
+//! bucket, its members and roles, a member's role IDs), the member lookup it
+//! calls (the size of an entry and where its key is), the role ranking it
+//! calls (the size of a role bucket), the serializers of `Role` and
+//! `GuildProperties` (where their fields are), and the merge into the map
+//! of channel to server (where that map is), which gives messages loaded
+//! from history, which carry no server, theirs.
+
+use crate::{code, sites::Site, tweaks::Tweak};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
+use protoncord_hook::{Image, Pattern, memory};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
+};
+
+pub(crate) const TWEAK: Tweak = Tweak {
+    title: "Server roles",
+    sites: &["member_update", "role_serializer", "guild_serializer", "id_hash", "channel_servers"],
+    find,
+    check,
+    install,
+};
+
+/// `mov rax,[rdx]; xor rax,[rcx]; mov rcx,[rip+K]; mul qword [rcx];
+/// xor rax,rdx; ret`: the hash of a `u64` key.
+const ID_HASH: Pattern = Pattern::new("48 8B 02 48 33 01 48 8B 0D ?? ?? ?? ?? 48 F7 21 48 31 D0 C3");
+
+/// Where a role's fields are, in the role (after its key in the bucket).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoleFields {
+    id: usize,
+    name: usize,
+    color: usize,
+    position: usize,
+    permissions: usize,
+    hoist: usize,
+    managed: usize,
+    mentionable: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+    /// The servers' hash table in the client state.
+    guilds: usize,
+    /// A server's bucket: its ID, then its `Guild`.
+    guild_bucket: usize,
+    /// Back from the end of a server's bucket: its members and the `Arc`
+    /// of its roles.
+    members: usize,
+    roles: usize,
+    /// A member entry's size and where its user ID is in it.
+    member_entry: usize,
+    member_key: usize,
+    /// The member's role IDs: a pointer, then a length.
+    member_roles: usize,
+    /// A role's bucket: its ID, then the `Role`.
+    role_bucket: usize,
+    role: RoleFields,
+    /// In the `Guild`: its ID and owner.
+    guild_id: usize,
+    owner: usize,
+    /// The global holding the address of the hash's multiplier.
+    multiplier: usize,
+    /// The client state's map of channel to server.
+    channels: usize,
+}
+
+static LAYOUT: OnceLock<Layout> = OnceLock::new();
+
+// ---------------------------------------------------------------------------
+// Finding
+
+fn find(image: &Image) -> Vec<Site> {
+    let (roles, guilds) = find_serializers(image);
+    let hash = find_hash(image);
+    let channels = hash.clone().and_then(|hash| find_channel_servers(image, hash));
+    vec![find_member_update(image), roles, guilds, hash, channels]
+}
+
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    layout(image, sites).map(|_| ())
+}
+
+unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let layout = layout(image, sites)?;
+    let _ = LAYOUT.set(layout);
+    Ok(())
+}
+
+fn layout(image: &Image, sites: &[usize]) -> Result<Layout, String> {
+    let member = member_layout(image, sites[0])?;
+    let role = role_fields(image, sites[1])?;
+    let guild = serialized_fields(image, sites[2]);
+    let (&guild_id, &owner) =
+        guild.get("id").zip(guild.get("owner_id")).ok_or("the server's properties have no ID or owner")?;
+    let multiplier = hash_multiplier(image, sites[3]).ok_or("the ID hash changed")?;
+    let channels = channel_servers(image, sites[4], sites[3]).ok_or("the channel server map changed")?;
+    Ok(Layout { role, guild_id, owner, multiplier, channels, ..member })
+}
+
+/// The member update: among the `GUILD_MEMBER_UPDATE` handler and the
+/// functions it calls, the one whose member layout can be read.
+fn find_member_update(image: &Image) -> Site {
+    let handler = crate::events::locate(image, &["GUILD_MEMBER_UPDATE"]).remove(0)?;
+    let mut candidates = vec![handler];
+    candidates.extend(code::call_targets(image, handler).unwrap_or_default());
+    let mut found: Vec<usize> = candidates
+        .into_iter()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|&function| member_layout(image, function).is_ok())
+        .collect();
+    found.sort_unstable();
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err("no member update".into()),
+        _ => Err(format!("{} member updates", found.len())),
+    }
+}
+
+/// The functions loading every one of `words`.
+fn loading_all(image: &Image, words: &[&[u8]]) -> HashSet<usize> {
+    let texts = image.find_data_all(words);
+    let all: Vec<usize> = texts.iter().flatten().copied().collect();
+    let references = image.lea_references(&all);
+    let mut sets = texts.iter().map(|hits| {
+        let hits: HashSet<usize> = hits.iter().copied().collect();
+        references
+            .iter()
+            .filter(|(target, _)| hits.contains(target))
+            .filter_map(|&(_, site)| image.function(site).map(|(start, _)| start))
+            .collect::<HashSet<usize>>()
+    });
+    let first = sets.next().unwrap_or_default();
+    sets.fold(first, |all, next| all.intersection(&next).copied().collect())
+}
+
+fn unique(found: impl IntoIterator<Item = usize>, what: &str) -> Site {
+    let mut found: Vec<usize> = found.into_iter().collect();
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err(format!("no {what}")),
+        _ => Err(format!("{} {what}s", found.len())),
+    }
+}
+
+/// The serializers of `Role` and of a server's properties.
+fn find_serializers(image: &Image) -> (Site, Site) {
+    let roles = loading_all(image, &[b"mentionable", b"unicode_emoji", b"permissions", b"position"]);
+    let role = unique(roles.into_iter().filter(|&function| role_fields(image, function).is_ok()), "role serializer");
+    // Serializers of a whole server and of its properties may both write
+    // them; they agree on where.
+    let guilds = loading_all(image, &[b"owner_id", b"discovery_splash", b"home_header"]);
+    let mut found: Vec<(usize, (usize, usize))> = guilds
+        .into_iter()
+        .filter_map(|function| {
+            let fields = serialized_fields(image, function);
+            fields.contains_key("vanity_url_code").then_some(())?;
+            Some((function, (*fields.get("id")?, *fields.get("owner_id")?)))
+        })
+        .collect();
+    found.sort_unstable();
+    let places: HashSet<(usize, usize)> = found.iter().map(|(_, place)| *place).collect();
+    let guild = match (found.first(), places.len()) {
+        (Some(&(function, _)), 1) => Ok(function),
+        (None, _) => Err("no server serializer".to_owned()),
+        _ => Err(format!("server serializers disagree: {places:x?}")),
+    };
+    (role, guild)
+}
+
+fn find_hash(image: &Image) -> Site {
+    unique(image.scan(ID_HASH), "ID hash")
+}
+
+/// The merge into the client state's map of channel ID to server: the
+/// caller of the ID hash whose map that is.
+fn find_channel_servers(image: &Image, hash: usize) -> Site {
+    let callers: HashSet<usize> = image
+        .call_references(&[hash])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    unique(callers.into_iter().filter(|&function| channel_servers(image, function, hash).is_some()), "channel server map")
+}
+
+/// Where in the client state the map of channel ID to server is that
+/// `function` merges a list into. The list's entries are `0x28` bytes, the
+/// channel ID and then the value (`cmp qword [entry+8],2` ends the list:
+/// the niche of its `Option<GuildId>`), and so are the map's buckets
+/// (`cmp [ctrl - i*0x28 - 0x28], id`). The map's hasher is given to the ID
+/// hash as `lea rcx,[state+H]`, and its control bytes are read from
+/// `[state+H-0x20]` after.
+fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<usize> {
+    let body = code::function(image, function)?;
+    if body.len() > 1000 {
+        return None;
+    }
+    let ends = body.iter().any(|instruction| {
+        instruction.mnemonic() == Mnemonic::Cmp
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_index() == Register::None
+            && instruction.memory_displacement64() == 8
+            && matches!(instruction.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+            && instruction.immediate(1) == 2
+    });
+    let keyed = body.iter().any(|instruction| {
+        instruction.mnemonic() == Mnemonic::Cmp
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_index_scale() == 8
+            && instruction.memory_displacement64() as i64 == -0x28
+    });
+    if !ends || !keyed {
+        return None;
+    }
+    let mut found = None;
+    for (index, instruction) in body.iter().enumerate() {
+        if instruction.mnemonic() != Mnemonic::Call || instruction.near_branch_target() as usize != hash {
+            continue;
+        }
+        let Some(hasher) = body[index.saturating_sub(4)..index]
+            .iter()
+            .rev()
+            .find(|lea| lea.code() == Code::Lea_r64_m && lea.op0_register() == Register::RCX && is_mem(lea))
+        else {
+            continue;
+        };
+        let (base, at) = (hasher.memory_base(), hasher.memory_displacement64() as usize);
+        let table = at.checked_sub(0x20)?;
+        let reads = body[index + 1..].iter().take(12).any(|mov| {
+            mov.code() == Code::Mov_r64_rm64 && is_mem(mov) && mov.memory_base() == base && mov.memory_displacement64() as usize == table
+        });
+        if reads && (0x1000..0x40000).contains(&table) {
+            if found.is_some_and(|found| found != table) {
+                return None;
+            }
+            found = Some(table);
+        }
+    }
+    found
+}
+
+/// The global `mov rcx,[rip+K]` of the hash at `function` reads. The hash
+/// is a leaf with no unwind data, so its bytes are matched as found.
+fn hash_multiplier(image: &Image, function: usize) -> Option<usize> {
+    let bytes = image.read(function, ID_HASH.span())?;
+    ID_HASH.matches(bytes).then(|| image.rel32(function + 9)).flatten()
+}
+
+/// The fields a serde serializer writes, by name: each `lea rdx, [name]`
+/// with its length in `r8`, after a `lea r9, [reg + offset]` of the field.
+fn serialized_fields(image: &Image, function: usize) -> HashMap<String, usize> {
+    let mut fields = HashMap::new();
+    let Some(body) = code::function(image, function) else { return fields };
+    let mut offset = None;
+    for (index, instruction) in body.iter().enumerate() {
+        if instruction.code() == Code::Lea_r64_m
+            && instruction.op0_register() == Register::R9
+            && !instruction.is_ip_rel_memory_operand()
+            && instruction.memory_index() == Register::None
+        {
+            offset = Some(instruction.memory_displacement64() as usize);
+        } else if instruction.code() == Code::Mov_r64_rm64
+            && instruction.op0_register() == Register::R9
+            && instruction.op1_kind() == OpKind::Register
+        {
+            offset = Some(0);
+        } else if instruction.code() == Code::Lea_r64_m
+            && instruction.op0_register() == Register::RDX
+            && instruction.is_ip_rel_memory_operand()
+        {
+            let length = body[index + 1..].iter().take(4).find_map(|next| match next.mnemonic() {
+                Mnemonic::Push if next.op0_kind() != OpKind::Register => Some(next.immediate(0) as usize),
+                Mnemonic::Mov if next.op0_register() == Register::R8D && next.op1_kind() == OpKind::Immediate32 => {
+                    Some(next.immediate32() as usize)
+                }
+                _ => None,
+            });
+            if let (Some(length), Some(at)) = (length.filter(|&length| length <= 64), offset.take())
+                && let Some(text) = image.read(instruction.ip_rel_memory_address() as usize, length)
+                && let Ok(name) = std::str::from_utf8(text)
+            {
+                fields.entry(name.to_owned()).or_insert(at);
+            }
+        }
+    }
+    fields
+}
+
+fn role_fields(image: &Image, function: usize) -> Result<RoleFields, String> {
+    let fields = serialized_fields(image, function);
+    let get = |name: &str| fields.get(name).copied().ok_or_else(|| format!("the role serializer writes no {name}"));
+    Ok(RoleFields {
+        id: get("id")?,
+        name: get("name")?,
+        color: get("color")?,
+        position: get("position")?,
+        permissions: get("permissions")?,
+        hoist: get("hoist")?,
+        managed: get("managed")?,
+        mentionable: get("mentionable")?,
+    })
+}
+
+fn is_mem(instruction: &Instruction) -> bool {
+    instruction.op_count() == 2
+        && instruction.op1_kind() == OpKind::Memory
+        && instruction.memory_index() == Register::None
+        && !instruction.is_ip_rel_memory_operand()
+}
+
+fn negative(instruction: &Instruction) -> Option<usize> {
+    let displacement = instruction.memory_displacement64() as i64;
+    (displacement < 0).then(|| displacement.unsigned_abs() as usize)
+}
+
+/// The size an `imul r, r, size` or `lea r, [x + x*4]; shl r, 5` makes
+/// an index into, in `body`.
+fn index_sizes(body: &[Instruction]) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    for (index, instruction) in body.iter().enumerate() {
+        if matches!(instruction.code(), Code::Imul_r64_rm64_imm32 | Code::Imul_r64_rm64_imm8) {
+            sizes.push(instruction.immediate(2) as usize);
+        }
+        if instruction.code() == Code::Lea_r64_m
+            && instruction.memory_base() != Register::None
+            && instruction.memory_base() == instruction.memory_index()
+            && instruction.memory_displacement64() == 0
+            && let Some(next) = body.get(index + 1)
+            && next.code() == Code::Shl_rm64_imm8
+            && next.op0_register() == instruction.op0_register()
+        {
+            sizes.push((instruction.memory_index_scale() as usize + 1) << next.immediate8());
+        }
+    }
+    sizes
+}
+
+/// The member lookup at `function`: `fn(&IndexMap, &UserId)`, comparing
+/// `[entries + i * size + key]` with the ID. Returns `(size, key)`.
+fn member_lookup(image: &Image, function: usize) -> Option<(usize, usize)> {
+    let (start, end) = image.function(function)?;
+    if start != function || end - start > 0x200 {
+        return None;
+    }
+    let body = code::function(image, function)?;
+    // The map's length is read first: one entry needs no hashing.
+    if !body.iter().take(12).any(|instruction| {
+        instruction.code() == Code::Mov_r64_rm64 && instruction.memory_base() == Register::RCX && instruction.memory_displacement64() == 0x10
+    }) {
+        return None;
+    }
+    let size = *index_sizes(&body).first()?;
+    let key = body.iter().find_map(|instruction| {
+        (instruction.mnemonic() == Mnemonic::Cmp
+            && instruction.op1_kind() == OpKind::Memory
+            && instruction.memory_base() == Register::R8
+            && instruction.memory_displacement64() < size as u64)
+            .then(|| instruction.memory_displacement64() as usize)
+    })?;
+    ((0x40..=0x400).contains(&size) && key + 8 <= size).then_some((size, key))
+}
+
+/// The role ranking at `function` walks a role map whose buckets are this
+/// big: `fn(out, guild, role_ids, len, &roles)`.
+fn role_ranking(image: &Image, function: usize) -> Option<usize> {
+    let body = code::function(image, function)?;
+    // The fifth argument, the role map, is read from the stack first.
+    let reads_map = body.iter().take(16).any(|instruction| {
+        instruction.code() == Code::Mov_r64_rm64 && instruction.memory_base() == Register::RSP && instruction.memory_displacement64() >= 0x28
+    });
+    let size = *index_sizes(&body).first()?;
+    (reads_map && (0x40..=0x200).contains(&size)).then_some(size)
+}
+
+/// Reads the member layout from the member update at `function`, or says
+/// why it is not one.
+pub(crate) fn member_layout(image: &Image, function: usize) -> Result<Layout, String> {
+    let body = code::function(image, function).ok_or("unreadable")?;
+    // `mov rax,[guild-R]; add rax,0x10; mov r8,[member+X]; mov r9,[member+X+8]`
+    // and the call of the role ranking.
+    let mut ranking = None;
+    for (index, instruction) in body.iter().enumerate() {
+        if instruction.code() != Code::Mov_r64_rm64 || !is_mem(instruction) {
+            continue;
+        }
+        let Some(roles) = negative(instruction) else { continue };
+        let Some(add) = body.get(index + 1) else { continue };
+        if add.code() != Code::Add_rm64_imm8 || add.op0_register() != instruction.op0_register() || add.immediate8() != 0x10 {
+            continue;
+        }
+        let window = &body[index + 2..(index + 8).min(body.len())];
+        let load = |register: Register| {
+            window.iter().find(|next| next.code() == Code::Mov_r64_rm64 && next.op0_register() == register && is_mem(next)).copied()
+        };
+        let (Some(pointer), Some(length)) = (load(Register::R8), load(Register::R9)) else { continue };
+        if pointer.memory_base() != length.memory_base() || length.memory_displacement64() != pointer.memory_displacement64() + 8 {
+            continue;
+        }
+        let call = body[index..(index + 14).min(body.len())]
+            .iter()
+            .find(|next| next.mnemonic() == Mnemonic::Call && next.op0_kind() == OpKind::NearBranch64);
+        let Some(bucket) = call.and_then(|call| role_ranking(image, call.near_branch64() as usize)) else { continue };
+        ranking = Some((roles, pointer.memory_displacement64() as usize, bucket));
+        break;
+    }
+    let (roles, member_roles, role_bucket) = ranking.ok_or("no role ranking of a member")?;
+    // `lea rcx,[guild-M]` given to the member lookup.
+    let mut lookup = None;
+    for (index, instruction) in body.iter().enumerate() {
+        if instruction.code() != Code::Lea_r64_m || instruction.op0_register() != Register::RCX || !is_mem(instruction) {
+            continue;
+        }
+        let Some(members) = negative(instruction).filter(|&members| members != roles) else { continue };
+        let call = body[index + 1..(index + 6).min(body.len())]
+            .iter()
+            .find(|next| next.mnemonic() == Mnemonic::Call && next.op0_kind() == OpKind::NearBranch64);
+        if let Some((entry, key)) = call.and_then(|call| member_lookup(image, call.near_branch64() as usize)) {
+            lookup = Some((members, entry, key));
+            break;
+        }
+    }
+    let (members, member_entry, member_key) = lookup.ok_or("no member lookup")?;
+    // `imul i,i,B; cmp qword [table + i - B], id`, the table loaded from
+    // `[state + T]`.
+    let mut guilds = None;
+    for (index, instruction) in body.iter().enumerate() {
+        if !matches!(instruction.code(), Code::Imul_r64_rm64_imm32 | Code::Imul_r64_rm64_imm8) {
+            continue;
+        }
+        let bucket = instruction.immediate(2) as usize;
+        let Some(compare) = body[index + 1..(index + 3).min(body.len())].iter().find(|next| {
+            next.mnemonic() == Mnemonic::Cmp
+                && next.op0_kind() == OpKind::Memory
+                && next.memory_index() == instruction.op0_register()
+                && next.memory_displacement64() as i64 == -(bucket as i64)
+        }) else {
+            continue;
+        };
+        let table = compare.memory_base();
+        let loaded = body[..index].iter().rev().take(40).find(|earlier| {
+            earlier.code() == Code::Mov_r64_rm64 && earlier.op0_register() == table && is_mem(earlier)
+        });
+        if let Some(loaded) = loaded.filter(|loaded| loaded.memory_displacement64() >= 0x1000) {
+            guilds = Some((loaded.memory_displacement64() as usize, bucket));
+            break;
+        }
+    }
+    let (guilds, guild_bucket) = guilds.ok_or("no server lookup")?;
+    if members >= guild_bucket || roles >= guild_bucket {
+        return Err("the members or roles lie outside the server".into());
+    }
+    let role = RoleFields { id: 0, name: 0, color: 0, position: 0, permissions: 0, hoist: 0, managed: 0, mentionable: 0 };
+    Ok(Layout {
+        guilds,
+        guild_bucket,
+        members,
+        roles,
+        member_entry,
+        member_key,
+        member_roles,
+        role_bucket,
+        role,
+        guild_id: 0,
+        owner: 0,
+        multiplier: 0,
+        channels: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+/// A server role, as decorators are told it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Role {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    /// `0xRRGGBB`, 0 for none.
+    pub(crate) color: u32,
+    pub(crate) position: i32,
+    pub(crate) permissions: u64,
+    pub(crate) hoist: bool,
+    pub(crate) managed: bool,
+    pub(crate) mentionable: bool,
+}
+
+/// What the client state says of a message's author in its server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Member {
+    /// The author's roles, highest first, `@everyone` left out.
+    pub(crate) roles: Vec<Role>,
+    /// `@everyone`'s permissions and the roles', together.
+    pub(crate) permissions: u64,
+}
+
+/// What is known of a message's author in its server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Author {
+    pub(crate) owner: bool,
+    /// `None` while Phoenix has not loaded the member.
+    pub(crate) member: Option<Member>,
+}
+
+fn word(bytes: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+}
+
+fn dword(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+}
+
+/// The hash the maps give `key`, with the map's `seed` and the multiplier.
+fn hash(key: u64, seed: u64, multiplier: u64) -> u64 {
+    let product = u128::from(key ^ seed) * u128::from(multiplier);
+    (product as u64) ^ ((product >> 64) as u64)
+}
+
+/// Probes a hash table (`ctrl`, `mask`) for the bucket whose `matches`
+/// holds, as hashbrown does: groups of 16 control bytes, the hash's top 7
+/// bits in a full byte, an empty byte (`0xff`) ending the search.
+fn probe(ctrl: usize, mask: usize, hash: u64, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
+    if ctrl < 0x10000 || mask >= 1 << 24 || (mask + 1) & mask != 0 {
+        return None;
+    }
+    let top = (hash >> 57) as u8;
+    let mut position = hash as usize & mask;
+    let mut stride = 0;
+    for _ in 0..64 {
+        let group = memory::read(ctrl + position, 16)?;
+        for (offset, &byte) in group.iter().enumerate() {
+            if byte == top {
+                let index = (position + offset) & mask;
+                if matches(index) {
+                    return Some(index);
+                }
+            }
+        }
+        if group.contains(&0xff) {
+            return None;
+        }
+        stride += 16;
+        position = (position + stride) & mask;
+    }
+    None
+}
+
+/// One line of text from an `Arc<str>` (pointer to the `ArcInner`, length).
+fn arc_text(pointer: u64, length: u64) -> Option<String> {
+    if pointer < 0x10000 || length > 200 {
+        return None;
+    }
+    String::from_utf8(memory::read(pointer as usize + 16, length as usize)?).ok()
+}
+
+/// The server channel `channel` is in, from the client state's map of
+/// channel to server: buckets of `0x28` bytes, the channel ID, then an
+/// `Option<GuildId>` (tag, value). Messages Phoenix loads from history
+/// carry no server, so it is found from the channel.
+pub(crate) fn channel_server(store: usize, channel: u64) -> Option<u64> {
+    let layout = LAYOUT.get()?;
+    let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
+    let table = memory::read(store + layout.channels, 0x28)?;
+    let (ctrl, mask, seed) = (word(&table, 0)? as usize, word(&table, 8)? as usize, word(&table, 0x20)?);
+    let bucket_of = |index: usize| ctrl.wrapping_sub((index + 1) * 0x28);
+    let index = probe(ctrl, mask, hash(channel, seed, multiplier), |index| {
+        memory::read_usize(bucket_of(index)) == Some(channel as usize)
+    })?;
+    let value = memory::read(bucket_of(index) + 8, 16)?;
+    (word(&value, 0)? == 1).then(|| word(&value, 8)).flatten().filter(|&guild| guild != 0)
+}
+
+/// Read again at most this often: a line asks every frame.
+const FRESH: Duration = Duration::from_millis(500);
+
+type Authors = HashMap<(u64, u64), (Instant, Option<Author>)>;
+static AUTHORS: Mutex<Option<Authors>> = Mutex::new(None);
+
+/// What the client state at `store` says of user `user` in server `guild`.
+/// `None` when the server is not found or the layout is not known.
+pub(crate) fn author(store: usize, guild: u64, user: u64) -> Option<Author> {
+    let layout = LAYOUT.get()?;
+    let now = Instant::now();
+    let mut authors = AUTHORS.lock().unwrap_or_else(PoisonError::into_inner);
+    let authors = authors.get_or_insert_with(HashMap::new);
+    if let Some((read, author)) = authors.get(&(guild, user))
+        && now.duration_since(*read) < FRESH
+    {
+        return author.clone();
+    }
+    let author = read_author(layout, store, guild, user);
+    if authors.len() >= 1024 {
+        authors.retain(|_, (read, _)| now.duration_since(*read) < FRESH);
+    }
+    authors.insert((guild, user), (now, author.clone()));
+    author
+}
+
+fn read_author(layout: &Layout, store: usize, guild: u64, user: u64) -> Option<Author> {
+    let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
+    // The server.
+    let table = memory::read(store + layout.guilds, 0x28)?;
+    let (ctrl, mask, seed) = (word(&table, 0)? as usize, word(&table, 8)? as usize, word(&table, 0x20)?);
+    let bucket_of = |index: usize| ctrl.wrapping_sub((index + 1) * layout.guild_bucket);
+    let index = probe(ctrl, mask, hash(guild, seed, multiplier), |index| {
+        memory::read_usize(bucket_of(index)) == Some(guild as usize)
+    })?;
+    let bucket = bucket_of(index);
+    let end = bucket + layout.guild_bucket;
+    let value = bucket + 8;
+    // A server's properties name it: a check that this is a server.
+    if memory::read_usize(value + layout.guild_id)? as u64 != guild {
+        return None;
+    }
+    let owner = memory::read_usize(value + layout.owner)? as u64 == user;
+    let member = read_member(layout, end, guild, user, multiplier);
+    Some(Author { owner, member })
+}
+
+fn read_member(layout: &Layout, end: usize, guild: u64, user: u64, multiplier: u64) -> Option<Member> {
+    // The member: an index map of entries (pointer +8, length +0x10) and a
+    // table of indexes into them (+0x18, mask +0x20), hashed with +0x38.
+    let map = memory::read(end - layout.members, 0x40)?;
+    let (entries, len) = (word(&map, 8)? as usize, word(&map, 0x10)? as usize);
+    if len == 0 || len > 10_000_000 {
+        return None;
+    }
+    let entry_of = |index: usize| entries + index * layout.member_entry;
+    let keyed = |index: usize| memory::read_usize(entry_of(index) + layout.member_key) == Some(user as usize);
+    let entry = if len == 1 {
+        keyed(0).then(|| entry_of(0))?
+    } else {
+        let (ctrl, mask, seed) = (word(&map, 0x18)? as usize, word(&map, 0x20)? as usize, word(&map, 0x38)?);
+        let mut found = None;
+        probe(ctrl, mask, hash(user, seed, multiplier), |slot| {
+            let Some(index) = memory::read_usize(ctrl.wrapping_sub((slot + 1) * 8)).filter(|&index| index < len) else {
+                return false;
+            };
+            let hit = keyed(index);
+            if hit {
+                found = Some(entry_of(index));
+            }
+            hit
+        })?;
+        found?
+    };
+    let ids = memory::read(entry + layout.member_roles, 16)?;
+    let (pointer, count) = (word(&ids, 0)? as usize, word(&ids, 8)? as usize);
+    if count > 250 {
+        return None;
+    }
+    let ids: Vec<u64> = if count == 0 {
+        Vec::new()
+    } else {
+        memory::read(pointer, count * 8)?.as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)).collect()
+    };
+    let all = read_roles(layout, end)?;
+    let everyone = all.iter().find(|role| role.id == guild).map_or(0, |role| role.permissions);
+    let mut roles: Vec<Role> = all.into_iter().filter(|role| role.id != guild && ids.contains(&role.id)).collect();
+    roles.sort_by(|a, b| b.position.cmp(&a.position).then(a.id.cmp(&b.id)));
+    let permissions = roles.iter().fold(everyone, |permissions, role| permissions | role.permissions);
+    Some(Member { roles, permissions })
+}
+
+/// Every role of the server whose bucket ends at `end`.
+fn read_roles(layout: &Layout, end: usize) -> Option<Vec<Role>> {
+    let arc = memory::read_usize(end - layout.roles)?;
+    let table = memory::read(arc + 0x10, 0x20)?;
+    let (ctrl, mask, items) = (word(&table, 0)? as usize, word(&table, 8)? as usize, word(&table, 0x18)? as usize);
+    if ctrl < 0x10000 || mask >= 1 << 12 || (mask + 1) & mask != 0 || items > mask + 1 {
+        return None;
+    }
+    let buckets = mask + 1;
+    let control = memory::read(ctrl, buckets)?;
+    let bytes = memory::read(ctrl - buckets * layout.role_bucket, buckets * layout.role_bucket)?;
+    let fields = &layout.role;
+    let mut roles = Vec::new();
+    for (index, &byte) in control.iter().enumerate() {
+        if byte & 0x80 != 0 {
+            continue;
+        }
+        // Bucket `index` is the `index + 1`th before the control bytes.
+        let at = (buckets - 1 - index) * layout.role_bucket;
+        let bucket = &bytes[at..at + layout.role_bucket];
+        let role = &bucket[8..];
+        let id = word(role, fields.id)?;
+        if word(bucket, 0)? != id {
+            continue;
+        }
+        let name = arc_text(word(role, fields.name)?, word(role, fields.name + 8)?).unwrap_or_default();
+        let flag = |offset: usize| role.get(offset).is_some_and(|&byte| byte == 1);
+        roles.push(Role {
+            id,
+            name,
+            color: dword(role, fields.color)? & 0xff_ffff,
+            position: dword(role, fields.position)? as i32,
+            permissions: word(role, fields.permissions)?,
+            hoist: flag(fields.hoist),
+            managed: flag(fields.managed),
+            mentionable: flag(fields.mentionable),
+        });
+    }
+    Some(roles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_hash_as_phoenix_does() {
+        // (key ^ seed) * K, the halves XORed.
+        assert_eq!(hash(0, 0, 5), 0);
+        assert_eq!(hash(3, 1, 3), 6);
+        // 2 * 2^63 is 2^64: the high half is 1, the low 0.
+        assert_eq!(hash(3, 1, 1 << 63), 1);
+    }
+
+    #[test]
+    #[ignore = "reads two whole Phoenix builds (about 1.5 GB at its peak); run with --ignored"]
+    fn finds_the_member_layout_in_every_build() {
+        let mut paths: Vec<std::path::PathBuf> = protoncord_hook::builds::all()
+            .into_iter()
+            .filter(|(target, _)| target == "win-x64")
+            .map(|(_, path)| path)
+            .collect();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"));
+        }
+        for path in paths.into_iter().filter(|path| path.exists()) {
+            let image = Image::open(&path, None).unwrap();
+            let sites: Vec<Site> = find(&image);
+            eprintln!("{}: {:x?}", path.display(), sites.iter().map(|site| site.as_ref().map(|site| site - image.base())).collect::<Vec<_>>());
+            let sites: Vec<usize> = sites.into_iter().collect::<Result<_, _>>().unwrap();
+            let layout = layout(&image, &sites).unwrap();
+            eprintln!("{layout:x?}");
+            assert_eq!((layout.member_entry, layout.member_key, layout.member_roles), (0xf0, 0xe8, 0x38));
+            assert_eq!((layout.role_bucket, layout.role.id, layout.role.name, layout.role.position), (0xa0, 0x38, 0x28, 0x90));
+            assert_eq!((layout.role.color, layout.role.permissions, layout.guild_id, layout.owner), (0x8c, 0x40, 0x290, 0x298));
+            assert!([0x5fc8, 0x6340].contains(&layout.channels), "{:#x}", layout.channels);
+        }
+    }
+}
+

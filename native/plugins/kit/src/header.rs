@@ -25,6 +25,61 @@ pub struct Headed {
     /// The name's colour, `0xRRGGBB` (the first, for a gradient), if it
     /// has one: a server role's.
     pub color: Option<u32>,
+    /// Whether the author owns the message's server.
+    pub owner: bool,
+    /// The author's roles in the message's server, highest first,
+    /// `@everyone` left out. `None` outside a server, or while Phoenix has
+    /// not loaded the member.
+    pub roles: Option<Vec<Role>>,
+    /// The author's server-wide permissions (`@everyone`'s and their
+    /// roles'), as Discord's permission bits. `None` when `roles` is.
+    pub permissions: Option<u64>,
+}
+
+/// A server role.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Role {
+    pub id: u64,
+    pub name: String,
+    /// `0xRRGGBB`, if the role has a colour.
+    pub color: Option<u32>,
+    /// Higher is above in the server's role list.
+    pub position: i32,
+    pub permissions: u64,
+    /// Whether members are shown apart in the member list.
+    pub hoist: bool,
+    /// Whether an integration (a bot, boosting) gives the role.
+    pub managed: bool,
+    pub mentionable: bool,
+}
+
+/// Discord's permission bits.
+pub mod permission {
+    pub const KICK_MEMBERS: u64 = 1 << 1;
+    pub const BAN_MEMBERS: u64 = 1 << 2;
+    pub const ADMINISTRATOR: u64 = 1 << 3;
+    pub const MANAGE_CHANNELS: u64 = 1 << 4;
+    pub const MANAGE_GUILD: u64 = 1 << 5;
+    pub const MANAGE_MESSAGES: u64 = 1 << 13;
+    pub const MUTE_MEMBERS: u64 = 1 << 22;
+    pub const DEAFEN_MEMBERS: u64 = 1 << 23;
+    pub const MOVE_MEMBERS: u64 = 1 << 24;
+    pub const MANAGE_ROLES: u64 = 1 << 28;
+    pub const MODERATE_MEMBERS: u64 = 1 << 40;
+}
+
+fn role(value: &Value) -> Role {
+    let flag = |key: &str| value[key].as_bool().unwrap_or(false);
+    Role {
+        id: id(&value["id"]),
+        name: value["name"].as_str().unwrap_or_default().to_owned(),
+        color: value["color"].as_str().and_then(parse_color),
+        position: value["position"].as_i64().unwrap_or(0) as i32,
+        permissions: id(&value["permissions"]),
+        hoist: flag("hoist"),
+        managed: flag("managed"),
+        mentionable: flag("mentionable"),
+    }
 }
 
 fn id(value: &Value) -> u64 {
@@ -51,6 +106,9 @@ pub fn headed(json: &str) -> Option<Headed> {
         webhook: id(&value["webhook_id"]),
         utc_offset: value["utc_offset"].as_i64().unwrap_or(0) as i32,
         color: value["color"].as_str().and_then(parse_color),
+        owner: value["owner"].as_bool().unwrap_or(false),
+        roles: value["roles"].as_array().map(|roles| roles.iter().map(role).collect()),
+        permissions: (!value["permissions"].is_null()).then(|| id(&value["permissions"])),
     })
 }
 
@@ -205,6 +263,33 @@ mod tests {
         assert!(headed.pinned);
         assert_eq!(headed.nonce, Some(1_299_999_999_999_999_999));
         assert_eq!((headed.webhook, headed.utc_offset, headed.color), (0, 60, Some(0xff8000)));
+        assert!(!headed.owner);
+        assert_eq!((headed.roles, headed.permissions), (None, None));
+    }
+
+    #[test]
+    fn roles_are_read() {
+        let json = HEADED.replace(
+            r#""guild_id":null"#,
+            r##""guild_id":"9","owner":true,"permissions":"8","roles":[{"id":"12","name":"Mods","color":"#00ff00","position":3,"permissions":"8192","hoist":true,"managed":false,"mentionable":true},{"id":"11","name":"Bots","color":null,"position":1,"permissions":"0","hoist":false,"managed":true,"mentionable":false}]"##,
+        );
+        let headed = headed(&json).unwrap();
+        assert!(headed.owner);
+        assert_eq!(headed.permissions, Some(permission::ADMINISTRATOR));
+        let roles = headed.roles.unwrap();
+        assert_eq!(roles.len(), 2);
+        let mods = Role {
+            id: 12,
+            name: "Mods".into(),
+            color: Some(0x00ff00),
+            position: 3,
+            permissions: permission::MANAGE_MESSAGES,
+            hoist: true,
+            managed: false,
+            mentionable: true,
+        };
+        assert_eq!(roles[0], mods);
+        assert_eq!((roles[1].color, roles[1].managed), (None, true));
     }
 
     #[test]
