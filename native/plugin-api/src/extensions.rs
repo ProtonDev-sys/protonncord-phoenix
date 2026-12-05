@@ -55,6 +55,18 @@ pub const MENU_ITEM_NEEDS_STICKER: u32 = 2;
 /// conversations Secure Messaging protects (since the host that added it;
 /// older 1.9 hosts refuse it).
 pub const MENU_ITEM_NEEDS_ATTACHMENT: u32 = 4;
+/// Show the item only on messages the signed-in user may manage: their own,
+/// and others' in a server they own or where their roles give Administrator
+/// or Manage Messages (a channel's own permission overrides are not read).
+/// Since the host that added it; older 1.9 hosts refuse it.
+pub const MENU_ITEM_NEEDS_MANAGE: u32 = 8;
+/// Show the item only on messages that show embeds: they have some and
+/// `SUPPRESS_EMBEDS` is not set (since the host that added it; older 1.9
+/// hosts refuse it).
+pub const MENU_ITEM_NEEDS_EMBEDS: u32 = 16;
+/// Show the item only on messages with `SUPPRESS_EMBEDS` set (since the
+/// host that added it; older 1.9 hosts refuse it).
+pub const MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS: u32 = 32;
 /// No icon beside the item.
 pub const MENU_ICON_NONE: u32 = 0;
 /// Phoenix's Copy icon, as on Copy Text.

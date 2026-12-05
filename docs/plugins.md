@@ -374,7 +374,7 @@ A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or De
 
 ## UnsuppressEmbeds
 
-Each message's menu gets **Suppress Embeds**, which takes a message's link embeds off it for everyone, and **Unsuppress Embeds**, which brings them back. Discord lets you do either on your own messages, and on others' where you may manage messages; elsewhere it refuses and the log says so.
+A message's menu gets **Suppress Embeds** when the message shows link embeds, which takes them off for everyone, and **Unsuppress Embeds** when they were taken off, which brings them back. A message without embeds gets neither. Both show on your own messages, and on others' in servers where your roles give Manage Messages. A channel can take that permission away; ProtonnCord does not read that, so Discord may refuse there.
 
 ## ShowRolesInChat
 

@@ -517,6 +517,9 @@ typedef struct pc_requests_api_v1 {
 #define PC_MENU_ITEM_NEEDS_TEXT 1u /* Only on messages that have text. */
 #define PC_MENU_ITEM_NEEDS_STICKER 2u /* Only on messages that have a sticker. */
 #define PC_MENU_ITEM_NEEDS_ATTACHMENT 4u /* Only on messages with an attachment. */
+#define PC_MENU_ITEM_NEEDS_MANAGE 8u /* Only on messages the user may manage. */
+#define PC_MENU_ITEM_NEEDS_EMBEDS 16u /* Only on messages that show embeds. */
+#define PC_MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS 32u /* Only with SUPPRESS_EMBEDS set. */
 #define PC_MENU_ICON_NONE 0u
 #define PC_MENU_ICON_COPY 1u    /* As on Copy Text. */
 #define PC_MENU_ICON_LINK 2u    /* As on Copy Message Link. */

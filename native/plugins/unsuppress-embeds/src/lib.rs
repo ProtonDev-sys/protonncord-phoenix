@@ -1,16 +1,37 @@
 //! UnsuppressEmbeds: Vencord's plugin of the same name for Phoenix. A
-//! message's menu gets Unsuppress Embeds, which brings back the link embeds
-//! someone took off it, and Suppress Embeds, which takes them off. Discord
-//! lets the author, and those who may manage messages, do either.
+//! message's menu gets Unsuppress Embeds when its link embeds were taken
+//! off, which brings them back, and Suppress Embeds when it shows some,
+//! which takes them off. Both show only on messages the user may manage:
+//! their own, and others' where their roles give Manage Messages.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_ICON_NONE, MENU_MESSAGE, MESSAGE_FLAG_SUPPRESS_EMBEDS, MenuClick, MenuItem, Plugin,
-    SettingsItem, Status, export_plugin,
+    Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_EMBEDS, MENU_ITEM_NEEDS_MANAGE, MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS,
+    MENU_MESSAGE, MESSAGE_FLAG_SUPPRESS_EMBEDS, MenuClick, MenuItem, Plugin, SettingsItem, Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_message, id_field, serde_json::Value};
 
 const SHOW: &str = "unsuppress";
 const HIDE: &str = "suppress";
+
+/// Each item shows only where it does something: on messages the user may
+/// manage, Unsuppress Embeds where the embeds were taken off and Suppress
+/// Embeds where some are shown.
+const ITEMS: [MenuItem<'static>; 2] = [
+    MenuItem {
+        menu: MENU_MESSAGE,
+        id: SHOW,
+        label: "Unsuppress Embeds",
+        flags: MENU_ITEM_NEEDS_MANAGE | MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS,
+        icon: MENU_ICON_NONE,
+    },
+    MenuItem {
+        menu: MENU_MESSAGE,
+        id: HIDE,
+        label: "Suppress Embeds",
+        flags: MENU_ITEM_NEEDS_MANAGE | MENU_ITEM_NEEDS_EMBEDS,
+        icon: MENU_ICON_NONE,
+    },
+];
 
 /// The message's flags with its embeds shown, or hidden with `suppress`;
 /// `None` when they already are.
@@ -52,15 +73,12 @@ impl Plugin for UnsuppressEmbeds {
         settings.publish_page("UnsuppressEmbeds", "Show or hide a message's link embeds from its menu.")?;
         settings.set_items(&[SettingsItem::Text {
             title: "Menu items",
-            subtitle: "Unsuppress Embeds and Suppress Embeds, on your messages and where you may manage messages",
+            subtitle: "On messages you may manage: Unsuppress Embeds when they were taken off, Suppress Embeds when shown",
         }])?;
         let menus = self.host.menus()?;
         let host = self.host;
         menus.set_handler(move |click| clicked(host, click))?;
-        menus.set_items(&[
-            MenuItem { menu: MENU_MESSAGE, id: SHOW, label: "Unsuppress Embeds", flags: 0, icon: MENU_ICON_NONE },
-            MenuItem { menu: MENU_MESSAGE, id: HIDE, label: "Suppress Embeds", flags: 0, icon: MENU_ICON_NONE },
-        ])
+        menus.set_items(&ITEMS)
     }
 }
 
@@ -74,7 +92,14 @@ export_plugin! {
 
 #[cfg(test)]
 mod tests {
-    use super::new_flags;
+    use super::*;
+
+    #[test]
+    fn the_items_show_only_on_messages_managed_where_they_act() {
+        let flags = |id: &str| ITEMS.iter().find(|item| item.id == id).map(|item| item.flags);
+        assert_eq!(flags(SHOW), Some(MENU_ITEM_NEEDS_MANAGE | MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS));
+        assert_eq!(flags(HIDE), Some(MENU_ITEM_NEEDS_MANAGE | MENU_ITEM_NEEDS_EMBEDS));
+    }
 
     #[test]
     fn only_the_embed_flag_changes() {
