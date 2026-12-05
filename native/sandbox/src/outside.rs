@@ -996,6 +996,17 @@ impl Inner {
                     (table.set_hook)(table.context, set.then_some(remote_send_hook as SendHookFn), user)
                 }));
             }
+            host::RENDER_SET_RENDERER => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::RENDER, |table: &RenderApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_renderer)(table.context, set.then_some(remote_render as RenderFn), user)
+                }));
+            }
+            host::RENDER_REFRESH => {
+                reply.i32(self.with(protocol::RENDER, |table: &RenderApiV1| unsafe { (table.refresh)(table.context) }));
+            }
             host::BLOCKED_MESSAGES_CONFIGURE => {
                 let flags = call.u32()?;
                 let count = call.count(8)?;
@@ -1442,6 +1453,35 @@ unsafe extern "C" fn remote_send_hook(
                 .ask(plugin::REWRITE, Some(UI_LIMIT), |request| {
                     request.u64(remote.functions[0]).u64(remote.user);
                     request.u64(account).u64(channel).u64(message).str(body);
+                })
+                .ok();
+            pass_text(reply, sink)
+        }
+    })
+}
+
+/// A renderer. The host asks it from worker threads of its own, about
+/// each message drawn, so one that takes longer than a plugin may keep the
+/// UI thread waiting is ended, and the message is drawn as it is.
+unsafe extern "C" fn remote_render(
+    user: *mut c_void,
+    channel: u64,
+    message: u64,
+    guild: u64,
+    json: PcStr,
+    sink: *const TextSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_encrypt`.
+        unsafe {
+            let (Some(remote), Ok(json)) = (remote(user), json.as_str()) else {
+                return 0;
+            };
+            let Some(sandbox) = remote.sandbox.upgrade() else { return 0 };
+            let reply = sandbox
+                .ask(plugin::REWRITE, Some(UI_LIMIT), |request| {
+                    request.u64(remote.functions[0]).u64(remote.user);
+                    request.u64(channel).u64(message).u64(guild).str(json);
                 })
                 .ok();
             pass_text(reply, sink)

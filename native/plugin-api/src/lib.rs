@@ -29,6 +29,8 @@ pub use client::*;
 mod extensions;
 pub use extensions::*;
 pub mod options;
+mod render;
+pub use render::*;
 mod system;
 pub use system::*;
 

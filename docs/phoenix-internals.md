@@ -107,6 +107,14 @@ Observed with a drop probe, since removed, which dropped a test PNG on the @Prot
 - The hook routes on the return address, so only that call can be answered with `-1`; reply previews elsewhere (channel list, notifications) are separate functions.
 - Phoenix keeps a row's drawing while its message is unchanged, so after the filter changes, `projection.rs`'s row hook makes reply rows draw once more.
 
+## Message rendering (implemented: native/host/src/render.rs)
+
+- Plugins' renderers reuse the two sites above. Changed text goes through the row projection (`projection::rebuild_with_text`): the row's `Message` is cloned with the renderer's text, prepared by Phoenix's own `prepare`, and swapped in for the draw, as Secure Messaging's rows are. Hidden messages are left out by the timeline filter of `blocked_messages.rs`, which runs while any renderer may hide.
+- `Message` fields read for the renderer's JSON (offsets in the `Message`, which is `ArcInner` + 0x10): attachments `Vec` length `+0xa0`, embeds `Vec` length `+0xb8`, author `Arc<User>` `+0x1c0`, content `Arc<str>` `+0x1c8`, ID `+0x1d8`, channel `+0x1e0`, flags (`u32`) `+0x200`, type (`u8`) `+0x29d`. The server is not found yet, so `guild_id` is always null.
+- `User` (from its serializer, the only function loading the run `"Useridusernamediscriminator"`, RVA `0x7f4fab0` in 2026-12 builds), offsets in the `ArcInner<User>`: username `Arc<str>` `+0x40`, ID `+0x50`, `global_name` `Option<Arc<str>>` `+0x58`; `bot` comes from `blocked_messages.rs`.
+- Small lines under a message are drawn by appending them to the text as Discord subtext (`-# line`).
+- Leads for tags and colours on the author line, not used yet: the row renderer calls a function loading `"message-edited-"`, which calls the header builder (loads `"message-header-"`, `"name-{}"`, `"role-dot-"`, `"message-avatar-trigger-"`). The name element is built by a function the compact header calls too, given `(out, ElementId, name: Arc<str>)` the name read at `+0x1c8` of the header builder's fifth argument; the element is then pushed into the header's container as a child. The timestamp builder loads `"message-time-"`.
+
 ## Window frames (implemented: native/host/src/backdrop.rs)
 
 - Each window has two DirectComposition targets. The topmost one holds GPUI's visual, whose content is a premultiplied-alpha flip swap chain; the one below holds a single visual in the theme's base colour. A window without the lower target is see-through on purpose.

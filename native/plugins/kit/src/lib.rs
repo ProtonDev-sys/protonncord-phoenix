@@ -2,6 +2,7 @@
 //! its way out, and a plugin's composer button.
 
 pub use serde_json;
+pub mod render;
 use serde_json::{Map, Value};
 
 /// The `content` of a message body, if it has text.
