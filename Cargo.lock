@@ -1089,6 +1089,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-experiments-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-export-messages-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1145,6 +1152,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-friend-invites-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-friendship-ranks-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1738,6 +1753,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-show-badges-in-chat-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-show-me-your-name-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1913,6 +1936,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-unsuppress-embeds-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-user-messages-pronouns-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",

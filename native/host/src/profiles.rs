@@ -201,7 +201,8 @@ pub(crate) fn apply(profile: &mut Value, answer: &Answer) {
 
 /// `PROTONCORD_PROBE_PROFILE`: a JSON object merged into every profile but
 /// the account's before the hooks see it, so a check can give a profile what
-/// it lacks, such as theme colours. `get` gives the merged profile.
+/// it lacks, such as theme colours. `get` gives the merged profile, the
+/// account's own too, which Phoenix itself reads as it came.
 fn probe() -> Option<&'static Value> {
     static PROBE: OnceLock<Option<Value>> = OnceLock::new();
     PROBE
@@ -252,7 +253,15 @@ fn rewrite(text: &str) -> Option<String> {
             merge(&mut profile, probe);
             serde_json::to_string(&profile).ok()
         }
-        _ => None,
+        // Phoenix reads the account's own as it came, since the profile
+        // editor starts from it; `get` gives it probed, so a check can give
+        // the account's own author lines what plugins read from profiles.
+        Some(probe) => {
+            let mut own = profile.clone();
+            merge(&mut own, probe);
+            serde_json::to_string(&own).ok()
+        }
+        None => None,
     };
     keep(user, probed.as_deref().unwrap_or(text));
     if !ANY.load(Ordering::Acquire) && probe.is_none() {

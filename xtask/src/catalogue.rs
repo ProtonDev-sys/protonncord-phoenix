@@ -1091,7 +1091,136 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(150),
     action: Some(list_a_roles_members),
+}, Check {
+    folder: "user-messages-pronouns",
+    lines: &["[protonncord.user-messages-pronouns] active", "a plugin decorated an author line"],
+    environment: &[("PROTONCORD_PROBE_PROFILE", PROBE_PRONOUNS)],
+    within: Duration::from_secs(60),
+    action: Some(show_pronouns),
+}, Check {
+    folder: "show-badges-in-chat",
+    lines: &["[protonncord.show-badges-in-chat] active", "a plugin decorated an author line"],
+    environment: &[("PROTONCORD_PROBE_PROFILE", PROBE_BADGES)],
+    within: Duration::from_secs(60),
+    action: Some(show_badges),
+}, Check {
+    folder: "friendship-ranks",
+    lines: &["[protonncord.friendship-ranks] active", "a plugin changed how a profile is shown"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(rank_the_friendship),
+}, Check {
+    folder: "experiments",
+    lines: &["[protonncord.experiments] active", "settings lists Experiments, Build Overrides and Developer Options"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(open_the_experiments),
 }];
+
+/// Experiments: User Settings lists the three staff pages, and the
+/// Experiments page opens and lists Phoenix's experiments, which are named
+/// by date (`2026-10-...`). Nothing on the pages is changed.
+fn open_the_experiments(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    phoenix.wait_for_log("settings lists Experiments", 1, Duration::from_secs(30))?;
+    let dated = |text: &str| text.contains("2025-") || text.contains("2026-") || text.contains("2027-");
+    let (capture, lines) = crate::e2e::phoenix_settings_page(phoenix, window, captures, "Experiments", dated, "experiments")?;
+    // The sidebar takes the left quarter; the page starts after it.
+    let side = capture.width / 4;
+    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    for row in ["Build Overrides", "Developer Options"] {
+        if !lines.iter().any(|line| line.x < side && squash(&line.text).ends_with(&squash(row))) {
+            screen::press_escape(window);
+            return Err(format!("the settings sidebar has no {row} row; see experiments.bmp"));
+        }
+    }
+    let shown = lines.iter().filter(|line| line.x > side && dated(&line.text)).count();
+    println!("experiments: the sidebar lists the three staff pages, and the Experiments page shows {shown} experiments");
+    screen::press_escape(window);
+    Ok(())
+}
+
+/// Pronouns for every profile Phoenix loads, given with
+/// `PROTONCORD_PROBE_PROFILE`.
+const PROBE_PRONOUNS: &str = r#"{"user_profile":{"pronouns":"probe/them"}}"#;
+/// Badges for every profile Phoenix loads, given with
+/// `PROTONCORD_PROBE_PROFILE`.
+const PROBE_BADGES: &str = r#"{"badges":[{"id":"hypesquad_house_2","description":"HypeSquad Brilliance"},{"id":"active_developer","description":"Active Developer"}]}"#;
+
+/// The texts the plugin logged in quotes after `prefix`.
+fn quoted_after(log: &str, prefix: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|line| line.split_once(prefix))
+        .flat_map(|(_, rest)| rest.split('"').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Opens the profile of the newest author in the test DM from their name on
+/// the author line, which has Phoenix load it, and closes it. Then waits
+/// for the plugin to log what it shows after `prefix`, and checks one of
+/// those tags is drawn on an author line.
+fn tag_from_the_profile(phoenix: &Phoenix, captures: &Path, name: &str, prefix: &str) -> Result<String> {
+    let window = open_the_test_dm(phoenix, captures, name)?;
+    thread::sleep(Duration::from_secs(8));
+    let (capture, lines) = author_lines_now(window, captures, &format!("{name}-before"))?;
+    let rows = author_rows(&capture, &lines);
+    let row = rows.iter().max_by_key(|row| row.pieces[0].y).ok_or("no author line is drawn in the test DM")?;
+    let (left, top, right, bottom) = row.name_box();
+    screen::click(window, left + ((right - left) / 2).min(20), (top + bottom) / 2);
+    thread::sleep(Duration::from_secs(4));
+    screen::capture(window)?.save(&captures.join(format!("{name}-profile.bmp")));
+    screen::press_escape(window);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while quoted_after(&phoenix.log(), prefix).is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_secs(1));
+    }
+    let shown = quoted_after(&phoenix.log(), prefix);
+    if shown.is_empty() {
+        return Err(format!("{name}: the plugin never logged \"{prefix}\"; see {name}-profile.bmp"));
+    }
+    // The answers are drawn a frame after they come.
+    thread::sleep(Duration::from_secs(3));
+    let (_, lines) = author_lines_now(window, captures, name)?;
+    tag_drawn(&lines, &shown).ok_or_else(|| format!("{name}: {shown:?} were shown, but none is drawn on an author line"))
+}
+
+/// UserMessagesPronouns: the probe gives every profile pronouns; once the
+/// author's profile is opened, they are drawn on the author line.
+fn show_pronouns(phoenix: &Phoenix, captures: &Path) -> Result {
+    let tag = tag_from_the_profile(phoenix, captures, "user-messages-pronouns", "showed an author's pronouns ")?;
+    println!("user-messages-pronouns: \"{tag}\" is drawn");
+    Ok(())
+}
+
+/// ShowBadgesInChat: the probe gives every profile two badges; once the
+/// author's profile is opened, their short names are drawn on the author
+/// line.
+fn show_badges(phoenix: &Phoenix, captures: &Path) -> Result {
+    let tag = tag_from_the_profile(phoenix, captures, "show-badges-in-chat", "showed an author's badges ")?;
+    println!("show-badges-in-chat: \"{tag}\" is drawn");
+    Ok(())
+}
+
+/// FriendshipRanks: @Protonn, a friend of the test account, has the
+/// friendship's rank under the bio of their profile.
+fn rank_the_friendship(phoenix: &Phoenix, captures: &Path) -> Result {
+    // Friendships are known once the host has read the account's lists;
+    // Phoenix loads the profile as the DM opens, so it must open after.
+    phoenix.wait_for_log("[events] ready:", 1, Duration::from_secs(150))?;
+    let window = open_the_test_dm(phoenix, captures, "friendship-ranks")?;
+    let (capture, _) = show_the_profile(window, captures, "friendship-ranks-profile")?;
+    let ranked = quoted_after(&phoenix.log(), "ranked a friendship ");
+    let line = ranked.first().ok_or("the plugin ranked no friendship; is @Protonn a friend of the test account?")?;
+    let title = line.trim_start_matches('*').split('*').next().unwrap_or_default().to_owned();
+    let read = screen::read_text(&capture)?;
+    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    if !read.iter().any(|piece| squash(&piece.text).starts_with(&squash(&title))) {
+        return Err(format!("the profile does not show the rank \"{title}\"; see friendship-ranks-profile.bmp"));
+    }
+    println!("friendship-ranks: the profile shows \"{line}\"");
+    Ok(())
+}
 
 /// A game the probe gives Phoenix's presence, as if it were playing one.
 const PROBE_GAME: &str = r#"[{"name":"Probe Game","type":0}]"#;
@@ -1585,6 +1714,11 @@ fn read_author_lines(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<V
 fn capture_author_lines(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(screen::Capture, Vec<screen::Line>)> {
     let window = open_the_test_dm(phoenix, captures, name)?;
     thread::sleep(Duration::from_secs(8));
+    author_lines_now(window, captures, name)
+}
+
+/// Captures the open conversation at its newest messages, saved as `name`.
+fn author_lines_now(window: HWND, captures: &Path, name: &str) -> Result<(screen::Capture, Vec<screen::Line>)> {
     let mut capture = screen::capture(window)?;
     let mut lines = screen::read_text(&capture)?;
     // Phoenix sometimes opens the conversation at older messages.

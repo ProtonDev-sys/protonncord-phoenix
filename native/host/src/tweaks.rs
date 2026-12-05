@@ -44,6 +44,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::YOUTUBE_ADBLOCK_TWEAK,
     &crate::client::NO_MASKED_PASTE_TWEAK,
     &crate::client::LONG_MESSAGES_TWEAK,
+    &crate::client::EXPERIMENTS_TWEAK,
 
     &crate::expressions::EMOJI_AUTOCOMPLETE_TWEAK,
     &crate::reactions::TWEAK,

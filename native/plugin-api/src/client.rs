@@ -58,6 +58,9 @@ pub const TWEAK_NO_MASKED_PASTE: &str = "no-masked-paste";
 /// A message over Discord's length limit goes on to the send hooks instead
 /// of being refused; a hook must make it fit. Needs `messages: rewrite`.
 pub const TWEAK_LONG_MESSAGES: &str = "long-messages";
+/// User Settings lists Discord's staff-only pages: Experiments, Build
+/// Overrides and Developer Options. Needs `discord: interface`.
+pub const TWEAK_EXPERIMENTS: &str = "experiments";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

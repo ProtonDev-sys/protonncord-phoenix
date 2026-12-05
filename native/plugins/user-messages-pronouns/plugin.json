@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.user-messages-pronouns",
+  "name": "UserMessagesPronouns",
+  "version": "0.1.0",
+  "library": "protonncord_user_messages_pronouns_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "profiles", "settings", "tasks"],
+  "permissions": { "messages": ["read", "display"], "account": ["profiles"] },
+  "description": "Shows people's pronouns on their messages.",
+  "tags": ["Appearance", "Chat"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "UserMessagesPronouns",
+    "description": "Shows people's pronouns on their messages.",
+    "items": [
+      {"kind": "text", "title": "Pronouns", "subtitle": "From the person's profile, once Phoenix has loaded it: it does when you open the profile"}
+    ]
+  }
+}

@@ -774,13 +774,23 @@ struct Directory {
     /// By server: the hashes of its icon and banner, from its server
     /// object.
     guild_images: HashMap<u64, Images>,
-    /// By user: Discord's relationship type (1 friend, 2 blocked, 3
-    /// incoming request, 4 outgoing) and the nickname given them.
-    relationships: HashMap<u64, (i64, Option<String>)>,
+    /// The account's relationships, by user.
+    relationships: HashMap<u64, Relationship>,
     /// The voice channel each user is in, by user.
     voice: HashMap<u64, u64>,
     /// Whether `READY` came, so the lists are complete.
     ready: bool,
+}
+
+/// One of the account's relationships.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Relationship {
+    /// Discord's type: 1 friend, 2 blocked, 3 incoming request, 4 outgoing.
+    kind: i64,
+    /// The nickname the account gave them.
+    nickname: Option<String>,
+    /// When it began, as Discord gives it (ISO 8601).
+    since: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -924,7 +934,8 @@ impl Directory {
             .unwrap_or_else(|| id(&relationship["user"]["id"]));
         if user != 0 {
             let nickname = relationship["nickname"].as_str().filter(|name| !name.is_empty()).map(str::to_owned);
-            self.relationships.insert(user, (relationship["type"].as_i64().unwrap_or(0), nickname));
+            let since = relationship["since"].as_str().filter(|since| !since.is_empty()).map(str::to_owned);
+            self.relationships.insert(user, Relationship { kind: relationship["type"].as_i64().unwrap_or(0), nickname, since });
         }
     }
 
@@ -933,7 +944,7 @@ impl Directory {
     fn user_name(&self, id: u64) -> String {
         self.relationships
             .get(&id)
-            .and_then(|(_, nickname)| nickname.clone())
+            .and_then(|relationship| relationship.nickname.clone())
             .or_else(|| self.users.get(&id).map(|user| user.name.clone()))
             .unwrap_or_default()
     }
@@ -970,8 +981,9 @@ impl Directory {
                     "username": user.map(|user| user.username.as_str()),
                     "bot": user.is_some_and(|user| user.bot),
                     "avatar": user.and_then(|user| user.avatar.as_deref()),
-                    "relationship": relationship.map_or(0, |(kind, _)| *kind),
-                    "nickname": relationship.and_then(|(_, nickname)| nickname.as_deref()),
+                    "relationship": relationship.map_or(0, |relationship| relationship.kind),
+                    "nickname": relationship.and_then(|relationship| relationship.nickname.as_deref()),
+                    "since": relationship.and_then(|relationship| relationship.since.as_deref()),
                 }))
             }
             NAMED_CHANNEL => {
@@ -1363,8 +1375,10 @@ mod tests {
     #[test]
     fn removals_carry_the_names_seen_before() {
         let mut world = World::default();
-        world.on(EVENT_RELATIONSHIP_ADD, r#"{"id":"40","type":1,"user":{"id":"40","username":"bob"}}"#);
-        assert_eq!(world.directory.relationships.get(&40), Some(&(1, None)));
+        world.on(EVENT_RELATIONSHIP_ADD, r#"{"id":"40","type":1,"since":"2020-01-02T03:04:05+00:00","user":{"id":"40","username":"bob"}}"#);
+        let since = Some("2020-01-02T03:04:05+00:00".to_owned());
+        assert_eq!(world.directory.relationships.get(&40), Some(&Relationship { kind: 1, nickname: None, since }));
+        assert_eq!(world.directory.describe(NAMED_USER, 40).unwrap()["since"], "2020-01-02T03:04:05+00:00");
         let removed = world.on(EVENT_RELATIONSHIP_REMOVE, r#"{"id":"40","type":1}"#);
         assert_eq!((removed[0].user, removed[0].text.as_str()), (40, "bob"));
         assert!(world.directory.relationships.is_empty());
