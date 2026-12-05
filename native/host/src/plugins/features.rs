@@ -41,6 +41,7 @@ use protoncord_phoenix_api::{
     AUDIO_INTERFACE_NAME, AUDIO_INTERFACE_VERSION,
     CHANNELS_INTERFACE_NAME, CHANNELS_INTERFACE_VERSION,
     ACCOUNT_INTERFACE_NAME, ACCOUNT_INTERFACE_VERSION,
+    MEMBER_LIST_INTERFACE_NAME, MEMBER_LIST_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -79,6 +80,7 @@ pub(crate) enum LiveInterface {
     Audio,
     Channels,
     Account,
+    MemberList,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +263,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: Some((LiveInterface::Audio, AUDIO_INTERFACE_VERSION)),
     },
     InterfaceSpec {
+        name: MEMBER_LIST_INTERFACE_NAME,
+        capability: "member_list",
+        live: Some((LiveInterface::MemberList, MEMBER_LIST_INTERFACE_VERSION)),
+    },
+    InterfaceSpec {
         name: "protoncord.services",
         capability: "services",
         live: None,
@@ -400,6 +407,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Audio => crate::tweaks::status(crate::sounds::TWEAK.title),
         LiveInterface::Sound => crate::sound::available(),
         LiveInterface::Channels => crate::channels::available(),
+        LiveInterface::MemberList => crate::tweaks::status(crate::member_rows::TWEAK.title),
     }
 }
 

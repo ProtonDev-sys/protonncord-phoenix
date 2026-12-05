@@ -7,6 +7,7 @@ pub mod authors;
 pub mod commands;
 pub mod render;
 pub mod header;
+pub mod member_list;
 pub mod lzutf8;
 pub mod presence;
 pub mod sounds;

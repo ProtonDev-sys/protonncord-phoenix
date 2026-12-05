@@ -829,10 +829,28 @@ const CHECKS: &[Check] = &[Check {
     action: Some(show_highest_roles),
 }, Check {
     folder: "more-user-tags",
-    lines: &["[protonncord.more-user-tags] active", "[tweaks] Server roles: installed", "a plugin decorated an author line"],
+    lines: &[
+        "[protonncord.more-user-tags] active",
+        "[tweaks] Server roles: installed",
+        "a plugin decorated an author line",
+        "[tweaks] Member list: installed",
+        "a plugin decorated a member row",
+    ],
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(tag_moderators),
+}, Check {
+    folder: "platform-indicators",
+    lines: &["[protonncord.platform-indicators] active", "[tweaks] Member list: installed", "a plugin decorated a member row"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(show_devices),
+}, Check {
+    folder: "show-timeout-duration",
+    lines: &["[protonncord.show-timeout-duration] active", "[tweaks] Member list: installed", "a plugin decorated a member row"],
+    environment: &[("PROTONCORD_PROBE_TIMEOUT", "1")],
+    within: Duration::from_secs(60),
+    action: Some(count_a_timeout_down),
 }, Check {
     folder: "role-color-everywhere",
     lines: &["[protonncord.role-color-everywhere] active", "[tweaks] Server roles: installed", "a plugin decorates message author lines"],
@@ -1688,6 +1706,8 @@ const SEEDS: &[(&str, &str, Values)] = &[
     // Silent, so a check plays nothing out loud.
     ("notification-volume", "protonncord.notification-volume", &[("volume", b"0")]),
     ("ignore-activities", "protonncord.ignore-activities", &[("names", b"Probe Game")]),
+    // Words, which the OCR reads, in place of symbols.
+    ("platform-indicators", "protonncord.platform-indicators", &[("words", &[1])]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -2042,16 +2062,172 @@ fn show_highest_roles(phoenix: &Phoenix, captures: &Path) -> Result {
 }
 
 /// MoreUserTags: in a server channel, a tag it logged is drawn before an
-/// author line's time.
+/// author line's time, and one after a name in the member list.
 fn tag_moderators(phoenix: &Phoenix, captures: &Path) -> Result {
     let (tags, _, lines) = read_server_channel(phoenix, captures, "more-user-tags", "tagged an author line ")?;
     match tag_drawn(&lines, &tags) {
+        Some(tag) => println!("more-user-tags: logged {tags:?}; \"{tag}\" is drawn"),
+        None => return Err(format!("the tags {tags:?} were given, but none is drawn")),
+    }
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(5))?;
+    let (tags, rows) = read_member_list(phoenix, window, captures, "more-user-tags-members", "tagged a member row ")?;
+    match member_tag_drawn(&rows, &tags) {
         Some(tag) => {
-            println!("more-user-tags: logged {tags:?}; \"{tag}\" is drawn");
+            println!("more-user-tags: logged {tags:?} in the member list; \"{tag}\" is drawn there");
             Ok(())
         }
-        None => Err(format!("the tags {tags:?} were given, but none is drawn")),
+        None => Err(format!("the member list was tagged {tags:?}, but none is drawn after a name")),
     }
+}
+
+/// PlatformIndicators, seeded to show words: in a server channel's member
+/// list, the devices it logged showing are drawn after a name.
+fn show_devices(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (window, _) = crate::live::open_server_channel(phoenix, captures, "platform-indicators")?;
+    let (tags, rows) = read_member_list(phoenix, window, captures, "platform-indicators", "showed the devices ")?;
+    match member_tag_drawn(&rows, &tags) {
+        Some(tag) => {
+            println!("platform-indicators: logged {tags:?}; \"{tag}\" is drawn");
+            Ok(())
+        }
+        None => Err(format!("the devices {tags:?} were shown, but none is drawn after a name")),
+    }
+}
+
+/// ShowTimeoutDuration, with the probe giving every member a timeout of an
+/// hour and a half: the time left, a little under that, is drawn after a
+/// name in a server channel's member list.
+fn count_a_timeout_down(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (window, _) = crate::live::open_server_channel(phoenix, captures, "show-timeout-duration")?;
+    let (tags, rows) = read_member_list(phoenix, window, captures, "show-timeout-duration", "showed a timeout ")?;
+    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    // "1h 29m", read with its spaces or without, and its 1 sometimes as an l.
+    // The name before it is not always read, red on the dark list.
+    let left = rows.iter().find(|row| {
+        let text = squash(&row.text).replace(['l', 'i'], "1");
+        ["1h30m", "1h29m", "1h28m", "1h27m"].iter().any(|left| text.contains(left))
+    });
+    match left {
+        Some(row) => {
+            println!("show-timeout-duration: logged {tags:?}; the row reads \"{}\"", row.text);
+            Ok(())
+        }
+        None => {
+            let read: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+            Err(format!("the timeout {tags:?} was shown, but no row of the member list shows the time left: {read:?}"))
+        }
+    }
+}
+
+/// Shows the member list of the server channel open in `window`, waits for
+/// the plugin to log `prefix` and a quoted text, captures the list as
+/// `name` and hides the list again if it was hidden. Returns the texts
+/// logged and the lines read in the list's column. Only the member list's
+/// button is clicked; the window is widened so the list has room.
+fn read_member_list(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &Path,
+    name: &str,
+    prefix: &str,
+) -> Result<(Vec<String>, Vec<screen::Line>)> {
+    screen::resize(window, 1700, 1100);
+    thread::sleep(Duration::from_secs(4));
+    let capture = screen::capture(window)?;
+    let lines = screen::read_text(&capture)?;
+    // The channel's search box, right of the member list's button.
+    let search = lines
+        .iter()
+        .filter(|line| line.text.starts_with("Search") && line.x > capture.width / 2 && line.y < 120)
+        .min_by_key(|line| line.y)
+        .ok_or("the channel's search box is not showing")?
+        .clone();
+    let column = search.x - 60;
+    // The list's group headings: "Online — 5", "Offline — 4", a role's.
+    let listed = |lines: &[screen::Line]| {
+        lines.iter().any(|line| {
+            line.x >= column && (line.text.contains('—') || line.text.starts_with("Online") || line.text.starts_with("Offline"))
+        })
+    };
+    let hidden = !listed(&lines);
+    let toggle = (search.x - 36, search.center().1);
+    if hidden {
+        screen::click(window, toggle.0, toggle.1);
+    }
+    let quoted = |log: &str| -> Vec<String> {
+        log.lines()
+            .filter_map(|line| line.split_once(prefix))
+            .filter_map(|(_, rest)| rest.strip_prefix('"')?.split_once('"').map(|(text, _)| text.to_owned()))
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while quoted(&phoenix.log()).is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_secs(1));
+    }
+    // The answers are drawn a frame after they come.
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    let lines = screen::read_text(&capture)?;
+    if hidden {
+        screen::click(window, toggle.0, toggle.1);
+        thread::sleep(Duration::from_secs(2));
+        let after = screen::capture(window)?;
+        if listed(&screen::read_text(&after)?) {
+            return Err("the member list did not hide again".into());
+        }
+    }
+    if !listed(&lines) {
+        return Err("the member list did not show".into());
+    }
+    let logged = quoted(&phoenix.log());
+    if logged.is_empty() {
+        return Err(format!("the plugin never logged \"{prefix}\""));
+    }
+    Ok((logged, column_text(&capture, column.max(0))?))
+}
+
+/// The lines of `capture` right of `left`, read at twice the size: the OCR
+/// misses some of the member list's small coloured names at their own size.
+/// Places are in the capture's own pixels.
+fn column_text(capture: &screen::Capture, left: i32) -> Result<Vec<screen::Line>> {
+    let (width, height) = ((capture.width - left) * 2, capture.height * 2);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let at = (((y / 2) * capture.width + left + x / 2) * 4) as usize;
+            pixels.extend_from_slice(&capture.pixels[at..at + 4]);
+        }
+    }
+    let lines = screen::read_text(&screen::Capture { width, height, pixels })?;
+    Ok(lines
+        .into_iter()
+        .map(|line| screen::Line {
+            x: left + line.x / 2,
+            y: line.y / 2,
+            right: left + line.right / 2,
+            bottom: line.bottom / 2,
+            text: line.text,
+        })
+        .collect())
+}
+
+/// The first of `texts` the OCR read after a name in the member list, with
+/// a name before it (a badge may follow). Case, spaces and anything that
+/// is not a letter or digit, such as the dot, are ignored.
+fn member_tag_drawn(rows: &[screen::Line], texts: &[String]) -> Option<String> {
+    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    texts
+        .iter()
+        .find(|text| {
+            let text = squash(text);
+            !text.is_empty()
+                && rows.iter().any(|row| {
+                    let row = squash(&row.text);
+                    row.find(&text).is_some_and(|at| at > 0)
+                })
+        })
+        .cloned()
 }
 
 /// RoleColorEverywhere: in a server channel, the roles read from Phoenix's

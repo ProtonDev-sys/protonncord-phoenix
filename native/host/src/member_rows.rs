@@ -1,0 +1,838 @@
+//! `protoncord.member_list`: plugins change the rows of Phoenix's member list.
+//!
+//! One function builds every row of the member list, a role heading or a
+//! member: `fn(out, item, index, context, ...)`. It is found from the
+//! element IDs it loads, `"member-row-menu-{}-{}-{}"` and
+//! `"member-group-label"`. `item` is the row as the list keeps it: a tag
+//! (1 for a member), the member's status, whether they are a bot, their user
+//! ID, their name as an `Arc<str>` and their name's colour as an
+//! `Option<u32>`. `context` holds the server and channel the list is for.
+//! The builder only clones what it draws from the item, so a decorated row
+//! is drawn by putting other values in the item for the length of the call
+//! and Phoenix's own back after it, as `header.rs` does for author lines.
+//!
+//! Each member is described to every decorator once per revision, on worker
+//! threads of the host's; a row is drawn as it is until its answer arrives,
+//! and then the window is drawn again, which builds the rows again.
+
+use crate::{log, member_lists, members, sites::Site, tweaks::Tweak, window};
+use iced_x86::{Code, Instruction, OpKind, Register};
+use protoncord_hook::{Image, memory};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+};
+
+pub(crate) const TWEAK: Tweak = Tweak { title: "Member list", sites: &["member_row"], find, check, install };
+
+/// Given `(guild, member, channel, json)`, a plugin's answer, if it has one.
+pub(crate) type Decorator = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync>;
+
+struct Registered {
+    owner: u64,
+    decorate: Arc<Decorator>,
+}
+
+static DECORATORS: RwLock<Vec<Registered>> = RwLock::new(Vec::new());
+/// Some decorator is set: the row hook looks at members.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Raised whenever what a decorator answers may have changed.
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+const ROW_MENU: &[u8] = b"member-row-menu-{}-{}-{}";
+const GROUP_LABEL: &[u8] = b"member-group-label";
+
+/// Where the builder finds what it draws in a member's item.
+const OFF_TAG: usize = 0x00; // 1 for a member, 0 for a heading
+const OFF_STATUS: usize = 0x01;
+const OFF_BOT: usize = 0x02;
+const OFF_USER: usize = 0x10;
+const OFF_NAME: usize = 0x58; // Arc<str>: pointer, then length
+const OFF_COLOR: usize = 0x68; // Option<u32>: a tag dword, then 0x00RRGGBB
+const ITEM_SPAN: usize = 0x70;
+/// In the context: the server and the channel, each an `Option<u64>`.
+const OFF_GUILD: usize = 0x00;
+const OFF_CHANNEL: usize = 0x10;
+
+/// The longest name and tag drawn, in bytes.
+const MAX_NAME: usize = 128;
+const MAX_TAG: usize = 32;
+const MAX_TAGS: usize = 4;
+/// Answers kept; the least recently drawn quarter goes when full.
+const MAX_ENTRIES: usize = 4096;
+const WORKERS: usize = 2;
+
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_decorator(owner: u64, decorate: Option<Decorator>) {
+    let mut decorators = DECORATORS.write().unwrap_or_else(PoisonError::into_inner);
+    let had = decorators.iter().any(|entry| entry.owner == owner);
+    decorators.retain(|entry| entry.owner != owner);
+    let set = decorate.is_some();
+    if let Some(decorate) = decorate {
+        decorators.push(Registered { owner, decorate: Arc::new(decorate) });
+    }
+    ACTIVE.store(!decorators.is_empty(), Ordering::Release);
+    drop(decorators);
+    if set {
+        member_lists::watch_presences();
+        log("members", "INFO", "a plugin decorates the member list");
+        if let Err(why) = crate::tweaks::status(TWEAK.title) {
+            log("members", "WARN", &format!("the member list cannot be decorated in this Phoenix build: {why}"));
+        }
+    }
+    if had || set {
+        forget_all();
+    }
+}
+
+pub(crate) fn revoke(owner: u64) {
+    let had = DECORATORS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|entry| entry.owner == owner);
+    if had {
+        set_decorator(owner, None);
+    }
+}
+
+/// `owner`'s answers changed: every row shown is asked about again, keeping
+/// what it shows until the new answer arrives.
+pub(crate) fn refresh(owner: u64) {
+    let set = DECORATORS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|entry| entry.owner == owner);
+    if set {
+        EPOCH.fetch_add(1, Ordering::AcqRel);
+        window::refresh();
+    }
+}
+
+/// The presence or timeout of `users` changed: their rows are drawn again,
+/// which asks about them again.
+pub(crate) fn changed(users: &[u64]) {
+    if users.is_empty() || !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let shown = users.iter().any(|user| cache.users.contains(user));
+    drop(cache);
+    if shown {
+        window::refresh();
+    }
+}
+
+/// Drops every answer and draws every row again, as Phoenix has it until
+/// asked about again.
+fn forget_all() {
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.entries.clear();
+    cache.users.clear();
+    drop(cache);
+    window::refresh();
+}
+
+// ---------------------------------------------------------------------------
+// Finding the row builder
+
+/// The functions loading the start of `text`.
+fn loaders(image: &Image, text: &[u8]) -> HashSet<usize> {
+    let targets = image.find_data(text);
+    image
+        .lea_references(&targets)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect()
+}
+
+fn find_row(image: &Image) -> Site {
+    let menus = loaders(image, ROW_MENU);
+    let labels = loaders(image, GROUP_LABEL);
+    let mut both: Vec<usize> = menus.intersection(&labels).copied().collect();
+    both.sort_unstable();
+    match both[..] {
+        [one] => Ok(one),
+        [] => Err("no member row builder".into()),
+        _ => Err(format!("{} member row builders", both.len())),
+    }
+}
+
+fn find(image: &Image) -> Vec<Site> {
+    vec![find_row(image).and_then(|site| row_layout(image, site).map(|()| site))]
+}
+
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    match find_row(image) {
+        Ok(found) if found == sites[0] => row_layout(image, found),
+        Ok(_) => Err("the member row builder moved".into()),
+        Err(why) => Err(why),
+    }
+}
+
+fn is_slot(instruction: &Instruction, slot: u64) -> bool {
+    instruction.op1_kind() == OpKind::Memory
+        && instruction.memory_base() == Register::RBP
+        && instruction.memory_index() == Register::None
+        && instruction.memory_displacement64() == slot
+}
+
+fn reads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
+    instruction.op1_kind() == OpKind::Memory
+        && instruction.memory_base() == base
+        && instruction.memory_index() == Register::None
+        && instruction.memory_displacement64() == displacement
+}
+
+/// Checks the builder reads the name and its colour where the item is
+/// written to and read from: it keeps the item (its second argument) in a
+/// stack slot, then loads it from there to take the name at `+0x58` and the
+/// colour's tag and value at `+0x68` and `+0x6c`.
+fn layout_of(body: &[Instruction]) -> Result<(), String> {
+    let kept = body
+        .iter()
+        .take(48)
+        .find(|instruction| {
+            matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::RDX
+        })
+        .map(Instruction::op0_register)
+        .ok_or("the member row builder does not keep its item")?;
+    let slot = body
+        .iter()
+        .find(|instruction| {
+            instruction.code() == Code::Mov_rm64_r64
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RBP
+                && instruction.op1_register() == kept
+        })
+        .map(Instruction::memory_displacement64)
+        .ok_or("the member row builder does not keep its item on the stack")?;
+    let (mut name, mut color) = (false, false);
+    for (index, load) in body.iter().enumerate() {
+        if load.code() != Code::Mov_r64_rm64 || !is_slot(load, slot) {
+            continue;
+        }
+        let item = load.op0_register();
+        let next = |offset: usize| body.get(index + offset);
+        if next(1).is_some_and(|lea| lea.code() == Code::Lea_r64_m && reads(lea, item, OFF_NAME as u64)) {
+            name = true;
+        }
+        if next(1).is_some_and(|tag| tag.code() == Code::Mov_r32_rm32 && reads(tag, item, OFF_COLOR as u64))
+            && next(2).is_some_and(|rgb| rgb.code() == Code::Mov_r32_rm32 && reads(rgb, item, OFF_COLOR as u64 + 4))
+        {
+            color = true;
+        }
+    }
+    match (name, color) {
+        (true, true) => Ok(()),
+        (false, _) => Err("the member row builder no longer reads the name where it did".into()),
+        (true, false) => Err("the member row builder no longer reads the name colour where it did".into()),
+    }
+}
+
+fn row_layout(image: &Image, function: usize) -> Result<(), String> {
+    layout_of(&crate::code::function(image, function).ok_or("the member row builder is unreadable")?)
+}
+
+unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    // SAFETY: the site was checked to be the row builder, and no thread
+    // runs it yet.
+    let original = unsafe { protoncord_hook::hook(image, sites[0], row_detour as *const () as usize)? };
+    ORIGINAL.store(original, Ordering::Release);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Asking decorators
+
+/// What a decorator is told about a member, read on the UI thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Question {
+    guild: u64,
+    channel: u64,
+    user: u64,
+    name: String,
+    color: Option<u32>,
+    /// Phoenix's status for the row: 0 online, 1 idle, 2 do not disturb,
+    /// 4 offline.
+    status: u8,
+    bot: bool,
+    author: Option<members::Author>,
+    presence: Option<Value>,
+    timeout: Option<String>,
+}
+
+fn status_name(status: u8) -> &'static str {
+    match status {
+        0 => "online",
+        1 => "idle",
+        2 => "dnd",
+        4 => "offline",
+        _ => "unknown",
+    }
+}
+
+impl Question {
+    fn describe(&self, name: &str) -> String {
+        let member = self.author.as_ref().and_then(|author| author.member.as_ref());
+        let roles = member.map_or(Value::Null, |member| {
+            member
+                .roles
+                .iter()
+                .map(|role| {
+                    json!({
+                        "id": role.id.to_string(),
+                        "name": role.name,
+                        "color": (role.color != 0).then(|| format!("#{:06x}", role.color)),
+                        "position": role.position,
+                        "permissions": role.permissions.to_string(),
+                        "hoist": role.hoist,
+                        "managed": role.managed,
+                        "mentionable": role.mentionable,
+                    })
+                })
+                .collect()
+        });
+        json!({
+            "guild_id": (self.guild != 0).then(|| self.guild.to_string()),
+            "channel_id": (self.channel != 0).then(|| self.channel.to_string()),
+            "id": self.user.to_string(),
+            "name": name,
+            "color": self.color.map(|rgb| format!("#{rgb:06x}")),
+            "status": status_name(self.status),
+            "bot": self.bot,
+            "owner": self.author.as_ref().is_some_and(|author| author.owner),
+            "roles": roles,
+            "permissions": member.map(|member| member.permissions.to_string()),
+            "presence": self.presence,
+            "communication_disabled_until": self.timeout,
+        })
+        .to_string()
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Output {
+    name: Option<String>,
+    color: Option<String>,
+    tags: Vec<String>,
+}
+
+/// One line of text, without control characters, cut at `max` bytes.
+fn line(text: &str, max: usize) -> Option<String> {
+    let line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut end = line.len().min(max);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(line[..end].to_owned())
+}
+
+/// `#rrggbb` as `0xRRGGBB`.
+fn parse_color(text: &str) -> Option<u32> {
+    let hex = text.trim().strip_prefix('#')?;
+    (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// What every decorator together made of a row.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Decoration {
+    /// The name with any tags after it.
+    name: Option<String>,
+    color: Option<u32>,
+}
+
+/// Asks each decorator in turn, each told the name the one before it left.
+fn combine(question: &Question, decorators: &[Arc<Decorator>]) -> Decoration {
+    let mut name = question.name.clone();
+    let mut name_changed = false;
+    let mut color = None;
+    let mut tags = Vec::new();
+    for decorate in decorators {
+        let json = question.describe(&name);
+        let Some(raw) = decorate(question.guild, question.user, question.channel, &json) else { continue };
+        let Ok(output) = serde_json::from_str::<Output>(&raw) else { continue };
+        if let Some(text) = output.name.as_deref().and_then(|text| line(text, MAX_NAME))
+            && text != name
+        {
+            name = text;
+            name_changed = true;
+        }
+        if let Some(rgb) = output.color.as_deref().and_then(parse_color)
+            && Some(rgb) != question.color
+        {
+            color = Some(rgb);
+        }
+        for tag in output.tags {
+            if tags.len() < MAX_TAGS
+                && let Some(tag) = line(&tag, MAX_TAG)
+            {
+                tags.push(tag);
+            }
+        }
+    }
+    let name = (name_changed || !tags.is_empty()).then(|| {
+        let mut shown = name;
+        for tag in &tags {
+            shown.push_str(" · ");
+            shown.push_str(tag);
+        }
+        shown
+    });
+    Decoration { name, color }
+}
+
+// ---------------------------------------------------------------------------
+// Answers by member
+
+struct Entry {
+    revision: u64,
+    asked: u64,
+    pending: bool,
+    drawn: Option<Arc<Drawn>>,
+    used: u64,
+}
+
+/// A decoration as values Phoenix can be given.
+struct Drawn {
+    decoration: Decoration,
+    /// An interned `ArcInner<str>` of the name, never freed.
+    name: Option<(usize, usize)>,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// By server and user.
+    entries: HashMap<(u64, u64), Entry>,
+    /// The users with an entry.
+    users: HashSet<u64>,
+    clock: u64,
+}
+
+impl Cache {
+    fn make_room(&mut self) {
+        if self.entries.len() < MAX_ENTRIES {
+            return;
+        }
+        let mut finished: Vec<(u64, (u64, u64))> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.pending)
+            .map(|(key, entry)| (entry.used, *key))
+            .collect();
+        finished.sort_unstable();
+        for (_, key) in finished.into_iter().take(MAX_ENTRIES / 4) {
+            self.entries.remove(&key);
+        }
+        self.users = self.entries.keys().map(|&(_, user)| user).collect();
+    }
+}
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
+
+struct Job {
+    question: Question,
+    revision: u64,
+    epoch: u64,
+}
+
+static QUEUE: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+
+fn enqueue(job: Job) {
+    let sender = QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<Job>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..WORKERS {
+            let receiver = Arc::clone(&receiver);
+            let _ = std::thread::Builder::new()
+                .name(format!("protoncord-member-list-{index}"))
+                .spawn(move || work(&receiver));
+        }
+        Mutex::new(sender)
+    });
+    let _ = sender.lock().unwrap_or_else(PoisonError::into_inner).send(job);
+}
+
+fn work(receiver: &Mutex<mpsc::Receiver<Job>>) {
+    loop {
+        let job = match receiver.lock().unwrap_or_else(PoisonError::into_inner).recv() {
+            Ok(job) => job,
+            Err(_) => return,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(job)));
+    }
+}
+
+static CHANGED: AtomicUsize = AtomicUsize::new(0);
+
+fn answer(job: Job) {
+    let decorators: Vec<Arc<Decorator>> = DECORATORS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|entry| Arc::clone(&entry.decorate))
+        .collect();
+    let decoration = combine(&job.question, &decorators);
+    let key = (job.question.guild, job.question.user);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(entry) = cache.entries.get_mut(&key) else { return };
+    if entry.revision != job.revision || entry.asked != job.epoch {
+        return; // a newer question is out
+    }
+    entry.pending = false;
+    let before = entry.drawn.as_ref().map(|drawn| drawn.decoration.clone()).unwrap_or_default();
+    let redraw = before != decoration;
+    let changed = decoration != Decoration::default();
+    let name = decoration.name.as_deref().map(crate::header::intern_name);
+    entry.drawn = Some(Arc::new(Drawn { decoration, name }));
+    drop(cache);
+    if redraw {
+        if changed {
+            let count = CHANGED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 3 || count.is_multiple_of(100) {
+                log("members", "INFO", &format!("a plugin decorated a member row ({count} so far)"));
+            }
+        }
+        window::refresh();
+    }
+}
+
+fn revision_of(question: &Question) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    question.channel.hash(&mut hasher);
+    question.name.hash(&mut hasher);
+    question.color.hash(&mut hasher);
+    question.status.hash(&mut hasher);
+    question.bot.hash(&mut hasher);
+    question.author.hash(&mut hasher);
+    question.presence.as_ref().map(Value::to_string).hash(&mut hasher);
+    question.timeout.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The decoration for the member `question` is about, asking for one when
+/// there is none for its revision and epoch. Called on Phoenix's UI thread.
+fn observe(question: Question) -> Option<Arc<Drawn>> {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    let revision = revision_of(&question);
+    let key = (question.guild, question.user);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.clock += 1;
+    let clock = cache.clock;
+    let (ask, drawn) = match cache.entries.get_mut(&key) {
+        Some(entry) if entry.revision == revision => {
+            entry.used = clock;
+            let ask = entry.asked != epoch && !entry.pending;
+            if ask {
+                entry.asked = epoch;
+                entry.pending = true;
+            }
+            (ask, entry.drawn.clone())
+        }
+        Some(entry) => {
+            // The member changed: keep what is drawn until the answer.
+            let drawn = entry.drawn.clone();
+            *entry = Entry { revision, asked: epoch, pending: true, drawn: drawn.clone(), used: clock };
+            (true, drawn)
+        }
+        None => {
+            cache.make_room();
+            cache.entries.insert(key, Entry { revision, asked: epoch, pending: true, drawn: None, used: clock });
+            cache.users.insert(question.user);
+            (true, None)
+        }
+    };
+    drop(cache);
+    if ask {
+        enqueue(Job { question, revision, epoch });
+    }
+    drawn
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+fn word(bytes: &[u8], offset: usize) -> Option<usize> {
+    Some(usize::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+}
+
+fn dword(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+}
+
+/// An `Option<u64>` in `bytes` at `offset`, 0 for `None`.
+fn option(bytes: &[u8], offset: usize) -> u64 {
+    if bytes.get(offset) == Some(&1) { word(bytes, offset + 8).unwrap_or(0) as u64 } else { 0 }
+}
+
+/// What the member row about to be built from `item` shows, read from
+/// Phoenix's item and the list's context, and what the host knows of them.
+fn question(item: &[u8], context: &[u8]) -> Option<Question> {
+    if item.get(OFF_TAG) != Some(&1) {
+        return None;
+    }
+    let user = word(item, OFF_USER)? as u64;
+    let (pointer, len) = (word(item, OFF_NAME)?, word(item, OFF_NAME + 8)?);
+    if user == 0 || pointer < 0x10000 || len > 1024 {
+        return None;
+    }
+    let name = String::from_utf8(memory::read(pointer + 16, len)?).ok()?;
+    let color = (dword(item, OFF_COLOR)? == 1).then(|| dword(item, OFF_COLOR + 4)).flatten().map(|rgb| rgb & 0xff_ffff);
+    let guild = option(context, OFF_GUILD);
+    let author = (guild != 0).then(|| crate::events::store().and_then(|store| members::author(store, guild, user))).flatten();
+    Some(Question {
+        guild,
+        channel: option(context, OFF_CHANNEL),
+        user,
+        name,
+        color,
+        status: item[OFF_STATUS],
+        bot: item[OFF_BOT] != 0,
+        author,
+        presence: member_lists::presence(user),
+        timeout: (guild != 0).then(|| member_lists::timeout(guild, user).or_else(probe_timeout)).flatten(),
+    })
+}
+
+/// With `PROTONCORD_PROBE_TIMEOUT` set, for a check: every member is told
+/// of a timeout ending an hour and a half after the first was asked about,
+/// as nobody may be timed out for real.
+fn probe_timeout() -> Option<String> {
+    static UNTIL: OnceLock<Option<String>> = OnceLock::new();
+    UNTIL
+        .get_or_init(|| {
+            std::env::var_os("PROTONCORD_PROBE_TIMEOUT")?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            let until = iso(now + 90 * 60);
+            log("members", "INFO", &format!("probe: every member has a timeout until {until}"));
+            Some(until)
+        })
+        .clone()
+}
+
+/// Seconds since 1970 as Discord writes a time.
+fn iso(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    // Civil from days, Howard Hinnant's algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}+00:00", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+/// Phoenix's own values in the item, put back when dropped.
+struct Swap {
+    item: usize,
+    saved: Vec<(usize, [u8; 16], usize)>,
+    /// Keeps the interned name alive for the call.
+    _drawn: Arc<Drawn>,
+}
+
+impl Swap {
+    fn put(&mut self, offset: usize, bytes: &[u8]) {
+        let at = (self.item + offset) as *mut u8;
+        let mut saved = [0u8; 16];
+        // SAFETY: the item was read from this thread's builder call and
+        // holds `bytes.len()` bytes at `offset` (checked against the
+        // builder's code).
+        unsafe {
+            std::ptr::copy_nonoverlapping(at, saved.as_mut_ptr(), bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+        }
+        self.saved.push((offset, saved, bytes.len()));
+    }
+}
+
+impl Drop for Swap {
+    fn drop(&mut self) {
+        for (offset, saved, len) in self.saved.iter().rev() {
+            // SAFETY: puts back exactly what `put` took.
+            unsafe { std::ptr::copy_nonoverlapping(saved.as_ptr(), (self.item + offset) as *mut u8, *len) };
+        }
+    }
+}
+
+/// Gives the row about to be built from `item` the values its decorators
+/// answered. Returns the guard that puts Phoenix's back.
+fn prepare(item: usize, context: usize) -> Option<Swap> {
+    let bytes = memory::read(item, ITEM_SPAN)?;
+    let context_bytes = memory::read(context, 0x20)?;
+    let drawn = observe(question(&bytes, &context_bytes)?)?;
+    let mut swap = Swap { item, saved: Vec::new(), _drawn: Arc::clone(&drawn) };
+    if let Some((arc, len)) = drawn.name {
+        let words = [arc.to_le_bytes(), len.to_le_bytes()].concat();
+        swap.put(OFF_NAME, &words);
+    }
+    if let Some(rgb) = drawn.decoration.color {
+        let words = [1u32.to_le_bytes(), rgb.to_le_bytes()].concat();
+        swap.put(OFF_COLOR, &words);
+    }
+    Some(swap)
+}
+
+/// Up to 12 arguments: the builder takes 9 or 10, and passing more than it
+/// reads only copies words from the caller's frame.
+type RowFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+
+unsafe extern "C" fn row_detour(
+    out: usize,
+    item: usize,
+    index: usize,
+    context: usize,
+    e: usize,
+    f: usize,
+    g: usize,
+    h: usize,
+    i: usize,
+    j: usize,
+    k: usize,
+    l: usize,
+) -> usize {
+    // SAFETY: set before the hook could run.
+    let original: RowFn = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    let swap = if ACTIVE.load(Ordering::Acquire) {
+        std::panic::catch_unwind(|| prepare(item, context)).ok().flatten()
+    } else {
+        None
+    };
+    // SAFETY: Phoenix's own arguments.
+    let result = unsafe { original(out, item, index, context, e, f, g, h, i, j, k, l) };
+    drop(swap);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked() -> Question {
+        Question {
+            guild: 9,
+            channel: 8,
+            user: 7,
+            name: "Some One".into(),
+            color: Some(0x123456),
+            status: 1,
+            bot: false,
+            author: None,
+            presence: Some(json!({"status": "idle", "client_status": {"mobile": "idle"}, "activities": []})),
+            timeout: Some("2030-01-01T00:00:00+00:00".into()),
+        }
+    }
+
+    fn decorator(answer: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) -> Arc<Decorator> {
+        Arc::new(Box::new(move |_, _, _, json: &str| answer(&serde_json::from_str(json).unwrap())))
+    }
+
+    #[test]
+    fn a_decorator_is_told_the_row() {
+        let seen = decorator(|json| {
+            assert_eq!((&json["guild_id"], &json["channel_id"], &json["id"]), (&"9".into(), &"8".into(), &"7".into()));
+            assert_eq!((&json["name"], &json["color"], &json["status"]), (&"Some One".into(), &"#123456".into(), &"idle".into()));
+            assert_eq!(json["presence"]["client_status"]["mobile"], "idle");
+            assert_eq!(json["communication_disabled_until"], "2030-01-01T00:00:00+00:00");
+            assert_eq!((&json["owner"], &json["roles"], &json["permissions"]), (&false.into(), &Value::Null, &Value::Null));
+            None
+        });
+        assert_eq!(combine(&asked(), &[seen]), Decoration::default());
+    }
+
+    #[test]
+    fn decorators_run_in_turn_and_tags_go_after_the_name() {
+        let first = decorator(|_| Some(r##"{"name":"Nick","color":"#ff0000","tags":["MOD"]}"##.into()));
+        let second = decorator(|json| {
+            assert_eq!(json["name"], "Nick");
+            Some(r#"{"tags":["  📱  "]}"#.into())
+        });
+        let decoration = combine(&asked(), &[first, second]);
+        assert_eq!(decoration.name.as_deref(), Some("Nick · MOD · 📱"));
+        assert_eq!(decoration.color, Some(0xff0000));
+    }
+
+    #[test]
+    fn a_pass_or_a_malformed_answer_changes_nothing() {
+        let pass = decorator(|_| None);
+        let broken = decorator(|_| Some("{".into()));
+        let same = decorator(|_| Some(r##"{"name":"Some One","color":"#123456","tags":["", "\n"]}"##.into()));
+        assert_eq!(combine(&asked(), &[pass, broken, same]), Decoration::default());
+    }
+
+    #[test]
+    fn rows_are_read_from_the_item() {
+        let mut item = vec![0u8; ITEM_SPAN];
+        item[OFF_TAG] = 1;
+        item[OFF_STATUS] = 2;
+        item[OFF_BOT] = 1;
+        item[OFF_USER..OFF_USER + 8].copy_from_slice(&42u64.to_le_bytes());
+        let (arc, len) = crate::header::intern_name("Member");
+        item[OFF_NAME..OFF_NAME + 8].copy_from_slice(&arc.to_le_bytes());
+        item[OFF_NAME + 8..OFF_NAME + 16].copy_from_slice(&len.to_le_bytes());
+        item[OFF_COLOR..OFF_COLOR + 4].copy_from_slice(&1u32.to_le_bytes());
+        item[OFF_COLOR + 4..OFF_COLOR + 8].copy_from_slice(&0xabcdefu32.to_le_bytes());
+        let mut context = vec![0u8; 0x20];
+        context[OFF_CHANNEL] = 1;
+        context[OFF_CHANNEL + 8..OFF_CHANNEL + 16].copy_from_slice(&5u64.to_le_bytes());
+        let question = question(&item, &context).unwrap();
+        assert_eq!((question.guild, question.channel, question.user), (0, 5, 42));
+        assert_eq!((question.name.as_str(), question.color, question.status, question.bot), ("Member", Some(0xabcdef), 2, true));
+        item[OFF_TAG] = 0;
+        assert!(super::question(&item, &context).is_none());
+    }
+
+    #[test]
+    fn times_are_written_as_discord_does() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(iso(1_730_000_000), "2024-10-27T03:33:20+00:00");
+    }
+
+    #[test]
+    fn lines_are_cut() {
+        assert_eq!(line("a\nb", 10).as_deref(), Some("a b"));
+        assert_eq!(line("ééé", 3).as_deref(), Some("é"));
+        assert_eq!(line("  ", 3), None);
+    }
+
+    #[test]
+    fn finds_the_member_row_in_every_build() {
+        let mut paths: Vec<std::path::PathBuf> = protoncord_hook::builds::all()
+            .into_iter()
+            .filter(|(target, _)| target == "win-x64")
+            .map(|(_, path)| path)
+            .collect();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"));
+        }
+        for path in paths.into_iter().filter(|path| path.exists()) {
+            let image = Image::open(&path, None).unwrap();
+            let site = find_row(&image);
+            let layout = site.as_ref().ok().map(|&site| row_layout(&image, site));
+            eprintln!("{}: {:x?} {layout:?}", path.display(), site.as_ref().map(|site| site - image.base()));
+            assert!(matches!(layout, Some(Ok(()))), "{}", path.display());
+        }
+    }
+}

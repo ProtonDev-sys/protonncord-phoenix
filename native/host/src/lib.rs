@@ -22,6 +22,7 @@ mod gate;
 mod header;
 mod media;
 mod member_lists;
+mod member_rows;
 mod members;
 mod menus;
 mod metrics;

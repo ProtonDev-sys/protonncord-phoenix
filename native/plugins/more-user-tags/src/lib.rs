@@ -5,12 +5,18 @@
 //!
 //! Permissions are the server-wide ones (`@everyone`'s and the author's
 //! roles'); the channel's overwrites are not counted, as Vencord does.
+//!
+//! The same tag goes after people's names in the member list, unless the
+//! "Member list" switch is off.
 
 use protoncord_phoenix_api::{
     Host, LogLevel, PcStr, Plugin, Status, export_plugin,
     options::{Opt, Options},
 };
-use protonncord_plugin_kit::header::{Decoration, Headed, headed, permission::*};
+use protonncord_plugin_kit::{
+    header::{Decoration, Headed, headed, permission::*},
+    member_list::{Listed, listed},
+};
 use std::{
     collections::HashSet,
     ffi::c_void,
@@ -50,6 +56,7 @@ const OPTIONS: &[Opt] = &[
     Opt::section("Who", ""),
     Opt::switch("skip_bots", "Not on bots", "Tag no bots, other than webhooks", false),
     Opt::switch("followed", "Followed channels", "Tag webhook messages from followed channels too", false),
+    Opt::switch("member_list", "Member list", "Tag people in the member list too", true),
 ];
 
 /// A message crossposted from a followed channel.
@@ -99,6 +106,14 @@ fn tag(line: &Headed, settings: &Settings) -> Option<String> {
     None
 }
 
+/// A member list row as the line of a message they sent: only who they
+/// are counts there.
+fn as_line(member: &Listed) -> Headed {
+    let mut line = Headed { owner: member.owner, permissions: member.permissions, ..Headed::default() };
+    line.message.author.bot = member.bot;
+    line
+}
+
 struct MoreUserTags {
     host: Host,
     options: Arc<Options>,
@@ -110,7 +125,7 @@ impl Plugin for MoreUserTags {
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        self.options.publish("MoreUserTags", "Tags webhooks, server owners, admins and moderators on their messages.")?;
+        self.options.publish("MoreUserTags", "Tags webhooks, server owners, admins and moderators on their messages and in the member list.")?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };
@@ -128,6 +143,26 @@ impl Plugin for MoreUserTags {
             }
             Decoration::tag(tag).answer()
         })?;
+        let options = Arc::clone(&self.options);
+        let logged = Mutex::new(HashSet::new());
+        let tagging = self.host.member_list().and_then(|members| {
+            members.set(move |row| {
+                if !options.on("member_list") {
+                    return None;
+                }
+                let member = listed(row.json)?;
+                let text = |id: &str| options.text(id);
+                let settings = Settings { text: &text, skip_bots: options.on("skip_bots"), followed: options.on("followed") };
+                let tag = tag(&as_line(&member), &settings)?;
+                if logged.lock().unwrap_or_else(PoisonError::into_inner).insert(tag.clone()) {
+                    host.log(LogLevel::INFO, &format!("tagged a member row \"{tag}\""));
+                }
+                Decoration::tag(tag).answer()
+            })
+        });
+        if let Err(status) = tagging {
+            self.host.log(LogLevel::WARN, &format!("the member list is not tagged: status {status}"));
+        }
         Ok(())
     }
 }
@@ -138,9 +173,13 @@ unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value
         let plugin = unsafe { &*user.cast::<MoreUserTags>() };
         if let Ok(id) = unsafe { id.as_str() }
             && plugin.options.handle(id, value) == Ok(true)
-            && let Ok(header) = plugin.host.header()
         {
-            let _ = header.refresh();
+            if let Ok(header) = plugin.host.header() {
+                let _ = header.refresh();
+            }
+            if let Ok(members) = plugin.host.member_list() {
+                let _ = members.refresh();
+            }
         }
     });
 }
@@ -150,7 +189,7 @@ export_plugin! {
     id: "protonncord.more-user-tags",
     name: "MoreUserTags",
     version: "0.1.0",
-    capabilities: ["header", "settings", "storage", "desktop"]
+    capabilities: ["header", "member_list", "settings", "storage", "desktop"]
 }
 
 #[cfg(test)]
@@ -215,5 +254,16 @@ mod tests {
         bot.message.author.bot = true;
         assert_eq!(tagged(&bot, &[], false, false).as_deref(), Some("Admin"));
         assert_eq!(tagged(&bot, &[], true, false), None);
+    }
+
+    #[test]
+    fn member_rows_are_tagged_as_their_messages() {
+        let mut owner = Listed { owner: true, ..Listed::default() };
+        assert_eq!(tagged(&as_line(&owner), &[], false, false).as_deref(), Some("Owner"));
+        owner.owner = false;
+        owner.permissions = Some(KICK_MEMBERS);
+        assert_eq!(tagged(&as_line(&owner), &[], false, false).as_deref(), Some("Mod"));
+        owner.bot = true;
+        assert_eq!(tagged(&as_line(&owner), &[], true, false), None);
     }
 }

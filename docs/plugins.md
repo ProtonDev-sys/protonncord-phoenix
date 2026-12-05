@@ -396,6 +396,16 @@ The author's highest role in the server goes after their name on the author line
 
 The author line gets one tag, the first that fits: **Webhook** for messages a webhook sent (not an app's replies to its commands), **Owner** for the server's owner, **Admin** for the Administrator permission, **Staff** for managing the server, channels or roles, **Mod** for managing messages or kicking or banning, **VC Mod** for moving, muting or deafening in voice, and **Chat Mod** for timing people out. Each tag's text can be changed; an empty text hides that tag, and with **Owner** hidden the owner gets no tag. Permissions are the server's, from `@everyone` and the author's roles; a channel's own overwrites are not counted. **Not on bots** leaves bots untagged, other than webhooks, and **Followed channels** also tags webhook messages that come from a followed channel. Discord's own **APP** tag is left as it is.
 
+The same tag goes after people's names in a server's member list, unless **Member list** is off. Webhooks have no rows there. A long name, or one with a server tag beside it, can leave no room for the tag.
+
+## PlatformIndicators
+
+A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🎮 a console. **Words** writes Desktop, Mobile, Web or Console instead. Bots are left out unless **Bots** is on. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
+
+## ShowTimeoutDuration
+
+A timed-out member's row in a server's member list shows how long the timeout has left after their name, such as ⏳ 1h 29m, and counts down every half minute. Phoenix tells plugins of timeouts in the member list only, so their messages do not show it.
+
 ## RoleColorEverywhere
 
 An author's name that Phoenix draws without a colour is drawn in the colour of their highest role that has one. Phoenix colours names itself wherever it has the author's roles, so this changes names only where it does not. It covers author lines only: mentions, member list headers, voice users, reactors, poll voters and message text, which Vencord's plugin also colours, are not coloured.
