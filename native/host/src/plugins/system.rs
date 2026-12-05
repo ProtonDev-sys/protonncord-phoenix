@@ -213,6 +213,25 @@ pub(super) unsafe extern "C" fn desktop_set_clipboard_text(context: *mut c_void,
     })
 }
 
+pub(super) unsafe extern "C" fn desktop_open_link(context: *mut c_void, url: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(url) = pc_str(url, "link") else {
+            return INVALID_ARGUMENT;
+        };
+        if !desktop::is_web_link(url) {
+            return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_desktop("links") || !clicked(context) {
+            return DENIED;
+        }
+        if desktop::open_link(url) { OK } else { ERROR }
+    })
+}
+
 pub(super) unsafe extern "C" fn desktop_edit_file(context: *mut c_void, name: PcStr) -> Status {
     catch_host_status(|| {
         let (context, _guard) = match enter(context, "desktop") {

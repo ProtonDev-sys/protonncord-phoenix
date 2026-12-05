@@ -200,6 +200,10 @@ A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which 
 
 **Copy Channel Mention** on a channel's menu copies `<#…>`, which links to the channel when pasted into a message.
 
+## ReverseImageSearch
+
+**Search Image** on an image's menu opens a reverse image search for it in your browser, on Google Lens. Its settings page turns on Yandex, SauceNAO, IQDB, Bing, TinEye and ImgOps as well; with more than one on, each has its own **Search on …** item. It needs to open links and to read the image you picked.
+
 ## MessageLogger
 
 Keeps what deleted messages said, and what edited ones said before. Its settings page lists the newest 30 of up to 1000 kept, with who wrote them and when; **Clear** forgets them all. You can leave out bots, your own messages, and users, channels or servers by ID. A message is known if Phoenix had loaded it, or it arrived while the plugin was on. Showing deleted messages and old edits in the chat itself is not done yet.

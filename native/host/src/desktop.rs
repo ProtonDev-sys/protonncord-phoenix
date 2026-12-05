@@ -3,8 +3,8 @@
 //! file. A plugin has no window, clipboard or file access of its own; the
 //! plugin API checks what each plugin was approved for before coming here.
 //!
-//! Nothing a plugin passes becomes a command line, a link, HTML or an RTF
-//! control word.
+//! Nothing a plugin passes becomes a command line, HTML or an RTF control
+//! word. A link it opens must be a web link (`is_web_link`).
 
 use std::{
     fmt::Write as _,
@@ -86,6 +86,47 @@ pub(crate) fn clipboard_text() -> Option<Zeroizing<String>> {
         CloseClipboard();
         text
     }
+}
+
+/// Whether `url` is a web link a plugin may open: `http` or `https`, a
+/// host, at most `MAX_LINK` bytes, and no spaces, quotes or control
+/// characters.
+pub(crate) fn is_web_link(url: &str) -> bool {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    let Some(rest) = rest else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    url.len() <= protoncord_phoenix_api::MAX_LINK
+        && !host.is_empty()
+        && !host.starts_with(['@', ':', '.'])
+        && !url.chars().any(|character| character.is_control() || character.is_whitespace() || matches!(character, '"' | '<' | '>' | '\\'))
+}
+
+/// Opens a web link in the user's browser. Under the open probe
+/// (`PROTONCORD_PROBE_OPEN`) it is only reported, as Phoenix's own opens
+/// are, and no browser starts. Whether it was handed to Windows.
+pub(crate) fn open_link(url: &str) -> bool {
+    if !is_web_link(url) {
+        return false;
+    }
+    if std::env::var_os("PROTONCORD_PROBE_OPEN").is_some() {
+        crate::probe_open::report("open", url);
+        return true;
+    }
+    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    // Above 32 is success.
+    result as usize > 32
 }
 
 /// Puts `text` on the clipboard, owned by `owner` (Phoenix's window: the
@@ -950,6 +991,29 @@ pub(crate) fn on_a_hidden_desktop<T: Send>(run: impl FnOnce() -> T + Send) -> T 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_links_are_opened() {
+        for good in ["https://lens.google.com/uploadbyurl?url=https%3A%2F%2Fa.b%2Fc.png", "http://example.com", "https://a.b/#x"] {
+            assert!(is_web_link(good), "{good}");
+        }
+        for bad in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\notepad.exe",
+            "javascript:alert(1)",
+            "https://",
+            "https:///path",
+            "https://@evil",
+            "https://a.b/ c",
+            "https://a.b/\"c",
+            "https://a.b/\nc",
+            "ms-settings:privacy",
+        ] {
+            assert!(!is_web_link(bad), "{bad}");
+        }
+        assert!(!is_web_link(&format!("https://a.b/{}", "x".repeat(protoncord_phoenix_api::MAX_LINK))));
+    }
 
     // A 2x1 RGBA PNG: one opaque red pixel, one transparent blue one.
     const PNG: &[u8] = &[

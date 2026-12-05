@@ -556,6 +556,7 @@ impl PluginContext {
                 protect: system::desktop_protect,
                 unprotect: system::desktop_unprotect,
                 set_clipboard_text: system::desktop_set_clipboard_text,
+                open_link: system::desktop_open_link,
             },
             devices: DevicesApiV1 {
                 struct_size: size_of::<DevicesApiV1>() as u32,

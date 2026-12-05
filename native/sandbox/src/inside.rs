@@ -1321,6 +1321,17 @@ unsafe extern "C" fn desktop_set_clipboard_text(_: *mut c_void, text_: PcStr) ->
     })
 }
 
+unsafe extern "C" fn desktop_open_link(_: *mut c_void, url_: PcStr) -> Status {
+    // SAFETY: the plugin lends the link for this call.
+    let value = check!(unsafe { text(url_) });
+    if value.len() > MAX_LINK {
+        return INVALID_ARGUMENT;
+    }
+    status(host::DESKTOP_OPEN_LINK, |request| {
+        request.str(value);
+    })
+}
+
 unsafe extern "C" fn menus_set_items(_: *mut c_void, items: *const MenuItemV1, count: usize) -> Status {
     if (items.is_null() && count != 0) || count > MAX_MENU_ITEMS {
         return INVALID_ARGUMENT;
@@ -1876,6 +1887,7 @@ static TABLES: Tables = Tables {
         protect: desktop_protect,
         unprotect: desktop_unprotect,
         set_clipboard_text: desktop_set_clipboard_text,
+        open_link: desktop_open_link,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,

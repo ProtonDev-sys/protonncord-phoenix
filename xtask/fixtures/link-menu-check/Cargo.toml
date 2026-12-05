@@ -1,0 +1,15 @@
+[package]
+name = "protoncord-link-menu-check"
+description = "Test-only plugin for cargo xtask plugin-check link-menu-check; never bundled"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+protoncord-phoenix-api.workspace = true
+protonncord-plugin-kit.workspace = true

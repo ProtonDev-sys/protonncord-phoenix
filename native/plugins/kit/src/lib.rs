@@ -62,6 +62,33 @@ pub fn clicked_id(target: &str, kind: &str) -> Option<u64> {
     }
 }
 
+/// The image or attachment a message's menu was opened on, from the click's
+/// target. Given only to a plugin with `messages: read_selected`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClickedMedia {
+    pub url: String,
+    pub content_type: Option<String>,
+    /// The attachment's ID, if it is one rather than an embed's image.
+    pub attachment_id: Option<u64>,
+}
+
+pub fn clicked_media(target: &str) -> Option<ClickedMedia> {
+    let target: Value = serde_json::from_str(target).ok()?;
+    let media = target.get("media")?;
+    Some(ClickedMedia {
+        url: media.get("url")?.as_str()?.to_owned(),
+        content_type: media.get("content_type").and_then(Value::as_str).map(str::to_owned),
+        attachment_id: media.get("attachment_id").and_then(Value::as_str).and_then(|id| id.parse().ok()),
+    })
+}
+
+/// The link a message's menu was opened on, from the click's target. Given
+/// only to a plugin with `messages: read_selected`.
+pub fn clicked_link(target: &str) -> Option<String> {
+    let target: Value = serde_json::from_str(target).ok()?;
+    target.get("link")?.get("url")?.as_str().map(str::to_owned)
+}
+
 /// A snowflake given as a string in a JSON object, such as a message's `id`.
 pub fn id_field(object: &Map<String, Value>, key: &str) -> Option<u64> {
     object.get(key)?.as_str()?.parse().ok()
@@ -244,6 +271,20 @@ mod tests {
         assert_eq!(clicked_id(r#"{"user":{"id":"42"}}"#, "channel"), None);
         assert_eq!(clicked_id(r#"{"channel":{"id":42}}"#, "channel"), None);
         assert_eq!(clicked_id("not json", "user"), None);
+    }
+
+    #[test]
+    fn clicked_images_and_links_are_read() {
+        let media = clicked_media(r#"{"message":{"id":"1"},"media":{"url":"https://a.b/c.png","content_type":"image/png","attachment_id":"9"}}"#)
+            .unwrap();
+        assert_eq!(media.url, "https://a.b/c.png");
+        assert_eq!(media.content_type.as_deref(), Some("image/png"));
+        assert_eq!(media.attachment_id, Some(9));
+        let embed = clicked_media(r#"{"media":{"url":"https://a.b/d.png","content_type":null,"attachment_id":null}}"#).unwrap();
+        assert_eq!((embed.content_type, embed.attachment_id), (None, None));
+        assert!(clicked_media(r#"{"message":{"id":"1"}}"#).is_none());
+        assert_eq!(clicked_link(r#"{"link":{"url":"https://example.com/"}}"#).as_deref(), Some("https://example.com/"));
+        assert!(clicked_link("not json").is_none());
     }
 
     #[test]

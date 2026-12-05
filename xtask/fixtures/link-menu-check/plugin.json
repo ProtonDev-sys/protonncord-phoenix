@@ -1,0 +1,13 @@
+{
+  "id": "protoncord.link-menu-check",
+  "name": "Link menu check",
+  "version": "0.1.0",
+  "library": "protoncord_link_menu_check.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["clipboard"] },
+  "description": "Test only: an item on a link's menu that copies the link.",
+  "authors": ["ProtonnCord"]
+}

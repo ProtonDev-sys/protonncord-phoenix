@@ -137,6 +137,15 @@ pub type DesktopUnprotectFn =
 pub type DesktopSetClipboardTextFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
 /// The most text a plugin may put on the clipboard at once.
 pub const MAX_CLIPBOARD_TEXT: usize = 1 << 20;
+/// Opens a web link (`http` or `https`, at most `MAX_LINK` bytes) in the
+/// user's browser. Needs `links` under `desktop` in the manifest's
+/// `permissions`, and works only within a few seconds of the user clicking
+/// something of the plugin's, such as its menu item; `PC_DENIED` otherwise.
+/// `PC_INVALID_ARGUMENT` for anything but a web link. Appended to the 1.9
+/// table: check `struct_size`.
+pub type DesktopOpenLinkFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
+/// The longest link a plugin may open.
+pub const MAX_LINK: usize = 4096;
 
 #[repr(C)]
 pub struct DesktopApiV1 {
@@ -153,6 +162,8 @@ pub struct DesktopApiV1 {
     pub unprotect: DesktopUnprotectFn,
     /// Since ABI 1.9: check `struct_size` first.
     pub set_clipboard_text: DesktopSetClipboardTextFn,
+    /// Appended to the 1.9 table: check `struct_size` first.
+    pub open_link: DesktopOpenLinkFn,
 }
 
 /// Read the credential's large blob.
@@ -478,11 +489,25 @@ impl Desktop {
         // SAFETY: the validated table outlives the plugin; the field is read
         // only when the table holds it.
         unsafe {
-            if ((*self.table).struct_size as usize) < size_of::<DesktopApiV1>() {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, set_clipboard_text) + 8 {
                 return Err(UNSUPPORTED);
             }
             let table = &*self.table;
             status_result((table.set_clipboard_text)(table.context, PcStr::from_borrowed(text)))
+        }
+    }
+
+    /// Opens a web link (`http` or `https`) in the user's browser. Works
+    /// only within a few seconds of the user clicking something of the
+    /// plugin's, such as its menu item. `UNSUPPORTED` on hosts without it.
+    pub fn open_link(self, url: &str) -> Result<(), Status> {
+        // SAFETY: as in `set_clipboard_text`.
+        unsafe {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, open_link) + 8 {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            status_result((table.open_link)(table.context, PcStr::from_borrowed(url)))
         }
     }
 

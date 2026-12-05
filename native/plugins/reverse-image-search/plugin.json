@@ -1,0 +1,27 @@
+{
+  "id": "protonncord.reverse-image-search",
+  "name": "ReverseImageSearch",
+  "version": "0.1.0",
+  "library": "protonncord_reverse_image_search_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["links"] },
+  "description": "Search for an image from its menu.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ReverseImageSearch",
+    "description": "Search for an image from its menu.",
+    "items": [
+      {"kind": "section", "title": "Search engines", "subtitle": "Each one on has an item on an image's menu"},
+      {"kind": "switch", "id": "google", "title": "Google", "checked": true},
+      {"kind": "switch", "id": "yandex", "title": "Yandex", "checked": false},
+      {"kind": "switch", "id": "saucenao", "title": "SauceNAO", "checked": false},
+      {"kind": "switch", "id": "iqdb", "title": "IQDB", "checked": false},
+      {"kind": "switch", "id": "bing", "title": "Bing", "checked": false},
+      {"kind": "switch", "id": "tineye", "title": "TinEye", "checked": false},
+      {"kind": "switch", "id": "imgops", "title": "ImgOps", "checked": false}
+    ]
+  }
+}

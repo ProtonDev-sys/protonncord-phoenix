@@ -330,6 +330,7 @@ fn ways_out(host: Host) -> Vec<String> {
             lines.push(format!("protect={:?}", desktop.protect(&[1, 2], &[3])));
             lines.push(format!("unprotect={:?}", desktop.unprotect(&[4], &[])));
             lines.push(format!("copy={:?}", desktop.set_clipboard_text("to copy")));
+            lines.push(format!("link={:?}", desktop.open_link("https://example.com/a?b=1")));
         }
         Err(status) => lines.push(format!("desktop-missing={status}")),
     }

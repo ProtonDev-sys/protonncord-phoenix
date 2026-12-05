@@ -56,6 +56,25 @@ const CHANNEL_MENU_ID: Pattern = Pattern::new("4D 89 ?? 4C 89 C6 49 89 D6 48 89 
 /// the window in its frame.
 const GUILD_MENU_ID: Pattern =
     Pattern::new("45 89 ?? 49 89 D6 48 89 8D ?? ?? 00 00 4C 89 8D ?? ?? 00 00 4C 89 C9");
+/// The message menu's builder adds Copy Link and Open Link when the
+/// options' link (a `String` at 0x30, absent as a capacity of -1) is there,
+/// copying its text (0x38) and its kind (0x48). 2208 loads a byte from its
+/// frame in between.
+const MENU_LINK_OPTION: [Pattern; 2] = [
+    Pattern::new("48 83 79 30 FF 74 ?? 66 0F 10 41 38 8A 41 48"),
+    Pattern::new("48 83 79 30 FF ?? ?? ?? ?? ?? 00 00 74 ?? 66 0F 10 41 38 8A 41 48"),
+];
+/// It adds the image items when the options' media item (a pointer at
+/// 0x98) is there, after loading it and its kind (at 0x10): `mov reg,
+/// [options + 0x98]`, then `mov rax, [item + 0x10]; lea ecx, [rax - 2];
+/// cmp ecx, 3; jb`.
+const MENU_MEDIA_OPTION: Pattern = Pattern::new("8B ?? 98 00 00 00");
+const MENU_MEDIA_KIND: Pattern = Pattern::new("10 8D 48 FE 83 F9 03 0F 82");
+/// Where Phoenix reads a media item's link: its `url` (`ptr`, `len` at
+/// 0x90) when the proxy link (0xd0) is absent, and its content type at
+/// 0x148, in the function that gives the link to open.
+#[cfg(test)]
+const MEDIA_URL_READ: Pattern = Pattern::new("?? 8B ?? 90 00 00 00 ?? 8B ?? 98 00 00 00 48 81 ?? 48 01 00 00");
 const ITEM_BASE: Pattern =
     Pattern::new("48 89 C8 B1 FF 88 88 A8 00 00 00 0F 10 02 0F 11 80 90 00 00 00");
 
@@ -124,6 +143,10 @@ pub(crate) struct Plan {
     /// The user, channel and server menus' builders, or why each is not
     /// the code its hook expects.
     others: [Result<usize, String>; 3],
+    /// Whether the message menu's options hold the image and the link it
+    /// was opened on where the host reads them, or why not.
+    media: Result<(), String>,
+    link: Result<(), String>,
     /// Phoenix's icon for each `MENU_ICON_*` from 1, where this build has it.
     icons: [Option<u16>; ICONS.len()],
     /// Translate's own half, the Markdown cache and where the message ID is
@@ -244,6 +267,12 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         .ok_or("menu item builder ABI changed")?;
     let icons = ICONS.map(|id| icon_of(image, menu, icon.target, id));
     let others = [0, 1, 2].map(|index| plan_other(image, index, others[index]));
+    let link = if MENU_LINK_OPTION.iter().any(|&pattern| has(image, menu, pattern)) {
+        Ok(())
+    } else {
+        Err("the message menu's link ABI changed".to_owned())
+    };
+    let media = if reads_media(image, menu) { Ok(()) } else { Err("the message menu's image ABI changed".to_owned()) };
 
     let parse = (|| {
         let (content, row) = (content.clone()?, row.clone()?);
@@ -265,9 +294,21 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         item_id: id.target,
         layout,
         others,
+        media,
+        link,
         icons,
         parse,
     })
+}
+
+/// Whether the message menu's builder loads the media item from its
+/// options (0x98) and checks its kind (0x10) just after.
+fn reads_media(image: &Image, menu: usize) -> bool {
+    let Some(bytes) = image.function_code(menu) else { return false };
+    MENU_MEDIA_KIND
+        .find_in(bytes)
+        .into_iter()
+        .any(|at| !MENU_MEDIA_OPTION.find_in(&bytes[at.saturating_sub(40)..at]).is_empty())
 }
 
 /// The Markdown cache the message parser calls, `cache(out, store, &key,
@@ -371,10 +412,23 @@ fn first_match(image: &Image, function: usize, pattern: Pattern) -> Option<usize
 
 /// Whether each other menu's hook was installed, or why not.
 static OTHER_STATUS: OnceLock<[Result<(), String>; 3]> = OnceLock::new();
+/// Whether the message menu tells plugins the image or link it was opened
+/// on, or why not.
+static MEDIA_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
+static LINK_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// Whether plugins' items go into the menu of this `MENU_*` kind (user,
-/// channel or server), or why not.
+/// channel or server, or an image's or link's in the message menu), or why
+/// not.
 pub(crate) fn menu_status(kind: u32) -> Result<(), String> {
+    let in_message_menu = match kind {
+        protoncord_phoenix_api::MENU_MEDIA => Some(&MEDIA_STATUS),
+        protoncord_phoenix_api::MENU_LINK => Some(&LINK_STATUS),
+        _ => None,
+    };
+    if let Some(status) = in_message_menu {
+        return status.get().cloned().unwrap_or_else(|| Err("menus were not installed".into()));
+    }
     let index = OTHER_MENUS.iter().position(|&other| other == kind).ok_or("not a menu with a hook of its own")?;
     OTHER_STATUS
         .get()
@@ -431,7 +485,7 @@ macro_rules! other_menu {
             let kind = OTHER_MENUS[$index];
             if id != 0 && menus::wanted(kind) {
                 // SAFETY: the checked builder returned its items in `out`.
-                let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, kind, menus::Target::on(kind, id)) });
+                let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, &[kind], menus::Target::on(kind, id)) });
             }
             result
         }
@@ -469,6 +523,15 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             Ok(())
         });
         let _ = OTHER_STATUS.set(others.collect::<Vec<_>>().try_into().expect("three menus"));
+        for (status, plan, kind) in [
+            (&MEDIA_STATUS, plan.media, protoncord_phoenix_api::MENU_MEDIA),
+            (&LINK_STATUS, plan.link, protoncord_phoenix_api::MENU_LINK),
+        ] {
+            if plan.is_ok() {
+                menus::support(kind);
+            }
+            let _ = status.set(plan);
+        }
     }
     Ok(())
 }
@@ -546,29 +609,94 @@ unsafe extern "C" fn menu(
         result
     });
     if let Some(target) = target {
-        let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, protoncord_phoenix_api::MENU_MESSAGE, target) });
+        let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, &MESSAGE_MENU_KINDS, target) });
     }
     result
 }
 
-/// What the plugins' message items are given, if any plugin adds one.
+/// The kinds of plugin items a message's menu takes: its own, and those
+/// for the image or link it was opened on.
+const MESSAGE_MENU_KINDS: [u32; 3] =
+    [protoncord_phoenix_api::MENU_MESSAGE, protoncord_phoenix_api::MENU_MEDIA, protoncord_phoenix_api::MENU_LINK];
+
+// The message menu's options (see docs/phoenix-internals.md).
+/// The link it was opened on: a `String`, absent as a capacity of -1.
+const OPTIONS_LINK: usize = 0x30;
+/// The image or attachment it was opened on: a pointer to a media item.
+const OPTIONS_MEDIA: usize = 0x98;
+const OPTIONS_MESSAGE: usize = 0x70;
+// A media item.
+/// 0 for an attachment, which has its ID at 0x20.
+const MEDIA_KIND: usize = 0x10;
+const MEDIA_ATTACHMENT_ID: usize = 0x20;
+/// Its link, a `String`.
+const MEDIA_URL: usize = 0x88;
+/// Its content type, a `String` absent as a capacity of -1.
+const MEDIA_CONTENT_TYPE: usize = 0x148;
+/// The longest link given to a plugin.
+const MAX_URL: usize = 8 * 1024;
+
+/// What the plugins' message, image and link items are given, if any
+/// plugin adds one. The image and link are left out in a conversation
+/// Secure Messaging protects, as the message's text is.
 unsafe fn plugin_target(options: Ptr) -> Option<menus::Target> {
-    if !menus::wanted(protoncord_phoenix_api::MENU_MESSAGE) {
+    if !MESSAGE_MENU_KINDS.iter().any(|&kind| menus::wanted(kind)) {
         return None;
     }
+    let options = options.cast::<u8>().cast_const();
     // SAFETY: as in `menu_message`.
-    let message = unsafe { options.cast::<u8>().add(0x70).cast::<*const u8>().read() };
-    unsafe { menus::message_target(message, send::account().unwrap_or(0)) }
+    let message = unsafe { options.add(OPTIONS_MESSAGE).cast::<*const u8>().read() };
+    let account = send::account().unwrap_or(0);
+    let mut target = unsafe { menus::message_target(message, account) }?;
+    let channel = target.message.as_ref().map_or(0, |message| message.channel_id);
+    if menus::protected(account, channel) {
+        return Some(target);
+    }
+    if menu_status(protoncord_phoenix_api::MENU_LINK).is_ok() {
+        // SAFETY: the options are readable well past the link, which the
+        // checked builder reads there.
+        target.link = unsafe { menus::plain_str(options.add(OPTIONS_LINK).cast(), MAX_URL) };
+    }
+    if menu_status(protoncord_phoenix_api::MENU_MEDIA).is_ok() {
+        // SAFETY: as above, for the media item's pointer.
+        let item = unsafe { options.add(OPTIONS_MEDIA).cast::<usize>().read() };
+        target.media = unsafe { media_target(item) };
+    }
+    Some(target)
+}
+
+/// The image or attachment a media item is, if it is readable.
+///
+/// # Safety
+/// `item` must be null or a media item the menu's options point at.
+unsafe fn media_target(item: usize) -> Option<menus::MediaTarget> {
+    if !menus::readable(item, MEDIA_CONTENT_TYPE + 24) {
+        return None;
+    }
+    let item = item as *const u8;
+    // SAFETY: the item was checked to be readable to its content type.
+    unsafe {
+        let url = menus::plain_str(item.add(MEDIA_URL).cast(), MAX_URL)?;
+        let attachment_id = match item.add(MEDIA_KIND).cast::<usize>().read() {
+            0 => Some(item.add(MEDIA_ATTACHMENT_ID).cast::<u64>().read()).filter(|&id| id != 0),
+            _ => None,
+        };
+        Some(menus::MediaTarget {
+            url,
+            content_type: menus::plain_str(item.add(MEDIA_CONTENT_TYPE).cast(), 256),
+            attachment_id,
+        })
+    }
 }
 
 /// The most items a native menu holds that the host will add to.
 const MAX_MENU_LENGTH: usize = 256;
 
-/// Adds the plugins' items for menus of kind `menu` to the end of the menu
+/// Adds the plugins' items for menus of these kinds to the end of the menu
 /// the builder returned in `list`, a `Vec` of native items, below a
 /// separator.
-unsafe fn add_plugin_items(list: Ptr, menu: u32, target: menus::Target) {
-    let shown = menus::items(menu, &target);
+unsafe fn add_plugin_items(list: Ptr, kinds: &[u32], target: menus::Target) {
+    let shown = menus::items(kinds, &target);
     if shown.is_empty() {
         return;
     }
@@ -586,7 +714,7 @@ unsafe fn add_plugin_items(list: Ptr, menu: u32, target: menus::Target) {
         crate::log(
             "menus",
             "WARN",
-            &format!("menu {menu} is not a list of items (capacity {capacity}, length {length}); nothing was added"),
+            &format!("menu {kinds:?} is not a list of items (capacity {capacity}, length {length}); nothing was added"),
         );
         return;
     }
@@ -603,7 +731,7 @@ unsafe fn add_plugin_items(list: Ptr, menu: u32, target: menus::Target) {
         // Phoenix keeps an item's ID for good; by place, there are only as
         // many as the longest list of plugin items ever shown.
         let id = settings::intern(&format!("protoncord-menu-{place}"));
-        let (owner, item_id) = (item.owner, item.id);
+        let (owner, menu, item_id) = (item.owner, item.menu, item.id);
         let on_click: OnClick = Box::new(move || {
             menus::click(owner, menu, &item_id, &target);
         });
@@ -837,6 +965,11 @@ mod tests {
                 .map(|other| other.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display())))
                 .collect();
             assert!(builders.iter().all(|&builder| builder != plan.menu));
+            // The message menu gives the image and the link it was opened
+            // on, and a media item keeps its link where it is read.
+            plan.media.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            plan.link.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert!(!image.scan(MEDIA_URL_READ).is_empty(), "{}: a media item's link moved", path.display());
             assert!(builders[0] != builders[1] && builders[1] != builders[2] && builders[0] != builders[2]);
             eprintln!(
                 "{}: other menus at {:x?}",
