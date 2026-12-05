@@ -74,7 +74,17 @@ pub(crate) fn refresh() {
         *tried = Some(Instant::now());
     }
     let started = std::thread::Builder::new().name("protoncord-favorites".into()).spawn(|| {
-        match read() {
+        // Before Phoenix has signed in there is no session to read with:
+        // tried again for a minute.
+        let mut got = read();
+        for _ in 0..12 {
+            if !matches!(&got, Err(why) if why == crate::send::SESSION_UNAVAILABLE) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+            got = read();
+        }
+        match got {
             Ok(favorites) => crate::log(
                 "expressions",
                 "INFO",
