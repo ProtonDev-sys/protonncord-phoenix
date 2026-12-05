@@ -1,10 +1,18 @@
 //! Generation-owned message translations. Phoenix's message objects remain
-//! borrowed read-only. The menu and Markdown cache use this session state.
+//! borrowed read-only. The menu, the message row and the Markdown cache use
+//! this session state.
+//!
+//! A translated message is drawn by giving its row a `Message` and
+//! `PreparedMessage` rebuilt with the translation, as renderers do
+//! (render.rs): a row drawn again with its own message keeps what it laid
+//! out before, so text swapped in only where it is parsed shows once the
+//! conversation is opened again. The Markdown cache still swaps it, for
+//! the other places a message is parsed.
 
 mod phoenix;
 pub(crate) use phoenix::{
     CHANNEL_MENU_ANCHORS, CONTENT_ANCHOR, GUILD_MENU_ANCHORS, MENU_ANCHOR, Plan, USER_MENU_ANCHOR, find, install,
-    menu_status, plan, should_force_row, translate_status,
+    menu_status, plan, prepare_row, should_force_row, translate_status,
 };
 
 use crate::{policy, send, window};
@@ -38,10 +46,15 @@ enum Action {
     Undo,
 }
 
+/// The `Arc<Message>` and `Arc<PreparedMessage>` built with a translation
+/// for its message's row, kept for the life of Phoenix.
+type Built = (usize, usize);
+
 struct Entry {
     source: Arc<str>,
     request: u64,
     translation: Option<Arc<str>>,
+    built: Option<Built>,
 }
 
 #[derive(Default)]
@@ -214,12 +227,45 @@ fn invoke(key: Message, source: Arc<str>) {
                 source: source.clone(),
                 request,
                 translation: None,
+                built: None,
             },
         );
         (owner, handler, request)
     };
     if handler(request, &source).is_err() {
         let _ = finish(owner, request, "");
+    }
+}
+
+/// The translation the row of message `id`, whose text is `source`, draws
+/// in `channel`, and the message already built with it, if there is one.
+fn row_translation(id: u64, channel: u64, source: &str) -> Option<(Arc<str>, Option<Built>)> {
+    if !registered() {
+        return None;
+    }
+    let account = send::account()?;
+    let state = state();
+    state.entries.iter().find_map(|(key, entry)| {
+        (key.id == id
+            && key.account == account
+            && key.channel == channel
+            && entry.source.as_ref() == source
+            && !policy::is_protected(account, key.channel))
+        .then(|| entry.translation.clone().map(|translation| (translation, entry.built)))
+        .flatten()
+    })
+}
+
+/// Keeps `built`, made with `translation`, for the row of message `id`.
+fn keep_built(id: u64, translation: &Arc<str>, built: Built) {
+    let mut state = state();
+    if let Some(entry) = state
+        .entries
+        .iter_mut()
+        .find(|(key, entry)| key.id == id && entry.translation.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, translation)))
+        .map(|(_, entry)| entry)
+    {
+        entry.built = Some(built);
     }
 }
 

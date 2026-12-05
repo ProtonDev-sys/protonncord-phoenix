@@ -768,3 +768,113 @@ fn scrolling() -> Result {
     println!("Captures: {}", captures.display());
     Ok(())
 }
+
+/// `live-translate`: Translate, set to German, on a message in the @Protonn
+/// test DM: right-clicking a message offers Translate, and choosing it
+/// changes the message's words on screen. The menu is opened on the lines
+/// above the message box from the bottom up until one offers Translate (an
+/// encrypted message does not). Nothing is typed and nothing is sent.
+pub fn translate() -> Result {
+    files::build()?;
+    let home = files::test_home("live-translate")?;
+    let plugin = install::install_plugin(&files::root().join("native").join("plugins").join("translate"), &home.join("plugins"))?;
+    set_enabled(&plugin, true)?;
+    // To German, so an English message changes.
+    let data = home.join("data").join("protonncord.translate");
+    fs::create_dir_all(&data).map_err(|error| error.to_string())?;
+    fs::write(data.join("settings.json"), r#"{"provider": "google-free", "source_language": "auto", "target_language": "de"}"#)
+        .map_err(|error| error.to_string())?;
+    let phoenix = Phoenix::launch(&home, &[])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    let captures = home.join("captures");
+    fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let (window, opened) = open_conversation(&phoenix, &captures, "translate")?;
+    let field = screen::read_text(&opened)?
+        .into_iter()
+        .find(is_message_box)
+        .ok_or_else(|| format!("the open conversation is not @{CONVERSATION}"))?;
+    // Lines of words in the conversation, from the bottom up: a message's
+    // text starts right of its author's picture, left of the middle.
+    let words = |line: &screen::Line| line.text.split_whitespace().filter(|word| word.chars().all(char::is_alphabetic)).count() >= 2;
+    let mut lines: Vec<screen::Line> = screen::read_text(&opened)?
+        .into_iter()
+        .filter(|line| line.y < field.y - 30 && line.y > opened.height / 8 && line.x >= field.x - 20 && line.x < opened.width / 2 && words(line))
+        .collect();
+    lines.sort_by_key(|line| -line.y);
+    for (tried, line) in lines.iter().take(8).enumerate() {
+        let (x, y) = line.center();
+        screen::right_click(window, x, y);
+        thread::sleep(Duration::from_millis(1200));
+        let menu = screen::capture(window)?;
+        menu.save(&captures.join(format!("translate-menu-{tried}.bmp")));
+        let read = screen::read_text(&menu)?;
+        let Some(item) = read.iter().find(|item| item.text == "Translate") else {
+            println!("\"{}\" offers no Translate", line.text);
+            screen::press_escape(window);
+            thread::sleep(Duration::from_millis(600));
+            continue;
+        };
+        println!("\"{}\" offers Translate", line.text);
+        // The message's lines: the one clicked, and those under it within
+        // a line or two.
+        let band = |lines: &[screen::Line]| -> Vec<String> {
+            lines.iter().filter(|other| other.y >= line.y - 10 && other.y <= line.y + 60 && other.x >= field.x - 20 && other.x < opened.width * 2 / 3).map(|other| other.text.clone()).collect()
+        };
+        let before = band(&screen::read_text(&opened)?);
+        let (x, y) = item.center();
+        screen::click(window, x, y);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let shown = screen::capture(window)?;
+            let now = screen::read_text(&shown)?;
+            if band(&now) != before {
+                shown.save(&captures.join("translate-done.bmp"));
+                let translated = band(&now);
+                println!("Translated: {before:?} now reads {translated:?}");
+                // Untranslate puts the message's own words back.
+                let first = now.iter().find(|other| translated.contains(&other.text)).ok_or("the translation is not on screen")?;
+                let (x, y) = first.center();
+                screen::right_click(window, x, y);
+                thread::sleep(Duration::from_millis(1200));
+                let menu = screen::capture(window)?;
+                menu.save(&captures.join("translate-untranslate.bmp"));
+                let (x, y) = screen::read_text(&menu)?
+                    .into_iter()
+                    .find(|item| item.text == "Untranslate")
+                    .ok_or_else(|| format!("a translated message offers no Untranslate; see {}", captures.join("translate-untranslate.bmp").display()))?
+                    .center();
+                screen::click(window, x, y);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    let shown = screen::capture(window)?;
+                    if band(&screen::read_text(&shown)?) == before {
+                        println!("Untranslate put {before:?} back.");
+                        return Ok(());
+                    }
+                    if Instant::now() > deadline {
+                        shown.save(&captures.join("translate-untranslated.bmp"));
+                        return Err(format!(
+                            "Untranslate left the translation; see {}",
+                            captures.join("translate-untranslated.bmp").display()
+                        ));
+                    }
+                }
+            }
+            if Instant::now() > deadline {
+                shown.save(&captures.join("translate-unchanged.bmp"));
+                let log = phoenix.log();
+                for entry in log.lines().filter(|entry| entry.contains("translat")) {
+                    println!("  {entry}");
+                }
+                return Err(format!(
+                    "Translate left \"{}\" as it was; see {}",
+                    line.text,
+                    captures.join("translate-unchanged.bmp").display()
+                ));
+            }
+        }
+    }
+    Err(format!("no message in the last eight lines offers Translate; see {}", captures.display()))
+}
