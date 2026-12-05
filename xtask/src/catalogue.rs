@@ -169,7 +169,130 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(send_in_the_test_dm),
+}, Check {
+    // A test fixture: a renderer's text, small line and hiding reach chat.
+    folder: "render-check",
+    lines: &["[protoncord.render-check] active", "a plugin changed how a message is drawn", "a plugin hid a message"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(draw_and_hide),
+}, Check {
+    folder: "normalize-message-links",
+    lines: &["[protonncord.normalize-message-links] active", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_canary_link),
+}, Check {
+    folder: "block-keywords",
+    lines: &["[protonncord.block-keywords] active", "a plugin hid a message"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_blocked_word),
+}, Check {
+    folder: "unindent",
+    lines: &["[protonncord.unindent] active"],
+    environment: &[],
+    within: Duration::from_secs(30),
+    action: None,
 }];
+
+/// A plugin's options as saved: each option's ID and value.
+type Values = &'static [(&'static str, &'static [u8])];
+
+/// Options a check's plugin starts with, saved in its storage before
+/// Phoenix starts: the folder, the plugin's ID, and the values.
+const SEEDS: &[(&str, &str, Values)] = &[
+    // Sent links are left as typed, so the shown one is the renderer's.
+    ("normalize-message-links", "protonncord.normalize-message-links", &[("sent", &[0])]),
+    ("block-keywords", "protonncord.block-keywords", &[("words", b"blockedcheck")]),
+];
+
+/// Saves the options `SEEDS` gives for `folder` in the plugin's storage
+/// under `home`, in the host's storage format.
+fn seed_options(folder: &str, home: &Path) -> Result {
+    let Some((_, id, values)) = SEEDS.iter().find(|(name, ..)| *name == folder) else { return Ok(()) };
+    let mut values: Vec<_> = values.to_vec();
+    values.sort_unstable();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"PCKV");
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    for (key, value) in &values {
+        bytes.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(key.as_bytes());
+        bytes.extend_from_slice(value);
+    }
+    let checksum = crc32(&[&bytes[4..12], &bytes[16..]]);
+    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+    let folder = home.join("data").join(id).join("storage");
+    std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    let file = folder.join("ns-options.kv");
+    std::fs::write(&file, bytes).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// The CRC-32 the host's storage keeps of each file.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in parts.iter().flat_map(|part| part.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// Sends a line the render check changes and one it hides, and checks
+/// both are drawn as it says.
+fn draw_and_hide(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "render")?;
+    let (line, lines) = send_another(window, captures, "render", "render check")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let shown = stamped_line(&lines, &line)?;
+    if !shown.contains(&format!("render check drawn {stamp}")) {
+        return Err(format!("the sent line reads \"{shown}\", not as the renderer draws it"));
+    }
+    match below(&lines, stamp)?.first() {
+        Some(next) if next.text.contains("render accessory check") => {}
+        next => return Err(format!("the line under the sent one reads {:?}, not the renderer's", next.map(|line| &line.text))),
+    }
+    send_hidden(window, captures, "hide", "hide check")
+}
+
+/// Sends `text`, which a plugin should hide, and then a line it leaves
+/// alone, and checks only the second is shown: a line missing because it
+/// never went would leave the second missing too.
+fn send_hidden(window: HWND, captures: &Path, name: &str, text: &str) -> Result {
+    let (hidden, _) = send_another(window, captures, name, text)?;
+    let (shown, lines) = send_another(window, captures, &format!("{name}-after"), "shown after check")?;
+    if lines.iter().any(|line| line.text.contains("could not be delivered")) {
+        return Err("a line could not be delivered".into());
+    }
+    stamped_line(&lines, &shown)?;
+    match stamped_line(&lines, &hidden) {
+        Ok(line) => Err(format!("the line to hide is shown: \"{line}\"")),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Sends a Canary link and checks it is drawn as a discord.com link.
+fn send_a_canary_link(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) =
+        send_a_line(phoenix, captures, "normalize", "normalize check https://canary.discord.com/channels/@me")?;
+    let shown = stamped_line(&lines, &line)?;
+    if shown.contains("canary") || !shown.contains("https://discord.com/channels/@me") {
+        return Err(format!("the sent line reads \"{shown}\", not the plain link"));
+    }
+    Ok(())
+}
+
+/// Sends a line holding the blocked word and checks it is not shown.
+fn send_a_blocked_word(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "blocked")?;
+    send_hidden(window, captures, "blocked", "blockedcheck line")
+}
 
 /// The installed folder of the plugin whose manifest has `id`, in the
 /// test home the captures are in.
@@ -334,6 +457,12 @@ fn send_in_the_test_dm(phoenix: &Phoenix, captures: &Path) -> Result {
 /// text and what the window shows once it has been sent.
 fn send_a_line(phoenix: &Phoenix, captures: &Path, name: &str, text: &str) -> Result<(String, Vec<screen::Line>)> {
     let window = open_the_test_dm(phoenix, captures, name)?;
+    send_another(window, captures, name, text)
+}
+
+/// Sends `text` and a stamp in the conversation already open in `window`,
+/// whose message box has the focus, as [`send_a_line`] does.
+fn send_another(window: HWND, captures: &Path, name: &str, text: &str) -> Result<(String, Vec<screen::Line>)> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
     let line = format!("{text} {stamp}");
     screen::type_text(window, &line);
@@ -562,6 +691,7 @@ pub fn plugin_check(folder: &str) -> Result {
     let plugin = crate::install::install_plugin(&source, &home.join("plugins"))?;
     protoncord_sandbox::grants::approve_manifest(&home.join("data"), &plugin)?;
     set_enabled(&plugin, true)?;
+    seed_options(folder, &home)?;
     let phoenix = Phoenix::launch(&home, check.environment)?;
     println!("Started Phoenix PID {}", phoenix.pid);
     if let Some(action) = check.action {

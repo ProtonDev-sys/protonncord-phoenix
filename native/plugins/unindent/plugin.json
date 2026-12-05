@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.unindent",
+  "name": "Unindent",
+  "version": "0.1.0",
+  "library": "protonncord_unindent_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "send", "settings", "storage"],
+  "permissions": { "messages": ["read", "display", "rewrite"] },
+  "description": "Trims the indentation code blocks share.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "Unindent",
+    "description": "Trims the indentation code blocks share.",
+    "items": [
+      {"kind": "section", "title": "Code blocks"},
+      {"kind": "switch", "id": "shown", "title": "In messages shown", "subtitle": "Code blocks in chat are drawn without their shared indentation", "checked": true},
+      {"kind": "switch", "id": "sent", "title": "In messages you send", "subtitle": "And in messages you edit", "checked": true}
+    ]
+  }
+}

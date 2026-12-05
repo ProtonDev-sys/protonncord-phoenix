@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.normalize-message-links",
+  "name": "NormalizeMessageLinks",
+  "version": "0.1.0",
+  "library": "protonncord_normalize_message_links_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "send", "settings", "storage"],
+  "permissions": { "messages": ["read", "display", "rewrite"] },
+  "description": "Turns Canary and PTB links into discord.com links.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "NormalizeMessageLinks",
+    "description": "Turns Canary and PTB links into discord.com links.",
+    "items": [
+      {"kind": "section", "title": "Links"},
+      {"kind": "switch", "id": "shown", "title": "In messages shown", "subtitle": "Canary and PTB links in chat are drawn as discord.com links", "checked": true},
+      {"kind": "switch", "id": "sent", "title": "In messages you send", "subtitle": "And in messages you edit", "checked": true}
+    ]
+  }
+}
