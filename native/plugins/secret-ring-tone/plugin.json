@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.secret-ring-tone",
+  "name": "SecretRingTone",
+  "version": "0.1.0",
+  "library": "protonncord_secret_ring_tone_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["audio", "settings", "storage"],
+  "permissions": { "discord": ["notifications"] },
+  "description": "Incoming calls always ring with Discord's secret ringtone.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Notifications", "Fun"],
+  "settings": {
+    "title": "SecretRingTone",
+    "description": "Incoming calls always ring with Discord's secret ringtone.",
+    "items": [
+      {"kind": "section", "title": "Ringtone"},
+      {"kind": "switch", "id": "snow", "title": "Snow Halation", "subtitle": "Ring with the Snow Halation theme instead", "checked": false}
+    ]
+  }
+}

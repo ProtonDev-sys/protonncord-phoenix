@@ -62,6 +62,7 @@ mod tweaks;
 mod ui_thread;
 mod unfurl;
 mod update;
+mod uploads;
 mod window;
 
 use std::{

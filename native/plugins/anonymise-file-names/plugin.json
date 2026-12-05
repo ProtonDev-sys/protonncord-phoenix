@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.anonymise-file-names",
+  "name": "AnonymiseFileNames",
+  "version": "0.1.0",
+  "library": "protonncord_anonymise_file_names_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["uploads", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["rewrite", "files"], "desktop": ["dialogs"] },
+  "description": "Gives the files you send random names.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Privacy", "Utility"],
+  "settings": {
+    "title": "AnonymiseFileNames",
+    "description": "Gives the files you send random names.",
+    "items": [
+      {"kind": "section", "title": "Names"},
+      {"kind": "button", "id": "length.change", "title": "Length", "subtitle": "How many random letters and digits a name has", "label": "Change"},
+      {"kind": "button", "id": "fixed.change", "title": "Same name", "subtitle": "Every file gets this name instead, such as image", "label": "Change"},
+      {"kind": "switch", "id": "time", "title": "Name by the time", "subtitle": "The time it is sent, in milliseconds, instead of random letters", "checked": false}
+    ]
+  }
+}

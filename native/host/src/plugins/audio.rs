@@ -50,6 +50,25 @@ pub(super) unsafe extern "C" fn set_sound(context: *mut c_void, name: PcStr, byt
     })
 }
 
+pub(super) unsafe extern "C" fn use_sound(context: *mut c_void, name: PcStr, other: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context) {
+            Ok(entered) => entered,
+            Err(status) => return status,
+        };
+        let (Ok(name), Ok(other)) = (pc_str(name, "sound name"), pc_str(other, "other sound name")) else {
+            return INVALID_ARGUMENT;
+        };
+        if crate::tweaks::status(sounds::TWEAK.title).is_err() {
+            return UNSUPPORTED;
+        }
+        match sounds::alias(context.generation.id(), name, other) {
+            Ok(()) => OK,
+            Err(_) => INVALID_ARGUMENT,
+        }
+    })
+}
+
 pub(super) unsafe extern "C" fn choose_file(
     context: *mut c_void,
     name: *const TextSinkV1,

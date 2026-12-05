@@ -14,7 +14,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | NoRPC | Other programs cannot reach Discord's local RPC | done |
 | PlatformSpoofer | Show as mobile, web or console | done |
 | ClearURLs | Strip tracking parameters from links you send | done |
-| AnonymiseFileNames | Random file names on upload | planned: a check needs a file attached in the test Phoenix, which goes through the system file dialog; tests do not do that yet |
+| AnonymiseFileNames | The files you send get random names, one name of your choosing or the time they are sent, and keep their extension | done |
 | AlwaysTrust | Links open without asking whether you want to leave Discord | done |
 | NoNitroUpsell | Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro | planned: Phoenix has a developer override of the account's Nitro type (`premium_type_override`) that could carry it, but faking Nitro also changes what Phoenix lets you send, and which upsells it hides is not mapped yet |
 | NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned: Phoenix has the server onboarding cover, but a check would need joining a server with onboarding, which tests may not do |
@@ -50,8 +50,8 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | SedEnhanced | `s/a/b` edits your last message | planned: Phoenix does plain `s/old/new` on your last message itself (`search_replace`), so the text never reaches the send hooks; regular expressions need that function's input and output mapped |
 | GoogleThat | Send a search link for what you typed | done |
 | SplitLargeMessages | Minimum delay between each chunk in seconds | done |
-| AutoZipper | Comma-separated list of file extensions to auto-zip (e.g., .psd,.blend,.exe,.dmg) | planned: plugins are not given the files being attached, and a check needs a file attached through the system file dialog, which tests do not do yet |
-| FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned: plugins are not given the files being attached, and a check needs a file attached through the system file dialog, which tests do not do yet |
+| AutoZipper | Files you send whose type is on your list go inside a ZIP archive of the same name | done |
+| FixFileExtensions | Files you send with a rare extension, such as `.jfif` or `.m4b`, get the common one Discord plays or shows | done |
 | NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | done |
 | ScheduledMessages | Send a message later, after a while or at a time | done |
 | MessageTags | Saved snippets | done |
@@ -71,7 +71,7 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | BetterForwards | Retry failed forwards | planned: needs Phoenix's forward window, which plugins cannot change |
 | BypassPinPrompt | Pin and unpin from a message's menu without being asked | done |
 | RepeatMessages | Repeat a message, or repeat it as a reply, from its menu | done |
-| BetterUploadButton | Upload with a single click, open menu with right click | planned: the upload button's clicks are not mapped yet, and a check needs the system file dialog, which tests do not do yet |
+| BetterUploadButton | Upload with a single click, open menu with right click | planned: the + button's click handler and the "Upload a File" item's action are not mapped in Phoenix yet, so a click cannot be sent straight to the file dialog |
 | Dragify | Drag users and channels into the composer | planned: plugins cannot take what is dropped on the message box |
 
 ## Emojis, stickers and GIFs
@@ -436,11 +436,11 @@ Small, but people install them:
 | Ingtoninator | Adds -ington to a random word of each message you send | done |
 | Jumpscare | A rare jumpscare when you open a channel | planned: plugins can play its sound now, but have no surface to draw the scare on |
 | Equissant | Click the Equicord logo enough and something happens | left out: Phoenix has no Equicord logo to click |
-| SecretRingTone | Always play Discord's secret ringtone | planned: Phoenix has it built in (`call_ringing_beat`) and `protoncord.audio` can replace `call_ringing`, but only with a plugin's own file; it needs `set_sound` to take another of Phoenix's sounds by name, and only an incoming call would show it works |
+| SecretRingTone | Incoming calls always ring with Discord's secret ringtone, or the Snow Halation theme | done |
 | HopOn | Replies "hop on" when someone mentions a game | planned: kept for later, as the user asked |
 | Petpet | Adds a /petpet slash command to create headpet gifs from any image | left out: a command can only send text, and this needs to fetch an image, draw a GIF and upload it |
 | TalkInReverse | Reverses the message content before sending it | done |
-| Remix | Edit images before you send them | planned: the screen where Phoenix shows a file before it is sent is not found yet |
+| Remix | Edit images before you send them | planned: plugins are given each file as it is sent (`protoncord.uploads`), but Remix is a drawing editor, and neither Phoenix nor the host has a window a plugin can draw an image in |
 | LoadingQuotes | Your own quotes on the loading screen | planned: where Phoenix draws its loading screen's quotes is not found yet |
 
 ## Built into the host

@@ -20,6 +20,11 @@ pub type AudioSetSoundFn = unsafe extern "C" fn(*mut c_void, PcStr, PcBytes) -> 
 /// and writes the chosen file's name and contents. `CANCELLED` when the
 /// user chose none. Needs `discord: notifications` and `desktop: dialogs`.
 pub type AudioChooseFileFn = unsafe extern "C" fn(*mut c_void, *const TextSinkV1, *const BytesSinkV1) -> Status;
+/// `(context, name, other)`: Phoenix plays its own sound `other` wherever
+/// it would play its sound `name` (such as `call_ringing_beat` for
+/// `call_ringing`); an empty `other` gives the sound back to Phoenix. Needs
+/// `discord: notifications`.
+pub type AudioUseSoundFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 
 #[repr(C)]
 pub struct AudioApiV1 {
@@ -28,6 +33,10 @@ pub struct AudioApiV1 {
     pub context: *mut c_void,
     pub set_sound: AudioSetSoundFn,
     pub choose_file: AudioChooseFileFn,
+    /// Plays another of Phoenix's sounds in place of one. Appended in ABI
+    /// 1.9: hosts that end the table before it lack it, so check
+    /// `struct_size`.
+    pub use_sound: AudioUseSoundFn,
 }
 
 impl Host {
@@ -35,7 +44,7 @@ impl Host {
         let table = self.lookup::<AudioApiV1>(AUDIO_INTERFACE_NAME, AUDIO_INTERFACE_VERSION)?;
         // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
         let valid = unsafe {
-            (*table).struct_size as usize >= size_of::<AudioApiV1>()
+            (*table).struct_size as usize >= std::mem::offset_of!(AudioApiV1, use_sound)
                 && (*table).version >= AUDIO_INTERFACE_VERSION
                 && (&raw const (*table).set_sound).cast::<Option<AudioSetSoundFn>>().read().is_some()
                 && (&raw const (*table).choose_file).cast::<Option<AudioChooseFileFn>>().read().is_some()
@@ -68,6 +77,22 @@ impl Audio {
         let table = unsafe { &*self.table };
         // SAFETY: both live for the call.
         status_result(unsafe { (table.set_sound)(table.context, PcStr::from_borrowed(name), PcBytes::from_borrowed(bytes)) })
+    }
+
+    /// Phoenix plays its own sound `other` in place of its sound `name`,
+    /// until this is called again for that sound with an empty `other`, or
+    /// the plugin unloads. A name Phoenix has no sound for plays nothing.
+    /// `UNSUPPORTED` on a host whose table ends before it.
+    pub fn use_sound(self, name: &str, other: &str) -> Result<(), Status> {
+        // SAFETY: the validated table outlives the plugin; the field is read
+        // only when the table holds it.
+        unsafe {
+            if ((*self.table).struct_size as usize) < size_of::<AudioApiV1>() {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            status_result((table.use_sound)(table.context, PcStr::from_borrowed(name), PcStr::from_borrowed(other)))
+        }
     }
 
     /// Asks the user for a sound file with Windows' Open dialog. `None` when
@@ -118,7 +143,8 @@ mod tests {
     fn the_table_has_the_c_layout() {
         assert_eq!(std::mem::offset_of!(AudioApiV1, set_sound), 16);
         assert_eq!(std::mem::offset_of!(AudioApiV1, choose_file), 24);
-        assert_eq!(size_of::<AudioApiV1>(), 32);
+        assert_eq!(std::mem::offset_of!(AudioApiV1, use_sound), 32);
+        assert_eq!(size_of::<AudioApiV1>(), 40);
     }
 
     #[test]

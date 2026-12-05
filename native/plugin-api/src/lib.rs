@@ -32,6 +32,8 @@ mod actions;
 pub use actions::*;
 mod audio;
 pub use audio::*;
+mod uploads;
+pub use uploads::*;
 mod client;
 pub use client::*;
 mod events;

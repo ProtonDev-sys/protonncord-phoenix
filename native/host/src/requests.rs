@@ -327,7 +327,7 @@ fn built_body(out: usize) -> Option<(usize, usize)> {
 
 /// The request's JSON body: at `BODY`, or else any (pointer, length) pair in
 /// the description whose bytes are a JSON object.
-fn body(request: usize) -> Option<(usize, usize)> {
+pub(crate) fn body(request: usize) -> Option<(usize, usize)> {
     let words = memory::read(request, DESCRIPTION)?;
     let word = |at: usize| usize::from_le_bytes(words[at..at + 8].try_into().unwrap());
     std::iter::once(BODY)

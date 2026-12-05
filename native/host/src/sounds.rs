@@ -12,7 +12,8 @@
 //! plugin's file, so Phoenix decodes it as it would its own and never frees
 //! it. Each file is kept for the rest of the run, as Phoenix may still be
 //! playing it after a plugin changes it; the same file given again is kept
-//! once.
+//! once. A name a plugin points at another of Phoenix's sounds is loaded
+//! as that sound, by the loader itself.
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use protoncord_hook::{Image, Pattern};
@@ -41,8 +42,19 @@ pub(crate) const TWEAK: Tweak = Tweak { title: "Sound files", sites: &["sound_fi
 /// Whether any sound is replaced.
 static ANY: AtomicBool = AtomicBool::new(false);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// What Phoenix plays for a sound a plugin replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replacement {
+    /// A plugin's file.
+    File(&'static [u8]),
+    /// Another of Phoenix's own sounds, by name.
+    Sound(&'static str),
+}
+
 /// Each plugin generation's replacements, by sound name.
-static OWNED: RwLock<BTreeMap<u64, HashMap<String, &'static [u8]>>> = RwLock::new(BTreeMap::new());
+static OWNED: RwLock<BTreeMap<u64, HashMap<String, Replacement>>> = RwLock::new(BTreeMap::new());
+/// The names sounds were pointed at, each kept once for the run.
+static NAMES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// The files ever given, by a hash of their bytes, and how many bytes they
 /// hold in all.
 static KEPT: Mutex<(Vec<(u64, &'static [u8])>, usize)> = Mutex::new((Vec::new(), 0));
@@ -118,7 +130,19 @@ unsafe extern "C-unwind" fn load(out: *mut [usize; 3], name: *const u8, length: 
         // SAFETY: Phoenix lends the name for the call.
         let name = unsafe { std::slice::from_raw_parts(name, length) };
         let replaced = std::panic::catch_unwind(|| replacement(name)).ok().flatten();
-        if let Some(file) = replaced {
+        if let Some(Replacement::Sound(other)) = replaced {
+            let _ = std::panic::catch_unwind(|| {
+                let name = String::from_utf8_lossy(name);
+                crate::log("sounds", "INFO", &format!("Phoenix plays its sound {other} for its sound {name}"));
+            });
+            // SAFETY: the original loader, given a name that lives for the
+            // run in place of Phoenix's.
+            return unsafe {
+                let original: LoadFn = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
+                original(out, other.as_ptr(), other.len())
+            };
+        }
+        if let Some(Replacement::File(file)) = replaced {
             // SAFETY: `out` is where Phoenix wants the answer.
             unsafe { out.write([BORROWED, file.as_ptr() as usize, file.len()]) };
             let _ = std::panic::catch_unwind(|| {
@@ -135,8 +159,8 @@ unsafe extern "C-unwind" fn load(out: *mut [usize; 3], name: *const u8, length: 
     }
 }
 
-/// The file the newest plugin to replace `name` gave, if any did.
-fn replacement(name: &[u8]) -> Option<&'static [u8]> {
+/// What the newest plugin to replace `name` gave, if any did.
+fn replacement(name: &[u8]) -> Option<Replacement> {
     let name = std::str::from_utf8(name).ok()?;
     let owned = OWNED.read().unwrap_or_else(PoisonError::into_inner);
     // The newest generation's wins: owners are numbered as they load.
@@ -177,23 +201,53 @@ pub(crate) fn set(owner: u64, name: &str, bytes: &[u8]) -> Result<(), Refused> {
         }
         Some((kind, keep(bytes)?))
     };
-    let mut owned = OWNED.write().unwrap_or_else(PoisonError::into_inner);
-    let sounds = owned.entry(owner).or_default();
-    match file {
-        Some((_, file)) => sounds.insert(name.to_owned(), file),
-        None => sounds.remove(name),
-    };
-    if sounds.is_empty() {
-        owned.remove(&owner);
-    }
-    ANY.store(!owned.is_empty(), Ordering::Release);
-    drop(owned);
+    put(owner, name, file.map(|(_, file)| Replacement::File(file)));
     let what = match file {
         Some((kind, file)) => format!("a plugin replaced the sound {name} with a {kind} file of {} bytes", file.len()),
         None => format!("the sound {name} is Phoenix's again"),
     };
     crate::log("sounds", "INFO", &what);
     Ok(())
+}
+
+/// Has Phoenix play its own sound `other` for its sound `name`, for one
+/// plugin generation; an empty `other` gives the sound back.
+pub(crate) fn alias(owner: u64, name: &str, other: &str) -> Result<(), Refused> {
+    if !protoncord_phoenix_api::is_sound_name(name) || !(other.is_empty() || protoncord_phoenix_api::is_sound_name(other)) || name == other {
+        return Err(Refused::Invalid);
+    }
+    let other = (!other.is_empty()).then(|| {
+        let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        match names.iter().find(|kept| **kept == other) {
+            Some(kept) => *kept,
+            None => {
+                let kept: &'static str = Box::leak(other.to_owned().into_boxed_str());
+                names.push(kept);
+                kept
+            }
+        }
+    });
+    put(owner, name, other.map(Replacement::Sound));
+    let what = match other {
+        Some(other) => format!("a plugin has Phoenix play its sound {other} for its sound {name}"),
+        None => format!("the sound {name} is Phoenix's again"),
+    };
+    crate::log("sounds", "INFO", &what);
+    Ok(())
+}
+
+/// Sets or, with `None`, removes one generation's replacement of `name`.
+fn put(owner: u64, name: &str, replacement: Option<Replacement>) {
+    let mut owned = OWNED.write().unwrap_or_else(PoisonError::into_inner);
+    let sounds = owned.entry(owner).or_default();
+    match replacement {
+        Some(replacement) => sounds.insert(name.to_owned(), replacement),
+        None => sounds.remove(name),
+    };
+    if sounds.is_empty() {
+        owned.remove(&owner);
+    }
+    ANY.store(!owned.is_empty(), Ordering::Release);
 }
 
 /// Gives back every sound an unloaded plugin replaced.
@@ -216,14 +270,35 @@ mod tests {
     fn the_newest_plugin_wins_and_unloading_gives_sounds_back() {
         let other = b"OggS\0\x02\0\0".as_slice();
         set(9001, "message1", WAV).unwrap();
-        assert_eq!(replacement(b"message1"), Some(WAV));
+        assert_eq!(replacement(b"message1"), Some(Replacement::File(WAV)));
         set(9002, "message1", other).unwrap();
-        assert_eq!(replacement(b"message1"), Some(other));
+        assert_eq!(replacement(b"message1"), Some(Replacement::File(other)));
         assert_eq!(replacement(b"mute"), None);
         revoke(9002);
-        assert_eq!(replacement(b"message1"), Some(WAV));
+        assert_eq!(replacement(b"message1"), Some(Replacement::File(WAV)));
         set(9001, "message1", b"").unwrap();
         assert_eq!(replacement(b"message1"), None);
+    }
+
+    #[test]
+    fn a_sound_can_be_another_of_phoenixs_sounds() {
+        alias(9004, "call_ringing", "call_ringing_beat").unwrap();
+        assert_eq!(replacement(b"call_ringing"), Some(Replacement::Sound("call_ringing_beat")));
+        alias(9005, "call_ringing", "call_ringing_beat").unwrap();
+        let (Some(Replacement::Sound(first)), Some(Replacement::Sound(second))) = (
+            OWNED.read().unwrap()[&9004].get("call_ringing").copied(),
+            OWNED.read().unwrap()[&9005].get("call_ringing").copied(),
+        ) else {
+            panic!("both point at a sound");
+        };
+        // The name is kept once.
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        revoke(9005);
+        alias(9004, "call_ringing", "").unwrap();
+        assert_eq!(replacement(b"call_ringing"), None);
+        for (name, other) in [("call_ringing", "call_ringing"), ("call_ringing", "../x"), ("Call", "message1")] {
+            assert_eq!(alias(9004, name, other), Err(Refused::Invalid), "{name} {other}");
+        }
     }
 
     #[test]

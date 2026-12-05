@@ -39,7 +39,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.messages` | Message lookup, history pages, ordered intake with checkpoints and acknowledgement. | P0 |
 | `protoncord.send` | Send and edit hooks that pass or replace the JSON body (live, v1). Next: cancel, defer, messages with files, and programmatic send, edit, reply and delete with receipts. | P0 |
 | `protoncord.policy` | Host-held protection policies enforced at the request serializer and the HTTP transport, independently. | P0 |
-| `protoncord.uploads` | Upload interception and streaming, authenticated attachment download. | P0 |
+| `protoncord.uploads` | A hook given each file of a message as it is sent, to rename it or replace its contents (live, v1). Next: streaming large files, and authenticated attachment download. | P0 |
 | `protoncord.render` | Message content projections: replace, decorate or hide what a message shows, everywhere it is shown. Text, small lines under a message, hiding, and leaving out its media or stickers are live (v1). | P0 |
 | `protoncord.header` | The author line above messages: the name, its colour, tags after it and the time, told the author's server roles and permissions (live, v1). Next: the compact layout, coloured tags and icons. | P1 |
 | `protoncord.ui` | Native widget builder, settings pages, message accessories, composer and header buttons, dialogs, toasts. | P0 |
@@ -62,7 +62,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.navigation` | The channel open in the main view and each change, and the channel Phoenix starts in (live, v1). Next: opening a channel in the running window; server, channel, DM and member list decorations, ordering and badges. | P2 |
 | `protoncord.lists` | A server's channels shown under other names in its channel list (live, v1). Next: the server list: hiding servers, and folders. | P2 |
 | `protoncord.profiles` | The profiles Phoenix receives: lines under the bio and theme colours (live, v1). Next: banners, avatars and decorations from other services, badges, and sections of their own. | P2 |
-| `protoncord.audio` | Phoenix's sounds played from a plugin's files, and the Open dialog for a sound file (live, v1). Sounds played on demand are `protoncord.sound`. | P2 |
+| `protoncord.audio` | Phoenix's sounds played from a plugin's files or as another of Phoenix's sounds, and the Open dialog for a sound file (live, v1). Sounds played on demand are `protoncord.sound`. | P2 |
 | `protoncord.member_list` | A server member list's rows: the name, its colour and tags after it, told each member's roles, presence and timeout (live, v1). Next: the status line under a name, headings, icons and banners. | P2 |
 | `protoncord.media` | Media viewers, voice and screenshare controls. | P2 |
 | `protoncord.sound` | Short WAV and MP3 clips played through Phoenix at a volume, alongside each other, and clips the host plays for keys pressed in Phoenix's window without telling the plugin of keys (live, v1). Next: the system's media session, what a player is playing and control of it. | P2 |

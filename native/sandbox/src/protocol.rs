@@ -34,6 +34,8 @@ pub mod plugin {
     pub const NAVIGATION_OPENED: u16 = 565;
     /// A presence about to be sent, for the plugin's hook.
     pub const PRESENCE: u16 = 620;
+    /// A file of a message being sent, for the plugin's upload hook.
+    pub const UPLOAD: u16 = 920;
 }
 
 /// What the plugin's process asks of the host.
@@ -197,6 +199,10 @@ pub mod host {
     pub const MEMBER_LIST_SET_DECORATOR: u16 = 860;
     pub const MEMBER_LIST_REFRESH: u16 = 861;
 
+    pub const UPLOADS_SET_HOOK: u16 = 920;
+    /// `protoncord.audio`'s `use_sound`, appended in ABI 1.9.
+    pub const AUDIO_USE_SOUND: u16 = 921;
+
     pub const LISTS_SET_CHANNEL_NAMER: u16 = 950;
     pub const LISTS_REFRESH: u16 = 951;
 }
@@ -247,9 +253,9 @@ pub const INTERFACES: [&str; 42] = [
     "protoncord.reserved-36",
     protoncord_phoenix_api::SOUND_INTERFACE_NAME,
     protoncord_phoenix_api::MEMBER_LIST_INTERFACE_NAME,
-    // 39 and 40 are other interfaces' places in ABI 1.9.
+    // 39 is another interface's place in ABI 1.9.
     "protoncord.reserved-39",
-    "protoncord.reserved-40",
+    protoncord_phoenix_api::UPLOADS_INTERFACE_NAME,
     protoncord_phoenix_api::LISTS_INTERFACE_NAME,
 ];
 
@@ -287,4 +293,5 @@ pub const AUDIO: usize = 33;
 pub const ACCOUNT: usize = 35;
 pub const SOUND: usize = 37;
 pub const MEMBER_LIST: usize = 38;
+pub const UPLOADS: usize = 40;
 pub const LISTS: usize = 41;

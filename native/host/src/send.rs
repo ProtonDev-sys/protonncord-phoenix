@@ -21,6 +21,9 @@
 //!   points the uploads of drafts in protected conversations at the loopback
 //!   server (see `crate::drafts`).
 //!
+//! The body gate and the transport gate also give plugins' upload hooks
+//! (`crate::uploads`) the files sent elsewhere.
+//!
 //! None depends on a plugin: with Secure Messaging unloaded, reloading or
 //! faulted, protected conversations cannot send. Layouts are documented in
 //! docs/phoenix-internals.md.
@@ -692,9 +695,18 @@ fn guard_files(message: usize, list: usize, count: usize) {
         // The transport gate still refuses it in a protected conversation.
         return log("send", "WARN", "cannot read the names of a message's attachments");
     };
-    let Some((channel, files)) = crate::drafts::claim(&uploaded) else {
+    let Some(crate::drafts::Claimed { channel, held, files }) = crate::drafts::claim(&uploaded) else {
         return;
     };
+    if held && !policy::channel_protected(channel) {
+        return match hook_files(channel, &entries, &names, files) {
+            Ok(0) => {}
+            Ok(count) => log("send", "INFO", &format!("uploaded {count} file(s) of a message as the upload hooks left them")),
+            Err(error) => {
+                log("send", "WARN", &format!("cannot upload the files of a message as the upload hooks left them: {error}"))
+            }
+        };
+    }
     match encrypt_files(message, channel, &entries, &names, files) {
         Ok(size) => log(
             "send",
@@ -705,6 +717,57 @@ fn guard_files(message: usize, list: usize, count: usize) {
             clear(message + content());
             log("send", "WARN", &format!("refused a message with attachments to a protected conversation: {error}"));
         }
+    }
+}
+
+/// The files of a message held for upload hooks: each is given to the
+/// hooks, uploaded under the name they leave, and the message's entry
+/// rewritten to carry it. An attachment that was not held is left as
+/// Phoenix uploaded it. Returns how many were uploaded.
+fn hook_files(
+    channel: u64,
+    entries: &[usize],
+    names: &[String],
+    files: Vec<Option<crate::drafts::File>>,
+) -> Result<usize, String> {
+    let account = account().unwrap_or(0);
+    let mut hooked = Vec::new();
+    for (index, data) in files.into_iter().enumerate() {
+        let Some(data) = data else { continue };
+        let entry = entries[index];
+        let mime = mime_of(entry, &data);
+        let spoiler = memory::read(entry + SPOILER, 1).is_some_and(|flag| flag[0] == 1);
+        let file = crate::uploads::Upload { name: &names[index], mime: &mime, bytes: &data, spoiler };
+        hooked.push((index, crate::uploads::run(account, channel, &file)));
+    }
+    if hooked.is_empty() {
+        return Ok(0);
+    }
+    let files: Vec<(String, Vec<u8>)> =
+        hooked.iter().map(|(_, file)| (file.name.clone(), file.bytes.clone())).collect();
+    let uploaded = crate::drafts::upload(channel, &files)?;
+    for ((index, file), uploaded) in hooked.iter().zip(uploaded) {
+        let entry = entries[*index];
+        if !replace(entry + FILENAME, &file.name) || !replace(entry + UPLOADED_FILENAME, &uploaded) {
+            return Err("cannot write an attachment's names".into());
+        }
+        if file.contents_changed {
+            // SAFETY: a field of an uploaded attachment in the message being
+            // built; an absent optional string leaves its old buffer unused.
+            unsafe { *((entry + CONTENT_TYPE) as *mut usize) = ABSENT };
+        }
+    }
+    Ok(hooked.len())
+}
+
+/// A file's type: from its first bytes, else as Phoenix gave it.
+fn mime_of(entry: usize, data: &[u8]) -> String {
+    match sniff(data) {
+        Some(mime) => mime.to_owned(),
+        None => match memory::read_usize(entry + CONTENT_TYPE) {
+            Some(ABSENT) | None => String::new(),
+            Some(_) => text_at(entry + CONTENT_TYPE).unwrap_or_default(),
+        },
     }
 }
 
@@ -757,17 +820,7 @@ fn encrypt_files(
     if data.iter().any(|bytes| bytes.is_empty()) || total.is_none_or(|total| total > protonncord_pcem::attachment::LIMIT) {
         return Err("attachments must be between 1 byte and 500 MiB".into());
     }
-    let mimes: Vec<String> = entries
-        .iter()
-        .zip(&data)
-        .map(|(&entry, bytes)| match sniff(bytes) {
-            Some(mime) => mime.to_owned(),
-            None => match memory::read_usize(entry + CONTENT_TYPE) {
-                Some(ABSENT) | None => String::new(),
-                Some(_) => text_at(entry + CONTENT_TYPE).unwrap_or_default(),
-            },
-        })
-        .collect();
+    let mimes: Vec<String> = entries.iter().zip(&data).map(|(&entry, bytes)| mime_of(entry, bytes)).collect();
     let files: Vec<File> = (0..entries.len())
         .map(|index| File {
             name: &names[index],
@@ -1167,6 +1220,9 @@ unsafe extern "C" fn transport_gate(
         let _ = std::panic::catch_unwind(|| (observers.before_request)(request));
     }
     let changed = std::panic::catch_unwind(|| crate::requests::apply(request)).ok().flatten();
+    // Held before the build where the description holds the body, so the
+    // request is built with the names already changed.
+    let held = std::panic::catch_unwind(|| hold_uploads(request, Stage::Description, 0)).unwrap_or(true);
     let original = REST.get().expect("installed before use");
     // SAFETY: forwards the original arguments.
     let result = unsafe { original(out, client, request, flag) };
@@ -1175,6 +1231,9 @@ unsafe extern "C" fn transport_gate(
     }
     let _ = std::panic::catch_unwind(|| crate::session::observe(client));
     let _ = std::panic::catch_unwind(|| guard_request(out, request));
+    if !held {
+        let _ = std::panic::catch_unwind(|| hold_uploads(request, Stage::Built, out));
+    }
     if let Some(observers) = OBSERVERS.get() {
         let _ = std::panic::catch_unwind(|| (observers.after_request)(out, request));
     }
@@ -1206,6 +1265,89 @@ fn guard_unrouted(out: usize) {
             &format!("blanked a {length}-byte message request whose route could not be read"),
         );
     }
+}
+
+/// Where an upload reservation's JSON body is looked for. Which of them
+/// holds it differs from request to request, so each is tried, and a body
+/// seen at more than one is held once (`crate::drafts::hold`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The request's description, before it is built.
+    Description,
+    /// The body the request body serializer wrote, at `out`.
+    Serialized,
+    /// Within a few pointers of the built request at `out`.
+    Built,
+}
+
+/// An upload reservation outside protected conversations while a plugin
+/// has an upload hook: its files are held on the loopback server until the
+/// message is sent (see `crate::drafts`). True when nothing is left to do
+/// for this request at a later stage.
+fn hold_uploads(request: usize, stage: Stage, out: usize) -> bool {
+    if !crate::uploads::any() || EXECUTOR.get().is_none() {
+        return true;
+    }
+    let paths = request_paths(request);
+    let Some(channel) = paths.iter().find_map(|path| match route(path) {
+        Some(Route::Upload(channel)) => Some(channel),
+        _ => None,
+    }) else {
+        if stage == Stage::Description && paths.iter().any(|path| path.contains("/attachments")) {
+            log("send", "WARN", "an upload reservation's route was not understood; its files are not held");
+        }
+        return true;
+    };
+    // Protected drafts are the transport gate's.
+    if policy::channel_protected(channel) {
+        return true;
+    }
+    let found = match stage {
+        Stage::Description => crate::requests::body(request),
+        Stage::Serialized => serialized_body(out).map(|(_, pointer, length)| (pointer, length)),
+        Stage::Built => find_json_body(out),
+    };
+    let Some((pointer, length)) = found else { return false };
+    let Some(mut body) = memory::read(pointer, length) else { return false };
+    let names = crate::drafts::file_names(&body);
+    if crate::drafts::held_already(&body, &names) {
+        return true;
+    }
+    let held = crate::drafts::hold(channel, &mut body);
+    if held == 0 {
+        let files = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|request| request["files"].as_array().cloned())
+            .unwrap_or_default();
+        // Files too large for the hooks upload as they are.
+        let large = |file: &serde_json::Value| {
+            file["file_size"].as_u64().is_some_and(|size| size as usize > protoncord_phoenix_api::MAX_UPLOAD_FILE)
+        };
+        if files.is_empty() || !files.iter().all(large) {
+            // Field names only: never a file's name.
+            let fields = files
+                .first()
+                .and_then(|file| file.as_object().map(|file| file.keys().cloned().collect::<Vec<_>>().join(",")))
+                .unwrap_or_else(|| field_names(&body));
+            log("send", "WARN", &format!("an upload reservation held no files for upload hooks (fields: {fields})"));
+        }
+        return true;
+    }
+    // Names keep their length, so the body does too.
+    let at = match stage {
+        Stage::Description => "before the request is built",
+        Stage::Serialized => "as its body is written",
+        Stage::Built => "once the request is built",
+    };
+    match crate::requests::write_heap(pointer, &body) {
+        Ok(()) => log(
+            "send",
+            "INFO",
+            &format!("holds {held} draft file(s) for upload hooks until the message is sent, {at}"),
+        ),
+        Err(why) => log("send", "WARN", &format!("cannot hold an upload reservation's files {at}: {why}")),
+    }
+    true
 }
 
 fn guard_request(out: usize, request: usize) {
@@ -1265,6 +1407,7 @@ unsafe extern "C" fn serializer_gate(out: usize, value: usize, request: usize, d
     // SAFETY: forwards the original arguments.
     let result = unsafe { original(out, value, request, d) };
     let _ = std::panic::catch_unwind(|| run_send_hooks(out, request));
+    let _ = std::panic::catch_unwind(|| hold_uploads(request, Stage::Serialized, out));
     result
 }
 
@@ -1534,8 +1677,13 @@ fn redirect_answer(out: usize) {
                 // SAFETY: a readable heap buffer holding the JSON answer;
                 // it is rewritten in place at its own length.
                 let body = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, length) };
-                if crate::drafts::redirect(body) {
-                    log("send", "INFO", "a draft's upload in a protected conversation stays on this computer");
+                if let Some(redirected) = crate::drafts::redirect(body) {
+                    if redirected.protected > 0 {
+                        log("send", "INFO", "a draft's upload in a protected conversation stays on this computer");
+                    }
+                    if redirected.held > 0 {
+                        log("send", "INFO", "a draft's upload waits on this computer for the upload hooks");
+                    }
                     return true;
                 }
             }

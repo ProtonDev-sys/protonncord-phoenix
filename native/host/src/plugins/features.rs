@@ -43,6 +43,7 @@ use protoncord_phoenix_api::{
     ACCOUNT_INTERFACE_NAME, ACCOUNT_INTERFACE_VERSION,
     MEMBER_LIST_INTERFACE_NAME, MEMBER_LIST_INTERFACE_VERSION,
     LISTS_INTERFACE_NAME, LISTS_INTERFACE_VERSION,
+    UPLOADS_INTERFACE_NAME, UPLOADS_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -76,6 +77,7 @@ pub(crate) enum LiveInterface {
     Navigation,
     Presence,
     Sound,
+    Uploads,
     Chat,
     Actions,
     Audio,
@@ -215,11 +217,6 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: None,
     },
     InterfaceSpec {
-        name: "protoncord.uploads",
-        capability: "uploads",
-        live: None,
-    },
-    InterfaceSpec {
         name: RENDER_INTERFACE_NAME,
         capability: "render",
         live: Some((LiveInterface::Render, RENDER_INTERFACE_VERSION)),
@@ -303,6 +300,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         name: SOUND_INTERFACE_NAME,
         capability: "sound",
         live: Some((LiveInterface::Sound, SOUND_INTERFACE_VERSION)),
+    },
+    InterfaceSpec {
+        name: UPLOADS_INTERFACE_NAME,
+        capability: "uploads",
+        live: Some((LiveInterface::Uploads, UPLOADS_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: "protoncord.capture",
@@ -395,7 +397,8 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         | LiveInterface::Requests
         | LiveInterface::Send
         | LiveInterface::Actions
-        | LiveInterface::Account => {
+        | LiveInterface::Account
+        | LiveInterface::Uploads => {
             startup::site_status(SiteKind::SendGuard)
         }
         LiveInterface::Theme => crate::startup::palette_status().map_err(str::to_owned),

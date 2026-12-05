@@ -586,6 +586,22 @@ User Settings lists Discord's staff-only pages under **Staff Only**: **Experimen
 
 Every ten minutes while Discord is open, the plugin reads the devices signed in to your account, and a device it has not seen before shows a notification: **New sign-in to your account**, with its system, app and rough place as Discord gives them. More than three at once share the third notification's count. The first check only learns the devices signed in then. It only reads the list: it never signs a device out. Vencord's plugin also names devices and lets you rename them on Discord's Devices page; that part is not ported.
 
+## SecretRingTone
+
+Incoming calls always ring with Discord's secret ringtone (`call_ringing_beat`), which Phoenix otherwise plays only now and then. **Snow Halation** rings with that theme (`call_ringing_snow_halation`) instead. Phoenix's holiday ringtones are left as they are. The preview of Incoming Ring in **Settings → Notifications** plays it too.
+
+## AnonymiseFileNames
+
+The files you send get random names of letters and digits, seven by default, and keep their extension (`.tar.gz` and the like whole). **Same name** gives every file one name of your choosing, such as `image`, and **Name by the time** names it by the time it is sent, in milliseconds. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
+
+## FixFileExtensions
+
+A file you send with a rare extension for a common format gets the common one, so Discord plays or shows it: `.jfif`, `.jpe`, `.bmp` and `.tif` become `.jpg`, `.oga`, `.aac` and `.wma` become `.ogg`, `.m4v`, `.mkv` and `.avi` become `.mp4`, `.m4b` becomes `.m4a`, `.qt` becomes `.mov`, `.ico` becomes `.png`, and the rest of Equicord's list. Only the name changes. As with AnonymiseFileNames, files upload when you send the message.
+
+## AutoZipper
+
+A file you send whose type is on your list (`.psd`, `.blend`, `.exe`, `.dmg`, `.app`, `.apk` and `.iso` to start with) goes inside a ZIP archive of the same name: `design.psd` is sent as `design.zip`, holding `design.psd`. The archive stores the file as it is, without compressing it. Files over 32 MB are sent as they are.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
