@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.show-me-your-name",
+  "name": "ShowMeYourName",
+  "version": "0.1.0",
+  "library": "protonncord_show_me_your_name_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Shows usernames beside display names and nicknames.",
+  "tags": ["Appearance", "Customisation"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ShowMeYourName",
+    "description": "Shows usernames beside display names and nicknames.",
+    "items": [
+      {"kind": "section", "title": "Names"},
+      {"kind": "switch", "id": "username_first", "title": "Username first", "subtitle": "Show the username, then the display name in brackets", "checked": false},
+      {"kind": "switch", "id": "username_only", "title": "Username only", "subtitle": "Show only the username", "checked": false}
+    ]
+  }
+}

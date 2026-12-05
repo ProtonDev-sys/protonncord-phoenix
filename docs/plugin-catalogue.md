@@ -140,8 +140,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | UrlHighlighter | URL patterns to highlight using glob patterns | planned: needs coloured text; renderers give markdown only |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
 | ToneIndicators | Spells out tone indicators such as /j under the message | done |
-| PinIcon | Adds a pin icon to pinned messages | planned: needs a message's pinned flag; left to the header work |
-| MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned: needs a message's nonce; left to the header work |
+| PinIcon | Puts a pin on the author line of pinned messages | done |
+| MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned: Phoenix keeps the nonce of only a few messages, so the delay can rarely be worked out |
 | MessageFetchTimer | Show fetch time icon in message bar | planned: needs how long a channel's messages took to load; no interface reports it |
 | MessageClickActions | Double-click to edit or reply | planned: needs double-clicks on messages; no interface reports clicks in chat |
 | ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | planned: needs Phoenix's message hover bar found |
@@ -172,25 +172,25 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 
 ## Names, roles and tags in chat
 
-Needs: author-line decorations from `render` and `profiles`
+Needs: author-line decorations from `header` (live), and `profiles`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | planned |
-| IrcColors | Lightness, in %. Change if the colors are too light or too dark | planned |
+| RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | planned: mentions are drawn in the message text, not the author line, and server roles are not read yet |
+| IrcColors | Gives every user's name a colour of its own, from their user ID | done |
 | BetterRoleDot | Show both role dot and coloured names | planned |
-| CustomUserColors | Users with custom colors defined will have their name in the dm list colored | planned |
+| CustomUserColors | Draws the names of users you list in colours you pick | done |
 | MentionAvatars | Avatars beside user mentions | planned |
-| ShowMeYourName | Display custom name format in messages | planned |
+| ShowMeYourName | Shows the username beside the display name or nickname on author lines | done |
 | UserMessagesPronouns | Adds pronouns to chat user messages | planned |
 | ShowBadgesInChat | Shows the message author's badges beside their name in chat | planned |
-| ShowRolesInChat | Show people's highest role in chat | planned |
-| MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | planned |
+| ShowRolesInChat | Show people's highest role in chat | planned: needs each author's server roles, which are not read yet (leads in phoenix-internals.md) |
+| MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | planned: needs each author's server roles and permissions, which are not read yet |
 | FriendshipRanks | Show a friend icon on messages from friends | planned |
 | FriendTags | Tag friends and filter the friends list by tag | planned |
-| Timezones | Show your own timezone in profiles and message headers | planned |
-| CustomTimestamps | Customize the timestamp formats | planned |
-| DontRoundMyTimestamps | Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y | planned |
+| Timezones | Shows what time it was for a message's author on its author line | done |
+| CustomTimestamps | Writes the time on author lines in a format you choose | done |
+| DontRoundMyTimestamps | Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y | planned: relative timestamps are drawn in the message text, not the author line |
 | ForceOwnerCrown | Force the owner crown next to usernames even if the server is large | planned |
 
 ## Notifications

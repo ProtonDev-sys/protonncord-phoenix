@@ -238,6 +238,30 @@ Keeps the names and IDs of your friends and of everyone in your DMs and group DM
 
 Counts the DMs whose last message is from the other person. Its settings page lists them, each with **Done** to take it off; answering takes it off by itself. Group DMs and bots are left out unless you switch them on, and you can list users never to count. It learns from what arrives while Discord is open, so an answer sent from another device while Discord was closed needs **Done**.
 
+## ShowMeYourName
+
+The author line of a message shows the author's username in brackets after their display name or server nickname, as `Some One (someone)`. **Username first** writes `someone (Some One)`, and **Username only** shows just the username. A name that already is the username is left alone. A name it changes is drawn in the theme's name colour, without the author's own display name colours or effect.
+
+## CustomUserColors
+
+Draws the names of the users you list in colours you pick. **Users and colours** takes `who=#rrggbb` pairs separated by commas, where `who` is a user ID, a username or a display name; IDs are matched first. With **Over role colours** off, names that have a role colour keep it.
+
+## IrcColors
+
+Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness** (10 to 90 percent) makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
+
+## CustomTimestamps
+
+The time on a message's author line is written in a format you choose, such as `YYYY-MM-DD HH:mm:ss`. `YYYY` and `YY` are the year, `MMMM`, `MMM`, `MM` and `M` the month, `DD`, `D` and `Do` the day, `dddd` and `ddd` the weekday, `HH`, `H`, `hh` and `h` the hour, `mm` the minute, `ss` the second, `SSS` the millisecond, and `A` or `a` AM or PM. Text in `[brackets]` is kept as it is. An empty format leaves the time alone. The times beside the other messages of a group, shown when you hover them, are not changed.
+
+## Timezones
+
+After the time on a message's author line goes the time it was for its author, as `12:00 · 16:30 UTC+4:30`, for the users you give a time zone. **Users and time zones** takes `who=UTC+5:30` pairs separated by commas, where `who` is a user ID, a username or a display name. Zones are offsets from UTC, so summer time is not followed. **12-hour clock** writes their time as `4:30 PM`.
+
+## PinIcon
+
+A 📌 goes after the name on the author line of a pinned message. Only the first message of a group has an author line, so a pinned message further down a group is not marked.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

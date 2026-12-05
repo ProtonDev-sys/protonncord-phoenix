@@ -471,6 +471,42 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(send_untagged_code),
+}, Check {
+    folder: "show-me-your-name",
+    lines: &["[protonncord.show-me-your-name] active", "a plugin decorated an author line"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(show_usernames),
+}, Check {
+    folder: "custom-user-colors",
+    lines: &["[protonncord.custom-user-colors] active", "a plugin decorated an author line"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(colour_listed_users),
+}, Check {
+    folder: "irc-colors",
+    lines: &["[protonncord.irc-colors] active", "a plugin decorated an author line"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(colour_every_user),
+}, Check {
+    folder: "custom-timestamps",
+    lines: &["[protonncord.custom-timestamps] active", "a plugin decorated an author line"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(write_times_as_set),
+}, Check {
+    folder: "timezones",
+    lines: &["[protonncord.timezones] active", "a plugin decorated an author line"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(show_their_time),
+}, Check {
+    folder: "pin-icon",
+    lines: &["[protonncord.pin-icon] active", "a plugin decorates message author lines"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(pin_nothing_unpinned),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -485,6 +521,9 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("content-warning", "protonncord.content-warning", &[("words", b"warningcheck")]),
     ("client-theme", "protonncord.client-theme", &[("colour", b"#1f2b22")]),
     ("font-loader", "protonncord.font-loader", &[("text", b"Courier New"), ("code", b"Times New Roman")]),
+    ("custom-user-colors", "protonncord.custom-user-colors", &[("colors", b"Protonn=#ff0000")]),
+    ("custom-timestamps", "protonncord.custom-timestamps", &[("format", b"YYYY/MM/DD HH:mm:ss")]),
+    ("timezones", "protonncord.timezones", &[("zones", b"Protonn=UTC+5:30")]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -522,6 +561,254 @@ fn crc32(parts: &[&[u8]]) -> u32 {
         }
     }
     !crc
+}
+
+/// Opens the @Protonn DM and reads its author lines, as [`author_lines`].
+fn read_author_lines(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<Vec<(String, String)>> {
+    let (capture, lines) = capture_author_lines(phoenix, captures, name)?;
+    Ok(author_lines(&capture, &lines))
+}
+
+/// Opens the @Protonn DM and captures it once its author lines are drawn.
+fn capture_author_lines(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(screen::Capture, Vec<screen::Line>)> {
+    let window = open_the_test_dm(phoenix, captures, name)?;
+    thread::sleep(Duration::from_secs(8));
+    let mut capture = screen::capture(window)?;
+    let mut lines = screen::read_text(&capture)?;
+    // Phoenix sometimes opens the conversation at older messages.
+    if let Some(older) = lines.iter().find(|line| line.text.contains("Viewing Older Messages")) {
+        // "Jump to Present" is the button right of the notice.
+        let (_, y) = older.center();
+        screen::click(window, older.right + 70, y);
+        thread::sleep(Duration::from_secs(5));
+        capture = screen::capture(window)?;
+        lines = screen::read_text(&capture)?;
+    }
+    capture.save(&captures.join(format!("{name}.bmp")));
+    Ok((capture, lines))
+}
+
+/// One author line as the OCR read it: the pieces of text on the row, left
+/// to right.
+struct AuthorRow<'a> {
+    column: i32,
+    pieces: Vec<&'a screen::Line>,
+}
+
+impl AuthorRow<'_> {
+    /// The name and the time. The OCR often reads both as one piece, so a
+    /// lone piece is split before its first word starting with a digit.
+    /// A name in a display name font is sometimes not read at all; then
+    /// the name is empty.
+    fn name_and_time(&self) -> (String, String) {
+        let first = self.pieces[0];
+        if (first.x - self.column).abs() >= 10 {
+            return (String::new(), self.text(0));
+        }
+        if self.pieces.len() > 1 {
+            return (first.text.clone(), self.text(1));
+        }
+        let words: Vec<&str> = first.text.split_whitespace().collect();
+        let at = words.iter().position(|word| word.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(words.len());
+        (words[..at].join(" "), words[at..].join(" "))
+    }
+
+    /// The pieces from `from` on, joined.
+    fn text(&self, from: usize) -> String {
+        self.pieces[from..].iter().map(|piece| piece.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Where the name is drawn, as `(left, top, right, bottom)`: from the
+    /// column to the time, or over the whole piece when the OCR read the
+    /// name and the time as one.
+    fn name_box(&self) -> (i32, i32, i32, i32) {
+        let first = self.pieces[0];
+        let time = self.pieces.iter().find(|piece| piece.x > self.column + 30);
+        let right = time.map_or(first.right, |time| time.x - 6);
+        (self.column, first.y - 3, right, first.bottom + 3)
+    }
+}
+
+/// The author lines drawn in `capture`: rows of text in the message column
+/// beside the top of an avatar (content lines have the avatar above them),
+/// holding a digit of the time.
+fn author_rows<'a>(capture: &screen::Capture, lines: &'a [screen::Line]) -> Vec<AuthorRow<'a>> {
+    let column = lines
+        .iter()
+        // The placeholder, which the OCR sometimes reads without its space.
+        .filter(|line| line.text.replace(' ', "").contains("Message@"))
+        .map(|line| line.x)
+        .min()
+        .unwrap_or(i32::MAX);
+    let bright = |rows: std::ops::Range<i32>| {
+        (column - 48..column - 12)
+            .flat_map(|x| rows.clone().map(move |y| (x, y)))
+            .filter(|&(x, y)| x >= 0 && y >= 0 && x < capture.width && y < capture.height)
+            .filter(|&(x, y)| capture.pixel(x, y).iter().any(|&part| part > 90))
+            .count()
+    };
+    // An avatar fills about 360 pixels of the 36 by 16 looked at; the
+    // icon of a system message, such as a pin, about 110.
+    let avatar = |y: i32| bright(y - 2..y + 14) > 200 && bright(y - 16..y - 6) < 5;
+    let mut starts: Vec<&screen::Line> =
+        lines.iter().filter(|line| line.x > column - 10 && line.x < column + 500 && avatar(line.y)).collect();
+    starts.sort_by_key(|line| (line.y, line.x));
+    let mut rows: Vec<AuthorRow> = Vec::new();
+    for line in starts {
+        match rows.last_mut() {
+            Some(row) if (row.pieces[0].y - line.y).abs() < 10 => row.pieces.push(line),
+            _ => rows.push(AuthorRow { column, pieces: vec![line] }),
+        }
+    }
+    for row in &mut rows {
+        row.pieces.sort_by_key(|piece| piece.x);
+    }
+    rows.retain(|row| row.name_and_time().1.chars().any(|c| c.is_ascii_digit()));
+    rows
+}
+
+/// The author lines drawn in `capture`, as `(name, time)`.
+fn author_lines(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(String, String)> {
+    author_rows(capture, lines).iter().map(AuthorRow::name_and_time).collect()
+}
+
+/// How many pixels in a box `test` holds for.
+fn pixels_where(capture: &screen::Capture, (left, top, right, bottom): (i32, i32, i32, i32), test: impl Fn([u8; 3]) -> bool) -> usize {
+    (top.max(0)..bottom.min(capture.height))
+        .flat_map(|y| (left.max(0)..right.min(capture.width)).map(move |x| (x, y)))
+        .filter(|&(x, y)| test(capture.pixel(x, y)))
+        .count()
+}
+
+/// Whether every author line's name is drawn with pixels `test` holds for.
+fn names_drawn(phoenix: &Phoenix, captures: &Path, name: &str, test: impl Fn([u8; 3]) -> bool + Copy) -> Result {
+    let (capture, lines) = capture_author_lines(phoenix, captures, name)?;
+    let boxes: Vec<_> = author_rows(&capture, &lines).iter().map(AuthorRow::name_box).collect();
+    let counts: Vec<usize> = boxes.iter().map(|&area| pixels_where(&capture, area, test)).collect();
+    if !counts.is_empty() && counts.iter().all(|&count| count > 20) {
+        Ok(())
+    } else {
+        Err(format!("the names at {boxes:?} have {counts:?} pixels of the colour"))
+    }
+}
+
+/// CustomUserColors, seeded with a red for Protonn: every author line's
+/// name is drawn red.
+fn colour_listed_users(phoenix: &Phoenix, captures: &Path) -> Result {
+    names_drawn(phoenix, captures, "custom-user-colors", |[r, g, b]| r > 180 && g < 90 && b < 90)
+}
+
+/// IrcColors: every author line's name is drawn in a strong colour, which
+/// the theme's name colour is not.
+fn colour_every_user(phoenix: &Phoenix, captures: &Path) -> Result {
+    names_drawn(phoenix, captures, "irc-colors", |pixel| pixel.iter().max().unwrap_or(&0) - pixel.iter().min().unwrap_or(&0) > 120)
+}
+
+/// CustomTimestamps, seeded with `YYYY/MM/DD HH:mm:ss`: every author line's
+/// time is written so.
+fn write_times_as_set(phoenix: &Phoenix, captures: &Path) -> Result {
+    let authors = read_author_lines(phoenix, captures, "custom-timestamps")?;
+    // The OCR drops some spaces and colons between the parts, and now and
+    // then the time after the date, so a time starting with the year is
+    // enough: Phoenix's own formats never do.
+    let as_set = |time: &str| {
+        let bytes = time.as_bytes();
+        bytes.len() > 5 && bytes[..4].iter().all(u8::is_ascii_digit) && bytes[4] == b'/'
+    };
+    if !authors.is_empty() && authors.iter().all(|(_, time)| as_set(time)) {
+        Ok(())
+    } else {
+        Err(format!("the author lines read {authors:?}, not with times as YYYY/MM/DD HH:mm:ss"))
+    }
+}
+
+/// Timezones, seeded with UTC+5:30 for Protonn: author lines' times are
+/// followed by Protonn's. Lines the OCR read too poorly to find both times
+/// in are skipped; none may show a wrong time, and one must show both.
+fn show_their_time(phoenix: &Phoenix, captures: &Path) -> Result {
+    let authors = read_author_lines(phoenix, captures, "timezones")?;
+    // `02:52 · 08:22 UTC+5:30`; the OCR may drop the zone, the dot or a
+    // colon, so the second time is checked against the first. The test
+    // machine's own zone is never UTC+5:30 itself, or both would be the
+    // same.
+    let times = |time: &str| -> Vec<i32> {
+        // Before the zone, whose `5:30` is not a time.
+        time.split("UTC")
+            .next()
+            .unwrap_or_default()
+            .split(|c: char| !c.is_ascii_digit() && c != ':')
+            .map(|part| part.replace(':', ""))
+            .filter(|digits| (3..=4).contains(&digits.len()))
+            .filter_map(|digits| {
+                let (hours, minutes) = digits.split_at(digits.len() - 2);
+                Some(hours.parse::<i32>().ok()? * 60 + minutes.parse::<i32>().ok()?)
+            })
+            .collect()
+    };
+    let read: Vec<Vec<i32>> = authors.iter().map(|(_, time)| times(time)).filter(|times| times.len() >= 2).collect();
+    let offset = (330 - local_offset_minutes()).rem_euclid(1440);
+    if !read.is_empty() && read.iter().all(|times| (times[1] - times[0]).rem_euclid(1440) == offset) {
+        Ok(())
+    } else {
+        Err(format!("the author lines read {authors:?}, without the time at UTC+5:30 after the time"))
+    }
+}
+
+/// This machine's offset from UTC now, in minutes.
+fn local_offset_minutes() -> i32 {
+    /// `TIME_ZONE_INFORMATION`: the biases, the names and dates between.
+    #[repr(C)]
+    struct Zone {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: [u16; 8],
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: [u16; 8],
+        daylight_bias: i32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(zone: *mut Zone) -> u32;
+    }
+    let mut zone = Zone {
+        bias: 0,
+        standard_name: [0; 32],
+        standard_date: [0; 8],
+        standard_bias: 0,
+        daylight_name: [0; 32],
+        daylight_date: [0; 8],
+        daylight_bias: 0,
+    };
+    // SAFETY: fills the owned struct.
+    let kind = unsafe { GetTimeZoneInformation(&mut zone) };
+    // 2 is TIME_ZONE_ID_DAYLIGHT.
+    -(zone.bias + if kind == 2 { zone.daylight_bias } else { zone.standard_bias })
+}
+
+/// PinIcon: author lines of messages that are not pinned carry no pin.
+/// (Pinning a message in the test DM would leave a notice there, so a pin
+/// being drawn is covered by the unit tests and the host's own check of
+/// the pinned flag.)
+fn pin_nothing_unpinned(phoenix: &Phoenix, captures: &Path) -> Result {
+    let authors = read_author_lines(phoenix, captures, "pin-icon")?;
+    if !authors.is_empty() && authors.iter().all(|(name, time)| !name.contains('📌') && !time.contains('📌')) {
+        Ok(())
+    } else {
+        Err(format!("the author lines read {authors:?}"))
+    }
+}
+
+/// ShowMeYourName: every author line shows a name and, in brackets, a
+/// username. The test account's name is drawn in a display name font the
+/// OCR reads loosely, so only the brackets are looked for.
+fn show_usernames(phoenix: &Phoenix, captures: &Path) -> Result {
+    let authors = read_author_lines(phoenix, captures, "show-me-your-name")?;
+    if !authors.is_empty() && authors.iter().all(|(name, _)| name.contains(['(', '['])) {
+        Ok(())
+    } else {
+        Err(format!("the author lines read {authors:?}, without a username in brackets"))
+    }
 }
 
 /// Sends a line the render check changes and one it hides, and checks
