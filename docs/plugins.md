@@ -226,6 +226,14 @@ Shows a notification for mentions of you and for direct messages, with mentions 
 
 Shows a notification when a friend, a friend request, a server or a group DM is gone. When Discord connects, it also compares what you have with what it saw last time and tells you what went while Discord was closed; more than three at once become one notification. Its settings page counts what it watches and lists the latest notices. Phoenix does not say who ended a friendship or left a server, so changes you make show too.
 
+## NoProfileThemes
+
+Other people's profiles are shown without their Nitro theme colours, in the plain card. Phoenix colours a Nitro profile without colours from its avatar, so the profile is shown as one without Nitro; its badges, banner and profile effect stay. Your own profile keeps its colours. It applies to profiles Phoenix receives after you switch it on.
+
+## FakeProfileThemes
+
+Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. **Nitro colours first** keeps a profile's real colours when it has both. To set yours, change **Colours** to your primary and accent colour (such as `#5865f2,#eb459e`), press **Copy 3y3** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
+
 ## VoiceJoinMessages
 
 Shows a notification when a friend joins a voice channel, with where and who else is there, and when they leave. You can choose to see a count instead of names, to be told when you are in the channel too, and to list only some friends or leave some out. Vencord posts these in your DM with the friend; Phoenix has no such messages, so they are notifications and lines on the settings page. A friend already in voice when Discord started may be told about once, at their first change.

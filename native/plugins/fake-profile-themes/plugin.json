@@ -1,0 +1,25 @@
+{
+  "id": "protonncord.fake-profile-themes",
+  "name": "FakeProfileThemes",
+  "version": "0.1.0",
+  "library": "protonncord_fake_profile_themes_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["profiles", "settings", "storage", "desktop"],
+  "permissions": { "account": ["profiles"], "discord": ["interface"], "desktop": ["dialogs", "clipboard"] },
+  "description": "Profile theme colours without Nitro, hidden in the bio as invisible 3y3 text.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Customisation"],
+  "settings": {
+    "title": "FakeProfileThemes",
+    "description": "Profile theme colours without Nitro, hidden in the bio as invisible 3y3 text.",
+    "items": [
+      {"kind": "section", "title": "Profiles", "subtitle": "Colours hidden in a bio are shown as its theme"},
+      {"kind": "switch", "id": "nitro_first", "title": "Nitro colours first", "subtitle": "When a profile has both", "checked": true},
+      {"kind": "section", "title": "Your colours", "subtitle": "Primary and accent, such as #5865f2,#eb459e"},
+      {"kind": "button", "id": "colours.change", "title": "Colours", "subtitle": "“#5865f2,#eb459e”", "label": "Change"},
+      {"kind": "button", "id": "copy", "title": "Copy 3y3", "subtitle": "Paste it anywhere in your bio", "label": "Copy"}
+    ]
+  }
+}
