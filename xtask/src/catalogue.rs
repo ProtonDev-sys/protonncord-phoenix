@@ -1617,7 +1617,10 @@ fn schedule_a_line(phoenix: &Phoenix, captures: &Path) -> Result {
     const SCAN_TAB: isize = 0x0F;
     let window = open_the_test_dm(phoenix, captures, "schedule")?;
     let message = format!("scheduled check {}", stamp());
-    screen::type_text(window, "/send-lat");
+    // The command list opens on "/" and drops what is typed while it does.
+    screen::type_text(window, "/");
+    thread::sleep(Duration::from_secs(2));
+    screen::type_text(window, "send-lat");
     let lines = shown(window, captures, "schedule-listed")?;
     if !lines.iter().any(|line| line.text.contains("send-later message")) {
         return Err("Phoenix does not list /send-later while typing it".into());
