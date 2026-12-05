@@ -28,9 +28,14 @@ pub(crate) struct Found {
 }
 
 const LARGE_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
-const MENU_OPTIONS: Pattern = Pattern::new("48 8B 85 98 10 00 00 48 8B 88 88 00 00 00");
-const MENU_MESSAGE_FIELD: Pattern = Pattern::new("48 8D 4A 70 E8 ?? ?? ?? ?? 90 48 89 C3");
+// The builder's frame differs between builds (2208, 2498); what it reads
+// from the options and the message does not.
+const MENU_OPTIONS: Pattern = Pattern::new("48 8B 85 ?? ?? 00 00 48 8B 88 88 00 00 00");
+const MENU_MESSAGE_FIELD: Pattern = Pattern::new("48 8D 4A 70 E8 ?? ?? ?? ?? 90 48 89");
+/// The message's ID and channel, read one at a time (2208) or as a pair
+/// (2498).
 const MENU_MESSAGE_IDS: Pattern = Pattern::new("4C 8B B8 D8 01 00 00 4C 8B B0 E0 01 00 00");
+const MENU_MESSAGE_ID_PAIR: Pattern = Pattern::new("0F 10 ?? D8 01 00 00");
 const MESSAGE_ARC: Pattern =
     Pattern::new("48 8B 85 B0 70 00 00 48 8B 80 C0 07 00 00 48 89 85 08 71 00 00");
 const PARSE_MESSAGE: Pattern = Pattern::new("49 81 C2 C8 01 00 00");
@@ -97,20 +102,42 @@ pub(crate) struct Plan {
     append: usize,
     item_base: usize,
     item_id: usize,
-    parse: usize,
+    layout: Layout,
+    /// Phoenix's icon for each `MENU_ICON_*` from 1, where this build has it.
+    icons: [Option<u16>; ICONS.len()],
+    /// Translate's own half, the Markdown cache, or why this build lacks it.
+    /// The menu works without it: plugins' items need only the half above.
+    parse: Result<usize, String>,
 }
 
+/// The item of Phoenix's message menu whose icon each `MENU_ICON_*` is, by
+/// the item's ID, in the order of the constants from 1.
+const ICONS: [&[u8]; 6] = [b"copy-text", b"copy-link", b"copy-id", b"search-google", b"open-native-link", b"message-details"];
+
+/// The icon Phoenix gives the menu item with ID `id`: the 16-bit immediate
+/// passed to the icon setter `icon` among the calls after the ID's load.
+fn icon_of(image: &Image, menu: usize, icon: usize, id: &[u8]) -> Option<u16> {
+    let load = code::loads_text(image, menu, id)?;
+    let call = calls_after(image, menu, load).ok()?.into_iter().take(3).find(|call| call.target == icon)?;
+    // mov r8w, imm16
+    if !at(image, call.at - 5, Pattern::new("66 41 B8 ?? ??")) {
+        return None;
+    }
+    let bytes = image.read(call.at - 2, 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// The plan for the message menu, with Translate's half if this build's
+/// content and row sites are found and checked.
 pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Result<Plan, String> {
-    let (menu, content, row) = (menu.clone()?, content.clone()?, row.clone()?);
+    let menu = menu.clone()?;
     if !at(image, menu, LARGE_ENTRY)
-        || !at(image, row, LARGE_ENTRY)
         || !has(image, menu, MENU_OPTIONS)
         || !has(image, menu, MENU_MESSAGE_FIELD)
-        || !has(image, menu, MENU_MESSAGE_IDS)
-        || !has(image, row, MESSAGE_ARC)
+        || !(has(image, menu, MENU_MESSAGE_IDS) || has(image, menu, MENU_MESSAGE_ID_PAIR))
         || code::loads_text(image, menu, MENU_ANCHOR).is_none()
     {
-        return Err("message menu or row ABI changed".into());
+        return Err("message menu ABI changed".into());
     }
 
     let copy =
@@ -119,18 +146,29 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Re
     let [id, icon, append, ..] = copies.as_slice() else {
         return Err("Copy Text builders changed".into());
     };
-    if !at(image, icon.at - 5, Pattern::new("66 41 B8 99 00"))
-        || !has(
-            image,
-            append.target,
-            Pattern::new("B9 F8 01 00 00 48 8B 75 F0 F3 A4"),
-        )
-    {
+    if !at(image, icon.at - 5, Pattern::new("66 41 B8 99 00")) {
         return Err("Copy Text menu structure changed".into());
     }
     let chain = |callee, index| {
         code::call_targets(image, callee).and_then(|calls| calls.get(index).copied())
     };
+    let read_u32 = |address: usize| image.read(address, 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize);
+    // The push copies one item (`mov ecx, size; ...; rep movsb`): 0x1f8
+    // bytes in 2208, 0x210 in 2498.
+    let size = first_match(image, append.target, Pattern::new("B9 ?? ?? 00 00 48 8B 75 F0 F3 A4"))
+        .and_then(|at| read_u32(at + 1))
+        .filter(|&size| (0x100..=MAX_ITEM).contains(&size) && size % 8 == 0)
+        .ok_or("Copy Text menu structure changed")?;
+    // The icon setter stores the icon in the item's base, which starts 0x20
+    // into an action item: `mov word [rax + offset], cx`.
+    let icon_offset = chain(icon.target, 0)
+        .and_then(|setter| first_match(image, setter, Pattern::new("66 89 88 ?? ?? 00 00")))
+        .and_then(|at| read_u32(at + 3))
+        .map(|offset| 0x20 + offset)
+        .filter(|&offset| offset + 0x15 < size)
+        .ok_or("menu item icon ABI changed")?;
+    // The disabled flag follows the icon by 0x15 bytes in both builds.
+    let layout = Layout { size, icon: icon_offset, disabled: icon_offset + 0x15 };
     let copy_builder =
         code::loads_text(image, menu, b"COPY_TEXT").ok_or("Copy Text label is missing")?;
     let copy_builder = calls_after(image, menu, copy_builder)?
@@ -142,32 +180,76 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Re
         .and_then(|target| chain(target, 0))
         .filter(|&target| at(image, target, ITEM_BASE))
         .ok_or("menu item builder ABI changed")?;
+    let icons = ICONS.map(|id| icon_of(image, menu, icon.target, id));
 
-    let content_toggle = code::loads_text(image, content, CONTENT_ANCHOR)
-        .ok_or("message rendering anchor changed")?;
-    let parser = calls_after(image, content, content_toggle)?
-        .get(2)
-        .ok_or("message parser is missing")?
-        .target;
-    if !has(image, parser, PARSE_MESSAGE) {
-        return Err("message parser input changed".into());
-    }
-    let parse = chain(parser, 0).ok_or("message Markdown cache is missing")?;
-    if image
-        .function_code(parse)
-        .is_none_or(|bytes| bytes.len() != 0x784)
-        || !has(image, parse, Pattern::new("48 8B 85 C8 01 00 00 4C 8B 20"))
-    {
-        return Err("message Markdown cache ABI changed".into());
-    }
+    let parse = (|| {
+        let (content, row) = (content.clone()?, row.clone()?);
+        if !at(image, row, LARGE_ENTRY) || !has(image, row, MESSAGE_ARC) {
+            return Err("message row ABI changed".to_owned());
+        }
+        let content_toggle = code::loads_text(image, content, CONTENT_ANCHOR)
+            .ok_or("message rendering anchor changed")?;
+        let parser = calls_after(image, content, content_toggle)?
+            .get(2)
+            .ok_or("message parser is missing")?
+            .target;
+        if !has(image, parser, PARSE_MESSAGE) {
+            return Err("message parser input changed".into());
+        }
+        let parse = chain(parser, 0).ok_or("message Markdown cache is missing")?;
+        if image
+            .function_code(parse)
+            .is_none_or(|bytes| bytes.len() != 0x784)
+            || !has(image, parse, Pattern::new("48 8B 85 C8 01 00 00 4C 8B 20"))
+        {
+            return Err("message Markdown cache ABI changed".into());
+        }
+        Ok(parse)
+    })();
 
     Ok(Plan {
         menu,
         append: append.target,
         item_base,
         item_id: id.target,
+        layout,
+        icons,
         parse,
     })
+}
+
+/// Where this build keeps what the host sets in a native menu item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    /// Bytes in an item.
+    size: usize,
+    /// The icon's `u16`.
+    icon: usize,
+    /// The disabled flag's byte.
+    disabled: usize,
+}
+
+static LAYOUT: OnceLock<Layout> = OnceLock::new();
+
+fn layout() -> Layout {
+    *LAYOUT.get().expect("menu item layout")
+}
+
+/// Where `pattern` first matches in the function starting at `function`.
+fn first_match(image: &Image, function: usize, pattern: Pattern) -> Option<usize> {
+    let bytes = image.function_code(function)?;
+    pattern.find_in(bytes).first().map(|&offset| function + offset)
+}
+
+/// Whether Translate's half of the plan was installed, or why not.
+static TRANSLATE: OnceLock<Result<(), String>> = OnceLock::new();
+/// Phoenix's icons by `MENU_ICON_*` from 1, as the plan found them.
+static ICON_IDS: OnceLock<[Option<u16>; ICONS.len()]> = OnceLock::new();
+
+/// Whether Translate can show translations on this build: the menu alone
+/// is not enough.
+pub(crate) fn translate_status() -> Result<(), String> {
+    TRANSLATE.get().cloned().unwrap_or_else(|| Err("translation was not installed".into()))
 }
 
 type Ptr = *mut c_void;
@@ -188,12 +270,20 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     unsafe {
         let _ = BASE.set(std::mem::transmute::<usize, BaseFn>(plan.item_base));
         let _ = ID.set(std::mem::transmute::<usize, IdFn>(plan.item_id));
+        let _ = ICON_IDS.set(plan.icons);
+        let _ = LAYOUT.set(plan.layout);
         let orig = protoncord_hook::hook(image, plan.menu, menu as *const () as usize)?;
         let _ = MENU.set(std::mem::transmute::<usize, MenuFn>(orig));
         let orig = protoncord_hook::hook(image, plan.append, append as *const () as usize)?;
         let _ = APPEND.set(std::mem::transmute::<usize, AppendFn>(orig));
-        let orig = protoncord_hook::hook(image, plan.parse, parse as *const () as usize)?;
-        let _ = PARSE.set(std::mem::transmute::<usize, ParseFn>(orig));
+        let translate = match plan.parse {
+            Ok(target) => protoncord_hook::hook(image, target, parse as *const () as usize)
+                .map(|orig| {
+                    let _ = PARSE.set(std::mem::transmute::<usize, ParseFn>(orig));
+                }),
+            Err(why) => Err(why),
+        };
+        let _ = TRANSLATE.set(translate);
     }
     Ok(())
 }
@@ -298,13 +388,14 @@ unsafe fn add_plugin_items(list: Ptr, target: menus::Target) {
     }
     // SAFETY: the checked builder returns its items as a `Vec` (capacity,
     // pointer, length) in `out`; each item starts with its variant. Items
-    // are 0x1f8 bytes, so eight-byte aligned.
+    // are a multiple of eight bytes, so eight-byte aligned.
+    let size = layout().size;
     let [capacity, pointer, length] = unsafe { list.cast::<[usize; 3]>().read() };
     if length > capacity
         || capacity > MAX_MENU_LENGTH
         || pointer == 0
         || pointer % 8 != 0
-        || (0..length).any(|index| unsafe { ((pointer + index * ITEM_SIZE) as *const usize).read() } > 8)
+        || (0..length).any(|index| unsafe { ((pointer + index * size) as *const usize).read() } > 8)
     {
         crate::log(
             "menus",
@@ -316,7 +407,7 @@ unsafe fn add_plugin_items(list: Ptr, target: menus::Target) {
     let orig = *APPEND.get().expect("append original");
     let target = Arc::new(target);
     // SAFETY: a separator is the variant without a payload.
-    let mut separator = Item([0; 0x1f8]);
+    let mut separator = Item([0; MAX_ITEM]);
     unsafe {
         separator.0.as_mut_ptr().cast::<usize>().write(SEPARATOR);
         orig(list, separator.0.as_mut_ptr().cast());
@@ -336,21 +427,11 @@ unsafe fn add_plugin_items(list: Ptr, target: menus::Target) {
     }
 }
 
-/// Phoenix's icon for a plugin item's `MENU_ICON_*`: the one its own items
-/// of that kind have in the message menu builder.
+/// Phoenix's icon for a plugin item's `MENU_ICON_*`: the one its own item
+/// of that kind has in this build's message menu (see `ICONS`).
 fn native_icon(icon: u32) -> Option<u16> {
-    use protoncord_phoenix_api::{
-        MENU_ICON_COPY, MENU_ICON_DETAILS, MENU_ICON_ID, MENU_ICON_LINK, MENU_ICON_OPEN, MENU_ICON_SEARCH,
-    };
-    Some(match icon {
-        MENU_ICON_COPY => 0x99,     // copy-text
-        MENU_ICON_LINK => 0x177,    // copy-link
-        MENU_ICON_ID => 0x15b,      // copy-id
-        MENU_ICON_SEARCH => 0x184,  // search-google
-        MENU_ICON_OPEN => 0x2b3,    // open-native-link
-        MENU_ICON_DETAILS => 0x7b,  // message-details
-        _ => return None,
-    })
+    let index = usize::try_from(icon).ok()?.checked_sub(1)?;
+    ICON_IDS.get()?.get(index).copied().flatten()
 }
 
 /// What a native menu item does when clicked, on Phoenix's UI thread.
@@ -392,12 +473,12 @@ static VTABLE: Vtable = Vtable {
     click: [click; 3],
 };
 
-/// A native menu item's size. [`Item`] is a buffer for one, aligned beyond
-/// what it needs.
-const ITEM_SIZE: usize = 0x1f8;
+/// The most bytes a native menu item may have: 0x1f8 in 2208, 0x210 in
+/// 2498. [`Item`] is a buffer for one, aligned beyond what it needs.
+const MAX_ITEM: usize = 0x300;
 
 #[repr(C, align(16))]
-struct Item([u8; ITEM_SIZE]);
+struct Item([u8; MAX_ITEM]);
 
 /// The native item variant that is a separator line.
 const SEPARATOR: usize = 4;
@@ -431,10 +512,12 @@ unsafe fn add_item(orig: AppendFn, list: Ptr, mut label: SharedString, id: &'sta
     let Some(rc) = settings::phoenix_alloc(size_of::<MenuCallback>()) else {
         return;
     };
-    let mut item = Item([0; 0x1f8]);
-    let mut identified = Item([0; 0x1f8]);
+    let mut item = Item([0; MAX_ITEM]);
+    let mut identified = Item([0; MAX_ITEM]);
+    let layout = layout();
     // SAFETY: native item variant 2 owns an Rc callback followed by its
-    // 0x1c8-byte base. Its ID setter and push move the completed item.
+    // base, at most `MAX_ITEM` bytes in all. Its ID setter and push move the
+    // completed item.
     unsafe {
         rc.cast::<MenuCallback>().write(MenuCallback {
             strong: 1,
@@ -445,10 +528,10 @@ unsafe fn add_item(orig: AppendFn, list: Ptr, mut label: SharedString, id: &'sta
         ptr.cast::<[usize; 4]>()
             .write([2, 0, rc as usize, &raw const VTABLE as usize]);
         BASE.get().expect("item base")(ptr.add(0x20).cast(), &raw mut label, 0, 0);
-        ptr.add(0x1e5).write(u8::from(look.disabled));
+        ptr.add(layout.disabled).write(u8::from(look.disabled));
         // Phoenix's icon setter writes the icon here, in the base.
         if let Some(icon) = look.icon {
-            ptr.add(0x1d0).cast::<u16>().write_unaligned(icon);
+            ptr.add(layout.icon).cast::<u16>().write_unaligned(icon);
         }
         ID.get().expect("item id")(
             identified.0.as_mut_ptr().cast(),
@@ -470,7 +553,7 @@ unsafe extern "C" fn append(list: Ptr, item: Ptr) {
             if slot.is_some()
                 && unsafe {
                     item.cast::<usize>().read() == 2
-                        && item.cast::<u8>().add(0x1d0).cast::<u16>().read() == 0x99
+                        && item.cast::<u8>().add(layout().icon).cast::<u16>().read_unaligned() == 0x99
                 }
             {
                 slot.take()
@@ -538,4 +621,38 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
         !message.is_null() && rebuild(unsafe { message.add(16 + MESSAGE_ID).cast::<u64>().read() })
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The message menu plans, with Phoenix's icon for every `MENU_ICON_*`,
+    /// on each Windows x64 Phoenix kept for the tests (docs/platforms.md).
+    /// Translate's own half may be missing on a build; the menu may not.
+    #[test]
+    fn the_message_menu_plans_on_every_windows_build() {
+        for (target, path) in protoncord_hook::builds::all() {
+            if target != "win-x64" {
+                continue;
+            }
+            let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
+            let sites = crate::sites::Sites::find(&image, ui);
+            let plan = plan(&image, &sites.translation_menu, &sites.translation_content, &sites.translation_row)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            eprintln!(
+                "{}: {:x?}, icons {:x?}, Translate {:?}",
+                path.display(),
+                plan.layout,
+                plan.icons,
+                plan.parse.as_ref().map(|_| ())
+            );
+            // An action item's base is 0x20 in; the icon and the disabled
+            // flag lie inside the item.
+            assert!(plan.layout.icon > 0x20 && plan.layout.disabled < plan.layout.size);
+            assert_eq!(plan.icons[0], Some(0x99), "Copy Text's icon");
+            assert!(plan.icons.iter().all(Option::is_some), "{}: {:x?}", path.display(), plan.icons);
+        }
+    }
 }
