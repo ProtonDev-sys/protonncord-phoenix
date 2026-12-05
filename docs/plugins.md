@@ -316,6 +316,14 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 Adds an activity of your own to what your profile shows, such as Playing Something: a name, a type (Playing, Listening, Watching, Competing or Streaming), details, a state, the time since it started, and with an application of your own its images and up to two buttons. Changes go to Discord within a few seconds, and switching the plugin off takes the activity away. Others see it only while **Activity Privacy → Share my activity** is on; otherwise Discord keeps it hidden.
 
+## OpenInApp
+
+Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram open in their app instead of the browser. The plugin's page has a switch for each app, all on at first; a link to an app that is switched off opens in the browser as before. Short links such as `spotify.link` and `s.team` open in the browser, since following them would need a request first.
+
+## SongLink
+
+A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or Deezer gets a line under it with the song's title and artist, and a line of links to the same song on other services, found on song.link. The plugin's page has a switch for the title line and one for each service. Up to three songs per message; a song that was not found is tried again after five minutes. song.link's page does not list Apple Music or YouTube, so those links are rarely shown. Equicord's `/musiclink` command is left out: a command answers at once, and song.link's API now needs a key.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

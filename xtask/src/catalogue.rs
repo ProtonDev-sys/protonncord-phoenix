@@ -625,6 +625,23 @@ const CHECKS: &[Check] = &[Check {
     environment: &[("PROTONCORD_PROBE_PRESENCE", "[]")],
     within: Duration::from_secs(60),
     action: Some(show_a_custom_activity),
+}, Check {
+    folder: "open-in-app",
+    lines: &[
+        "[protonncord.open-in-app] active",
+        "open-in-app is on, as a plugin asked",
+        "opened a link in its app: spotify",
+        "open-in-app is off",
+    ],
+    environment: &[("PROTONCORD_PROBE_OPEN", "1")],
+    within: Duration::from_secs(90),
+    action: Some(open_a_song_in_its_app),
+}, Check {
+    folder: "song-link",
+    lines: &["[protonncord.song-link] active", "SongLink: found the song on", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_song_link),
 }];
 
 /// What the host logs when Discord says which activities everyone sees.
@@ -1511,6 +1528,97 @@ fn middle_click_a_link(phoenix: &Phoenix, captures: &Path) -> Result {
             return Err("the link did not open on a middle click once MiddleClickTweaks was off, so the check proves nothing".into());
         }
         thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// A song on Spotify, for the media checks.
+const SONG: &str = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT";
+
+/// The opens of [`SONG`] the probe refused so far: in Spotify's app, or
+/// in the browser.
+fn song_opens(phoenix: &Phoenix, in_the_app: bool) -> usize {
+    let target = if in_the_app { "spotify://track (1 path segments" } else { "https://open.spotify.com (2 path segments" };
+    let id = SONG.rsplit('/').next().unwrap_or(SONG);
+    phoenix
+        .log()
+        .lines()
+        .filter(|line| line.contains("shell open refused") && line.contains(target) && line.contains(id))
+        .count()
+}
+
+/// Sends a Spotify link in the @Protonn DM and clicks it with OpenInApp
+/// on, which must open it as a link to Spotify's app (refused by the
+/// probe), then switches the plugin off and clicks it again, which must
+/// open the web page.
+fn open_a_song_in_its_app(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "app")?;
+    let stamp = stamp();
+    screen::type_text(window, &format!("{SONG}?check={stamp}"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    // Other lines may arrive in the conversation and move the link, so it
+    // is found again before each click.
+    let click_the_link = |name: &str| -> Result {
+        // An underlined, hovered link does not read, so the pointer moves
+        // to the title bar first.
+        screen::hover(window, screen::capture(window)?.width / 2, 20);
+        thread::sleep(Duration::from_secs(1));
+        let (_, lines) = at_present(window, captures, &format!("app-{name}"))?;
+        let link = lines
+            .iter()
+            .filter(|line| line.text.contains(&stamp.to_string()))
+            .max_by_key(|line| line.y)
+            .ok_or("the sent link is not shown")?;
+        let (x, y) = link.center();
+        screen::click(window, x, y);
+        Ok(())
+    };
+    let wait_for = |in_the_app: bool, what: &str| -> Result {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while song_opens(phoenix, in_the_app) == 0 {
+            if Instant::now() > deadline {
+                return Err(what.into());
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        Ok(())
+    };
+    click_the_link("on")?;
+    wait_for(true, "the song did not open in Spotify's app with OpenInApp on")?;
+    if song_opens(phoenix, false) != 0 {
+        return Err("the song also opened in the browser with OpenInApp on".into());
+    }
+    switch_off(phoenix, captures, "protonncord.open-in-app", "open-in-app is off")?;
+    click_the_link("off")?;
+    wait_for(false, "the song did not open in the browser once OpenInApp was off, so the check proves nothing")?;
+    if song_opens(phoenix, true) != 1 {
+        return Err("the song opened in Spotify's app again once OpenInApp was off".into());
+    }
+    Ok(())
+}
+
+/// Sends a Spotify link in the @Protonn DM and reads, under it, the song's
+/// title and its links on other services.
+fn send_a_song_link(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "song")?;
+    let stamp = stamp();
+    screen::type_text(window, &format!("{SONG} {stamp}"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    phoenix.wait_for_log("SongLink: found the song on", 1, Duration::from_secs(40))?;
+    thread::sleep(Duration::from_secs(5));
+    screen::hover(window, screen::capture(window)?.width / 2, 20);
+    thread::sleep(Duration::from_secs(1));
+    let (_, lines) = at_present(window, captures, "song-sent")?;
+    let under: Vec<&str> = below(&lines, &stamp.to_string())?.iter().take(6).map(|line| line.text.as_str()).collect();
+    println!("SongLink: under the link: {under:?}");
+    if !under.iter().any(|line| line.contains("Never Gonna Give You Up")) {
+        return Err(format!("the song's title is not under the link, which reads {under:?}; see song-sent.bmp"));
+    }
+    if !under.iter().any(|line| line.contains("Deezer") && line.contains("TIDAL")) {
+        return Err(format!("the other services are not under the link, which reads {under:?}; see song-sent.bmp"));
     }
     Ok(())
 }
