@@ -33,6 +33,7 @@ pub(super) fn revoke(owner: u64) {
     crate::reactions::revoke(owner);
     crate::profiles::revoke(owner);
     crate::navigation::revoke(owner);
+    crate::presence::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -1041,6 +1042,76 @@ pub(super) unsafe extern "C" fn get_profile(context: *mut c_void, user: u64, sin
             return INVALID_ARGUMENT;
         }
         let Some(found) = crate::profiles::get(user) else { return NOT_FOUND };
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn set_presence_hook(
+    context: *mut c_void,
+    hook: Option<protoncord_phoenix_api::PresenceHookFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "presence", &["discord:requests"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if crate::presence::available().is_err() {
+            return UNSUPPORTED;
+        }
+        let owner = context.generation.id();
+        let Some(hook) = hook else {
+            crate::presence::set_hook(owner, None);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let call: crate::presence::PresenceHook = Box::new(move |account, json| {
+            // A draining or faulted plugin changes nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            // Answers have the same limit as a renderer's.
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_render };
+            // SAFETY: the plugin registered `hook` with `user`; the text and
+            // sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(hook(user as *mut c_void, account, PcStr::from_borrowed(json), &sink))
+            });
+            (answer == i32::from(protoncord_phoenix_api::PRESENCE_CHANGE)).then_some(output)
+        });
+        crate::presence::set_hook(owner, Some(call));
+        if !context.generation.is_active() {
+            crate::presence::set_hook(owner, None);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn refresh_presence(context: *mut c_void) -> Status {
+    catch_host_status(|| {
+        if let Err(status) = permitted(context, "presence", &["discord:requests"]) {
+            return status;
+        }
+        if crate::presence::available().is_err() {
+            return UNSUPPORTED;
+        }
+        crate::presence::refresh();
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn get_presence(context: *mut c_void, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        if let Err(status) = permitted(context, "presence", &["discord:requests"]) {
+            return status;
+        }
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let Some(found) = crate::presence::last_sent() else { return NOT_FOUND };
         // SAFETY: the plugin lends a live sink for this call.
         unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
         OK

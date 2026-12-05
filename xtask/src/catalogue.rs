@@ -615,7 +615,68 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(90),
     action: Some(block_a_sticker),
+}, Check {
+    folder: "custom-rpc",
+    lines: &[
+        "[protonncord.custom-rpc] active",
+        "a plugin changed the activities the account shows",
+        "the presence sent shows 4:Custom Status, 0:Presence Check",
+    ],
+    environment: &[("PROTONCORD_PROBE_PRESENCE", "[]")],
+    within: Duration::from_secs(60),
+    action: Some(show_a_custom_activity),
 }];
+
+/// What the host logs when Discord says which activities everyone sees.
+const EVERYONE_SEES: &str = "Discord shows everyone the activities ";
+
+/// Waits for Discord to say everyone sees activities that pass `test`,
+/// from the `after`th such line of the log on, and returns them.
+fn everyone_sees(phoenix: &Phoenix, after: usize, test: impl Fn(&str) -> bool, what: &str) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let log = phoenix.log();
+        let seen: Vec<&str> =
+            log.lines().filter_map(|line| line.split_once(EVERYONE_SEES).map(|(_, shown)| shown)).skip(after).collect();
+        if let Some(shown) = seen.iter().find(|shown| test(shown)) {
+            return Ok((*shown).to_owned());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("Discord never showed {what}; it showed {seen:?}"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// How many times Discord has said which activities everyone sees.
+fn seen_count(phoenix: &Phoenix) -> usize {
+    phoenix.log().matches(EVERYONE_SEES).count()
+}
+
+/// CustomRPC: Discord shows everyone the activity the plugin adds, then the
+/// name typed on the plugin's page, and nothing of it once the plugin is off.
+/// The test account does not share its activity, so Discord keeps the
+/// activity as hidden; it reads back the same either way.
+fn show_a_custom_activity(phoenix: &Phoenix, captures: &Path) -> Result {
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    let shown = everyone_sees(phoenix, 0, |shown| shown.contains("0:Presence Check"), "the activity")?;
+    println!("CustomRPC: Discord shows everyone {shown}");
+    // A name typed on the plugin's page is sent and shown.
+    let after = seen_count(phoenix);
+    set_text_option(phoenix, captures, "CustomRPC", "Name", "Presence Readback", "custom-rpc-name")?;
+    let shown = everyone_sees(phoenix, after, |shown| shown.contains("0:Presence Readback"), "the new name")?;
+    println!("CustomRPC: after the name changed, Discord shows everyone {shown}");
+    if shown.contains("Presence Check") {
+        return Err("Discord still shows the old name beside the new one".into());
+    }
+    // The presence goes again without the activity once the plugin stops,
+    // and Discord shows the account as it was.
+    let after = seen_count(phoenix);
+    set_enabled(&installed_plugin(captures, "protonncord.custom-rpc")?, false)?;
+    let shown = everyone_sees(phoenix, after, |shown| !shown.contains("Presence"), "the activity gone")?;
+    println!("CustomRPC off: Discord shows everyone {shown}");
+    Ok(())
+}
 
 /// A plugin's options as saved: each option's ID and value.
 type Values = &'static [(&'static str, &'static [u8])];
@@ -633,6 +694,11 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("custom-timestamps", "protonncord.custom-timestamps", &[("format", b"YYYY/MM/DD HH:mm:ss")]),
     ("timezones", "protonncord.timezones", &[("zones", b"Protonn=UTC+5:30")]),
     ("husk", "protonncord.husk", &[("emoji", "💀".as_bytes())]),
+    (
+        "custom-rpc",
+        "protonncord.custom-rpc",
+        &[("name", b"Presence Check"), ("details", b"Checking activities"), ("type", b"Playing")],
+    ),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage

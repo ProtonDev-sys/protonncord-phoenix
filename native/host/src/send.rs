@@ -833,7 +833,7 @@ fn clear(address: usize) {
 /// Replaces the `String` at `address` with `text`, in place if it fits,
 /// otherwise in a new buffer from Phoenix's allocator. The old text is
 /// erased.
-fn replace(address: usize, text: &str) -> bool {
+pub(crate) fn replace(address: usize, text: &str) -> bool {
     let Some((capacity, pointer, length)) = string_at(address) else {
         return false;
     };

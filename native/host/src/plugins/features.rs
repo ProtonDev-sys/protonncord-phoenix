@@ -34,6 +34,7 @@ use protoncord_phoenix_api::{
     HEADER_INTERFACE_NAME, HEADER_INTERFACE_VERSION,
     PROFILES_INTERFACE_NAME, PROFILES_INTERFACE_VERSION,
     NAVIGATION_INTERFACE_NAME, NAVIGATION_INTERFACE_VERSION,
+    PRESENCE_INTERFACE_NAME, PRESENCE_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -65,6 +66,7 @@ pub(crate) enum LiveInterface {
     Header,
     Profiles,
     Navigation,
+    Presence,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -257,9 +259,9 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: None,
     },
     InterfaceSpec {
-        name: "protoncord.presence",
+        name: PRESENCE_INTERFACE_NAME,
         capability: "presence",
-        live: None,
+        live: Some((LiveInterface::Presence, PRESENCE_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: "protoncord.capture",
@@ -351,6 +353,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Header => crate::tweaks::status(crate::header::TWEAK.title),
         LiveInterface::Profiles => crate::profiles::available(),
         LiveInterface::Navigation => crate::tweaks::status(crate::navigation::TWEAK.title),
+        LiveInterface::Presence => crate::presence::available(),
     }
 }
 
@@ -448,6 +451,9 @@ fn snapshot(has_window: bool) -> Vec<FeatureRecord> {
         records.push(FeatureRecord::site(feature, status));
     }
     for (feature, status) in crate::profiles::features() {
+        records.push(FeatureRecord::site(feature, status));
+    }
+    for (feature, status) in crate::presence::features() {
         records.push(FeatureRecord::site(feature, status));
     }
     records

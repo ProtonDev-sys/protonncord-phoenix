@@ -25,6 +25,7 @@ mod notifications;
 mod palette;
 mod plugins;
 mod policy;
+mod presence;
 mod probe;
 mod probe_open;
 mod profiles;
