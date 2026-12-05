@@ -681,9 +681,11 @@ fn answer(job: Job) {
     let redraw = before != decoration;
     let changed = decoration != Decoration::default();
     let name = decoration.name.as_deref().map(crate::header::intern_name);
+    // Without the line's layout for this build, the line is left alone.
     let subtitle = decoration
         .subtitle
         .as_deref()
+        .filter(|_| SUBTITLE_LAYOUT.get().is_some())
         .and_then(|text| if text.is_empty() { Some(0) } else { subtitle_line(text) });
     entry.drawn = Some(Arc::new(Drawn { decoration, name, subtitle }));
     drop(cache);

@@ -2354,17 +2354,33 @@ fn member_profiles(
         screen::click(window, toggle.0, toggle.1);
         thread::sleep(Duration::from_secs(3));
     }
-    let list = screen::capture(window)?;
-    list.save(&captures.join(format!("{name}-members.bmp")));
-    let rows = column_text(&list, column.max(0))?;
     // One place per member: a row's name, not its status under it, and no
     // group heading.
-    let mut members: Vec<(i32, i32)> = Vec::new();
-    for row in rows.iter().filter(|row| row.y > search.bottom + 20 && row.y < list.height - 40 && !heading(row)) {
-        if members.last().is_none_or(|&(_, y)| row.center().1 - y > 30) {
-            members.push((row.x + 10, row.center().1));
+    let read_members = || -> Result<(screen::Capture, Vec<(i32, i32)>)> {
+        let list = screen::capture(window)?;
+        let rows = column_text(&list, column.max(0))?;
+        let mut members: Vec<(i32, i32)> = Vec::new();
+        for row in rows.iter().filter(|row| row.y > search.bottom + 20 && row.y < list.height - 40 && !heading(row)) {
+            if members.last().is_none_or(|&(_, y)| row.center().1 - y > 30) {
+                members.push((row.x + 10, row.center().1));
+            }
+        }
+        Ok((list, members))
+    };
+    // Discord sends the list's groups a few at a time: wait until no more
+    // members come for six seconds, at most half a minute.
+    let (mut list, mut members) = read_members()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut settled = Instant::now();
+    while Instant::now() < deadline && settled.elapsed() < Duration::from_secs(6) {
+        thread::sleep(Duration::from_secs(2));
+        let (now, more) = read_members()?;
+        if more.len() > members.len() {
+            (list, members) = (now, more);
+            settled = Instant::now();
         }
     }
+    list.save(&captures.join(format!("{name}-members.bmp")));
     let mut read = Vec::new();
     for (index, &(x, y)) in members.iter().take(most).enumerate() {
         screen::click(window, x, y);
@@ -2388,14 +2404,68 @@ fn member_profiles(
     Ok(read)
 }
 
+/// Opens the profiles of the authors on the author lines of the channel
+/// open in `window`, from the bottom up, by clicking their names: up to
+/// `most`, until `done` says so. An author line is found by the time it
+/// ends with ("Yesterday at 17:01", "29/09/2026 18:25"), and clicked near
+/// its start, the name. Each profile is captured as
+/// `name-author-profile-N`, read, and closed with Escape. Nothing else is
+/// clicked.
+fn author_profiles(
+    window: HWND,
+    captures: &Path,
+    name: &str,
+    most: usize,
+    done: impl Fn() -> bool,
+) -> Result<Vec<Vec<screen::Line>>> {
+    let channel = screen::capture(window)?;
+    channel.save(&captures.join(format!("{name}-authors.bmp")));
+    let lines = screen::read_text(&channel)?;
+    // The OCR reads an author line as one line: the name, any tag, then
+    // the time. A line that is only a time (an embed's footer) is not one.
+    // The OCR sometimes runs the date and the time together.
+    let author_line = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let clock = |word: &str| {
+            let tail: Vec<char> = word.chars().rev().take(5).collect();
+            tail.len() == 5 && tail[2] == ':' && [0, 1, 3, 4].iter().all(|&at| tail[at].is_ascii_digit())
+        };
+        words.len() >= 3
+            && words.last().is_some_and(|last| clock(last))
+            && words.first().is_some_and(|first| !first.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let mut names: Vec<&screen::Line> = lines.iter().filter(|line| line.x > 380 && author_line(&line.text)).collect();
+    names.sort_by_key(|piece| std::cmp::Reverse(piece.y));
+    let mut read = Vec::new();
+    for (index, author) in names.iter().take(most).enumerate() {
+        screen::click(window, author.x + ((author.right - author.x) / 2).min(20), author.center().1);
+        thread::sleep(Duration::from_secs(3));
+        let profile = screen::capture(window)?;
+        profile.save(&captures.join(format!("{name}-author-profile-{index}.bmp")));
+        read.push(screen::read_text(&profile)?);
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        if done() {
+            break;
+        }
+    }
+    Ok(read)
+}
+
 /// AlwaysExpandRoles: members' profiles are opened from a server channel's
-/// member list (read only) until one has more roles than fit in two rows.
+/// member list, then from its author lines (read only), until one has more
+/// roles than fit in two rows.
 /// The host logs that it showed them all, and that profile shows no View
 /// All Roles or "View N more" pill.
 fn expand_the_roles(phoenix: &Phoenix, captures: &Path) -> Result {
     const SHOWN: &str = "a role list shows all";
     let (window, _) = crate::live::open_server_channel(phoenix, captures, "always-expand-roles")?;
-    let profiles = member_profiles(phoenix, window, captures, "always-expand-roles", 12, |phoenix| phoenix.log().contains(SHOWN))?;
+    let mut profiles = member_profiles(phoenix, window, captures, "always-expand-roles", 12, |phoenix| phoenix.log().contains(SHOWN))?;
+    if !phoenix.log().contains(SHOWN) {
+        // Few members may be online: authors in the channel have profiles
+        // with the server's roles too.
+        profiles.extend(author_profiles(window, captures, "always-expand-roles", 8, || phoenix.log().contains(SHOWN))?);
+    }
     let log = phoenix.log();
     let line = log.lines().find(|line| line.contains(SHOWN)).ok_or_else(|| {
         format!("none of the {} profiles opened had more roles than fit; see always-expand-roles-profile-*.bmp", profiles.len())
