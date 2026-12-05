@@ -1220,6 +1220,9 @@ unsafe extern "C" fn transport_gate(
         let _ = std::panic::catch_unwind(|| (observers.before_request)(request));
     }
     let changed = std::panic::catch_unwind(|| crate::requests::apply(request)).ok().flatten();
+    // Held before the build where the description holds the body, so the
+    // request is built with the names already changed.
+    let held = std::panic::catch_unwind(|| hold_uploads(request, Stage::Description, 0)).unwrap_or(true);
     let original = REST.get().expect("installed before use");
     // SAFETY: forwards the original arguments.
     let result = unsafe { original(out, client, request, flag) };
@@ -1228,7 +1231,9 @@ unsafe extern "C" fn transport_gate(
     }
     let _ = std::panic::catch_unwind(|| crate::session::observe(client));
     let _ = std::panic::catch_unwind(|| guard_request(out, request));
-    let _ = std::panic::catch_unwind(|| hold_uploads(out, request));
+    if !held {
+        let _ = std::panic::catch_unwind(|| hold_uploads(request, Stage::Built, out));
+    }
     if let Some(observers) = OBSERVERS.get() {
         let _ = std::panic::catch_unwind(|| (observers.after_request)(out, request));
     }
@@ -1262,45 +1267,87 @@ fn guard_unrouted(out: usize) {
     }
 }
 
+/// Where an upload reservation's JSON body is looked for. Which of them
+/// holds it differs from request to request, so each is tried, and a body
+/// seen at more than one is held once (`crate::drafts::hold`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The request's description, before it is built.
+    Description,
+    /// The body the request body serializer wrote, at `out`.
+    Serialized,
+    /// Within a few pointers of the built request at `out`.
+    Built,
+}
+
 /// An upload reservation outside protected conversations while a plugin
 /// has an upload hook: its files are held on the loopback server until the
-/// message is sent (see `crate::drafts`).
-fn hold_uploads(out: usize, request: usize) {
+/// message is sent (see `crate::drafts`). True when nothing is left to do
+/// for this request at a later stage.
+fn hold_uploads(request: usize, stage: Stage, out: usize) -> bool {
     if !crate::uploads::any() || EXECUTOR.get().is_none() {
-        return;
+        return true;
     }
     let paths = request_paths(request);
     let Some(channel) = paths.iter().find_map(|path| match route(path) {
         Some(Route::Upload(channel)) => Some(channel),
         _ => None,
     }) else {
-        if paths.iter().any(|path| path.contains("/attachments")) {
+        if stage == Stage::Description && paths.iter().any(|path| path.contains("/attachments")) {
             log("send", "WARN", "an upload reservation's route was not understood; its files are not held");
         }
-        return;
+        return true;
     };
     // Protected drafts are the transport gate's.
     if policy::channel_protected(channel) {
-        return;
+        return true;
     }
-    let Some((pointer, length)) = find_json_body(out) else {
-        return log("send", "WARN", "an upload reservation's body was not found; its files are not held");
+    let found = match stage {
+        Stage::Description => crate::requests::body(request),
+        Stage::Serialized => serialized_body(out).map(|(_, pointer, length)| (pointer, length)),
+        Stage::Built => find_json_body(out),
     };
-    // SAFETY: the buffer was confirmed to be the request's JSON body,
-    // writable heap memory for its length; names keep their length.
-    let body = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, length) };
-    let held = crate::drafts::hold(channel, body);
-    if held > 0 {
-        log("send", "INFO", &format!("holds {held} draft file(s) for upload hooks until the message is sent"));
-    } else {
-        // Field names only: never a file's name.
-        let fields = serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|request| request["files"].as_array().and_then(|files| files.first()).cloned())
-            .and_then(|file| file.as_object().map(|file| file.keys().cloned().collect::<Vec<_>>().join(",")))
-            .unwrap_or_else(|| field_names(body));
-        log("send", "WARN", &format!("an upload reservation held no files for upload hooks (fields: {fields})"));
+    let Some((pointer, length)) = found else { return false };
+    let Some(mut body) = memory::read(pointer, length) else { return false };
+    let names = crate::drafts::file_names(&body);
+    if crate::drafts::held_already(&body, &names) {
+        return true;
     }
+    let held = crate::drafts::hold(channel, &mut body);
+    if held == 0 {
+        let files = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|request| request["files"].as_array().cloned())
+            .unwrap_or_default();
+        // Files too large for the hooks upload as they are.
+        let large = |file: &serde_json::Value| {
+            file["file_size"].as_u64().is_some_and(|size| size as usize > protoncord_phoenix_api::MAX_UPLOAD_FILE)
+        };
+        if files.is_empty() || !files.iter().all(large) {
+            // Field names only: never a file's name.
+            let fields = files
+                .first()
+                .and_then(|file| file.as_object().map(|file| file.keys().cloned().collect::<Vec<_>>().join(",")))
+                .unwrap_or_else(|| field_names(&body));
+            log("send", "WARN", &format!("an upload reservation held no files for upload hooks (fields: {fields})"));
+        }
+        return true;
+    }
+    // Names keep their length, so the body does too.
+    let at = match stage {
+        Stage::Description => "before the request is built",
+        Stage::Serialized => "as its body is written",
+        Stage::Built => "once the request is built",
+    };
+    match crate::requests::write_heap(pointer, &body) {
+        Ok(()) => log(
+            "send",
+            "INFO",
+            &format!("holds {held} draft file(s) for upload hooks until the message is sent, {at}"),
+        ),
+        Err(why) => log("send", "WARN", &format!("cannot hold an upload reservation's files {at}: {why}")),
+    }
+    true
 }
 
 fn guard_request(out: usize, request: usize) {
@@ -1360,6 +1407,7 @@ unsafe extern "C" fn serializer_gate(out: usize, value: usize, request: usize, d
     // SAFETY: forwards the original arguments.
     let result = unsafe { original(out, value, request, d) };
     let _ = std::panic::catch_unwind(|| run_send_hooks(out, request));
+    let _ = std::panic::catch_unwind(|| hold_uploads(request, Stage::Serialized, out));
     result
 }
 

@@ -3689,7 +3689,7 @@ fn send_an_anonymised_file(phoenix: &Phoenix, captures: &Path) -> Result {
     let file = format!("anonymise-{}.txt", stamp());
     let (line, _) = send_a_file(phoenix, captures, "anonymise", &file, b"anonymise file names check\n", "anonymise check")?;
     let card = card_under(phoenix, captures, "anonymise", &line)?;
-    if shows_file(&card, &file) || !squeezed(&card).contains("txt") {
+    if shows_file(&card, &file) || squeezed(&card).contains("anonymise-") || !squeezed(&card).contains("txt") {
         return Err(format!("the file under the line reads {card:?}, not a random name; see anonymise-sent.bmp"));
     }
     println!("The file was sent as {card:?}.");
@@ -3732,7 +3732,7 @@ fn card_under(phoenix: &Phoenix, captures: &Path, name: &str, line: &str) -> Res
     let card: Vec<&str> = after
         .iter()
         .map(|shown| shown.text.as_str())
-        .take_while(|text| !text.starts_with("Message @"))
+        .take_while(|text| !squeezed(text).starts_with("message@"))
         .collect();
     if card.is_empty() {
         return Err("no file is shown under the line".into());
@@ -5357,12 +5357,21 @@ fn send_a_file(phoenix: &Phoenix, captures: &Path, name: &str, file: &str, conte
         screen::press_button(dialog, "Cancel");
         return Err("the Open dialog stayed open; cancelled".into());
     }
-    let attached = screen::capture(window)?;
-    attached.save(&captures.join(format!("{name}-attached.bmp")));
-    let read = screen::read_text(&attached)?;
-    if !read.iter().any(|line| shows_file(&line.text, file)) {
-        let read: Vec<&str> = read.iter().map(|line| line.text.as_str()).collect();
-        return Err(format!("{file} is not shown in the message box, which reads {read:?}; see {name}-attached.bmp"));
+    // The small type of the name can read wrong once; it is read again.
+    for attempt in 0.. {
+        let attached = screen::capture(window)?;
+        attached.save(&captures.join(format!("{name}-attached.bmp")));
+        let read = screen::read_text(&attached)?;
+        if read.iter().any(|line| shows_file(&line.text, file)) {
+            break;
+        }
+        if attempt == 2 {
+            // Only the message box's lines, not the conversation list's.
+            let read: Vec<&str> =
+                read.iter().filter(|line| line.y > attached.height * 2 / 3).map(|line| line.text.as_str()).collect();
+            return Err(format!("{file} is not shown in the message box, which reads {read:?}; see {name}-attached.bmp"));
+        }
+        thread::sleep(Duration::from_secs(1));
     }
     send_another(window, captures, name, text)
 }

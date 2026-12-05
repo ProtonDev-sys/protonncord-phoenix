@@ -98,6 +98,10 @@ pub(crate) fn disguise(channel: u64, body: &mut [u8]) -> bool {
 /// go to the loopback server. Returns how many were held.
 pub(crate) fn hold(channel: u64, body: &mut [u8]) -> usize {
     let names = values(body, "filename");
+    // A body seen again, at a later step of the same request, is held once.
+    if held_already(body, &names) {
+        return 0;
+    }
     let Ok(request) = serde_json::from_slice::<serde_json::Value>(body) else { return 0 };
     let Some(files) = request["files"].as_array() else { return 0 };
     // The spans must be the files' own names, in order.
@@ -117,6 +121,20 @@ pub(crate) fn hold(channel: u64, body: &mut [u8]) -> usize {
         return 0;
     }
     count
+}
+
+/// Whether any name at `names` is a held reservation's random name.
+pub(crate) fn held_already(body: &[u8], names: &[(usize, usize)]) -> bool {
+    let reserved = RESERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    names.iter().any(|&(start, end)| {
+        let name = &body[start..end];
+        reserved.iter().any(|entry| entry.held && entry.disguise.as_bytes() == name)
+    })
+}
+
+/// The `[start, end)` byte ranges of a body's file names.
+pub(crate) fn file_names(body: &[u8]) -> Vec<(usize, usize)> {
+    values(body, "filename")
 }
 
 /// Gives the names at `names` random names of the same length, in place,
@@ -401,6 +419,11 @@ mod tests {
         let length = request.len();
         assert_eq!(hold(9, &mut request), 1);
         assert_eq!(request.len(), length);
+        // The same body seen at a later step is held once.
+        let once = request.clone();
+        assert!(held_already(&request, &file_names(&request)));
+        assert_eq!(hold(9, &mut request), 0);
+        assert_eq!(request, once);
         let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
         let small = request["files"][0]["filename"].as_str().unwrap().to_owned();
         assert!(small.ends_with(".png") && small != "small.png" && small.len() == "small.png".len());
