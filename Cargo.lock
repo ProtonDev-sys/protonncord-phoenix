@@ -1210,6 +1210,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-no-reply-mention-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-no-rpc-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1346,6 +1354,15 @@ dependencies = [
 
 [[package]]
 name = "protonncord-relationship-notifier-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-reply-ping-control-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",

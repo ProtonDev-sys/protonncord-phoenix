@@ -396,6 +396,18 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_search),
 }, Check {
+    folder: "no-reply-mention",
+    lines: &["[protonncord.no-reply-mention] active", "a reply"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_reply),
+}, Check {
+    folder: "reply-ping-control",
+    lines: &["[protonncord.reply-ping-control] active", "a reply to one of your messages, from you"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_reply),
+}, Check {
     // Phoenix asks every ten seconds whether there was input.
     folder: "custom-idle",
     lines: &[
@@ -1513,6 +1525,16 @@ fn send_a_search(phoenix: &Phoenix, captures: &Path) -> Result {
 fn switch_off_disable_call_idle(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("an idle DM call now stays", 1, STARTUP)?;
     switch_off(phoenix, captures, "protonncord.disable-call-idle", "an idle DM call ends again")
+}
+
+/// Replies to a line from its menu and checks the reply is sent; the
+/// plugin logs what it made of the reply.
+fn send_a_reply(phoenix: &Phoenix, captures: &Path) -> Result {
+    pick_from_a_message_menu(phoenix, captures, "reply", "reply target", "Reply")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let (line, lines) = send_another(window, captures, "reply-sent", "reply check")?;
+    stamped_line(&lines, &line)?;
+    Ok(())
 }
 
 /// Writes a command to CustomCommands' file, waits for Phoenix to list it,
