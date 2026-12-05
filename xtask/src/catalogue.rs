@@ -157,8 +157,6 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(90),
     action: Some(click_a_masked_link),
 }, Check {
-    // The test account has unread mentions, so Phoenix badges its taskbar
-    // button once it has logged in.
     folder: "no-rpc",
     lines: &[
         "[protonncord.no-rpc] active",
@@ -171,6 +169,20 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(120),
     action: Some(talk_to_the_rpc),
 }, Check {
+    // Phoenix builds its client properties when it connects; the plugin
+    // is on by then.
+    folder: "platform-spoofer",
+    lines: &[
+        "[protonncord.platform-spoofer] active",
+        "platform is on, as a plugin asked",
+        "told Discord's servers this is Discord Android",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: None,
+}, Check {
+    // The test account has unread mentions, so Phoenix badges its taskbar
+    // button once it has logged in.
     folder: "no-system-badge",
     lines: &[
         "[protonncord.no-system-badge] active",

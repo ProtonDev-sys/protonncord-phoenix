@@ -160,6 +160,10 @@ Discord no longer ends a DM call after you have been alone in it for a few minut
 
 Other programs on this computer cannot talk to Discord through its local RPC, so games and apps that show what you are doing, or control Discord, will not find it.
 
+## PlatformSpoofer
+
+Others see you on the platform you choose: `android`, `ios`, `web`, `xbox`, `playstation` or `vr`, set on its settings page. It shows from Discord's next connection.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
