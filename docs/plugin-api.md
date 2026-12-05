@@ -59,6 +59,7 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `messages: files` | Attachments | Read and send attachments, with the permission for the message they belong to. |
 | `account: identity` | Identity | Learn which account is signed in. |
 | `account: conversations` | Conversations | Learn who is in a conversation. |
+| `account: profiles` | Profiles | See the profiles you open. |
 | `api: quests` | Discord API | Make requests as the user to the quest routes. |
 | `discord: interface` | Interface | Add to Discord's interface or take parts of it away. |
 | `discord: notifications` | Notifications | Show notifications and play sounds. |
@@ -135,7 +136,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header` and `expressions`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions` and `profiles`.
 
 ## Host APIs
 
@@ -503,6 +504,25 @@ In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "n
 - Nothing happens, with a warning in the log, before Phoenix has shown a conversation.
 
 `react` was appended to the v1 table in ABI 1.9 (method 411); a plugin checks `struct_size` before calling it, which the Rust wrapper does. In Rust: `host.expressions()?.react(channel, message, "💀")?` and `.unreact(...)`.
+
+### `protoncord.profiles` v1 (`profiles`, since 1.9)
+
+The profiles Phoenix receives, and how they are shown. Phoenix asks Discord for a profile (`GET /users/{id}/profile`) when one is opened; the host gives it to the hooks before Phoenix reads it, so the popout, the full profile and the DM side panel all show what they change. Nothing is sent or saved on Discord.
+
+`set_hook(hook, user)` sets, or with `NULL` removes, the plugin's hook. It is called with each profile Phoenix receives: the account, whose profile it is, the server it was asked for (0 outside one) and the profile as JSON, as Discord sent it with what earlier hooks changed (`user`, `user_profile` with `bio`, `accent_color` and `theme_colors`, `connected_accounts`, `badges`, `guild_member_profile`, `premium_type` and the rest). The account's own profile is never given to hooks, so Phoenix's profile editor starts from what the account has.
+
+It returns `PC_PROFILE_PASS`, or `PC_PROFILE_CHANGE` having written a JSON object, at most `PC_MAX_PROFILE_OUTPUT` (64 KiB), with any of:
+
+- `lines`: small text added under the bio (at most 8, each one line of at most 300 characters, Discord markdown);
+- `theme`: `[primary, accent]` as `0xRRGGBB` numbers for the profile's theme colours, or `null` for none.
+
+Keys the host does not know are ignored. Phoenix themes every Nitro profile, from its colours or, without them, from its avatar, and no other. So a profile given colours is shown as a Nitro one, and a profile shown with `"theme": null` as one without Nitro; its badges stay. A server profile's own colours are left; `null` takes them away too. Hooks from several plugins run in the order they were set. Phoenix waits for them while it reads the profile, so a hook must be quick; one that takes more than three seconds is ended. A change shows on profiles Phoenix receives after the hook is set. Needs `account: profiles` and `discord: interface`.
+
+`get(user, sink)` writes the last profile Phoenix received for a user since it started, as Discord sent it, or returns `PC_NOT_FOUND`. Needs `account: profiles`.
+
+`protoncord.features` reports the site `profiles.received`.
+
+In Rust: `host.profiles()?.set(|profile| ...)` with `Received { account, user, guild, json }`, returning `Option<String>`; `.clear()` and `.get(user)`.
 
 ## Options in Rust
 

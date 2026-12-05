@@ -280,6 +280,19 @@ Checked offline against `windows-x64` 0.1.0.2498 and the installed 0.1.0.2208. W
   - The host runs the action on Phoenix's UI thread from a message posted to the main window (native/host/src/ui_thread.rs), after checking the kept context still finds the pane.
 - The GIF picker searches Klipy and has a Favourites tile; `SEARCH_FAVORITE_GIFS` ("Search Favorites") is in the binary. `SUPER_REACTION_TOGGLE_ENABLED` and `quick_reactions` are too, not yet traced.
 
+## Profiles (implemented: native/host/src/profiles.rs)
+
+Checked offline against `windows-x64` 0.1.0.2498 and the installed 0.1.0.2208, and live on 2208.
+
+- Phoenix reads a profile from `GET /users/{id}/profile` (route builder in `crates/http`, called from `crates/client/src\ops\users.rs`). Its HTTP client's `json::<UserProfile>` hands the body to `fn(out, text, length) -> out`: a UTF-8 check, then serde_json's `deserialize_struct`, then (2208 only) an error conversion. A result tag of 2 is an error. 2208 `0x788a486` (0x6f bytes, three calls), 2498 `0xbc6252b` (0x61 bytes, two calls).
+- It is found from serde's run of the struct's name and fields, `"UserProfile" "user" "user_profile" "badges" ...`: one small function loads it (2208 `0xb94e49b`, 2498 `0xc93d5f5`), its one caller is the deserializer (2208 `0xfdc90e9`, 2498 `0xda07d49`), and the deserializer's one caller is the function hooked. Its second call is the deserializer and it writes neither `rdx` nor `r8` before its first.
+- Every view of the profile reads what that function read: the popout (`ui\view_tree\user_popout.rs`), the full profile (`nav\profile\about.rs`, which draws Bio, Member Since, Friends Since, Connections and Note) and the DM side panel. Phoenix also keeps profiles in its own cache (`Saved { key, value, fetched_at_ms }`, written through the same struct's serializer), so a changed profile may be kept as changed until Phoenix asks again.
+- The body has `user`, `user_profile` (`bio`, `accent_color`, `pronouns`, `profile_effect`, `collectibles`, and `theme_colors` when set), `connected_accounts`, `badges`, `guild_badges`, `mutual_guilds`, `mutual_friends_count`, `premium_type`, `premium_since`, `premium_guild_since`, `profile_themes_experiment_bucket` and `widgets`; `guild_member_profile` when asked for a server.
+- Theme colours are drawn only when the profile's `premium_type` is 2. With 2 and no `theme_colors`, Phoenix themes the profile from its avatar (bucket 4) or in grey (bucket 0). With any other `premium_type` the card is the plain one, with its profile effect.
+- Markdown in the bio is drawn, so `-# text` lines show as small text under it.
+- `PROTONCORD_PROBE_PROFILE` merges a JSON object into every profile but the account's before the hooks see it. The NoProfileThemes and FakeProfileThemes checks use it to give the test profile theme colours, or colours hidden in its bio.
+- Already in Phoenix's profile, so their plugins are not needed: Friends Since and Connections in the full profile, and the voice card (`nav\profile\voice_card.rs`, `profile-voice-card`, with a join button) for a user in a voice channel.
+
 ## Still to find
 
 - Where the message-create body ends up in the request description the executor sends (offset and type, e.g. `Bytes` or a multipart form). The transport gate works without it by finding the body by content near the builder's output, so this would only remove that search.

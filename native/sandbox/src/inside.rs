@@ -1000,6 +1000,25 @@ unsafe extern "C" fn expressions_react(_: *mut c_void, channel: u64, message: u6
     })
 }
 
+unsafe extern "C" fn profiles_set_hook(_: *mut c_void, hook: Option<ProfileHookFn>, user: *mut c_void) -> Status {
+    register(host::PROFILES_SET_HOOK, hook.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn profiles_get(_: *mut c_void, user: PcId, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::PROFILES_GET, |request| {
+                request.u64(user);
+            }),
+            sink,
+        )
+    }
+}
+
 unsafe extern "C" fn send_set_hook(_: *mut c_void, hook: Option<SendHookFn>, user: *mut c_void) -> Status {
     register(host::SEND_SET_HOOK, hook.map(|call| call as usize), user)
 }
@@ -1649,6 +1668,7 @@ struct Tables {
     events: EventsApiV1,
     commands: CommandsApiV1,
     header: HeaderApiV1,
+    profiles: ProfilesApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1681,6 +1701,7 @@ impl Tables {
             protocol::EVENTS => (&raw const self.events).cast(),
             protocol::COMMANDS => (&raw const self.commands).cast(),
             protocol::HEADER => (&raw const self.header).cast(),
+            protocol::PROFILES => (&raw const self.profiles).cast(),
             _ => null(),
         }
     }
@@ -1905,6 +1926,13 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_decorator: header_set_decorator,
         refresh: header_refresh,
+    },
+    profiles: ProfilesApiV1 {
+        struct_size: size_of::<ProfilesApiV1>() as u32,
+        version: PROFILES_INTERFACE_VERSION,
+        context: null_mut(),
+        set_hook: profiles_set_hook,
+        get: profiles_get,
     },
 };
 
@@ -2204,7 +2232,8 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
             let mut written = Written::default();
             let sink = written.text_sink();
             // SAFETY: as for a task; the text and sink live for the call.
-            // `EditFn`, `ProjectFn` and `RenderFn` are one signature.
+            // `EditFn`, `ProjectFn`, `RenderFn` and `ProfileHookFn` are one
+            // signature.
             let done = unsafe {
                 transmute::<usize, EditFn>(rewrite as usize)(
                     user as *mut c_void,
