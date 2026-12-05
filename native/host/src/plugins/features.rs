@@ -36,6 +36,7 @@ use protoncord_phoenix_api::{
     PROFILES_INTERFACE_NAME, PROFILES_INTERFACE_VERSION,
     NAVIGATION_INTERFACE_NAME, NAVIGATION_INTERFACE_VERSION,
     PRESENCE_INTERFACE_NAME, PRESENCE_INTERFACE_VERSION,
+    SOUND_INTERFACE_NAME, SOUND_INTERFACE_VERSION,
     ACTIONS_INTERFACE_NAME, ACTIONS_INTERFACE_VERSION,
     AUDIO_INTERFACE_NAME, AUDIO_INTERFACE_VERSION,
 };
@@ -70,6 +71,7 @@ pub(crate) enum LiveInterface {
     Profiles,
     Navigation,
     Presence,
+    Sound,
     Chat,
     Actions,
     Audio,
@@ -285,6 +287,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: Some((LiveInterface::Presence, PRESENCE_INTERFACE_VERSION)),
     },
     InterfaceSpec {
+        name: SOUND_INTERFACE_NAME,
+        capability: "sound",
+        live: Some((LiveInterface::Sound, SOUND_INTERFACE_VERSION)),
+    },
+    InterfaceSpec {
         name: "protoncord.capture",
         capability: "capture",
         live: None,
@@ -378,6 +385,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Navigation => crate::tweaks::status(crate::navigation::TWEAK.title),
         LiveInterface::Presence => crate::presence::available(),
         LiveInterface::Audio => crate::tweaks::status(crate::sounds::TWEAK.title),
+        LiveInterface::Sound => crate::sound::available(),
     }
 }
 

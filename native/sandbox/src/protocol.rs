@@ -181,10 +181,15 @@ pub mod host {
 
     pub const AUDIO_SET_SOUND: u16 = 710;
     pub const AUDIO_CHOOSE_FILE: u16 = 711;
+
+    pub const SOUND_PLAY: u16 = 830;
+    pub const SOUND_STOP: u16 = 831;
+    pub const SOUND_ADD_KEY_SOUND: u16 = 832;
+    pub const SOUND_CLEAR_KEY_SOUNDS: u16 = 833;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 34] = [
+pub const INTERFACES: [&str; 38] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -222,6 +227,11 @@ pub const INTERFACES: [&str; 34] = [
     "protoncord.reserved-31",
     "protoncord.reserved-32",
     protoncord_phoenix_api::AUDIO_INTERFACE_NAME,
+    // 34 to 36 are other interfaces' places in ABI 1.9.
+    "protoncord.reserved-34",
+    "protoncord.reserved-35",
+    "protoncord.reserved-36",
+    protoncord_phoenix_api::SOUND_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -254,3 +264,4 @@ pub const PROFILES: usize = 27;
 pub const NAVIGATION: usize = 28;
 pub const PRESENCE: usize = 30;
 pub const AUDIO: usize = 33;
+pub const SOUND: usize = 37;

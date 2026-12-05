@@ -68,6 +68,7 @@ use protoncord_phoenix_api::{
     PROFILES_INTERFACE_VERSION, ProfilesApiV1,
     NAVIGATION_INTERFACE_VERSION, NavigationApiV1,
     PRESENCE_INTERFACE_VERSION, PresenceApiV1,
+    SOUND_INTERFACE_VERSION, SoundApiV1,
     ACTIONS_INTERFACE_VERSION, ActionsApiV1,
     AUDIO_INTERFACE_VERSION, AudioApiV1,
 };
@@ -384,6 +385,7 @@ struct PluginContext {
     profiles: ProfilesApiV1,
     navigation: NavigationApiV1,
     presence: PresenceApiV1,
+    sound: SoundApiV1,
     chat: ChatApiV1,
     actions: ActionsApiV1,
     audio: AudioApiV1,
@@ -688,6 +690,15 @@ impl PluginContext {
                 refresh: extensions::refresh_presence,
                 get: extensions::get_presence,
             },
+            sound: SoundApiV1 {
+                struct_size: size_of::<SoundApiV1>() as u32,
+                version: SOUND_INTERFACE_VERSION,
+                context: null_mut(),
+                play: extensions::play_sound,
+                stop: extensions::stop_sounds,
+                add_key_sound: extensions::add_key_sound,
+                clear_key_sounds: extensions::clear_key_sounds,
+            },
             actions: ActionsApiV1 {
                 struct_size: size_of::<ActionsApiV1>() as u32,
                 version: ACTIONS_INTERFACE_VERSION,
@@ -746,6 +757,7 @@ impl PluginContext {
             (&raw mut (*raw).profiles.context).write(pointer);
             (&raw mut (*raw).navigation.context).write(pointer);
             (&raw mut (*raw).presence.context).write(pointer);
+            (&raw mut (*raw).sound.context).write(pointer);
             (&raw mut (*raw).chat.context).write(pointer);
             (&raw mut (*raw).actions.context).write(pointer);
             (&raw mut (*raw).audio.context).write(pointer);
@@ -3190,6 +3202,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Profiles => (&raw const context.profiles).cast(),
                     LiveInterface::Navigation => (&raw const context.navigation).cast(),
                     LiveInterface::Presence => (&raw const context.presence).cast(),
+                    LiveInterface::Sound => (&raw const context.sound).cast(),
                     LiveInterface::Actions => {
                         // Members are kept from the first plugin that may ask.
                         crate::member_lists::watch();

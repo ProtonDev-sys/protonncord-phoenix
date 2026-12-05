@@ -857,6 +857,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-animalese-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-at-someone-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1282,6 +1291,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-keyboard-sounds-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-keyword-notify-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1354,6 +1372,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-moyai-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]

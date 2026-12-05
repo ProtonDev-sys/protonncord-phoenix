@@ -422,6 +422,14 @@ Static finds on 2208 for the voice plugins of the catalogue, which wait for a wa
 - The sidebar's voice users are drawn by a closure (`0x37d7ff0`, vtable `0x16384b38`) over 0x80-byte entries with the user at `+0x48`. Each row's trigger is `voice-user-trigger-{}-{}` (`call-roster-user-trigger-` in a call), at `0x398970d`. The closure is registered with many others in one table (`0x80dfe88`). The function that builds its entries is not found.
 - So hiding blocked users in voice is not done. The likeliest way is the `VOICE_STATE_UPDATE` dispatch the host already hooks (see Gateway events): a blocked user's `channel_id` blanked to `null` in place reads to Phoenix as leaving. That leaves the voice states in `READY` and `GUILD_CREATE`, and giving the hidden ones back when the plugin is switched off, which needs the host to apply a dispatch of its own.
 
+## Sound (implemented: native/host/src/sound.rs)
+
+Nothing of Phoenix's is changed for `protoncord.sound`; it plays through Windows from Phoenix's process.
+
+- Each clip gets its own `waveOut` stream (the wave mapper, 16-bit PCM at the clip's rate) on a thread of its own, so clips play over each other, as the originals' audio elements do, and show under Discord in the volume mixer. The host scales the samples for the volume itself: `waveOutSetVolume` would change every stream of the process. It waits for a clip by asking `waveOutUnprepareHeader` until it no longer answers `WAVERR_STILLPLAYING`.
+- MP3 is decoded with the Audio Compression Manager's MPEG Layer-3 codec (`acmStreamOpen` from an `MPEGLAYER3WAVEFORMAT` to PCM, in 16 KiB chunks, block-aligned until the last). The host first skips an ID3v2 tag and takes as the first frame a layer III header whose next frame follows where its length says, so the codec only ever sees frames; an ID3v1 tag at the end is cut off.
+- Key sounds cannot come from a procedure in front of the window: GPUI's loop hands `WM_KEYDOWN` to its key handler before dispatching it (see Client tweaks). So the host sets a `WH_GETMESSAGE` hook on Phoenix's UI thread, from a job on that thread once the window exists. It sees each message the loop takes (`PM_REMOVE`), plays on `WM_KEYDOWN` without the repeat bit, and passes every message on unchanged. Typed text arrives as `WM_CHAR`, which plays nothing, so a test presses Backspace and End.
+
 ## Still to find
 
 - Where the message-create body ends up in the request description the executor sends (offset and type, e.g. `Bytes` or a multipart form). The transport gate works without it by finding the body by content near the builder's output, so this would only remove that search.

@@ -35,6 +35,7 @@ pub(super) fn revoke(owner: u64) {
     crate::navigation::revoke(owner);
     crate::presence::revoke(owner);
     crate::sounds::revoke(owner);
+    crate::sound::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -1234,6 +1235,71 @@ pub(super) unsafe extern "C" fn get_presence(context: *mut c_void, sink: *const 
         let Some(found) = crate::presence::last_sent() else { return NOT_FOUND };
         // SAFETY: the plugin lends a live sink for this call.
         unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn play_sound(
+    context: *mut c_void,
+    clip: protoncord_phoenix_api::PcBytes,
+    volume: u32,
+    flags: u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "sound", &["discord:notifications"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the clip for this call.
+        let Ok(clip) = (unsafe { clip.as_slice() }) else { return INVALID_ARGUMENT };
+        if flags & !protoncord_phoenix_api::SOUND_KNOWN_FLAGS != 0 {
+            return INVALID_ARGUMENT;
+        }
+        crate::sound::play(context.generation.id(), clip, volume, flags)
+    })
+}
+
+pub(super) unsafe extern "C" fn stop_sounds(context: *mut c_void) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "sound", &["discord:notifications"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::sound::stop(context.generation.id());
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn add_key_sound(
+    context: *mut c_void,
+    kind: u32,
+    clip: protoncord_phoenix_api::PcBytes,
+    volume: u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "sound", &["discord:notifications"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the clip for this call.
+        let Ok(clip) = (unsafe { clip.as_slice() }) else { return INVALID_ARGUMENT };
+        let owner = context.generation.id();
+        let status = crate::sound::add_key_sound(owner, kind, clip, volume);
+        if !context.generation.is_active() {
+            crate::sound::revoke(owner);
+            return INVALID_STATE;
+        }
+        status
+    })
+}
+
+pub(super) unsafe extern "C" fn clear_key_sounds(context: *mut c_void) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "sound", &["discord:notifications"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::sound::clear_key_sounds(context.generation.id());
         OK
     })
 }

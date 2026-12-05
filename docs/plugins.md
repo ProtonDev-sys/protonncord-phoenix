@@ -510,6 +510,18 @@ A message longer than Discord allows is sent compressed, so it fits, and message
 
 The button beside the message box asks for a hidden message and the message everyone sees (two words or more), and puts the second into the message box with the first hidden inside it, encrypted with your first password. Send it as usual. Messages with something hidden in them are shown with it opened underneath when one of your **Passwords** opens it, and with a lock line when none does; **Open Hidden Message** in a message's menu tries another password. It is the same scheme as Vencord's InvisibleChat (StegCloak, zero-width characters, AES-256-CTR with a key from the password), so each reads the other's messages; its default passwords are the same too.
 
+## Moyai
+
+Plays the 🗿 boom for each 🗿 in a message sent to the conversation you have open, and for each custom emoji named like moyai or moai, at most ten booms 300 ms apart. Your own messages count. **Volume** is from 0 to 100; **HD** plays the boom from a WAV file instead of the MP3; with **While Phoenix is behind** off, it booms only while Phoenix is the window in front. Bots and blocked users are left out unless you switch those off. The boom is Equicord's, fetched from its Equibored repository on GitHub. The original also booms for 🗿 reactions and voice channel effects; plugins are not told of either yet.
+
+## Animalese
+
+Reads each short message sent to the conversation you have open out loud in an Animal Crossing voice: a sound a letter, "sh" and "th" as one, a letter repeated once, a pause for commas and question marks, and a rise at the end of a question. Messages with links, messages longer than **Longest message** (50 characters) and bots' are left out, and your own too if you switch **Your own messages** off. **Voice** is high, med, low or lowest; **Speed** and **Pitch** go from 0.5 to 1.5 and from 0.75 to 1.5. The letter sounds are Equicord's, fetched from its Equibored repository on GitHub.
+
+## KeyboardSounds
+
+Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu! sounds** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

@@ -386,10 +386,10 @@ Needs: `protoncord.presence`, `net`, and the companion-process bridges in `captu
 
 | Plugin | What it does | Status |
 |---|---|---|
-| MusicControls | Control Spotify and other players, with lyrics | planned: no interface gives plugins the system's media session, what a player is playing or control of it |
+| MusicControls | Control Spotify and other players, with lyrics | planned: no interface gives plugins the system's media session, what a player is playing or control of it, and plugins have nowhere to draw a player |
 | CustomRPC | Add a fully customisable Rich Presence (Game status) to your Discord profile | done |
 | RpcEditor | Change the type and text of any activity your profile shows | done |
-| RichPresence hub | Folds in AppleMusic, LastFM and MusicRichPresence | planned: AppleMusic and MusicRichPresence need the system's media session, which no interface gives; LastFM needs a Last.fm API key, which a check does not have |
+| RichPresence hub | Activities from AudioBookShelf, osu!, stats.fm, Jellyfin, Plex, Navidrome and Gensokyo Radio; folds in AppleMusic, LastFM and MusicRichPresence | planned: Jellyfin, Plex, Navidrome and AudioBookShelf are servers of your own, which `net` cannot be approved for ahead; osu!'s tosu is a local WebSocket; AppleMusic and MusicRichPresence need the system's media session; LastFM needs an API key; stats.fm and Gensokyo Radio alone would leave most of the hub out |
 | SteamStatusSync | Match your Steam status to your Discord status | planned: it tells Steam through `steam://` links on each status change, and a plugin may open only web links, just after a click |
 | RpcStats | An activity counting the messages you sent today, or since it started | done |
 | SpotifyActivityToggle | A button beside the message box turns showing your Spotify activity on and off | done |
@@ -426,17 +426,17 @@ Small, but people install them:
 
 | Plugin | What it does | Status |
 |---|---|---|
-| Moyai | 🗿 sound when someone sends 🗿 | planned: a plugin can play only a sound from Windows' Media folder, with a notification, so not the boom |
-| Soggy | A soggy cat that plays a song when clicked | planned: plugins have no surface to draw on, and cannot play a song |
-| Animalese | Read messages out in Animal Crossing voices | planned: a plugin cannot play sound of its own |
-| KeyboardSounds | Typewriter sounds as you type | planned: a plugin cannot play sound of its own, and is not told of keys typed |
+| Moyai | A 🗿 boom for each 🗿 sent in the conversation you have open | done |
+| Soggy | A soggy cat that plays a song when clicked | planned: plugins have no surface to draw the cat on, and its song is longer than the 30 seconds a plugin's clip may be |
+| Animalese | Short messages in the conversation you have open read out in Animal Crossing voices | done |
+| KeyboardSounds | Opera GX or osu! sounds as you type | done |
 | WigglyText | Wiggly text with ~~ marks | planned: a renderer changes a message's text but cannot animate it |
 | PartyMode | Everything spins and shakes | planned: plugins have no surface to draw on and cannot move Phoenix's |
 | CursorBuddy | A pet that follows your cursor | planned: plugins have no surface to draw on |
 | Ingtoninator | Adds -ington to a random word of each message you send | done |
-| Jumpscare | A rare jumpscare when you open a channel | planned: plugins have no surface to draw on, and cannot play sound of their own |
+| Jumpscare | A rare jumpscare when you open a channel | planned: plugins can play its sound now, but have no surface to draw the scare on |
 | Equissant | Click the Equicord logo enough and something happens | left out: Phoenix has no Equicord logo to click |
-| SecretRingTone | Always play Discord's secret ringtone | planned: where Phoenix picks its ringtone is not found yet |
+| SecretRingTone | Always play Discord's secret ringtone | planned: Phoenix has it built in (`call_ringing_beat`) and `protoncord.audio` can replace `call_ringing`, but only with a plugin's own file; it needs `set_sound` to take another of Phoenix's sounds by name, and only an incoming call would show it works |
 | HopOn | Replies "hop on" when someone mentions a game | planned: kept for later, as the user asked |
 | Petpet | Adds a /petpet slash command to create headpet gifs from any image | left out: a command can only send text, and this needs to fetch an image, draw a GIF and upload it |
 | TalkInReverse | Reverses the message content before sending it | done |
