@@ -797,6 +797,14 @@ impl Inner {
                     }
                 }));
             }
+            host::MESSAGING_SET_FORWARDER => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_forwarder)(table.context, set.then_some(remote_forward as ForwardFn), user)
+                }));
+            }
             host::MESSAGING_SET_EDITOR => {
                 let (open, seal, user) = (call.u64()?, call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
@@ -2202,23 +2210,63 @@ unsafe extern "C" fn remote_seal_files(
             }) else {
                 return 0;
             };
-            let mut reply = Reader::new(&reply);
-            let (Ok(done), Ok(named), Ok(sealed)) = (reply.u8(), parts(&mut reply), parts(&mut reply)) else {
+            sealed_reply(&reply, names, blobs)
+        }
+    })
+}
+
+/// Writes the plugin's answer to a sealing call, the envelope and names
+/// then the encrypted files, to the host's sinks. 1 if the plugin sealed.
+///
+/// # Safety
+/// Both sinks are the host's, lent for the call being answered.
+unsafe fn sealed_reply(reply: &[u8], names: *const TextSinkV1, blobs: *const BytesSinkV1) -> u8 {
+    let mut reply = Reader::new(reply);
+    let (Ok(done), Ok(named), Ok(sealed)) = (reply.u8(), parts(&mut reply), parts(&mut reply)) else {
+        return 0;
+    };
+    let Ok(named) = named.into_iter().map(std::str::from_utf8).collect::<Result<Vec<_>, _>>() else {
+        return 0;
+    };
+    if done == 0 {
+        return 0;
+    }
+    // SAFETY: the caller's.
+    unsafe {
+        for name in named {
+            ((*names).write)((*names).context, PcStr::from_borrowed(name));
+        }
+        for blob in sealed {
+            ((*blobs).write)((*blobs).context, PcBytes::from_borrowed(blob));
+        }
+    }
+    1
+}
+
+unsafe extern "C" fn remote_forward(
+    user: *mut c_void,
+    account: u64,
+    destination: u64,
+    source: PcStr,
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: the host passes back what was registered, and lends the
+        // message and both sinks for this call.
+        unsafe {
+            let (Some(remote), Ok(source)) = (remote(user), source.as_str()) else {
                 return 0;
             };
-            let Ok(named) = named.into_iter().map(std::str::from_utf8).collect::<Result<Vec<_>, _>>() else {
+            if names.is_null() || blobs.is_null() {
+                return 0;
+            }
+            let Some(reply) = remote.ask(plugin::FORWARD, |request| {
+                request.u64(remote.functions[0]).u64(remote.user).u64(account).u64(destination).str(source);
+            }) else {
                 return 0;
             };
-            if done == 0 {
-                return 0;
-            }
-            for name in named {
-                ((*names).write)((*names).context, PcStr::from_borrowed(name));
-            }
-            for blob in sealed {
-                ((*blobs).write)((*blobs).context, PcBytes::from_borrowed(blob));
-            }
-            1
+            sealed_reply(&reply, names, blobs)
         }
     })
 }

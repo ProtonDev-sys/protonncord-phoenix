@@ -3,6 +3,7 @@
 //! Discord, and authenticate both even though neither appears on the wire.
 
 pub mod attachment;
+pub mod forward;
 
 use aes_gcm::{
     Aes256Gcm, KeyInit,

@@ -10,11 +10,17 @@
 //! - The **edit gate**, in the serializer of every request's JSON body, sees
 //!   an edit of a message before its body is written. In a protected
 //!   conversation it asks the encrypting plugin for a new envelope for that
-//!   message, or empties the text, so the transport gate refuses the edit.
+//!   message, or empties the text, so the edit is refused.
+//! - The **serialized-body gate**, in the same serializer once the body is
+//!   written, sees the route and the body's bytes where Phoenix always puts
+//!   them. A request that would carry anything but ciphertext into a
+//!   protected conversation has its body blanked; one whose body cannot be
+//!   found is sent nowhere. A draft's upload reservation gets a random name
+//!   here, and a forward becomes an encrypted copy.
 //! - The **transport gate**, in the request builder every Discord API call
-//!   passes through, sees the route and the final body bytes. A request that
-//!   would carry anything but ciphertext into a protected conversation has
-//!   its body blanked before it can leave.
+//!   passes through, checks again what it can find of a body the serializer
+//!   did not pass: it searches the built request for the body, so it is the
+//!   second line and not the first.
 //! - The **response gate**, in the REST executor that runs the serializer
 //!   and the builder, tells them which request is being built: the route is
 //!   kept in the executor's future. It also sees Discord's answers, and
@@ -34,7 +40,7 @@ use protoncord_hook::{Image, memory};
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
-    collections::VecDeque,
+    collections::{BTreeSet, HashSet, VecDeque},
     sync::{Mutex, OnceLock, PoisonError, RwLock, atomic::{AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
@@ -93,6 +99,8 @@ const FUTURE_WINDOW: usize = 0x400;
 /// A `serde_json::Value` holding a string: its first word, then the
 /// `String`. An object's first words are its entries' `Vec`.
 const VALUE_STRING: usize = 0x8000_0000_0000_0003;
+/// The first word of a JSON null.
+const VALUE_NULL: usize = 0x8000_0000_0000_0000;
 /// An entry of a JSON object: the key `String`, then the value.
 const ENTRY: usize = 0x68;
 const ENTRY_VALUE: usize = 0x18;
@@ -103,6 +111,8 @@ const MAX_FIELDS: usize = 64;
 /// are not relied on: the body is recognised by its content.
 const BODY_DEPTH: u32 = 3;
 const BODY_WINDOW: usize = 0x100;
+/// How many blocks a search for a body reads.
+const BODY_BLOCKS: usize = 4096;
 
 /// Largest attachment the messaging download API will return.
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = crate::net::MAX_DOWNLOAD;
@@ -116,6 +126,9 @@ pub(crate) struct Observers {
     pub(crate) body: fn(usize),
     pub(crate) before_request: fn(usize),
     pub(crate) after_request: fn(usize, usize),
+    /// With the serializer's output, the value it wrote and the request,
+    /// once a body is written.
+    pub(crate) serialized: fn(usize, usize, usize),
 }
 
 pub(crate) static OBSERVERS: OnceLock<Observers> = OnceLock::new();
@@ -475,6 +488,37 @@ pub(crate) type SealFiles = Box<dyn Fn(u64, u64, &str, &[File]) -> Option<Sealed
 
 static SEALER: RwLock<Option<(u64, SealFiles)>> = RwLock::new(None);
 
+/// Makes the sealed copy sent in place of a message forwarded into a
+/// protected conversation: account, that conversation, the forwarded
+/// message as Discord's JSON object.
+pub(crate) type Forward = Box<dyn Fn(u64, u64, &str) -> Option<Sealed> + Send + Sync>;
+
+static FORWARDER: RwLock<Option<(u64, Forward)>> = RwLock::new(None);
+
+/// Installs the plugin hook for forwards into protected conversations;
+/// only the plugin that encrypts messages may hold it.
+pub(crate) fn set_forwarder(generation: u64, forward: Forward) -> Result<(), String> {
+    if PREPARER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_none_or(|preparer| preparer.generation != generation)
+    {
+        return Err("only the plugin that encrypts messages can forward into protected conversations".into());
+    }
+    *FORWARDER.write().unwrap_or_else(PoisonError::into_inner) = Some((generation, forward));
+    Ok(())
+}
+
+/// Removes the hook for forwards, if `generation` installed it. Forwards
+/// into protected conversations are then refused.
+pub(crate) fn clear_forwarder(generation: u64) {
+    let mut forwarder = FORWARDER.write().unwrap_or_else(PoisonError::into_inner);
+    if forwarder.as_ref().is_some_and(|(owner, _)| *owner == generation) {
+        *forwarder = None;
+    }
+}
+
 /// One of the encrypting plugin's hooks for edits of the account's own
 /// encrypted messages: account, channel, message, text. Returns whether it
 /// wrote its answer.
@@ -575,6 +619,7 @@ pub(crate) fn revoke_generation(generation: u64) {
         *editor = None;
     }
     drop(editor);
+    clear_forwarder(generation);
     crate::reveal::revoke_generation(generation);
     crate::projection::revoke_generation(generation);
 }
@@ -1203,7 +1248,7 @@ fn body_verdict(route: &Route, body: &[u8]) -> Result<(), &'static str> {
 }
 
 /// A JSON body's top-level field names, for diagnosing refusals; no values.
-fn field_names(body: &[u8]) -> String {
+pub(crate) fn field_names(body: &[u8]) -> String {
     match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(serde_json::Value::Object(fields)) => fields.keys().cloned().collect::<Vec<_>>().join(","),
         _ => "not a JSON object".into(),
@@ -1248,14 +1293,7 @@ fn guard_unrouted(out: usize) {
         return;
     }
     let Some((pointer, length)) = find_json_body(out) else { return };
-    let plain = memory::read(pointer, length).is_none_or(|bytes| {
-        match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(body) => body
-                .get("content")
-                .is_some_and(|content| content.as_str().is_none_or(|text| !text.is_empty() && !looks_encrypted(text))),
-            Err(_) => true,
-        }
-    });
+    let plain = memory::read(pointer, length).is_none_or(|bytes| unrouted_plain(&bytes));
     if plain {
         // SAFETY: as in `guard_request`.
         unsafe { std::ptr::write_bytes(pointer as *mut u8, b' ', length) };
@@ -1264,6 +1302,22 @@ fn guard_unrouted(out: usize) {
             "ERROR",
             &format!("blanked a {length}-byte message request whose route could not be read"),
         );
+    }
+}
+
+/// Whether a body whose route is unknown could put anything but ciphertext
+/// in a conversation: text that is not an envelope, or files or a forward
+/// without one.
+fn unrouted_plain(body: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else { return true };
+    let filled = |key: &str| body.get(key).is_some_and(|list| list.as_array().is_none_or(|list| !list.is_empty()));
+    let forward = body.get("message_reference").is_some_and(|reference| {
+        reference.get("type").is_some_and(|kind| kind.as_u64() != Some(0))
+    });
+    match body.get("content").map(serde_json::Value::as_str) {
+        Some(Some(text)) if looks_encrypted(text) => false,
+        Some(Some("")) | None => filled("attachments") || filled("files") || forward,
+        Some(_) => true,
     }
 }
 
@@ -1368,6 +1422,9 @@ fn guard_request(out: usize, request: usize) {
     let Some(bytes) = memory::read(pointer, length) else {
         return log("send", "ERROR", "cannot read a request body to a protected conversation");
     };
+    if was_checked(&bytes) {
+        return;
+    }
     if let Route::Upload(channel) = route
         && EXECUTOR.get().is_some()
     {
@@ -1406,9 +1463,264 @@ unsafe extern "C" fn serializer_gate(out: usize, value: usize, request: usize, d
     let original = SERIALIZER.get().expect("installed before use");
     // SAFETY: forwards the original arguments.
     let result = unsafe { original(out, value, request, d) };
+    if let Some(observers) = OBSERVERS.get() {
+        let _ = std::panic::catch_unwind(|| (observers.serialized)(out, value, request));
+    }
+    if std::panic::catch_unwind(|| guard_serialized(out, value, request)).is_err() {
+        let _ = std::panic::catch_unwind(|| stop(request, "its check failed"));
+    }
     let _ = std::panic::catch_unwind(|| run_send_hooks(out, request));
     let _ = std::panic::catch_unwind(|| hold_uploads(request, Stage::Serialized, out));
     result
+}
+
+// ---------------------------------------------------------------------------
+// The serialized-body gate.
+
+/// Bodies the serialized-body gate passed, by digest. The transport gate
+/// leaves them alone: a second check would find the body's authorization
+/// spent and refuse it.
+static CHECKED: Mutex<VecDeque<([u8; 32], Instant)>> = Mutex::new(VecDeque::new());
+
+fn mark_checked(body: &[u8]) {
+    let mut checked = CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    checked.retain(|(_, expires)| *expires > now);
+    if checked.len() >= 256 {
+        checked.pop_front();
+    }
+    checked.push_back((Sha256::digest(body).into(), now + Duration::from_secs(120)));
+}
+
+/// Whether the serialized-body gate passed exactly these bytes; once.
+fn was_checked(body: &[u8]) -> bool {
+    let mut checked = CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    checked.retain(|(_, expires)| *expires > now);
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    let found = checked.iter().position(|(passed, _)| *passed == digest);
+    found.is_some_and(|index| checked.remove(index).is_some())
+}
+
+/// Whether the serializer was given a body to write: requests without one
+/// (history, a delete) have no value, or a null.
+fn has_body(value: usize) -> bool {
+    value != 0 && memory::read_usize(value) != Some(VALUE_NULL)
+}
+
+/// Sends a request into a protected conversation nowhere: its body could
+/// not be checked or blanked, so it cannot be let go as it is.
+fn stop(request: usize, why: &str) {
+    let paths: BTreeSet<String> = request_paths(request).into_iter().filter(|path| route(path).is_some()).collect();
+    let mut stopped = !paths.is_empty();
+    for path in &paths {
+        stopped &= crate::requests::stop_route(request, path, &[path.as_str()]).is_ok();
+    }
+    let what = if stopped { "stopped" } else { "CANNOT STOP" };
+    log("send", "ERROR", &format!("{what} a request to a protected conversation: {why}"));
+}
+
+/// Overwrites a body that may not leave with spaces, which Discord refuses.
+fn blank(request: usize, pointer: usize, length: usize) {
+    if crate::requests::write_heap(pointer, &vec![b' '; length]).is_err() {
+        stop(request, "its body cannot be blanked");
+    }
+}
+
+/// A request's body once Phoenix has serialized it, before the request is
+/// built. What it would carry into a protected conversation is settled
+/// here, where the body is always found: a draft's upload reservation goes
+/// out under a random name, a forward as an encrypted copy, and anything
+/// else that is not what the gates sealed is blanked.
+fn guard_serialized(out: usize, value: usize, request: usize) {
+    let route = match protected_route(request) {
+        Ok(Some(route)) => route,
+        Ok(None) => return,
+        Err(Unrouted) => return guard_unrouted_serialized(out, request),
+    };
+    let Some((at, pointer, length)) = serialized_body(out) else {
+        if has_body(value) {
+            stop(request, "its body cannot be found");
+        }
+        return;
+    };
+    let Some(bytes) = memory::read(pointer, length) else {
+        return stop(request, "its body cannot be read");
+    };
+    if let Route::Upload(channel) = route
+        && EXECUTOR.get().is_some()
+    {
+        let mut disguised = bytes.clone();
+        if crate::drafts::disguise(channel, &mut disguised) {
+            return match crate::requests::write_heap(pointer, &disguised) {
+                Ok(()) => {
+                    mark_checked(&disguised);
+                    log("send", "INFO", "reserved an upload for a draft in a protected conversation under a random name");
+                }
+                Err(_) => stop(request, "its upload reservation cannot be renamed"),
+            };
+        }
+    }
+    if let Route::Message(channel, None) = route
+        && let Ok(serde_json::Value::Object(body)) = serde_json::from_slice(&bytes)
+        && let Some(source) = forwarded(&body)
+    {
+        match forward(at, pointer, length, channel, source, &body) {
+            Ok(size) => log(
+                "send",
+                "INFO",
+                &format!("sent a forward into a protected conversation as an encrypted copy ({size} bytes uploaded)"),
+            ),
+            Err(error) => {
+                blank(request, pointer, length);
+                return log("send", "WARN", &format!("refused a forward into a protected conversation: {error}"));
+            }
+        }
+    }
+    settle(out, request, &route);
+}
+
+/// Checks the serialized body as it now is against its route, and blanks
+/// one that may not go.
+fn settle(out: usize, request: usize, route: &Route) {
+    let Some((_, pointer, length)) = serialized_body(out) else {
+        return stop(request, "its body cannot be found");
+    };
+    let Some(bytes) = memory::read(pointer, length) else {
+        return stop(request, "its body cannot be read");
+    };
+    match body_verdict(route, &bytes) {
+        Ok(()) => {
+            mark_checked(&bytes);
+            log("send", "INFO", &format!("checked a {length}-byte request to a protected conversation"));
+        }
+        Err(reason) => {
+            let fields = field_names(&bytes);
+            blank(request, pointer, length);
+            log(
+                "send",
+                "WARN",
+                &format!("blanked a {length}-byte request to a protected conversation: {reason} (fields: {fields})"),
+            );
+        }
+    }
+}
+
+/// A serialized body whose request has no readable route: as
+/// [`guard_unrouted`], where the body is always found.
+fn guard_unrouted_serialized(out: usize, request: usize) {
+    if !policy::any_protected() {
+        return;
+    }
+    let Some((_, pointer, length)) = serialized_body(out) else { return };
+    if memory::read(pointer, length).is_none_or(|bytes| unrouted_plain(&bytes)) {
+        blank(request, pointer, length);
+        log(
+            "send",
+            "ERROR",
+            &format!("blanked a {length}-byte message request whose route could not be read"),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forwards into protected conversations.
+
+/// What an encrypted copy keeps of the body of the forward it replaces:
+/// what Phoenix matches Discord's answer to its pending message by.
+const FORWARD_KEPT: [&str; 4] = ["nonce", "enforce_nonce", "tts", "mobile_network_type"];
+
+/// The conversation and message a body forwards, if it is a forward.
+fn forwarded(body: &serde_json::Map<String, serde_json::Value>) -> Option<(u64, u64)> {
+    let reference = body.get("message_reference")?;
+    if reference.get("type").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    let id = |key: &str| {
+        let value = reference.get(key)?;
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    };
+    Some((id("channel_id")?, id("message_id")?))
+}
+
+/// The body of the message sent in place of the forward `body`: `envelope`
+/// with the encrypted files uploaded as `files` (name, uploaded name).
+fn forward_body(
+    body: &serde_json::Map<String, serde_json::Value>,
+    envelope: &str,
+    files: &[(String, String)],
+) -> String {
+    let mut copy = serde_json::Map::new();
+    for key in FORWARD_KEPT {
+        if let Some(value) = body.get(key) {
+            copy.insert(key.to_owned(), value.clone());
+        }
+    }
+    copy.insert("content".to_owned(), envelope.into());
+    if !files.is_empty() {
+        let attachments: Vec<serde_json::Value> = files
+            .iter()
+            .enumerate()
+            .map(|(index, (name, uploaded))| {
+                serde_json::json!({ "id": index.to_string(), "filename": name, "uploaded_filename": uploaded })
+            })
+            .collect();
+        copy.insert("attachments".to_owned(), attachments.into());
+    }
+    serde_json::Value::Object(copy).to_string()
+}
+
+/// The message a forward names, as Discord has it now.
+fn forwarded_message(channel: u64, message: u64) -> Result<String, String> {
+    let page = crate::session::json("GET", &format!("/channels/{channel}/messages?limit=1&around={message}"), None)?;
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&page).map_err(|_| "Discord's copy of the forwarded message is unreadable")?;
+    let id = message.to_string();
+    rows.into_iter()
+        .find(|row| row["id"].as_str() == Some(id.as_str()))
+        .map(|row| row.to_string())
+        .ok_or_else(|| "the forwarded message is gone".to_owned())
+}
+
+/// Turns the forward serialized at `pointer` into a message of the
+/// protected conversation `channel`: the encrypting plugin's sealed copy of
+/// the forwarded message, its encrypted files uploaded. Returns the size of
+/// those files.
+fn forward(
+    at: usize,
+    pointer: usize,
+    length: usize,
+    channel: u64,
+    (from, message): (u64, u64),
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> Result<usize, String> {
+    let account = account().ok_or(SESSION_UNAVAILABLE)?;
+    if !policy::is_protected(account, channel) {
+        return Err("the conversation is protected for another account".into());
+    }
+    let source = forwarded_message(from, message)?;
+    let (generation, sealed) = {
+        let slot = FORWARDER.read().unwrap_or_else(PoisonError::into_inner);
+        let (generation, forward) = slot.as_ref().ok_or("no plugin forwards into protected conversations")?;
+        (*generation, forward(account, channel, &source).ok_or("Secure Messaging refused the forward")?)
+    };
+    drop(source);
+    if !looks_encrypted(&sealed.envelope) || sealed.files.len() > protonncord_pcem::attachment::MAX_FILES {
+        return Err("Secure Messaging returned an invalid sealed message".into());
+    }
+    let uploaded = if sealed.files.is_empty() { Vec::new() } else { crate::drafts::upload(channel, &sealed.files)? };
+    if FORWARDER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_none_or(|(owner, _)| *owner != generation)
+    {
+        return Err("the encrypting plugin changed during the forward".into());
+    }
+    let files: Vec<(String, String)> = sealed.files.iter().map(|(name, _)| name.clone()).zip(uploaded).collect();
+    put_body(at, pointer, length, &forward_body(body, &sealed.envelope, &files))?;
+    authorize(channel, None, &sealed.envelope, files);
+    Ok(sealed.files.iter().map(|(_, bytes)| bytes.len()).sum())
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,7 +1751,7 @@ pub(crate) fn set_send_hook(owner: u64, hook: Option<SendHook>) {
 
 /// The serialized body Phoenix built for a request: the JSON message
 /// object's pointer and length, and where in `out` they are.
-fn serialized_body(out: usize) -> Option<(usize, usize, usize)> {
+pub(crate) fn serialized_body(out: usize) -> Option<(usize, usize, usize)> {
     let words = memory::read(out, 9 * 8)?;
     let word = |i: usize| usize::from_le_bytes(words[i * 8..i * 8 + 8].try_into().unwrap());
     (0..8).find_map(|i| {
@@ -1656,77 +1968,88 @@ unsafe extern "C" fn response_gate(out: usize, future: usize, context: usize, d:
 /// Finds Discord's answer to an upload reservation a few pointers deep from
 /// the executor's output and points its upload URLs at the loopback server.
 fn redirect_answer(out: usize) {
-    fn search(address: usize, depth: u32, seen: &mut Vec<usize>) -> bool {
-        if seen.contains(&address) || seen.len() > 4096 {
+    json_near(out, |pointer, length| {
+        let Some(mut answer) = memory::read(pointer, length) else { return false };
+        if memchr::memmem::find(&answer, b"\"upload_url\"").is_none() {
             return false;
         }
-        seen.push(address);
-        let Some(bytes) = memory::read(address, BODY_WINDOW) else {
-            return false;
-        };
-        let word = |i: usize| usize::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        for offset in (0..BODY_WINDOW - 16).step_by(8) {
-            let (pointer, length) = (word(offset), word(offset + 8));
-            if pointer < 0x10000 || pointer >> 47 != 0 {
-                continue;
-            }
-            if (2..=1 << 20).contains(&length)
-                && memory::read(pointer, 1).is_some_and(|first| first[0] == b'{')
-                && memory::read(pointer, length).is_some_and(|body| memchr::memmem::find(&body, b"\"upload_url\"").is_some())
-            {
-                // SAFETY: a readable heap buffer holding the JSON answer;
-                // it is rewritten in place at its own length.
-                let body = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, length) };
-                if let Some(redirected) = crate::drafts::redirect(body) {
-                    if redirected.protected > 0 {
-                        log("send", "INFO", "a draft's upload in a protected conversation stays on this computer");
-                    }
-                    if redirected.held > 0 {
-                        log("send", "INFO", "a draft's upload waits on this computer for the upload hooks");
-                    }
-                    return true;
+        let Some(redirected) = crate::drafts::redirect(&mut answer) else { return false };
+        match crate::requests::write_heap(pointer, &answer) {
+            Ok(()) => {
+                if redirected.protected > 0 {
+                    log("send", "INFO", "a draft's upload in a protected conversation stays on this computer");
+                }
+                if redirected.held > 0 {
+                    log("send", "INFO", "a draft's upload waits on this computer for the upload hooks");
                 }
             }
-            if depth > 0 && search(pointer, depth - 1, seen) {
-                return true;
+            Err(_) if redirected.protected > 0 => log(
+                "send",
+                "ERROR",
+                "Discord's answer to a protected draft's upload reservation cannot be changed; that file may be uploaded unencrypted",
+            ),
+            Err(_) => log(
+                "send",
+                "WARN",
+                "Discord's answer to an upload reservation cannot be changed; its files are uploaded as they are",
+            ),
+        }
+        true
+    });
+}
+
+/// Calls `visit` with the pointer and length of each buffer that starts as
+/// a JSON object within `BODY_DEPTH` pointers of `root`, until it takes
+/// one. Nearest first: walked depth first, the blocks under the first
+/// pointers met use up everything that may be read, and a buffer one
+/// pointer away is missed whenever it is not among them.
+fn json_near(root: usize, mut visit: impl FnMut(usize, usize) -> bool) -> bool {
+    let mut seen = HashSet::new();
+    let mut level = vec![root];
+    for depth in 0..=BODY_DEPTH {
+        let mut next = Vec::new();
+        for address in level {
+            if seen.len() >= BODY_BLOCKS {
+                return false;
+            }
+            if !seen.insert(address) {
+                continue;
+            }
+            let Some(bytes) = memory::read(address, BODY_WINDOW) else { continue };
+            let word = |i: usize| usize::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            for offset in (0..BODY_WINDOW - 16).step_by(8) {
+                let (pointer, length) = (word(offset), word(offset + 8));
+                if pointer < 0x10000 || pointer >> 47 != 0 {
+                    continue;
+                }
+                if (2..=1 << 20).contains(&length)
+                    && memory::read(pointer, 1).is_some_and(|first| first[0] == b'{')
+                    && visit(pointer, length)
+                {
+                    return true;
+                }
+                if depth < BODY_DEPTH {
+                    next.push(pointer);
+                }
             }
         }
-        false
+        level = next;
     }
-    search(out, BODY_DEPTH, &mut Vec::new());
+    false
 }
 
 /// The request's JSON body, found by content a few pointers deep from the
 /// builder's output: a buffer that parses as a JSON object carrying message
 /// or upload fields. Only such a buffer is ever written to.
 pub(crate) fn find_json_body(out: usize) -> Option<(usize, usize)> {
-    fn search(address: usize, depth: u32, seen: &mut Vec<usize>) -> Option<(usize, usize)> {
-        if seen.contains(&address) || seen.len() > 4096 {
-            return None;
+    let mut found = None;
+    json_near(out, |pointer, length| {
+        if memory::read(pointer, length).is_some_and(|body| is_message_json(&body)) {
+            found = Some((pointer, length));
         }
-        seen.push(address);
-        let bytes = memory::read(address, BODY_WINDOW)?;
-        let word = |i: usize| usize::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        for offset in (0..BODY_WINDOW - 16).step_by(8) {
-            let (pointer, length) = (word(offset), word(offset + 8));
-            if pointer < 0x10000 || pointer >> 47 != 0 {
-                continue;
-            }
-            if (2..=1 << 20).contains(&length)
-                && memory::read(pointer, 1).is_some_and(|first| first[0] == b'{')
-                && memory::read(pointer, length).is_some_and(|body| is_message_json(&body))
-            {
-                return Some((pointer, length));
-            }
-            if depth > 0 {
-                if let Some(found) = search(pointer, depth - 1, seen) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-    search(out, BODY_DEPTH, &mut Vec::new())
+        found.is_some()
+    });
+    found
 }
 
 /// The fields a message or upload request can carry: every field of
@@ -1914,6 +2237,76 @@ mod tests {
         // A new message cannot adopt a file by its id alone.
         let adopted = serde_json::json!({"content": &envelope, "attachments": [{"id": "5"}]}).to_string();
         assert!(!body_allowed(&message, adopted.as_bytes()));
+    }
+
+    #[test]
+    fn a_forward_becomes_a_message_holding_the_sealed_copy() {
+        let forward = serde_json::json!({
+            "content": "", "nonce": "1445678901234567890", "enforce_nonce": true, "tts": false, "flags": 0,
+            "mobile_network_type": "unknown", "allowed_mentions": {"parse": []},
+            "message_reference": {"type": 1, "channel_id": "20", "message_id": "30", "guild_id": "40"},
+        });
+        let body = forward.as_object().unwrap();
+        assert_eq!(forwarded(body), Some((20, 30)));
+        let envelope = announcement();
+        let file = ("pc-AAAAAAAAAAAAAAAAAAAAAA-0.pcaf".to_owned(), "slot/pc".to_owned());
+        let destination = Route::Message(11, None);
+        // The forward itself never passes.
+        assert!(!body_allowed(&destination, forward.to_string().as_bytes()));
+        for files in [Vec::new(), vec![file]] {
+            let copy = forward_body(body, &envelope, &files);
+            let sent: serde_json::Value = serde_json::from_str(&copy).unwrap();
+            assert_eq!(sent["content"], envelope.as_str());
+            assert_eq!(sent["nonce"], "1445678901234567890");
+            assert!(sent.get("message_reference").is_none() && sent.get("flags").is_none());
+            assert_eq!(sent["attachments"].as_array().map_or(0, Vec::len), files.len());
+            // Only what the gate sealed for this conversation passes, once.
+            assert!(!body_allowed(&destination, copy.as_bytes()));
+            authorize(11, None, &envelope, files.clone());
+            assert!(body_allowed(&destination, copy.as_bytes()));
+            assert!(!body_allowed(&destination, copy.as_bytes()));
+        }
+        // A reply, or a forward that does not say of what, is not copied.
+        for reference in [
+            serde_json::json!({"type": 0, "channel_id": "20", "message_id": "30"}),
+            serde_json::json!({"channel_id": "20", "message_id": "30"}),
+            serde_json::json!({"type": 1, "message_id": "30"}),
+            serde_json::json!({"type": 1, "channel_id": "x", "message_id": "30"}),
+        ] {
+            let body = serde_json::json!({"content": "", "message_reference": reference});
+            assert_eq!(forwarded(body.as_object().unwrap()), None);
+        }
+    }
+
+    #[test]
+    fn a_body_the_serializer_passed_is_not_checked_twice() {
+        let body = br#"{"content":"x","nonce":"77000000000000000001"}"#;
+        assert!(!was_checked(body));
+        mark_checked(body);
+        assert!(!was_checked(br#"{"content":"y","nonce":"77000000000000000001"}"#));
+        assert!(was_checked(body));
+        assert!(!was_checked(body));
+    }
+
+    #[test]
+    fn without_a_route_only_ciphertext_is_let_go() {
+        let envelope = announcement();
+        let sealed = serde_json::json!({"content": &envelope, "attachments": [{"id": "0"}]}).to_string();
+        assert!(!unrouted_plain(sealed.as_bytes()));
+        assert!(!unrouted_plain(br#"{"content":""}"#));
+        assert!(!unrouted_plain(br#"{"flags":4}"#));
+        assert!(!unrouted_plain(br#"{"content":"","attachments":[],"message_reference":{"message_id":"1"}}"#));
+        for body in [
+            r#"{"content":"hello"}"#,
+            r#"{"content":null}"#,
+            r#"{"content":"","attachments":[{"id":"0","filename":"a.png","uploaded_filename":"slot/a"}]}"#,
+            r#"{"attachments":[{"id":"0"}]}"#,
+            r#"{"files":[{"id":"0","filename":"a.png","file_size":3}]}"#,
+            r#"{"content":"","message_reference":{"type":1,"channel_id":"2","message_id":"3"}}"#,
+            "not json",
+        ] {
+            assert!(unrouted_plain(body.as_bytes()), "{body}");
+        }
     }
 
     #[test]

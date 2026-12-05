@@ -2,6 +2,7 @@
 //! conversation's encryption on and off and opens its verified reader.
 //! The settings page manages identity and vault import.
 
+mod forward;
 mod onekey;
 mod reader;
 mod state;
@@ -2879,6 +2880,27 @@ impl Plugin for SecureMessaging {
             self.shared.host.log(
                 LogLevel::WARN,
                 "This ProtonnCord cannot send attachments in protected conversations",
+            );
+        }
+        let forwarding = Arc::downgrade(&self.shared);
+        if self
+            .shared
+            .messaging
+            .set_forwarder(move |user, destination, source| {
+                let shared = forwarding.upgrade()?;
+                match shared.seal_forward(user, destination, source) {
+                    Ok(sealed) => Some(sealed),
+                    Err(error) => {
+                        shared.report(Err(error));
+                        None
+                    }
+                }
+            })
+            .is_err()
+        {
+            self.shared.host.log(
+                LogLevel::WARN,
+                "This ProtonnCord cannot forward messages into protected conversations",
             );
         }
         let (opening, editing) = (Arc::downgrade(&self.shared), Arc::downgrade(&self.shared));

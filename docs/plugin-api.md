@@ -205,6 +205,7 @@ One plugin at a time holds the encryptor. It can also register:
 
 - `set_file_sealer(seal)`: messages sent with files become one encrypted message. Passing `NULL` clears only the sealer; messages with files are then refused.
 - `set_editor(open, seal)`: `open` gives the editor of the account's own message its text, on Phoenix's UI thread; `seal` returns the envelope that replaces the message's. A plugin that does not hold the encryptor gets `UNSUPPORTED`. Without an editor, edits in protected conversations are refused.
+- `set_forwarder(forward)`: when the user forwards a message into a protected conversation, the host fetches that message and calls `forward` with the account, the conversation and the message as Discord's JSON object, from whichever conversation the user forwarded it (a server channel too; a forward of a forward carries the copy in `message_snapshots`). It writes the envelope and then each encrypted file's name to the first sink and each encrypted file to the second, as a file sealer does, and returns 1; the host uploads the files and sends that as a new message in place of Discord's forward. It may call `download_attachment` for the message's files. Returning 0, or having no forwarder, refuses the forward. A plugin that does not hold the encryptor gets `UNSUPPORTED`. It was appended to the 1.9 table after `set_editor`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without it).
 
 For display, `set_decryptor` is called on Phoenix's markdown path with an envelope's text, and `set_projector` in the background for each row holding an envelope. The projector returns JSON `{ text, attachments, embed_urls, replace_attachments, flags, row_only }`; `text` may be at most 256 KiB. With `"row_only": true` the text is drawn on that row alone, without attachments or embeds, and is not shown wherever else the envelope appears: use it to label a row whose envelope is not the message its author wrote there. `serve_media` registers decrypted bytes with the host's loopback media server and returns the URL to put in a projection; `reveal` and `invalidate_projections` update what is on screen.
 
@@ -221,6 +222,7 @@ New Rust clients require version 2 before using messaging. The C table retains i
 | `set_protected`, `is_protected`, `set_encryptor` | `messages: rewrite` |
 | `set_file_sealer` | `messages: rewrite`, `files` |
 | `set_editor` | `messages: read`, `rewrite` |
+| `set_forwarder` | `messages: read`, `rewrite`, `files` |
 | `set_decryptor`, `set_projector` | `messages: read`, `display` |
 | `reveal`, `invalidate_projections` | `messages: display` |
 | `serve_media` | `messages: files`, `display` |

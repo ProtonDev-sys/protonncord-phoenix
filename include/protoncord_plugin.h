@@ -417,6 +417,13 @@ typedef struct pc_messaging_api_v1 {
      * `seal` turns the new text into the message's new ciphertext. Only the
      * plugin that holds the encryptor may. Pass a NULL `seal` to clear. */
     pc_status (PC_CALL *set_editor)(void *context, void *open, void *seal, void *user);
+    /* Appended to the 1.9 table: check struct_size first. Registers what
+     * makes the sealed copy sent in place of a message the user forwards
+     * into a protected conversation (see ForwardFn in the Rust SDK): it is
+     * given the account, that conversation and the forwarded message as
+     * Discord's JSON object. Only the plugin that holds the encryptor may.
+     * Pass NULL to clear; such forwards are then refused. */
+    pc_status (PC_CALL *set_forwarder)(void *context, void *forward, void *user);
 } pc_messaging_api_v1;
 
 /* Interface protoncord.translation, version 1. The UI callback copies its
@@ -1473,7 +1480,8 @@ static_assert(sizeof(pc_storage_api_v1) == 72, "unexpected pc_storage_api_v1 lay
 static_assert(sizeof(pc_text_sink_v1) == 16, "unexpected pc_text_sink_v1 layout");
 static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layout");
 static_assert(offsetof(pc_messaging_api_v1, set_editor) == 144, "unexpected messaging v1 prefix size");
-static_assert(sizeof(pc_messaging_api_v1) == 152, "unexpected pc_messaging_api_v1 layout");
+static_assert(offsetof(pc_messaging_api_v1, set_forwarder) == 152, "unexpected messaging v1 prefix size");
+static_assert(sizeof(pc_messaging_api_v1) == 160, "unexpected pc_messaging_api_v1 layout");
 static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");

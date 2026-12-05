@@ -218,7 +218,7 @@ pub(crate) fn emptied(body: &[u8]) -> Option<Vec<u8>> {
 /// the route still or again; only such text is ever written, and the host's
 /// own copies of the route (`ours`), which can sit in a reused block, are
 /// left alone.
-fn stop_route(request: usize, path: &str, ours: &[&str]) -> Result<(), String> {
+pub(crate) fn stop_route(request: usize, path: &str, ours: &[&str]) -> Result<(), String> {
     let mut found = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let roots = [(crate::send::polling_future(), FUTURE), (request, DESCRIPTION)];

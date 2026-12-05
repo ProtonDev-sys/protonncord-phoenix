@@ -554,6 +554,16 @@ pub type SealFilesFn = unsafe extern "C" fn(
     *const TextSinkV1,
     *const BytesSinkV1,
 ) -> u8;
+/// Makes the sealed copy that is sent in place of a message the user
+/// forwards into a protected conversation: given the account, that
+/// conversation and the forwarded message as Discord's JSON object, writes
+/// the PCEM envelope and then each encrypted file's name to `names`, and
+/// each encrypted file to `blobs`, in order, and returns 1; or returns 0 to
+/// refuse the forward. A copy may have no files. Runs on the thread sending
+/// the forward and, unlike a [`SealFilesFn`], may download the message's
+/// files through the host's messaging interface.
+pub type ForwardFn =
+    unsafe extern "C" fn(*mut c_void, u64, u64, PcStr, *const TextSinkV1, *const BytesSinkV1) -> u8;
 pub type MessagingAccountFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> Status;
 pub type MessagingRecipientsFn =
     unsafe extern "C" fn(*mut c_void, u64, *mut u8, *mut u64, usize, *mut usize) -> Status;
@@ -591,6 +601,8 @@ pub type MessagingInvalidateProjectionsFn = unsafe extern "C" fn(*mut c_void) ->
 /// absent, and the one that seals an edit. No sealing hook clears both.
 pub type MessagingSetEditorFn =
     unsafe extern "C" fn(*mut c_void, Option<EditFn>, Option<EditFn>, *mut c_void) -> Status;
+pub type MessagingSetForwarderFn =
+    unsafe extern "C" fn(*mut c_void, Option<ForwardFn>, *mut c_void) -> Status;
 
 /// Messaging table with the original v1 C layout. The SDK checks the
 /// advertised session contract version before exposing any callback.
@@ -616,6 +628,8 @@ pub struct MessagingApiV1 {
     pub set_file_sealer: MessagingSetFileSealerFn,
     pub invalidate_projections: MessagingInvalidateProjectionsFn,
     pub set_editor: MessagingSetEditorFn,
+    /// Appended to the 1.9 table: check `struct_size` first.
+    pub set_forwarder: MessagingSetForwarderFn,
 }
 
 #[repr(C)]
@@ -895,7 +909,8 @@ impl Host {
             self.lookup::<MessagingApiV1>(MESSAGING_INTERFACE_NAME, MESSAGING_INTERFACE_VERSION)?;
         // SAFETY: read the `struct_size` prefix first, then validate version and fn pointers.
         let struct_size = unsafe { (&raw const (*table).struct_size).read() };
-        if struct_size < size_of::<MessagingApiV1>() as u32 {
+        // Hosts before forwards end the table before `set_forwarder`.
+        if (struct_size as usize) < std::mem::offset_of!(MessagingApiV1, set_forwarder) {
             return Err(INCOMPATIBLE_ABI);
         }
         let valid = unsafe {
@@ -2162,6 +2177,7 @@ struct Editor {
 type Decryptor = Box<dyn Fn(u64, &str) -> Option<String> + Send + Sync>;
 type Projector = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync>;
 type FileSealer = Box<dyn Fn(u64, u64, &str, &[FileToSeal]) -> Option<SealedFiles> + Send + Sync>;
+type Forwarder = Box<dyn Fn(u64, u64, &str) -> Option<SealedFiles> + Send + Sync>;
 
 /// A file the user attached to a message being sent.
 pub struct FileToSeal<'a> {
@@ -2199,6 +2215,36 @@ unsafe extern "C" fn project_trampoline(
             }
             _ => 0,
         }
+    })
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn forward_trampoline(
+    user: *mut c_void,
+    account: u64,
+    destination: u64,
+    source: PcStr,
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
+    catch_boundary(|| {
+        if names.is_null() || blobs.is_null() {
+            return 0;
+        }
+        // SAFETY: `user` is the boxed forwarder registered below; the host
+        // keeps the message and sinks alive for this call.
+        let forwarder = unsafe { &*user.cast::<Forwarder>() };
+        let Ok(source) = (unsafe { source.as_str() }) else { return 0 };
+        let Some(sealed) = forwarder(account, destination, source) else { return 0 };
+        let (names, blobs) = unsafe { (&*names, &*blobs) };
+        unsafe { (names.write)(names.context, PcStr::from_borrowed(&sealed.envelope)) };
+        for (name, blob) in &sealed.files {
+            unsafe {
+                (names.write)(names.context, PcStr::from_borrowed(name));
+                (blobs.write)(blobs.context, PcBytes::from_borrowed(blob));
+            }
+        }
+        1
     })
     .unwrap_or(0)
 }
@@ -2539,6 +2585,31 @@ impl Messaging {
         })
     }
 
+    /// Registers what makes the sealed copy sent in place of a message the
+    /// user forwards into a protected conversation, given the account, that
+    /// conversation and the forwarded message as Discord's JSON object.
+    /// Without it such forwards are refused. `UNSUPPORTED` on hosts without
+    /// it, and for a plugin that does not hold the encryptor.
+    pub fn set_forwarder(
+        self,
+        forwarder: impl Fn(u64, u64, &str) -> Option<SealedFiles> + Send + Sync + 'static,
+    ) -> Result<(), Status> {
+        // SAFETY: the validated interface outlives the plugin; the prefix up
+        // to `struct_size` is readable, and the field is read only when the
+        // table holds it. The trampoline matches `ForwardFn` and `user`
+        // stays valid.
+        unsafe {
+            let size = (&raw const (*self.table).struct_size).read() as usize;
+            if size < std::mem::offset_of!(MessagingApiV1, set_forwarder) + size_of::<usize>() {
+                return Err(UNSUPPORTED);
+            }
+            let boxed: Box<Forwarder> = Box::new(Box::new(forwarder));
+            let user = Box::into_raw(boxed).cast::<c_void>();
+            let table = &*self.table;
+            status_result((table.set_forwarder)(table.context, Some(forward_trampoline), user))
+        }
+    }
+
     /// Clears cached projections so visible encrypted messages re-project
     /// (for example after verifying a peer key).
     pub fn invalidate_projections(self) -> Result<(), Status> {
@@ -2703,7 +2774,8 @@ mod tests {
         assert_eq!(size_of::<TextSinkV1>(), 16);
         assert_eq!(size_of::<BytesSinkV1>(), 16);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, set_editor), 144);
-        assert_eq!(size_of::<MessagingApiV1>(), 152);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, set_forwarder), 152);
+        assert_eq!(size_of::<MessagingApiV1>(), 160);
         assert_eq!(size_of::<TranslationApiV1>(), 40);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, hide_bar), 16);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, account), 24);

@@ -27,6 +27,16 @@ pub fn install() {
             body: |_| {},
             before_request: observe_telemetry_description,
             after_request: observe_telemetry,
+            serialized: |_, _, _| {},
+        });
+        return;
+    }
+    if std::env::var_os("PROTONCORD_PROBE_TRACE").is_some() {
+        let _ = send::OBSERVERS.set(send::Observers {
+            body: trace_body,
+            before_request: trace_before,
+            after_request: trace_after,
+            serialized: trace_serialized,
         });
         return;
     }
@@ -37,7 +47,91 @@ pub fn install() {
         body: observe_body,
         before_request: before_request,
         after_request: after_request,
+        serialized: |_, _, _| {},
     });
+}
+
+/// The routes of the request on this thread, if it creates or edits a
+/// message or reserves an upload.
+fn traced(request: usize) -> Option<Vec<String>> {
+    let paths = send::request_paths(request);
+    paths
+        .iter()
+        .any(|path| path.starts_with("/channels/") && (path.contains("/messages") || path.contains("/attachments")))
+        .then_some(paths)
+}
+
+/// A body's size and field names; never its values.
+fn described(body: Option<(usize, usize)>) -> String {
+    match body {
+        Some((pointer, length)) => match memory::read(pointer, length) {
+            Some(bytes) => format!("{pointer:#x}/{length} [{}]", send::field_names(&bytes)),
+            None => format!("{pointer:#x}/{length} unreadable"),
+        },
+        None => "none".to_owned(),
+    }
+}
+
+/// `PROTONCORD_PROBE_TRACE`: how each message and upload request passes the
+/// gates. No message text is logged, and nothing is changed or stopped,
+/// except that with `PROTONCORD_PROBE_CHANNEL` a message or upload for any
+/// other conversation ends the process before it leaves.
+fn trace_body(message: usize) {
+    let word = |at: usize| memory::read_usize(message + at).unwrap_or(0);
+    log(
+        "trace",
+        "INFO",
+        &format!(
+            "body: channel {} attachments (capacity {:#x}, length {}) text {:?} bytes from {}",
+            word(0x228),
+            word(0x110),
+            word(0x120),
+            string_at(message + 0xE0).map(|(_, _, length)| length),
+            backtrace()
+        ),
+    );
+}
+
+fn trace_serialized(out: usize, value: usize, request: usize) {
+    let Some(paths) = traced(request) else { return };
+    let body = send::serialized_body(out).map(|(_, pointer, length)| (pointer, length));
+    // A live check acts in one conversation only: a message or an upload
+    // for any other never leaves.
+    if let Some(only) = allowed_channel()
+        && body.is_some()
+        && paths.iter().any(|path| path.split('/').nth(2).and_then(|id| id.parse::<u64>().ok()) != Some(only))
+    {
+        log("probe", "ERROR", "a message or upload for another conversation; ending the process");
+        std::process::abort();
+    }
+    let kind = if value == 0 { 0 } else { memory::read_usize(value).unwrap_or(1) };
+    log(
+        "trace",
+        "INFO",
+        &format!(
+            "serialized: {paths:?} future {:#x} value kind {kind:#x} body {}",
+            send::polling_future(),
+            described(body)
+        ),
+    );
+}
+
+fn trace_before(request: usize) {
+    let Some(paths) = traced(request) else { return };
+    log(
+        "trace",
+        "INFO",
+        &format!(
+            "before: {paths:?} future {:#x} described body {}",
+            send::polling_future(),
+            described(crate::requests::body(request))
+        ),
+    );
+}
+
+fn trace_after(out: usize, request: usize) {
+    let Some(paths) = traced(request) else { return };
+    log("trace", "INFO", &format!("after: {paths:?} built body {}", described(send::find_json_body(out))));
 }
 
 /// Return addresses on the current stack inside Phoenix, as
