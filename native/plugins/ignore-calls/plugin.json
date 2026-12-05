@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.ignore-calls",
+  "name": "IgnoreCalls",
+  "version": "0.1.0",
+  "library": "protonncord_ignore_calls_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["notifications"], "desktop": ["dialogs"] },
+  "description": "Calls from these people or conversations never ring.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Notifications", "Voice"],
+  "settings": {
+    "title": "IgnoreCalls",
+    "description": "Calls from these people or conversations never ring.",
+    "items": [
+      {"kind": "section", "title": "Ignore"},
+      {"kind": "button", "id": "ids.change", "title": "Calls from", "subtitle": "User IDs, or DM and group DM channel IDs, separated by commas · Not set", "label": "Change"}
+    ]
+  }
+}

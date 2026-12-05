@@ -340,6 +340,14 @@ The author line gets one tag, the first that fits: **Webhook** for messages a we
 
 An author's name that Phoenix draws without a colour is drawn in the colour of their highest role that has one. Phoenix colours names itself wherever it has the author's roles, so this changes names only where it does not. It covers author lines only: mentions, member list headers, voice users, reactors, poll voters and message text, which Vencord's plugin also colours, are not coloured.
 
+## NotificationVolume
+
+Discord's notification sounds play at the **Volume** you set, from 0 to 100 percent of their usual volume: those of messages and of the in-game overlay. **Preview Sound** in Discord's Notifications settings plays at that volume too. Calls ringing and voice sounds are left as they are.
+
+## IgnoreCalls
+
+A call in a DM or group DM you list under **Calls from**, or in a DM with someone you list, does not ring: no ringing sound, incoming call window or notification. The others see it ringing as when you do not answer, and you can still join it from the conversation. List user IDs or the channel IDs of DMs and group DMs.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
