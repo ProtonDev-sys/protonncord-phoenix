@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.irc-colors",
+  "name": "IrcColors",
+  "version": "0.1.0",
+  "library": "protonncord_irc_colors_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Gives every user's name a colour of its own.",
+  "tags": ["Appearance", "Customisation"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "IrcColors",
+    "description": "Gives every user's name a colour of its own.",
+    "items": [
+      {"kind": "section", "title": "Colours"},
+      {"kind": "switch", "id": "over_roles", "title": "Over role colours", "subtitle": "Also recolour names that have a role colour", "checked": false}
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.pin-icon",
+  "name": "PinIcon",
+  "version": "0.1.0",
+  "library": "protonncord_pin_icon_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Puts a pin on the author line of pinned messages.",
+  "tags": ["Appearance", "Chat"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "PinIcon",
+    "description": "Puts a pin on the author line of pinned messages.",
+    "items": [
+      {"kind": "text", "title": "Groups", "subtitle": "A pinned message further down a group has no author line, so it is not marked"}
+    ]
+  }
+}

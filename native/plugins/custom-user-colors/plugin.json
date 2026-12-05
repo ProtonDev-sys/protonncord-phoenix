@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.custom-user-colors",
+  "name": "CustomUserColors",
+  "version": "0.1.0",
+  "library": "protonncord_custom_user_colors_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Draws the names of users you list in colours you pick.",
+  "tags": ["Appearance", "Customisation", "Chat"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "CustomUserColors",
+    "description": "Draws the names of users you list in colours you pick.",
+    "items": [
+      {"kind": "section", "title": "Colours"},
+      {"kind": "switch", "id": "over_roles", "title": "Over role colours", "subtitle": "Also recolour names that have a role colour", "checked": true}
+    ]
+  }
+}

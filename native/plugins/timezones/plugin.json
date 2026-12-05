@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.timezones",
+  "name": "Timezones",
+  "version": "0.1.0",
+  "library": "protonncord_timezones_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Shows what time it was for the author of a message.",
+  "tags": ["Appearance", "Chat", "Utility"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "Timezones",
+    "description": "Shows what time it was for the author of a message.",
+    "items": [
+      {"kind": "section", "title": "Time zones"},
+      {"kind": "switch", "id": "twelve_hour", "title": "12-hour clock", "subtitle": "Write their time as 3:04 PM", "checked": false}
+    ]
+  }
+}

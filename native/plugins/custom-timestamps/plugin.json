@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.custom-timestamps",
+  "name": "CustomTimestamps",
+  "version": "0.1.0",
+  "library": "protonncord_custom_timestamps_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Writes message times in a format you choose.",
+  "tags": ["Appearance", "Customisation"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "CustomTimestamps",
+    "description": "Writes message times in a format you choose.",
+    "items": [
+      {"kind": "section", "title": "Format"}
+    ]
+  }
+}
