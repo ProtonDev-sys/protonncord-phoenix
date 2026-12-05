@@ -328,6 +328,18 @@ A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or De
 
 Each message's menu gets **Suppress Embeds**, which takes a message's link embeds off it for everyone, and **Unsuppress Embeds**, which brings them back. Discord lets you do either on your own messages, and on others' where you may manage messages; elsewhere it refuses and the log says so.
 
+## ShowRolesInChat
+
+The author's highest role in the server goes after their name on the author line. **Hidden roles** takes role names or IDs, separated by commas, that are never shown; the next highest role is shown instead. Bots' roles are shown only with **Bots** on. A role is shown once Phoenix has loaded the author as a member, which it does for the messages on screen soon after a channel opens. The tag is plain text: Equicord's role icon and colour are not drawn.
+
+## MoreUserTags
+
+The author line gets one tag, the first that fits: **Webhook** for messages a webhook sent (not an app's replies to its commands), **Owner** for the server's owner, **Admin** for the Administrator permission, **Staff** for managing the server, channels or roles, **Mod** for managing messages or kicking or banning, **VC Mod** for moving, muting or deafening in voice, and **Chat Mod** for timing people out. Each tag's text can be changed; an empty text hides that tag, and with **Owner** hidden the owner gets no tag. Permissions are the server's, from `@everyone` and the author's roles; a channel's own overwrites are not counted. **Not on bots** leaves bots untagged, other than webhooks, and **Followed channels** also tags webhook messages that come from a followed channel. Discord's own **APP** tag is left as it is.
+
+## RoleColorEverywhere
+
+An author's name that Phoenix draws without a colour is drawn in the colour of their highest role that has one. Phoenix colours names itself wherever it has the author's roles, so this changes names only where it does not. It covers author lines only: mentions, member list headers, voice users, reactors, poll voters and message text, which Vencord's plugin also colours, are not coloured.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.more-user-tags",
+  "name": "MoreUserTags",
+  "version": "0.1.0",
+  "library": "protonncord_more_user_tags_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "description": "Tags webhooks, server owners, admins and moderators on their messages.",
+  "tags": ["Appearance", "Chat"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "MoreUserTags",
+    "description": "Tags webhooks, server owners, admins and moderators on their messages.",
+    "items": [
+      {"kind": "section", "title": "Tags", "subtitle": "The text of each tag. Empty hides it"},
+      {"kind": "section", "title": "Who"},
+      {"kind": "switch", "id": "skip_bots", "title": "Not on bots", "subtitle": "Tag no bots, other than webhooks", "checked": false},
+      {"kind": "switch", "id": "followed", "title": "Followed channels", "subtitle": "Tag webhook messages from followed channels too", "checked": false}
+    ]
+  }
+}
