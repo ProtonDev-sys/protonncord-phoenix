@@ -246,7 +246,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | ServerListIndicators | Online friends and server counts above the server list | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and friends' presence, which no interface gives plugins yet |
 | PinDMs | Pin DMs to the top of the list, in categories | left out: Phoenix pins DMs itself, from a DM's menu (`nav::menus::pin_dm_item`), above the others |
 | ChannelTabs | Group your commonly visited channels in tabs, like a browser | planned: Phoenix has its own tabs behind the experiment `2026-07-desktop-channel-tabs`, but decides once at startup, before plugins start, whether to set them up, so a plugin could switch them on only with a restart |
-| SidebarChat | Open a second conversation beside the current one | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation) |
+| SidebarChat | Open a second conversation beside the current one | planned: `chat.jump` opens a channel in the main view, but showing a second one beside it needs a pane of Phoenix's that is not mapped yet |
 | CollapsibleUi | Native collapsible channel, member, chat button, and user area surfaces | planned: the layout of the channel list, member list and account panel is not mapped yet |
 | CleanChannelName | Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel | planned: needs Phoenix's channel row (`ui\sidebar\channel_row_view.rs`) found on both builds |
 | CleanerChannelGroups | Hides all channels in collapsed categories, even if they have unread messages | planned: needs Phoenix's channel list builder (`ui\sidebar\channels.rs`, `ChannelListModel`) found on both builds |
@@ -263,9 +263,9 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | ShowTimeoutDuration | Show how long a timeout lasts | planned: a member's timeout is in Phoenix's member entry (`communication_disabled_until`), but a live check needs a timed-out member and the test account must not time anyone out |
 | KeepCurrentChannel | Attempt to navigate to the channel you were in before switching accounts or loading Discord | done |
 | FrequentQuickSwitcher | Rewrites and filters the quick switcher results to be your most frequent channels | planned: Phoenix keeps its own history (`quick_switcher.channel_history`); the switcher's results are not mapped yet |
-| RecentDMSwitcher | Switch between recent DMs with a shortcut | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation) |
-| CommandPalette | Raycast style command palette for running actions anywhere in Discord | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation), and to run Phoenix's actions |
-| KeyboardNavigation | A command palette for moving around by keyboard | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation) |
+| RecentDMSwitcher | Switch between recent DMs with a shortcut | planned: `chat.jump` can open a DM, but plugins cannot take a keyboard shortcut yet (keybinds are next for `protoncord.commands` on the roadmap) |
+| CommandPalette | Raycast style command palette for running actions anywhere in Discord | planned: plugins cannot take a keyboard shortcut or draw a palette over Phoenix yet, and `chat.jump` covers opening channels, not Phoenix's other actions |
+| KeyboardNavigation | A command palette for moving around by keyboard | planned: `chat.jump` can open a channel, but plugins cannot take a keyboard shortcut or draw a palette over Phoenix yet |
 | MutualGroupDMs | Shows mutual group dms in profiles | done: a profile lists the group DMs you share with them under the bio |
 | ImplicitRelationships | List people you talk to who are not friends | done: its page lists the people you have a DM with who are not friends; Phoenix's Friends page has no place for plugins yet |
 | AccountPanelServerProfile | Prioritize Server Profile when left clicking your account panel | planned: the account panel's click is not mapped yet |
