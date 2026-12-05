@@ -10,6 +10,7 @@
 mod always_trust;
 mod custom_idle;
 mod disable_call_idle;
+mod image_quality;
 mod no_f1;
 mod no_rpc;
 mod platform_spoofer;
@@ -19,6 +20,7 @@ mod no_system_badge;
 mod open_in_app;
 mod notification_volume;
 mod title;
+mod youtube_adblock;
 
 use crate::tweaks::Tweak;
 use std::{
@@ -29,6 +31,7 @@ use std::{
 pub(crate) use always_trust::TWEAK as ALWAYS_TRUST_TWEAK;
 pub(crate) use custom_idle::TWEAK as CUSTOM_IDLE_TWEAK;
 pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
+pub(crate) use image_quality::TWEAK as IMAGE_QUALITY_TWEAK;
 pub(crate) use no_f1::{
     FOCUS_KEY, FOCUS_PRESS, TWEAK as NO_F1_TWEAK, focus_answer, forget_focus_answer, installed as focus_press_installed,
 };
@@ -40,6 +43,7 @@ pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
 pub(crate) use open_in_app::TWEAK as OPEN_IN_APP_TWEAK;
 pub(crate) use notification_volume::TWEAK as NOTIFICATION_VOLUME_TWEAK;
 pub(crate) use title::TWEAK as TITLE_TWEAK;
+pub(crate) use youtube_adblock::TWEAK as YOUTUBE_ADBLOCK_TWEAK;
 
 pub(crate) struct ClientTweak {
     /// What a plugin names it by, such as `no-f1`.
@@ -70,6 +74,8 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &open_in_app::CLIENT,
     &notification_volume::CLIENT,
     &no_pending_count::CLIENT,
+    &image_quality::CLIENT,
+    &youtube_adblock::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.

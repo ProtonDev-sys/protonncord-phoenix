@@ -1062,6 +1062,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-fix-images-quality-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-font-loader-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1746,6 +1753,13 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-youtube-adblock-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
 ]
 
 [[package]]

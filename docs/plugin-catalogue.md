@@ -366,15 +366,15 @@ Needs: media viewers and audio from `media`, plus `messaging` downloads
 | PictureInPicture | Watch videos in a picture-in-picture window | planned: Phoenix's picture-in-picture is for calls and activities; a pop-out window for a chat video is not mapped |
 | NoMosaic | Images in a message one under another instead of a grid | planned: a check needs a message with several images in the test conversation, and tests do not attach files yet |
 | ImageZoom | A lens to zoom into images | planned: needs a lens drawn over Phoenix's image viewer, which no interface draws yet, and an image in the test conversation |
-| FixImagesQuality | Load images at full quality | planned: Phoenix asks for images with `?format=webp&width=...`, but where it builds the address is not mapped, and the test conversation has no image to check it on |
+| FixImagesQuality | Images in chat load at full resolution, or attachments as their original file | done |
 | ImageFilename | Show an image's file name on hover | planned: needs a hover tooltip on an image, which no interface draws yet, and an image in the test conversation |
 | BlurNsfw | Blur images and videos in age-restricted channels | planned: needs an age-restricted channel to check in, and tests may only use the test DM |
 | FileUpload | Upload files to your own Zipline, S3 or WebDAV | planned: the file comes from the system file dialog, which tests do not drive yet; uploading to Zipline, S3 or WebDAV can go through `net`, and `insert_text` puts the link in the message box |
 | ClipUpload | Adds a button to upload a local video file as a Discord clip | planned: Phoenix has clips (**Share a Clip** in the attach menu); its clip upload is not mapped, and a check would send a file for a plugin that is not about sending |
 | ClipsEnhancements | More clip lengths and frame rates, and tag clips with your activity | planned: Phoenix records clips itself; its lengths and frame rates are not mapped |
-| YoutubeAdblock | Block ads in YouTube embeds and the WatchTogether activity via AdGuard | planned: YouTube embeds play in a WebView2 frame into which Phoenix loads a script of its own; adding AdGuard's script there is not mapped |
-| Dearrow | Better titles and thumbnails for YouTube embeds, from DeArrow | planned: needs the title and thumbnail of a YouTube embed changed, which no interface does yet |
-| FixYoutubeEmbeds | YouTube embeds that play | planned: YouTube embeds play in a WebView2 frame; whether any fail to play in Phoenix is not known yet |
+| YoutubeAdblock | YouTube embeds play without ads | done |
+| Dearrow | Better titles and thumbnails for YouTube embeds, from DeArrow | planned: Phoenix draws a YouTube embed's title and thumbnail in its own card, before the player starts; changing them needs the message's embed changed before it is drawn, which no interface does yet |
+| FixYoutubeEmbeds | YouTube embeds that play | planned: the host can script YouTube's player in Phoenix (see YoutubeAdblock), so a blocked player could be reloaded, but no video that fails to play there has been found to check it on |
 | FixSpotifyEmbeds | Turn Spotify embeds down to a sane volume | left out: Phoenix draws its own card for Spotify links, with a short preview player, not Spotify's web player whose volume the plugin turned down (seen live) |
 | TidalEmbeds | Embeds TIDAL songs to make them playable in Discord | planned: needs a player added to a message, which no interface draws yet |
 | SongLink | Under a song link, the same song on other streaming services | done |

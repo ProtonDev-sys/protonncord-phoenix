@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.fix-images-quality",
+  "name": "FixImagesQuality",
+  "version": "0.1.0",
+  "library": "protonncord_fix_images_quality_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Images in chat load at full resolution, not at the size they are drawn.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Media", "Appearance"],
+  "settings": {
+    "title": "FixImagesQuality",
+    "description": "Images in chat load at full resolution.",
+    "items": [
+      {"kind": "section", "title": "Images", "subtitle": "Up to 2000 by 1200 pixels' worth; larger images are scaled to that"},
+      {"kind": "switch", "id": "original", "title": "Original files", "subtitle": "Attachments load as the file itself. GIFs then always play", "checked": false}
+    ]
+  }
+}
