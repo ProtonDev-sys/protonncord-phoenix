@@ -833,8 +833,10 @@ fn open_the_last_message(phoenix: &Phoenix, captures: &Path, name: &str, stamp: 
     let Some(hint) = lines.iter().find(|line| line.text.contains("to cancel") || line.text.contains("to save")) else {
         return Err(format!("the last message's editor did not open; see {name}-editing.bmp"));
     };
-    let editor = lines.iter().filter(|line| line.y < hint.y).max_by_key(|line| line.y);
-    if !editor.is_some_and(|line| line.text.contains(stamp)) {
+    // The editor's text is just above its hint; the messages before it are
+    // further up.
+    let editor = lines.iter().filter(|line| line.y < hint.y && hint.y - line.y < 70);
+    if !editor.into_iter().any(|line| line.text.contains(stamp)) {
         screen::press_escape(window);
         return Err(format!("the last message is not this check's: another was sent since; see {name}-editing.bmp"));
     }
