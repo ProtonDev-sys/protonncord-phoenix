@@ -24,6 +24,9 @@ pub const TWEAK_CUSTOM_IDLE: &str = "custom-idle";
 /// A DM call is not ended after a few minutes alone in it. Needs
 /// `discord: interface`.
 pub const TWEAK_DISABLE_CALL_IDLE: &str = "disable-call-idle";
+/// Other programs cannot reach Discord through its local RPC (WebSocket
+/// or `discord-ipc` pipe). Needs `discord: interface`.
+pub const TWEAK_NO_RPC: &str = "no-rpc";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

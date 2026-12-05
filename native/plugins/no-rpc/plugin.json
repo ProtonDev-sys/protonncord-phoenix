@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.no-rpc",
+  "name": "NoRPC",
+  "version": "0.1.0",
+  "library": "protonncord_no_rpc_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Other programs on this computer cannot talk to Discord through its local RPC.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "NoRPC",
+    "description": "Other programs on this computer cannot talk to Discord through its local RPC.",
+    "items": [
+      {"kind": "text", "title": "Local RPC", "subtitle": "Games and apps that show what you do will not find Discord"}
+    ]
+  }
+}

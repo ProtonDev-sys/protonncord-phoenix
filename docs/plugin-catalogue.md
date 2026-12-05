@@ -11,7 +11,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | Plugin | What it does | Status |
 |---|---|---|
 | NoTrack | Block Discord's telemetry requests | done |
-| NoRPC | Turn off Discord's local RPC server | planned |
+| NoRPC | Other programs cannot reach Discord's local RPC | done |
 | PlatformSpoofer | Show as mobile, web or console | planned |
 | ClearURLs | Strip tracking parameters from links you send | done |
 | AnonymiseFileNames | Random file names on upload | planned |
