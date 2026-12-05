@@ -89,6 +89,7 @@ struct Report {
     redraw: Result<(), String>,
     send: Result<(), String>,
     palette: Option<Result<usize, String>>,
+    fonts: Option<Result<(), String>>,
     composer: Option<Result<(), String>>,
     reveal: Option<Result<(), String>>,
     projection: Option<Result<(), String>>,
@@ -172,6 +173,7 @@ struct Plans {
     redraw: Result<usize, String>,
     send: Result<send::Plan, String>,
     palette: Option<Result<palette::Plan, String>>,
+    fonts: Option<Result<usize, String>>,
     composer: Option<Result<composer::Plan, String>>,
     reveal: Option<Result<reveal::Plan, String>>,
     projection: Option<Result<projection::Plan, String>>,
@@ -226,6 +228,7 @@ impl Plans {
                     &sites.theme_update_sat,
                 )
             }),
+            fonts: ui.theme.then(|| crate::fonts::plan(image, &sites.font_resolve)),
             composer,
             reveal: ui
                 .messaging
@@ -323,6 +326,7 @@ fn stale(sites: &Sites, plans: &Plans) -> bool {
         || matches!(&plans.settings, Ok(plan) if plan.overlay_changed(sites))
         || (plans.palette.as_ref().is_some_and(Result::is_err)
             && theme_sites.into_iter().all(found))
+        || (plans.fonts.as_ref().is_some_and(Result::is_err) && found(&sites.font_resolve))
         || (plans.composer.as_ref().is_some_and(Result::is_err)
             && composer_sites.into_iter().all(found))
         || (plans.reveal.as_ref().is_some_and(Result::is_err)
@@ -430,6 +434,9 @@ fn run() -> Result<Report, String> {
     let palette = install_ui(plans.palette, |plan| unsafe {
         palette::install(&image, plan)
     });
+    let fonts = install_ui(plans.fonts, |function| unsafe {
+        crate::fonts::install(&image, function)
+    });
     let composer = install_ui(plans.composer, |plan| unsafe {
         composer::install(&image, plan)
     });
@@ -468,6 +475,7 @@ fn run() -> Result<Report, String> {
         redraw,
         send,
         palette,
+        fonts,
         composer,
         reveal,
         projection,
@@ -521,6 +529,7 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
             ("Message sending", always(&report.send)),
             ("Theme colours", report.palette.clone().map(|tokens| tokens.map(drop))),
             ("Theme backgrounds", always(&report.backdrop)),
+            ("Theme fonts", report.fonts.clone()),
             ("Composer button", report.composer.clone()),
             ("Message decryption", report.reveal.clone()),
             ("Attachments and embeds", report.projection.clone()),

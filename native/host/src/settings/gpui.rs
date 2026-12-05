@@ -1700,10 +1700,12 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
             (None, None) => about,
         };
         let unknown = crate::palette::unknown_tokens(theme.colors.keys());
-        let note = match unknown.len() {
-            0 => None,
-            1 => Some(format!("{} is not a Phoenix colour", unknown[0])),
-            count => Some(format!("{count} colours Phoenix does not have")),
+        let note = match (unknown.len(), theme.missing_fonts.as_slice()) {
+            (1, _) => Some(format!("{} is not a Phoenix colour", unknown[0])),
+            (0, []) => None,
+            (0, [font]) => Some(format!("{font} is not installed")),
+            (0, [first, ..]) => Some(format!("{first} and other fonts are not installed")),
+            (count, _) => Some(format!("{count} colours Phoenix does not have")),
         };
         theme_card(
             ui,

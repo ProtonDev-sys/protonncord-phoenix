@@ -27,9 +27,15 @@
 //!
 //! One theme is active at a time; its ID is kept in `themes\.active`.
 
-use crate::{backdrop, palette, plugins};
+use crate::{backdrop, fonts::Fonts, palette, plugins};
 use serde::Deserialize;
-use std::{collections::BTreeMap, ffi::c_void, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ffi::c_void,
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 /// What Phoenix is given to draw with: the active theme's colours over
 /// those of the Phoenix theme it is based on, its saturation and its
@@ -42,28 +48,43 @@ pub(crate) struct Look {
     /// How the panels of a gradient client theme are painted, where the
     /// theme colours its panels.
     pub(crate) recolour: Option<backdrop::Recolour>,
+    /// Installed fonts only.
+    pub(crate) fonts: Fonts,
 }
 
 impl Look {
-    /// What `theme` asks for; Discord's own look without one.
-    pub(crate) fn of(theme: Option<&ThemeEntry>) -> Self {
-        let mut colors = theme
-            .and_then(|theme| theme.base.as_deref())
-            .and_then(palette::builtin)
-            .cloned()
-            .unwrap_or_default();
+    /// What `theme` asks for, Discord's own look without one, with the
+    /// plugins' layers over it, later ones over earlier.
+    pub(crate) fn of(theme: Option<&ThemeEntry>, layers: &[Layer]) -> Self {
+        // A layer's base replaces the theme's, under the theme's colours.
+        let base = layers
+            .iter()
+            .rev()
+            .find_map(|layer| layer.base.as_deref())
+            .or_else(|| theme.and_then(|theme| theme.base.as_deref()));
+        let mut colors = base.and_then(palette::builtin).cloned().unwrap_or_default();
         if let Some(theme) = theme {
             colors.extend(theme.colors.iter().map(|(token, &colour)| (token.clone(), colour)));
         }
+        let mut saturation = theme.and_then(|theme| theme.saturation).unwrap_or(1.0);
+        let mut panels = theme.and_then(|theme| theme.panels);
+        let mut fonts = theme.map(|theme| theme.fonts.clone()).unwrap_or_default();
+        for layer in layers {
+            colors.extend(layer.colors.iter().map(|(token, &colour)| (token.clone(), colour)));
+            saturation = layer.saturation.unwrap_or(saturation);
+            panels = layer.panels.or(panels);
+            fonts = layer.fonts.clone().over(&fonts);
+        }
         Self {
             colors,
-            saturation: theme.and_then(|theme| theme.saturation).unwrap_or(1.0),
+            saturation,
             background: theme
                 .and_then(|theme| theme.background.clone())
                 .filter(|background| backdrop::failure(&background.path).is_none()),
             recolour: None,
+            fonts: fonts.installed(),
         }
-        .with_recolour(theme.and_then(|theme| theme.panels))
+        .with_recolour(panels)
     }
 
     /// Works out how the panels of a gradient client theme are painted:
@@ -84,6 +105,94 @@ impl Look {
     pub(crate) fn surfaces(&self) -> f32 {
         self.background.as_ref().map_or(1.0, |background| background.surfaces)
     }
+}
+
+/// What a plugin lays over the active theme through `protoncord.theme`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Layer {
+    pub(crate) base: Option<String>,
+    pub(crate) colors: BTreeMap<String, u32>,
+    pub(crate) saturation: Option<f32>,
+    pub(crate) panels: Option<u32>,
+    pub(crate) fonts: Fonts,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayerManifest {
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    colors: BTreeMap<String, String>,
+    #[serde(default)]
+    saturation: Option<f32>,
+    #[serde(default)]
+    panels: Option<String>,
+    #[serde(default)]
+    fonts: FontsManifest,
+}
+
+impl Layer {
+    /// A layer from its JSON: `base`, `colors`, `saturation`, `panels` and
+    /// `fonts` as in `theme.json`. Empty text is an empty layer.
+    pub(crate) fn parse(json: &str) -> Result<Self, String> {
+        if json.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        let manifest: LayerManifest = serde_json::from_str(json).map_err(|error| error.to_string())?;
+        if manifest.colors.len() > MAX_COLORS {
+            return Err(format!("more than {MAX_COLORS} colours"));
+        }
+        let mut colors = BTreeMap::new();
+        for (token, value) in &manifest.colors {
+            let colour = parse_color(value).ok_or_else(|| format!("{token} is not a colour: {value}"))?;
+            colors.insert(token.trim().to_owned(), colour);
+        }
+        let saturation = manifest.saturation;
+        if saturation.is_some_and(|saturation| !(0.0..=1.0).contains(&saturation)) {
+            return Err("saturation must be from 0 to 1".into());
+        }
+        let panels = manifest
+            .panels
+            .as_deref()
+            .map(|colour| parse_color(colour).ok_or_else(|| format!("panels is not a colour: {colour}")))
+            .transpose()?;
+        let base = manifest.base.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+        if let Some(base) = base.as_deref().filter(|base| !BASES.contains(base)) {
+            return Err(format!("base must be dark, darker, midnight or light, not {base}"));
+        }
+        Ok(Self { base, colors, saturation, panels, fonts: manifest.fonts.read()? })
+    }
+}
+
+/// Each plugin's layer, in the order they were first set.
+static LAYERS: Mutex<Vec<(u64, Layer)>> = Mutex::new(Vec::new());
+
+/// Sets, or with an empty layer removes, `owner`'s layer. Returns whether
+/// the layers changed.
+pub(crate) fn set_layer(owner: u64, layer: Layer) -> bool {
+    let mut layers = LAYERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = layers.iter().position(|(known, _)| *known == owner);
+    match (at, layer == Layer::default()) {
+        (Some(at), true) => {
+            layers.remove(at);
+            true
+        }
+        (Some(at), false) if layers[at].1 != layer => {
+            layers[at].1 = layer;
+            true
+        }
+        (None, false) => {
+            layers.push((owner, layer));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The plugins' layers, earliest first.
+pub(crate) fn layers() -> Vec<Layer> {
+    LAYERS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, layer)| layer.clone()).collect()
 }
 
 /// The file, beside the theme folders, naming the active theme.
@@ -111,6 +220,10 @@ pub(crate) struct ThemeEntry {
     pub(crate) saturation: Option<f32>,
     /// One colour for the panels of a gradient client theme.
     pub(crate) panels: Option<u32>,
+    /// The fonts it draws Phoenix's text in.
+    pub(crate) fonts: Fonts,
+    /// Those of its fonts Windows does not have, as of when it was read.
+    pub(crate) missing_fonts: Vec<String>,
     /// Why the theme cannot be applied, if it cannot.
     pub(crate) error: Option<String>,
 }
@@ -131,6 +244,26 @@ struct Manifest {
     saturation: Option<f32>,
     #[serde(default)]
     panels: Option<String>,
+    #[serde(default)]
+    fonts: FontsManifest,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct FontsManifest {
+    #[serde(default)]
+    pub(crate) text: Option<String>,
+    #[serde(default)]
+    pub(crate) code: Option<String>,
+    #[serde(default)]
+    pub(crate) headings: Option<String>,
+}
+
+impl FontsManifest {
+    /// The families named, checked.
+    pub(crate) fn read(&self) -> Result<Fonts, String> {
+        let slot = |name: &Option<String>| name.as_deref().map_or(Ok(None), crate::fonts::family);
+        Ok(Fonts { text: slot(&self.text)?, code: slot(&self.code)?, headings: slot(&self.headings)? })
+    }
 }
 
 #[derive(Deserialize)]
@@ -395,7 +528,9 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
         .map(|spec| background(folder, spec, panels.clone().ok().flatten()))
         .transpose();
     let base = manifest.base.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+    let fonts = manifest.fonts.read();
     let errors = [
+        fonts.as_ref().err().map(|error| format!("fonts: {error}")),
         background.as_ref().err().cloned(),
         panels.as_ref().err().cloned(),
         base.as_ref()
@@ -416,6 +551,8 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
         base,
         saturation: manifest.saturation,
         panels: panels.ok().flatten(),
+        missing_fonts: fonts.as_ref().map(|fonts| fonts.missing().into_iter().map(str::to_owned).collect()).unwrap_or_default(),
+        fonts: fonts.unwrap_or_default(),
         error: errors.into_iter().flatten().next(),
     })
 }
@@ -628,15 +765,60 @@ mod tests {
             panels,
             ..ThemeEntry::default()
         };
-        assert_eq!(Look::of(None).recolour, None);
-        assert_eq!(Look::of(None).saturation, 1.0);
-        assert_eq!(Look::of(Some(&theme(&[("text-default", 0xffff_ffff)], None, None))).recolour, None);
-        let surfaces = Look::of(Some(&theme(&[("background-base-low", 0x0055_00ff)], None, None)));
+        assert_eq!(Look::of(None, &[]).recolour, None);
+        assert_eq!(Look::of(None, &[]).saturation, 1.0);
+        assert_eq!(Look::of(Some(&theme(&[("text-default", 0xffff_ffff)], None, None)), &[]).recolour, None);
+        let surfaces = Look::of(Some(&theme(&[("background-base-low", 0x0055_00ff)], None, None)), &[]);
         assert_eq!(surfaces.recolour, Some(backdrop::Recolour { panels: None, surfaces: true, saturation: 1.0 }));
-        let grey = Look::of(Some(&theme(&[], Some(0.0), None)));
+        let grey = Look::of(Some(&theme(&[], Some(0.0), None)), &[]);
         assert_eq!(grey.recolour, Some(backdrop::Recolour { panels: None, surfaces: false, saturation: 0.0 }));
-        let panels = Look::of(Some(&theme(&[], None, Some(0xff00_00ff)))).recolour.unwrap();
+        let panels = Look::of(Some(&theme(&[], None, Some(0xff00_00ff))), &[]).recolour.unwrap();
         assert_eq!(panels.panels, Some([0.0, 1.0, 0.5]));
         assert_eq!(surfaces.surfaces(), 1.0);
+    }
+
+    #[test]
+    fn plugin_layers_go_over_the_theme_in_order() {
+        let theme = ThemeEntry {
+            colors: Arc::new([("text-default".to_owned(), 0x1111_11ff), ("text-muted".to_owned(), 0x2222_22ff)].into()),
+            saturation: Some(0.5),
+            fonts: Fonts { text: Some("Theme Sans".into()), code: Some("Theme Mono".into()), headings: None },
+            ..ThemeEntry::default()
+        };
+        let first = Layer::parse(r##"{"colors": {"text-default": "#333333"}, "saturation": 0.2, "fonts": {"text": "First"}}"##).unwrap();
+        let second = Layer::parse(r##"{"colors": {"text-default": "#444444", "text-link": "#555555"}}"##).unwrap();
+        let look = Look::of(Some(&theme), &[first, second]);
+        assert_eq!(look.colors["text-default"], 0x4444_44ff);
+        assert_eq!(look.colors["text-muted"], 0x2222_22ff);
+        assert_eq!(look.colors["text-link"], 0x5555_55ff);
+        assert_eq!(look.saturation, 0.2);
+        // Layers count without a theme too.
+        let alone = Look::of(None, &[Layer::parse(r##"{"panels": "#ff0000"}"##).unwrap()]);
+        assert!(alone.recolour.is_some_and(|recolour| recolour.panels.is_some()));
+    }
+
+    #[test]
+    fn a_layer_is_checked_like_a_theme() {
+        assert_eq!(Layer::parse("").unwrap(), Layer::default());
+        assert_eq!(Layer::parse(" {} ").unwrap(), Layer::default());
+        assert!(Layer::parse(r#"{"colours": {}}"#).is_err());
+        assert!(Layer::parse(r#"{"colors": {"text-default": "white"}}"#).is_err());
+        assert!(Layer::parse(r#"{"saturation": 2}"#).is_err());
+        assert!(Layer::parse(r#"{"base": "sepia"}"#).is_err());
+        assert_eq!(Layer::parse(r#"{"base": " Light "}"#).unwrap().base.as_deref(), Some("light"));
+        assert!(Layer::parse(r#"{"fonts": {"text": "a\nb"}}"#).is_err());
+    }
+
+    #[test]
+    fn layers_are_kept_per_plugin() {
+        let colour = Layer::parse(r##"{"colors": {"text-default": "#000000"}}"##).unwrap();
+        assert!(set_layer(901, colour.clone()));
+        assert!(!set_layer(901, colour));
+        assert!(set_layer(902, Layer::parse(r#"{"saturation": 0}"#).unwrap()));
+        let mine = |layers: Vec<Layer>| layers.into_iter().filter(|layer| *layer != Layer::default()).count();
+        assert!(mine(layers()) >= 2);
+        assert!(set_layer(901, Layer::default()));
+        assert!(!set_layer(901, Layer::default()));
+        assert!(set_layer(902, Layer::default()));
     }
 }

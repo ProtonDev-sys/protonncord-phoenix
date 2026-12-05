@@ -17,6 +17,7 @@ pub(super) fn revoke(owner: u64) {
     spotify::revoke(owner);
     blocked_messages::revoke(owner);
     requests::revoke(owner);
+    super::theme::revoke(owner);
     crate::send::set_send_hook(owner, None);
     crate::render::revoke(owner);
     crate::metrics::revoke(owner);
@@ -352,7 +353,7 @@ pub(super) unsafe extern "C" fn notify_quests(context: *mut c_void, title: PcStr
 /// The calling plugin's context, if it has the interface and every one of
 /// the permissions in `needs`, each written as `grants::Scopes::holds`
 /// takes them. An interface by itself allows nothing of the user's.
-fn permitted(
+pub(super) fn permitted(
     context: *mut c_void,
     capability: &str,
     needs: &[&str],

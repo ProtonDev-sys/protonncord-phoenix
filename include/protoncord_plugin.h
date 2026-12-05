@@ -551,6 +551,30 @@ typedef struct pc_render_api_v1 {
     pc_status (PC_CALL *refresh)(void *context);
 } pc_render_api_v1;
 
+/* Lookup "protoncord.theme" (since 1.9) with the "theme" capability; every
+ * function needs the discord:interface permission. Phoenix draws with its
+ * own colours, then the active theme's, then each plugin's layer, later
+ * plugins over earlier ones. A layer is JSON with theme.json's base,
+ * colors, saturation, panels and fonts keys.
+ * read writes {"active", "themes": [{"id", "name", "description",
+ * "usable"}], "saturation", "fonts": {"text", "code", "headings"}}.
+ * select switches to a theme by ID or name, or to Discord's colours for an
+ * empty one, and saves the choice: PC_NOT_FOUND for no such theme,
+ * PC_INVALID_STATE for one that cannot be used.
+ * color gives a token's colour now, 0xRRGGBBAA: PC_NOT_FOUND for a token
+ * Phoenix does not have.
+ * set_layer replaces this plugin's layer; empty text, or unloading, removes
+ * it. PC_INVALID_ARGUMENT for JSON that is not a layer. */
+typedef struct pc_theme_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *read)(void *context, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *select)(void *context, pc_str theme);
+    pc_status (PC_CALL *color)(void *context, pc_str token, uint32_t *rgba);
+    pc_status (PC_CALL *set_layer)(void *context, pc_str layer);
+} pc_theme_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -809,6 +833,7 @@ static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 l
 static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
 static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
+static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -834,7 +859,7 @@ _Static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 la
 _Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 _Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 _Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-_Static_assert(sizeof(pc_desktop_api_v1) == 64, "unexpected pc_desktop_api_v1 layout");
+_Static_assert(sizeof(pc_desktop_api_v1) == 80, "unexpected pc_desktop_api_v1 layout");
 _Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 _Static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
@@ -845,6 +870,7 @@ _Static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 
 _Static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
 _Static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 _Static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
+_Static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

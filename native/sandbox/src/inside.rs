@@ -979,6 +979,47 @@ unsafe extern "C" fn render_refresh(_: *mut c_void) -> Status {
     status(host::RENDER_REFRESH, |_| {})
 }
 
+unsafe extern "C" fn theme_read(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe { written(ask(host::THEME_READ, |_| {}), sink) }
+}
+
+unsafe extern "C" fn theme_select(_: *mut c_void, theme: PcStr) -> Status {
+    // SAFETY: the plugin lends the name for this call.
+    let theme = check!(unsafe { text(theme) });
+    status(host::THEME_SELECT, |request| {
+        request.str(theme);
+    })
+}
+
+unsafe extern "C" fn theme_color(_: *mut c_void, token: PcStr, rgba: *mut u32) -> Status {
+    if rgba.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the token for this call.
+    let token = check!(unsafe { text(token) });
+    // SAFETY: `rgba` was checked.
+    unsafe {
+        numbered(
+            ask(host::THEME_COLOR, |request| {
+                request.str(token);
+            }),
+            rgba,
+        )
+    }
+}
+
+unsafe extern "C" fn theme_set_layer(_: *mut c_void, layer: PcStr) -> Status {
+    // SAFETY: the plugin lends the layer for this call.
+    let layer = check!(unsafe { text(layer) });
+    status(host::THEME_SET_LAYER, |request| {
+        request.str(layer);
+    })
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1421,6 +1462,7 @@ struct Tables {
     send: SendApiV1,
     client: ClientApiV1,
     render: RenderApiV1,
+    theme: ThemeApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1447,6 +1489,7 @@ impl Tables {
             protocol::SEND => (&raw const self.send).cast(),
             protocol::CLIENT => (&raw const self.client).cast(),
             protocol::RENDER => (&raw const self.render).cast(),
+            protocol::THEME => (&raw const self.theme).cast(),
             _ => null(),
         }
     }
@@ -1623,6 +1666,15 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_renderer: render_set_renderer,
         refresh: render_refresh,
+    },
+    theme: ThemeApiV1 {
+        struct_size: size_of::<ThemeApiV1>() as u32,
+        version: THEME_INTERFACE_VERSION,
+        context: null_mut(),
+        read: theme_read,
+        select: theme_select,
+        color: theme_color,
+        set_layer: theme_set_layer,
     },
 };
 

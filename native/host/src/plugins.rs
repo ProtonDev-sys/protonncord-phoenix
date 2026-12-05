@@ -26,6 +26,7 @@ mod secrets;
 mod storage;
 mod system;
 mod tasks;
+mod theme;
 
 use self::{
     features::{InterfaceLookup, LiveInterface},
@@ -54,6 +55,7 @@ use protoncord_phoenix_api::{
     NET_INTERFACE_VERSION, NetApiV1, REQUESTS_INTERFACE_VERSION, RequestsApiV1, SEND_INTERFACE_VERSION, SendApiV1,
     CLIENT_INTERFACE_VERSION, ClientApiV1,
     RENDER_INTERFACE_VERSION, RenderApiV1,
+    THEME_INTERFACE_VERSION, ThemeApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -324,6 +326,7 @@ struct PluginContext {
     send: SendApiV1,
     client: ClientApiV1,
     render: RenderApiV1,
+    theme: ThemeApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -541,6 +544,15 @@ impl PluginContext {
                 set_renderer: extensions::set_renderer,
                 refresh: extensions::refresh_render,
             },
+            theme: ThemeApiV1 {
+                struct_size: size_of::<ThemeApiV1>() as u32,
+                version: THEME_INTERFACE_VERSION,
+                context: null_mut(),
+                read: theme::read,
+                select: theme::select,
+                color: theme::color,
+                set_layer: theme::set_layer,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -573,6 +585,7 @@ impl PluginContext {
             (&raw mut (*raw).send.context).write(pointer);
             (&raw mut (*raw).client.context).write(pointer);
             (&raw mut (*raw).render.context).write(pointer);
+            (&raw mut (*raw).theme.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -2973,6 +2986,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Send => (&raw const context.send).cast(),
                     LiveInterface::Client => (&raw const context.client).cast(),
                     LiveInterface::Render => (&raw const context.render).cast(),
+                    LiveInterface::Theme => (&raw const context.theme).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

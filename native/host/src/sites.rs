@@ -76,12 +76,13 @@ pub(crate) struct Sites {
     pub(crate) blocked_reply_call: Site,
     pub(crate) deferred_any: Site,
     pub(crate) hitbox_insert: Site,
+    pub(crate) font_resolve: Site,
     /// Every tweak's sites, in the order of `tweaks::names`.
     pub(crate) tweaks: Vec<Site>,
 }
 
 const FORMAT: &str = "protoncord-sites 18";
-const NAMES: [&str; 58] = [
+const NAMES: [&str; 59] = [
     "gate",
     "label",
     "visibility",
@@ -140,6 +141,7 @@ const NAMES: [&str; 58] = [
     "blocked_reply_call",
     "deferred_any",
     "hitbox_insert",
+    "font_resolve",
 ];
 
 /// The names of the sites every build has a line for, before the tweaks'.
@@ -251,6 +253,11 @@ impl Sites {
             blocked_reply_call: blocked.reply_call,
             deferred_any: Err("not searched for".into()),
             hitbox_insert: Err("not searched for".into()),
+            font_resolve: if ui.theme {
+                crate::fonts::find(&anchors)
+            } else {
+                Err("not selected at startup".into())
+            },
             tweaks: crate::tweaks::find(image),
         };
         // These start from the page builders, which the sites above place.
@@ -318,6 +325,7 @@ impl Sites {
             &self.blocked_reply_call,
             &self.deferred_any,
             &self.hitbox_insert,
+            &self.font_resolve,
         ]
     }
 
@@ -382,6 +390,7 @@ impl Sites {
             blocked_reply_call: next()?,
             deferred_any: next()?,
             hitbox_insert: next()?,
+            font_resolve: next()?,
             tweaks: fields.collect(),
         })
     }

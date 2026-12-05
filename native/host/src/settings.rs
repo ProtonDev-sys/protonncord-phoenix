@@ -801,6 +801,91 @@ pub(crate) fn background_failed() {
     crate::window::refresh();
 }
 
+/// A plugin's layer changed: Phoenix is drawn with the layers as they are.
+pub(crate) fn layers_changed() {
+    let catalog = CATALOG.read().unwrap_or_else(PoisonError::into_inner);
+    let changed = apply_look(&catalog);
+    drop(catalog);
+    if changed && crate::startup::palette_status().is_ok() {
+        crate::theme::repaint(None);
+    }
+}
+
+/// Why a theme could not be chosen by name.
+pub(crate) enum NotChosen {
+    /// No theme has that ID or name.
+    Missing,
+    /// It cannot be used; the Themes page says why.
+    Broken,
+    /// The choice could not be saved.
+    Failed(String),
+}
+
+/// Switches to the theme with this ID or name (ignoring case), or to
+/// Discord's own colours for an empty one, as its switch on the Themes page
+/// does.
+pub(crate) fn choose_theme(name: &str) -> Result<(), NotChosen> {
+    let name = name.trim();
+    let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
+    let (id, enabled) = if name.is_empty() {
+        match catalog.active_theme.clone() {
+            Some(active) => (active, false),
+            None => return Ok(()),
+        }
+    } else {
+        let theme = catalog
+            .themes
+            .iter()
+            .find(|theme| theme.id == name)
+            .or_else(|| catalog.themes.iter().find(|theme| theme.name.eq_ignore_ascii_case(name)))
+            .ok_or(NotChosen::Missing)?;
+        if theme.error.is_some() {
+            return Err(NotChosen::Broken);
+        }
+        (theme.id.clone(), true)
+    };
+    let applied = catalog.toggle_theme(&id, enabled).map_err(NotChosen::Failed)? && update_active_colors(&catalog);
+    drop(catalog);
+    if applied {
+        crate::theme::repaint(None);
+    }
+    crate::window::refresh();
+    Ok(())
+}
+
+/// The themes and what Phoenix is drawn with, as JSON for
+/// `protoncord.theme`.
+pub(crate) fn theme_report() -> String {
+    let catalog = CATALOG.read().unwrap_or_else(PoisonError::into_inner);
+    let themes: Vec<serde_json::Value> = catalog
+        .themes
+        .iter()
+        .map(|theme| {
+            serde_json::json!({
+                "id": theme.id,
+                "name": theme.name,
+                "description": theme.description,
+                "usable": theme.error.is_none(),
+            })
+        })
+        .collect();
+    let active = catalog.selected_theme().map(|theme| theme.id.clone());
+    drop(catalog);
+    let applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (saturation, fonts) = applied
+        .as_ref()
+        .map(|look| (look.saturation, look.fonts.clone()))
+        .unwrap_or((1.0, crate::fonts::Fonts::default()));
+    drop(applied);
+    serde_json::json!({
+        "active": active,
+        "themes": themes,
+        "saturation": saturation,
+        "fonts": { "text": fonts.text, "code": fonts.code, "headings": fonts.headings },
+    })
+    .to_string()
+}
+
 /// The colours, saturation and background last given to the palette and
 /// the backdrop, to tell whether anything changed.
 static APPLIED: Mutex<Option<crate::theme::Look>> = Mutex::new(None);
@@ -808,13 +893,27 @@ static APPLIED: Mutex<Option<crate::theme::Look>> = Mutex::new(None);
 /// Gives the palette and the backdrop what the active theme asks for, or
 /// Discord's own look. Returns whether any of it changed.
 fn apply_look(catalog: &Catalog) -> bool {
-    let look = crate::theme::Look::of(catalog.selected_theme());
+    let look = crate::theme::Look::of(catalog.selected_theme(), &crate::theme::layers());
     let mut applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
     if applied.as_ref() == Some(&look) {
         return false;
     }
     let mut changed = crate::palette::set_surface_opacity(look.surfaces());
     changed |= crate::palette::set_saturation(look.saturation);
+    if crate::fonts::set(&look.fonts) {
+        changed = true;
+        let name = |font: &Option<String>| font.clone().unwrap_or_else(|| "Phoenix's".into());
+        crate::log(
+            "theme",
+            "INFO",
+            &format!(
+                "fonts: text {}, code {}, headings {}",
+                name(&look.fonts.text),
+                name(&look.fonts.code),
+                name(&look.fonts.headings)
+            ),
+        );
+    }
     crate::backdrop::set(look.background.clone());
     crate::backdrop::set_recolour(look.recolour);
     if crate::startup::palette_status().is_ok() {
