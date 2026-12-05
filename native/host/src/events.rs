@@ -381,7 +381,17 @@ fn queue() -> &'static Queue {
 
 /// Called on the thread applying the dispatch, before its handler, with
 /// the handler's second and third arguments.
+/// The client state the last dispatch was applied to. Phoenix keeps one
+/// for the session, so `members.rs` reads servers and members from it.
+static STORE: AtomicUsize = AtomicUsize::new(0);
+
+/// Phoenix's client state, once a dispatch has been applied to it.
+pub(crate) fn store() -> Option<usize> {
+    Some(STORE.load(Ordering::Acquire)).filter(|&store| store >= 0x10000)
+}
+
 unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *const Dispatch) {
+    STORE.store(store as usize, Ordering::Release);
     let _ = std::panic::catch_unwind(|| {
         let wanted = WANTED.load(Ordering::Acquire);
         let learning = LEARNING.load(Ordering::Acquire);

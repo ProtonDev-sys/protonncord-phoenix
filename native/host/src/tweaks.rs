@@ -47,6 +47,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::profiles::TWEAK,
     &crate::navigation::TWEAK,
     &crate::presence::TWEAK,
+    &crate::members::TWEAK,
 ];
 
 /// What became of each tweak at startup.

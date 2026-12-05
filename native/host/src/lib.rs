@@ -18,6 +18,7 @@ mod events;
 mod gate;
 mod header;
 mod media;
+mod members;
 mod menus;
 mod metrics;
 mod navigation;

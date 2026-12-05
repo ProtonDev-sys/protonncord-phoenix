@@ -12,7 +12,7 @@
 //! worker threads of the host's, as `render.rs` does; a line is drawn as it
 //! is until its answer arrives, and then drawn again.
 
-use crate::{code, log, render, sites::Site, tweaks::Tweak, window};
+use crate::{code, log, members, render, sites::Site, tweaks::Tweak, window};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, memory};
 use serde::Deserialize;
@@ -25,6 +25,8 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(crate) const TWEAK: Tweak = Tweak {
@@ -435,6 +437,9 @@ const OFF_GUILD: usize = 0x0; // Option<u64>: tag, then the value at +8
 const OFF_WEBHOOK: usize = 0x10; // Option<u64>: tag, then the value at +8
 const OFF_NONCE: usize = 0x168;
 const OFF_PINNED: usize = 0x29a;
+const OFF_CHANNEL: usize = 0x1e0;
+const OFF_AUTHOR: usize = 0x1c0; // Arc<User>
+const OFF_USER_ID: usize = 0x50; // in the ArcInner<User>
 /// Discord's epoch, in milliseconds since 1970.
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 
@@ -450,6 +455,8 @@ struct Question {
     webhook: u64,
     /// The name's colour (the first, for a gradient), if it has one.
     color: Option<u32>,
+    /// The author in the message's server, if it is in one Phoenix has.
+    author: Option<members::Author>,
 }
 
 impl Question {
@@ -464,6 +471,27 @@ impl Question {
         value["webhook_id"] = serde_json::json!((self.webhook != 0).then(|| self.webhook.to_string()));
         value["utc_offset"] = serde_json::json!(utc_offset);
         value["color"] = serde_json::json!(self.color.map(|rgb| format!("#{rgb:06x}")));
+        let member = self.author.as_ref().and_then(|author| author.member.as_ref());
+        value["owner"] = serde_json::json!(self.author.as_ref().is_some_and(|author| author.owner));
+        value["roles"] = member.map_or(serde_json::Value::Null, |member| {
+            member
+                .roles
+                .iter()
+                .map(|role| {
+                    serde_json::json!({
+                        "id": role.id.to_string(),
+                        "name": role.name,
+                        "color": (role.color != 0).then(|| format!("#{:06x}", role.color)),
+                        "position": role.position,
+                        "permissions": role.permissions.to_string(),
+                        "hoist": role.hoist,
+                        "managed": role.managed,
+                        "mentionable": role.mentionable,
+                    })
+                })
+                .collect()
+        });
+        value["permissions"] = serde_json::json!(member.map(|member| member.permissions.to_string()));
         value.to_string()
     }
 }
@@ -837,7 +865,14 @@ unsafe fn nonce(msg: *const u8) -> Option<u64> {
 ///
 /// # Safety
 /// `msg` must point at a live Phoenix `Message`.
-unsafe fn question(msg: *const u8, id: u64, name: String, time: String, color: Option<u32>) -> Option<Question> {
+unsafe fn question(
+    msg: *const u8,
+    id: u64,
+    name: String,
+    time: String,
+    color: Option<u32>,
+    author: Option<members::Author>,
+) -> Option<Question> {
     let message = unsafe { render::snapshot(msg, id)? };
     let option = |offset: usize| -> u64 {
         let tag = unsafe { msg.add(offset).cast::<u64>().read() };
@@ -845,14 +880,98 @@ unsafe fn question(msg: *const u8, id: u64, name: String, time: String, color: O
     };
     Some(Question {
         message,
-        guild: option(OFF_GUILD),
+        guild: unsafe { server(msg) }.unwrap_or(0),
         name,
         time,
         pinned: unsafe { msg.add(OFF_PINNED).read() } == 1,
         nonce: unsafe { nonce(msg) },
         webhook: option(OFF_WEBHOOK),
         color,
+        author,
     })
+}
+
+/// The server `msg` was sent in: its own `guild_id`, or else its channel's,
+/// since messages loaded from history carry none.
+///
+/// # Safety
+/// `msg` must point at a live Phoenix `Message`.
+unsafe fn server(msg: *const u8) -> Option<u64> {
+    if unsafe { msg.add(OFF_GUILD).cast::<u64>().read() } == 1 {
+        return Some(unsafe { msg.add(OFF_GUILD + 8).cast::<u64>().read() }).filter(|&guild| guild != 0);
+    }
+    let channel = unsafe { msg.add(OFF_CHANNEL).cast::<u64>().read() };
+    members::channel_server(crate::events::store()?, channel)
+}
+
+/// The server of `msg` and its author's user ID, for a message in a server.
+///
+/// # Safety
+/// `msg` must point at a live Phoenix `Message`.
+unsafe fn author_ids(msg: *const u8) -> Option<(u64, u64)> {
+    let guild = unsafe { server(msg) }?;
+    let user = memory::read_usize(msg as usize + OFF_AUTHOR).and_then(|user| memory::read_usize(user + OFF_USER_ID))?;
+    Some((guild, user as u64))
+}
+
+/// What Phoenix's client state says of `user` in server `guild`.
+fn author_in_server((guild, user): (u64, u64)) -> Option<members::Author> {
+    members::author(crate::events::store()?, guild, user)
+}
+
+/// A line asked about before Phoenix had loaded its author as a member.
+struct Unloaded {
+    id: u64,
+    author: (u64, u64),
+    since: Instant,
+}
+
+static UNLOADED: Mutex<Vec<Unloaded>> = Mutex::new(Vec::new());
+static WATCHER: OnceLock<()> = OnceLock::new();
+/// How long a line waits for its author to load.
+const LOAD_WAIT: Duration = Duration::from_secs(60);
+
+/// Draws line `id` again once its author has loaded. Phoenix loads the
+/// members of the messages on screen soon after a channel opens, without
+/// drawing those rows again, so the line would keep its first answer.
+fn await_member(id: u64, author: (u64, u64)) {
+    let mut unloaded = UNLOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    if unloaded.len() < 512 && !unloaded.iter().any(|line| line.id == id) {
+        unloaded.push(Unloaded { id, author, since: Instant::now() });
+    }
+    drop(unloaded);
+    WATCHER.get_or_init(|| {
+        let _ = thread::Builder::new().name("protoncord-members".into()).spawn(watch_members);
+    });
+}
+
+fn watch_members() {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let waiting = std::mem::take(&mut *UNLOADED.lock().unwrap_or_else(PoisonError::into_inner));
+        if waiting.is_empty() {
+            continue;
+        }
+        let (loaded, still): (Vec<Unloaded>, Vec<Unloaded>) = waiting
+            .into_iter()
+            .partition(|line| author_in_server(line.author).is_some_and(|author| author.member.is_some()));
+        UNLOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(still.into_iter().filter(|line| line.since.elapsed() < LOAD_WAIT));
+        if loaded.is_empty() {
+            continue;
+        }
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        for line in loaded {
+            if cache.entries.contains_key(&line.id) {
+                cache.rebuild.insert(line.id);
+            }
+        }
+        REBUILDS.store(!cache.rebuild.is_empty(), Ordering::Release);
+        drop(cache);
+        window::refresh();
+    }
 }
 
 fn fnv(hash: u64, bytes: &[u8]) -> u64 {
@@ -866,6 +985,11 @@ fn observe(id: u64, msg: Option<*const u8>, name: &str, time: &str, color: Optio
     let epoch = EPOCH.load(Ordering::Acquire);
     // SAFETY: the row's `Message` lives while the row is drawn.
     let identified = msg.and_then(|msg| unsafe { render::identify(msg) }).filter(|(shown, _)| *shown == id);
+    // The author's roles: a line is asked about again once Phoenix loads the
+    // member or their roles change.
+    // SAFETY: as above.
+    let ids = identified.and(msg).and_then(|msg| unsafe { author_ids(msg) });
+    let author = ids.and_then(author_in_server);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.clock += 1;
     let clock = cache.clock;
@@ -880,6 +1004,12 @@ fn observe(id: u64, msg: Option<*const u8>, name: &str, time: &str, color: Optio
     let pinned = unsafe { msg.add(OFF_PINNED).read() };
     let revision = fnv(fnv(fnv(revision, name.as_bytes()), time.as_bytes()), &[pinned]);
     let revision = fnv(revision, &color.unwrap_or(u32::MAX).to_le_bytes());
+    let revision = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        author.hash(&mut hasher);
+        fnv(revision, &hasher.finish().to_le_bytes())
+    };
     let (ask, drawn) = match cache.entries.get_mut(&id) {
         Some(entry) if entry.revision == revision => {
             entry.used = clock;
@@ -904,7 +1034,12 @@ fn observe(id: u64, msg: Option<*const u8>, name: &str, time: &str, color: Optio
     };
     drop(cache);
     // SAFETY: as above.
-    if ask && let Some(question) = unsafe { question(msg, id, name.to_owned(), time.to_owned(), color) } {
+    if ask && let Some(question) = unsafe { question(msg, id, name.to_owned(), time.to_owned(), color, author) } {
+        if let Some(ids) = ids
+            && question.author.as_ref().is_none_or(|author| author.member.is_none())
+        {
+            await_member(id, ids);
+        }
         enqueue(Job { question, revision, epoch });
     }
     drawn
@@ -1012,10 +1147,21 @@ unsafe extern "C" fn closure_detour(out: usize, env: usize, c: usize, d: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn question() -> Question {
         let message = render::Snapshot::for_tests(1_300_000_000_000_000_000, 34, "hi");
-        Question { message, guild: 0, name: "Some One".into(), time: "Today at 12:00".into(), pinned: true, nonce: Some(5), webhook: 0, color: None }
+        Question {
+            message,
+            guild: 0,
+            name: "Some One".into(),
+            time: "Today at 12:00".into(),
+            pinned: true,
+            nonce: Some(5),
+            webhook: 0,
+            color: None,
+            author: None,
+        }
     }
 
     fn decorator(answer: impl Fn(&serde_json::Value) -> Option<String> + Send + Sync + 'static) -> Arc<Decorator> {
@@ -1031,9 +1177,43 @@ mod tests {
             assert_eq!(json["nonce"], "5");
             assert_eq!(json["utc_offset"], 60);
             assert_eq!(json["content"], "hi");
+            assert_eq!((&json["owner"], &json["roles"], &json["permissions"]), (&false.into(), &Value::Null, &Value::Null));
             None
         });
         assert_eq!(combine(&question(), &[seen], 60), Decoration::default());
+    }
+
+    #[test]
+    fn a_decorator_is_told_the_authors_roles() {
+        let role = |id: u64, name: &str, color: u32, position: i32, permissions: u64| members::Role {
+            id,
+            name: name.into(),
+            color,
+            position,
+            permissions,
+            hoist: false,
+            managed: id == 2,
+            mentionable: false,
+        };
+        let mut asked = question();
+        asked.author = Some(members::Author {
+            owner: true,
+            member: Some(members::Member {
+                roles: vec![role(3, "Mods", 0x00ff00, 5, 1 << 13), role(2, "Bots", 0, 1, 0)],
+                permissions: (1 << 13) | 1024,
+            }),
+        });
+        let seen = decorator(|json| {
+            assert_eq!(json["owner"], true);
+            assert_eq!(json["permissions"], "9216");
+            let roles = json["roles"].as_array().unwrap();
+            assert_eq!(roles.len(), 2);
+            assert_eq!((&roles[0]["id"], &roles[0]["name"], &roles[0]["color"]), (&"3".into(), &"Mods".into(), &"#00ff00".into()));
+            assert_eq!((&roles[0]["position"], &roles[0]["permissions"]), (&5.into(), &"8192".into()));
+            assert_eq!((&roles[1]["color"], &roles[1]["managed"]), (&Value::Null, &true.into()));
+            None
+        });
+        combine(&asked, &[seen], 0);
     }
 
     #[test]

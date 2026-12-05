@@ -41,7 +41,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.policy` | Host-held protection policies enforced at the request serializer and the HTTP transport, independently. | P0 |
 | `protoncord.uploads` | Upload interception and streaming, authenticated attachment download. | P0 |
 | `protoncord.render` | Message content projections: replace, decorate or hide what a message shows, everywhere it is shown. Text, small lines under a message, hiding, and leaving out its media or stickers are live (v1). | P0 |
-| `protoncord.header` | The author line above messages: the name, its colour, tags after it and the time (live, v1). Next: the compact layout, server roles for each author, and icons. | P1 |
+| `protoncord.header` | The author line above messages: the name, its colour, tags after it and the time, told the author's server roles and permissions (live, v1). Next: the compact layout, coloured tags and icons. | P1 |
 | `protoncord.ui` | Native widget builder, settings pages, message accessories, composer and header buttons, dialogs, toasts. | P0 |
 | `protoncord.events` | Typed subscriptions: messages, typing, presence, relationships, group DM members, voice, calls, read state; `READY`; names of users, conversations and servers; notifications; rules that silence users or ping once per DM in Phoenix's own notifications (live, v1). Next: reactions, server members, and the title, text and volume of Phoenix's own notifications. | P1 |
 | `protoncord.users` | Users, profiles, relationships, presence, notes. | P1 |
