@@ -444,6 +444,14 @@ A channel's menu gets **Your Last Message**, and a message's menu **Author's Las
 
 A message's menu gets **Jump to Reply**, which reads up to 200 messages after it and moves the chat to the first reply to it. If none of them replies, a small window says so. The plugin's page has two switches: count messages that mention the message's author, and replies to any of the author's messages.
 
+## FixImagesQuality
+
+Images in messages load at full resolution instead of at the size chat draws them, so they stay sharp when opened or on a screen with scaling. Images larger than 2000 by 1200 pixels' worth are loaded scaled down to that. **Original files** loads attachments as the files themselves; animated GIFs then always play. The drawn size does not change.
+
+## YoutubeAdblock
+
+YouTube embeds play without ads: the host adds a script of its own to the player, which takes the ads out of the video's data before YouTube's player reads it and skips one that plays anyway. A video already playing when the plugin is switched on keeps its ads.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

@@ -750,6 +750,30 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_song_link),
 }, Check {
+    folder: "fix-images-quality",
+    lines: &[
+        "[protonncord.fix-images-quality] active",
+        "[tweaks] Image quality: installed",
+        "image-quality is on, as a plugin asked",
+        "image-quality: an embedded image of 800 by 600 is asked for whole",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(send_a_large_image),
+}, Check {
+    folder: "youtube-adblock",
+    lines: &[
+        "[protonncord.youtube-adblock] active",
+        "[tweaks] YouTube ads: installed",
+        "youtube-adblock is on, as a plugin asked",
+        "youtube-adblock: added the ad blocker to an embed's player",
+    ],
+    // The script says on the player that it ran; links Phoenix would open
+    // in the browser are refused and logged.
+    environment: &[("PROTONCORD_PROBE_YOUTUBE", "1"), ("PROTONCORD_PROBE_OPEN", "1")],
+    within: Duration::from_secs(120),
+    action: Some(play_a_youtube_embed),
+}, Check {
     folder: "show-roles-in-chat",
     lines: &["[protonncord.show-roles-in-chat] active", "[tweaks] Server roles: installed", "a plugin decorated an author line"],
     environment: &[],
@@ -2306,6 +2330,80 @@ fn send_a_song_link(phoenix: &Phoenix, captures: &Path) -> Result {
     if !under.iter().any(|line| line.contains("Deezer") && line.contains("TIDAL")) {
         return Err(format!("the other services are not under the link, which reads {under:?}; see song-sent.bmp"));
     }
+    Ok(())
+}
+
+/// An image of 800 by 600 pixels, larger than chat draws it.
+const LARGE_IMAGE: &str = "https://upload.wikimedia.org/wikipedia/commons/4/47/PNG_transparency_demonstration_1.png";
+
+/// Sends a link to an image larger than chat draws it, waits for the host
+/// to say Phoenix asked for it whole, and checks it is drawn.
+fn send_a_large_image(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "quality")?;
+    let (line, _) = send_another(window, captures, "quality", &format!("image quality check {LARGE_IMAGE}"))?;
+    phoenix.wait_for_log("image-quality: an embedded image of 800 by 600 is asked for whole", 1, Duration::from_secs(40))?;
+    thread::sleep(Duration::from_secs(5));
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let (capture, lines) = at_present(window, captures, "quality-shown")?;
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or("the sent line is not shown; see quality-shown.bmp")?;
+    // The picture's red, green and blue dice.
+    let (left, top) = (sent.x, sent.bottom + 4);
+    let coloured = pixels_where(&capture, (left, top, (left + 500).min(capture.width), (top + 400).min(capture.height)), |[r, g, b]| {
+        let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+        high > 150 && high - low > 90
+    });
+    println!("FixImagesQuality: {coloured} brightly coloured pixels under the line.");
+    if coloured < 2000 {
+        return Err(format!("the image is not drawn under the sent line ({coloured} coloured pixels); see quality-shown.bmp"));
+    }
+    Ok(())
+}
+
+/// The first video on YouTube, which plays embedded.
+const VIDEO: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+
+/// Sends a YouTube link, plays its embed, and reads on the player that the
+/// host's script ran there.
+fn play_a_youtube_embed(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "youtube")?;
+    let (line, _) = send_another(window, captures, "youtube", &format!("youtube check {VIDEO}"))?;
+    thread::sleep(Duration::from_secs(5));
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    screen::hover(window, screen::capture(window)?.width / 2, 20);
+    thread::sleep(Duration::from_secs(1));
+    let (capture, lines) = at_present(window, captures, "youtube-embed")?;
+    let under = below(&lines, stamp)?;
+    println!("YoutubeAdblock: under the link: {:?}", under.iter().take(6).map(|line| line.text.as_str()).collect::<Vec<_>>());
+    let title = under
+        .iter()
+        .find(|line| line.text.contains("Me at the zoo"))
+        .ok_or("the embed's title is not under the link; see youtube-embed.bmp")?;
+    // The thumbnail is under the title, its play button in the middle.
+    let (x, y) = (title.x + 200, (title.bottom + 115).min(capture.height - 80));
+    screen::click(window, x, y);
+    phoenix.wait_for_log("youtube-adblock: added the ad blocker to an embed's player", 1, Duration::from_secs(20))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        thread::sleep(Duration::from_secs(3));
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join("youtube-playing.bmp"));
+        let lines = screen::read_text(&capture)?;
+        // The note may wrap after "YouTube".
+        if lines.iter().any(|line| squeezed(&line.text).contains("protonncordyoutube")) {
+            println!("YoutubeAdblock: the player reads that the script ran.");
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the player does not show that the script ran; see youtube-playing.bmp".into());
+        }
+    }
+    // Stop the video: the Escape key leaves the player as it is, so the
+    // conversation is left instead.
+    screen::press_escape(window);
     Ok(())
 }
 

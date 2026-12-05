@@ -45,6 +45,13 @@ pub const TWEAK_NOTIFICATION_VOLUME: &str = "notification-volume";
 /// requests, or both: the value is `friends`, `requests`, or both separated
 /// by a comma. Needs `discord: interface`.
 pub const TWEAK_NO_PENDING_COUNT: &str = "no-pending-count";
+/// Images in chat load at full resolution (`full`: at most 2000 by 1200
+/// pixels' worth, scaled down beyond), or attachments as their original
+/// file (`original`). Needs `discord: interface`.
+pub const TWEAK_IMAGE_QUALITY: &str = "image-quality";
+/// YouTube embeds play without ads: the host adds a script of its own to
+/// the player's view. Needs `discord: interface`.
+pub const TWEAK_YOUTUBE_ADBLOCK: &str = "youtube-adblock";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
