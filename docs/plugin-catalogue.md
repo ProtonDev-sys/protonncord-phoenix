@@ -176,7 +176,7 @@ Needs: author-line decorations from `header` (live), and `profiles`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | done for author lines: names Phoenix draws plain get their top role's colour. Mentions, member list headers, voice users, reactors, polls and message text are not coloured: none of them can be changed by a plugin yet |
+| RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | done for author lines: names Phoenix draws plain get their top role's colour. Mentions, member list headings, voice users, reactors, polls and message text are not coloured: none of them can be changed by a plugin yet (a heading of the member list has a title but no colour of its own) |
 | IrcColors | Gives every user's name a colour of its own, from their user ID | done |
 | BetterRoleDot | Show both role dot and coloured names | planned: Phoenix builds the role dot with the name on author lines, but where it picks the dot or the coloured name is not found |
 | CustomUserColors | Draws the names of users you list in colours you pick | done |
@@ -230,10 +230,10 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned: Phoenix's role editor is not mapped yet, and a check needs a server where the test account manages roles |
 | PermissionFreeWill | Change permissions that lock you out, without the warning | planned: a check would change a server's permissions, which tests may not do |
 | BetterRoleContext | Copy a role's colour, icon or ID from its menu | done: Copy Role Color on a role's menu, and Phoenix's own menu has Copy Role ID; viewing the role's icon is not done, as the host does not read it yet |
-| ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned: `protoncord.profiles` can add lines to a profile but not catch a click on Phoenix's role pills, and the member list's rows are not mapped yet |
+| ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned: `protoncord.profiles` can add lines to a profile but not catch a click on Phoenix's role pills, and the member list's rows (`protoncord.member_list`) take a name and tags but no clicks |
 | InRole | See who has a role from its menu | done: View Members in Role lists the members Phoenix knows of; the `/inrole` command is not done, as command options cannot be a role yet |
 | AlwaysExpandRoles | Show all of someone's roles in their profile | planned: `protoncord.profiles` can add lines to a profile but not change Phoenix's own role list, and no collapsed role list was found in Phoenix yet |
-| NoRoleHeaders | Member list without role headings | planned: needs Phoenix's member list (`state-core\member_list.rs`), which groups rows by role, found on both builds |
+| NoRoleHeaders | Member list without role headings | planned: the role groups and their headings come from Discord in `GUILD_MEMBER_LIST_UPDATE`, whose later updates name rows by their place in the list; leaving the headings out means rewriting that dispatch and every later update's places, which the host does not do yet |
 | ServerInfo | A server's details from its menu | done: **Server Info** on a server's menu shows its ID, age, owner, members, roles, boosts, verification and invite link, with **Copy** |
 | MemberCount | Show member count on the server tooltip | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and member counts, which no interface gives plugins yet |
 | BetterFolders | Display servers from folder on dedicated sidebar | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds |
@@ -279,13 +279,13 @@ Needs: `protoncord.users` and `protoncord.profiles`
 | PlatformIndicators | Show indicators in the member list | done for the member list: symbols or words after the name, not coloured by status; the DM list and profiles are not covered |
 | ShowConnections | Show someone's connected accounts in their profile | left out: Phoenix's popout and full profile already show connected accounts (seen live) |
 | UserVoiceShow | Show a user's Voice Channel indicator in their profile next to the name | planned: Phoenix's profile already has a voice card with a join button (`nav/profile/voice_card.rs`), not seen live because tests may not join voice; the member list and message indicators need places in those lists, not found yet |
-| BetterActivities | Shows activity icons in the member list and allows showing all activities | planned: needs a place to draw icons in the member list, not found yet |
+| BetterActivities | Shows activity icons in the member list and allows showing all activities | planned: the member list's rows are found (`protoncord.member_list`) and plugins are told each member's activities, but a row draws no icons a plugin gives, and the status line under the name (an enum the row points to) is not mapped yet |
 | IgnoreActivities | Hide chosen games and activities from your status | done |
-| ShowSongName | Shows song name instead of artist for Spotify activity | planned: where Phoenix draws a Spotify activity's title in the member list and profile is not found yet |
+| ShowSongName | Shows song name instead of artist for Spotify activity | planned: the member list's rows are found (`protoncord.member_list`), but the status line under the name, where Phoenix draws a Spotify activity, is an enum the row points to that is not mapped yet; the profile's activity card is not found |
 | ViewIcons | View Avatar, View Banner and View Icon on user and server menus show the image large, with its full-size link | done |
 | UnlockedAvatarZoom | Zoom avatars further | planned: the zoom limit of Phoenix's avatar crop is not found yet, and a check would open the account's profile editor |
 | AlwaysExpandProfiles | Always expands profile popouts to the full modal | planned: where a click on a name chooses the popout (`ui/view_tree/user_popout.rs`) over the full profile is not found yet |
-| BannersEverywhere | Profile banners in the member list | planned: needs a place to draw banners in the member list, not found yet |
+| BannersEverywhere | Profile banners in the member list | planned: the member list's rows are found (`protoncord.member_list`), but they draw no images a plugin gives, and a member's banner is only in the profile Phoenix fetches when it is opened |
 | FakeProfileThemes | Profile theme colours without Nitro, hidden in your bio | done |
 | NoProfileThemes | Completely removes Nitro profile themes from everyone but yourself | done |
 | CopyUserURLs | Adds a 'Copy User URL' option to the user context menu | done |
