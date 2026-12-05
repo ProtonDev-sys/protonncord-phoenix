@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.talk-in-reverse",
+  "name": "TalkInReverse",
+  "version": "0.1.0",
+  "library": "protonncord_talk_in_reverse_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 8,
+  "enabled": false,
+  "capabilities": ["send", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"] },
+  "description": "Sends your messages backwards.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "TalkInReverse",
+    "description": "Sends your messages backwards.",
+    "items": [
+      {"kind": "section", "title": "Reversing"},
+      {"kind": "switch", "id": "edits", "title": "Edited messages", "subtitle": "Reverse a message when you edit it too", "checked": false}
+    ]
+  }
+}
