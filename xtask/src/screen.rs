@@ -51,6 +51,12 @@ use windows::{
                 WM_KEYUP,
                 WM_LBUTTONDOWN,
                 WM_LBUTTONUP,
+                WM_RBUTTONDOWN,
+                WM_RBUTTONUP,
+                WM_COMMAND,
+                EnumChildWindows,
+                GetDlgCtrlID,
+                GetWindowTextW,
                 WM_MOUSEMOVE,
                 WM_MOUSEWHEEL,
                 WM_NCHITTEST,
@@ -332,6 +338,90 @@ pub fn click(window: HWND, x: i32, y: i32) {
         let _ = PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(1), position);
         let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), position);
     }
+}
+
+/// Posts a right click at a point of a capture, as [`click`] posts a left
+/// one: it opens the menu of what is there.
+pub fn right_click(window: HWND, x: i32, y: i32) {
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and posted messages to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+        let position = LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff));
+        let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), position);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = PostMessageW(Some(window), WM_RBUTTONDOWN, WPARAM(2), position);
+        let _ = PostMessageW(Some(window), WM_RBUTTONUP, WPARAM(0), position);
+    }
+}
+
+fn title_of(window: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: a read-only query into a buffer of this size.
+    let length = unsafe { GetWindowTextW(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+}
+
+/// A visible top-level window of process `pid` whose title holds `title`,
+/// owned or not: a dialog a plugin opened.
+pub fn find_titled(pid: u32, title: &str) -> Option<HWND> {
+    struct Search<'a> {
+        pid: u32,
+        title: &'a str,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(window: HWND, state: LPARAM) -> BOOL {
+        // SAFETY: state points at the Search below for this call.
+        let search = unsafe { &mut *(state.0 as *mut Search<'_>) };
+        let mut owner = 0;
+        // SAFETY: read-only queries of a window EnumWindows supplied.
+        let visible = unsafe {
+            GetWindowThreadProcessId(window, Some(&mut owner));
+            IsWindowVisible(window).as_bool()
+        };
+        if owner == search.pid && visible && title_of(window).contains(search.title) {
+            search.found = Some(window);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { pid, title, found: None };
+    // SAFETY: the callback only uses `search` during this call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    search.found
+}
+
+/// Presses the button labelled `label` in a dialog, as its click would:
+/// the dialog is told the button was clicked. False if it has no such
+/// button.
+pub fn press_button(dialog: HWND, label: &str) -> bool {
+    struct Search<'a> {
+        label: &'a str,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(child: HWND, state: LPARAM) -> BOOL {
+        // SAFETY: state points at the Search below for this call.
+        let search = unsafe { &mut *(state.0 as *mut Search<'_>) };
+        if title_of(child).replace('&', "") == search.label {
+            search.found = Some(child);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { label, found: None };
+    // SAFETY: the callback only uses `search` during this call.
+    let _ = unsafe { EnumChildWindows(Some(dialog), Some(visit), LPARAM(&raw mut search as isize)) };
+    let Some(button) = search.found else { return false };
+    // SAFETY: a read-only query and a posted message to live windows;
+    // BN_CLICKED is 0, so the command's high word is clear.
+    unsafe {
+        let id = GetDlgCtrlID(button) as usize & 0xffff;
+        let _ = PostMessageW(Some(dialog), WM_COMMAND, WPARAM(id), LPARAM(button.0 as isize));
+    }
+    true
 }
 
 /// Posts a mouse move to a point of a capture, so the window renders a

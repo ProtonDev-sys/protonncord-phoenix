@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.copy-message-timestamp",
+  "name": "CopyMessageTimestamp",
+  "version": "0.1.0",
+  "library": "protonncord_copy_message_timestamp_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
+  "description": "Copy when a message was sent, as a timestamp everyone sees in their own time.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "CopyMessageTimestamp",
+    "description": "Copy when a message was sent, as a timestamp everyone sees in their own time.",
+    "items": [
+      {"kind": "section", "title": "Menu items", "subtitle": "On each message's menu"},
+      {"kind": "switch", "id": "full", "title": "Date and time", "subtitle": "Copy Timestamp: 4 December 2026 21:30", "checked": true},
+      {"kind": "switch", "id": "relative", "title": "Relative", "subtitle": "Copy Relative Timestamp: 2 hours ago", "checked": true},
+      {"kind": "switch", "id": "date", "title": "Date", "subtitle": "Copy Date: 04/12/2026", "checked": false},
+      {"kind": "switch", "id": "time", "title": "Time", "subtitle": "Copy Time: 21:30", "checked": false}
+    ]
+  }
+}

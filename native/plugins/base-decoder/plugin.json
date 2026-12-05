@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.base-decoder",
+  "name": "BaseDecoder",
+  "version": "0.1.0",
+  "library": "protonncord_base_decoder_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["dialogs", "clipboard"] },
+  "description": "Decodes the Base64 in a message and shows it.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "BaseDecoder",
+    "description": "Decodes the Base64 in a message and shows it.",
+    "items": [
+      {"kind": "section", "title": "Window", "subtitle": "What Decode Base64 shows"},
+      {"kind": "switch", "id": "encoded", "title": "The Base64 too", "subtitle": "Above what each piece decodes to", "checked": false}
+    ]
+  }
+}

@@ -1,5 +1,5 @@
-//! What plugins ask the host to do on the desktop for them: read the
-//! clipboard, show a window of text, ask for a line of text, save or read a
+//! What plugins ask the host to do on the desktop for them: read and write
+//! the clipboard, show a window of text, ask for a line of text, save or read a
 //! file. A plugin has no window, clipboard or file access of its own; the
 //! plugin API checks what each plugin was approved for before coming here.
 //!
@@ -19,13 +19,13 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{FreeLibrary, HWND, LPARAM},
+        Foundation::{FreeLibrary, GlobalFree, HWND, LPARAM},
         Graphics::{Gdi::*, GdiPlus as gdip},
         Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
         System::{
-            DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+            DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData},
             LibraryLoader::{GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             SystemServices::SS_OWNERDRAW,
             Threading::GetCurrentThreadId,
         },
@@ -85,6 +85,46 @@ pub(crate) fn clipboard_text() -> Option<Zeroizing<String>> {
         })();
         CloseClipboard();
         text
+    }
+}
+
+/// Puts `text` on the clipboard, owned by `owner` (Phoenix's window: the
+/// clipboard keeps no text set without one). Whether it was put there.
+pub(crate) fn set_clipboard_text(owner: HWND, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the allocation is filled while locked and handed to the
+    // clipboard, which owns it from then on; on failure it is freed here.
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * size_of::<u16>());
+        if memory.is_null() {
+            return false;
+        }
+        let data = GlobalLock(memory).cast::<u16>();
+        if data.is_null() {
+            GlobalFree(memory);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), data, wide.len());
+        GlobalUnlock(memory);
+        // Another program may hold the clipboard for a moment.
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(owner) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !opened {
+            GlobalFree(memory);
+            return false;
+        }
+        let set = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, memory).is_null();
+        CloseClipboard();
+        if !set {
+            GlobalFree(memory);
+        }
+        set
     }
 }
 

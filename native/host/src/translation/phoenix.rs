@@ -1,8 +1,12 @@
 //! Native menu injection and message-body projection on the checked Phoenix ABI.
+//!
+//! The message menu's builder is hooked here for Translate, and the items
+//! plugins add through `protoncord.menus` go into the same menu: after the
+//! builder returns its list of items, below a separator.
 
 use super::{Action, MAX_TEXT, Message, TOUCHED, action, invoke, rebuild, registered, replacement};
 use crate::{
-    code, send,
+    code, menus, send,
     settings::{self, SharedString},
     sites::Site,
 };
@@ -255,84 +259,197 @@ unsafe extern "C" fn menu(
     let message = std::panic::catch_unwind(|| unsafe { menu_message(options) })
         .ok()
         .flatten();
-    MENU_MESSAGE.with(|slot| {
+    let target = std::panic::catch_unwind(|| unsafe { plugin_target(options) })
+        .ok()
+        .flatten();
+    let result = MENU_MESSAGE.with(|slot| {
         let previous = slot.replace(message);
         let result = unsafe {
             MENU.get().expect("menu original")(out, options, source, cx, rem, a, b, window)
         };
         slot.replace(previous);
         result
+    });
+    if let Some(target) = target {
+        let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, target) });
+    }
+    result
+}
+
+/// What the plugins' message items are given, if any plugin adds one.
+unsafe fn plugin_target(options: Ptr) -> Option<menus::Target> {
+    if !menus::wanted(protoncord_phoenix_api::MENU_MESSAGE) {
+        return None;
+    }
+    // SAFETY: as in `menu_message`.
+    let message = unsafe { options.cast::<u8>().add(0x70).cast::<*const u8>().read() };
+    unsafe { menus::message_target(message, send::account().unwrap_or(0)) }
+}
+
+/// The most items a native menu holds that the host will add to.
+const MAX_MENU_LENGTH: usize = 256;
+
+/// Adds the plugins' items to the end of the menu the builder returned in
+/// `list`, a `Vec` of native items, below a separator.
+unsafe fn add_plugin_items(list: Ptr, target: menus::Target) {
+    let shown = menus::items(protoncord_phoenix_api::MENU_MESSAGE, &target);
+    if shown.is_empty() {
+        return;
+    }
+    // SAFETY: the checked builder returns its items as a `Vec` (capacity,
+    // pointer, length) in `out`; each item starts with its variant. Items
+    // are 0x1f8 bytes, so eight-byte aligned.
+    let [capacity, pointer, length] = unsafe { list.cast::<[usize; 3]>().read() };
+    if length > capacity
+        || capacity > MAX_MENU_LENGTH
+        || pointer == 0
+        || pointer % 8 != 0
+        || (0..length).any(|index| unsafe { ((pointer + index * ITEM_SIZE) as *const usize).read() } > 8)
+    {
+        crate::log(
+            "menus",
+            "WARN",
+            &format!("the message menu is not a list of items (capacity {capacity}, length {length}); nothing was added"),
+        );
+        return;
+    }
+    let orig = *APPEND.get().expect("append original");
+    let target = Arc::new(target);
+    // SAFETY: a separator is the variant without a payload.
+    let mut separator = Item([0; 0x1f8]);
+    unsafe {
+        separator.0.as_mut_ptr().cast::<usize>().write(SEPARATOR);
+        orig(list, separator.0.as_mut_ptr().cast());
+    }
+    for (place, item) in shown.into_iter().enumerate() {
+        let target = Arc::clone(&target);
+        // Phoenix keeps an item's ID for good; by place, there are only as
+        // many as the longest list of plugin items ever shown.
+        let id = settings::intern(&format!("protoncord-menu-{place}"));
+        let (owner, item_id) = (item.owner, item.id);
+        let on_click: OnClick = Box::new(move || {
+            menus::click(owner, protoncord_phoenix_api::MENU_MESSAGE, &item_id, &target);
+        });
+        // SAFETY: `list` is the menu's item list, as checked above.
+        let label = SharedString::from_str(&item.label);
+        unsafe { add_item(orig, list, label, id, Look { disabled: false, icon: native_icon(item.icon) }, on_click) };
+    }
+}
+
+/// Phoenix's icon for a plugin item's `MENU_ICON_*`: the one its own items
+/// of that kind have in the message menu builder.
+fn native_icon(icon: u32) -> Option<u16> {
+    use protoncord_phoenix_api::{
+        MENU_ICON_COPY, MENU_ICON_DETAILS, MENU_ICON_ID, MENU_ICON_LINK, MENU_ICON_OPEN, MENU_ICON_SEARCH,
+    };
+    Some(match icon {
+        MENU_ICON_COPY => 0x99,     // copy-text
+        MENU_ICON_LINK => 0x177,    // copy-link
+        MENU_ICON_ID => 0x15b,      // copy-id
+        MENU_ICON_SEARCH => 0x184,  // search-google
+        MENU_ICON_OPEN => 0x2b3,    // open-native-link
+        MENU_ICON_DETAILS => 0x7b,  // message-details
+        _ => return None,
     })
 }
 
+/// What a native menu item does when clicked, on Phoenix's UI thread.
+type OnClick = Box<dyn Fn()>;
+
+/// The `Rc<dyn Fn>` a native item owns: the counts, then the closure.
 #[repr(C)]
 struct MenuCallback {
     strong: usize,
     weak: usize,
-    message: MenuMessage,
+    on_click: OnClick,
 }
 
-type Click = unsafe extern "C" fn(*const MenuMessage, Ptr, Ptr, Ptr);
+type Click = unsafe extern "C" fn(*const OnClick, Ptr, Ptr, Ptr);
 
 #[repr(C)]
 struct Vtable {
-    drop: unsafe extern "C" fn(*mut MenuMessage),
+    drop: unsafe extern "C" fn(*mut OnClick),
     size: usize,
     alignment: usize,
     click: [Click; 3],
 }
 
-unsafe extern "C" fn drop_callback(message: *mut MenuMessage) {
-    let _ = std::panic::catch_unwind(|| unsafe { std::ptr::drop_in_place(message) });
+unsafe extern "C" fn drop_callback(on_click: *mut OnClick) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { std::ptr::drop_in_place(on_click) }));
 }
 
-unsafe extern "C" fn click(message: *const MenuMessage, _: Ptr, _: Ptr, _: Ptr) {
-    let _ = std::panic::catch_unwind(|| {
+unsafe extern "C" fn click(on_click: *const OnClick, _: Ptr, _: Ptr, _: Ptr) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: the native menu keeps the owning Rc alive for the callback.
-        let message = unsafe { &*message };
-        if action(message.key, &message.source) == Some(message.action)
-            && message.action != Action::Pending
-        {
-            invoke(message.key, message.source.clone());
-        }
-    });
+        unsafe { (*on_click)() };
+    }));
 }
 
 static VTABLE: Vtable = Vtable {
     drop: drop_callback,
-    size: size_of::<MenuMessage>(),
-    alignment: align_of::<MenuMessage>(),
+    size: size_of::<OnClick>(),
+    alignment: align_of::<OnClick>(),
     click: [click; 3],
 };
 
-#[repr(C, align(16))]
-struct Item([u8; 0x1f8]);
+/// A native menu item's size. [`Item`] is a buffer for one, aligned beyond
+/// what it needs.
+const ITEM_SIZE: usize = 0x1f8;
 
-unsafe fn add_item(orig: AppendFn, list: Ptr, message: MenuMessage) {
+#[repr(C, align(16))]
+struct Item([u8; ITEM_SIZE]);
+
+/// The native item variant that is a separator line.
+const SEPARATOR: usize = 4;
+
+unsafe fn add_translate_item(orig: AppendFn, list: Ptr, message: MenuMessage) {
     let (label, id, disabled) = match message.action {
-        Action::Translate => ("Translate", "protoncord-translate", 0),
-        Action::Pending => ("Translating…", "protoncord-translating", 1),
-        Action::Undo => ("Untranslate", "protoncord-untranslate", 0),
+        Action::Translate => ("Translate", "protoncord-translate", false),
+        Action::Pending => ("Translating…", "protoncord-translating", true),
+        Action::Undo => ("Untranslate", "protoncord-untranslate", false),
     };
+    let on_click: OnClick = Box::new(move || {
+        if action(message.key, &message.source) == Some(message.action) && message.action != Action::Pending {
+            invoke(message.key, message.source.clone());
+        }
+    });
+    // SAFETY: passed on from the caller.
+    unsafe { add_item(orig, list, SharedString::from_static(label), id, Look { disabled, icon: None }, on_click) };
+}
+
+/// How an added item looks: greyed out or not, and Phoenix's icon beside it.
+struct Look {
+    disabled: bool,
+    icon: Option<u16>,
+}
+
+/// Pushes an action item to a native item list.
+///
+/// # Safety
+/// `list` must be a native menu's item list and `orig` its push.
+unsafe fn add_item(orig: AppendFn, list: Ptr, mut label: SharedString, id: &'static str, look: Look, on_click: OnClick) {
     let Some(rc) = settings::phoenix_alloc(size_of::<MenuCallback>()) else {
         return;
     };
     let mut item = Item([0; 0x1f8]);
     let mut identified = Item([0; 0x1f8]);
-    let mut label = SharedString::from_static(label);
     // SAFETY: native item variant 2 owns an Rc callback followed by its
     // 0x1c8-byte base. Its ID setter and push move the completed item.
     unsafe {
         rc.cast::<MenuCallback>().write(MenuCallback {
             strong: 1,
             weak: 1,
-            message,
+            on_click,
         });
         let ptr = item.0.as_mut_ptr();
         ptr.cast::<[usize; 4]>()
             .write([2, 0, rc as usize, &raw const VTABLE as usize]);
         BASE.get().expect("item base")(ptr.add(0x20).cast(), &raw mut label, 0, 0);
-        ptr.add(0x1e5).write(disabled);
+        ptr.add(0x1e5).write(u8::from(look.disabled));
+        // Phoenix's icon setter writes the icon here, in the base.
+        if let Some(icon) = look.icon {
+            ptr.add(0x1d0).cast::<u16>().write_unaligned(icon);
+        }
         ID.get().expect("item id")(
             identified.0.as_mut_ptr().cast(),
             ptr.cast(),
@@ -366,7 +483,7 @@ unsafe extern "C" fn append(list: Ptr, item: Ptr) {
     .flatten();
     unsafe { orig(list, item) };
     if let Some(message) = message {
-        let _ = std::panic::catch_unwind(|| unsafe { add_item(orig, list, message) });
+        let _ = std::panic::catch_unwind(|| unsafe { add_translate_item(orig, list, message) });
     }
 }
 

@@ -44,7 +44,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.ui` | Native widget builder, settings pages, message accessories, composer and header buttons, dialogs, toasts. | P0 |
 | `protoncord.events` | Typed subscriptions: messages, members, presence, typing, voice, reactions, read state, relationships. | P1 |
 | `protoncord.users` | Users, profiles, relationships, presence, notes. | P1 |
-| `protoncord.menus` | Context menu items for messages, users, channels, guilds, attachments and more. | P1 |
+| `protoncord.menus` | Items on a message's menu, with Phoenix's icons, told what they were clicked on (live, v1). Next: the menus of users, channels, servers, images and links, and emoji. | P1 |
 | `protoncord.commands` | Local slash commands with autocomplete, and keybinds. | P1 |
 | `protoncord.settings` (v2) | Typed settings schemas, validation, migration, change notification. | P1 |
 | `protoncord.net` | Outgoing HTTPS to the hosts a plugin was approved for (live, v1). Next: WebSockets, streaming answers, quotas. | P1 |

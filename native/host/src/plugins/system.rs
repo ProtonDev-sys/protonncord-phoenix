@@ -12,7 +12,7 @@ use crate::{desktop, devices, net};
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DIALOG_BUTTON, DIALOG_CLOSED,
     DIALOG_INVALIDATED, DIALOG_MARKDOWN, DIALOG_MAX_BUTTONS, DesktopActiveFn, DesktopDialogV1, ERROR,
-    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, NOT_FOUND, NetRequestV1, OK, PcBytes, PcHandle, PcStr,
+    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, MAX_CLIPBOARD_TEXT, NOT_FOUND, NetRequestV1, OK, PcBytes, PcHandle, PcStr,
     SECURITY_KEY_HMAC_SECRET, SECURITY_KEY_LARGE_BLOB, SecurityKeyRequestV1, SecurityKeyResultV1, Status,
     TIMEOUT, TextSinkV1, UNSUPPORTED, USB_MAX_ENDPOINTS, UsbDeviceV1, UsbEndpointV1, UsbInterfaceV1,
 };
@@ -190,6 +190,29 @@ pub(super) unsafe extern "C" fn desktop_clipboard_text(context: *mut c_void, sin
     })
 }
 
+pub(super) unsafe extern "C" fn desktop_set_clipboard_text(context: *mut c_void, text: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(text) = pc_str(text, "clipboard text") else {
+            return INVALID_ARGUMENT;
+        };
+        if text.len() > MAX_CLIPBOARD_TEXT {
+            return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_desktop("clipboard") || !clicked(context) {
+            return DENIED;
+        }
+        if desktop::set_clipboard_text(crate::window::handle(), text) {
+            OK
+        } else {
+            ERROR
+        }
+    })
+}
+
 pub(super) unsafe extern "C" fn desktop_edit_file(context: *mut c_void, name: PcStr) -> Status {
     catch_host_status(|| {
         let (context, _guard) = match enter(context, "desktop") {
@@ -267,7 +290,12 @@ pub(super) unsafe extern "C" fn desktop_show(
         let code = match shown {
             Ok(desktop::Outcome::Closed) => DIALOG_CLOSED,
             Ok(desktop::Outcome::Invalidated) => DIALOG_INVALIDATED,
-            Ok(desktop::Outcome::Button(place)) => DIALOG_BUTTON + place as u32,
+            Ok(desktop::Outcome::Button(place)) => {
+                // A button of the plugin's window is something of its own
+                // the user clicked, as a menu item or a settings button is.
+                context.clicked.store(super::now_ms(), Ordering::Relaxed);
+                DIALOG_BUTTON + place as u32
+            }
             Err(desktop::Refused::Image) => return UNSUPPORTED,
             Err(desktop::Refused::Failed(why)) => {
                 context.logger.line(&context.id, "WARN", &format!("cannot show its window: {why}"));

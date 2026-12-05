@@ -178,6 +178,11 @@ unsafe extern "C" fn unprotect(_: *mut c_void, data: PcBytes, entropy: PcBytes, 
     DENIED
 }
 
+unsafe extern "C" fn set_clipboard_text(_: *mut c_void, value: PcStr) -> Status {
+    asked(format!("copy {}", text(value)));
+    OK
+}
+
 unsafe extern "C" fn security_key(
     _: *mut c_void,
     request: *const SecurityKeyRequestV1,
@@ -299,6 +304,7 @@ static WAYS_OUT: WaysOut = WaysOut {
         read_file,
         protect,
         unprotect,
+        set_clipboard_text,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,
@@ -614,6 +620,7 @@ fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
             "read-missing=Ok(None)",
             "protect=Ok([115, 101, 97, 108, 101, 100])",
             "unprotect=Err(-4)",
+            "copy=Ok(())",
             "key=Ok(([1], [2, 2], [3, 3, 3], 32))",
             r#"usb=Ok("class 255 endpoints [(129, 3, 64), (1, 3, 64)] wrote 4 read [9, 8, 7]")"#,
             "usb-missing=Some(UsbError { status: -6, os_error: 2 })",
@@ -633,6 +640,7 @@ fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
             "read C:/allowed/none.bin 16",
             "protect [1, 2] [3]",
             "unprotect [4] []",
+            "copy to copy",
             "key localhost {} [5, 5] 32 2 9000 2 1",
             "usb-open 1209:53c1 12b56302cb88364196135c8e109d8ef5 0",
             "usb-write 77 1 250 [1, 2, 3, 4]",

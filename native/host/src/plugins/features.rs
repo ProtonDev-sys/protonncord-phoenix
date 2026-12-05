@@ -27,6 +27,7 @@ use protoncord_phoenix_api::{
     CLIENT_INTERFACE_NAME, CLIENT_INTERFACE_VERSION,
     RENDER_INTERFACE_NAME, RENDER_INTERFACE_VERSION,
     THEME_INTERFACE_NAME, THEME_INTERFACE_VERSION,
+    MENUS_INTERFACE_NAME, MENUS_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -51,6 +52,7 @@ pub(crate) enum LiveInterface {
     Client,
     Render,
     Theme,
+    Menus,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,9 +200,9 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: None,
     },
     InterfaceSpec {
-        name: "protoncord.menus",
+        name: MENUS_INTERFACE_NAME,
         capability: "menus",
-        live: None,
+        live: Some((LiveInterface::Menus, MENUS_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: "protoncord.commands",
@@ -316,6 +318,8 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         }
         LiveInterface::Theme => crate::startup::palette_status().map_err(str::to_owned),
         LiveInterface::Translation => startup::site_status(SiteKind::Translation),
+        // The message menu is the one Translate's hook builds.
+        LiveInterface::Menus => startup::site_status(SiteKind::Translation),
         LiveInterface::Quests => startup::site_status(SiteKind::QuestBar),
         LiveInterface::Spotify => startup::site_status(SiteKind::Spotify),
         LiveInterface::BlockedMessages => startup::site_status(SiteKind::BlockedMessages),

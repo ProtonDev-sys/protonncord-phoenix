@@ -24,6 +24,8 @@ pub mod plugin {
     pub const TRANSLATE: u16 = 17;
     /// Whether the thread that is waiting on a dialog still wants it.
     pub const ACTIVE: u16 = 18;
+    /// A click on one of the plugin's menu items.
+    pub const MENU_CLICK: u16 = 260;
 }
 
 /// What the plugin's process asks of the host.
@@ -127,6 +129,10 @@ pub mod host {
 
     pub const CLIENT_SET: u16 = 320;
     pub const CLIENT_CLEAR: u16 = 321;
+
+    pub const MENUS_SET_ITEMS: u16 = 261;
+    pub const MENUS_SET_HANDLER: u16 = 262;
+    pub const DESKTOP_SET_CLIPBOARD_TEXT: u16 = 263;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
@@ -148,10 +154,10 @@ pub const INTERFACES: [&str; 21] = [
     protoncord_phoenix_api::REQUESTS_INTERFACE_NAME,
     protoncord_phoenix_api::SEND_INTERFACE_NAME,
     protoncord_phoenix_api::RENDER_INTERFACE_NAME,
-    // 17 and 18 are other interfaces' places in ABI 1.9; until they are
-    // merged here, names no plugin can ask for hold them.
+    // 17 is another interface's place in ABI 1.9; until it is merged
+    // here, a name no plugin can ask for holds it.
     "protoncord.reserved-17",
-    "protoncord.reserved-18",
+    protoncord_phoenix_api::MENUS_INTERFACE_NAME,
     protoncord_phoenix_api::THEME_INTERFACE_NAME,
     protoncord_phoenix_api::CLIENT_INTERFACE_NAME,
 ];
@@ -173,5 +179,6 @@ pub const DEVICES: usize = 13;
 pub const REQUESTS: usize = 14;
 pub const SEND: usize = 15;
 pub const RENDER: usize = 16;
+pub const MENUS: usize = 18;
 pub const THEME: usize = 19;
 pub const CLIENT: usize = 20;

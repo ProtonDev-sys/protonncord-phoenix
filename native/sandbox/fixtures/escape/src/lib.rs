@@ -329,6 +329,7 @@ fn ways_out(host: Host) -> Vec<String> {
             lines.push(format!("read-missing={:?}", desktop.read_file(Path::new("C:/allowed/none.bin"), 16)));
             lines.push(format!("protect={:?}", desktop.protect(&[1, 2], &[3])));
             lines.push(format!("unprotect={:?}", desktop.unprotect(&[4], &[])));
+            lines.push(format!("copy={:?}", desktop.set_clipboard_text("to copy")));
         }
         Err(status) => lines.push(format!("desktop-missing={status}")),
     }

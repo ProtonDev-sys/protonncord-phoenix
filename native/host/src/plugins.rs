@@ -56,6 +56,7 @@ use protoncord_phoenix_api::{
     CLIENT_INTERFACE_VERSION, ClientApiV1,
     RENDER_INTERFACE_VERSION, RenderApiV1,
     THEME_INTERFACE_VERSION, ThemeApiV1,
+    MENUS_INTERFACE_VERSION, MenusApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -327,6 +328,7 @@ struct PluginContext {
     client: ClientApiV1,
     render: RenderApiV1,
     theme: ThemeApiV1,
+    menus: MenusApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -504,6 +506,7 @@ impl PluginContext {
                 read_file: system::desktop_read_file,
                 protect: system::desktop_protect,
                 unprotect: system::desktop_unprotect,
+                set_clipboard_text: system::desktop_set_clipboard_text,
             },
             devices: DevicesApiV1 {
                 struct_size: size_of::<DevicesApiV1>() as u32,
@@ -536,6 +539,13 @@ impl PluginContext {
                 context: null_mut(),
                 set: extensions::client_set,
                 clear: extensions::client_clear,
+            },
+            menus: MenusApiV1 {
+                struct_size: size_of::<MenusApiV1>() as u32,
+                version: MENUS_INTERFACE_VERSION,
+                context: null_mut(),
+                set_items: extensions::set_menu_items,
+                set_handler: extensions::set_menu_handler,
             },
             render: RenderApiV1 {
                 struct_size: size_of::<RenderApiV1>() as u32,
@@ -586,6 +596,7 @@ impl PluginContext {
             (&raw mut (*raw).client.context).write(pointer);
             (&raw mut (*raw).render.context).write(pointer);
             (&raw mut (*raw).theme.context).write(pointer);
+            (&raw mut (*raw).menus.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -2987,6 +2998,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Client => (&raw const context.client).cast(),
                     LiveInterface::Render => (&raw const context.render).cast(),
                     LiveInterface::Theme => (&raw const context.theme).cast(),
+                    LiveInterface::Menus => (&raw const context.menus).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

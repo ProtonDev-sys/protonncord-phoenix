@@ -352,7 +352,7 @@ pub const KINDS: [Kind; 23] = [
     kind("discord:connections", "Discord", "Connections", "Change how linked accounts work"),
     kind("discord:requests", "Discord", "Requests", "Change or stop what Discord sends to its servers"),
     kind("net", "Network", "Internet", "Connect to these sites"),
-    kind("desktop:clipboard", "This PC", "Clipboard", "Read the clipboard when you click its buttons"),
+    kind("desktop:clipboard", "This PC", "Clipboard", "Read and copy to the clipboard when you click its items or buttons"),
     kind("desktop:dialogs", "This PC", "Windows", "Show its own windows"),
     kind("desktop:save", "This PC", "Save files", "Save files where you choose"),
     kind("read", "This PC", "Files", "Read these files"),
