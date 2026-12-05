@@ -14,20 +14,20 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | NoRPC | Other programs cannot reach Discord's local RPC | done |
 | PlatformSpoofer | Show as mobile, web or console | done |
 | ClearURLs | Strip tracking parameters from links you send | done |
-| AnonymiseFileNames | Random file names on upload | planned |
+| AnonymiseFileNames | Random file names on upload | planned: a check needs a file attached in the test Phoenix, which goes through the system file dialog; tests do not do that yet |
 | AlwaysTrust | Links open without asking whether you want to leave Discord | done |
-| NoNitroUpsell | Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro | planned |
-| NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned |
+| NoNitroUpsell | Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro | planned: Phoenix has a developer override of the account's Nitro type (`premium_type_override`) that could carry it, but faking Nitro also changes what Phoenix lets you send, and which upsells it hides is not mapped yet |
+| NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned: Phoenix has the server onboarding cover, but a check would need joining a server with onboarding, which tests may not do |
 | NoF1 | F1 no longer opens the help centre | done |
-| NoPendingCount | Hide incoming friend requests count | planned |
+| NoPendingCount | Hide incoming friend requests count | planned: where Phoenix gets the counts on Friends and Message Requests is not found yet; the test account has both, so a capture can check it |
 | NoSystemBadge | No unread badge on the taskbar button | done |
 | UnreadBadgeCount | Unread counts on muted channels | planned |
-| StopAutoUnread | Stops Discord from automatically bumping a channels notification setting to "All Messages" | planned |
-| ColorSighted | Remove the colorblind status icons | planned |
+| StopAutoUnread | Stops Discord from automatically bumping a channels notification setting to "All Messages" | planned: no counterpart of the web client's `maybeAutoUpgradeChannel` is found in Phoenix, so it is not known that Phoenix does this |
+| ColorSighted | Remove the colorblind status icons | planned: Phoenix picks the status masks (`mana/status-*.svg`) in more than one place, and builds 2208 and 2498 do it differently; all of them must be mapped first |
 | Title | A name of your own in the window title for Discord | done |
-| UnlimitedAccounts | More than five accounts in the switcher | planned |
+| UnlimitedAccounts | More than five accounts in the switcher | planned: Phoenix stops at five (`MULTI_ACCOUNT_MAX_ACCOUNTS_ERROR`), and a check would need more than five accounts signed in |
 | LoginWithQR | Scan a QR code to log in another device | planned |
-| MiddleClickTweaks | Prevent middle clicking on these content types from opening them | planned |
+| MiddleClickTweaks | Middle-clicking a link or an image does not open it | done |
 
 ## Sending and the composer
 
@@ -39,7 +39,7 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | SendTimestamps | A time written in backticks is sent as a timestamp in everyone's own time zone | done |
 | SilentTyping | Toggle functionality of your own typing indicator globally | done |
 | SilentMessageToggle | A composer button that sends without notifying anyone | done |
-| NoReplyMention | List of user ids to allow or exempt pings for (separated by commas or spaces) | planned |
+| NoReplyMention | Replies do not ping by default | planned: Phoenix keeps the reply's ping in the composer's reply state, read through an indirect call; the code that starts a reply and sets it is not found yet |
 | QuickReply | Keyboard reply and edit | planned |
 | ReplyPingControl | Always get pinged when someone replies to your messages | planned |
 | CharacterCounter | Enable yellow/red colouring as you get closer to the character limit | planned |
@@ -69,7 +69,7 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | ForwardAnywhere | What should forwarded from be prefaced with | planned |
 | SelfForward | Adds the current channel to the forward list popup | planned |
 | BetterForwards | Retry failed forwards | planned |
-| BypassPinPrompt | Bypass the pin prompt when using the pin functions | planned |
+| BypassPinPrompt | Bypass the pin prompt when using the pin functions | planned: Phoenix opens `PinMessageDialog` from a registered handler that copies the message into it; skipping it needs the pin request its confirm button makes, not found yet |
 | RepeatMessages | Allows you to repeat messages quickly. If you hold shift while clicking the Repeat option, it will reply to the message | planned |
 | BetterUploadButton | Upload with a single click, open menu with right click | planned |
 | Dragify | Drag users and channels into the composer | planned |
@@ -149,14 +149,14 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | JumpTo | Adds context menu options to jump to the start or bottom of a channel/DM | planned |
 | LastActive | A plugin to jump to last active message from yourself or another user in a channel/server | planned |
 | AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned |
-| NoUnblockToJump | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them | planned |
+| NoUnblockToJump | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them | planned: a check needs a message from a blocked user, and tests may not block anyone |
 | ILoveSpam | Show messages from likely spammers | planned |
 | SeeSummaries | Show conversation summaries | planned |
 | WhoReacted | Toggle clicking avatars in reactions | planned |
 | TypingIndicator | Show who is typing beside each channel | planned |
 | TypingTweaks | Show avatars in the typing indicator | planned |
 | HomeTyping | Changes the home button to a typing indicator if someone in your dms is typing | planned |
-| NoTypingAnimation | Disables the CPU-intensive typing dots animation | planned |
+| NoTypingAnimation | Disables the CPU-intensive typing dots animation | planned: a check needs someone else typing in the test conversation; the test account never sees its own typing |
 | Declutter | Remove avatar decorations. This is/will be disabled if Decor is enabled | planned |
 | BlockKeywords | Hides messages holding words or patterns you block | done |
 | MessageBurst | Merge quick follow-up messages into the one before | planned |
@@ -364,7 +364,7 @@ Needs: media viewers and audio from `media`, plus `messaging` downloads
 | PersistentAudioPlayback | Keep voice messages playing after leaving their channel | planned |
 | BetterAudioPlayer | A waveform and better controls for audio files | planned |
 | PictureInPicture | Watch videos in a picture-in-picture window | planned |
-| NoMosaic | Play videos without carousel modal | planned |
+| NoMosaic | Images in a message one under another instead of a grid | planned: a check needs a message with several images in the test conversation, and tests do not attach files yet |
 | ImageZoom | A lens to zoom into images | planned |
 | FixImagesQuality | Load images at full quality | planned |
 | ImageFilename | Show an image's file name on hover | planned |

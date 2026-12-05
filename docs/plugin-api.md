@@ -338,6 +338,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `no-rpc` | none | `discord: interface` | Other programs cannot reach Discord's local RPC: connections to its port are closed at once and its `discord-ipc` pipe takes no new clients. |
 | `platform` | `web`, `android`, `ios`, `xbox`, `playstation` or `vr` | `discord: requests` | Discord tells its servers it is that platform, from its next connection, so others see the account there. |
 | `always-trust` | none | `discord: interface` | Links to websites and applications open without the "Leaving Discord" dialog. The list of trusted sites is not changed. |
+| `no-middle-click-open` | none | `discord: interface` | Middle-clicking a link or an image does not open it in the browser. A left click still does. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
 ### `protoncord.commands` v1 (`commands`, since 1.9)

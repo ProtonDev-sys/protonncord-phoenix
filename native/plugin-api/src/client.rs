@@ -31,6 +31,9 @@ pub const TWEAK_NO_RPC: &str = "no-rpc";
 /// `ios`, `xbox`, `playstation` or `vr`, from its next connection. Needs
 /// `discord: requests`.
 pub const TWEAK_PLATFORM: &str = "platform";
+/// Middle-clicking a link or an image does not open it in the browser.
+/// Needs `discord: interface`.
+pub const TWEAK_NO_MIDDLE_CLICK_OPEN: &str = "no-middle-click-open";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

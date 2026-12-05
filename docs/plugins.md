@@ -92,6 +92,10 @@ Links open without Discord asking whether you want to leave it. Your list of tru
 
 Discord's taskbar button shows no unread badge. Switched off, the badge comes back the next time your unread count changes.
 
+## MiddleClickTweaks
+
+Middle-clicking a link or an image does not open it in the browser. A left click still does. The original's paste settings are for Linux, where a middle click pastes.
+
 ## Unindent
 
 Code blocks lose the indentation all their lines share, so code pasted from deep inside a file starts at the left edge. It works on the code blocks you send and edit, and on the ones chat shows you; each has a switch. Tabs count as four spaces.

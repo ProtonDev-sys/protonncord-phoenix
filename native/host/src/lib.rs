@@ -155,11 +155,13 @@ fn initialize(module: HINSTANCE) {
     std::panic::set_hook(Box::new(|info| {
         let _ = PANIC.set(info.to_string());
     }));
+    // The open probe stands in for the shell, so it goes in first: a tweak
+    // that also replaces the shell's imports then calls it, not the shell.
+    probe_open::install();
     // Phoenix builds its settings registry during startup. Install the
     // guarded native settings hook before returning to its entry point.
     startup::prepare();
     probe::install();
-    probe_open::install();
     test_input::install();
     // SAFETY: no waits or joins occur under the loader lock. Windows
     // serializes DLL notifications before the worker loads plugins.

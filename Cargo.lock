@@ -943,6 +943,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-middle-click-tweaks-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-more-commands-plugin"
 version = "0.3.0"
 dependencies = [

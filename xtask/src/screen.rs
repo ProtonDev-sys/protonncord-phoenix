@@ -53,6 +53,8 @@ use windows::{
                 WM_KEYUP,
                 WM_LBUTTONDOWN,
                 WM_LBUTTONUP,
+                WM_MBUTTONDOWN,
+                WM_MBUTTONUP,
                 WM_RBUTTONDOWN,
                 WM_RBUTTONUP,
                 WM_COMMAND,
@@ -358,6 +360,24 @@ pub fn read_text(capture: &Capture) -> Result<Vec<Line>> {
         });
     }
     Ok(lines)
+}
+
+/// Posts a middle click at a point of a capture, as [`click`] does a left
+/// one.
+pub fn middle_click(window: HWND, x: i32, y: i32) {
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and posted messages to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+        let position = LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff));
+        let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), position);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = PostMessageW(Some(window), WM_MBUTTONDOWN, WPARAM(0x10), position);
+        let _ = PostMessageW(Some(window), WM_MBUTTONUP, WPARAM(0), position);
+    }
 }
 
 /// Posts a left click at a point of a capture; the real cursor never moves.
