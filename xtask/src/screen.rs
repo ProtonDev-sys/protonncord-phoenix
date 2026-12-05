@@ -32,6 +32,7 @@ use windows::{
                 GW_OWNER,
                 GetWindow,
                 GetWindowRect,
+                GetWindowTextW,
                 GetWindowThreadProcessId,
                 HWND_BOTTOM,
                 IsIconic,
@@ -47,6 +48,7 @@ use windows::{
                 SetWindowPos,
                 ShowWindow,
                 WM_CHAR,
+                WM_CLOSE,
                 WM_KEYDOWN,
                 WM_KEYUP,
                 WM_LBUTTONDOWN,
@@ -56,7 +58,6 @@ use windows::{
                 WM_COMMAND,
                 EnumChildWindows,
                 GetDlgCtrlID,
-                GetWindowTextW,
                 WM_MOUSEMOVE,
                 WM_MOUSEWHEEL,
                 WM_NCHITTEST,
@@ -117,6 +118,47 @@ pub fn find_window_of(pid: u32, smallest: i32) -> Option<HWND> {
     // SAFETY: the callback only uses `search` during this call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
     search.found
+}
+
+/// A visible top-level window of process `pid` whose title starts with
+/// `title`, such as a dialog the host opened.
+pub fn find_window_titled(pid: u32, title: &str) -> Option<HWND> {
+    struct Search<'a> {
+        pid: u32,
+        title: &'a str,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(window: HWND, state: LPARAM) -> BOOL {
+        // SAFETY: state points at the Search below for this call.
+        let search = unsafe { &mut *(state.0 as *mut Search<'_>) };
+        let mut owner = 0;
+        let mut text = [0u16; 256];
+        // SAFETY: read-only queries of a window EnumWindows supplied.
+        let length = unsafe {
+            GetWindowThreadProcessId(window, Some(&mut owner));
+            if owner != search.pid || !IsWindowVisible(window).as_bool() {
+                return BOOL(1);
+            }
+            GetWindowTextW(window, &mut text)
+        };
+        if String::from_utf16_lossy(&text[..length.max(0) as usize]).starts_with(search.title) {
+            search.found = Some(window);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { pid, title, found: None };
+    // SAFETY: the callback only uses `search` during this call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    search.found
+}
+
+/// Asks a window to close, as its close button does.
+pub fn close(window: HWND) {
+    // SAFETY: a posted message to a live window.
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
 }
 
 pub fn wait_for_window(pid: u32, timeout: Duration) -> Result<HWND> {

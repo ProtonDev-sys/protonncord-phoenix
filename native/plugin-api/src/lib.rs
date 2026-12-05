@@ -28,6 +28,8 @@ mod client;
 pub use client::*;
 mod events;
 pub use events::*;
+mod commands;
+pub use commands::*;
 mod extensions;
 pub use extensions::*;
 pub mod options;

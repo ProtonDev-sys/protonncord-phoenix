@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.google-that",
+  "name": "GoogleThat",
+  "version": "0.1.0",
+  "library": "protonncord_google_that_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["commands", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["send"] },
+  "description": "Adds /googlethat, which sends a search link for what you type.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "GoogleThat",
+    "description": "Adds /googlethat, which sends a search link for what you type.",
+    "items": [
+      {"kind": "section", "title": "Search"},
+      {"kind": "button", "id": "engine.change", "title": "Search engine", "subtitle": "Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage", "label": "Change"},
+      {"kind": "switch", "id": "hyperlink", "title": "Link text", "subtitle": "Show what you searched for instead of the address", "checked": true}
+    ]
+  }
+}

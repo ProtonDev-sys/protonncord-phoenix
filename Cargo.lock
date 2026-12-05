@@ -902,6 +902,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-google-that-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-keyword-notify-plugin"
 version = "0.3.0"
 dependencies = [
@@ -919,6 +926,13 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-more-commands-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
 ]
 
 [[package]]

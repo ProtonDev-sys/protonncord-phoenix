@@ -1,0 +1,28 @@
+{
+  "id": "protonncord.more-commands",
+  "name": "MoreCommands",
+  "version": "0.1.0",
+  "library": "protonncord_more_commands_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["commands", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["send"] },
+  "description": "Adds slash commands that change or add to the text you send.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "MoreCommands",
+    "description": "Adds slash commands that change or add to the text you send.",
+    "items": [
+      {"kind": "section", "title": "Commands"},
+      {"kind": "text", "title": "/lenny", "subtitle": "Adds ( ͡° ͜ʖ ͡°) to your message"},
+      {"kind": "text", "title": "/disapprove", "subtitle": "Adds ಠ_ಠ to your message"},
+      {"kind": "text", "title": "/mock", "subtitle": "Sends your message iN mOcK cAsE"},
+      {"kind": "text", "title": "/reverse", "subtitle": "Sends your message backwards"},
+      {"kind": "text", "title": "/uppercase", "subtitle": "Sends your message in capitals"},
+      {"kind": "text", "title": "/lowercase", "subtitle": "Sends your message in small letters"},
+      {"kind": "text", "title": "/choose", "subtitle": "Sends one of your choices, picked at random"},
+      {"kind": "text", "title": "/wordcount", "subtitle": "Counts the words in your text, shown to you alone"}
+    ]
+  }
+}

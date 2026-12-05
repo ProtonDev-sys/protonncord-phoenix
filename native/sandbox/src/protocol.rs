@@ -28,6 +28,8 @@ pub mod plugin {
     pub const EVENT: u16 = 230;
     /// A click on one of the plugin's menu items.
     pub const MENU_CLICK: u16 = 260;
+    /// Running one of the plugin's slash commands.
+    pub const COMMAND: u16 = 351;
 }
 
 /// What the plugin's process asks of the host.
@@ -138,10 +140,11 @@ pub mod host {
     pub const MENUS_SET_ITEMS: u16 = 261;
     pub const MENUS_SET_HANDLER: u16 = 262;
     pub const DESKTOP_SET_CLIPBOARD_TEXT: u16 = 263;
+    pub const COMMANDS_SET: u16 = 350;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 21] = [
+pub const INTERFACES: [&str; 22] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -163,6 +166,7 @@ pub const INTERFACES: [&str; 21] = [
     protoncord_phoenix_api::MENUS_INTERFACE_NAME,
     protoncord_phoenix_api::THEME_INTERFACE_NAME,
     protoncord_phoenix_api::CLIENT_INTERFACE_NAME,
+    protoncord_phoenix_api::COMMANDS_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -186,3 +190,4 @@ pub const EVENTS: usize = 17;
 pub const MENUS: usize = 18;
 pub const THEME: usize = 19;
 pub const CLIENT: usize = 20;
+pub const COMMANDS: usize = 21;

@@ -69,6 +69,20 @@ F1 no longer opens Discord's help centre in your browser. Ctrl+Shift+H still doe
 ## Title
 
 The window title says a name of your own where it says Discord, as in `#general | Server - ProtonnCord`. **Name** on its settings page sets it.
+## MoreCommands
+
+Adds slash commands that work on text. Type `/` in the message box and they are listed with Phoenix's own:
+
+- `/lenny` and `/disapprove` add ( ͡° ͜ʖ ͡°) or ಠ_ಠ to your message;
+- `/mock`, `/reverse`, `/uppercase` and `/lowercase` send your message changed;
+- `/choose` sends one of your comma-separated choices, picked at random;
+- `/wordcount` counts the words and characters in your text and shows the count to you alone.
+
+The plugin's page lists them too.
+
+## GoogleThat
+
+Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Link text** on, the message shows what you searched for, linked to the search.
 
 ## AlwaysTrust
 

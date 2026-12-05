@@ -612,6 +612,58 @@ typedef struct pc_events_api_v1 {
     pc_status (PC_CALL *notify)(void *context, pc_str title, pc_str body, pc_str sound, uint32_t volume);
 } pc_events_api_v1;
 
+/* Lookup "protoncord.commands" with the "commands" capability; needs the
+ * discord: interface permission. The plugin's slash commands are listed in
+ * Phoenix's slash-command autocomplete beside the built-in ones. When the
+ * user sends one, run is called with the conversation's ID, the
+ * command's name without its "/", and the options the user
+ * gave as a JSON object by name (text as strings, whole numbers as
+ * numbers). It returns PC_COMMAND_NOTHING, or PC_COMMAND_SEND or
+ * PC_COMMAND_NOTICE having written the text (at most PC_MAX_COMMAND_REPLY
+ * bytes): sent as the user, which needs messages: send, or shown to the
+ * user alone in a window of the host's. Phoenix waits for it. Since ABI
+ * 1.9. */
+#define PC_COMMAND_OPTION_STRING 3u
+#define PC_COMMAND_OPTION_INTEGER 4u
+#define PC_COMMAND_NOTHING 0u
+#define PC_COMMAND_SEND 1u
+#define PC_COMMAND_NOTICE 2u
+#define PC_MAX_COMMANDS 25u
+#define PC_MAX_COMMAND_OPTIONS 25u
+#define PC_MAX_COMMAND_REPLY 4000u
+typedef struct pc_command_option_v1 {
+    uint32_t struct_size;
+    uint8_t type;        /* PC_COMMAND_OPTION_STRING or _INTEGER */
+    uint8_t required;    /* 1 when needed; required options come first */
+    uint8_t reserved[2];
+    pc_str name;         /* 1 to 32 of a-z, 0-9, - and _ */
+    pc_str description;  /* 1 to 100 characters */
+} pc_command_option_v1;
+typedef struct pc_command_v1 {
+    uint32_t struct_size;
+    uint32_t reserved;
+    pc_str name;         /* without the "/"; 1 to 32 of a-z, 0-9, - and _ */
+    pc_str description;  /* 1 to 100 characters */
+    const pc_command_option_v1 *options;
+    size_t option_count;
+} pc_command_v1;
+typedef uint8_t (PC_CALL *pc_command_fn)(
+    void *user,
+    uint64_t channel,
+    pc_str name,
+    pc_str options,
+    const pc_text_sink_v1 *reply
+);
+typedef struct pc_commands_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Replaces this plugin's commands, all run by run; count == 0 or
+     * run == NULL removes them, as does unloading. PC_CONFLICT when a
+     * built-in command or another plugin's has one of the names. */
+    pc_status (PC_CALL *set)(void *context, const pc_command_v1 *commands, size_t count, pc_command_fn run, void *user);
+} pc_commands_api_v1;
+
 /* Lookup "protoncord.render" (since 1.9) with the "render" capability:
  * how messages are drawn in Phoenix's chat. The renderer is called on a
  * host worker thread with each message about to be drawn: its channel, ID
@@ -937,6 +989,9 @@ static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout"
 static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
 static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layout");
+static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
+static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
+static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -978,6 +1033,9 @@ _Static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout
 _Static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 _Static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
 _Static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layout");
+_Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
+_Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
+_Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

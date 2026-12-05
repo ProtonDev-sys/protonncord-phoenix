@@ -58,6 +58,7 @@ use protoncord_phoenix_api::{
     THEME_INTERFACE_VERSION, ThemeApiV1,
     MENUS_INTERFACE_VERSION, MenusApiV1,
     EVENTS_INTERFACE_VERSION, EventsApiV1,
+    COMMANDS_INTERFACE_VERSION, CommandsApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -331,6 +332,7 @@ struct PluginContext {
     theme: ThemeApiV1,
     menus: MenusApiV1,
     events: EventsApiV1,
+    commands: CommandsApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -572,6 +574,12 @@ impl PluginContext {
                 subscribe: extensions::subscribe_events,
                 notify: extensions::notify,
             },
+            commands: CommandsApiV1 {
+                struct_size: size_of::<CommandsApiV1>() as u32,
+                version: COMMANDS_INTERFACE_VERSION,
+                context: null_mut(),
+                set: extensions::set_commands,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -607,6 +615,7 @@ impl PluginContext {
             (&raw mut (*raw).theme.context).write(pointer);
             (&raw mut (*raw).menus.context).write(pointer);
             (&raw mut (*raw).events.context).write(pointer);
+            (&raw mut (*raw).commands.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3010,6 +3019,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Theme => (&raw const context.theme).cast(),
                     LiveInterface::Menus => (&raw const context.menus).cast(),
                     LiveInterface::Events => (&raw const context.events).cast(),
+                    LiveInterface::Commands => (&raw const context.commands).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

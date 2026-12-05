@@ -26,6 +26,7 @@ pub(super) fn revoke(owner: u64) {
     crate::client::revoke(owner);
     crate::menus::revoke(owner);
     crate::events::revoke(owner);
+    crate::commands::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -282,6 +283,130 @@ unsafe extern "C" fn write_render(context: *mut c_void, part: PcStr) {
             output.clear();
             output.push('!');
         }
+    }
+}
+
+pub(super) unsafe extern "C" fn set_commands(
+    context: *mut c_void,
+    commands: *const protoncord_phoenix_api::CommandV1,
+    count: usize,
+    run: Option<protoncord_phoenix_api::CommandFn>,
+    user: *mut c_void,
+) -> Status {
+    use crate::commands::{self, OptionSpec, Reply, SetError, Spec};
+    use protoncord_phoenix_api::{COMMAND_NOTICE, COMMAND_SEND, CommandOptionV1, CommandV1, MAX_COMMAND_REPLY};
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "commands", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(run) = run.filter(|_| count != 0) else {
+            commands::revoke(owner);
+            return OK;
+        };
+        if commands.is_null() || count > protoncord_phoenix_api::MAX_COMMANDS {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the plugin lends `count` commands, and what they point
+        // to, for this call; each one's size is checked before the rest.
+        let records = unsafe { slice::from_raw_parts(commands, count) };
+        let mut specs = Vec::with_capacity(count);
+        for record in records {
+            if (record.struct_size as usize) < size_of::<CommandV1>()
+                || (record.options.is_null() && record.option_count != 0)
+                || record.option_count > protoncord_phoenix_api::MAX_COMMAND_OPTIONS
+            {
+                return INVALID_ARGUMENT;
+            }
+            let options = if record.option_count == 0 {
+                &[]
+            } else {
+                // SAFETY: as above.
+                unsafe { slice::from_raw_parts(record.options, record.option_count) }
+            };
+            let mut kept = Vec::with_capacity(options.len());
+            for option in options {
+                if (option.struct_size as usize) < size_of::<CommandOptionV1>() || option.required > 1 {
+                    return INVALID_ARGUMENT;
+                }
+                let (Ok(name), Ok(description)) =
+                    (pc_str(option.name, "option name"), pc_str(option.description, "option description"))
+                else {
+                    return INVALID_ARGUMENT;
+                };
+                kept.push(OptionSpec {
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    kind: option.kind,
+                    required: option.required == 1,
+                });
+            }
+            let (Ok(name), Ok(description)) =
+                (pc_str(record.name, "command name"), pc_str(record.description, "command description"))
+            else {
+                return INVALID_ARGUMENT;
+            };
+            specs.push(Spec { name: name.to_owned(), description: description.to_owned(), options: kept });
+        }
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let handler: commands::Handler = Arc::new(move |channel, name, options| {
+            // A draining or faulted plugin runs nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_reply };
+            // SAFETY: the plugin registered `run` with `user`; the texts and
+            // the sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(run(
+                    user as *mut c_void,
+                    channel,
+                    PcStr::from_borrowed(name),
+                    PcStr::from_borrowed(options),
+                    &sink,
+                ))
+            });
+            Some(match u8::try_from(answer) {
+                Ok(COMMAND_SEND) if output.len() <= MAX_COMMAND_REPLY => Reply::Send(output),
+                Ok(COMMAND_NOTICE) if output.len() <= MAX_COMMAND_REPLY => Reply::Notice(output),
+                _ => Reply::Nothing,
+            })
+        });
+        let may_send = context.granted().scopes.holds("messages:send");
+        let status = match commands::set(owner, &context.id, &context.granted().name, specs, handler, may_send) {
+            Ok(()) => OK,
+            Err(SetError::Invalid(why)) => {
+                context.logger.line("commands", "WARN", &format!("{}: its commands were refused: {why}", context.id));
+                INVALID_ARGUMENT
+            }
+            Err(SetError::Taken(name)) => {
+                context.logger.line("commands", "WARN", &format!("{}: /{name} is already a command", context.id));
+                protoncord_phoenix_api::CONFLICT
+            }
+            Err(SetError::Full) => ERROR,
+            Err(SetError::Unsupported) => UNSUPPORTED,
+        };
+        if status == OK && !context.generation.is_active() {
+            commands::revoke(owner);
+            return INVALID_STATE;
+        }
+        status
+    })
+}
+
+/// Collects a command's answer, up to one byte past the longest it may be
+/// so a longer one is noticed.
+unsafe extern "C" fn write_reply(context: *mut c_void, part: PcStr) {
+    // SAFETY: as for `write_text`.
+    let (output, part) = unsafe { (&mut *context.cast::<String>(), part.as_str()) };
+    if let Ok(part) = part {
+        let room = (protoncord_phoenix_api::MAX_COMMAND_REPLY + 1).saturating_sub(output.len());
+        let mut end = part.len().min(room);
+        while !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.push_str(&part[..end]);
     }
 }
 

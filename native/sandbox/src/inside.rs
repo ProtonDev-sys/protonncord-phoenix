@@ -1020,6 +1020,56 @@ unsafe extern "C" fn theme_set_layer(_: *mut c_void, layer: PcStr) -> Status {
     })
 }
 
+unsafe extern "C" fn commands_set(
+    _: *mut c_void,
+    commands: *const CommandV1,
+    count: usize,
+    run: Option<CommandFn>,
+    user: *mut c_void,
+) -> Status {
+    if (commands.is_null() && count != 0) || count > MAX_COMMANDS {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends `count` commands, and what they point to,
+    // for this call; each one's size is read before the rest.
+    let commands = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(commands, count) } };
+    let mut described = Vec::with_capacity(commands.len());
+    for command in commands {
+        if (command.struct_size as usize) < size_of::<CommandV1>()
+            || (command.options.is_null() && command.option_count != 0)
+            || command.option_count > MAX_COMMAND_OPTIONS
+        {
+            return INVALID_ARGUMENT;
+        }
+        let options = if command.option_count == 0 {
+            &[]
+        } else {
+            // SAFETY: as above.
+            unsafe { slice::from_raw_parts(command.options, command.option_count) }
+        };
+        let mut kept = Vec::with_capacity(options.len());
+        for option in options {
+            if (option.struct_size as usize) < size_of::<CommandOptionV1>() {
+                return INVALID_ARGUMENT;
+            }
+            // SAFETY: as above.
+            kept.push((option.kind, option.required, unsafe { (check!(text(option.name)), check!(text(option.description))) }));
+        }
+        // SAFETY: as above.
+        described.push((unsafe { (check!(text(command.name)), check!(text(command.description))) }, kept));
+    }
+    status(host::COMMANDS_SET, |request| {
+        request.u64(run.map_or(0, |call| call as usize as u64)).u64(user as u64);
+        request.u32(described.len() as u32);
+        for ((name, description), options) in &described {
+            request.str(name).str(description).u32(options.len() as u32);
+            for (kind, required, (name, description)) in options {
+                request.u8(*kind).u8(*required).str(name).str(description);
+            }
+        }
+    })
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1517,6 +1567,7 @@ struct Tables {
     theme: ThemeApiV1,
     menus: MenusApiV1,
     events: EventsApiV1,
+    commands: CommandsApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1546,6 +1597,7 @@ impl Tables {
             protocol::THEME => (&raw const self.theme).cast(),
             protocol::MENUS => (&raw const self.menus).cast(),
             protocol::EVENTS => (&raw const self.events).cast(),
+            protocol::COMMANDS => (&raw const self.commands).cast(),
             _ => null(),
         }
     }
@@ -1746,6 +1798,12 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         subscribe: events_subscribe,
         notify: events_notify,
+    },
+    commands: CommandsApiV1 {
+        struct_size: size_of::<CommandsApiV1>() as u32,
+        version: COMMANDS_INTERFACE_VERSION,
+        context: null_mut(),
+        set: commands_set,
     },
 };
 
@@ -2057,6 +2115,24 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
                 )
             };
             reply.u8(done);
+            written.reply(reply);
+        }
+        plugin::COMMAND => {
+            let (run, user) = (call.u64()?, call.u64()?);
+            let (channel, name, options) = (call.u64()?, call.str()?, call.str()?);
+            let mut written = Written::default();
+            let sink = written.text_sink();
+            // SAFETY: as for a task; the texts and sink live for the call.
+            let answer = unsafe {
+                transmute::<usize, CommandFn>(run as usize)(
+                    user as *mut c_void,
+                    channel,
+                    PcStr::from_borrowed(name),
+                    PcStr::from_borrowed(options),
+                    &sink,
+                )
+            };
+            reply.u8(answer);
             written.reply(reply);
         }
         plugin::SEAL_FILES => {
