@@ -571,14 +571,37 @@ fn surface_opacities() -> [f32; 2] {
     [opacity, if opacity < 0.5 { opacity + SURFACE_STEP } else { opacity - SURFACE_STEP }]
 }
 
-fn surface_opacity() -> f32 {
-    surface_opacities()[usize::from(SURFACES_OFF.load(Ordering::Acquire))]
-}
+/// The alpha bytes an opaque surface colour was last given, on the surface
+/// opacity and a step off it, as `0x1_00_00 | on << 8 | off`; 0 before any.
+static LOWERED: AtomicU32 = AtomicU32::new(0);
 
 /// The alphas an opaque surface colour is given, on the surface opacity
 /// and a step off it: how the backdrop knows the fills lowered here.
 pub(crate) fn surface_alphas() -> [f32; 2] {
-    surface_opacities().map(|opacity| (255.0 * opacity).round() / 255.0)
+    let lowered = LOWERED.load(Ordering::Acquire);
+    if lowered == 0 {
+        return surface_opacities().map(|opacity| (255.0 * opacity).round() / 255.0);
+    }
+    [(lowered >> 8) & 0xff, lowered & 0xff].map(|byte| byte as f32 / 255.0)
+}
+
+/// The alpha bytes an opaque surface gets on each of `opacities`: as near
+/// to it as can be, but one no other colour in the palette has (`taken`),
+/// and the two apart. The backdrop tells the surfaces it fades from
+/// everything else by that alpha: a scrim or a card in a colour of the same
+/// alpha would be taken for a lowered surface and made opaque.
+fn lowered_alphas(opacities: [f32; 2], taken: &[bool; 256]) -> [u8; 2] {
+    let near = |opacity: f32, not: Option<u8>| -> u8 {
+        let want = (255.0 * opacity.clamp(0.0, 1.0)).round() as i32;
+        (0..256)
+            .flat_map(|distance| [want - distance, want + distance])
+            .filter(|byte| (0..255).contains(byte))
+            .map(|byte| byte as u8)
+            .find(|&byte| !taken[usize::from(byte)] && Some(byte) != not)
+            .unwrap_or(want.clamp(0, 254) as u8)
+    };
+    let on = near(opacities[0], None);
+    [on, near(opacities[1], Some(on))]
 }
 
 /// Has Phoenix draw every window again, all of it. A redraw request draws
@@ -622,12 +645,16 @@ pub(crate) fn base_color(token: &str) -> Option<u32> {
 fn surface_offsets(state: &State) -> &'static [usize] {
     static OFFSETS: OnceLock<Vec<usize>> = OnceLock::new();
     OFFSETS.get_or_init(|| {
-        state
+        let mut offsets: Vec<usize> = state
             .token_offsets
             .iter()
             .filter(|(name, _)| is_surface(name))
             .map(|(_, &offset)| offset)
-            .collect()
+            .collect();
+        // Sorted, to be searched.
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
     })
 }
 
@@ -781,7 +808,9 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
     // SAFETY: `slot` is valid and owned by the caller for this hook.
     let slot_ref = unsafe { &mut *slot };
     let overrides = current_overrides();
-    let opacity = surface_opacity();
+    let opacities = surface_opacities();
+    let off = usize::from(SURFACES_OFF.load(Ordering::Acquire));
+    let opacity = opacities[off];
     let see_through = opacity < 1.0;
     let saturation = saturation();
     let desaturated = saturation < 1.0;
@@ -831,12 +860,32 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
             }
         }
         if see_through {
-            for &offset in surface_offsets(state) {
+            let surfaces = surface_offsets(state);
+            let lower = |alpha: u32| ((alpha as f32 * opacity).round() as u32).min(0xff);
+            // The alphas every other colour will have.
+            let mut taken = [false; 256];
+            for &offset in state.token_offsets.values() {
+                if offset + 4 > state.colors_size {
+                    continue;
+                }
+                let alpha = dst.add(offset).cast::<u32>().read_unaligned() & 0xff;
+                match surfaces.binary_search(&offset) {
+                    Err(_) => taken[alpha as usize] = true,
+                    Ok(_) if alpha < 0xff => taken[lower(alpha) as usize] = true,
+                    Ok(_) => {}
+                }
+            }
+            let bytes = lowered_alphas(opacities, &taken);
+            LOWERED.store(0x1_0000 | u32::from(bytes[0]) << 8 | u32::from(bytes[1]), Ordering::Release);
+            for &offset in surfaces {
                 if offset + 4 <= state.colors_size {
                     let colour = dst.add(offset).cast::<u32>();
                     let rgba = colour.read_unaligned();
-                    let alpha = ((rgba & 0xff) as f32 * opacity).round() as u32;
-                    colour.write_unaligned((rgba & !0xff) | alpha.min(0xff));
+                    let alpha = match rgba & 0xff {
+                        0xff => u32::from(bytes[off]),
+                        alpha => lower(alpha),
+                    };
+                    colour.write_unaligned((rgba & !0xff) | alpha);
                 }
             }
         }
@@ -980,5 +1029,23 @@ mod tests {
         assert_eq!(desaturate(0x5865_f2ff, 1.0), 0x5865_f2ff);
         let [red, green, blue, _] = desaturate(0x5865_f2ff, 0.0).to_be_bytes();
         assert!(red == green && green == blue);
+    }
+
+    #[test]
+    fn a_lowered_surface_has_an_alpha_nothing_else_has() {
+        let mut taken = [false; 256];
+        // Nothing in the way: the opacity's own byte, and a step off it.
+        assert_eq!(lowered_alphas([0.72, 0.72 - 1.0 / 128.0], &taken), [184, 182]);
+        // A scrim at 0xb8 (Christmas Cat's): the surfaces take the next byte.
+        taken[184] = true;
+        let [on, off] = lowered_alphas([0.72, 0.72 - 1.0 / 128.0], &taken);
+        assert!(on.abs_diff(184) == 1 && off == 182, "{on} {off}");
+        // The two states never share a byte, even when the step rounds away.
+        let [on, off] = lowered_alphas([0.5, 0.5], &[false; 256]);
+        assert_ne!(on, off);
+        // Fully opaque stays out of reach: 255 means a colour is not lowered.
+        let mut full = [true; 256];
+        full[10] = false;
+        assert_eq!(lowered_alphas([1.0, 0.99], &full)[0], 10);
     }
 }

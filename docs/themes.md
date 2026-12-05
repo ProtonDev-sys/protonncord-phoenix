@@ -48,13 +48,17 @@ A token Phoenix does not have is ignored, and the theme's card says so ("2 colou
 
 The colours reach every window Phoenix draws: the main window, pop-outs, menus, tooltips, dialogs and User Settings, including the ProtonnCord pages, whose accents follow `background-brand`, `status-positive`, `status-warning` and `status-danger`.
 
+`border-focus` colours the ring round whatever has keyboard focus. Phoenix draws that ring in one fixed blue, #00b0f4, whatever its own theme says, so the host repaints it as Phoenix uploads it: in `border-focus` where the theme or a plugin sets it, and at the theme's `saturation`.
+
+A user's profile theme colours, nameplate and banner are theirs, not the interface's, and keep their colours, as images, avatars and role colours do.
+
 ### Light and dark
 
 Without `base`, a theme's colours go over whichever of Phoenix's themes the account uses, so a short theme made for a dark theme looks different over the light one. With `base` set, every token the theme leaves out comes from that Phoenix theme instead, whatever the account uses. A theme that sets every colour needs no `base`.
 
 ### Gradient client themes
 
-An account with one of Discord's gradient client themes has its window, server list, sidebar and chat painted in that gradient's colours, which are not tokens. While a theme colours any of the surfaces (`background-base-*`, `background-surface-*`, `bg-base-*`, `chat-background` and the like, from its own `colors` or from its `base`), those panels show the theme's surface colours in place of the gradient. `panels` paints them in one colour of the theme's instead. A theme that colours no surfaces and has no `panels` leaves the gradient as it is. The account panel in the corner is too small to count as a panel and keeps the gradient's colour.
+An account with one of Discord's gradient client themes has its window, server list, sidebar and chat painted in that gradient's colours, which are not tokens. While a theme colours any of the surfaces (`background-base-*`, `background-surface-*`, `bg-base-*`, `chat-background` and the like, from its own `colors` or from its `base`), those panels show the theme's surface colours in place of the gradient. `panels` paints them in one colour of the theme's instead. A theme that colours no surfaces and has no `panels` leaves the gradient as it is. The account panel in the corner follows the panels: it shows the theme's surface colour, or `panels`.
 
 ### Saturation
 

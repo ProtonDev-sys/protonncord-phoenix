@@ -999,6 +999,7 @@ fn apply_look(catalog: &Catalog) -> bool {
             ),
         );
     }
+    changed |= crate::focus::set(look.focus, look.saturation);
     crate::backdrop::set(look.background.clone());
     crate::backdrop::set_recolour(look.recolour);
     if crate::startup::palette_status().is_ok() {

@@ -11,6 +11,7 @@ mod devices;
 mod drafts;
 mod editing;
 mod expressions;
+mod focus;
 mod fonts;
 mod events;
 mod gate;

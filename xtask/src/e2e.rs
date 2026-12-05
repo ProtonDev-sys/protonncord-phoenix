@@ -18,10 +18,10 @@ use windows::Win32::Foundation::HWND;
 const GEAR: &[u8] = include_bytes!("settings-gear.bgra");
 const GEAR_SIZE: i32 = 22;
 
-struct Ui<'a> {
-    window: HWND,
-    captures: PathBuf,
-    phoenix: &'a Phoenix,
+pub(crate) struct Ui<'a> {
+    pub(crate) window: HWND,
+    pub(crate) captures: PathBuf,
+    pub(crate) phoenix: &'a Phoenix,
 }
 
 /// Opens the settings page of the plugin titled `title` in a check's
@@ -46,7 +46,7 @@ pub(crate) fn plugin_page(
 
 impl Ui<'_> {
     /// Captures the window, saves the capture under `name`, and reads it.
-    fn read(&self, name: &str) -> Result<(Capture, Vec<Line>)> {
+    pub(crate) fn read(&self, name: &str) -> Result<(Capture, Vec<Line>)> {
         let capture = screen::capture(self.window)?;
         capture.save(&self.captures.join(format!("{name}.bmp")));
         let lines = screen::read_text(&capture)?;
@@ -62,7 +62,7 @@ impl Ui<'_> {
         )
     }
 
-    fn wait_for(&self, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {
+    pub(crate) fn wait_for(&self, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (_, lines) = self.read(name)?;
@@ -164,7 +164,7 @@ impl Ui<'_> {
         ))
     }
 
-    fn open(&self, label: &str) -> Result {
+    pub(crate) fn open(&self, label: &str) -> Result {
         let row = self.sidebar_row(label)?;
         if loose(&row.text).contains(&loose("logout")) {
             return Err("refusing to click Log Out".into());
@@ -263,7 +263,7 @@ impl Ui<'_> {
     }
 
     /// Clicks the words `label`, once they are there: a button.
-    fn press(&self, label: &str, name: &str) -> Result {
+    pub(crate) fn press(&self, label: &str, name: &str) -> Result {
         let wanted = loose(label);
         let (x, y) = self.wait_for(|text| loose(text) == wanted, &format!("the {label} button"), name)?.center();
         screen::click(self.window, x, y);
@@ -315,7 +315,7 @@ impl Ui<'_> {
 
     /// Opens User Settings by clicking the gear in the user panel, at the
     /// window's bottom left.
-    fn open_settings(&self) -> Result {
+    pub(crate) fn open_settings(&self) -> Result {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             screen::send_to_back(self.window);
@@ -386,7 +386,61 @@ fn find_gear(capture: &Capture) -> Option<(i32, i32)> {
         }
     }
     let mean = best.0 / (GEAR_SIZE * GEAR_SIZE * 3) as u64;
-    (mean <= 12).then_some((best.1 + GEAR_SIZE / 2, best.2 + GEAR_SIZE / 2))
+    if mean <= 12 {
+        return Some((best.1 + GEAR_SIZE / 2, best.2 + GEAR_SIZE / 2));
+    }
+    find_gear_shape(capture)
+}
+
+/// The gear by its shape alone, light on dark whatever the colours: a theme
+/// paints the account panel under it in its own colour. Each patch is
+/// compared in grey, less its own mean, with the gear's.
+fn find_gear_shape(capture: &Capture) -> Option<(i32, i32)> {
+    let size = GEAR_SIZE as usize;
+    let grey = |[red, green, blue]: [u8; 3]| (i32::from(red) * 3 + i32::from(green) * 6 + i32::from(blue)) / 10;
+    let gear: Vec<i32> = (0..size * size)
+        .map(|at| grey([GEAR[at * 4 + 2], GEAR[at * 4 + 1], GEAR[at * 4]]))
+        .collect();
+    let gear_mean = gear.iter().sum::<i32>() / gear.len() as i32;
+    let gear: Vec<i32> = gear.iter().map(|value| value - gear_mean).collect();
+    let (left0, top0) = (0, (capture.height - 220).max(0));
+    let (width, height) = (capture.width.min(500), capture.height - top0);
+    // A summed-area table of the region's grey, for each patch's mean.
+    let pixels: Vec<i32> = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .map(|(x, y)| grey(capture.pixel(left0 + x, top0 + y)))
+        .collect();
+    let (w, h) = (width as usize, height as usize);
+    let mut sums = vec![0i64; (w + 1) * (h + 1)];
+    for y in 0..h {
+        for x in 0..w {
+            sums[(y + 1) * (w + 1) + x + 1] =
+                i64::from(pixels[y * w + x]) + sums[y * (w + 1) + x + 1] + sums[(y + 1) * (w + 1) + x] - sums[y * (w + 1) + x];
+        }
+    }
+    let mut best = (i64::MAX, 0, 0);
+    for top in 0..h.saturating_sub(size) {
+        for left in 0..w.saturating_sub(size) {
+            let total = sums[(top + size) * (w + 1) + left + size] - sums[top * (w + 1) + left + size]
+                - sums[(top + size) * (w + 1) + left]
+                + sums[top * (w + 1) + left];
+            let mean = (total / (size * size) as i64) as i32;
+            let mut difference = 0i64;
+            'pixels: for y in 0..size {
+                for x in 0..size {
+                    difference += i64::from((pixels[(top + y) * w + left + x] - mean - gear[y * size + x]).abs());
+                    if difference >= best.0 {
+                        break 'pixels;
+                    }
+                }
+            }
+            if difference < best.0 {
+                best = (difference, left, top);
+            }
+        }
+    }
+    let mean = best.0 / (size * size) as i64;
+    (mean <= 14).then_some((best.1 as i32 + GEAR_SIZE / 2, top0 + best.2 as i32 + GEAR_SIZE / 2))
 }
 
 pub fn run() -> Result {

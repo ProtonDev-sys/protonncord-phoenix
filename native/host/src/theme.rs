@@ -37,6 +37,9 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+/// The token a theme colours the keyboard focus ring with.
+const FOCUS: &str = "border-focus";
+
 /// What Phoenix is given to draw with: the active theme's colours over
 /// those of the Phoenix theme it is based on, its saturation and its
 /// background.
@@ -50,6 +53,9 @@ pub(crate) struct Look {
     pub(crate) recolour: Option<backdrop::Recolour>,
     /// Installed fonts only.
     pub(crate) fonts: Fonts,
+    /// The focus ring's colour, where the theme or a layer sets
+    /// `border-focus`: Phoenix draws the ring in a colour of its own.
+    pub(crate) focus: Option<u32>,
 }
 
 impl Look {
@@ -83,6 +89,12 @@ impl Look {
                 .filter(|background| backdrop::failure(&background.path).is_none()),
             recolour: None,
             fonts: fonts.installed(),
+            focus: layers
+                .iter()
+                .rev()
+                .map(|layer| &layer.colors)
+                .chain(theme.map(|theme| &*theme.colors))
+                .find_map(|colors| colors.get(FOCUS).copied()),
         }
         .with_recolour(panels)
     }
@@ -795,6 +807,20 @@ mod tests {
         // Layers count without a theme too.
         let alone = Look::of(None, &[Layer::parse(r##"{"panels": "#ff0000"}"##).unwrap()]);
         assert!(alone.recolour.is_some_and(|recolour| recolour.panels.is_some()));
+    }
+
+    #[test]
+    fn the_focus_ring_follows_border_focus_only_where_it_is_set() {
+        // A base's own border-focus is not the ring's colour in Phoenix.
+        let based = ThemeEntry { base: Some("light".into()), ..ThemeEntry::default() };
+        assert_eq!(Look::of(Some(&based), &[]).focus, None);
+        let theme = ThemeEntry {
+            colors: Arc::new([(FOCUS.to_owned(), 0x4fe3_c1ff)].into()),
+            ..ThemeEntry::default()
+        };
+        assert_eq!(Look::of(Some(&theme), &[]).focus, Some(0x4fe3_c1ff));
+        let layer = Layer::parse(r##"{"colors": {"border-focus": "#ff0000"}}"##).unwrap();
+        assert_eq!(Look::of(Some(&theme), &[layer]).focus, Some(0xff00_00ff));
     }
 
     #[test]
