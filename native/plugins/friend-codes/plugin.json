@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.friend-codes",
+  "name": "FriendCodes",
+  "version": "0.1.0",
+  "library": "protonncord_friend_codes_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["actions", "settings", "storage", "desktop", "tasks"],
+  "permissions": { "account": ["friends"], "desktop": ["clipboard"] },
+  "description": "Makes, copies and revokes your friend codes, the links anyone can add you with.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Friends", "Utility"],
+  "settings": {
+    "title": "FriendCodes",
+    "description": "Makes, copies and revokes your friend codes, the links anyone can add you with.",
+    "items": [
+      {"kind": "button", "id": "make", "title": "Make a friend code", "subtitle": "A link anyone can add you with", "label": "Make"}
+    ]
+  }
+}

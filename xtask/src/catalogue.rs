@@ -883,6 +883,51 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(120),
     action: Some(copy_emoji_markdown),
+}, Check {
+    folder: "copy-profile-colors",
+    lines: &["[protonncord.copy-profile-colors] active", "copied profile colours"],
+    environment: &[("PROTONCORD_PROBE_PROFILE", RED_THEME)],
+    within: Duration::from_secs(60),
+    action: Some(copy_profile_colours),
+}, Check {
+    folder: "copy-user-media-urls",
+    lines: &["[protonncord.copy-user-media-urls] active", "copied the avatar URL", "copied the banner URL"],
+    environment: &[("PROTONCORD_PROBE_PROFILE", PROBE_BANNER)],
+    within: Duration::from_secs(60),
+    action: Some(copy_user_media_urls),
+}, Check {
+    folder: "ignore-activities",
+    lines: &[
+        "[protonncord.ignore-activities] active",
+        "a plugin changed the activities the account shows",
+        "the activities hidden changed",
+    ],
+    environment: &[("PROTONCORD_PROBE_PRESENCE", PROBE_TWO)],
+    within: Duration::from_secs(60),
+    action: Some(ignore_an_activity),
+}, Check {
+    folder: "friend-codes",
+    lines: &["[protonncord.friend-codes] active", "listed your friend codes"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(make_copy_and_revoke_a_friend_code),
+}, Check {
+    folder: "view-icons",
+    lines: &["[protonncord.view-icons] active", "showing an image: avatar", "copied an image's link"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(view_an_avatar_and_an_icon),
+}, Check {
+    folder: "github-repos",
+    lines: &[
+        "[protonncord.github-repos] active",
+        "repositories of a GitHub account",
+        "showed a GitHub account's repositories",
+        "a plugin changed how a profile is shown",
+    ],
+    environment: &[("PROTONCORD_PROBE_PROFILE", PROBE_GITHUB)],
+    within: Duration::from_secs(60),
+    action: Some(show_github_repositories),
 }];
 
 /// A game the probe gives Phoenix's presence, as if it were playing one.
@@ -1165,6 +1210,7 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("show-roles-in-chat", "protonncord.show-roles-in-chat", &[("bots", &[1])]),
     // Silent, so a check plays nothing out loud.
     ("notification-volume", "protonncord.notification-volume", &[("volume", b"0")]),
+    ("ignore-activities", "protonncord.ignore-activities", &[("names", b"Probe Game")]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -4794,9 +4840,11 @@ fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen
         // The heading alone, which OCR may misread on a theme's colours
         // ("Memtkr Since"); a connection reads "Member since" and a date,
         // and "Friends Since" comes after it.
+        // Its M may be read as a quote mark ("\"em tkr Since").
         let heading = |line: &&screen::Line| {
             let text = squeezed(&line.text);
-            text.starts_with('m') && text.ends_with("since") && text.len() <= 12
+            let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+            !text.starts_with("fr") && text.ends_with("since") && (6..=12).contains(&text.len())
         };
         if let Some(since) = lines.iter().filter(heading).min_by_key(|line| line.y) {
             return Ok((capture, since.clone()));
@@ -4886,4 +4934,221 @@ fn open_a_hidden_theme(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     println!("FakeProfileThemes: Copy 3y3 copied the default colours as {} characters, all but the first invisible.", text.chars().count());
     Ok(())
+}
+
+/// CopyProfileColors: once @Protonn's profile, given red and blue theme
+/// colours by the probe, has been opened, Copy Profile Colors on their row
+/// in the DM list copies the two colours.
+fn copy_profile_colours(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "profile-colors")?;
+    show_the_profile(window, captures, "profile-colors-profile")?;
+    let _saved = crate::clipboard::Saved::take();
+    crate::clipboard::empty();
+    let before = crate::clipboard::text();
+    let mute = format!("Mute @{}", crate::live::CONVERSATION);
+    let on = MenuOn { window, row: crate::live::CONVERSATION, confirm: Some(&mute) };
+    click_in_menu(window, captures, "profile-colors", on.at()?, on.confirm, "Copy Profile Colors")?;
+    let text = copied(&before)?;
+    // RED_THEME's colours.
+    if text != "#c02020,#2040c0" {
+        return Err(format!("Copy Profile Colors copied \"{text}\", not the profile's colours"));
+    }
+    println!("CopyProfileColors copied {text}.");
+    Ok(())
+}
+
+/// A banner for @Protonn's profile, which has none, given to it with
+/// `PROTONCORD_PROBE_PROFILE`. Phoenix finds no such image and draws none.
+const PROBE_BANNER: &str = r#"{"user_profile":{"banner":"probebanner"}}"#;
+
+/// CopyUserMediaUrls: on @Protonn's row in the DM list, Copy Avatar URL
+/// copies the link to the avatar of the user Copy User ID gives, and, once
+/// their profile was opened, Copy Banner URL the link to the banner the
+/// probe gave it.
+fn copy_user_media_urls(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "media-urls")?;
+    show_the_profile(window, captures, "media-urls-profile")?;
+    let _saved = crate::clipboard::Saved::take();
+    let mute = format!("Mute @{}", crate::live::CONVERSATION);
+    let on = MenuOn { window, row: crate::live::CONVERSATION, confirm: Some(&mute) };
+    let (id, avatar) = copy_twice_from_a_menu(&on, captures, "media-urls-avatar", "Copy User ID", "Copy Avatar URL")?;
+    let own = format!("https://cdn.discordapp.com/avatars/{id}/");
+    let default = avatar.starts_with("https://cdn.discordapp.com/embed/avatars/") && avatar.ends_with(".png");
+    if !(avatar.starts_with(&own) && avatar.ends_with("?size=4096") || default) {
+        return Err("Copy Avatar URL did not copy an avatar of the user Copy User ID gives".into());
+    }
+    println!("Copy Avatar URL copied {} of the user Copy User ID gives.", if default { "the default avatar" } else { "the avatar" });
+    click_in_menu(window, captures, "media-urls-banner", on.at()?, on.confirm, "Copy Banner URL")?;
+    let banner = copied(&Some(avatar))?;
+    if banner != format!("https://cdn.discordapp.com/banners/{id}/probebanner.png?size=4096") {
+        return Err("Copy Banner URL did not copy the banner the probe gave the profile".into());
+    }
+    println!("Copy Banner URL copied the banner the probe gave the profile.");
+    Ok(())
+}
+
+/// Two activities the probe gives Phoenix's presence: a game and music.
+const PROBE_TWO: &str = r#"[{"name":"Probe Game","type":0},{"name":"Probe Tune","type":2}]"#;
+
+/// IgnoreActivities, started hiding "Probe Game" by name: Phoenix sends
+/// the probe's music without the game, and the page lists both. Once the
+/// list names the music instead, Phoenix sends the game without it.
+fn ignore_an_activity(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
+    screen::send_to_back(window);
+    let alone = |shown: &str| shown.contains("2:Probe Tune") && !shown.contains("Probe Game");
+    let shown = presence_sent(phoenix, 0, alone, "the music alone")?;
+    println!("IgnoreActivities, hiding Probe Game: Phoenix sent {shown}");
+    let lines =
+        crate::e2e::plugin_page(phoenix, window, captures, "IgnoreActivities", |text| text == "Probe Tune", "ignore-activities-page")?;
+    if !lines.iter().any(|line| line.text == "Probe Game") {
+        return Err("the page does not list the hidden game; see ignore-activities-page.bmp".into());
+    }
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(2));
+    let after = sent_count(phoenix);
+    set_text_option(phoenix, captures, "IgnoreActivities", "Hidden activities", "Probe Tune", "ignore-activities-names")?;
+    let alone = |shown: &str| shown.contains("0:Probe Game") && !shown.contains("Probe Tune");
+    let shown = presence_sent(phoenix, after, alone, "the game alone")?;
+    println!("IgnoreActivities, hiding Probe Tune: Phoenix sent {shown}");
+    end_the_probe(phoenix, captures, "protonncord.ignore-activities", "Probe")
+}
+
+/// Reads the open settings page, saved as `name`, and clicks the button
+/// labelled `label` on the row whose title `row` accepts.
+fn press_on_page(window: HWND, captures: &Path, name: &str, row: impl Fn(&str) -> bool, label: &str) -> Result {
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    let lines = screen::read_text(&capture)?;
+    let title = lines.iter().find(|line| row(&line.text)).ok_or_else(|| format!("the page has no such row; see {name}.bmp"))?;
+    let button = lines
+        .iter()
+        .filter(|line| line.text == label && (line.center().1 - title.center().1).abs() < 30)
+        .max_by_key(|line| line.x)
+        .ok_or_else(|| format!("the row has no {label} button; see {name}.bmp"))?;
+    let (x, y) = button.center();
+    screen::click(window, x, y);
+    Ok(())
+}
+
+/// FriendCodes: when the account has no friend codes, the page makes one,
+/// copies its link and revokes them all again, which is that one; codes
+/// the account has of its own are left alone.
+fn make_copy_and_revoke_a_friend_code(phoenix: &Phoenix, captures: &Path) -> Result {
+    const NONE: &str = "listed your friend codes: 0";
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
+    phoenix.wait_for_log("listed your friend codes", 1, Duration::from_secs(120))?;
+    let make = |text: &str| text == "Make a friend code";
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "FriendCodes", make, "friend-codes-page")?;
+    if !phoenix.log().contains(NONE) {
+        println!("The account has friend codes of its own, so none was made or revoked.");
+        return Ok(());
+    }
+    if !lines.iter().any(|line| line.text == "You have no friend codes") {
+        return Err("the page does not say there are no codes; see friend-codes-page.bmp".into());
+    }
+    press_on_page(window, captures, "friend-codes-before", make, "Make")?;
+    phoenix.wait_for_log("made a friend code", 1, Duration::from_secs(15))?;
+    phoenix.wait_for_log("listed your friend codes: 1", 1, Duration::from_secs(15))?;
+    thread::sleep(Duration::from_secs(2));
+    let _saved = crate::clipboard::Saved::take();
+    crate::clipboard::empty();
+    let before = crate::clipboard::text();
+    press_on_page(window, captures, "friend-codes-made", |text| text.starts_with("discord.gg/"), "Copy")?;
+    let link = copied(&before)?;
+    if !link.starts_with("https://discord.gg/") || link.len() <= "https://discord.gg/".len() {
+        return Err("Copy did not copy a friend code's link".into());
+    }
+    phoenix.wait_for_log("copied a friend code", 1, Duration::from_secs(5))?;
+    println!("FriendCodes made a code and copied its link.");
+    press_on_page(window, captures, "friend-codes-copied", |text| text == "Revoke all", "Revoke")?;
+    phoenix.wait_for_log("revoked your friend codes", 1, Duration::from_secs(15))?;
+    phoenix.wait_for_log(NONE, 2, Duration::from_secs(15))?;
+    thread::sleep(Duration::from_secs(2));
+    screen::capture(window)?.save(&captures.join("friend-codes-revoked.bmp"));
+    screen::press_escape(window);
+    println!("FriendCodes revoked the code it made; the account has none again.");
+    Ok(())
+}
+
+/// ViewIcons: View Avatar on @Protonn's row in the DM list shows their
+/// avatar in a window whose Copy link copies its full-size link, and View
+/// Icon on the test server's menu shows its icon, or says it has none.
+fn view_an_avatar_and_an_icon(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "view-icons")?;
+    let _saved = crate::clipboard::Saved::take();
+    let mute = format!("Mute @{}", crate::live::CONVERSATION);
+    let on = MenuOn { window, row: crate::live::CONVERSATION, confirm: Some(&mute) };
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "view-icons-id", on.at()?, on.confirm, "Copy User ID")?;
+    let id = copied(&before)?;
+    click_in_menu(window, captures, "view-icons-avatar", on.at()?, on.confirm, "View Avatar")?;
+    phoenix.wait_for_log("showing an image: avatar", 1, Duration::from_secs(20))?;
+    let (shown, _) = plugin_window(phoenix, captures, "Avatar", "view-icons-avatar-window")?;
+    let capture = screen::capture(shown)?;
+    // The image fills the window below its text: count what is not the
+    // window's own plain background there.
+    let drawn = pixels_where(&capture, (10, capture.height / 4, capture.width - 10, capture.height * 3 / 4), |[r, g, b]| {
+        let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+        high - low > 30
+    });
+    println!("ViewIcons: {drawn} coloured pixels in the avatar's window.");
+    if drawn < 500 {
+        return Err("the avatar's window shows no image; see view-icons-avatar-window.bmp".into());
+    }
+    press(phoenix, shown, "Avatar", "Copy link")?;
+    let link = copied(&Some(id.clone()))?;
+    let own = link.starts_with(&format!("https://cdn.discordapp.com/avatars/{id}/")) && link.contains("?size=4096");
+    if !own && !link.starts_with("https://cdn.discordapp.com/embed/avatars/") {
+        return Err("Copy link did not copy the avatar of the user Copy User ID gives".into());
+    }
+    println!("ViewIcons: Copy link copied the full-size avatar of the user Copy User ID gives.");
+    let (window, header) = open_the_test_server(phoenix, captures, "view-icons-server")?;
+    click_in_menu(window, captures, "view-icons-icon", header, Some("Hide Muted Channels"), "View Icon")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = phoenix.log();
+        if log.contains("showing an image: server icon") {
+            let (shown, _) = plugin_window(phoenix, captures, "Server icon", "view-icons-icon-window")?;
+            screen::close(shown);
+            println!("ViewIcons: View Icon showed {TEST_SERVER}'s icon.");
+            break;
+        }
+        if log.contains("had no image to show") {
+            let (shown, lines) = plugin_window(phoenix, captures, "Server icon", "view-icons-icon-window")?;
+            screen::close(shown);
+            let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+            println!("ViewIcons: {TEST_SERVER} has no icon; the window reads {text:?}");
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("View Icon showed nothing".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// A GitHub account for @Protonn's profile, given to it with
+/// `PROTONCORD_PROBE_PROFILE`: the one this repository belongs to.
+const PROBE_GITHUB: &str = r#"{"connected_accounts":[{"type":"github","id":"72932384","name":"ProtonDev-sys","verified":true}]}"#;
+
+/// GithubRepos: @Protonn's profile, given a GitHub account by the probe,
+/// shows its repositories under the bio. GitHub may answer after the
+/// profile is drawn the first time; it is opened again then.
+fn show_github_repositories(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "github-repos")?;
+    let mut read = Vec::new();
+    for attempt in 1..=3 {
+        let name = format!("github-repos-profile-{attempt}");
+        let (capture, _) = show_the_profile(window, captures, &name)?;
+        let lines = screen::read_text(&capture)?;
+        if let Some(line) = lines.iter().find(|line| squeezed(&line.text).starts_with("github")) {
+            println!("GithubRepos: the profile reads \"{}\" under its bio ({name}.bmp).", line.text);
+            return Ok(());
+        }
+        read = lines.into_iter().map(|line| line.text).collect();
+        thread::sleep(Duration::from_secs(3));
+    }
+    Err(format!("the profile shows no GitHub line; it reads {read:?}"))
 }

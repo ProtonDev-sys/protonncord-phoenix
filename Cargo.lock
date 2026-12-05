@@ -967,6 +967,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-copy-profile-colors-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-copy-user-media-urls-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-copy-user-mention-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1077,6 +1095,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-friend-codes-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-friend-invites-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1104,6 +1130,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-gif-paste-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-github-repos-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1143,6 +1177,15 @@ dependencies = [
 
 [[package]]
 name = "protonncord-i-remember-you-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-ignore-activities-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1720,6 +1763,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-view-icons-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]

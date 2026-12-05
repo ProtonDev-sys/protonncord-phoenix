@@ -1,0 +1,26 @@
+{
+  "id": "protonncord.copy-user-media-urls",
+  "name": "CopyUserMediaUrls",
+  "version": "0.1.0",
+  "library": "protonncord_copy_user_media_urls_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "events", "profiles", "desktop", "settings"],
+  "permissions": {
+    "discord": ["interface"],
+    "account": ["conversations", "profiles"],
+    "desktop": ["clipboard", "dialogs"]
+  },
+  "description": "Adds Copy Avatar URL and Copy Banner URL to a user's menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
+  "settings": {
+    "title": "CopyUserMediaUrls",
+    "description": "Adds Copy Avatar URL and Copy Banner URL to a user's menu.",
+    "items": [
+      {"kind": "text", "title": "Copy Avatar URL", "subtitle": "On a user's menu: their avatar at full size"},
+      {"kind": "text", "title": "Copy Banner URL", "subtitle": "Their profile banner, once their profile was opened"}
+    ]
+  }
+}

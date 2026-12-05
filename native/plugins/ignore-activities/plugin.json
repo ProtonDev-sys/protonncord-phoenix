@@ -1,0 +1,28 @@
+{
+  "id": "protonncord.ignore-activities",
+  "name": "IgnoreActivities",
+  "version": "0.1.0",
+  "library": "protonncord_ignore_activities_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["presence", "settings", "storage", "desktop", "tasks"],
+  "permissions": { "discord": ["requests"], "desktop": ["dialogs"] },
+  "description": "Hides chosen games and activities from your status.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Activity", "Privacy", "Customisation"],
+  "settings": {
+    "title": "IgnoreActivities",
+    "description": "Hides chosen games and activities from your status.",
+    "items": [
+      {"kind": "section", "title": "Hide every activity of a type"},
+      {"kind": "switch", "id": "playing", "title": "Playing", "subtitle": "Games and other programs", "checked": false},
+      {"kind": "switch", "id": "streaming", "title": "Streaming", "checked": false},
+      {"kind": "switch", "id": "listening", "title": "Listening", "subtitle": "Spotify and other music", "checked": false},
+      {"kind": "switch", "id": "watching", "title": "Watching", "checked": false},
+      {"kind": "switch", "id": "competing", "title": "Competing", "checked": false},
+      {"kind": "section", "title": "Hide by name"},
+      {"kind": "button", "id": "names.change", "title": "Hidden activities", "subtitle": "Names or application IDs, separated by commas · Not set", "label": "Change"}
+    ]
+  }
+}

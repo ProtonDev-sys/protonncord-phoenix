@@ -1,0 +1,27 @@
+{
+  "id": "protonncord.view-icons",
+  "name": "ViewIcons",
+  "version": "0.1.0",
+  "library": "protonncord_view_icons_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "events", "profiles", "net", "desktop", "settings"],
+  "permissions": {
+    "discord": ["interface"],
+    "account": ["conversations", "profiles"],
+    "net": ["cdn.discordapp.com"],
+    "desktop": ["dialogs", "links", "clipboard"]
+  },
+  "description": "Shows avatars, banners and server icons large, from their menus.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Media", "Servers", "Appearance"],
+  "settings": {
+    "title": "ViewIcons",
+    "description": "Shows avatars, banners and server icons large, from their menus.",
+    "items": [
+      {"kind": "text", "title": "View Avatar and View Banner", "subtitle": "On a user's menu"},
+      {"kind": "text", "title": "View Icon and View Banner", "subtitle": "On a server's menu"}
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.copy-profile-colors",
+  "name": "CopyProfileColors",
+  "version": "0.1.0",
+  "library": "protonncord_copy_profile_colors_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "profiles", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "account": ["profiles"], "desktop": ["clipboard", "dialogs"] },
+  "description": "Adds Copy Profile Colors to a user's menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Customisation"],
+  "settings": {
+    "title": "CopyProfileColors",
+    "description": "Adds Copy Profile Colors to a user's menu.",
+    "items": [
+      {"kind": "text", "title": "Copy Profile Colors", "subtitle": "On a user's menu: their profile's two theme colours, as #rrggbb,#rrggbb"}
+    ]
+  }
+}
