@@ -115,6 +115,9 @@ pub(crate) enum SiteKind {
     SendGuard,
     QuestBar,
     Translation,
+    /// The message menu, for plugins' items: Translate's menu hooks without
+    /// its message rendering.
+    Menus,
     Spotify,
     BlockedMessages,
     Render,
@@ -141,8 +144,14 @@ pub(crate) fn site_status(site: SiteKind) -> Result<(), String> {
                 .translation
                 .clone()
                 .unwrap_or_else(|| Err("Restart Phoenix to enable translation.".into()))
+                .and_then(|()| translation::translate_status())
                 .and(report.settings.clone())
                 .and(report.send.clone()),
+            SiteKind::Menus => report
+                .translation
+                .clone()
+                .unwrap_or_else(|| Err("Restart Phoenix to enable the message menu.".into()))
+                .and(report.settings.clone()),
         },
         Some(Err(error)) => Err(error.clone()),
         None => Err("startup preparation did not run".to_owned()),
@@ -535,7 +544,8 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
             ("Attachments and embeds", report.projection.clone()),
             ("Media viewer", report.projection.as_ref().map(|_| viewer.map_or(Ok(()), Err))),
             ("Message editor", report.editing.clone()),
-            ("Translation", report.translation.clone()),
+            ("Translation", report.translation.clone().map(|menu| menu.and_then(|()| translation::translate_status()))),
+            ("Message menu", report.translation.clone()),
             ("Quests", always(&report.quests)),
             ("Spotify", always(&report.spotify)),
             ("Blocked messages", always(&report.blocked_messages)),
@@ -673,11 +683,12 @@ pub(crate) fn log(logger: &Logger) {
     }
     for (site, name) in [
         (SiteKind::Translation, "translation"),
+        (SiteKind::Menus, "menus"),
         (SiteKind::QuestBar, "quest-bar"),
         (SiteKind::Spotify, "spotify"),
         (SiteKind::BlockedMessages, "blocked-messages"),
     ] {
-        if site == SiteKind::Translation && report.translation.is_none() {
+        if matches!(site, SiteKind::Translation | SiteKind::Menus) && report.translation.is_none() {
             continue;
         }
         match site_status(site) {

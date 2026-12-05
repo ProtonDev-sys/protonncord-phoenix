@@ -318,8 +318,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         }
         LiveInterface::Theme => crate::startup::palette_status().map_err(str::to_owned),
         LiveInterface::Translation => startup::site_status(SiteKind::Translation),
-        // The message menu is the one Translate's hook builds.
-        LiveInterface::Menus => startup::site_status(SiteKind::Translation),
+        LiveInterface::Menus => startup::site_status(SiteKind::Menus),
         LiveInterface::Quests => startup::site_status(SiteKind::QuestBar),
         LiveInterface::Spotify => startup::site_status(SiteKind::Spotify),
         LiveInterface::BlockedMessages => startup::site_status(SiteKind::BlockedMessages),
