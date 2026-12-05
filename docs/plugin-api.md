@@ -634,7 +634,17 @@ Phoenix shows the edit when Discord tells it, as it does an edit made on another
 - `PC_NOT_FOUND` when Discord has no such message; `PC_INVALID_STATE` before Phoenix has signed in.
 - The call waits for Discord's answer, so a plugin calls it from a menu click or a task, not while it must answer quickly.
 
-In Rust: `host.chat()?.set_flags(channel, message, flags)?`, `.edit_content(channel, message, "text")?` and `.edit_message(channel, message, json)?`.
+`jump(channel, message)` moves Phoenix's main view to `message` in `channel` and marks it, as a click on a reply's quote does. A channel that is not open is opened there first. 0 shows the channel's newest messages. Phoenix shows the messages around any ID, so the channel's own ID shows its first messages. It returns once Phoenix has been asked. Needs `discord: interface`. `PC_UNSUPPORTED` when this Phoenix build cannot move chat (**ProtonnCord → Developer**, site `chat.jump`); `PC_INVALID_STATE` before Phoenix has a window.
+
+`history(channel, query, sink)` writes up to `PC_MAX_CHAT_HISTORY` (50) of a channel's messages as Discord's JSON array, newest first. `query` is a JSON object with at most one of `before`, `after` or `around` (a message ID, as a string or a number) and a `limit` from 1 to 50; `{}` gives the newest 50.
+
+`search(channel, query, sink)` runs Discord's search in one channel and writes `{"total_results": n, "messages": [...]}`, at most 25 messages a page. `query` takes `author_id` and `mentions` (user IDs), `sort_order` (`"desc"`, the default, or `"asc"`) and `offset`. `PC_NOT_FOUND` when Discord is still indexing the channel.
+
+Both read as the signed-in account, need `messages: read` and block until Discord answers. In a conversation Secure Messaging protects, each message keeps only `id`, `channel_id`, `author`, `timestamp`, `edited_timestamp`, `type`, `flags` and `message_reference`. `PC_INVALID_ARGUMENT` for a query with anything else in it.
+
+`jump`, `history` and `search` were appended to the table in 1.9: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on an older host).
+
+In Rust: `host.chat()?.set_flags(channel, message, flags)?`, `.edit_content(channel, message, "text")?`, `.edit_message(channel, message, json)?`, `.jump(channel, message)?`, `.history(channel, r#"{"limit":1}"#)?` and `.search(channel, r#"{"author_id":"..."}"#)?`.
 
 ## Options in Rust
 

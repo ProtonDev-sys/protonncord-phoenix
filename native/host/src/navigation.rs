@@ -7,7 +7,9 @@
 //! operation, `fn(&Arc<Client>, channel, primary: bool, source: u8, jump:
 //! Option<MessageId>)`. It is the only function that logs `history: opened
 //! for a jump`. `primary` is false for a channel opened beside the main
-//! view. The tweak hooks it to learn the channel open in the main view.
+//! view. The tweak hooks it to learn the channel open in the main view, and
+//! keeps the client it was last given, so `protoncord.chat` can open a
+//! channel through the same operation (see [`open`]).
 //!
 //! Phoenix takes a `discord://` link on its command line
 //! (`--url -- discord://-/channels/@me/<channel>`) and opens it once it has
@@ -47,6 +49,11 @@ pub(crate) const TWEAK: Tweak = Tweak {
 
 /// The trampoline to the channel operation.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The channel operation itself, hooked: calling it is noted as Phoenix's
+/// own calls are.
+static OPERATION: AtomicUsize = AtomicUsize::new(0);
+/// The `ArcInner` of the client the operation was last given, or 0.
+static CLIENT: AtomicUsize = AtomicUsize::new(0);
 /// The channel the user has open in the main view, or 0.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -92,6 +99,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // keeps every register and argument.
     let original = unsafe { protoncord_hook::hook(image, sites[0], select_entry as *const () as usize)? };
     ORIGINAL.store(original, Ordering::Release);
+    OPERATION.store(sites[0], Ordering::Release);
     INSTALLED.store(true, Ordering::Release);
     if let Some(line) = start_command_line() {
         let _ = COMMAND_LINE.set(line);
@@ -121,12 +129,74 @@ unsafe extern "C" fn select_entry() {
 }
 
 /// Phoenix opens a channel, on its UI thread. Never blocks.
-extern "C" fn noted(_client: usize, channel: u64, primary: usize) {
+extern "C" fn noted(client: usize, channel: u64, primary: usize) {
     let _ = std::panic::catch_unwind(|| {
+        // `client` is an `&Arc<Client>`: the word it points at is the
+        // `ArcInner`.
+        if let Some(arc) = protoncord_hook::memory::read_usize(client).filter(|&arc| live_arc(arc)) {
+            CLIENT.store(arc, Ordering::Release);
+        }
         if primary & 0xff == 1 && channel != 0 && CURRENT.swap(channel, Ordering::AcqRel) != channel {
             tell_watchers(channel);
         }
     });
+}
+
+/// Whether `arc` reads as an `ArcInner`: counts that a live `Arc` has.
+fn live_arc(arc: usize) -> bool {
+    arc >= 0x10000
+        && arc % 8 == 0
+        && protoncord_hook::memory::read(arc, 16).is_some_and(|counts| {
+            let strong = usize::from_le_bytes(counts[..8].try_into().unwrap_or_default());
+            let weak = usize::from_le_bytes(counts[8..].try_into().unwrap_or_default());
+            (1..1 << 32).contains(&strong) && (1..1 << 32).contains(&weak)
+        })
+}
+
+/// What the operation is told of where the user opened the channel from:
+/// nothing, as Phoenix's own wrappers say.
+const SOURCE_NONE: u8 = 0xff;
+
+/// `fn(&Arc<Client>, channel, primary, source, jump: Option<MessageId>)`,
+/// the option passed as its tag and value.
+type Operation = unsafe extern "C" fn(*const usize, u64, u8, u8, u64, u64);
+
+/// On Phoenix's UI thread: opens `channel` in the main view, at `message`
+/// or at its newest messages for 0, as a link or a reply's jump does.
+pub(crate) fn open(channel: u64, message: u64) -> Result<(), &'static str> {
+    let operation = OPERATION.load(Ordering::Acquire);
+    if operation == 0 {
+        return Err("this Phoenix has no channel operation");
+    }
+    let arc = CLIENT.load(Ordering::Acquire);
+    if arc == 0 || !live_arc(arc) {
+        return Err("Phoenix has not opened a channel yet");
+    }
+    // A clone of the client for the call, so it outlives whatever the
+    // operation does.
+    // SAFETY: `arc` is a live `ArcInner`; its strong count is its first word.
+    let strong = unsafe { &*(arc as *const AtomicUsize) };
+    strong.fetch_add(1, Ordering::Relaxed);
+    let client = arc;
+    let (tag, id) = if message == 0 { (0, 0) } else { (1, message) };
+    // SAFETY: the operation found and checked at install, with its
+    // arguments: the client, the channel, the main view, no source and the
+    // message to open at.
+    unsafe {
+        let operation: Operation = std::mem::transmute(operation);
+        operation(&raw const client, channel, 1, SOURCE_NONE, tag, id);
+    }
+    // Gives the clone back. Phoenix still holds the client, so this is never
+    // the last; were it, the client is kept rather than freed without its
+    // destructor.
+    let mut count = strong.load(Ordering::Relaxed);
+    while count > 1 {
+        match strong.compare_exchange_weak(count, count - 1, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => count = now,
+        }
+    }
+    Ok(())
 }
 
 /// Phoenix's command line with the start channel's link after it.

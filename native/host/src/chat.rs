@@ -3,10 +3,238 @@
 //! Edits go to Discord's API the way the host's other requests do
 //! (`session::api`), as the signed-in account. Phoenix learns of them from
 //! the gateway's `MESSAGE_UPDATE`, as it does of an edit made elsewhere.
+//!
+//! Moving chat to a message goes two ways. A channel that is not open is
+//! opened at the message through the client's channel operation, as a link
+//! does (see `crate::navigation`). The channel already open is moved by the
+//! chat pane itself: `<ChatPaneView as HistoryPane>` has a jump, `fn(&mut
+//! ChatPaneView, channel, message, &mut Context<ChatPaneView>)`, that does
+//! nothing unless the pane shows `channel` (its first words are `1` and the
+//! channel's ID) and otherwise jumps there and marks the message, as a
+//! click on a reply's quote does. The host calls it on Phoenix's UI thread
+//! with the pane and context the pane's render was last given: the render,
+//! `fn(out, &mut ChatPaneView, &mut Window, &mut Context<ChatPaneView>)`,
+//! is the one function loading the element ID `chat-pane`, and is hooked to
+//! keep them. Before the call, the reactions tweak's lookup says whether the
+//! pane is still there (see `crate::reactions::alive`).
+//!
+//! The jump is found from the name of the closure the pane's jump spawns,
+//! `<..ChatPaneView as ..HistoryPane>::chat_jump_as::{{closure}}`: the one
+//! function loading it is called by one function, which is called by the
+//! jump itself. Of the jump's callers' callers, the one wanted starts
+//! `sub rsp, 0x28; cmp dword [rcx], 1; jne; cmp [rcx + 8], rdx; jne;
+//! mov [rsp + 0x20], r9; mov r9b, 1; call`, in 0.1.0.2208 and 0.1.0.2498.
 
-use crate::{policy, session};
-use protoncord_phoenix_api::{DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, MAX_CHAT_EDIT, NOT_FOUND, OK, Status};
+use crate::{policy, session, sites::Site, tweaks::Tweak};
+use protoncord_hook::Image;
+use protoncord_phoenix_api::{
+    DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, MAX_CHAT_EDIT, NOT_FOUND, OK, Status, UNSUPPORTED,
+};
 use serde_json::{Map, Value};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, HashMap},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+pub(crate) const TWEAK: Tweak =
+    Tweak { title: "Moving chat", sites: &["chat_pane_jump", "chat_pane_render"], find, check, install };
+
+/// The end of the name of the closure the pane's jump spawns; the name
+/// starts with `<` and the pane's crate, which moved between builds.
+const CLOSURE: &[u8] =
+    b"::ChatPaneView as discord_desktop_chat::chat::history_pane::HistoryPane>::chat_jump_as::{{closure}}";
+/// The jump that checks the pane shows the channel, up to its call: `None`
+/// for the two branch distances.
+const GUARDED: [Option<u8>; 24] = {
+    let bytes = [
+        0x48, 0x83, 0xec, 0x28, 0x83, 0x39, 0x01, 0x75, 0, 0x48, 0x39, 0x51, 0x08, 0x75, 0, 0x4c, 0x89, 0x4c, 0x24,
+        0x20, 0x41, 0xb1, 0x01, 0xe8,
+    ];
+    let mut pattern = [None; 24];
+    let mut index = 0;
+    while index < 24 {
+        if index != 8 && index != 14 {
+            pattern[index] = Some(bytes[index]);
+        }
+        index += 1;
+    }
+    pattern
+};
+
+static PANE_JUMP: AtomicUsize = AtomicUsize::new(0);
+/// The pane's render, as the hook calls it on.
+static RENDER: AtomicUsize = AtomicUsize::new(0);
+/// The element ID the pane's render gives its root.
+const PANE_ID: &[u8] = b"chat-pane";
+
+thread_local! {
+    /// The pane and its context the render was last given, on the UI thread.
+    static RENDERED: Cell<Option<(usize, [usize; 5])>> = const { Cell::new(None) };
+}
+
+/// The functions that call `function`.
+fn callers(image: &Image, function: usize) -> BTreeSet<usize> {
+    image
+        .call_references(&[function])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect()
+}
+
+fn only(found: BTreeSet<usize>, what: &str) -> Result<usize, String> {
+    let mut found = found.into_iter();
+    match (found.next(), found.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err(format!("found no {what}")),
+        (Some(_), Some(_)) => Err(format!("found more than one {what}")),
+    }
+}
+
+/// Whether `function` starts as the guarded jump, calling one of `wrappers`.
+fn is_guarded(image: &Image, function: usize, wrappers: &BTreeSet<usize>) -> bool {
+    image.read(function, GUARDED.len()).is_some_and(|bytes| {
+        bytes.iter().zip(GUARDED).all(|(&byte, wanted)| wanted.is_none_or(|wanted| wanted == byte))
+    }) && image.call_target(function + GUARDED.len() - 1).is_some_and(|target| wrappers.contains(&target))
+}
+
+/// The pane's guarded jump.
+fn locate(image: &Image) -> Result<usize, String> {
+    let names: Vec<usize> = image
+        .find_data(CLOSURE)
+        .into_iter()
+        .filter_map(|hit| (1..96).map(|back| hit - back).find(|&start| image.read(start, 1) == Some(b"<")))
+        .collect();
+    let loaders = image
+        .lea_references(&names)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    let loader = only(loaders, "function naming the pane's jump closure")?;
+    let spawn = only(callers(image, loader), "caller of the jump closure's spawn")?;
+    let jump = only(callers(image, spawn), "pane jump")?;
+    let wrappers = callers(image, jump);
+    let guarded = wrappers
+        .iter()
+        .flat_map(|&wrapper| callers(image, wrapper))
+        .filter(|&function| is_guarded(image, function, &wrappers))
+        .collect();
+    only(guarded, "pane jump that checks the channel")
+}
+
+/// The pane's render: the one function loading its element ID.
+fn locate_render(image: &Image) -> Result<usize, String> {
+    let functions = image
+        .lea_references(&image.find_data(PANE_ID))
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    only(functions, "function naming the chat pane")
+}
+
+fn find(image: &Image) -> Vec<Site> {
+    vec![locate(image), locate_render(image)]
+}
+
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let &[jump, render] = sites else { return Err("moving chat has 2 sites".into()) };
+    if locate(image)? != jump {
+        return Err("the pane's jump changed".into());
+    }
+    if locate_render(image)? != render {
+        return Err("the pane's render changed".into());
+    }
+    Ok(())
+}
+
+unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    // SAFETY: the caller guarantees no thread runs the render; the detour
+    // has its signature.
+    let original = unsafe { protoncord_hook::hook(image, sites[1], render_detour as *const () as usize)? };
+    RENDER.store(original, Ordering::Release);
+    PANE_JUMP.store(sites[0], Ordering::Release);
+    Ok(())
+}
+
+type Render = unsafe extern "C" fn(usize, usize, usize, *const [usize; 5]) -> usize;
+
+/// The pane's render: keeps the pane and its context, then renders.
+unsafe extern "C" fn render_detour(out: usize, pane: usize, window: usize, context: *const [usize; 5]) -> usize {
+    if !context.is_null() {
+        // SAFETY: Phoenix's own `&mut Context`, five words.
+        let words = unsafe { context.read() };
+        RENDERED.with(|rendered| rendered.set(Some((pane, words))));
+    }
+    // SAFETY: installed only once RENDER holds the original.
+    let original: Render = unsafe { std::mem::transmute(RENDER.load(Ordering::Acquire)) };
+    // SAFETY: Phoenix's own call.
+    unsafe { original(out, pane, window, context) }
+}
+
+/// Whether this build can move chat: the pane's jump and render, the
+/// reactions tweak's lookup and the channel operation.
+pub(crate) fn can_jump() -> Result<(), String> {
+    crate::tweaks::status(TWEAK.title)?;
+    crate::reactions::available()?;
+    crate::tweaks::status(crate::navigation::TWEAK.title)
+}
+
+/// Moves Phoenix's main view to `message` in `channel`, or to its newest
+/// messages for 0. Returns once Phoenix has been asked; the log says what
+/// became of it.
+pub(crate) fn jump(channel: u64, message: u64) -> Status {
+    if channel == 0 {
+        return INVALID_ARGUMENT;
+    }
+    if can_jump().is_err() {
+        return UNSUPPORTED;
+    }
+    match crate::ui_thread::post(Box::new(move || move_to(channel, message))) {
+        Ok(()) => OK,
+        Err(why) => {
+            crate::log("chat", "WARN", &format!("chat was not moved: {why}"));
+            INVALID_STATE
+        }
+    }
+}
+
+type PaneJump = unsafe extern "C" fn(usize, u64, u64, *mut [usize; 5]);
+
+/// The channel the pane shows: its first words are 1 and the channel.
+fn shown_channel(pane: usize) -> Option<u64> {
+    let words = protoncord_hook::memory::read(pane, 16)?;
+    let tag = u32::from_le_bytes(words[..4].try_into().ok()?);
+    (tag == 1).then(|| u64::from_le_bytes(words[8..].try_into().unwrap_or_default()))
+}
+
+/// On Phoenix's UI thread: moves the pane if it shows the channel, or
+/// opens the channel at the message.
+fn move_to(channel: u64, message: u64) {
+    let at = if message == 0 { "its newest messages" } else { "a message" };
+    if let Some((pane, mut context)) = RENDERED.with(Cell::get)
+        && crate::reactions::alive(&context)
+        && shown_channel(pane) == Some(channel)
+    {
+        let jump = PANE_JUMP.load(Ordering::Acquire);
+        // SAFETY: the guarded jump found and checked at install, given the
+        // pane and context its render was last given, the pane still there
+        // and showing the channel, on Phoenix's UI thread.
+        unsafe {
+            let jump: PaneJump = std::mem::transmute(jump);
+            jump(pane, channel, message, &raw mut context);
+        }
+        crate::log("chat", "INFO", &format!("moved the open channel to {at}"));
+        return;
+    }
+    match crate::navigation::open(channel, message) {
+        Ok(()) => crate::log("chat", "INFO", &format!("opened a channel at {at}")),
+        Err(why) => crate::log("chat", "WARN", &format!("chat was not moved: {why}")),
+    }
+}
 
 /// The longest text Discord takes in a message (with Nitro).
 const MAX_CONTENT: usize = 4000;
@@ -76,9 +304,205 @@ pub(crate) fn edit_message(channel: u64, message: u64, edit: &str) -> Status {
     }
 }
 
+/// What a message in a protected conversation keeps: where and when it
+/// is, never what it says.
+const PROTECTED_KEEPS: [&str; 8] =
+    ["id", "channel_id", "author", "timestamp", "edited_timestamp", "type", "flags", "message_reference"];
+/// The most bytes of a query.
+const MAX_QUERY: usize = 1024;
+
+/// A message ID given as a string or a number.
+fn snowflake(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(text) => text.parse().ok(),
+        Value::Number(number) => number.as_u64(),
+        _ => None,
+    }
+    .filter(|&id| id != 0)
+}
+
+/// The query of a `history` call: `/channels/{channel}/messages?...`.
+fn history_path(channel: u64, query: &str) -> Result<String, Status> {
+    let Ok(Value::Object(query)) = serde_json::from_str::<Value>(query) else { return Err(INVALID_ARGUMENT) };
+    if query.keys().any(|key| !["before", "after", "around", "limit"].contains(&key.as_str())) {
+        return Err(INVALID_ARGUMENT);
+    }
+    let limit = match query.get("limit") {
+        None => u64::from(protoncord_phoenix_api::MAX_CHAT_HISTORY),
+        Some(limit) => limit
+            .as_u64()
+            .filter(|limit| (1..=u64::from(protoncord_phoenix_api::MAX_CHAT_HISTORY)).contains(limit))
+            .ok_or(INVALID_ARGUMENT)?,
+    };
+    let mut path = format!("/channels/{channel}/messages?limit={limit}");
+    let mut anchors = 0;
+    for key in ["before", "after", "around"] {
+        if let Some(value) = query.get(key) {
+            let id = snowflake(value).ok_or(INVALID_ARGUMENT)?;
+            path.push_str(&format!("&{key}={id}"));
+            anchors += 1;
+        }
+    }
+    if anchors > 1 {
+        return Err(INVALID_ARGUMENT);
+    }
+    Ok(path)
+}
+
+/// The query string of a `search` call, after the channel or server.
+fn search_query(query: &str) -> Result<String, Status> {
+    let Ok(Value::Object(query)) = serde_json::from_str::<Value>(query) else { return Err(INVALID_ARGUMENT) };
+    let mut out = Vec::new();
+    for (key, value) in &query {
+        match key.as_str() {
+            "author_id" | "mentions" => out.push(format!("{key}={}", snowflake(value).ok_or(INVALID_ARGUMENT)?)),
+            "sort_order" => match value.as_str() {
+                Some(order @ ("asc" | "desc")) => out.push(format!("sort_by=timestamp&sort_order={order}")),
+                _ => return Err(INVALID_ARGUMENT),
+            },
+            "offset" => out.push(format!("offset={}", value.as_u64().filter(|&offset| offset <= 9975).ok_or(INVALID_ARGUMENT)?)),
+            _ => return Err(INVALID_ARGUMENT),
+        }
+    }
+    Ok(out.join("&"))
+}
+
+/// A message with only what [`PROTECTED_KEEPS`] names.
+fn trimmed(message: &Value) -> Value {
+    let Value::Object(fields) = message else { return Value::Null };
+    Value::Object(fields.iter().filter(|(key, _)| PROTECTED_KEEPS.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect())
+}
+
+/// Discord's answer for a read, or the status a plugin is given.
+fn read(path: &str) -> Result<Value, Status> {
+    for attempt in 0..3 {
+        match session::api("GET", path, None) {
+            // The search index is still being built: Discord asks to retry.
+            Ok((202, body)) if attempt < 2 => {
+                let wait = serde_json::from_slice::<Value>(&body).ok().and_then(|body| body["retry_after"].as_f64());
+                std::thread::sleep(Duration::from_secs_f64(wait.unwrap_or(2.0).clamp(0.5, 5.0)));
+            }
+            Ok((202, _)) => return Err(NOT_FOUND),
+            Ok((http, body)) if (200..300).contains(&http) => {
+                return serde_json::from_slice(&body).map_err(|_| ERROR);
+            }
+            Ok((http, _)) => {
+                crate::log("chat", "WARN", &format!("Discord refused a plugin's read with HTTP {http}"));
+                return Err(status_of(http));
+            }
+            Err(why) => {
+                crate::log("chat", "WARN", &format!("a plugin's read did not reach Discord: {why}"));
+                return Err(if session::account().is_none() { INVALID_STATE } else { ERROR });
+            }
+        }
+    }
+    Err(NOT_FOUND)
+}
+
+/// Whether a channel's messages must be trimmed.
+fn protected(channel: u64) -> bool {
+    session::account().is_none_or(|account| policy::is_protected(account, channel))
+}
+
+/// Up to 50 of a channel's messages, as Discord's JSON array.
+pub(crate) fn history(channel: u64, query: &str) -> Result<String, Status> {
+    if channel == 0 || query.len() > MAX_QUERY {
+        return Err(INVALID_ARGUMENT);
+    }
+    let path = history_path(channel, query)?;
+    let Value::Array(messages) = read(&path)? else { return Err(ERROR) };
+    let messages = if protected(channel) { messages.iter().map(trimmed).collect() } else { messages };
+    Ok(Value::Array(messages).to_string())
+}
+
+/// Each channel's server, `None` for a DM, as Discord gave it.
+static SERVERS: Mutex<Option<HashMap<u64, Option<u64>>>> = Mutex::new(None);
+
+/// The server `channel` is in, or `None` for a DM or group DM.
+fn server_of(channel: u64) -> Result<Option<u64>, Status> {
+    if let Some(&server) = SERVERS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().get(&channel) {
+        return Ok(server);
+    }
+    let found = read(&format!("/channels/{channel}"))?;
+    let server = found.get("guild_id").and_then(snowflake);
+    SERVERS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().insert(channel, server);
+    Ok(server)
+}
+
+/// The messages of Discord's search answer: each result is a list holding
+/// the message found and, in older answers, those around it.
+fn search_results(answer: &Value, trim: bool) -> Value {
+    let messages: Vec<Value> = answer["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|result| match result {
+            Value::Array(group) => group.iter().find(|message| message["hit"] == true).or(group.first()).cloned(),
+            message @ Value::Object(_) => Some(message.clone()),
+            _ => None,
+        })
+        .map(|message| if trim { trimmed(&message) } else { message })
+        .collect();
+    serde_json::json!({ "total_results": answer["total_results"], "messages": messages })
+}
+
+/// Discord's search in one channel.
+pub(crate) fn search(channel: u64, query: &str) -> Result<String, Status> {
+    if channel == 0 || query.len() > MAX_QUERY {
+        return Err(INVALID_ARGUMENT);
+    }
+    let query = search_query(query)?;
+    let path = match server_of(channel)? {
+        Some(server) => format!("/guilds/{server}/messages/search?channel_id={channel}&{query}"),
+        None => format!("/channels/{channel}/messages/search?{query}"),
+    };
+    let answer = read(path.trim_end_matches('&'))?;
+    Ok(search_results(&answer, protected(channel)).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_queries_become_paths() {
+        assert_eq!(history_path(5, "{}"), Ok("/channels/5/messages?limit=50".into()));
+        assert_eq!(history_path(5, r#"{"after":"7","limit":10}"#), Ok("/channels/5/messages?limit=10&after=7".into()));
+        assert_eq!(history_path(5, r#"{"around":9}"#), Ok("/channels/5/messages?limit=50&around=9".into()));
+        for refused in [r#"{"before":"1","after":"2"}"#, r#"{"limit":0}"#, r#"{"limit":51}"#, r#"{"after":"x"}"#, r#"{"q":1}"#, "[]"] {
+            assert_eq!(history_path(5, refused), Err(INVALID_ARGUMENT), "{refused}");
+        }
+    }
+
+    #[test]
+    fn search_queries_take_only_what_is_known() {
+        assert_eq!(search_query("{}"), Ok(String::new()));
+        assert_eq!(
+            search_query(r#"{"author_id":"3","sort_order":"asc"}"#),
+            Ok("author_id=3&sort_by=timestamp&sort_order=asc".into())
+        );
+        for refused in [r#"{"content":"x"}"#, r#"{"sort_order":"up"}"#, r#"{"author_id":"me"}"#, r#"{"offset":-1}"#] {
+            assert_eq!(search_query(refused), Err(INVALID_ARGUMENT), "{refused}");
+        }
+    }
+
+    #[test]
+    fn search_answers_list_the_messages_found() {
+        let answer = serde_json::json!({
+            "total_results": 2,
+            "messages": [
+                [{"id": "1", "content": "before"}, {"id": "2", "content": "hit", "hit": true}],
+                [{"id": "3", "content": "only"}],
+            ],
+        });
+        let found = search_results(&answer, false);
+        assert_eq!(found["total_results"], 2);
+        assert_eq!(found["messages"][0]["id"], "2");
+        assert_eq!(found["messages"][1]["id"], "3");
+        let trimmed = search_results(&answer, true);
+        assert!(trimmed["messages"][0].get("content").is_none());
+        assert_eq!(trimmed["messages"][0]["id"], "2");
+    }
 
     #[test]
     fn only_text_and_flags_may_change() {
@@ -90,6 +514,34 @@ mod tests {
         }
         let long = format!(r#"{{"content":"{}"}}"#, "x".repeat(MAX_CONTENT + 1));
         assert_eq!(body(&long).err(), Some(INVALID_ARGUMENT));
+    }
+
+    /// Finds the pane's jump and render in the installed Phoenix and in
+    /// every kept build.
+    #[test]
+    #[ignore = "reads whole Phoenix builds; run with --ignored"]
+    fn finds_the_pane_jump_and_render_in_every_build() {
+        let mut paths: Vec<std::path::PathBuf> = protoncord_hook::builds::all()
+            .into_iter()
+            .filter(|(target, _)| target == "win-x64")
+            .map(|(_, path)| path)
+            .collect();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(std::path::Path::new(&local).join("DiscordPhoenix").join("app").join("Discord.exe"));
+        }
+        for path in paths.into_iter().filter(|path| path.exists()) {
+            let image = Image::open(&path, None).unwrap();
+            let jump = locate(&image).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            let render = locate_render(&image).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            check(&image, &[jump, render]).unwrap();
+            eprintln!("{}: pane jump {:#x}, render {:#x}", path.display(), jump - image.base(), render - image.base());
+        }
+    }
+
+    #[test]
+    fn the_guarded_jump_pattern_skips_only_the_branches() {
+        assert_eq!(GUARDED.iter().filter(|byte| byte.is_none()).count(), 2);
+        assert_eq!(GUARDED[23], Some(0xe8));
     }
 
     #[test]

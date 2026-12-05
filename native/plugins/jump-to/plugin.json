@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.jump-to",
+  "name": "JumpTo",
+  "version": "0.1.0",
+  "library": "protonncord_jump_to_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "chat", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read"] },
+  "description": "Jump to the start or the end of a conversation from its menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "JumpTo",
+    "description": "Jump to the start or the end of a conversation from its menu.",
+    "items": [
+      {"kind": "text", "title": "Menu items", "subtitle": "Jump to First Message and Jump to Last Message, on a channel's or a message's menu"}
+    ]
+  }
+}

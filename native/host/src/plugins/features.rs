@@ -472,6 +472,7 @@ fn snapshot(has_window: bool) -> Vec<FeatureRecord> {
     for (feature, status) in crate::presence::features() {
         records.push(FeatureRecord::site(feature, status));
     }
+    records.push(FeatureRecord::site("chat.jump", crate::chat::can_jump()));
     records
 }
 

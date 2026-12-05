@@ -432,6 +432,18 @@ Each `@someone` in a message you send becomes a mention of someone in the conver
 
 `/track`, `/album` and `/artist` send the Spotify link of the song you are listening to, its album, or its first artist. What is playing comes from Spotify, through the account Discord has linked. With nothing playing, or no Spotify account linked, a window says so and nothing is sent.
 
+## JumpTo
+
+A channel's menu and a message's menu get **Jump to First Message**, which moves the chat to the start of that conversation, and **Jump to Last Message**, which moves it to the newest message. A channel that is not open is opened there. Categories and voice channels have no messages, so nothing happens there.
+
+## LastActive
+
+A channel's menu gets **Your Last Message**, and a message's menu **Author's Last Message**: each finds the newest message by that person in the conversation with Discord's search and moves the chat to it. Discord's search finds a message some seconds after it is sent.
+
+## FindReply
+
+A message's menu gets **Jump to Reply**, which reads up to 200 messages after it and moves the chat to the first reply to it. If none of them replies, a small window says so. The plugin's page has two switches: count messages that mention the message's author, and replies to any of the author's messages.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

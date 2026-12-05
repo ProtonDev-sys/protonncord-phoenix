@@ -388,6 +388,20 @@ fn phoenix_emoji(emoji: &Emoji) -> Option<PhoenixEmoji> {
 type Plain = unsafe extern "C" fn(u64, u64, *mut PhoenixEmoji, usize, usize, usize, *mut [usize; 5]);
 type WithSelf = unsafe extern "C" fn(usize, u64, u64, *mut PhoenixEmoji, usize, usize, usize, *mut [usize; 5]);
 
+/// On Phoenix's UI thread: whether the chat pane `context` is for is still
+/// there, as the pane's lookup says.
+pub(crate) fn alive(context: &[usize; 5]) -> bool {
+    let lookup = LOOKUP.load(Ordering::Acquire);
+    if lookup == 0 || !plausible(context) {
+        return false;
+    }
+    // SAFETY: the lookup takes a context; it answers null for a pane that
+    // is gone.
+    let lookup: Lookup = unsafe { std::mem::transmute(lookup) };
+    let found = unsafe { lookup(context.as_ptr() as usize) };
+    found != 0
+}
+
 /// On Phoenix's UI thread: makes the reaction.
 fn run(channel: u64, message: u64, emoji: &Emoji, add: bool) {
     let what = if add { "add" } else { "remove" };

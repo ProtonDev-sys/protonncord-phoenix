@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.find-reply",
+  "name": "FindReply",
+  "version": "0.1.0",
+  "library": "protonncord_find_reply_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "chat", "desktop", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["read"], "desktop": ["dialogs"] },
+  "description": "Jump to the first reply to a message from its menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Shortcuts"],
+  "settings": {
+    "title": "FindReply",
+    "description": "Jump to the first reply to a message from its menu.",
+    "items": [
+      {"kind": "section", "title": "What counts as a reply", "subtitle": "Besides replies to the message itself"},
+      {"kind": "switch", "id": "pings", "title": "Mentions of the author", "subtitle": "Messages that @ the message's author", "checked": false},
+      {"kind": "switch", "id": "author", "title": "Replies to the author", "subtitle": "Replies to any of the author's messages", "checked": false}
+    ]
+  }
+}

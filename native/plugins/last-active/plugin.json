@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.last-active",
+  "name": "LastActive",
+  "version": "0.1.0",
+  "library": "protonncord_last_active_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "chat", "messaging", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read"], "account": ["identity"] },
+  "description": "Jump to someone's newest message in a conversation.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "LastActive",
+    "description": "Jump to someone's newest message in a conversation.",
+    "items": [
+      {"kind": "text", "title": "Menu items", "subtitle": "Your Last Message on a channel's menu, Author's Last Message on a message's menu"}
+    ]
+  }
+}

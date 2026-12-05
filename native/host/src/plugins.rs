@@ -617,6 +617,9 @@ impl PluginContext {
                 version: CHAT_INTERFACE_VERSION,
                 context: null_mut(),
                 edit_message: extensions::chat_edit_message,
+                jump: extensions::chat_jump,
+                history: extensions::chat_history,
+                search: extensions::chat_search,
             },
             render: RenderApiV1 {
                 struct_size: size_of::<RenderApiV1>() as u32,

@@ -1264,6 +1264,46 @@ unsafe extern "C" fn chat_edit_message(_: *mut c_void, channel: u64, message: u6
     })
 }
 
+unsafe extern "C" fn chat_jump(_: *mut c_void, channel: u64, message: u64) -> Status {
+    status(host::CHAT_JUMP, |request| {
+        request.u64(channel).u64(message);
+    })
+}
+
+unsafe extern "C" fn chat_history(_: *mut c_void, channel: u64, query: PcStr, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the query for this call.
+    let query = check!(unsafe { text(query) });
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::CHAT_HISTORY, |request| {
+                request.u64(channel).str(query);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn chat_search(_: *mut c_void, channel: u64, query: PcStr, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the query for this call.
+    let query = check!(unsafe { text(query) });
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::CHAT_SEARCH, |request| {
+                request.u64(channel).str(query);
+            }),
+            sink,
+        )
+    }
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -2110,6 +2150,9 @@ static TABLES: Tables = Tables {
         version: CHAT_INTERFACE_VERSION,
         context: null_mut(),
         edit_message: chat_edit_message,
+        jump: chat_jump,
+        history: chat_history,
+        search: chat_search,
     },
     actions: ActionsApiV1 {
         struct_size: size_of::<ActionsApiV1>() as u32,

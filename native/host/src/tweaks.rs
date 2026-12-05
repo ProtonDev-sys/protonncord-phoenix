@@ -45,6 +45,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::reactions::TWEAK,
     &crate::picks::GIF_PICK_TWEAK,
     &crate::picks::STICKER_PICK_TWEAK,
+    &crate::chat::TWEAK,
     &crate::spotify_sync::TWEAK,
     &crate::header::TWEAK,
     &crate::text_size::TWEAK,
