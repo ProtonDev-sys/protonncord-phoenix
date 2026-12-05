@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.game-activity-toggle",
+  "name": "GameActivityToggle",
+  "version": "0.1.0",
+  "library": "protonncord_game_activity_toggle_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["presence", "settings", "storage"],
+  "permissions": { "discord": ["requests"] },
+  "description": "A button beside the message box turns showing your game on and off.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Activity", "Shortcuts"],
+  "settings": {
+    "title": "GameActivityToggle",
+    "description": "A button beside the message box turns showing your game on and off.",
+    "items": [
+      {"kind": "section", "title": "Game activity"},
+      {"kind": "switch", "id": "share", "title": "Share your game", "subtitle": "Others see the game you are playing", "checked": true},
+      {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns sharing on and off", "checked": true}
+    ]
+  }
+}

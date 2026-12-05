@@ -604,7 +604,7 @@ Setting or removing a hook sends the presence again, so the change shows within 
 
 Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. `PC_UNSUPPORTED` when this Phoenix build has no gateway presence (**ProtonnCord → Developer** says why). `protoncord.features` reports the site `presence.gateway`.
 
-In Rust: `host.presence()?.set(|presence| ...)` with `Presence { account, json }`, returning `Option<String>`; `.clear()`, `.refresh()` and `.get()`. The kit's `presence` module edits the list (`presence::edit(json, |activities| ...)`) and names the types.
+In Rust: `host.presence()?.set(|presence| ...)` with `Presence { account, json }`, returning `Option<String>`; `.clear()`, `.refresh()` and `.get()`. The kit's `presence` module edits the list (`presence::edit(json, |activities| ...)`), names the types, leaves activities out (`presence::without(json, is_spotify)`), and has `Toggle`, a plugin whose composer button hides some activities, which GameActivityToggle and SpotifyActivityToggle are.
 
 ### `protoncord.chat` v1 (`chat`, since 1.9)
 

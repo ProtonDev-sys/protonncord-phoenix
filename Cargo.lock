@@ -1062,6 +1062,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-game-activity-toggle-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-ghosted-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1125,6 +1134,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-ingtoninator-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]
@@ -1427,6 +1445,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-rpc-editor-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-rpc-stats-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-scheduled-messages-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1515,6 +1551,15 @@ dependencies = [
 
 [[package]]
 name = "protonncord-song-link-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-spotify-activity-toggle-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",

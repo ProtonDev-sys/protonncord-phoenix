@@ -198,6 +198,17 @@ pub fn local_time() -> String {
     format!("{:02}:{:02}, {} {month}", time.wHour, time.wMinute, time.wDay)
 }
 
+/// Today's local date, as `2026-12-05`.
+pub fn local_date() -> String {
+    // SAFETY: GetLocalTime fills the structure it is given.
+    let time = unsafe {
+        let mut time = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);
+        time
+    };
+    format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay)
+}
+
 /// `text` on one line and at most `most` characters, for a settings row.
 pub fn one_line(text: &str, most: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");

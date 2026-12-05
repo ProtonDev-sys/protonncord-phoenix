@@ -1,7 +1,13 @@
 //! Changing the activities in a presence on its way to Discord, for hooks of
-//! `protoncord.presence`.
+//! `protoncord.presence`, and a plugin that hides some of them at the press
+//! of a composer button.
 
+use protoncord_phoenix_api::{
+    COMPOSER_DANGER, COMPOSER_EVENT_ID, COMPOSER_HIDDEN, COMPOSER_NEUTRAL, Host, PcStr, Status,
+    options::{Opt, Options},
+};
 use serde_json::{Value, json};
+use std::{ffi::c_void, sync::Arc};
 
 /// Activity types, as Discord numbers them.
 pub const PLAYING: u64 = 0;
@@ -68,9 +74,116 @@ pub fn kind_named(word: &str) -> Option<u64> {
     })
 }
 
+/// The presence without the activities `hides` picks, as a hook's answer,
+/// or `None` when it has none of them.
+pub fn without(presence: &str, hides: fn(&Value) -> bool) -> Option<String> {
+    edit(presence, |activities| {
+        let before = activities.len();
+        activities.retain(|activity| !hides(activity));
+        activities.len() != before
+    })
+}
+
+/// What a [`Toggle`] plugin is: its page, its button, and the activities it
+/// hides. Its options must have the switches `share`, whether the
+/// activities are shown, and `button`, whether the composer button is.
+pub struct ToggleSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub options: &'static [Opt],
+    /// One of Phoenix's icons, by name.
+    pub icon: &'static str,
+    /// The button's tooltip while the activities are shown, and while hidden.
+    pub shown_tip: &'static str,
+    pub hidden_tip: &'static str,
+    pub hides: fn(&Value) -> bool,
+}
+
+struct ToggleShared {
+    host: Host,
+    options: Options,
+    spec: &'static ToggleSpec,
+}
+
+/// A plugin that hides some of the account's activities while its `share`
+/// switch is off; a button beside the message box flips it, red while they
+/// are hidden.
+pub struct Toggle {
+    shared: Arc<ToggleShared>,
+}
+
+impl ToggleShared {
+    fn show_button(&self) {
+        let settings = self.options.settings();
+        if !self.options.on("button") {
+            let _ = settings.set_composer(0, COMPOSER_HIDDEN, "");
+            return;
+        }
+        let _ = settings.set_composer_icon(self.spec.icon);
+        let _ = if self.options.on("share") {
+            settings.set_composer(0, COMPOSER_NEUTRAL, self.spec.shown_tip)
+        } else {
+            settings.set_composer(0, COMPOSER_DANGER, self.spec.hidden_tip)
+        };
+    }
+
+    fn event(&self, id: &str, value: u8) {
+        let changed = if id == COMPOSER_EVENT_ID {
+            self.options.set_switch("share", !self.options.on("share"))
+        } else {
+            self.options.handle(id, value)
+        };
+        if changed == Ok(true) {
+            self.show_button();
+            if let Ok(presence) = self.host.presence() {
+                let _ = presence.refresh();
+            }
+        }
+    }
+}
+
+impl Toggle {
+    pub fn new(host: Host, spec: &'static ToggleSpec) -> Result<Self, Status> {
+        let options = Options::load(host, spec.options)?;
+        Ok(Self { shared: Arc::new(ToggleShared { host, options, spec }) })
+    }
+
+    pub fn start(&mut self) -> Result<(), Status> {
+        let shared = &self.shared;
+        shared.options.publish(shared.spec.name, shared.spec.description)?;
+        let user = (&raw const self.shared).cast_mut().cast();
+        // SAFETY: the plugin instance, and the Arc in it, outlive the
+        // registration; the host drains events before dropping it.
+        unsafe { shared.options.settings().set_handler(Some(on_toggle_event), user)? };
+        let hook = Arc::clone(shared);
+        shared.host.presence()?.set(move |sent| {
+            if hook.options.on("share") { None } else { without(sent.json, hook.spec.hides) }
+        })?;
+        shared.show_button();
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn on_toggle_event(user: *mut c_void, id: PcStr, _channel: u64, value: u8) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the user pointer is the plugin's `Arc<ToggleShared>`.
+        let shared = unsafe { &*user.cast::<Arc<ToggleShared>>() };
+        if let Ok(id) = unsafe { id.as_str() } {
+            shared.event(id, value);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hides_only_what_it_picks() {
+        let presence = r#"{"activities":[{"name":"Custom Status","type":4},{"name":"Chess","type":0}]}"#;
+        assert_eq!(without(presence, |activity| kind(activity) == PLAYING).unwrap(), r#"{"activities":[{"name":"Custom Status","type":4}]}"#);
+        assert_eq!(without(presence, is_spotify), None);
+    }
 
     #[test]
     fn edits_the_activities_of_a_presence() {

@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.spotify-activity-toggle",
+  "name": "SpotifyActivityToggle",
+  "version": "0.1.0",
+  "library": "protonncord_spotify_activity_toggle_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["presence", "settings", "storage"],
+  "permissions": { "discord": ["requests"] },
+  "description": "A button beside the message box turns showing your Spotify activity on and off.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Activity", "Utility"],
+  "settings": {
+    "title": "SpotifyActivityToggle",
+    "description": "A button beside the message box turns showing your Spotify activity on and off.",
+    "items": [
+      {"kind": "section", "title": "Spotify activity"},
+      {"kind": "switch", "id": "share", "title": "Share Spotify", "subtitle": "Others see what you listen to on Spotify", "checked": true},
+      {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns sharing on and off", "checked": true}
+    ]
+  }
+}

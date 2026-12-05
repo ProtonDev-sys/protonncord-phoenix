@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.rpc-editor",
+  "name": "RpcEditor",
+  "version": "0.1.0",
+  "library": "protonncord_rpc_editor_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["presence", "settings", "storage", "desktop", "tasks"],
+  "permissions": { "discord": ["requests"], "desktop": ["edit"] },
+  "description": "Changes the type and text of the activities your profile shows.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Customisation"],
+  "settings": {
+    "title": "RpcEditor",
+    "description": "Changes the type and text of the activities your profile shows.",
+    "items": [
+      {"kind": "section", "title": "Edits"},
+      {"kind": "button", "id": "edit", "title": "edits.json", "label": "Edit"}
+    ]
+  }
+}

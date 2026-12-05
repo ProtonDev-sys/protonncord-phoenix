@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.ingtoninator",
+  "name": "Ingtoninator",
+  "version": "0.1.0",
+  "library": "protonncord_ingtoninator_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["send", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"] },
+  "description": "Adds -ington to a random word of each message you send.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Fun"],
+  "settings": {
+    "title": "Ingtoninator",
+    "description": "Adds -ington to a random word of each message you send.",
+    "items": [
+      {"kind": "section", "title": "Ingtoninator"},
+      {"kind": "switch", "id": "on", "title": "Add -ington", "subtitle": "To a random word of each message you send", "checked": true},
+      {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns it on and off", "checked": true}
+    ]
+  }
+}

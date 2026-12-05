@@ -332,6 +332,26 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 Adds an activity of your own to what your profile shows, such as Playing Something: a name, a type (Playing, Listening, Watching, Competing or Streaming), details, a state, the time since it started, and with an application of your own its images and up to two buttons. Changes go to Discord within a few seconds, and switching the plugin off takes the activity away. Others see it only while **Activity Privacy → Share my activity** is on; otherwise Discord keeps it hidden.
 
+## RpcEditor
+
+Changes the type and text of the activities your profile shows: a game shown as Listening, a name of your own, details, state, image texts, a stream link, or no images or time. The edits are in `edits.json`, which **Edit** on the plugin's page opens in Notepad; saved changes apply within seconds. Each edit names the activity by its application ID, as in the original, or by its name. An empty field keeps the activity's own, `null` takes it away, and `:name:`, `:details:`, `:state:`, `:large_image:`, `:large_text:`, `:small_image:` and `:small_text:` put in the activity's own. The page lists the activities shown now, with their application IDs. The custom status is never changed.
+
+## RpcStats
+
+Adds an activity, RPCStats by default, whose line counts the messages you have sent today, or with **All time** every message since the plugin started counting. Messages sent from any device count. Today's count starts again at local midnight. The original's Last.fm album and its picture are left out: the first needs a Last.fm API key, the second an application of your own.
+
+## GameActivityToggle
+
+A game controller button beside the message box turns showing your game on and off; it is red while off. Off, every Playing activity is left out of what Phoenix sends, so others do not see it. The account's **Activity Privacy** setting is not changed. The page has the same switch, and one to hide the button. The original's right-click for Spotify is SpotifyActivityToggle.
+
+## SpotifyActivityToggle
+
+A Spotify button beside the message box turns showing what you listen to on Spotify on and off; it is red while off. Off, the Spotify activity is left out of what Phoenix sends. The Spotify connection's own setting is not changed, unlike the original, which changes it on Discord.
+
+## Ingtoninator
+
+Adds "ington" to a random word of each message you send: "I want cheese" goes as "I wantington cheese". "I" and words ending in a, e, o, u or y are never picked, and a word ending in part of "ington" is finished instead. Words in links, code, mentions and emojis are left alone. A button beside the message box turns it on and off. Edits are left as typed.
+
 ## OpenInApp
 
 Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram open in their app instead of the browser. The plugin's page has a switch for each app, all on at first; a link to an app that is switched off opens in the browser as before. Short links such as `spotify.link` and `s.team` open in the browser, since following them would need a request first.
