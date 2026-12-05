@@ -101,7 +101,7 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | SaveFavoriteGIFs | Save All on its page saves every favourite GIF in one ZIP archive, with a list of their links | done |
 | GifMaker | Turn an image or video into a GIF | planned: it needs a file chosen from the PC and video decoding in the plugin; plugins can read only the files their permissions name, and no decoder is bundled |
 | FavouriteAnything | Favourite any image, video or file | planned: Discord keeps it in the account's favourite GIFs, which the host only reads; writing them is not done |
-| MoreQuickReactions | More emojis in the quick reaction bar | planned: the hover bar draws every quick reaction it is given; the list of three is made elsewhere and shared between rows, and where is not found yet |
+| MoreQuickReactions | More emojis in the quick reaction bar | done |
 | BetterPlusReacts | `+:emoji:` reacts | planned: Phoenix itself turns `+:emoji:` into a reaction to the last message; more pluses for older messages need Phoenix's message box submit, which is not found yet |
 | SuperReactionTweaks | Super reactions by default, and no limit on how many play | planned: a check would spend the account's super reactions, and where Phoenix limits how many play is not found |
 | Husk | Husk in each message's menu reacts with the husk emoji, or the emoji set on its page | done |
@@ -129,7 +129,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned: needs Discord asked to embed a link; no interface asks for embeds |
 | UnsuppressEmbeds | Allows you to unsuppress embeds in messages | done |
 | ImageLink | A message that is only an image link shows the link as well as the image | done |
-| MessageColors | Show hex codes as colour swatches | planned: needs colour swatches drawn in text; renderers give markdown only |
+| MessageColors | Show hex codes as colour swatches | planned: needs a swatch drawn inside message text; renderers give markdown only, and where Phoenix's markup crate styles a span is not found yet |
 | MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned: needs Phoenix's table drawing found; renderers give markdown only |
 | Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
 | AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
@@ -137,15 +137,15 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | CopyFileContents | Copy File Contents on a message's menu copies its first text file, up to 1 MB. Upstream puts a button on the file | done |
 | ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archive and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
 | RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers give markdown only |
-| UrlHighlighter | URL patterns to highlight using glob patterns | planned: needs coloured text; renderers give markdown only |
+| UrlHighlighter | URL patterns to highlight using glob patterns | planned: needs a colour of its own on some links; renderers give markdown only, and where Phoenix's markup crate styles a span is not found yet |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
 | ToneIndicators | Spells out tone indicators such as /j under the message | done |
 | PinIcon | Puts a pin on the author line of pinned messages | done |
 | MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned: Phoenix keeps the nonce of only a few messages, so the delay can rarely be worked out |
 | MessageFetchTimer | Show fetch time icon in message bar | planned: needs how long a channel's messages took to load; no interface reports it |
 | MessageClickActions | Double-click to edit or reply | planned: needs double-clicks on messages; no interface reports clicks in chat |
-| ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | planned: needs Phoenix's message hover bar found |
-| QuickMention | Adds a quick mention button to the message actions bar | planned: needs a button on the message hover bar; no interface adds one |
+| ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | done: the hover bar shows the buttons it shows with Shift; Delete still asks first, as without Shift |
+| QuickMention | Adds a quick mention button to the message actions bar | planned: the hover bar draws only its own button kinds (0 to 7, see phoenix-internals.md), each with Phoenix's icon, label and action; a plugin's button needs an element the host builds, which nothing does yet |
 | JumpTo | Jump to the start or the end of a conversation from its menu | done |
 | LastActive | Jump to someone's newest message in a conversation | done |
 | AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned: needs Phoenix's jump to new messages found |

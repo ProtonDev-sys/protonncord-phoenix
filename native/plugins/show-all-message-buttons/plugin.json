@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.show-all-message-buttons",
+  "name": "ShowAllMessageButtons",
+  "version": "0.1.0",
+  "library": "protonncord_show_all_message_buttons_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "A message's hover bar always shows the buttons it shows with Shift held.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "ShowAllMessageButtons",
+    "description": "A message's hover bar always shows the buttons it shows with Shift held.",
+    "items": [
+      {"kind": "text", "title": "Buttons", "subtitle": "Copy Message ID, Copy Link, Mark Unread, Pin and the others the message allows"}
+    ]
+  }
+}

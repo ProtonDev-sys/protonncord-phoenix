@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.more-quick-reactions",
+  "name": "MoreQuickReactions",
+  "version": "0.1.0",
+  "library": "protonncord_more_quick_reactions_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["interface"] },
+  "description": "More quick reactions on a message's hover bar.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Emotes", "Chat"],
+  "settings": {
+    "title": "MoreQuickReactions",
+    "description": "More quick reactions on a message's hover bar.",
+    "items": [
+      {"kind": "section", "title": "Reactions"}
+    ]
+  }
+}

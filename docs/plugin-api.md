@@ -394,6 +394,8 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `long-messages` | none | `messages: rewrite` | A message over Discord's length limit is not stopped in the message box: it goes on to the send hooks, so a plugin can split or shorten it. Unchanged, Discord refuses it and Phoenix shows it as failed. |
 | `experiments` | none | `discord: interface` | User Settings lists the staff-only pages, Experiments, Build Overrides and Developer Options, under Staff Only. The account is not made staff, and experiment overrides set there change this client only. |
 | `expand-roles` | none | `discord: interface` | A profile lists all of a member's roles at once, without the View All Roles pill. |
+| `show-all-message-buttons` | none | `discord: interface` | A message's hover bar shows the buttons it shows while Shift is held (Copy Message ID, Copy Link, Mark Unread, Pin and the others the message allows) without Shift. |
+| `more-quick-reactions` | a count from 1 to 20 | `discord: interface` | A message's hover bar offers up to that many quick reactions instead of three: your frequently used reactions, then Discord's defaults while there are fewer than three. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
 ### `protoncord.commands` v1 (`commands`, since 1.9)
