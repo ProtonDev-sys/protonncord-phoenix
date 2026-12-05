@@ -30,6 +30,7 @@ mod storage;
 mod system;
 mod tasks;
 mod theme;
+mod uploads;
 
 use self::{
     features::{InterfaceLookup, LiveInterface},
@@ -71,6 +72,7 @@ use protoncord_phoenix_api::{
     PRESENCE_INTERFACE_VERSION, PresenceApiV1,
     SOUND_INTERFACE_VERSION, SoundApiV1,
     CHANNELS_INTERFACE_VERSION, ChannelsApiV1,
+    UPLOADS_INTERFACE_VERSION, UploadsApiV1,
     ACTIONS_INTERFACE_VERSION, ActionsApiV1,
     AUDIO_INTERFACE_VERSION, AudioApiV1,
     ACCOUNT_INTERFACE_VERSION, AccountApiV1,
@@ -392,6 +394,7 @@ struct PluginContext {
     presence: PresenceApiV1,
     sound: SoundApiV1,
     channels: ChannelsApiV1,
+    uploads: UploadsApiV1,
     chat: ChatApiV1,
     actions: ActionsApiV1,
     audio: AudioApiV1,
@@ -699,6 +702,12 @@ impl PluginContext {
                 refresh: extensions::refresh_presence,
                 get: extensions::get_presence,
             },
+            uploads: UploadsApiV1 {
+                struct_size: size_of::<UploadsApiV1>() as u32,
+                version: UPLOADS_INTERFACE_VERSION,
+                context: null_mut(),
+                set_hook: uploads::set_hook,
+            },
             sound: SoundApiV1 {
                 struct_size: size_of::<SoundApiV1>() as u32,
                 version: SOUND_INTERFACE_VERSION,
@@ -733,6 +742,7 @@ impl PluginContext {
                 context: null_mut(),
                 set_sound: audio::set_sound,
                 choose_file: audio::choose_file,
+                use_sound: audio::use_sound,
             },
             account: AccountApiV1 {
                 struct_size: size_of::<AccountApiV1>() as u32,
@@ -797,6 +807,7 @@ impl PluginContext {
             (&raw mut (*raw).presence.context).write(pointer);
             (&raw mut (*raw).sound.context).write(pointer);
             (&raw mut (*raw).channels.context).write(pointer);
+            (&raw mut (*raw).uploads.context).write(pointer);
             (&raw mut (*raw).chat.context).write(pointer);
             (&raw mut (*raw).actions.context).write(pointer);
             (&raw mut (*raw).audio.context).write(pointer);
@@ -3253,6 +3264,7 @@ unsafe extern "C" fn host_get_interface(
                     }
                     LiveInterface::Account => (&raw const context.account).cast(),
                     LiveInterface::Lists => (&raw const context.lists).cast(),
+                    LiveInterface::Uploads => (&raw const context.uploads).cast(),
                     LiveInterface::Actions => {
                         // Members are kept from the first plugin that may ask.
                         crate::member_lists::watch();

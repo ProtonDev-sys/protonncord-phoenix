@@ -789,7 +789,12 @@ typedef struct pc_actions_api_v1 {
  * choose_file (discord: notifications, desktop: dialogs) opens Windows' Open dialog for a
  * sound file and writes the chosen file's name and contents;
  * PC_CANCELLED when the user chose none. It waits for the user: call it
- * from a task or a handler of the plugin's own. */
+ * from a task or a handler of the plugin's own.
+ * use_sound (discord: notifications), appended in 1.9: check struct_size,
+ * has Phoenix play its own sound other wherever it would play its sound
+ * name, such as call_ringing_beat for call_ringing. An empty other gives
+ * the sound back, and so does unloading. A name Phoenix has no sound for
+ * plays nothing. */
 #define PC_MAX_SOUND_BYTES (8u * 1024u * 1024u)
 #define PC_MAX_SOUND_NAME 64u
 typedef struct pc_audio_api_v1 {
@@ -798,6 +803,7 @@ typedef struct pc_audio_api_v1 {
     void *context;
     pc_status (PC_CALL *set_sound)(void *context, pc_str name, pc_bytes bytes);
     pc_status (PC_CALL *choose_file)(void *context, const pc_text_sink_v1 *name, const pc_bytes_sink_v1 *bytes);
+    pc_status (PC_CALL *use_sound)(void *context, pc_str name, pc_str other);
 } pc_audio_api_v1;
 
 /* Lookup "protoncord.account" (since 1.9) with the "account" capability:
@@ -1181,6 +1187,42 @@ typedef struct pc_lists_api_v1 {
     pc_status (PC_CALL *refresh)(void *context);
 } pc_lists_api_v1;
 
+/* Lookup "protoncord.uploads" (since 1.9) with the "uploads" capability:
+ * the files the user attaches to a message. set_hook (messages: rewrite and
+ * files) sets, or with NULL removes, the plugin's upload hook; unloading
+ * removes it. The hook is called on the thread sending the message with
+ * each of its files up to PC_MAX_UPLOAD_FILE bytes, outside conversations
+ * Secure Messaging protects. It returns PC_UPLOAD_PASS, or PC_UPLOAD_REPLACE
+ * having written the file's new name (at most PC_MAX_UPLOAD_NAME bytes, no
+ * folders) to name, its new contents (at most PC_MAX_UPLOAD_FILE bytes) to
+ * bytes, or both; what it does not write stays. Hooks of several plugins
+ * run in the order they were set, each given what the one before left.
+ * While any hook is set, files are uploaded when the message is sent, not
+ * when they are attached. */
+#define PC_MAX_UPLOAD_FILE (32u * 1024u * 1024u)
+#define PC_MAX_UPLOAD_NAME 255u
+#define PC_UPLOAD_PASS 0u
+#define PC_UPLOAD_REPLACE 1u
+typedef struct pc_file_v1 {
+    pc_str name;
+    pc_str mime; /* such as image/png; empty when not known */
+    pc_bytes data;
+    uint8_t spoiler;
+} pc_file_v1;
+typedef uint8_t (PC_CALL *pc_upload_hook_fn)(
+    void *user,
+    uint64_t account,
+    uint64_t channel,
+    const pc_file_v1 *file,
+    const pc_text_sink_v1 *name,
+    const pc_bytes_sink_v1 *bytes);
+typedef struct pc_uploads_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_hook)(void *context, pc_upload_hook_fn hook, void *user);
+} pc_uploads_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -1468,11 +1510,13 @@ static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_
 static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
-static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
+static_assert(sizeof(pc_audio_api_v1) == 40, "unexpected pc_audio_api_v1 layout");
 static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
 static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
+static_assert(sizeof(pc_file_v1) == 56, "unexpected pc_file_v1 layout");
+static_assert(sizeof(pc_uploads_api_v1) == 24, "unexpected pc_uploads_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1525,11 +1569,13 @@ _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api
 _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 _Static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 _Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
-_Static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
+_Static_assert(sizeof(pc_audio_api_v1) == 40, "unexpected pc_audio_api_v1 layout");
 _Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 _Static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 _Static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
 _Static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
+_Static_assert(sizeof(pc_file_v1) == 56, "unexpected pc_file_v1 layout");
+_Static_assert(sizeof(pc_uploads_api_v1) == 24, "unexpected pc_uploads_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

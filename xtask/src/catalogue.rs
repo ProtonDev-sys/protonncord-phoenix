@@ -1021,6 +1021,53 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(choose_sounds),
 }, Check {
+    // Incoming Ring's preview in Discord's settings plays the secret
+    // ringtone; nothing rings, and the sound is cut short and quiet.
+    folder: "secret-ring-tone",
+    lines: &[
+        "[protonncord.secret-ring-tone] active",
+        "a plugin has Phoenix play its sound call_ringing_beat for its sound call_ringing",
+        "Phoenix plays its sound call_ringing_beat for its sound call_ringing",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(preview_the_ringtone),
+}, Check {
+    // A text file sent to the test DM goes under a random name.
+    folder: "anonymise-file-names",
+    lines: &[
+        "[protonncord.anonymise-file-names] active",
+        "holds 1 draft file(s) for upload hooks",
+        "a draft's upload waits on this computer for the upload hooks",
+        "a plugin changed a file being sent: renamed it",
+        "uploaded 1 file(s) of a message as the upload hooks left them",
+    ],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(send_an_anonymised_file),
+}, Check {
+    folder: "fix-file-extensions",
+    lines: &[
+        "[protonncord.fix-file-extensions] active",
+        "holds 1 draft file(s) for upload hooks",
+        "a plugin changed a file being sent: renamed it",
+        "uploaded 1 file(s) of a message as the upload hooks left them",
+    ],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(send_a_rare_extension),
+}, Check {
+    folder: "auto-zipper",
+    lines: &[
+        "[protonncord.auto-zipper] active",
+        "holds 1 draft file(s) for upload hooks",
+        "a plugin changed a file being sent: renamed it and replaced its",
+        "uploaded 1 file(s) of a message as the upload hooks left them",
+    ],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(send_a_zipped_file),
+}, Check {
     folder: "no-masked-url-paste",
     lines: &[
         "[protonncord.no-masked-url-paste] active",
@@ -3598,6 +3645,99 @@ fn choose_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
     wait_for_page(window, captures, "sounds-back", |lines| !lines.iter().any(|line| line.text.contains("check-tone")))?;
     screen::press_escape(window);
     Ok(())
+}
+
+/// Plays Incoming Ring's preview on Discord's Notifications settings, which
+/// SecretRingTone has play the secret ringtone, and closes the settings.
+fn preview_the_ringtone(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::phoenix_settings_page(phoenix, window, captures, "Notifications", |text| text == "Notifications", "ring-page")?;
+    let mut ring = None;
+    for attempt in 0..12 {
+        let capture = screen::capture(window)?;
+        let name = format!("ring-page-{attempt}");
+        capture.save(&captures.join(format!("{name}.bmp")));
+        let lines = screen::read_text(&capture)?;
+        // The row's Preview Sound link is the first one under its title;
+        // the title itself is left alone, as the row is a setting.
+        let preview = lines.iter().find(|line| squeezed(&line.text) == "incomingring").and_then(|title| {
+            lines
+                .iter()
+                .filter(|line| squeezed(&line.text) == "previewsound" && line.y > title.y && line.y < title.y + 60)
+                .min_by_key(|line| line.y)
+        });
+        if let Some(line) = preview {
+            ring = Some((line.center(), name));
+            break;
+        }
+        screen::scroll(window, capture.width * 2 / 3, capture.height / 2, -3);
+        thread::sleep(Duration::from_millis(700));
+    }
+    let ((x, y), name) = ring.ok_or("Incoming Ring has no Preview Sound on the Notifications page; see ring-page-*.bmp")?;
+    println!("Incoming Ring's Preview Sound in {name}.bmp at {x},{y}");
+    screen::click(window, x, y);
+    let played = phoenix.wait_for_log("Phoenix plays its sound call_ringing_beat for its sound call_ringing", 1, Duration::from_secs(15));
+    screen::capture(window)?.save(&captures.join("ring-clicked.bmp"));
+    screen::press_escape(window);
+    played?;
+    Ok(())
+}
+
+/// Sends a text file through the Open dialog and checks the file under the
+/// line no longer carries its name.
+fn send_an_anonymised_file(phoenix: &Phoenix, captures: &Path) -> Result {
+    let file = format!("anonymise-{}.txt", stamp());
+    let (line, _) = send_a_file(phoenix, captures, "anonymise", &file, b"anonymise file names check\n", "anonymise check")?;
+    let card = card_under(phoenix, captures, "anonymise", &line)?;
+    if shows_file(&card, &file) || !squeezed(&card).contains("txt") {
+        return Err(format!("the file under the line reads {card:?}, not a random name; see anonymise-sent.bmp"));
+    }
+    println!("The file was sent as {card:?}.");
+    Ok(())
+}
+
+/// Sends a `.m4b` file and checks it was sent as `.m4a`.
+fn send_a_rare_extension(phoenix: &Phoenix, captures: &Path) -> Result {
+    let file = format!("extension-{}.m4b", stamp());
+    let (line, _) = send_a_file(phoenix, captures, "extension", &file, &silent_wav(200), "file extension check")?;
+    let card = card_under(phoenix, captures, "extension", &line)?;
+    if !shows_file(&card, &file) || !squeezed(&card).contains("m4a") {
+        return Err(format!("the file under the line reads {card:?}, not {file} as .m4a; see extension-sent.bmp"));
+    }
+    println!("The file was sent as {card:?}.");
+    Ok(())
+}
+
+/// Sends a `.blend` file and checks it was sent as a ZIP archive of the
+/// same name.
+fn send_a_zipped_file(phoenix: &Phoenix, captures: &Path) -> Result {
+    let file = format!("zipper-{}.blend", stamp());
+    let (line, _) = send_a_file(phoenix, captures, "zipper", &file, b"auto zipper check\n", "auto zipper check")?;
+    let card = card_under(phoenix, captures, "zipper", &line)?;
+    if !shows_file(&card, &file) || !squeezed(&card).contains("zip") {
+        return Err(format!("the file under the line reads {card:?}, not {file} as .zip; see zipper-sent.bmp"));
+    }
+    println!("The file was sent as {card:?}.");
+    Ok(())
+}
+
+/// The text under the sent `line`, the file's card, with the chat at its
+/// newest messages.
+fn card_under(phoenix: &Phoenix, captures: &Path, name: &str, line: &str) -> Result<String> {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let (_, lines) = at_present(window, captures, &format!("{name}-present"))?;
+    let after = below(&lines, line.rsplit(' ').next().unwrap_or_default())?;
+    // OCR often reads a name's dot as `_`, so the whole card is kept: the
+    // file's name, its size or a text file's first line.
+    let card: Vec<&str> = after
+        .iter()
+        .map(|shown| shown.text.as_str())
+        .take_while(|text| !text.starts_with("Message @"))
+        .collect();
+    if card.is_empty() {
+        return Err("no file is shown under the line".into());
+    }
+    Ok(card.join(" "))
 }
 
 /// Clicks the button labelled `label` beside the row titled `row` on the

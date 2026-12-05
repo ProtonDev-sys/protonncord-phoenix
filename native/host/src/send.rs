@@ -21,6 +21,9 @@
 //!   points the uploads of drafts in protected conversations at the loopback
 //!   server (see `crate::drafts`).
 //!
+//! The body gate and the transport gate also give plugins' upload hooks
+//! (`crate::uploads`) the files sent elsewhere.
+//!
 //! None depends on a plugin: with Secure Messaging unloaded, reloading or
 //! faulted, protected conversations cannot send. Layouts are documented in
 //! docs/phoenix-internals.md.
@@ -692,9 +695,18 @@ fn guard_files(message: usize, list: usize, count: usize) {
         // The transport gate still refuses it in a protected conversation.
         return log("send", "WARN", "cannot read the names of a message's attachments");
     };
-    let Some((channel, files)) = crate::drafts::claim(&uploaded) else {
+    let Some(crate::drafts::Claimed { channel, held, files }) = crate::drafts::claim(&uploaded) else {
         return;
     };
+    if held && !policy::channel_protected(channel) {
+        return match hook_files(channel, &entries, &names, files) {
+            Ok(0) => {}
+            Ok(count) => log("send", "INFO", &format!("uploaded {count} file(s) of a message as the upload hooks left them")),
+            Err(error) => {
+                log("send", "WARN", &format!("cannot upload the files of a message as the upload hooks left them: {error}"))
+            }
+        };
+    }
     match encrypt_files(message, channel, &entries, &names, files) {
         Ok(size) => log(
             "send",
@@ -705,6 +717,57 @@ fn guard_files(message: usize, list: usize, count: usize) {
             clear(message + content());
             log("send", "WARN", &format!("refused a message with attachments to a protected conversation: {error}"));
         }
+    }
+}
+
+/// The files of a message held for upload hooks: each is given to the
+/// hooks, uploaded under the name they leave, and the message's entry
+/// rewritten to carry it. An attachment that was not held is left as
+/// Phoenix uploaded it. Returns how many were uploaded.
+fn hook_files(
+    channel: u64,
+    entries: &[usize],
+    names: &[String],
+    files: Vec<Option<crate::drafts::File>>,
+) -> Result<usize, String> {
+    let account = account().unwrap_or(0);
+    let mut hooked = Vec::new();
+    for (index, data) in files.into_iter().enumerate() {
+        let Some(data) = data else { continue };
+        let entry = entries[index];
+        let mime = mime_of(entry, &data);
+        let spoiler = memory::read(entry + SPOILER, 1).is_some_and(|flag| flag[0] == 1);
+        let file = crate::uploads::Upload { name: &names[index], mime: &mime, bytes: &data, spoiler };
+        hooked.push((index, crate::uploads::run(account, channel, &file)));
+    }
+    if hooked.is_empty() {
+        return Ok(0);
+    }
+    let files: Vec<(String, Vec<u8>)> =
+        hooked.iter().map(|(_, file)| (file.name.clone(), file.bytes.clone())).collect();
+    let uploaded = crate::drafts::upload(channel, &files)?;
+    for ((index, file), uploaded) in hooked.iter().zip(uploaded) {
+        let entry = entries[*index];
+        if !replace(entry + FILENAME, &file.name) || !replace(entry + UPLOADED_FILENAME, &uploaded) {
+            return Err("cannot write an attachment's names".into());
+        }
+        if file.contents_changed {
+            // SAFETY: a field of an uploaded attachment in the message being
+            // built; an absent optional string leaves its old buffer unused.
+            unsafe { *((entry + CONTENT_TYPE) as *mut usize) = ABSENT };
+        }
+    }
+    Ok(hooked.len())
+}
+
+/// A file's type: from its first bytes, else as Phoenix gave it.
+fn mime_of(entry: usize, data: &[u8]) -> String {
+    match sniff(data) {
+        Some(mime) => mime.to_owned(),
+        None => match memory::read_usize(entry + CONTENT_TYPE) {
+            Some(ABSENT) | None => String::new(),
+            Some(_) => text_at(entry + CONTENT_TYPE).unwrap_or_default(),
+        },
     }
 }
 
@@ -757,17 +820,7 @@ fn encrypt_files(
     if data.iter().any(|bytes| bytes.is_empty()) || total.is_none_or(|total| total > protonncord_pcem::attachment::LIMIT) {
         return Err("attachments must be between 1 byte and 500 MiB".into());
     }
-    let mimes: Vec<String> = entries
-        .iter()
-        .zip(&data)
-        .map(|(&entry, bytes)| match sniff(bytes) {
-            Some(mime) => mime.to_owned(),
-            None => match memory::read_usize(entry + CONTENT_TYPE) {
-                Some(ABSENT) | None => String::new(),
-                Some(_) => text_at(entry + CONTENT_TYPE).unwrap_or_default(),
-            },
-        })
-        .collect();
+    let mimes: Vec<String> = entries.iter().zip(&data).map(|(&entry, bytes)| mime_of(entry, bytes)).collect();
     let files: Vec<File> = (0..entries.len())
         .map(|index| File {
             name: &names[index],
@@ -1175,6 +1228,7 @@ unsafe extern "C" fn transport_gate(
     }
     let _ = std::panic::catch_unwind(|| crate::session::observe(client));
     let _ = std::panic::catch_unwind(|| guard_request(out, request));
+    let _ = std::panic::catch_unwind(|| hold_uploads(out, request));
     if let Some(observers) = OBSERVERS.get() {
         let _ = std::panic::catch_unwind(|| (observers.after_request)(out, request));
     }
@@ -1205,6 +1259,47 @@ fn guard_unrouted(out: usize) {
             "ERROR",
             &format!("blanked a {length}-byte message request whose route could not be read"),
         );
+    }
+}
+
+/// An upload reservation outside protected conversations while a plugin
+/// has an upload hook: its files are held on the loopback server until the
+/// message is sent (see `crate::drafts`).
+fn hold_uploads(out: usize, request: usize) {
+    if !crate::uploads::any() || EXECUTOR.get().is_none() {
+        return;
+    }
+    let paths = request_paths(request);
+    let Some(channel) = paths.iter().find_map(|path| match route(path) {
+        Some(Route::Upload(channel)) => Some(channel),
+        _ => None,
+    }) else {
+        if paths.iter().any(|path| path.contains("/attachments")) {
+            log("send", "WARN", "an upload reservation's route was not understood; its files are not held");
+        }
+        return;
+    };
+    // Protected drafts are the transport gate's.
+    if policy::channel_protected(channel) {
+        return;
+    }
+    let Some((pointer, length)) = find_json_body(out) else {
+        return log("send", "WARN", "an upload reservation's body was not found; its files are not held");
+    };
+    // SAFETY: the buffer was confirmed to be the request's JSON body,
+    // writable heap memory for its length; names keep their length.
+    let body = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, length) };
+    let held = crate::drafts::hold(channel, body);
+    if held > 0 {
+        log("send", "INFO", &format!("holds {held} draft file(s) for upload hooks until the message is sent"));
+    } else {
+        // Field names only: never a file's name.
+        let fields = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|request| request["files"].as_array().and_then(|files| files.first()).cloned())
+            .and_then(|file| file.as_object().map(|file| file.keys().cloned().collect::<Vec<_>>().join(",")))
+            .unwrap_or_else(|| field_names(body));
+        log("send", "WARN", &format!("an upload reservation held no files for upload hooks (fields: {fields})"));
     }
 }
 
@@ -1534,8 +1629,13 @@ fn redirect_answer(out: usize) {
                 // SAFETY: a readable heap buffer holding the JSON answer;
                 // it is rewritten in place at its own length.
                 let body = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u8, length) };
-                if crate::drafts::redirect(body) {
-                    log("send", "INFO", "a draft's upload in a protected conversation stays on this computer");
+                if let Some(redirected) = crate::drafts::redirect(body) {
+                    if redirected.protected > 0 {
+                        log("send", "INFO", "a draft's upload in a protected conversation stays on this computer");
+                    }
+                    if redirected.held > 0 {
+                        log("send", "INFO", "a draft's upload waits on this computer for the upload hooks");
+                    }
                     return true;
                 }
             }

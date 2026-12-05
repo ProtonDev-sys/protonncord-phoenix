@@ -1201,6 +1201,18 @@ unsafe extern "C" fn audio_set_sound(_: *mut c_void, name: PcStr, contents: PcBy
     })
 }
 
+unsafe extern "C" fn audio_use_sound(_: *mut c_void, name: PcStr, other: PcStr) -> Status {
+    // SAFETY: the plugin lends both for this call.
+    let (name, other) = unsafe { (check!(text(name)), check!(text(other))) };
+    status(host::AUDIO_USE_SOUND, |request| {
+        request.str(name).str(other);
+    })
+}
+
+unsafe extern "C" fn uploads_set_hook(_: *mut c_void, hook: Option<UploadHookFn>, user: *mut c_void) -> Status {
+    register(host::UPLOADS_SET_HOOK, hook.map(|call| call as usize), user)
+}
+
 unsafe extern "C" fn audio_choose_file(_: *mut c_void, name: *const TextSinkV1, contents: *const BytesSinkV1) -> Status {
     if name.is_null() || contents.is_null() {
         return INVALID_ARGUMENT;
@@ -2032,6 +2044,7 @@ struct Tables {
     account: AccountApiV1,
     member_list: MemberListApiV1,
     lists: ListsApiV1,
+    uploads: UploadsApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -2075,6 +2088,7 @@ impl Tables {
             protocol::ACCOUNT => (&raw const self.account).cast(),
             protocol::MEMBER_LIST => (&raw const self.member_list).cast(),
             protocol::LISTS => (&raw const self.lists).cast(),
+            protocol::UPLOADS => (&raw const self.uploads).cast(),
             _ => null(),
         }
     }
@@ -2377,6 +2391,13 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_sound: audio_set_sound,
         choose_file: audio_choose_file,
+        use_sound: audio_use_sound,
+    },
+    uploads: UploadsApiV1 {
+        struct_size: size_of::<UploadsApiV1>() as u32,
+        version: UPLOADS_INTERFACE_VERSION,
+        context: null_mut(),
+        set_hook: uploads_set_hook,
     },
     account: AccountApiV1 {
         struct_size: size_of::<AccountApiV1>() as u32,
@@ -2744,6 +2765,32 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
             };
             reply.u8(answer);
             written.reply(reply);
+        }
+        plugin::UPLOAD => {
+            let (hook, user) = (call.u64()?, call.u64()?);
+            let (account, channel) = (call.u64()?, call.u64()?);
+            let file = PcFileV1 {
+                name: PcStr::from_borrowed(call.str()?),
+                mime: PcStr::from_borrowed(call.str()?),
+                data: PcBytes::from_borrowed(call.bytes()?),
+                spoiler: call.u8()?,
+            };
+            let (mut names, mut blobs) = (Written::default(), Written::default());
+            let (name_sink, blob_sink) = (names.text_sink(), blobs.bytes_sink());
+            // SAFETY: as for a task; everything lent lives for the call.
+            let answer = unsafe {
+                transmute::<usize, UploadHookFn>(hook as usize)(
+                    user as *mut c_void,
+                    account,
+                    channel,
+                    &file,
+                    &name_sink,
+                    &blob_sink,
+                )
+            };
+            reply.u8(answer);
+            names.reply(reply);
+            blobs.reply(reply);
         }
         plugin::SEAL_FILES => {
             let (seal, user) = (call.u64()?, call.u64()?);

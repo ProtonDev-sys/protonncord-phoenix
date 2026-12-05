@@ -7,6 +7,13 @@
 //! file never leaves the computer, and Phoenix shows the draft as usual.
 //! When the message is sent, the body gate seals its text and those files as
 //! one encrypted message and uploads the ciphertext in their place.
+//!
+//! While a plugin's upload hook is set (`crate::uploads`), drafts in other
+//! conversations are **held** the same way: reserved under random names and
+//! uploaded to the loopback server. When the message is sent, the hooks get
+//! each file, and the host uploads what they leave under the name they
+//! leave. Unlike a protected draft, a held draft that cannot be kept on the
+//! loopback server uploads to Discord as Phoenix meant it to.
 
 use crate::{log, media, net, session};
 use std::{
@@ -29,6 +36,8 @@ const DRAFT_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Reserved {
     channel: u64,
+    /// Held for upload hooks rather than protected.
+    held: bool,
     /// The random name the reservation was sent under.
     disguise: String,
     at: Instant,
@@ -39,6 +48,7 @@ pub(crate) type File = Zeroizing<Vec<u8>>;
 
 struct Draft {
     channel: u64,
+    held: bool,
     /// Where the loopback server keeps the file.
     sink: String,
     at: Instant,
@@ -79,6 +89,39 @@ pub(crate) fn disguise(channel: u64, body: &mut [u8]) -> bool {
     if names.is_empty() {
         return false;
     }
+    disguise_names(channel, body, names, false)
+}
+
+/// Holds the files of an upload reservation outside protected
+/// conversations for upload hooks: those of at most `MAX_UPLOAD_FILE`
+/// bytes get random names of the same length, in place, and their uploads
+/// go to the loopback server. Returns how many were held.
+pub(crate) fn hold(channel: u64, body: &mut [u8]) -> usize {
+    let names = values(body, "filename");
+    let Ok(request) = serde_json::from_slice::<serde_json::Value>(body) else { return 0 };
+    let Some(files) = request["files"].as_array() else { return 0 };
+    // The spans must be the files' own names, in order.
+    if files.len() != names.len() || files.iter().any(|file| !file["filename"].is_string()) {
+        return 0;
+    }
+    let held: Vec<_> = names
+        .into_iter()
+        .zip(files)
+        .filter(|(_, file)| {
+            file["file_size"].as_u64().is_some_and(|size| size as usize <= protoncord_phoenix_api::MAX_UPLOAD_FILE)
+        })
+        .map(|(span, _)| span)
+        .collect();
+    let count = held.len();
+    if count == 0 || !disguise_names(channel, body, held, true) {
+        return 0;
+    }
+    count
+}
+
+/// Gives the names at `names` random names of the same length, in place,
+/// and remembers them as reserved.
+fn disguise_names(channel: u64, body: &mut [u8], names: Vec<(usize, usize)>, held: bool) -> bool {
     let mut reserved = RESERVED.lock().unwrap_or_else(PoisonError::into_inner);
     // Forgetting a waiting reservation to make room would let its file
     // upload to Discord as it is.
@@ -103,6 +146,7 @@ pub(crate) fn disguise(channel: u64, body: &mut [u8]) -> bool {
         body[start..start + stem].copy_from_slice(random.as_bytes());
         reserved.push_back(Reserved {
             channel,
+            held,
             disguise: String::from_utf8_lossy(&body[start..end]).into_owned(),
             at: Instant::now(),
         });
@@ -113,9 +157,9 @@ pub(crate) fn disguise(channel: u64, body: &mut [u8]) -> bool {
 /// Whether a reservation under a random name awaits Discord's answer.
 pub(crate) fn awaiting() -> bool {
     let mut reserved = RESERVED.lock().unwrap_or_else(PoisonError::into_inner);
-    let before = reserved.len();
+    let protected = reserved.iter().filter(|entry| !entry.held).count();
     reserved.retain(|entry| entry.at.elapsed() < ANSWER_TIME);
-    if reserved.len() < before {
+    if reserved.iter().filter(|entry| !entry.held).count() < protected {
         log(
             "drafts",
             "ERROR",
@@ -125,18 +169,31 @@ pub(crate) fn awaiting() -> bool {
     !reserved.is_empty()
 }
 
+/// How many uploads of an answer were pointed at the loopback server.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Redirected {
+    pub(crate) protected: usize,
+    pub(crate) held: usize,
+}
+
 /// Points the upload URLs of Discord's answer to a disguised reservation at
-/// the loopback server, in place. True if `body` was such an answer.
-pub(crate) fn redirect(body: &mut [u8]) -> bool {
+/// the loopback server, in place. `None` if `body` was no such answer.
+pub(crate) fn redirect(body: &mut [u8]) -> Option<Redirected> {
     let (urls, uploaded) = (values(body, "upload_url"), values(body, "upload_filename"));
     if urls.is_empty() || urls.len() != uploaded.len() {
-        return false;
+        return None;
     }
     let mut reserved = RESERVED.lock().unwrap_or_else(PoisonError::into_inner);
     let mut drafts = DRAFTS.lock().unwrap_or_else(PoisonError::into_inner);
     let drafts = drafts.get_or_insert_with(HashMap::new);
-    drafts.retain(|_, draft| draft.at.elapsed() < DRAFT_LIFETIME);
-    let mut redirected = false;
+    drafts.retain(|_, draft| {
+        let keep = draft.at.elapsed() < DRAFT_LIFETIME;
+        if !keep {
+            media::take_draft(&draft.sink);
+        }
+        keep
+    });
+    let mut redirected = None::<Redirected>;
     for (&(start, end), &(name_start, name_end)) in urls.iter().zip(&uploaded) {
         let name = String::from_utf8_lossy(&body[name_start..name_end]).into_owned();
         let Some(index) = reserved
@@ -146,9 +203,7 @@ pub(crate) fn redirect(body: &mut [u8]) -> bool {
             continue;
         };
         let entry = reserved.remove(index).expect("found above");
-        redirected = true;
-        // Discord's URL never stays: without a place on the loopback server
-        // the draft gets no URL at all, and its upload fails.
+        let counts = redirected.get_or_insert_with(Redirected::default);
         let sink = media::draft_sink().ok().and_then(|(sink, url)| {
             let fits = put(body, (start, end), &url);
             if !fits {
@@ -157,14 +212,27 @@ pub(crate) fn redirect(body: &mut [u8]) -> bool {
             fits.then_some(sink)
         });
         let Some(sink) = sink else {
+            if entry.held {
+                // A held draft uploads to Discord as it is, unhooked.
+                log("drafts", "WARN", "the loopback server cannot take a draft; it uploads as it is");
+                continue;
+            }
+            // Discord's URL never stays: without a place on the loopback
+            // server the draft gets no URL at all, and its upload fails.
             put(body, (start, end), "");
             log("drafts", "ERROR", "the loopback server cannot take a protected draft; its upload was stopped");
             continue;
         };
+        if entry.held {
+            counts.held += 1;
+        } else {
+            counts.protected += 1;
+        }
         drafts.insert(
             name,
             Draft {
                 channel: entry.channel,
+                held: entry.held,
                 sink,
                 at: Instant::now(),
             },
@@ -186,14 +254,24 @@ fn put(body: &mut [u8], (start, end): (usize, usize), url: &str) -> bool {
     true
 }
 
+/// A message's drafts that went to the loopback server.
+pub(crate) struct Claimed {
+    pub(crate) channel: u64,
+    /// Whether every one was held for upload hooks, none protected.
+    pub(crate) held: bool,
+    /// Each attachment's file, in order: `None` for one that was not such
+    /// a draft or never reached the loopback server.
+    pub(crate) files: Vec<Option<File>>,
+}
+
 /// The conversation of a message whose attachments were uploaded as
-/// `uploaded`, and their files, if any is a protected draft. A file that
-/// is not one, or never reached the loopback server, is `None`.
-pub(crate) fn claim(uploaded: &[String]) -> Option<(u64, Vec<Option<File>>)> {
+/// `uploaded`, and their files, if any is a draft on the loopback server.
+pub(crate) fn claim(uploaded: &[String]) -> Option<Claimed> {
     let mut drafts = DRAFTS.lock().unwrap_or_else(PoisonError::into_inner);
     let drafts = drafts.as_mut()?;
     let found: Vec<Option<Draft>> = uploaded.iter().map(|name| drafts.remove(name)).collect();
     let channel = found.iter().flatten().next()?.channel;
+    let held = found.iter().flatten().all(|draft| draft.held);
     let files = found
         .into_iter()
         .map(|draft| {
@@ -202,7 +280,7 @@ pub(crate) fn claim(uploaded: &[String]) -> Option<(u64, Vec<Option<File>>)> {
                 .and_then(|draft| media::take_draft(&draft.sink))
         })
         .collect();
-    Some((channel, files))
+    Some(Claimed { channel, held, files })
 }
 
 /// Reserves upload slots for encrypted files in `channel` and uploads them,
@@ -270,17 +348,18 @@ mod tests {
         .to_string()
         .into_bytes();
         let length = answer.len();
-        assert!(redirect(&mut answer));
+        assert_eq!(redirect(&mut answer), Some(Redirected { protected: 1, held: 0 }));
         assert_eq!(answer.len(), length);
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert!(answer["attachments"][0]["upload_url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
         assert_eq!(answer["attachments"][0]["upload_filename"].as_str().unwrap(), format!("abc/{disguise}"));
         assert!(!awaiting());
 
-        let (channel, files) = claim(&[format!("abc/{disguise}")]).unwrap();
-        assert_eq!(channel, 7);
+        let claimed = claim(&[format!("abc/{disguise}")]).unwrap();
+        assert_eq!(claimed.channel, 7);
+        assert!(!claimed.held);
         // Phoenix has not uploaded to the loopback server here.
-        assert!(files[0].is_none());
+        assert!(claimed.files[0].is_none());
         assert!(claim(&[format!("abc/{disguise}")]).is_none());
 
         // An answer whose URL cannot be pointed at the loopback server keeps
@@ -294,7 +373,7 @@ mod tests {
         })
         .to_string()
         .into_bytes();
-        assert!(redirect(&mut answer));
+        assert_eq!(redirect(&mut answer), Some(Redirected::default()));
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
         assert_eq!(answer["attachments"][0]["upload_url"].as_str(), Some(""));
         assert!(!awaiting());
@@ -307,5 +386,58 @@ mod tests {
         assert!(!super::disguise(7, &mut refused));
         assert_eq!(refused, request);
         assert!(!awaiting());
+
+        // Run here, not as a test of its own: the reservations are shared.
+        held_reservations_keep_large_files_and_upload_as_is_without_a_sink();
+    }
+
+    fn held_reservations_keep_large_files_and_upload_as_is_without_a_sink() {
+        let mut request = serde_json::json!({"files": [
+            {"id": "1", "filename": "small.png", "file_size": 34, "is_clip": false},
+            {"id": "2", "filename": "large.bin", "file_size": protoncord_phoenix_api::MAX_UPLOAD_FILE + 1, "is_clip": false},
+        ]})
+        .to_string()
+        .into_bytes();
+        let length = request.len();
+        assert_eq!(hold(9, &mut request), 1);
+        assert_eq!(request.len(), length);
+        let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        let small = request["files"][0]["filename"].as_str().unwrap().to_owned();
+        assert!(small.ends_with(".png") && small != "small.png" && small.len() == "small.png".len());
+        assert_eq!(request["files"][1]["filename"], "large.bin");
+
+        // Discord's answer: the held file goes to the loopback server.
+        let mut answer = serde_json::json!({"attachments": [
+            {"id": 1, "upload_url": format!("https://bucket/x/{small}?{}", "s".repeat(300)), "upload_filename": format!("abc/{small}")},
+            {"id": 2, "upload_url": "https://bucket/y/large.bin", "upload_filename": "abc/large.bin"},
+        ]})
+        .to_string()
+        .into_bytes();
+        assert_eq!(redirect(&mut answer), Some(Redirected { protected: 0, held: 1 }));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert!(answer["attachments"][0]["upload_url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+        assert_eq!(answer["attachments"][1]["upload_url"], "https://bucket/y/large.bin");
+        let claimed = claim(&[format!("abc/{small}"), "abc/large.bin".to_owned()]).unwrap();
+        assert!(claimed.held && claimed.channel == 9 && claimed.files.len() == 2);
+
+        // A held draft whose URL cannot be pointed at the loopback server
+        // keeps Discord's.
+        let mut request = br#"{"files":[{"id":"1","filename":"c.png","file_size":3}]}"#.to_vec();
+        assert_eq!(hold(9, &mut request), 1);
+        let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        let disguise = request["files"][0]["filename"].as_str().unwrap().to_owned();
+        let url = format!("https://b/{disguise}");
+        let mut answer = serde_json::json!({
+            "attachments": [{"id": 1, "upload_url": url, "upload_filename": format!("abc/{disguise}")}],
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(redirect(&mut answer), Some(Redirected::default()));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["attachments"][0]["upload_url"].as_str(), Some(url.as_str()));
+
+        // A body whose names cannot be matched to its files holds none.
+        let mut odd = br#"{"files":[{"id":"1","file_size":3}],"filename":"x.png"}"#.to_vec();
+        assert_eq!(hold(9, &mut odd), 0);
     }
 }

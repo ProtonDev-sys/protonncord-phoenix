@@ -142,7 +142,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio`, `account`, `sound` and `member_list`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio`, `account`, `sound`, `member_list` and `uploads`.
 
 ## Host APIs
 
@@ -700,11 +700,27 @@ In Rust: `host.chat()?.set_flags(channel, message, flags)?`, `.edit_content(chan
 Phoenix's sounds: notifications, ringing, voice and the rest.
 
 - `set_sound(name, bytes)` makes Phoenix play `bytes` wherever it plays the sound `name`, until the plugin gives it empty bytes or unloads. `name` is Phoenix's file name without `.mp3`, at most `PC_MAX_SOUND_NAME` (64) characters of `a-z`, `0-9` and `_`: `message1`, `mute`, `call_ringing`, `user_join` and so on. The file is MP3, WAV, Ogg Vorbis, FLAC or M4A, at most `PC_MAX_SOUND_BYTES` (8 MiB). When two plugins set one sound, the later one plays. `PC_INVALID_ARGUMENT` for a name or file outside these; `PC_CONFLICT` once this run has taken 64 MiB of files. Needs `discord: notifications`.
+- `use_sound(name, other)` makes Phoenix play its own sound `other` wherever it plays the sound `name`, such as `call_ringing_beat` for `call_ringing`, until the plugin gives an empty `other` or unloads. Both are sound names as above; a name Phoenix has no sound for plays nothing. When two plugins set one sound, the later one plays, whether a file or another sound. It was appended to the table in 1.9: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on an older host). Needs `discord: notifications`.
 - `choose_file(name, bytes)` shows the Windows Open dialog for a sound file and writes its name and contents to the two sinks. The user picks the file; the plugin sees only that one. `PC_CANCELLED` when the user closes it, `PC_INVALID_ARGUMENT` for a file that is not a sound or is too large, `PC_CONFLICT` with two of the plugin's dialogs open. It waits for the user, so call it from a button, not while Phoenix waits. Needs `discord: notifications` and `desktop: dialogs`, as every window of the host's a plugin opens.
 
 The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). `PC_UNSUPPORTED` when this Phoenix build's sound loader was not found (**ProtonnCord → Developer** says why).
 
-In Rust: `host.audio()?` with `set_sound(name, bytes)` and `choose_file()` (`Option<ChosenFile>`); `sound_kind(bytes)` names a file's kind.
+In Rust: `host.audio()?` with `set_sound(name, bytes)`, `use_sound(name, other)` and `choose_file()` (`Option<ChosenFile>`); `sound_kind(bytes)` names a file's kind.
+
+### `protoncord.uploads` v1 (`uploads`, since 1.9)
+
+The files the user attaches to a message, before they are uploaded.
+
+`set_hook(hook, user)` sets, or with `NULL` removes, the plugin's upload hook. It is called with each file of a message the user sends: the account, the channel, and the file (`pc_file_v1`: its name, its type such as `image/png` or empty when not known, its contents, and whether it is a spoiler). It returns `PC_UPLOAD_PASS`, or `PC_UPLOAD_REPLACE` having written the file's new name to `name`, its new contents to `bytes`, or both; what it does not write stays as it was. A name is at most `PC_MAX_UPLOAD_NAME` (255) bytes, with no folders and none of the characters Windows refuses in file names; contents are 1 byte to `PC_MAX_UPLOAD_FILE` (32 MiB). An answer outside these is not taken, and the log says so. Hooks from several plugins run in the order they were set, each given what the one before it left.
+
+- Files go to hooks only outside conversations Secure Messaging protects, and only files of at most `PC_MAX_UPLOAD_FILE`; larger files are uploaded as they are.
+- While any plugin has a hook, Phoenix's uploads of new attachments stay on this computer, under random names, and the host uploads each file when the message is sent, as the hooks left it. A message with files takes as long to send as its files take to upload. An attachment added before the hook was set is uploaded as it was.
+- Phoenix may have changed a file before the hook sees it: it converts some images to WebP and keeps their name.
+- The message waits for the hook: a plugin that keeps it waiting more than 20 seconds is ended, and the file goes as it was.
+
+The hook ends when the plugin unloads. Needs `messages: rewrite` and `messages: files`. The interface is `PC_UNSUPPORTED` when this Phoenix build's send path was not found (**ProtonnCord → Developer** says why).
+
+In Rust: `host.uploads()?.set(|file| ...)` with `Upload { account, channel, name, mime, bytes, spoiler }`, returning `Option<Replacement { name, bytes }>`, and `.clear()`. `is_upload_name` and `file_extension` help with names.
 
 ### `protoncord.channels` v1 (`channels`, since 1.9)
 

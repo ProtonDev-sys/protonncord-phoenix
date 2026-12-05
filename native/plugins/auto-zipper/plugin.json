@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.auto-zipper",
+  "name": "AutoZipper",
+  "version": "0.1.0",
+  "library": "protonncord_auto_zipper_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["uploads", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["rewrite", "files"], "desktop": ["dialogs"] },
+  "description": "Sends files of the types you list inside a ZIP archive.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
+  "settings": {
+    "title": "AutoZipper",
+    "description": "Sends files of the types you list inside a ZIP archive.",
+    "items": [
+      {"kind": "section", "title": "Files"},
+      {"kind": "button", "id": "extensions.change", "title": "Extensions", "subtitle": "Files of these types are sent zipped, separated by commas", "label": "Change"}
+    ]
+  }
+}

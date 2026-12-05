@@ -39,6 +39,9 @@ const LIFECYCLE_LIMIT: Duration = Duration::from_millis(4500);
 /// How long a plugin may keep Phoenix's UI thread waiting before it is
 /// ended: a plugin that hangs must not hang Discord.
 const UI_LIMIT: Duration = Duration::from_secs(3);
+/// How long an upload hook may keep a message with files waiting: it may
+/// read or write a whole file.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(20);
 /// How long ending a plugin waits for what it had already asked of the
 /// host to finish.
 const CLOSE_LIMIT: Duration = Duration::from_secs(4);
@@ -1255,6 +1258,23 @@ impl Inner {
                     (table.set_sound)(table.context, PcStr::from_borrowed(name), PcBytes::from_borrowed(contents))
                 }));
             }
+            host::AUDIO_USE_SOUND => {
+                let (name, other) = (call.str()?, call.str()?);
+                reply.i32(self.with(protocol::AUDIO, |table: &AudioApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<AudioApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.use_sound)(table.context, PcStr::from_borrowed(name), PcStr::from_borrowed(other))
+                }));
+            }
+            host::UPLOADS_SET_HOOK => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::UPLOADS, |table: &UploadsApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_hook)(table.context, set.then_some(remote_upload_hook as UploadHookFn), user)
+                }));
+            }
             host::AUDIO_CHOOSE_FILE => {
                 let mut name = Gathered(String::new());
                 let mut contents = Gathered(Vec::new());
@@ -2094,6 +2114,54 @@ unsafe extern "C" fn remote_open_edit(
 ) -> u8 {
     // SAFETY: as in `remote_encrypt`.
     unsafe { rewrite(1, user, [account, channel, message_id], message, sink) }
+}
+
+/// An upload hook. A message with files waits for it to send, so one that
+/// takes longer than `UPLOAD_LIMIT` is ended, and the file goes as it was.
+unsafe extern "C" fn remote_upload_hook(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    file: *const PcFileV1,
+    names: *const TextSinkV1,
+    blobs: *const BytesSinkV1,
+) -> u8 {
+    contained(UPLOAD_PASS, || {
+        // SAFETY: the host passes back what was registered, and lends the
+        // file and both sinks for this call.
+        unsafe {
+            let Some(remote) = remote(user) else { return UPLOAD_PASS };
+            if file.is_null() || names.is_null() || blobs.is_null() {
+                return UPLOAD_PASS;
+            }
+            let file = &*file;
+            let (Ok(name), Ok(mime), Ok(data)) = (file.name.as_str(), file.mime.as_str(), file.data.as_slice()) else {
+                return UPLOAD_PASS;
+            };
+            let Some(sandbox) = remote.sandbox.upgrade() else { return UPLOAD_PASS };
+            let Ok(reply) = sandbox.ask(plugin::UPLOAD, Some(UPLOAD_LIMIT), |request| {
+                request.u64(remote.functions[0]).u64(remote.user).u64(account).u64(channel);
+                request.str(name).str(mime).bytes(data).u8(file.spoiler);
+            }) else {
+                return UPLOAD_PASS;
+            };
+            let mut reply = Reader::new(&reply);
+            let (Ok(answer), Ok(named), Ok(written)) = (reply.u8(), parts(&mut reply), parts(&mut reply)) else {
+                return UPLOAD_PASS;
+            };
+            if answer != UPLOAD_REPLACE {
+                return UPLOAD_PASS;
+            }
+            for name in named {
+                let Ok(name) = std::str::from_utf8(name) else { return UPLOAD_PASS };
+                ((*names).write)((*names).context, PcStr::from_borrowed(name));
+            }
+            for blob in written {
+                ((*blobs).write)((*blobs).context, PcBytes::from_borrowed(blob));
+            }
+            UPLOAD_REPLACE
+        }
+    })
 }
 
 unsafe extern "C" fn remote_seal_files(

@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.fix-file-extensions",
+  "name": "FixFileExtensions",
+  "version": "0.1.0",
+  "library": "protonncord_fix_file_extensions_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["uploads", "settings"],
+  "permissions": { "messages": ["rewrite", "files"] },
+  "description": "Renames files you send with rare extensions to the common one Discord plays or shows.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Media", "Utility"],
+  "settings": {
+    "title": "FixFileExtensions",
+    "description": "Renames files you send with rare extensions to the common one Discord plays or shows.",
+    "items": [
+      {"kind": "text", "title": "Renamed", "subtitle": "Such as .jfif, .bmp and .tif to .jpg, .mkv and .avi to .mp4, .m4b to .m4a"}
+    ]
+  }
+}
