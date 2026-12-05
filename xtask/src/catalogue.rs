@@ -563,6 +563,30 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(pick_a_sticker),
 }, Check {
+    folder: "fav-emoji-first",
+    lines: &[
+        "[protonncord.fav-emoji-first] active",
+        "emoji autocomplete puts favourite emojis first, as a plugin asked",
+        "read the account's favourites",
+        "favourite emojis first in emoji autocomplete",
+        "emoji autocomplete keeps Phoenix's own order again",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(type_a_favourite_emoji),
+}, Check {
+    folder: "save-favorite-gifs",
+    lines: &["[protonncord.save-favorite-gifs] active", "favourite GIFs"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(save_the_favourite_gifs),
+}, Check {
+    folder: "guild-picker-dumper",
+    lines: &["[protonncord.guild-picker-dumper] active", "of a server's emojis and"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(save_a_servers_emojis),
+}, Check {
     // The test account is in servers with emojis named like "smile".
     folder: "no-server-emojis",
     lines: &[
@@ -4817,12 +4841,12 @@ fn decode_a_message(phoenix: &Phoenix, captures: &Path) -> Result {
 /// it off: on, the list offers standard emojis only; off, it offers more.
 fn type_an_emoji_name(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "emoji")?;
-    let on = emoji_list(window, captures, "emoji-on")?;
+    let on = emoji_list(window, captures, "emoji-on", "smi")?;
     if !message_box_empty(window, captures, "emoji-on-cleared")? {
         return Err("the message box did not clear".into());
     }
     switch_off(phoenix, captures, "protonncord.no-server-emojis", "emoji autocomplete shows server emojis again")?;
-    let off = emoji_list(window, captures, "emoji-off")?;
+    let off = emoji_list(window, captures, "emoji-off", "smi")?;
     if !message_box_empty(window, captures, "emoji-off-cleared")? {
         return Err("the message box did not clear".into());
     }
@@ -4939,8 +4963,8 @@ fn pick_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
 }
 
 /// Types `:smi` and reads the emoji list that opens above the message box.
-fn emoji_list(window: HWND, captures: &Path, name: &str) -> Result<Vec<String>> {
-    screen::type_text(window, ":smi");
+fn emoji_list(window: HWND, captures: &Path, name: &str, query: &str) -> Result<Vec<String>> {
+    screen::type_text(window, &format!(":{query}"));
     thread::sleep(Duration::from_secs(3));
     let capture = screen::capture(window)?;
     capture.save(&captures.join(format!("{name}.bmp")));
@@ -4956,6 +4980,321 @@ fn emoji_list(window: HWND, captures: &Path, name: &str) -> Result<Vec<String>> 
         .map(|line| line.text.trim().to_owned())
         .filter(|text| !text.is_empty())
         .collect())
+}
+
+/// How many of the account's favourite emojis the host read, from its log.
+fn favourite_emojis(phoenix: &Phoenix) -> Result<usize> {
+    const READ: &str = "read the account's favourites: ";
+    phoenix.wait_for_log(READ, 1, Duration::from_secs(60))?;
+    let log = phoenix.log();
+    let line = log.lines().rev().find(|line| line.contains(READ)).unwrap_or_default();
+    // "... N GIFs, N emojis, N stickers"
+    line.split(", ")
+        .find_map(|part| part.strip_suffix(" emojis"))
+        .and_then(|count| count.rsplit(' ').next()?.parse().ok())
+        .ok_or_else(|| format!("cannot read the count of favourite emojis from {line:?}"))
+}
+
+/// The emoji FavEmojiFirst's check makes a favourite for its run, and the
+/// query that finds it, though not first.
+const FAVOURITE: &str = "smirk";
+const FAVOURITE_QUERY: &str = "smi";
+
+/// Opens the emoji picker beside the @Protonn message box, searches for
+/// [`FAVOURITE`], right-clicks the first result and clicks `item` on its
+/// menu if it has it. Returns what the menu offered: "Favourite Emoji" or
+/// the other. The picker is closed and the message box cleared after.
+fn favourite_from_the_picker(window: HWND, captures: &Path, name: &str, item: &str) -> Result<String> {
+    let (field, buttons) = crate::live::composer_row(&screen::capture(window)?)?;
+    // Gift, GIF, sticker, emoji and apps.
+    let [_, _, _, (left, right), _] = buttons[..] else {
+        return Err(format!("the composer's row has {} buttons, not 5", buttons.len()));
+    };
+    let (x, y) = ((left + right) / 2, field.center().1);
+    screen::hover(window, x, y);
+    thread::sleep(Duration::from_millis(500));
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(4));
+    screen::type_text(window, FAVOURITE);
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}-picker.bmp")));
+    let close = |window| -> Result {
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        if !message_box_empty(window, captures, &format!("{name}-cleared"))? {
+            return Err("the message box did not clear".into());
+        }
+        Ok(())
+    };
+    let lines = screen::read_text(&capture)?;
+    let Some(search) = lines.iter().find(|line| squeezed(&line.text).ends_with(FAVOURITE) && line.y > capture.height / 2) else {
+        close(window)?;
+        return Err(format!("the picker shows no search for {FAVOURITE}; see {name}-picker.bmp"));
+    };
+    // The first result is under the search box's left end.
+    let (x, y) = (search.x + 51, search.bottom + 58);
+    screen::hover(window, x, y);
+    thread::sleep(Duration::from_millis(800));
+    screen::right_click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let menu = screen::capture(window)?;
+    menu.save(&captures.join(format!("{name}-menu.bmp")));
+    let shown: Vec<screen::Line> = screen::read_text(&menu)?.into_iter().filter(|line| line.y > search.y).collect();
+    let offered = shown.iter().find(|line| squeezed(&line.text).ends_with("favouriteemoji")).map(|line| line.text.clone());
+    let Some(offered) = offered else {
+        close(window)?;
+        return Err(format!("the emoji's menu offers no Favourite Emoji; see {name}-menu.bmp"));
+    };
+    if squeezed(&offered) == squeezed(item) {
+        click_item(window, captures, name, &shown, item)?;
+    }
+    close(window)?;
+    Ok(offered)
+}
+
+/// Makes [`FAVOURITE`] a favourite from the emoji picker beside the
+/// @Protonn message box, and types `:<query>` there until the host puts it
+/// first; then once more with FavEmojiFirst off, where the list must start
+/// with another emoji. The favourite is taken back after, however the
+/// check went; the message box is cleared after each step.
+fn type_a_favourite_emoji(phoenix: &Phoenix, captures: &Path) -> Result {
+    const RAISED: &str = "favourite emojis first in emoji autocomplete";
+    println!("The account had {} favourite emojis.", favourite_emojis(phoenix)?);
+    let window = open_the_test_dm(phoenix, captures, "fav-emoji")?;
+    let offered = favourite_from_the_picker(window, captures, "fav-emoji-add", "Favourite Emoji")?;
+    // Already a favourite: left as it was.
+    let made = squeezed(&offered) == squeezed("Favourite Emoji");
+    let checked = (|| -> Result {
+        // The host reads the favourites again once its read is 30 seconds
+        // old, when the list is next shown.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut attempt = 0;
+        let on = loop {
+            attempt += 1;
+            let before = phoenix.log().matches(RAISED).count();
+            let shown = emoji_list(window, captures, &format!("fav-emoji-on-{attempt}"), FAVOURITE_QUERY);
+            thread::sleep(Duration::from_millis(500));
+            let raised = phoenix.log().matches(RAISED).count() > before;
+            if !message_box_empty(window, captures, &format!("fav-emoji-on-{attempt}-cleared"))? {
+                return Err("the message box did not clear".into());
+            }
+            if raised {
+                break shown?;
+            }
+            if Instant::now() > deadline {
+                return Err(format!("the favourite was never put first for :{FAVOURITE_QUERY}"));
+            }
+            thread::sleep(Duration::from_secs(10));
+        };
+        switch_off(phoenix, captures, "protonncord.fav-emoji-first", "emoji autocomplete keeps Phoenix's own order again")?;
+        let off = emoji_list(window, captures, "fav-emoji-off", FAVOURITE_QUERY)?;
+        if !message_box_empty(window, captures, "fav-emoji-off-cleared")? {
+            return Err("the message box did not clear".into());
+        }
+        println!(":{FAVOURITE_QUERY} with the plugin: {on:?}");
+        println!(":{FAVOURITE_QUERY} without it: {off:?}");
+        if !on.first().is_some_and(|first| first.contains(FAVOURITE)) {
+            return Err(format!("with the plugin, the list does not start with {FAVOURITE}"));
+        }
+        if off.first().is_some_and(|first| first.contains(FAVOURITE)) {
+            return Err(format!("without the plugin, the list starts with {FAVOURITE} too"));
+        }
+        Ok(())
+    })();
+    if made {
+        let taken = favourite_from_the_picker(window, captures, "fav-emoji-remove", "Unfavourite Emoji")
+            .and_then(|offered| match squeezed(&offered) == squeezed("Unfavourite Emoji") {
+                true => Ok(()),
+                false => Err(format!("the menu offered {offered:?} when the favourite was to be taken back")),
+            })
+            // Looked at once more, clicking nothing.
+            .and_then(|()| favourite_from_the_picker(window, captures, "fav-emoji-after", ""))
+            .and_then(|offered| match squeezed(&offered) == squeezed("Favourite Emoji") {
+                true => Ok(println!("{FAVOURITE} is no favourite again.")),
+                false => Err(format!("the menu still offers {offered:?} after the favourite was taken back")),
+            });
+        if let Err(why) = taken {
+            return Err(format!("{}; and the favourite could not be taken back: {why}", checked.err().unwrap_or_default()));
+        }
+    }
+    checked
+}
+
+/// Picks the Save As dialog's file name for a file the plugin is saving,
+/// types a path in the captures, saves, and returns what was saved. The
+/// dialog must suggest a name starting with `suggested`.
+fn save_into_the_captures(phoenix: &Phoenix, captures: &Path, name: &str, suggested: &str, file: &str) -> Result<Vec<u8>> {
+    let (dialog, _) = plugin_window(phoenix, captures, "Save As", &format!("{name}-dialog"))?;
+    let Some(name_box) = screen::file_name_box(dialog) else {
+        screen::press_button(dialog, "Cancel");
+        return Err(format!("the Save As dialog has no file name box; see {name}-dialog.bmp"));
+    };
+    let shown = screen::text_of(name_box);
+    if !shown.starts_with(suggested) {
+        screen::press_button(dialog, "Cancel");
+        return Err(format!("the dialog suggests {shown:?}, not {suggested}..."));
+    }
+    // Typed, as in the export check, so nothing lands in a folder of the
+    // user's.
+    let path = captures.join(file);
+    let typed = path.display().to_string();
+    screen::clear_text(name_box);
+    screen::type_text(name_box, &typed);
+    thread::sleep(Duration::from_secs(1));
+    if screen::text_of(name_box) != typed {
+        screen::press_button(dialog, "Cancel");
+        return Err("the file name did not take; cancelled".into());
+    }
+    screen::press_enter(name_box);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Written whole: a ZIP archive ends with its directory.
+        match std::fs::read(&path) {
+            Ok(bytes) if protonncord_plugin_kit::zip::list(&bytes).is_some() => return Ok(bytes),
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
+            _ => {
+                if let Some(dialog) = screen::find_titled(phoenix.pid, "Save As") {
+                    screen::press_button(dialog, "Cancel");
+                }
+                return Err(format!("no whole archive was saved at {}", path.display()));
+            }
+        }
+    }
+}
+
+/// Opens SaveFavoriteGIFs' page, presses Save All, saves the archive in
+/// the captures and checks it holds as many GIFs as the plugin saved,
+/// with the list of links.
+fn save_the_favourite_gifs(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "SaveFavoriteGIFs", |text| text == "Favourite GIFs", "save-gifs-page")?;
+    let button = lines.iter().find(|line| squeezed(&line.text) == "saveall").ok_or("the page has no Save All; see save-gifs-page.bmp")?;
+    let (x, y) = button.center();
+    screen::click(window, x, y);
+    phoenix.wait_for_log("downloading your favourite GIFs", 1, Duration::from_secs(10))?;
+    let log = || phoenix.log();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while screen::find_titled(phoenix.pid, "Save As").is_none() {
+        if log().contains("you have no favourite GIFs to save") {
+            return Err("the account has no favourite GIFs to save".into());
+        }
+        if Instant::now() > deadline {
+            return Err("no Save As dialog opened".into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    let bytes = save_into_the_captures(phoenix, captures, "save-gifs", "favorite-gifs", "favorite-gifs.zip")?;
+    phoenix.wait_for_log(" favourite GIFs", 2, Duration::from_secs(10))?;
+    let entries = protonncord_plugin_kit::zip::list(&bytes).unwrap_or_default();
+    // "saved all N favourite GIFs" or "saved N of M favourite GIFs; ..."
+    let log = log();
+    let line = log.lines().rev().find(|line| line.contains(" favourite GIFs") && line.contains("] saved ")).unwrap_or_default();
+    let saved = line
+        .split_once("] saved ")
+        .map(|(_, rest)| rest.trim_start_matches("all "))
+        .and_then(|rest| rest.split(' ').next()?.parse::<usize>().ok())
+        .ok_or_else(|| format!("cannot read how many were saved from {line:?}"))?;
+    let links = entries.iter().find(|entry| entry.name == "favorites.txt").ok_or("the archive has no favorites.txt")?;
+    if entries.len() != saved + 1 {
+        return Err(format!("the archive holds {} files, not the {saved} GIFs saved and the list", entries.len()));
+    }
+    println!("Saved {saved} favourite GIFs, {} bytes in all, with a list of {} bytes.", bytes.len(), links.size);
+    Ok(())
+}
+
+/// Goes down the server list, reading each icon's tooltip, and on each
+/// server's menu (never a folder's) clicks Download Emojis and Stickers
+/// until one has emojis or stickers of its own. Nothing is opened: a menu
+/// that is not a server's is closed again. The archive is saved in the
+/// captures and must hold what the plugin says it saved.
+fn save_a_servers_emojis(phoenix: &Phoenix, captures: &Path) -> Result {
+    // Only the server menu reads this.
+    const CONFIRM: &str = "Hide Muted Channels";
+    const NONE: &str = "has no emojis or stickers of its own";
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    thread::sleep(Duration::from_secs(20));
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    screen::send_to_back(window);
+    let home = screen::capture(window)?;
+    home.save(&captures.join("dumper-home.bmp"));
+    let before = screen::read_text(&home)?;
+    let search = before
+        .iter()
+        .find(|line| line.text.contains("Find or start"))
+        .ok_or("the DM list is not showing; the server list cannot be found")?;
+    let rail = (search.x - 60).max(20) / 2;
+    // Below the line under Direct Messages and its unread DMs.
+    let separator = crate::live::rail_separator(&home, rail, search.y - 60, search.y + 400)
+        .ok_or("the line above the servers in the server list was not found")?;
+    let (mut y, mut last, mut tried) = (separator + 28, String::new(), 0);
+    while y < home.height - 120 && tried < 12 {
+        screen::hover(window, rail, y);
+        thread::sleep(Duration::from_millis(600));
+        let lines = screen::read_text(&screen::capture(window)?)?;
+        let tip = lines
+            .iter()
+            .filter(|line| line.x > rail + 20 && line.x < home.width / 2 && (line.center().1 - y).abs() < 24)
+            .filter(|line| !before.iter().any(|old| old.text == line.text && (old.y - line.y).abs() < 4))
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        // A folder's tooltip lists its servers, separated by commas.
+        if tip.is_empty() || tip == last || tip.contains(", ") {
+            y += 24;
+            continue;
+        }
+        last = tip;
+        tried += 1;
+        let name = format!("dumper-{tried}");
+        let empty = phoenix.log().matches(NONE).count();
+        if let Err(why) = click_in_menu(window, captures, &name, (rail, y), Some(CONFIRM), "Download Emojis and Stickers") {
+            println!("server {tried}: {why}");
+            y += 24;
+            continue;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if screen::find_titled(phoenix.pid, "Save As").is_some() {
+                return check_the_saved_server(phoenix, captures, tried);
+            }
+            if phoenix.log().matches(NONE).count() > empty {
+                println!("server {tried} has no emojis or stickers of its own");
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err(format!("server {tried}: no Save As dialog opened"));
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        y += 24;
+    }
+    Err(format!("none of the first {tried} servers has emojis or stickers of its own"))
+}
+
+/// Saves the server's archive from the open dialog and checks it.
+fn check_the_saved_server(phoenix: &Phoenix, captures: &Path, server: usize) -> Result {
+    let bytes = save_into_the_captures(phoenix, captures, "dumper", "server-", "server-emojis.zip")?;
+    phoenix.wait_for_log("of a server's emojis and", 1, Duration::from_secs(10))?;
+    let entries = protonncord_plugin_kit::zip::list(&bytes).unwrap_or_default();
+    let log = phoenix.log();
+    let line = log.lines().rev().find(|line| line.contains("of a server's emojis and")).unwrap_or_default();
+    let numbers: Vec<usize> = line.split(' ').filter_map(|word| word.parse().ok()).collect();
+    let [.., emojis, stickers] = numbers[..] else {
+        return Err(format!("cannot read the counts in {line:?}"));
+    };
+    let count = |folder: &str| entries.iter().filter(|entry| entry.name.starts_with(folder)).count();
+    if (count("emojis/"), count("stickers/")) != (emojis, stickers) {
+        return Err(format!("the archive holds {} emojis and {} stickers, not {emojis} and {stickers}", count("emojis/"), count("stickers/")));
+    }
+    let images = entries.iter().filter(|entry| entry.size > 0).count();
+    if images != entries.len() {
+        return Err(format!("{} of the {} files saved are empty", entries.len() - images, entries.len()));
+    }
+    println!("Saved {emojis} emojis and {stickers} stickers of server {server}, {} bytes in all.", bytes.len());
+    Ok(())
 }
 
 /// Opens the @Protonn DM, stops Phoenix and starts it again in the same

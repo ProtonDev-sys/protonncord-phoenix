@@ -80,30 +80,30 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 
 | Plugin | What it does | Status |
 |---|---|---|
-| FavEmojiFirst | Favourite emojis first in autocomplete | planned: Phoenix's autocomplete results do not mark favourites, and its favourites are not found yet |
-| DragFavoriteEmotes | Reorder your favourite emojis by dragging | planned |
+| FavEmojiFirst | Typing `:name` in the message box lists your favourite emojis that match first; the rest follow in Phoenix's order | done |
+| DragFavoriteEmotes | Reorder your favourite emojis by dragging | planned: the emoji picker's favourites row takes no drag that is found, and the host only reads the account's favourites; it does not write them |
 | NoServerEmojis | Typing `:name` in the message box offers only standard emojis; server emojis stay in the picker | done |
 | WhitelistedEmojis | Only show emojis you allowed in the picker | planned: the emoji picker's grid and search do not go through the autocomplete's search and are not found yet |
 | CopyEmojiMarkdown | Copy Emoji Markdown on a server emoji's menu in a message copies `<:name:id>`. The emoji picker's menu is not done yet | done |
 | ExpressionCloner | Copy emojis and stickers to your own server | planned: a message's emoji menu gives the emoji (`protoncord.menus`); adding it to a server as the user is not done |
-| GuildPickerDumper | Download a server's emojis | planned |
-| MoreStickers | Sticker packs from LINE and elsewhere | planned |
+| GuildPickerDumper | Download Emojis and Stickers on a server's menu saves the server's own emojis and stickers in one ZIP archive | done |
+| MoreStickers | Sticker packs from LINE and elsewhere | planned: the packs would need a place in the sticker picker, whose grid is not found, and sending a picked one as an image needs attaching a file to the message box |
 | StickerPaste | Picking a sticker puts its link in the message box instead of sending it | done |
-| SekaiStickers | Make Project Sekai stickers with your own text | planned |
-| GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned |
+| SekaiStickers | Make Project Sekai stickers with your own text | planned: it draws text on a character picture and sends the result as an image; plugins have no drawing surface and cannot attach a file to the message box |
+| GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned: where Phoenix's welcome Wave button picks its sticker is not found, and a check would need a new member to join a server |
 | StickerBlocker | Block Sticker on the menu of a message with a sticker; messages are drawn without a blocked sticker, with a line naming it | done |
 | GifPaste | Picking a GIF puts its link in the message box instead of sending it | done |
-| BetterGifPicker | Open the GIF picker on your favourites | planned |
-| BetterGifAltText | GIF alt text from its tags or file name | planned |
-| TenorGifSearch | Restore Tenor GIF search | planned |
-| FavGifSearch | Search your favourite GIFs | planned |
-| GifCollections | Allows you to create collections of gifs | planned |
-| SaveFavoriteGIFs | Save all your favourite GIFs to a folder | planned |
-| GifMaker | Turn an image or video into a GIF | planned |
-| FavouriteAnything | Favourite any image, video or file | planned |
+| BetterGifPicker | Open the GIF picker on your favourites | planned: the picker opens on its tiles (Favourites, Trending GIFs, searches); where it keeps which view is shown is not found yet |
+| BetterGifAltText | GIF alt text from its tags or file name | planned: a picked GIF is sent as a link and drawn as an embed; where Phoenix labels an embed's picture for screen readers is not found |
+| TenorGifSearch | Restore Tenor GIF search | planned: Phoenix searches Klipy through Discord's API; showing Tenor's results needs the picker's results replaced, and where it takes them is not found |
+| FavGifSearch | Search your favourite GIFs | left out: Phoenix's GIF picker has this itself, **Search Favourites** above the favourites |
+| GifCollections | Allows you to create collections of gifs | planned: the collections would be drawn in the GIF picker as tiles of their own, and its tiles are not found yet |
+| SaveFavoriteGIFs | Save All on its page saves every favourite GIF in one ZIP archive, with a list of their links | done |
+| GifMaker | Turn an image or video into a GIF | planned: it needs a file chosen from the PC and video decoding in the plugin; plugins can read only the files their permissions name, and no decoder is bundled |
+| FavouriteAnything | Favourite any image, video or file | planned: Discord keeps it in the account's favourite GIFs, which the host only reads; writing them is not done |
 | MoreQuickReactions | More emojis in the quick reaction bar | planned: the hover bar draws every quick reaction it is given; the list of three is made elsewhere and shared between rows, and where is not found yet |
 | BetterPlusReacts | `+:emoji:` reacts | planned: Phoenix itself turns `+:emoji:` into a reaction to the last message; more pluses for older messages need Phoenix's message box submit, which is not found yet |
-| SuperReactionTweaks | Super reactions by default, and no limit on how many play | planned |
+| SuperReactionTweaks | Super reactions by default, and no limit on how many play | planned: a check would spend the account's super reactions, and where Phoenix limits how many play is not found |
 | Husk | Husk in each message's menu reacts with the husk emoji, or the emoji set on its page | done |
 
 ## Messages in chat

@@ -65,6 +65,9 @@ pub(crate) const EMOJI_AUTOCOMPLETE_TWEAK: Tweak = Tweak {
 /// Whether server emojis are left out of the autocomplete: 1 while any
 /// plugin's rules say so.
 static NO_SERVERS: AtomicU8 = AtomicU8::new(0);
+/// Whether the account's favourite emojis lead the autocomplete: 1 while
+/// any plugin's rules say so.
+static FAVORITES_FIRST: AtomicU8 = AtomicU8::new(0);
 static SEARCH: AtomicUsize = AtomicUsize::new(0);
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
 static DROP: AtomicUsize = AtomicUsize::new(0);
@@ -87,6 +90,8 @@ thread_local! {
 struct Rules {
     /// No server emojis in the autocomplete.
     no_server_emojis: bool,
+    /// The account's favourite emojis first in the autocomplete.
+    favorites_first: bool,
     /// A picked GIF goes into the message box instead of being sent.
     gif_insert: bool,
     /// So does a picked sticker's link.
@@ -127,6 +132,19 @@ enum Pick {
 struct EmojiAutocompleteText {
     #[serde(default)]
     servers: Servers,
+    #[serde(default)]
+    favorites: Favorites,
+}
+
+/// Where the account's favourite emojis go in the autocomplete.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Favorites {
+    /// Phoenix's own order.
+    #[default]
+    Mixed,
+    /// Ahead of the rest.
+    First,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -146,10 +164,11 @@ fn parse(text: &str) -> Result<Option<Rules>, String> {
         return Err("rules are a JSON object".into());
     }
     let rules: RulesText = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let no_server_emojis = rules.emoji_autocomplete.is_some_and(|emoji| emoji.servers == Servers::None);
+    let no_server_emojis = rules.emoji_autocomplete.as_ref().is_some_and(|emoji| emoji.servers == Servers::None);
+    let favorites_first = rules.emoji_autocomplete.as_ref().is_some_and(|emoji| emoji.favorites == Favorites::First);
     let gif_insert = rules.gif_picker.is_some_and(|picker| picker.pick == Pick::Insert);
     let sticker_insert = rules.sticker_picker.is_some_and(|picker| picker.pick == Pick::Insert);
-    Ok(Some(Rules { no_server_emojis, gif_insert, sticker_insert }))
+    Ok(Some(Rules { no_server_emojis, favorites_first, gif_insert, sticker_insert }))
 }
 
 /// Whether this Phoenix build has each place, by feature name.
@@ -171,7 +190,9 @@ pub(crate) fn set(owner: u64, text: &str) -> Status {
             return INVALID_ARGUMENT;
         }
     };
-    if rules.is_some_and(|rules| rules.no_server_emojis) && crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_err() {
+    if rules.is_some_and(|rules| rules.no_server_emojis || rules.favorites_first)
+        && crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_err()
+    {
         return UNSUPPORTED;
     }
     if rules.is_some_and(|rules| rules.gif_insert) && crate::picks::gif_available().is_err() {
@@ -205,6 +226,14 @@ fn change(edit: impl FnOnce(&mut BTreeMap<u64, Rules>)) {
     if NO_SERVERS.swap(now, Ordering::AcqRel) != now {
         let what = if now == 1 { "leaves server emojis out, as a plugin asked" } else { "shows server emojis again" };
         crate::log("expressions", "INFO", &format!("emoji autocomplete {what}"));
+    }
+    let first = u8::from(all.values().any(|rules| rules.favorites_first));
+    if FAVORITES_FIRST.swap(first, Ordering::AcqRel) != first {
+        let what = if first == 1 { "puts favourite emojis first, as a plugin asked" } else { "keeps Phoenix's own order again" };
+        crate::log("expressions", "INFO", &format!("emoji autocomplete {what}"));
+        if first == 1 {
+            crate::favorites::refresh();
+        }
     }
     crate::picks::set_gif_insert(all.values().any(|rules| rules.gif_insert));
     crate::picks::set_sticker_insert(all.values().any(|rules| rules.sticker_insert));
@@ -453,7 +482,7 @@ unsafe extern "C" fn search_detour(
 ) -> usize {
     // SAFETY: installed only once SEARCH holds the original.
     let original: Search = unsafe { std::mem::transmute(SEARCH.load(Ordering::Acquire)) };
-    if NO_SERVERS.load(Ordering::Relaxed) == 0 {
+    if NO_SERVERS.load(Ordering::Relaxed) == 0 && FAVORITES_FIRST.load(Ordering::Relaxed) == 0 {
         // SAFETY: Phoenix's own call.
         return unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) };
     }
@@ -496,27 +525,47 @@ unsafe fn string_at(at: usize) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(pointer as *const u8, length) })
 }
 
-/// Whether the record at `at` is a server's emoji, if it reads as a result.
+/// What the autocomplete shows of a result: whether it is a server's emoji,
+/// and the ID, name and text a favourite may name it by.
+struct Shown<'a> {
+    server: bool,
+    id: u64,
+    name: &'a str,
+    text: &'a str,
+}
+
+/// The result record at `at`, if it reads as one.
 ///
 /// # Safety
 /// `at` must point to a result record.
-unsafe fn is_server_emoji(at: usize) -> Option<bool> {
+unsafe fn shown(at: usize) -> Option<Shown<'static>> {
     // SAFETY: the record is readable.
-    let kind = unsafe { std::ptr::read(at as *const u64) };
+    let (kind, id) = unsafe { (std::ptr::read(at as *const u64), std::ptr::read((at + 8) as *const u64)) };
     // SAFETY: fields of the record.
     let (name, text) = unsafe { (string_at(at + 0x10)?, string_at(at + 0x28)?) };
-    std::str::from_utf8(name).ok()?;
+    let name = std::str::from_utf8(name).ok()?;
     let text = std::str::from_utf8(text).ok()?;
     let server = (text.starts_with("<:") || text.starts_with("<a:")) && text.ends_with('>');
     match (kind, server) {
-        (0, false) => Some(false),
-        (1, true) => Some(true),
+        (0, false) | (1, true) => Some(Shown { server, id, name, text }),
         _ => None,
     }
 }
 
-/// Removes server emojis from the results in the `Vec` at `out`, then cuts
-/// them to `length`, the list's own length.
+/// Whether the account has `shown` as a favourite: a server's emoji by its
+/// ID, a standard one by its name or itself.
+fn is_favorite(shown: &Shown<'_>, favorites: &[String]) -> bool {
+    if shown.server {
+        let id = shown.id.to_string();
+        favorites.iter().any(|favorite| *favorite == id)
+    } else {
+        favorites.iter().any(|favorite| favorite == shown.name || favorite == shown.text)
+    }
+}
+
+/// Removes server emojis from the results in the `Vec` at `out` when a
+/// rule says so, puts favourites first when one says so, then cuts them
+/// to `length`, the list's own length.
 ///
 /// # Safety
 /// `out` must be the search's filled result `Vec`.
@@ -532,54 +581,80 @@ unsafe fn leave_out(out: usize, length: Option<usize>) {
         return;
     }
     let length = length.unwrap_or(usize::MAX);
+    let no_servers = NO_SERVERS.load(Ordering::Relaxed) == 1;
+    let favorites = if FAVORITES_FIRST.load(Ordering::Relaxed) == 1 {
+        crate::favorites::refresh();
+        crate::favorites::cached().map(|favorites| favorites.emojis).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     // SAFETY: the records are the Vec's first `count` elements.
-    let kinds: Option<Vec<bool>> = (0..count).map(|index| unsafe { is_server_emoji(pointer + index * stride) }).collect();
-    let kinds = kinds.unwrap_or_else(|| {
+    let read: Option<Vec<(bool, bool)>> = (0..count)
+        .map(|index| unsafe { shown(pointer + index * stride) })
+        .map(|shown| shown.map(|shown| (no_servers && shown.server, is_favorite(&shown, &favorites))))
+        .collect();
+    let marks = read.unwrap_or_else(|| {
         if UNREADABLE.swap(1, Ordering::Relaxed) == 0 {
-            crate::log("expressions", "WARN", "an emoji autocomplete result does not read as one; leaving them all in");
+            crate::log("expressions", "WARN", "an emoji autocomplete result does not read as one; leaving them as they are");
         }
-        vec![false; count]
+        vec![(false, false); count]
     });
+    let arranged = arrange(&marks, length);
     // SAFETY: the drop takes a record by pointer, as Phoenix calls it.
     let drop: unsafe extern "C" fn(usize) = unsafe { std::mem::transmute(drop) };
-    let (kept, removed) = compact(&kinds, length, |from, to| {
-        // SAFETY: moving a record down into a slot already emptied.
-        unsafe { std::ptr::copy((pointer + from * stride) as *const u8, (pointer + to * stride) as *mut u8, stride) }
-    }, |index| {
-        // SAFETY: each record is dropped once, then forgotten.
-        unsafe { drop(pointer + index * stride) }
-    });
-    // SAFETY: the first `kept` records are live; the rest are moved or dropped.
-    unsafe { std::ptr::write((out + 16) as *mut usize, kept) };
-    if removed > 0 {
+    // The kept records, in their new order, then back over the old ones.
+    let mut kept = vec![0u8; arranged.order.len() * stride];
+    for (slot, &index) in arranged.order.iter().enumerate() {
+        // SAFETY: each kept record is copied out once.
+        unsafe { std::ptr::copy_nonoverlapping((pointer + index * stride) as *const u8, kept[slot * stride..].as_mut_ptr(), stride) };
+    }
+    for &index in &arranged.dropped {
+        // SAFETY: each record not kept is dropped once, then forgotten.
+        unsafe { drop(pointer + index * stride) };
+    }
+    // SAFETY: the kept records go back as the Vec's first ones; the rest
+    // were dropped.
+    unsafe {
+        std::ptr::copy_nonoverlapping(kept.as_ptr(), pointer as *mut u8, kept.len());
+        std::ptr::write((out + 16) as *mut usize, arranged.order.len());
+    }
+    if arranged.removed > 0 || arranged.raised > 0 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs()).unwrap_or_default();
         if LOGGED.swap(now, Ordering::Relaxed) != now {
-            crate::log("expressions", "INFO", &format!("left {removed} server emojis out of emoji autocomplete"));
+            if arranged.removed > 0 {
+                crate::log("expressions", "INFO", &format!("left {} server emojis out of emoji autocomplete", arranged.removed));
+            }
+            if arranged.raised > 0 {
+                crate::log("expressions", "INFO", &format!("put {} favourite emojis first in emoji autocomplete", arranged.raised));
+            }
         }
     }
 }
 
-/// Keeps the records that are not server emojis, in order, at most
-/// `length` of them: `moved(from, to)` for each kept one that moves down,
-/// `dropped(index)` for the rest. Returns how many were kept and how many
-/// server emojis went.
-fn compact(servers: &[bool], length: usize, mut moved: impl FnMut(usize, usize), mut dropped: impl FnMut(usize)) -> (usize, usize) {
-    let mut kept = 0;
-    let mut removed = 0;
-    for (index, &server) in servers.iter().enumerate() {
-        if server {
-            removed += 1;
-            dropped(index);
-        } else if kept < length {
-            if index != kept {
-                moved(index, kept);
-            }
-            kept += 1;
-        } else {
-            dropped(index);
-        }
-    }
-    (kept, removed)
+/// What becomes of the results.
+#[derive(Debug, PartialEq, Eq)]
+struct Arranged {
+    /// The results kept, by their old index, in their new order.
+    order: Vec<usize>,
+    /// The results dropped.
+    dropped: Vec<usize>,
+    /// How many were left out as server emojis.
+    removed: usize,
+    /// How many favourites moved up.
+    raised: usize,
+}
+
+/// Arranges results marked `(left out, favourite)`: the ones not left out,
+/// favourites first, each group in its own order, at most `length` of them.
+fn arrange(marks: &[(bool, bool)], length: usize) -> Arranged {
+    let kept: Vec<usize> = (0..marks.len()).filter(|&index| !marks[index].0).collect();
+    let (mut order, rest): (Vec<usize>, Vec<usize>) = kept.iter().partition(|&&index| marks[index].1);
+    let raised = order.iter().enumerate().filter(|&(slot, &index)| kept[slot] != index).count();
+    order.extend(rest);
+    let cut = order.split_off(order.len().min(length));
+    let mut dropped: Vec<usize> = (0..marks.len()).filter(|&index| marks[index].0).chain(cut).collect();
+    dropped.sort_unstable();
+    Arranged { order, dropped, removed: marks.iter().filter(|mark| mark.0).count(), raised }
 }
 
 #[cfg(test)]
@@ -594,6 +669,8 @@ mod tests {
         assert_eq!(parse(r#"{"emoji_autocomplete": {"servers": "none"}}"#), Ok(Some(Rules { no_server_emojis: true, ..Rules::default() })));
         assert_eq!(parse(r#"{"emoji_autocomplete": {"servers": "all"}}"#), Ok(Some(Rules::default())));
         assert_eq!(parse(r#"{"emoji_autocomplete": {}}"#), Ok(Some(Rules::default())));
+        assert_eq!(parse(r#"{"emoji_autocomplete": {"favorites": "first"}}"#), Ok(Some(Rules { favorites_first: true, ..Rules::default() })));
+        assert!(parse(r#"{"emoji_autocomplete": {"favorites": "last"}}"#).is_err());
         assert!(parse(r#"{"emoji_autocomplete": {"servers": "some"}}"#).is_err());
         assert_eq!(parse(r#"{"gif_picker": {"pick": "insert"}}"#), Ok(Some(Rules { gif_insert: true, ..Rules::default() })));
         assert_eq!(parse(r#"{"gif_picker": {"pick": "send"}}"#), Ok(Some(Rules::default())));
@@ -604,23 +681,35 @@ mod tests {
     }
 
     #[test]
-    fn keeps_order_and_the_list_length() {
-        let mut moves = Vec::new();
-        let mut drops = Vec::new();
-        let servers = [true, false, true, false, false, false];
-        let result = compact(&servers, 2, |from, to| moves.push((from, to)), |index| drops.push(index));
-        assert_eq!(result, (2, 2));
-        assert_eq!(moves, [(1, 0), (3, 1)]);
-        assert_eq!(drops, [0, 2, 4, 5]);
+    fn leaves_out_and_keeps_the_list_length() {
+        let marks = [(true, false), (false, false), (true, false), (false, false), (false, false), (false, false)];
+        let arranged = arrange(&marks, 2);
+        assert_eq!(arranged, Arranged { order: vec![1, 3], dropped: vec![0, 2, 4, 5], removed: 2, raised: 0 });
+    }
+
+    #[test]
+    fn puts_favourites_first() {
+        let marks = [(false, false), (false, true), (true, true), (false, false), (false, true)];
+        let arranged = arrange(&marks, usize::MAX);
+        assert_eq!(arranged, Arranged { order: vec![1, 4, 0, 3], dropped: vec![2], removed: 1, raised: 2 });
+        let arranged = arrange(&[(false, true), (false, false)], 1);
+        assert_eq!(arranged, Arranged { order: vec![0], dropped: vec![1], removed: 0, raised: 0 });
     }
 
     #[test]
     fn leaves_unicode_results_in_place() {
-        let mut moves = 0;
-        let mut drops = 0;
-        let result = compact(&[false; 5], usize::MAX, |_, _| moves += 1, |_| drops += 1);
-        assert_eq!(result, (5, 0));
-        assert_eq!((moves, drops), (0, 0));
+        let arranged = arrange(&[(false, false); 5], usize::MAX);
+        assert_eq!(arranged, Arranged { order: vec![0, 1, 2, 3, 4], dropped: vec![], removed: 0, raised: 0 });
+    }
+
+    #[test]
+    fn favourites_name_emojis_by_id_or_name() {
+        let favorites = vec!["skull".to_owned(), "1159424761869369354".to_owned(), "😀".to_owned()];
+        assert!(is_favorite(&Shown { server: false, id: 0, name: "skull", text: "💀" }, &favorites));
+        assert!(is_favorite(&Shown { server: false, id: 0, name: "grinning", text: "😀" }, &favorites));
+        assert!(!is_favorite(&Shown { server: false, id: 0, name: "smile", text: "😄" }, &favorites));
+        assert!(is_favorite(&Shown { server: true, id: 1159424761869369354, name: "pog", text: "<:pog:1159424761869369354>" }, &favorites));
+        assert!(!is_favorite(&Shown { server: true, id: 7, name: "skull", text: "<:skull:7>" }, &favorites));
     }
 
     #[test]

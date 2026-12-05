@@ -1120,6 +1120,30 @@ impl Inner {
                     (table.react)(table.context, channel, message, PcStr::from_borrowed(emoji), flags)
                 }));
             }
+            host::EXPRESSIONS_FAVORITES => {
+                let kind = call.u32()?;
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::EXPRESSIONS, |table: &ExpressionsApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<ExpressionsApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.favorites)(table.context, kind, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
+            host::EXPRESSIONS_SERVER => {
+                let guild = call.u64()?;
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::EXPRESSIONS, |table: &ExpressionsApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<ExpressionsApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.server)(table.context, guild, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
             host::SEND_SET_HOOK => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {

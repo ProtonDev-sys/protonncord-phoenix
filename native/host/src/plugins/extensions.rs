@@ -1061,6 +1061,58 @@ pub(super) unsafe extern "C" fn expressions_react(
     })
 }
 
+pub(super) unsafe extern "C" fn expressions_favorites(context: *mut c_void, kind: u32, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "expressions", &["account:expressions"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let write: fn(&crate::favorites::Favorites) -> String = match kind {
+            protoncord_phoenix_api::FAVORITE_GIFS => crate::favorites::gifs_json,
+            protoncord_phoenix_api::FAVORITE_EMOJIS => crate::favorites::emojis_json,
+            protoncord_phoenix_api::FAVORITE_STICKERS => crate::favorites::stickers_json,
+            _ => return INVALID_ARGUMENT,
+        };
+        let favorites = match crate::favorites::read() {
+            Ok(favorites) => favorites,
+            Err(why) => {
+                crate::log("expressions", "WARN", &format!("the account's favourites could not be read: {why}"));
+                return INVALID_STATE;
+            }
+        };
+        let found = write(&favorites);
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn expressions_server(context: *mut c_void, guild: u64, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "expressions", &["account:expressions"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() || guild == 0 {
+            return INVALID_ARGUMENT;
+        }
+        let found = match crate::favorites::server(guild) {
+            Ok(found) => found,
+            Err(why) if why.contains("HTTP 4") => return NOT_FOUND,
+            Err(why) => {
+                crate::log("expressions", "WARN", &format!("a server's emojis could not be read: {why}"));
+                return INVALID_STATE;
+            }
+        };
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
 pub(super) unsafe extern "C" fn set_profile_hook(
     context: *mut c_void,
     hook: Option<protoncord_phoenix_api::ProfileHookFn>,

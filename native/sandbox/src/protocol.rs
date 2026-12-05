@@ -157,6 +157,8 @@ pub mod host {
     pub const HEADER_SET_DECORATOR: u16 = 380;
     pub const HEADER_REFRESH: u16 = 381;
     pub const EXPRESSIONS_REACT: u16 = 411;
+    pub const EXPRESSIONS_FAVORITES: u16 = 412;
+    pub const EXPRESSIONS_SERVER: u16 = 413;
     pub const CHAT_EDIT_MESSAGE: u16 = 440;
     pub const CHAT_JUMP: u16 = 441;
     pub const CHAT_HISTORY: u16 = 442;

@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.fav-emoji-first",
+  "name": "FavEmojiFirst",
+  "version": "0.1.0",
+  "library": "protonncord_fav_emoji_first_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["expressions", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Your favourite emojis come first when you type :name in the message box.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Emotes", "Chat"],
+  "settings": {
+    "title": "FavEmojiFirst",
+    "description": "Your favourite emojis come first when you type :name in the message box.",
+    "items": [
+      {"kind": "text", "title": "Autocomplete", "subtitle": "Favourites that match go to the top, in Phoenix's order"}
+    ]
+  }
+}

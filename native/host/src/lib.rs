@@ -13,6 +13,7 @@ mod devices;
 mod drafts;
 mod editing;
 mod expressions;
+mod favorites;
 mod focus;
 mod fonts;
 mod events;

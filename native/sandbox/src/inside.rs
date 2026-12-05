@@ -1000,6 +1000,36 @@ unsafe extern "C" fn expressions_react(_: *mut c_void, channel: u64, message: u6
     })
 }
 
+unsafe extern "C" fn expressions_favorites(_: *mut c_void, kind: u32, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::EXPRESSIONS_FAVORITES, |request| {
+                request.u32(kind);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn expressions_server(_: *mut c_void, guild: u64, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::EXPRESSIONS_SERVER, |request| {
+                request.u64(guild);
+            }),
+            sink,
+        )
+    }
+}
+
 unsafe extern "C" fn profiles_set_hook(_: *mut c_void, hook: Option<ProfileHookFn>, user: *mut c_void) -> Status {
     register(host::PROFILES_SET_HOOK, hook.map(|call| call as usize), user)
 }
@@ -2115,6 +2145,8 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_rules: expressions_set_rules,
         react: expressions_react,
+        favorites: expressions_favorites,
+        server: expressions_server,
     },
     render: RenderApiV1 {
         struct_size: size_of::<RenderApiV1>() as u32,

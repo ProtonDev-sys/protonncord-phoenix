@@ -865,15 +865,30 @@ typedef struct pc_theme_api_v1 {
  * takes the reaction off. PC_OK once it is queued on Phoenix's UI thread,
  * PC_INVALID_ARGUMENT for an emoji or IDs it cannot use, PC_INVALID_STATE
  * while Phoenix cannot take it, PC_UNSUPPORTED when this build has no place
- * to react, PC_DENIED without messages: send. */
+ * to react, PC_DENIED without messages: send.
+ *
+ * favorites (appended in 1.9) writes the account's favourites of one kind
+ * as JSON: PC_FAVORITE_GIFS [{"url","src","format","width","height"}], the
+ * latest first; PC_FAVORITE_EMOJIS a standard emoji's name or a server
+ * emoji's ID each; PC_FAVORITE_STICKERS the IDs as strings. server
+ * (appended in 1.9) writes a server's own emojis and stickers as JSON:
+ * {"emojis":[{"id","name","animated"}],"stickers":[{"id","name",
+ * "format_type"}]}, PC_NOT_FOUND for a server the account is not in. Both
+ * need account: expressions; PC_INVALID_STATE before Phoenix has signed
+ * in. */
 #define PC_MAX_EXPRESSION_RULES 65536u
 #define PC_REACT_REMOVE 1u
+#define PC_FAVORITE_GIFS 1u
+#define PC_FAVORITE_EMOJIS 2u
+#define PC_FAVORITE_STICKERS 3u
 typedef struct pc_expressions_api_v1 {
     uint32_t struct_size;
     uint32_t version;
     void *context;
     pc_status (PC_CALL *set_rules)(void *context, pc_str rules);
     pc_status (PC_CALL *react)(void *context, uint64_t channel, uint64_t message, pc_str emoji, uint32_t flags);
+    pc_status (PC_CALL *favorites)(void *context, uint32_t kind, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *server)(void *context, uint64_t guild, const pc_text_sink_v1 *sink);
 } pc_expressions_api_v1;
 /* Lookup "protoncord.header" (since 1.9) with the "header" capability: the
  * author line above messages in Phoenix's chat. The decorator is called on
@@ -1303,7 +1318,7 @@ static_assert(sizeof(pc_events_api_v1) == 56, "unexpected pc_events_api_v1 layou
 static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
-static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
+static_assert(sizeof(pc_expressions_api_v1) == 48, "unexpected pc_expressions_api_v1 layout");
 static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
@@ -1355,7 +1370,7 @@ _Static_assert(sizeof(pc_events_api_v1) == 56, "unexpected pc_events_api_v1 layo
 _Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
-_Static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
+_Static_assert(sizeof(pc_expressions_api_v1) == 48, "unexpected pc_expressions_api_v1 layout");
 _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
