@@ -118,10 +118,18 @@ pub(crate) struct After {
 /// be built. Its route and, where the description holds it, its JSON body
 /// are changed here; otherwise the body is changed in [`after`].
 pub(crate) fn apply(request: usize) -> Option<After> {
-    if !ANY.load(Ordering::Acquire) {
+    let watching = crate::notifications::active();
+    if !ANY.load(Ordering::Acquire) && !watching {
         return None;
     }
     let paths = crate::send::request_paths(request);
+    // A read receipt Phoenix sends lets the conversation ping again.
+    if watching && let Some(channel) = paths.iter().find_map(|path| crate::notifications::acked(path)) {
+        crate::notifications::read(channel);
+    }
+    if !ANY.load(Ordering::Acquire) {
+        return None;
+    }
     let (action, owner, path) = decide(&paths)?;
     let mut route = Ok(());
     if action == STOP {

@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.voice-channel-log",
+  "name": "VoiceChannelLog",
+  "version": "0.1.0",
+  "library": "protonncord_voice_channel_log_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "tasks"],
+  "permissions": { "account": ["conversations"] },
+  "description": "Logs who joins and leaves voice channels.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Servers", "Utility", "Voice"],
+  "settings": {
+    "title": "VoiceChannelLog",
+    "description": "Logs who joins and leaves voice channels.",
+    "items": [
+      {"kind": "section", "title": "Log"},
+      {"kind": "switch", "id": "own", "title": "Your own changes", "checked": true}
+    ]
+  }
+}

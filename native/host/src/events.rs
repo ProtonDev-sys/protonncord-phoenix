@@ -893,6 +893,11 @@ impl Directory {
 }
 
 /// What the host knows of a user, conversation or server, as JSON.
+/// A conversation's Discord channel type, if the host knows it.
+pub(crate) fn channel_kind(id: u64) -> Option<i64> {
+    DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).channels.get(&id).map(|channel| channel.kind)
+}
+
 pub(crate) fn lookup(kind: u32, id: u64) -> Option<String> {
     let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
     directory.describe(kind, id).map(|found| found.to_string())
@@ -950,6 +955,9 @@ fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory)
             }
             let text = value["content"].as_str().unwrap_or_default().to_owned();
             let (author, message) = (id(&value["author"]["id"]), id(&value["id"]));
+            if author == account {
+                crate::notifications::read(channel);
+            }
             // Phoenix can apply a message twice: the account's own sent
             // lines arrived twice within a second.
             if message != 0 && names.messages.contains_key(&message) {
@@ -1057,7 +1065,10 @@ fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory)
             }
             vec![event(channel, 0, 0, id(&value["message_id"]), String::new())]
         }
-        EVENT_READ_STATE => vec![event(channel, 0, 0, id(&value["message_id"]), String::new())],
+        EVENT_READ_STATE => {
+            crate::notifications::read(channel);
+            vec![event(channel, 0, 0, id(&value["message_id"]), String::new())]
+        }
         EVENT_READY => {
             // One the host could not read would look like an account with no
             // friends or servers.

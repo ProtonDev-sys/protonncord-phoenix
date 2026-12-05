@@ -27,6 +27,7 @@ pub(super) fn revoke(owner: u64) {
     crate::client::revoke(owner);
     crate::menus::revoke(owner);
     crate::events::revoke(owner);
+    crate::notifications::revoke(owner);
     crate::commands::revoke(owner);
     crate::expressions::revoke(owner);
 }
@@ -713,6 +714,23 @@ pub(super) unsafe extern "C" fn list_named(context: *mut c_void, kind: u32, sink
         let found = crate::events::list(kind);
         // SAFETY: the plugin lends a live sink for this call.
         unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn set_notification_rules(context: *mut c_void, rules: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "events", &["discord:notifications"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(rules) = pc_str(rules, "notification rules") else { return INVALID_ARGUMENT };
+        let Some(rules) = crate::notifications::Rules::parse(rules) else { return INVALID_ARGUMENT };
+        // The rules are asked from the hooks that keep blocked users quiet.
+        if !blocked_messages::installed() {
+            return UNSUPPORTED;
+        }
+        crate::notifications::set(context.generation.id(), rules);
         OK
     })
 }

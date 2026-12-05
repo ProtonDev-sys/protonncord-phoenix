@@ -103,6 +103,7 @@ pub type EventsSubscribeFn = unsafe extern "C" fn(*mut c_void, u64, Option<Event
 pub type EventsNotifyFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr, PcStr, u32) -> Status;
 pub type EventsLookupFn = unsafe extern "C" fn(*mut c_void, u32, PcId, *const TextSinkV1) -> Status;
 pub type EventsListFn = unsafe extern "C" fn(*mut c_void, u32, *const TextSinkV1) -> Status;
+pub type EventsSetNotificationRulesFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
 
 #[repr(C)]
 pub struct EventsApiV1 {
@@ -123,7 +124,14 @@ pub struct EventsApiV1 {
     /// Writes the account's relationships, private conversations or servers
     /// (`NAMED_*`) as a JSON array.
     pub list: EventsListFn,
+    /// Appended in 1.9 after `list`: hosts whose table is
+    /// [`EVENTS_V1_NAMES_SIZE`] bytes or less do not have it.
+    /// Replaces this plugin's rules for Phoenix's own notifications.
+    pub set_notification_rules: EventsSetNotificationRulesFn,
 }
+
+/// The table's size once `lookup` and `list` were appended.
+pub const EVENTS_V1_NAMES_SIZE: usize = 48;
 
 /// The table's size before `lookup` and `list` were appended.
 pub const EVENTS_V1_FIRST_SIZE: usize = 32;
@@ -235,6 +243,19 @@ impl Events {
         Ok(text)
     }
 
+    /// Replaces this plugin's rules for Phoenix's own notifications, sounds
+    /// and unread badges, as JSON: `{"silence": ["user id", ...], "once":
+    /// {"dms": true, "groups": false}}`. Silenced users' messages do none of
+    /// the three; a conversation under `once` notifies for its first
+    /// message until the account reads it or writes in it. `{}` clears
+    /// them, and so does unloading. Needs `discord: notifications`.
+    pub fn set_notification_rules(self, rules: &str) -> Result<(), Status> {
+        self.reaches(std::mem::offset_of!(EventsApiV1, set_notification_rules))?;
+        let table = unsafe { &*self.table };
+        // SAFETY: the host's table has the function; the text lives for this call.
+        status_result(unsafe { (table.set_notification_rules)(table.context, PcStr::from_borrowed(rules)) })
+    }
+
     /// Whether the host's table has the appended field at `offset`.
     fn reaches(self, offset: usize) -> Result<(), Status> {
         let table = unsafe { &*self.table };
@@ -281,8 +302,9 @@ mod tests {
     #[test]
     fn event_layout_matches_the_header() {
         assert_eq!(size_of::<EventV1>(), 104);
-        assert_eq!(size_of::<EventsApiV1>(), 48);
+        assert_eq!(size_of::<EventsApiV1>(), 56);
         assert_eq!(std::mem::offset_of!(EventsApiV1, lookup), EVENTS_V1_FIRST_SIZE);
+        assert_eq!(std::mem::offset_of!(EventsApiV1, set_notification_rules), EVENTS_V1_NAMES_SIZE);
         assert_eq!(event_bit(EVENT_MESSAGE_CREATE), 1);
         assert_eq!(EVENTS_ALL.count_ones(), EVENT_LAST);
     }

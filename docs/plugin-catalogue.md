@@ -203,18 +203,18 @@ Needs: `events`, which has notifications
 | MessageNotifier | Comma separated list of user ids to get message toasts for | done |
 | PingNotifications | Notify when friends send messages in servers | done |
 | RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | done |
-| BetterSessions | New sign-in alerts | planned |
-| BypassStatus | Pings through Do Not Disturb | planned |
-| OnePingPerDM | Select the type of DM for the plugin to affect | planned: it changes when Phoenix itself pings, which plugins cannot reach yet; `protoncord.events` only tells them what arrived |
-| SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | planned: needs a way to stop Phoenix's own ping sounds and unread badges for a user, which plugins cannot reach yet |
-| NotificationTitle | Makes desktop notifications more informative | planned: it rewrites Phoenix's own desktop notifications, which plugins cannot reach yet; a plugin can only show notifications of its own |
-| NotificationVolume | Notification volume | planned |
-| ToastNotifications | Show notifications as toasts inside the client | planned |
-| ReadAllNotificationsButton | Read all server notifications with a single button click! | planned |
+| BetterSessions | New sign-in alerts | planned: needs the account's sign-in sessions, which plugins cannot read; `protoncord.events` does not carry them |
+| BypassStatus | Pings through Do Not Disturb | planned: needs Phoenix to notify during Do Not Disturb; the hook Phoenix asks can stop a notification, but it says no for muted and focused conversations too, so saying yes there is not sound |
+| OnePingPerDM | Select the type of DM for the plugin to affect | done |
+| SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | done |
+| NotificationTitle | Makes desktop notifications more informative | planned: the hook Phoenix asks only decides whether a message notifies; where it builds the notification's title and text is not found yet |
+| NotificationVolume | Notification volume | planned: needs the place where Phoenix plays its sounds, not found yet; the hook Phoenix asks only decides whether one plays |
+| ToastNotifications | Show notifications as toasts inside the client | planned: needs a place to draw toasts over the client, which plugins do not have |
+| ReadAllNotificationsButton | Read all server notifications with a single button click! | planned: needs a button in the server list and a way to mark servers read, which plugins do not have |
 | Ghosted | Count the DMs you have left unanswered | done |
 | VoiceJoinMessages | Notify when friends join or leave voice | done |
-| IgnoreCalls | User IDs for direct messages, or DM/group channel IDs, whose calls should be permanently ignored (comma-separated) | planned |
-| MessagePeek | Hide message previews and timestamps for muted DMs and group chats | planned |
+| IgnoreCalls | User IDs for direct messages, or DM/group channel IDs, whose calls should be permanently ignored (comma-separated) | planned: needs Phoenix's ringing for incoming calls, not found yet; `CALL_CREATE` only says a call started |
+| MessagePeek | Hide message previews and timestamps for muted DMs and group chats | planned: needs the DM list's previews, which plugins cannot change |
 | IRememberYou | Keeps a local record of everyone you've talked to | done |
 
 ## Servers, channels and navigation
@@ -318,10 +318,10 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 | Plugin | What it does | Status |
 |---|---|---|
 | VolumeBooster | Turn users up past 200% | planned |
-| VcNarrator | Read out who joins, leaves, mutes and deafens in your voice channel | planned |
-| CallTimer | How long you have been in a call | planned |
+| VcNarrator | Read out who joins, leaves, mutes and deafens in your voice channel | planned: the events are there, but plugins have no speech output |
+| CallTimer | How long you have been in a call | planned: the events are there, but plugins cannot draw in the call panel |
 | FollowVoiceUser | Only follow the user when you are in a voice channel | planned |
-| VoiceChannelLog | Logs voice channel activity, retaining the latest 1,000 events in each of the 100 most recently active channels | planned |
+| VoiceChannelLog | Logs voice channel activity, retaining the latest 1,000 events in each of the 100 most recently active channels | done |
 | VoiceButtons | Quickly DM, mute, or deafen any user right from the voice-call panel | planned |
 | VoiceChatUtils | Mute, move or disconnect everyone at once | planned |
 | VoiceRejoin | Rejoin voice after a disconnect | planned |
@@ -394,7 +394,7 @@ Needs: `protoncord.presence`, `net`, and the companion-process bridges in `captu
 | RpcStats | Rich presence showing your message stats | planned |
 | SpotifyActivityToggle | A button to turn showing Spotify on and off | planned |
 | GameActivityToggle | A button to turn showing your game on and off | planned |
-| XSOverlay | Discord notifications in the XSOverlay VR overlay | planned |
+| XSOverlay | Discord notifications in the XSOverlay VR overlay | planned: the events are there, but XSOverlay listens on a local UDP port and `net` only makes HTTPS requests |
 | OrbolayBridge | Connect to the Orbolay overlay | planned |
 | DiscordMCP | A local MCP server for AI tools to use your Discord | planned |
 | TriviaAI | A plugin that helps you answer trivia questions using AI | planned |

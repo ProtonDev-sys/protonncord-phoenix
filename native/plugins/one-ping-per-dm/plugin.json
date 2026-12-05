@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.one-ping-per-dm",
+  "name": "OnePingPerDM",
+  "version": "0.1.0",
+  "library": "protonncord_one_ping_per_dm_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "discord": ["notifications"] },
+  "description": "A DM pings once until you read it.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Notifications", "Customisation"],
+  "settings": {
+    "title": "OnePingPerDM",
+    "description": "A DM pings once until you read it.",
+    "items": [
+      {"kind": "section", "title": "Ping once in"},
+      {"kind": "switch", "id": "dms", "title": "DMs", "checked": true},
+      {"kind": "switch", "id": "groups", "title": "Group DMs", "checked": true}
+    ]
+  }
+}

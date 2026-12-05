@@ -1044,6 +1044,12 @@ impl Inner {
                     (table.set_rules)(table.context, PcStr::from_borrowed(rules))
                 }));
             }
+            host::EVENTS_SET_NOTIFICATION_RULES => {
+                let rules = call.str()?;
+                reply.i32(self.with(protocol::EVENTS, |table: &EventsApiV1| unsafe {
+                    (table.set_notification_rules)(table.context, PcStr::from_borrowed(rules))
+                }));
+            }
             host::EVENTS_LOOKUP => {
                 let (kind, id) = (call.u32()?, call.u64()?);
                 let mut output = Gathered(String::new());

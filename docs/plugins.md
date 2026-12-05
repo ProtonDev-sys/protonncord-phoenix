@@ -262,6 +262,18 @@ After the time on a message's author line goes the time it was for its author, a
 
 A 📌 goes after the name on the author line of a pinned message. Only the first message of a group has an author line, so a pinned message further down a group is not marked.
 
+## SilenceUsers
+
+Messages from the users you list under **Users** never show a notification, play a sound, or count toward unread and mention badges. They still show in chat.
+
+## OnePingPerDM
+
+A DM or group DM notifies you for its first message, then stays quiet until you read it or answer. Its unread badge still counts every message. Choose DMs, group DMs, or both.
+
+## VoiceChannelLog
+
+Logs who joins, leaves and moves between voice channels you can see, keeping the latest 1000 changes in each of the 100 most recently active channels while Discord is open. Its settings page lists the newest. A leave is logged only for someone the plugin saw in voice.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

@@ -623,6 +623,12 @@ typedef struct pc_events_api_v1 {
      * conversations or servers, complete once PC_EVENT_READY came. */
     pc_status (PC_CALL *lookup)(void *context, uint32_t kind, pc_id id, const pc_text_sink_v1 *sink);
     pc_status (PC_CALL *list)(void *context, uint32_t kind, const pc_text_sink_v1 *sink);
+    /* Appended in 1.9 after list: present when struct_size >= 56. Needs
+     * discord: notifications. Replaces the plugin's rules for Phoenix's own
+     * notifications, sounds and unread badges, as JSON:
+     * {"silence": ["user id", ...], "once": {"dms": bool, "groups": bool}}.
+     * "{}" clears them. PC_UNSUPPORTED when the hooks were not found. */
+    pc_status (PC_CALL *set_notification_rules)(void *context, pc_str rules);
 } pc_events_api_v1;
 #define PC_NAMED_USER 1u
 #define PC_NAMED_CHANNEL 2u
@@ -1053,7 +1059,7 @@ static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout"
 static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
 static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
-static_assert(sizeof(pc_events_api_v1) == 48, "unexpected pc_events_api_v1 layout");
+static_assert(sizeof(pc_events_api_v1) == 56, "unexpected pc_events_api_v1 layout");
 static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
@@ -1099,7 +1105,7 @@ _Static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout
 _Static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
 _Static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 _Static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
-_Static_assert(sizeof(pc_events_api_v1) == 48, "unexpected pc_events_api_v1 layout");
+_Static_assert(sizeof(pc_events_api_v1) == 56, "unexpected pc_events_api_v1 layout");
 _Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");

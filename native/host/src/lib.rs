@@ -19,6 +19,7 @@ mod media;
 mod menus;
 mod metrics;
 mod net;
+mod notifications;
 mod palette;
 mod plugins;
 mod policy;
