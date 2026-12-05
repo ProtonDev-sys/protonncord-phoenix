@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
   "description": "Adds Copy User URL to a user's menu.",
   "authors": ["ProtonnCord"],
+  "tags": ["Utility", "Friends"],
   "settings": {
     "title": "CopyUserURLs",
     "description": "Adds Copy User URL to a user's menu.",

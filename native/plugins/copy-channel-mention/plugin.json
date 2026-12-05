@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
   "description": "Adds Copy Channel Mention to a channel's menu.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "CopyChannelMention",
     "description": "Adds Copy Channel Mention to a channel's menu.",
