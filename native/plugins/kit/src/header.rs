@@ -123,9 +123,15 @@ pub struct Decoration {
     pub tags: Vec<String>,
     /// Text to show in place of the time.
     pub time: Option<String>,
+    /// The member list only: the line under the name, or `""` for none.
+    pub subtitle: Option<String>,
 }
 
 impl Decoration {
+    pub fn subtitle(text: impl Into<String>) -> Self {
+        Self { subtitle: Some(text.into()), ..Self::default() }
+    }
+
     pub fn name(text: impl Into<String>) -> Self {
         Self { name: Some(text.into()), ..Self::default() }
     }
@@ -143,7 +149,7 @@ impl Decoration {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.color.is_none() && self.tags.is_empty() && self.time.is_none()
+        self.name.is_none() && self.color.is_none() && self.tags.is_empty() && self.time.is_none() && self.subtitle.is_none()
     }
 
     /// The decorator's answer, or `None` when it changes nothing.
@@ -163,6 +169,9 @@ impl Decoration {
         }
         if let Some(time) = &self.time {
             answer["time"] = json!(time);
+        }
+        if let Some(subtitle) = &self.subtitle {
+            answer["subtitle"] = json!(subtitle);
         }
         Some(answer.to_string())
     }
@@ -308,6 +317,7 @@ mod tests {
         assert_eq!(Decoration::color(0x12ab34).answer().as_deref(), Some(r##"{"color":"#12ab34"}"##));
         let both = Decoration { name: Some("a".into()), tags: vec!["b".into()], ..Decoration::default() };
         assert_eq!(both.answer().as_deref(), Some(r#"{"name":"a","tags":["b"]}"#));
+        assert_eq!(Decoration::subtitle("").answer().as_deref(), Some(r#"{"subtitle":""}"#));
     }
 
     #[test]

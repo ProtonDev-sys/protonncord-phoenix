@@ -1204,7 +1204,41 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(120),
     action: Some(show_the_sessions_page),
+}, Check {
+    folder: "always-expand-roles",
+    lines: &["[protonncord.always-expand-roles] active", "[tweaks] Expand roles: installed", "expand-roles is on, as a plugin asked"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(expand_the_roles),
+}, Check {
+    folder: "show-song-name",
+    lines: &[
+        "[protonncord.show-song-name] active",
+        "[tweaks] Member list lines: installed",
+        "probe: every member's activities are",
+        "a plugin decorated a member row",
+    ],
+    environment: &[("PROTONCORD_PROBE_MEMBER_ACTIVITIES", PROBE_SONG)],
+    within: Duration::from_secs(60),
+    action: Some(name_the_song),
+}, Check {
+    folder: "better-activities",
+    lines: &[
+        "[protonncord.better-activities] active",
+        "[tweaks] Member list lines: installed",
+        "probe: every member's activities are",
+        "a plugin decorated a member row",
+    ],
+    environment: &[("PROTONCORD_PROBE_MEMBER_ACTIVITIES", PROBE_ACTIVITIES)],
+    within: Duration::from_secs(60),
+    action: Some(list_the_activities),
 }];
+
+/// For ShowSongName's check: every member listens to a song on Spotify.
+const PROBE_SONG: &str = r#"[{"type": 2, "name": "Spotify", "details": "Probe Song", "state": "Probe Artist"}]"#;
+/// For BetterActivities' check: every member plays a game and watches
+/// something.
+const PROBE_ACTIVITIES: &str = r#"[{"type": 0, "name": "Chess"}, {"type": 3, "name": "Jazz"}]"#;
 
 /// Opens BetterSessions' page once it has notified; the page says when it
 /// checks, and nothing about the devices.
@@ -2285,6 +2319,214 @@ fn member_tag_drawn(rows: &[screen::Line], texts: &[String]) -> Option<String> {
                 })
         })
         .cloned()
+}
+
+/// Shows the member list of the server channel open in `window` and opens
+/// its members' profiles one at a time, from the top, by clicking their
+/// rows: up to `most` of them, until `done` says so. Each profile is
+/// captured as `name-profile-N`, read, and closed with Escape before the
+/// next is opened; the list is hidden again if it was hidden. Returns what
+/// was read in each profile. Nothing else is clicked.
+fn member_profiles(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &Path,
+    name: &str,
+    most: usize,
+    done: impl Fn(&Phoenix) -> bool,
+) -> Result<Vec<Vec<screen::Line>>> {
+    screen::resize(window, 1700, 1100);
+    thread::sleep(Duration::from_secs(4));
+    let capture = screen::capture(window)?;
+    let lines = screen::read_text(&capture)?;
+    let search = lines
+        .iter()
+        .filter(|line| line.text.starts_with("Search") && line.x > capture.width / 2 && line.y < 120)
+        .min_by_key(|line| line.y)
+        .ok_or("the channel's search box is not showing")?
+        .clone();
+    let column = search.x - 60;
+    let heading = |line: &screen::Line| line.text.contains('—') || line.text.starts_with("Online") || line.text.starts_with("Offline");
+    let listed = |lines: &[screen::Line]| lines.iter().any(|line| line.x >= column && heading(line));
+    let hidden = !listed(&lines);
+    let toggle = (search.x - 36, search.center().1);
+    if hidden {
+        screen::click(window, toggle.0, toggle.1);
+        thread::sleep(Duration::from_secs(3));
+    }
+    // One place per member: a row's name, not its status under it, and no
+    // group heading.
+    let read_members = || -> Result<(screen::Capture, Vec<(i32, i32)>)> {
+        let list = screen::capture(window)?;
+        let rows = column_text(&list, column.max(0))?;
+        let mut members: Vec<(i32, i32)> = Vec::new();
+        for row in rows.iter().filter(|row| row.y > search.bottom + 20 && row.y < list.height - 40 && !heading(row)) {
+            if members.last().is_none_or(|&(_, y)| row.center().1 - y > 30) {
+                members.push((row.x + 10, row.center().1));
+            }
+        }
+        Ok((list, members))
+    };
+    // Discord sends the list's groups a few at a time: wait until no more
+    // members come for six seconds, at most half a minute.
+    let (mut list, mut members) = read_members()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut settled = Instant::now();
+    while Instant::now() < deadline && settled.elapsed() < Duration::from_secs(6) {
+        thread::sleep(Duration::from_secs(2));
+        let (now, more) = read_members()?;
+        if more.len() > members.len() {
+            (list, members) = (now, more);
+            settled = Instant::now();
+        }
+    }
+    list.save(&captures.join(format!("{name}-members.bmp")));
+    let mut read = Vec::new();
+    for (index, &(x, y)) in members.iter().take(most).enumerate() {
+        screen::click(window, x, y);
+        thread::sleep(Duration::from_secs(3));
+        let profile = screen::capture(window)?;
+        profile.save(&captures.join(format!("{name}-profile-{index}.bmp")));
+        read.push(screen::read_text(&profile)?);
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        if done(phoenix) {
+            break;
+        }
+    }
+    if hidden {
+        screen::click(window, toggle.0, toggle.1);
+        thread::sleep(Duration::from_secs(2));
+    }
+    if read.is_empty() {
+        return Err(format!("no member was read in the member list; see {name}-members.bmp"));
+    }
+    Ok(read)
+}
+
+/// Opens the profiles of the authors on the author lines of the channel
+/// open in `window`, from the bottom up, by clicking their names: up to
+/// `most`, until `done` says so. An author line is found by the time it
+/// ends with ("Yesterday at 17:01", "29/09/2026 18:25"), and clicked near
+/// its start, the name. Each profile is captured as
+/// `name-author-profile-N`, read, and closed with Escape. Nothing else is
+/// clicked.
+fn author_profiles(
+    window: HWND,
+    captures: &Path,
+    name: &str,
+    most: usize,
+    done: impl Fn() -> bool,
+) -> Result<Vec<Vec<screen::Line>>> {
+    let channel = screen::capture(window)?;
+    channel.save(&captures.join(format!("{name}-authors.bmp")));
+    let lines = screen::read_text(&channel)?;
+    // The OCR reads an author line as one line: the name, any tag, then
+    // the time. A line that is only a time (an embed's footer) is not one.
+    // The OCR sometimes runs the date and the time together.
+    let author_line = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let clock = |word: &str| {
+            let tail: Vec<char> = word.chars().rev().take(5).collect();
+            tail.len() == 5 && tail[2] == ':' && [0, 1, 3, 4].iter().all(|&at| tail[at].is_ascii_digit())
+        };
+        words.len() >= 3
+            && words.last().is_some_and(|last| clock(last))
+            && words.first().is_some_and(|first| !first.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let mut names: Vec<&screen::Line> = lines.iter().filter(|line| line.x > 380 && author_line(&line.text)).collect();
+    names.sort_by_key(|piece| std::cmp::Reverse(piece.y));
+    let mut read = Vec::new();
+    for (index, author) in names.iter().take(most).enumerate() {
+        screen::click(window, author.x + ((author.right - author.x) / 2).min(20), author.center().1);
+        thread::sleep(Duration::from_secs(3));
+        let profile = screen::capture(window)?;
+        profile.save(&captures.join(format!("{name}-author-profile-{index}.bmp")));
+        read.push(screen::read_text(&profile)?);
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        if done() {
+            break;
+        }
+    }
+    Ok(read)
+}
+
+/// AlwaysExpandRoles: members' profiles are opened from a server channel's
+/// member list, then from its author lines (read only), until one has more
+/// roles than fit in two rows.
+/// The host logs that it showed them all, and that profile shows no View
+/// All Roles or "View N more" pill.
+fn expand_the_roles(phoenix: &Phoenix, captures: &Path) -> Result {
+    const SHOWN: &str = "a role list shows all";
+    let (window, _) = crate::live::open_server_channel(phoenix, captures, "always-expand-roles")?;
+    let mut profiles = member_profiles(phoenix, window, captures, "always-expand-roles", 12, |phoenix| phoenix.log().contains(SHOWN))?;
+    if !phoenix.log().contains(SHOWN) {
+        // Few members may be online: authors in the channel have profiles
+        // with the server's roles too.
+        profiles.extend(author_profiles(window, captures, "always-expand-roles", 8, || phoenix.log().contains(SHOWN))?);
+    }
+    let log = phoenix.log();
+    let line = log.lines().find(|line| line.contains(SHOWN)).ok_or_else(|| {
+        format!("none of the {} profiles opened had more roles than fit; see always-expand-roles-profile-*.bmp", profiles.len())
+    })?;
+    let last = profiles.last().expect("member_profiles returns at least one");
+    let pill = last.iter().find(|piece| {
+        let text = piece.text.to_lowercase();
+        text.contains("view all roles") || (text.starts_with("view ") && text.ends_with(" more"))
+    });
+    if let Some(pill) = pill {
+        return Err(format!("the profile still shows \"{}\"; see always-expand-roles-profile-{}.bmp", pill.text, profiles.len() - 1));
+    }
+    println!("always-expand-roles: {}", line.split_once("[client]").map_or(line, |(_, rest)| rest.trim()));
+    Ok(())
+}
+
+/// The row of the member list whose text has all of `words`, ignoring
+/// case, spaces and anything not a letter or digit.
+fn member_row_with<'a>(rows: &'a [screen::Line], words: &[&str]) -> Option<&'a screen::Line> {
+    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    rows.iter().find(|row| {
+        let text = squash(&row.text);
+        words.iter().all(|word| text.contains(&squash(word)))
+    })
+}
+
+/// ShowSongName, with the probe having every member listen to "Probe Song"
+/// on Spotify: in a server channel's member list, the line under a name
+/// reads "Listening to Probe Song".
+fn name_the_song(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (window, _) = crate::live::open_server_channel(phoenix, captures, "show-song-name")?;
+    let (lines, rows) = read_member_list(phoenix, window, captures, "show-song-name", "showed a song ")?;
+    match member_row_with(&rows, &["Listening to Probe Song"]) {
+        Some(row) => {
+            println!("show-song-name: logged {lines:?}; a row reads \"{}\"", row.text);
+            Ok(())
+        }
+        None => {
+            let read: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+            Err(format!("the song {lines:?} was shown, but no line of the member list reads it: {read:?}"))
+        }
+    }
+}
+
+/// BetterActivities, with the probe having every member play Chess and
+/// watch Jazz: in a server channel's member list, the line under a name
+/// lists both, where Phoenix shows only the first. (The icons after the
+/// name are symbols the OCR does not read; the captures show them.)
+fn list_the_activities(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (window, _) = crate::live::open_server_channel(phoenix, captures, "better-activities")?;
+    let (lines, rows) = read_member_list(phoenix, window, captures, "better-activities", "with the line ")?;
+    match member_row_with(&rows, &["Playing Chess", "Watching Jazz"]) {
+        Some(row) => {
+            println!("better-activities: logged the lines {lines:?}; a row reads \"{}\"", row.text);
+            Ok(())
+        }
+        None => {
+            let read: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+            Err(format!("the lines {lines:?} were shown, but no line of the member list has both activities: {read:?}"))
+        }
+    }
 }
 
 /// RoleColorEverywhere: in a server channel, the roles read from Phoenix's

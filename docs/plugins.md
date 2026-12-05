@@ -602,6 +602,18 @@ A file you send with a rare extension for a common format gets the common one, s
 
 A file you send whose type is on your list (`.psd`, `.blend`, `.exe`, `.dmg`, `.app`, `.apk` and `.iso` to start with) goes inside a ZIP archive of the same name: `design.psd` is sent as `design.zip`, holding `design.psd`. The archive stores the file as it is, without compressing it. Files over 32 MB are sent as they are.
 
+## AlwaysExpandRoles
+
+A profile lists all of a member's roles at once. Phoenix shows the roles that fit in two rows and a **View N more** pill for the rest; with the plugin there is no pill. Equicord's option to hide the arrow is not needed, as Phoenix draws none.
+
+## ShowSongName
+
+In a server's member list, the line under the name of someone listening to Spotify names the song: **Listening to** and the song's title. A custom status is shown before any activity, as Phoenix does, so then the line is left as it is.
+
+## BetterActivities
+
+In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Special first** is off, and **No games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

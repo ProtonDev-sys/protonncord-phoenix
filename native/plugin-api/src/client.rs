@@ -61,6 +61,9 @@ pub const TWEAK_LONG_MESSAGES: &str = "long-messages";
 /// User Settings lists Discord's staff-only pages: Experiments, Build
 /// Overrides and Developer Options. Needs `discord: interface`.
 pub const TWEAK_EXPERIMENTS: &str = "experiments";
+/// A profile lists all of a member's roles, without the View All Roles
+/// pill. Needs `discord: interface`.
+pub const TWEAK_EXPAND_ROLES: &str = "expand-roles";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
