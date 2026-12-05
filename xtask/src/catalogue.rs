@@ -1241,7 +1241,7 @@ const CHECKS: &[Check] = &[Check {
         "show-all-message-buttons is off",
     ],
     environment: &[],
-    within: Duration::from_secs(150),
+    within: Duration::from_secs(240),
     action: Some(show_every_message_button),
 }, Check {
     // The plugin's own default is five.
@@ -1792,9 +1792,11 @@ fn press_keys_for_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// Sends a line, then hovers it with the plugin on, with it off, and with
-/// it off and Shift held: with the plugin on the bar must be the one Shift
-/// shows, and without either it must be smaller.
+/// Sends a line and hovers it with the plugin on, with it off, and with it
+/// off and Shift held: with the plugin on the bar must be the one Shift
+/// shows, and without either it must be smaller. Then switches the plugin
+/// on again and clicks Delete on the line's bar: Phoenix must still ask,
+/// and the line goes once the question's Delete is clicked.
 fn show_every_message_button(phoenix: &Phoenix, captures: &Path) -> Result {
     let sent = send_to_hover(phoenix, captures, "buttons", "hover bar check")?;
     let on = sent.hover(captures, "buttons-on")?;
@@ -1813,6 +1815,69 @@ fn show_every_message_button(phoenix: &Phoenix, captures: &Path) -> Result {
     if on_shift > on_off / 4.0 {
         return Err("the hover bar with the plugin on is not the one Shift shows; see buttons-on.bmp and buttons-shift.bmp".into());
     }
+    set_enabled(&installed_plugin(captures, "protonncord.show-all-message-buttons")?, true)?;
+    phoenix.wait_for_log("show-all-message-buttons is on, as a plugin asked", 2, Duration::from_secs(30))?;
+    delete_asks_first(&sent, captures)
+}
+
+/// Clicks the Delete button of the check's fresh line's bar, with Shift's
+/// buttons shown by the plugin: the line may go only after Phoenix asks.
+fn delete_asks_first(sent: &Hoverable, captures: &Path) -> Result {
+    // Other lines may have come in since; find the row again.
+    let lines = screen::read_text(&screen::capture(sent.window)?)?;
+    let row = lines.iter().filter(|shown| shown.text.contains(&sent.stamp)).max_by_key(|shown| shown.y);
+    let (_, y) = row.ok_or("the check's line is no longer shown")?.center();
+    let sent = &Hoverable { window: sent.window, x: sent.x, y, stamp: sent.stamp.clone() };
+    let hovered = sent.hover(captures, "delete-hovered")?;
+    // Delete is the bar's last button, its bin drawn in red.
+    let (left, top, right, _) = sent.bar(&hovered);
+    let red = |x: i32, y: i32| {
+        let [r, g, b] = hovered.pixel(x, y);
+        r >= 180 && r >= g.saturating_add(80) && r >= b.saturating_add(80)
+    };
+    let reds: Vec<(i32, i32)> =
+        (top..sent.y).flat_map(|y| (left..right).map(move |x| (x, y))).filter(|&(x, y)| red(x, y)).collect();
+    let rightmost = reds.iter().map(|&(x, _)| x).max().ok_or("the hover bar has no red Delete button; see delete-hovered.bmp")?;
+    let bin: Vec<&(i32, i32)> = reds.iter().filter(|(x, _)| *x >= rightmost - 24).collect();
+    if bin.len() < 20 {
+        return Err("the hover bar's Delete button is not found; see delete-hovered.bmp".into());
+    }
+    let x = bin.iter().map(|(x, _)| x).sum::<i32>() / bin.len() as i32;
+    let y = bin.iter().map(|(_, y)| y).sum::<i32>() / bin.len() as i32;
+    screen::click(sent.window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let asking = screen::capture(sent.window)?;
+    asking.save(&captures.join("delete-asking.bmp"));
+    let lines = screen::read_text(&asking)?;
+    let Some(title) = lines.iter().find(|shown| shown.text.contains("Delete Message")) else {
+        let shown = lines.iter().any(|shown| shown.text.contains(&sent.stamp));
+        screen::press_escape(sent.window);
+        return Err(if shown {
+            "clicking the bar's Delete opened nothing; see delete-asking.bmp".into()
+        } else {
+            "the bar's Delete deleted the line without asking; see delete-hovered.bmp and delete-asking.bmp".into()
+        });
+    };
+    // The question's own Delete, under the message it shows.
+    let button = lines.iter().filter(|shown| shown.text.trim() == "Delete" && shown.y > title.y).min_by_key(|shown| shown.y);
+    let Some(button) = button else {
+        screen::press_escape(sent.window);
+        return Err("Phoenix's question has no Delete button; see delete-asking.bmp".into());
+    };
+    // Only the check's own line is deleted: the question shows the message.
+    if !lines.iter().any(|shown| shown.text.contains(&sent.stamp) && shown.y > title.y && shown.y < button.y) {
+        screen::press_escape(sent.window);
+        return Err("Phoenix asks about another message than the check's line; see delete-asking.bmp".into());
+    }
+    let (x, y) = button.center();
+    screen::click(sent.window, x, y);
+    thread::sleep(Duration::from_secs(3));
+    let after = screen::capture(sent.window)?;
+    after.save(&captures.join("delete-deleted.bmp"));
+    if screen::read_text(&after)?.iter().any(|shown| shown.text.contains(&sent.stamp)) {
+        return Err("the line is still there after its deletion was confirmed; see delete-deleted.bmp".into());
+    }
+    println!("delete: Phoenix asked \"Delete Message\" before deleting the line, with the plugin on");
     Ok(())
 }
 
@@ -1821,6 +1886,8 @@ struct Hoverable {
     window: HWND,
     x: i32,
     y: i32,
+    /// The line's stamp.
+    stamp: String,
 }
 
 impl Hoverable {
@@ -1854,7 +1921,7 @@ fn send_to_hover(phoenix: &Phoenix, captures: &Path, name: &str, text: &str) -> 
         .max_by_key(|shown| shown.y)
         .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
     let (x, y) = sent.center();
-    Ok(Hoverable { window, x, y })
+    Ok(Hoverable { window, x, y, stamp: stamp.to_owned() })
 }
 
 /// Sends a line and hovers it with the plugin on and off: with it on, the

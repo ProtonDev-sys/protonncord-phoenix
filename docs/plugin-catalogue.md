@@ -144,7 +144,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned: Phoenix keeps the nonce of only a few messages, so the delay can rarely be worked out |
 | MessageFetchTimer | Show fetch time icon in message bar | planned: needs how long a channel's messages took to load; no interface reports it |
 | MessageClickActions | Double-click to edit or reply | planned: needs double-clicks on messages; no interface reports clicks in chat |
-| ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | done: the hover bar shows the buttons it shows with Shift; whether Delete then skips its question is not checked |
+| ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | done: the hover bar shows the buttons it shows with Shift; Delete still asks first, as without Shift |
 | QuickMention | Adds a quick mention button to the message actions bar | planned: the hover bar draws only its own button kinds (0 to 7, see phoenix-internals.md), each with Phoenix's icon, label and action; a plugin's button needs an element the host builds, which nothing does yet |
 | JumpTo | Jump to the start or the end of a conversation from its menu | done |
 | LastActive | Jump to someone's newest message in a conversation | done |

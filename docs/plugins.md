@@ -616,7 +616,7 @@ In a server's member list, each row gets a symbol after the name for each kind o
 
 ## ShowAllMessageButtons
 
-A message's hover bar shows the buttons it shows while Shift is held, without Shift: Copy Message ID (with developer mode), Copy Link, Mark Unread, Bookmark, Pin, Reply and the others the message allows, next to React, Edit, Forward and Delete. The quick reactions are left out, as with Shift. Turned off, the bar is Phoenix's own again from the next message you hover.
+A message's hover bar shows the buttons it shows while Shift is held, without Shift: Copy Message ID (with developer mode), Copy Link, Mark Unread, Bookmark, Pin, Reply and the others the message allows, next to React, Edit, Forward and Delete. The quick reactions are left out, as with Shift. Delete still asks before deleting, unless you hold Shift as you click it. Turned off, the bar is Phoenix's own again from the next message you hover.
 
 ## MoreQuickReactions
 
