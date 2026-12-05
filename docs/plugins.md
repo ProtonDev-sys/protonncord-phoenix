@@ -154,6 +154,14 @@ A message holding one of your trigger words is drawn as a spoiler, so you see it
 
 A message that is only a link to an image shows the link above the image, where Phoenix would show the image alone.
 
+## AutoCodeblockLanguage
+
+A code block sent without a language, such as ```` ```let x = 1;``` ````, is drawn highlighted as the language it looks like: Rust, Python, JavaScript, TypeScript, JSON, HTML, CSS, C, C++, C#, Java, Go, shell, SQL, Lua, YAML, PHP or Ruby. A block it is not sure of is left plain. Only how chat shows it changes; the message stays as it was sent.
+
+## ExportMessages
+
+**Export Message** on a message's menu saves it to a file where you choose: one line with when it was sent, who sent it and its text, such as `[2026-12-05 02:52:13 UTC] Ann (ann): hello`. With **As JSON** on, it saves what Phoenix knows of the message as data instead. Attachments are not listed yet, and messages Secure Messaging protects cannot be exported.
+
 ## ClientTheme
 
 One colour tints the whole client. Phoenix's sidebars, chat and panels take the colour's hue, each as much lighter or darker than it as in Phoenix's own theme, and a light colour switches Phoenix to its light theme so text stays readable. Type a hex colour under **Colour**, or use one of the ready-made ones. It goes over the active theme, so it also replaces a gradient client theme's panels.

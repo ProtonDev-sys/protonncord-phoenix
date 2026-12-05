@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.export-messages",
+  "name": "ExportMessages",
+  "version": "0.1.0",
+  "library": "protonncord_export_messages_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings", "storage"],
+  "permissions": { "messages": ["read_selected"], "discord": ["interface"], "desktop": ["save"] },
+  "description": "Save a message to a file.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ExportMessages",
+    "description": "Save a message to a file.",
+    "items": [
+      {"kind": "section", "title": "Export Message", "subtitle": "On each message's menu"},
+      {"kind": "switch", "id": "json", "title": "As JSON", "subtitle": "Saves what Phoenix knows of the message as data, not as a line of text", "checked": false}
+    ]
+  }
+}

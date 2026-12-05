@@ -459,6 +459,18 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(send_an_image_link),
+}, Check {
+    folder: "export-messages",
+    lines: &["[protonncord.export-messages] active", "exported a message"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(export_a_message),
+}, Check {
+    folder: "auto-codeblock-language",
+    lines: &["[protonncord.auto-codeblock-language] active", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_untagged_code),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -1749,6 +1761,115 @@ fn hide_and_show_media(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     println!("The image under the line: {:.1}%, hidden {:.1}%, back {:.1}%.", before * 100.0, hidden * 100.0, shown * 100.0);
     Ok(())
+}
+
+/// Exports a sent line from its menu, saves it in the captures from the
+/// Save As dialog, and checks the file holds the line.
+fn export_a_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    let line = pick_from_a_message_menu(phoenix, captures, "export", "export check **bold**", "Export Message")?;
+    let (dialog, _) = plugin_window(phoenix, captures, "Save As", "export-dialog")?;
+    let Some(name_box) = screen::file_name_box(dialog) else {
+        screen::press_button(dialog, "Cancel");
+        return Err("the Save As dialog has no file name box; see export-dialog.bmp".into());
+    };
+    let suggested = screen::text_of(name_box);
+    if !suggested.starts_with("message-") {
+        screen::press_button(dialog, "Cancel");
+        return Err(format!("the dialog suggests {suggested:?}, not the message's file"));
+    }
+    // Typed, as the user would: the dialog does not take a name only set
+    // in the box. It must read as typed before it is saved, or the file
+    // would land in a folder of the user's.
+    let path = captures.join("exported.txt");
+    let typed = path.display().to_string();
+    screen::clear_text(name_box);
+    screen::type_text(name_box, &typed);
+    thread::sleep(Duration::from_secs(1));
+    screen::capture(dialog)?.save(&captures.join("export-named.bmp"));
+    if screen::text_of(name_box) != typed {
+        screen::press_button(dialog, "Cancel");
+        return Err("the file name did not take; cancelled. See export-named.bmp".into());
+    }
+    screen::press_enter(name_box);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => break text,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
+            Err(error) => {
+                if let Some(dialog) = screen::find_titled(phoenix.pid, "Save As") {
+                    screen::press_button(dialog, "Cancel");
+                }
+                return Err(format!("nothing was saved at {}: {error}{}", path.display(), remove_stray(&suggested)));
+            }
+        }
+    };
+    if !text.starts_with('[') || !text.trim_end().ends_with(&format!(": {line}")) {
+        return Err(format!("the file holds {text:?}, not the line {line:?}"));
+    }
+    println!("Exported {:?}.", text.trim_end());
+    Ok(())
+}
+
+/// The pixels of the row `line` is on drawn in a bright colour, as
+/// highlighted code is; plain code is a light grey, though a few of its
+/// edges are tinted.
+fn coloured_text(capture: &screen::Capture, line: &screen::Line) -> usize {
+    let mut coloured = 0;
+    for y in line.y.max(0)..line.bottom.min(capture.height) {
+        for x in 0..capture.width {
+            let [r, g, b] = capture.pixel(x, y);
+            let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+            coloured += usize::from(high > 120 && high - low > 60);
+        }
+    }
+    coloured
+}
+
+/// Sends a code block without a language, on one line, and checks it is
+/// drawn highlighted.
+fn send_untagged_code(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) =
+        send_a_line(phoenix, captures, "code", "```fn main() { let mut total = 1; println!(\"{total}\"); }```")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    // The stamp is drawn after the block, on a line of its own; the block
+    // is the line above it that reads its code.
+    let (capture, lines) = if lines.iter().any(|shown| shown.text.contains(stamp)) {
+        (screen::capture(window)?, lines)
+    } else {
+        at_present(window, captures, "code-present")?
+    };
+    let code = lines
+        .iter()
+        .filter(|shown| squeezed(&shown.text).contains("fnmain"))
+        .max_by_key(|shown| shown.y)
+        .ok_or("the code block is not shown; see code-sent.bmp")?;
+    let coloured = coloured_text(&capture, code);
+    // Plain, the line has about 50; highlighted, several hundred.
+    if coloured < 200 {
+        return Err(format!("the code block is drawn plain ({coloured} coloured pixels); see code-sent.bmp"));
+    }
+    println!("The code block is highlighted ({coloured} coloured pixels).");
+    Ok(())
+}
+
+/// Removes the file the check's export saved under the dialog's own name,
+/// `suggested`, if it went to the user's Downloads, Documents or Desktop
+/// instead of the captures within the last minute. Says what it removed.
+fn remove_stray(suggested: &str) -> String {
+    let Some(home) = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from) else { return String::new() };
+    let mut removed = String::new();
+    for folder in ["Downloads", "Documents", "Desktop"] {
+        let stray = home.join(folder).join(format!("{suggested}.txt"));
+        let recent = std::fs::metadata(&stray)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age < Duration::from_secs(60)));
+        if recent && std::fs::remove_file(&stray).is_ok() {
+            removed = format!("; removed the copy it saved in {folder}");
+        }
+    }
+    removed
 }
 
 /// Sends a message that is only a link to an image and checks the link is

@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.auto-codeblock-language",
+  "name": "AutoCodeblockLanguage",
+  "version": "0.1.0",
+  "library": "protonncord_auto_codeblock_language_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Highlights code blocks sent without a language.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "AutoCodeblockLanguage",
+    "description": "Highlights code blocks sent without a language.",
+    "items": [
+      {"kind": "text", "title": "Code blocks", "subtitle": "Without a language, drawn highlighted as the one they look like"}
+    ]
+  }
+}
