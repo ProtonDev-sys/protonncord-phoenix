@@ -75,8 +75,14 @@ struct SplitLargeMessages {
 /// Posts `parts` in `channel` one after another, `gap` apart; if one cannot
 /// be sent, offers the rest to copy.
 fn post_rest(host: Host, channel: u64, parts: Vec<String>, gap: Duration) {
-    let Ok(actions) = host.actions() else { return };
     let total = parts.len() + 1;
+    let actions = match host.actions() {
+        Ok(actions) => actions,
+        Err(status) => {
+            host.log(LogLevel::WARN, &format!("cannot send the rest of a long message: status {status}"));
+            return;
+        }
+    };
     for (index, part) in parts.iter().enumerate() {
         std::thread::sleep(gap);
         match actions.post(channel, part, 0, 0) {
@@ -129,9 +135,13 @@ impl Plugin for SplitLargeMessages {
                 parts.pop()
             })?;
             let (channel, gap) = (outgoing.channel, wait(&options.text("wait")));
-            if host.tasks().and_then(|tasks| tasks.spawn(move || post_rest(host, channel, rest, gap))).is_err() {
-                host.log(LogLevel::WARN, "cannot send the rest of a long message");
-                return None;
+            // Detached: dropping the handle would cancel the task.
+            match host.tasks().and_then(|tasks| tasks.spawn(move || post_rest(host, channel, rest, gap))) {
+                Ok(task) => task.detach(),
+                Err(_) => {
+                    host.log(LogLevel::WARN, "cannot send the rest of a long message");
+                    return None;
+                }
             }
             Some(body)
         })?;

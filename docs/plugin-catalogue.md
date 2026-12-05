@@ -49,10 +49,10 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | PolishWording | Tidies capitals, apostrophes and punctuation in what you send | done |
 | SedEnhanced | `s/a/b` edits your last message | planned: Phoenix does plain `s/old/new` on your last message itself (`search_replace`), so the text never reaches the send hooks; regular expressions need that function's input and output mapped |
 | GoogleThat | Send a search link for what you typed | done |
-| SplitLargeMessages | Minimum delay between each chunk in seconds | planned |
+| SplitLargeMessages | Minimum delay between each chunk in seconds | done |
 | AutoZipper | Comma-separated list of file extensions to auto-zip (e.g., .psd,.blend,.exe,.dmg) | planned: plugins are not given the files being attached, and a check needs a file attached through the system file dialog, which tests do not do yet |
 | FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned: plugins are not given the files being attached, and a check needs a file attached through the system file dialog, which tests do not do yet |
-| NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | planned |
+| NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | done |
 | ScheduledMessages | Send a message later, after a while or at a time | done |
 | MessageTags | Saved snippets | done |
 | CustomCommands | Your own slash commands that send saved text | done |
@@ -64,8 +64,8 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | UniversalMention | Mention users from any server | planned: needs Phoenix's mention suggestions to offer people from other servers, which plugins cannot add to |
 | FullUserInChatbox | Makes the user mention in the chatbox have more functionalities, like left/right clicking | planned: needs the mentions Phoenix draws in the message box, which plugins cannot reach |
 | FakeNitro | Emojis and stickers as links, and stream quality | planned: sending a server emoji or sticker you cannot use as its link needs Phoenix's picker to offer them and to say which the account may use. Stream quality and the rest, which pretend the account has Nitro, are left out |
-| InvisibleChat | Hidden messages inside text | planned |
-| MessageCompression | Compress long messages so they fit, and expand them when shown | planned |
+| InvisibleChat | Hidden messages inside text | done |
+| MessageCompression | Compress long messages so they fit, and expand them when shown | done |
 | ForwardAnywhere | What should forwarded from be prefaced with | planned: needs Phoenix's forward window, which plugins cannot change |
 | SelfForward | Adds the current channel to the forward list popup | planned: needs Phoenix's forward window, which plugins cannot change |
 | BetterForwards | Retry failed forwards | planned: needs Phoenix's forward window, which plugins cannot change |

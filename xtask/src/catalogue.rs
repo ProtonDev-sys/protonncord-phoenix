@@ -1294,9 +1294,12 @@ fn send_just_over_the_limit(phoenix: &Phoenix, captures: &Path) -> Result {
     thread::sleep(Duration::from_secs(2));
     screen::capture(window)?.save(&captures.join("split-typed.bmp"));
     screen::press_enter(window);
-    thread::sleep(Duration::from_secs(15));
+    // The second part goes a second after the first; then it has to arrive.
+    let sent = phoenix.wait_for_log("long message in", 1, Duration::from_secs(60));
+    thread::sleep(Duration::from_secs(8));
     let capture = screen::capture(window)?;
     capture.save(&captures.join("split-sent.bmp"));
+    sent?;
     let lines = screen::read_text(&capture)?;
     if lines.iter().any(|line| line.text.contains("could not be delivered")) {
         return Err("Phoenix says a part could not be delivered".into());
