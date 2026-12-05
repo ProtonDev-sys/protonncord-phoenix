@@ -48,6 +48,7 @@ The builder is `fn(out, client: &&Client, request: &Request, flag: u8)`. Logged 
 
 - RVA `0x7528690` is called as `fn(out, &CreateMessage) -> Result<Body, _>`: `out` receives 9 qwords, and `out[0] == -1` means error. It is the request-body construction for `CreateMessage` (it references the struct's field names), not a serde `Serializer` callback.
 - Its callers: RVA `0x6c9c240` (the send operation; it stores the 9-qword result at `+0x1120` of its state, after copying the 0x2A0-byte `CreateMessage` to `+0xE80` and 0x158 bytes from `+0xD00`), and RVA `0x6fa8ef0` (copies 0x2A0 bytes of `CreateMessage` and keeps the body result beside it before building the request).
+- A reply's body has `message_reference` and an `allowed_mentions` object. Phoenix already sets `replied_user: false` when the reply is to one of the account's own messages; seen in NoReplyMention's check.
 
 ## Send gates (implemented: native/host/src/send.rs)
 
