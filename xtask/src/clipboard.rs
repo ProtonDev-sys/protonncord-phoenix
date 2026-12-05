@@ -114,6 +114,18 @@ impl Drop for Saved {
     }
 }
 
+/// Empties the clipboard, so a copy of what it held before shows as new.
+/// Take a [`Saved`] copy first.
+pub fn empty() {
+    if open() {
+        // SAFETY: the clipboard is open, and closed again at once.
+        unsafe {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
 /// The text on the clipboard, if it holds text.
 pub fn text() -> Option<String> {
     if !open() {

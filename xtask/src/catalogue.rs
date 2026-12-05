@@ -2682,6 +2682,10 @@ fn open_a_hidden_theme(phoenix: &Phoenix, captures: &Path) -> Result {
         .filter(|line| line.text == "Copy" && (line.center().1 - title.center().1).abs() < 30)
         .max_by_key(|line| line.x)
         .ok_or("the Copy 3y3 row has no Copy button; see fake-profile-themes-page.bmp")?;
+    // The user's clipboard is put back after; emptied, a copy of the same
+    // text as before still shows.
+    let _saved = crate::clipboard::Saved::take();
+    crate::clipboard::empty();
     let before = crate::clipboard::text();
     let (x, y) = copy.center();
     screen::click(window, x, y);
