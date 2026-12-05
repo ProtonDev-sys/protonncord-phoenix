@@ -1098,6 +1098,36 @@ unsafe extern "C" fn events_notify(_: *mut c_void, title: PcStr, body: PcStr, so
     })
 }
 
+unsafe extern "C" fn events_lookup(_: *mut c_void, kind: u32, id: PcId, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::EVENTS_LOOKUP, |request| {
+                request.u32(kind).u64(id);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn events_list(_: *mut c_void, kind: u32, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::EVENTS_LIST, |request| {
+                request.u32(kind);
+            }),
+            sink,
+        )
+    }
+}
+
 unsafe extern "C" fn blocked_messages_configure(_: *mut c_void, flags: u32, users: *const PcId, count: usize) -> Status {
     if (users.is_null() && count != 0) || count > u16::MAX as usize {
         return INVALID_ARGUMENT;
@@ -1814,6 +1844,8 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         subscribe: events_subscribe,
         notify: events_notify,
+        lookup: events_lookup,
+        list: events_list,
     },
     commands: CommandsApiV1 {
         struct_size: size_of::<CommandsApiV1>() as u32,

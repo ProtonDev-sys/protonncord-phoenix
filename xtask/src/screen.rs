@@ -59,6 +59,7 @@ use windows::{
                 WM_RBUTTONUP,
                 WM_COMMAND,
                 EnumChildWindows,
+                FindWindowExW,
                 GetDlgCtrlID,
                 WM_MOUSEMOVE,
                 WM_MOUSEWHEEL,
@@ -66,7 +67,7 @@ use windows::{
             },
         },
     },
-    core::BOOL,
+    core::{BOOL, w},
 };
 
 /// PW_RENDERFULLCONTENT: captures composited content while occluded.
@@ -483,6 +484,15 @@ pub fn press_button(dialog: HWND, label: &str) -> bool {
         let id = GetDlgCtrlID(button) as usize & 0xffff;
         let _ = PostMessageW(Some(dialog), WM_COMMAND, WPARAM(id), LPARAM(button.0 as isize));
     }
+    true
+}
+
+/// Posts `text` as WM_CHAR messages to the text box of a dialog a plugin
+/// asked with; the real keyboard is never used. False if it has none.
+pub fn type_in_dialog(dialog: HWND, text: &str) -> bool {
+    // SAFETY: a read-only query for a child of a live window.
+    let Ok(entry) = (unsafe { FindWindowExW(Some(dialog), None, w!("Edit"), None) }) else { return false };
+    type_text(entry, text);
     true
 }
 

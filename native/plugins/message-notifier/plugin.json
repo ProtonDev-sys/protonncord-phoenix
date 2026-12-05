@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.message-notifier",
+  "name": "MessageNotifier",
+  "version": "0.1.0",
+  "library": "protonncord_message_notifier_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read"], "account": ["conversations"], "discord": ["notifications"], "desktop": ["dialogs"] },
+  "description": "Notifies you when the users you list send a message.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "MessageNotifier",
+    "description": "Notifies you when the users you list send a message.",
+    "items": [
+      {"kind": "section", "title": "Notify for"},
+      {"kind": "button", "id": "users.change", "title": "Users", "subtitle": "User IDs, separated by commas · Not set", "label": "Change"}
+    ]
+  }
+}

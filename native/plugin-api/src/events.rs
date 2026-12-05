@@ -26,7 +26,7 @@ pub const EVENT_RELATIONSHIP_ADD: u32 = 6;
 /// name Phoenix knew them by.
 pub const EVENT_RELATIONSHIP_REMOVE: u32 = 7;
 /// The account left or was removed from `guild`, or it became unavailable
-/// (`"unavailable": true` in the JSON).
+/// (`"unavailable": true` in the JSON); `text` is its name, when known.
 pub const EVENT_GUILD_REMOVE: u32 = 8;
 /// `user` was added to the group DM `channel`; `text` is their name.
 pub const EVENT_CHANNEL_RECIPIENT_ADD: u32 = 9;
@@ -37,14 +37,25 @@ pub const EVENT_CHANNEL_RECIPIENT_REMOVE: u32 = 10;
 /// group DM; `text` is its name.
 pub const EVENT_CHANNEL_DELETE: u32 = 11;
 /// `user` joined, left or moved voice: `channel` is the voice channel now,
-/// 0 once they left it; `text` is their name, when Phoenix knows it.
+/// 0 once they left it; `text` is their name, when the host knows it.
+/// `previous` is the channel they were in, as an ID (`0` for none), when
+/// the host saw it since `EVENT_READY`.
 pub const EVENT_VOICE_STATE: u32 = 12;
 /// A call started in the DM or group DM `channel`.
 pub const EVENT_CALL_CREATE: u32 = 13;
 /// The account read `channel` up to `message`, here or on another device.
 pub const EVENT_READ_STATE: u32 = 14;
+/// The account is connected and the host knows its friends, conversations
+/// and servers: [`Events::list`] has them. A subscription made later gets
+/// one at once. `json` is empty.
+pub const EVENT_READY: u32 = 15;
 /// The newest kind there is.
-pub const EVENT_LAST: u32 = EVENT_READ_STATE;
+pub const EVENT_LAST: u32 = EVENT_READY;
+
+/// What [`Events::lookup`] and [`Events::list`] describe.
+pub const NAMED_USER: u32 = 1;
+pub const NAMED_CHANNEL: u32 = 2;
+pub const NAMED_GUILD: u32 = 3;
 
 /// Every kind at once.
 pub const EVENTS_ALL: u64 = (1 << EVENT_LAST) - 1;
@@ -90,6 +101,8 @@ pub struct EventV1 {
 pub type EventFn = unsafe extern "C" fn(*mut c_void, *const EventV1) -> Status;
 pub type EventsSubscribeFn = unsafe extern "C" fn(*mut c_void, u64, Option<EventFn>, *mut c_void) -> Status;
 pub type EventsNotifyFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr, PcStr, u32) -> Status;
+pub type EventsLookupFn = unsafe extern "C" fn(*mut c_void, u32, PcId, *const TextSinkV1) -> Status;
+pub type EventsListFn = unsafe extern "C" fn(*mut c_void, u32, *const TextSinkV1) -> Status;
 
 #[repr(C)]
 pub struct EventsApiV1 {
@@ -102,7 +115,18 @@ pub struct EventsApiV1 {
     /// Shows a notification with a title and a body and, with `volume`
     /// above 0, plays one of Windows' sounds by its file name.
     pub notify: EventsNotifyFn,
+    /// Appended in 1.9 after the first two: hosts whose table is
+    /// [`EVENTS_V1_FIRST_SIZE`] bytes do not have them.
+    /// Writes what the host knows of one user, conversation or server
+    /// (`NAMED_*`) as JSON.
+    pub lookup: EventsLookupFn,
+    /// Writes the account's relationships, private conversations or servers
+    /// (`NAMED_*`) as a JSON array.
+    pub list: EventsListFn,
 }
+
+/// The table's size before `lookup` and `list` were appended.
+pub const EVENTS_V1_FIRST_SIZE: usize = 32;
 
 /// One event, as a handler sees it.
 pub struct Event<'a> {
@@ -134,7 +158,7 @@ impl Host {
         let table = self.lookup::<EventsApiV1>(EVENTS_INTERFACE_NAME, EVENTS_INTERFACE_VERSION)?;
         // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
         let valid = unsafe {
-            (*table).struct_size as usize >= size_of::<EventsApiV1>()
+            (*table).struct_size as usize >= EVENTS_V1_FIRST_SIZE
                 && (*table).version >= EVENTS_INTERFACE_VERSION
                 && (&raw const (*table).subscribe).cast::<Option<EventsSubscribeFn>>().read().is_some()
                 && (&raw const (*table).notify).cast::<Option<EventsNotifyFn>>().read().is_some()
@@ -178,6 +202,47 @@ impl Events {
             )
         })
     }
+
+    /// What the host knows of one user, conversation or server (`NAMED_*`),
+    /// as JSON:
+    /// - a user: `{"id", "name", "username", "bot", "relationship", "nickname"}`;
+    /// - a conversation: `{"id", "name", "type", "guild", "recipients"}`;
+    /// - a server: `{"id", "name"}`.
+    ///
+    /// `NOT_FOUND` when the host has not seen it. Needs
+    /// `account: conversations`.
+    pub fn lookup(self, kind: u32, id: u64) -> Result<String, Status> {
+        self.reaches(std::mem::offset_of!(EventsApiV1, lookup))?;
+        let mut text = String::new();
+        let sink = text_sink(&mut text);
+        let table = unsafe { &*self.table };
+        // SAFETY: the host's table has `lookup`; the sink lives for this call.
+        status_result(unsafe { (table.lookup)(table.context, kind, id, &raw const sink) })?;
+        Ok(text)
+    }
+
+    /// The account's relationships (`NAMED_USER`), private conversations
+    /// (`NAMED_CHANNEL`) or servers (`NAMED_GUILD`), as a JSON array of what
+    /// [`lookup`](Self::lookup) writes. Complete once `EVENT_READY` came.
+    /// Needs `account: conversations`.
+    pub fn list(self, kind: u32) -> Result<String, Status> {
+        self.reaches(std::mem::offset_of!(EventsApiV1, list))?;
+        let mut text = String::new();
+        let sink = text_sink(&mut text);
+        let table = unsafe { &*self.table };
+        // SAFETY: the host's table has `list`; the sink lives for this call.
+        status_result(unsafe { (table.list)(table.context, kind, &raw const sink) })?;
+        Ok(text)
+    }
+
+    /// Whether the host's table has the appended field at `offset`.
+    fn reaches(self, offset: usize) -> Result<(), Status> {
+        let table = unsafe { &*self.table };
+        if (table.struct_size as usize) < offset + size_of::<usize>() {
+            return Err(UNSUPPORTED);
+        }
+        Ok(())
+    }
 }
 
 unsafe extern "C" fn event_trampoline(user: *mut c_void, event: *const EventV1) -> Status {
@@ -216,7 +281,8 @@ mod tests {
     #[test]
     fn event_layout_matches_the_header() {
         assert_eq!(size_of::<EventV1>(), 104);
-        assert_eq!(size_of::<EventsApiV1>(), 32);
+        assert_eq!(size_of::<EventsApiV1>(), 48);
+        assert_eq!(std::mem::offset_of!(EventsApiV1, lookup), EVENTS_V1_FIRST_SIZE);
         assert_eq!(event_bit(EVENT_MESSAGE_CREATE), 1);
         assert_eq!(EVENTS_ALL.count_ones(), EVENT_LAST);
     }

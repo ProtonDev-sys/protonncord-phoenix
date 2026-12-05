@@ -200,22 +200,22 @@ Needs: `events`, which has notifications
 | Plugin | What it does | Status |
 |---|---|---|
 | KeywordNotify | A notification and an inbox for messages that match your keywords | done |
-| MessageNotifier | Comma separated list of user ids to get message toasts for | planned |
-| PingNotifications | Notify when friends send messages in servers | planned |
-| RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | planned |
+| MessageNotifier | Comma separated list of user ids to get message toasts for | done |
+| PingNotifications | Notify when friends send messages in servers | done |
+| RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | done |
 | BetterSessions | New sign-in alerts | planned |
 | BypassStatus | Pings through Do Not Disturb | planned |
-| OnePingPerDM | Select the type of DM for the plugin to affect | planned |
-| SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | planned |
-| NotificationTitle | Makes desktop notifications more informative | planned |
+| OnePingPerDM | Select the type of DM for the plugin to affect | planned: it changes when Phoenix itself pings, which plugins cannot reach yet; `protoncord.events` only tells them what arrived |
+| SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | planned: needs a way to stop Phoenix's own ping sounds and unread badges for a user, which plugins cannot reach yet |
+| NotificationTitle | Makes desktop notifications more informative | planned: it rewrites Phoenix's own desktop notifications, which plugins cannot reach yet; a plugin can only show notifications of its own |
 | NotificationVolume | Notification volume | planned |
 | ToastNotifications | Show notifications as toasts inside the client | planned |
 | ReadAllNotificationsButton | Read all server notifications with a single button click! | planned |
-| Ghosted | Count the DMs you have left unanswered | planned |
-| VoiceJoinMessages | Notify when friends join or leave voice | planned |
+| Ghosted | Count the DMs you have left unanswered | done |
+| VoiceJoinMessages | Notify when friends join or leave voice | done |
 | IgnoreCalls | User IDs for direct messages, or DM/group channel IDs, whose calls should be permanently ignored (comma-separated) | planned |
 | MessagePeek | Hide message previews and timestamps for muted DMs and group chats | planned |
-| IRememberYou | Keeps a local record of everyone you've talked to | planned |
+| IRememberYou | Keeps a local record of everyone you've talked to | done |
 
 ## Servers, channels and navigation
 

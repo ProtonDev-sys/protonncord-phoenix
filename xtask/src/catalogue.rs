@@ -262,6 +262,56 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_keyword),
 }, Check {
+    // Nothing can be removed from the account in a check: this proves the
+    // host read `READY` and the plugin listed what it watches.
+    folder: "relationship-notifier",
+    lines: &[
+        "[protonncord.relationship-notifier] active",
+        "[events] ready:",
+        "[protonncord.relationship-notifier] knows",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(show_what_is_watched),
+}, Check {
+    // Only the account's own messages can be sent in a check, so the
+    // check lists the account itself and sends a line.
+    folder: "message-notifier",
+    lines: &["[protonncord.message-notifier] active", "MessageNotifier showed a notification"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(notify_for_yourself),
+}, Check {
+    // A ping can only come from another account: this proves a sent line
+    // reaches the rules, and that the account's own is left out.
+    folder: "ping-notifications",
+    lines: &["[protonncord.ping-notifications] active", "your own message is never notified"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_an_own_ping),
+}, Check {
+    // Nobody can be made to join voice in a check: this proves the voice
+    // changes Discord sends of others reach the plugin.
+    folder: "voice-join-messages",
+    lines: &["[protonncord.voice-join-messages] active", "voice changes are arriving"],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(show_the_voice_page),
+}, Check {
+    folder: "i-remember-you",
+    lines: &["[protonncord.i-remember-you] active", "[events] ready:", "[protonncord.i-remember-you] remembers"],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(show_who_is_remembered),
+}, Check {
+    // Only the account's own messages can be sent in a check: a sent line
+    // answers the @Protonn DM.
+    folder: "ghosted",
+    lines: &["[protonncord.ghosted] active", "[protonncord.ghosted] you "],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(answer_a_dm),
+}, Check {
     folder: "more-commands",
     lines: &[
         "[protonncord.more-commands] active",
@@ -1212,6 +1262,121 @@ fn send_a_keyword(phoenix: &Phoenix, captures: &Path) -> Result {
     if !lines.iter().any(|shown| shown.text.contains("1 active")) || !lines.iter().any(|shown| shown.text.contains("No matches yet")) {
         return Err("the page does not show one keyword and an empty inbox; see keyword-page.bmp".into());
     }
+    Ok(())
+}
+
+/// Opens RelationshipNotifier's page and checks it counts what it watches.
+fn show_what_is_watched(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("[protonncord.relationship-notifier] knows", 1, Duration::from_secs(150))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "RelationshipNotifier", |text| text == "Recent", "relationship-page")?;
+    let counts = lines.iter().any(|shown| shown.text.contains("friends") && shown.text.contains("servers") && shown.text.contains("group DMs"));
+    if !counts {
+        return Err("the page does not count the friends, servers and group DMs watched; see relationship-page.bmp".into());
+    }
+    Ok(())
+}
+
+/// The account's ID, as the host logs it once Discord's session is known.
+fn account_id(phoenix: &Phoenix) -> Result<String> {
+    const READY: &str = "Discord session ready for account ";
+    phoenix.wait_for_log(READY, 1, Duration::from_secs(120))?;
+    let log = phoenix.log();
+    let id: String = log
+        .split(READY)
+        .nth(1)
+        .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect())
+        .unwrap_or_default();
+    if id.is_empty() { Err("the log names no account".into()) } else { Ok(id) }
+}
+
+/// Sets a text option from the plugin's page: presses the Change button
+/// beside `row`, types `text` in the window the plugin asks with, and
+/// saves it.
+fn set_text_option(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, text: &str, name: &str) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, plugin, |shown| shown == row, &format!("{name}-page"))?;
+    let title = lines.iter().find(|line| line.text == row).ok_or_else(|| format!("the page has no \"{row}\" row"))?;
+    let change = lines
+        .iter()
+        .filter(|line| line.text == "Change" && (line.center().1 - title.center().1).abs() < 30)
+        .max_by_key(|line| line.x)
+        .ok_or_else(|| format!("the \"{row}\" row has no Change button; see {name}-page.bmp"))?;
+    let (x, y) = change.center();
+    screen::click(window, x, y);
+    let (dialog, _) = plugin_window(phoenix, captures, row, &format!("{name}-ask"))?;
+    if !screen::type_in_dialog(dialog, text) {
+        return Err(format!("the \"{row}\" window has no text box"));
+    }
+    thread::sleep(Duration::from_secs(1));
+    screen::capture(dialog)?.save(&captures.join(format!("{name}-typed.bmp")));
+    press(phoenix, dialog, row, "Save")?;
+    // The page shows the saved value under the row, in place of "Not set".
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("{name}-saved.bmp")));
+        let shown = screen::read_text(&capture)?;
+        let under: Vec<&screen::Line> = shown.iter().filter(|line| line.y > title.y && line.y < title.bottom + 40).collect();
+        if !under.is_empty() && under.iter().all(|line| !line.text.contains("Not set")) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the page does not show the saved value; see {name}-saved.bmp"));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    // Back to the conversations.
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
+/// Lists the account itself in MessageNotifier and sends a line.
+fn notify_for_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
+    let account = account_id(phoenix)?;
+    set_text_option(phoenix, captures, "MessageNotifier", "Users", &account, "notifier")?;
+    let (line, lines) = send_a_line(phoenix, captures, "notifier", "Message notifier check")?;
+    stamped_line(&lines, &line)?;
+    Ok(())
+}
+
+/// Sends a line in the @Protonn DM, which PingNotifications' DM rule
+/// matches and leaves out as the account's own.
+fn send_an_own_ping(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "ping", "Ping notifications check")?;
+    stamped_line(&lines, &line)?;
+    Ok(())
+}
+
+/// Opens VoiceJoinMessages' page once voice changes arrive.
+fn show_the_voice_page(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("voice changes are arriving", 1, Duration::from_secs(240))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "VoiceJoinMessages", |text| text == "Recent", "voice-page")?;
+    Ok(())
+}
+
+/// Opens IRememberYou's page once Discord is ready and checks it counts
+/// the people it keeps.
+fn show_who_is_remembered(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("[protonncord.i-remember-you] remembers", 1, Duration::from_secs(150))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "IRememberYou", |text| text.ends_with(" people"), "remember-page")?;
+    if !lines.iter().any(|line| line.text == "Remembered") {
+        return Err("the page has no Remembered section; see remember-page.bmp".into());
+    }
+    Ok(())
+}
+
+/// Sends a line in the @Protonn DM, which answers it, and checks Ghosted's
+/// page.
+fn answer_a_dm(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "ghosted", "Ghosted check")?;
+    stamped_line(&lines, &line)?;
+    phoenix.wait_for_log("[protonncord.ghosted] you ", 1, Duration::from_secs(30))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "Ghosted", |text| text.contains("waiting for you"), "ghosted-page")?;
     Ok(())
 }
 

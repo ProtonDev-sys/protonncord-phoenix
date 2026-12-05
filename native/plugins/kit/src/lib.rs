@@ -127,6 +127,61 @@ pub fn snowflake(value: &Value) -> u64 {
     value.as_str().and_then(|id| id.parse().ok()).unwrap_or(0)
 }
 
+/// One user, conversation or server as the events interface's `lookup`
+/// and `list` describe it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Named {
+    pub id: u64,
+    pub name: String,
+    /// A user's username, or empty.
+    pub username: String,
+    /// A user's relationship type (1 friend, 2 blocked, 3 incoming request,
+    /// 4 outgoing), or a conversation's channel type (1 DM, 3 group DM).
+    pub kind: i64,
+    pub bot: bool,
+    /// A conversation's server, or 0.
+    pub guild: u64,
+    /// A conversation's members.
+    pub recipients: Vec<u64>,
+    /// Who is in a voice channel.
+    pub voice: Vec<u64>,
+}
+
+impl Named {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let id = snowflake(&value["id"]);
+        let ids = |field: &str| value[field].as_array().map_or_else(Vec::new, |ids| ids.iter().map(snowflake).collect());
+        (id != 0).then(|| Self {
+            id,
+            name: value["name"].as_str().unwrap_or_default().to_owned(),
+            username: value["username"].as_str().unwrap_or_default().to_owned(),
+            kind: value["relationship"].as_i64().or_else(|| value["type"].as_i64()).unwrap_or(0),
+            bot: value["bot"].as_bool() == Some(true),
+            guild: snowflake(&value["guild"]),
+            recipients: ids("recipients"),
+            voice: ids("voice"),
+        })
+    }
+
+    /// What `lookup` wrote.
+    pub fn parse(json: &str) -> Option<Self> {
+        Self::from_value(&serde_json::from_str(json).ok()?)
+    }
+
+    /// What `list` wrote.
+    pub fn parse_list(json: &str) -> Vec<Self> {
+        serde_json::from_str::<Value>(json)
+            .ok()
+            .and_then(|value| value.as_array().map(|items| items.iter().filter_map(Self::from_value).collect()))
+            .unwrap_or_default()
+    }
+
+    /// Its name, or else its ID as a placeholder.
+    pub fn shown(&self, what: &str) -> String {
+        if self.name.is_empty() { format!("{what} {}", self.id) } else { self.name.clone() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +213,17 @@ mod tests {
         assert_eq!(snowflake_millis(175_928_847_299_117_063), 1_462_015_105_796);
         assert!(clicked_message("{}").is_none());
         assert!(clicked_message("not json").is_none());
+    }
+
+    #[test]
+    fn what_the_events_interface_names_is_read() {
+        let friend = Named::parse(r#"{"id":"40","name":"Bob","username":"bob1","relationship":1,"bot":false}"#).unwrap();
+        assert_eq!((friend.id, friend.name.as_str(), friend.kind), (40, "Bob", 1));
+        assert_eq!(friend.username, "bob1");
+        let list = Named::parse_list(r#"[{"id":"20","name":"","type":3,"recipients":["40","41"],"voice":[]},{"id":"0"}]"#);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].kind, list[0].recipients.as_slice(), list[0].shown("Group").as_str()), (3, &[40, 41][..], "Group 20"));
+        assert!(Named::parse("not json").is_none());
     }
 
     #[test]

@@ -21,8 +21,9 @@ use protoncord_hook::Image;
 use protoncord_phoenix_api::{
     EVENT_CALL_CREATE, EVENT_CHANNEL_DELETE, EVENT_CHANNEL_RECIPIENT_ADD, EVENT_CHANNEL_RECIPIENT_REMOVE,
     EVENT_GUILD_REMOVE, EVENT_LAST, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_DELETE, EVENT_MESSAGE_UPDATE,
-    EVENT_PRESENCE_UPDATE, EVENT_PREVIOUS_KNOWN, EVENT_READ_STATE, EVENT_RELATIONSHIP_ADD,
-    EVENT_RELATIONSHIP_REMOVE, EVENT_TYPING_START, EVENT_VOICE_STATE, EventV1, PcStr, event_bit,
+    EVENT_PRESENCE_UPDATE, EVENT_PREVIOUS_KNOWN, EVENT_READ_STATE, EVENT_READY, EVENT_RELATIONSHIP_ADD,
+    EVENT_RELATIONSHIP_REMOVE, EVENT_TYPING_START, EVENT_VOICE_STATE, EventV1, NAMED_CHANNEL, NAMED_GUILD,
+    NAMED_USER, PcStr, event_bit,
 };
 use serde_json::Value;
 use std::{
@@ -30,16 +31,22 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
 };
 
+/// Dispatches the host only learns names from, past every kind plugins get.
+const LEARN_GUILD: u32 = 0x100;
+const LEARN_CHANNEL: u32 = 0x101;
+const LEARN_MEMBERS: u32 = 0x102;
+
 /// The gateway events plugins can subscribe to, by Discord's names, and
-/// the kind each is delivered as. Some share a handler in Phoenix
-/// (`MESSAGE_DELETE` and `MESSAGE_DELETE_BULK`).
-const EVENTS: [(&str, u32); 15] = [
+/// the kind each is delivered as, then those the host learns names from.
+/// Some share a handler in Phoenix (`MESSAGE_DELETE` and
+/// `MESSAGE_DELETE_BULK`, `CHANNEL_CREATE` and `CHANNEL_UPDATE`).
+const EVENTS: [(&str, u32); 20] = [
     ("MESSAGE_CREATE", EVENT_MESSAGE_CREATE),
     ("MESSAGE_UPDATE", EVENT_MESSAGE_UPDATE),
     ("MESSAGE_DELETE", EVENT_MESSAGE_DELETE),
@@ -55,9 +62,14 @@ const EVENTS: [(&str, u32); 15] = [
     ("VOICE_STATE_UPDATE", EVENT_VOICE_STATE),
     ("CALL_CREATE", EVENT_CALL_CREATE),
     ("MESSAGE_ACK", EVENT_READ_STATE),
+    ("GUILD_CREATE", LEARN_GUILD),
+    ("GUILD_UPDATE", LEARN_GUILD),
+    ("CHANNEL_CREATE", LEARN_CHANNEL),
+    ("CHANNEL_UPDATE", LEARN_CHANNEL),
+    ("GUILD_MEMBERS_CHUNK", LEARN_MEMBERS),
 ];
 
-const SITES: [&str; 15] = [
+const SITES: [&str; 20] = [
     "event_message_create",
     "event_message_update",
     "event_message_delete",
@@ -73,6 +85,11 @@ const SITES: [&str; 15] = [
     "event_voice_state_update",
     "event_call_create",
     "event_message_ack",
+    "event_guild_create",
+    "event_guild_update",
+    "event_channel_create",
+    "event_channel_update",
+    "event_guild_members_chunk",
 ];
 
 pub(crate) const TWEAK: Tweak = Tweak { title: "Gateway events", sites: &SITES, find, check, install };
@@ -110,18 +127,24 @@ struct Dispatch {
 
 /// The handler each event name has in Phoenix's registry.
 fn find(image: &Image) -> Vec<Site> {
+    let names: Vec<&str> = EVENTS.iter().map(|(name, _)| *name).collect();
+    locate(image, &names)
+}
+
+/// The handler each of `names` has in Phoenix's registry.
+fn locate(image: &Image, names: &[&str]) -> Vec<Site> {
     // Every place each name's text starts. Names run into each other, so a
     // name is also found inside longer ones; the entry's length tells.
-    let needles: Vec<&[u8]> = EVENTS.iter().map(|(name, _)| name.as_bytes()).collect();
+    let needles: Vec<&[u8]> = names.iter().map(|name| name.as_bytes()).collect();
     let texts = image.find_data_all(&needles);
     let pointers: Vec<[u8; 8]> = texts.iter().flatten().map(|hit| hit.to_le_bytes()).collect();
     let flat: Vec<&[u8]> = pointers.iter().map(|bytes| &bytes[..]).collect();
     let mut entries = image.find_data_all(&flat).into_iter();
     // Each name's handlers, with where their entries are.
-    let candidates: Vec<BTreeMap<usize, Vec<usize>>> = EVENTS
+    let candidates: Vec<BTreeMap<usize, Vec<usize>>> = names
         .iter()
         .zip(&texts)
-        .map(|((name, _), hits)| {
+        .map(|(name, hits)| {
             let mut handlers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             for entry in hits
                 .iter()
@@ -157,10 +180,10 @@ fn find(image: &Image) -> Vec<Site> {
         .copied()
         .collect();
     let distance = |entry: usize| registry.iter().map(|&other| other.abs_diff(entry)).min().unwrap_or(usize::MAX);
-    EVENTS
+    names
         .iter()
         .zip(&candidates)
-        .map(|((name, _), handlers)| match most(handlers)[..] {
+        .map(|(name, handlers)| match most(handlers)[..] {
             [handler] => Ok(handler),
             [] => Err(format!("no handler is registered for {name}")),
             ref tied => {
@@ -193,7 +216,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     Ok(())
 }
 
-const STUBS: usize = 16;
+const STUBS: usize = 24;
 static ORIGINALS: [AtomicUsize; STUBS] = [const { AtomicUsize::new(0) }; STUBS];
 
 macro_rules! stub {
@@ -239,10 +262,18 @@ stub!(stub_12, 12);
 stub!(stub_13, 13);
 stub!(stub_14, 14);
 stub!(stub_15, 15);
+stub!(stub_16, 16);
+stub!(stub_17, 17);
+stub!(stub_18, 18);
+stub!(stub_19, 19);
+stub!(stub_20, 20);
+stub!(stub_21, 21);
+stub!(stub_22, 22);
+stub!(stub_23, 23);
 
 const STUB_ENTRIES: [unsafe extern "C" fn(); STUBS] = [
     stub_0, stub_1, stub_2, stub_3, stub_4, stub_5, stub_6, stub_7, stub_8, stub_9, stub_10, stub_11, stub_12,
-    stub_13, stub_14, stub_15,
+    stub_13, stub_14, stub_15, stub_16, stub_17, stub_18, stub_19, stub_20, stub_21, stub_22, stub_23,
 ];
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
@@ -268,6 +299,65 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
 
 /// Every kind some subscription wants, as `event_bit`s.
 static WANTED: AtomicU64 = AtomicU64::new(0);
+/// Whether a plugin has asked for this interface, so names are learned.
+static LEARNING: AtomicBool = AtomicBool::new(false);
+
+/// Learns names from every dispatch from now on: a plugin has the
+/// interface and may look them up.
+pub(crate) fn learn_names() {
+    if LEARNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    start_dispatcher();
+    let _ = std::thread::Builder::new().name("protoncord-events-lists".into()).spawn(read_lists);
+}
+
+/// How long the host waits for Phoenix's session before it reads the
+/// account's lists.
+const SESSION_WAIT: Duration = Duration::from_secs(120);
+
+/// Reads the account's relationships, servers and private conversations
+/// from Discord's API, as `READY` tells Phoenix, and queues them as a
+/// `READY` of the host's own: Phoenix applies its `READY` outside the
+/// registry, where the host cannot read it.
+fn read_lists() {
+    let started = Instant::now();
+    // The session is found with Phoenix's first request.
+    let account = loop {
+        if let Some(account) = crate::session::account() {
+            break account;
+        }
+        if started.elapsed() > SESSION_WAIT {
+            crate::log("events", "WARN", "no Discord session to read the account's friends and servers with");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let get = |path: &str| -> Result<Value, String> {
+        let body = crate::session::json("GET", path, None)?;
+        serde_json::from_slice(&body).map_err(|error| format!("{path}: {error}"))
+    };
+    let lists = (|| {
+        Ok::<_, String>(serde_json::json!({
+            "user": {"id": account.to_string()},
+            "relationships": get("/users/@me/relationships")?,
+            "guilds": get("/users/@me/guilds?limit=200")?,
+            "private_channels": get("/users/@me/channels")?,
+        }))
+    })();
+    match lists {
+        Ok(lists) => {
+            let queue = queue();
+            queue.raw.lock().unwrap_or_else(PoisonError::into_inner).push_back(Raw {
+                kind: EVENT_READY,
+                data: lists.to_string().into_bytes(),
+                previous: Vec::new(),
+            });
+            queue.ready.notify_one();
+        }
+        Err(error) => crate::log("events", "WARN", &format!("could not read the account's friends and servers: {error}")),
+    }
+}
 
 /// A dispatch a plugin wants, as Phoenix was about to apply it.
 struct Raw {
@@ -294,7 +384,8 @@ fn queue() -> &'static Queue {
 unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *const Dispatch) {
     let _ = std::panic::catch_unwind(|| {
         let wanted = WANTED.load(Ordering::Acquire);
-        if wanted == 0 || dispatch.is_null() {
+        let learning = LEARNING.load(Ordering::Acquire);
+        if (wanted == 0 && !learning) || dispatch.is_null() {
             return;
         }
         // SAFETY: Phoenix lends the dispatch, its name and its data for the
@@ -313,13 +404,16 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
         // New messages are also read for edits and deletes: Phoenix drops a
         // message the account deleted before Discord's event for it comes.
         let edits = event_bit(EVENT_MESSAGE_UPDATE) | event_bit(EVENT_MESSAGE_DELETE);
-        if wanted & event_bit(kind) == 0 && !(kind == EVENT_MESSAGE_CREATE && wanted & edits != 0) {
+        let delivered =
+            kind <= EVENT_LAST && (wanted & event_bit(kind) != 0 || (kind == EVENT_MESSAGE_CREATE && wanted & edits != 0));
+        // While a plugin may look names up, every dispatch is read for them.
+        if !delivered && !learning {
             return;
         }
         let data = if data.len() <= LARGEST_JSON { data.to_vec() } else { Vec::new() };
         let previous = match kind {
             // SAFETY: the handler's store, on the thread applying to it.
-            EVENT_MESSAGE_UPDATE | EVENT_MESSAGE_DELETE => unsafe { held(store, &data) },
+            EVENT_MESSAGE_UPDATE | EVENT_MESSAGE_DELETE if delivered => unsafe { held(store, &data) },
             _ => Vec::new(),
         };
         let queue = queue();
@@ -473,6 +567,13 @@ pub(crate) fn subscribe(owner: u64, kinds: u64, deliver: Deliver) {
     }
     start_dispatcher();
     let mut subscriptions = SUBSCRIPTIONS.write().unwrap_or_else(PoisonError::into_inner);
+    // A subscription made after `READY` gets one at once. The dispatcher
+    // takes this lock before it hands out events, so none is missed or
+    // doubled.
+    if kinds & event_bit(EVENT_READY) != 0 && DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).ready {
+        let account = crate::session::account().unwrap_or(0);
+        let _ = sender.try_send(Arc::new(Event { kind: EVENT_READY, account, ..Event::default() }));
+    }
     subscriptions.retain(|subscription| subscription.owner != owner);
     subscriptions.push(Subscription { owner, kinds, sender, dropped });
     update_wanted(&subscriptions);
@@ -515,8 +616,12 @@ fn dispatch() {
             }
         };
         let account = crate::session::account().unwrap_or(0);
-        let events = events(&raw, account, &mut names);
+        // Subscriptions first, then the directory, as `subscribe` takes them.
         let subscriptions = SUBSCRIPTIONS.read().unwrap_or_else(PoisonError::into_inner);
+        let events = {
+            let mut directory = DIRECTORY.write().unwrap_or_else(PoisonError::into_inner);
+            events(&raw, account, &mut names, &mut directory)
+        };
         for event in events {
             let event = Arc::new(event);
             for subscription in subscriptions.iter().filter(|subscription| subscription.kinds & event_bit(event.kind) != 0) {
@@ -539,12 +644,9 @@ fn dispatch() {
 /// The most recent messages remembered for their edits and deletes.
 const REMEMBERED: usize = 10_000;
 
-/// Names the host has seen, for events that name only an ID, and what the
-/// newest messages said.
+/// What the newest messages said, for their edits and deletes.
 #[derive(Default)]
 struct Names {
-    users: HashMap<u64, String>,
-    channels: HashMap<u64, String>,
     /// By message ID: its author and text.
     messages: HashMap<u64, (u64, String)>,
     /// The remembered messages, oldest first.
@@ -575,19 +677,231 @@ impl Names {
             .map(|(_, author, text)| (*author, text.as_str()))
             .or_else(|| self.messages.get(&message).map(|(author, text)| (*author, text.as_str())))
     }
+}
 
+/// The most users the directory keeps before it starts again.
+const USERS: usize = 200_000;
+
+/// What the host knows of the account's world, from `READY` and every
+/// dispatch since: names for events that carry only IDs, and what plugins
+/// look up.
+#[derive(Default)]
+struct Directory {
+    users: HashMap<u64, User>,
+    channels: HashMap<u64, Channel>,
+    guilds: HashMap<u64, String>,
+    /// By user: Discord's relationship type (1 friend, 2 blocked, 3
+    /// incoming request, 4 outgoing) and the nickname given them.
+    relationships: HashMap<u64, (i64, Option<String>)>,
+    /// The voice channel each user is in, by user.
+    voice: HashMap<u64, u64>,
+    /// Whether `READY` came, so the lists are complete.
+    ready: bool,
+}
+
+#[derive(Clone, Default)]
+struct User {
+    name: String,
+    username: String,
+    bot: bool,
+}
+
+#[derive(Clone, Default)]
+struct Channel {
+    name: String,
+    /// Discord's channel type: 1 a DM, 3 a group DM.
+    kind: i64,
+    guild: u64,
+    recipients: Vec<u64>,
+}
+
+static DIRECTORY: std::sync::LazyLock<RwLock<Directory>> = std::sync::LazyLock::new(Default::default);
+
+impl Directory {
+    /// Learns a user object's names.
     fn learn(&mut self, user: &Value) {
-        if let (Some(id), Some(name)) = (snowflake(&user["id"]), display_name(user)) {
-            if self.users.len() > 50_000 {
-                self.users.clear();
-            }
-            self.users.insert(id, name);
+        let Some(id) = snowflake(&user["id"]) else { return };
+        let Some(username) = user["username"].as_str() else { return };
+        if self.users.len() >= USERS && !self.users.contains_key(&id) {
+            self.users.clear();
+        }
+        let name = display_name(user).unwrap_or_else(|| username.to_owned());
+        self.users.insert(id, User { name, username: username.to_owned(), bot: user["bot"].as_bool() == Some(true) });
+    }
+
+    /// Learns a channel object, in `guild` or outside any.
+    fn learn_channel(&mut self, channel: &Value, guild: u64) {
+        let Some(id) = snowflake(&channel["id"]) else { return };
+        let mut recipients: Vec<u64> = channel["recipient_ids"].as_array().map_or_else(Vec::new, |ids| ids.iter().map(self::id).collect());
+        for user in channel["recipients"].as_array().into_iter().flatten() {
+            self.learn(user);
+            recipients.push(self::id(&user["id"]));
+        }
+        recipients.retain(|&user| user != 0);
+        let known = self.channels.remove(&id).unwrap_or_default();
+        let guild = snowflake(&channel["guild_id"]).unwrap_or(if guild != 0 { guild } else { known.guild });
+        let entry = Channel {
+            name: channel["name"].as_str().map_or(known.name, str::to_owned),
+            kind: channel["type"].as_i64().unwrap_or(known.kind),
+            guild,
+            recipients: if recipients.is_empty() { known.recipients } else { recipients },
+        };
+        self.channels.insert(id, entry);
+    }
+
+    /// Learns a server object: its name, channels and members.
+    fn learn_guild(&mut self, guild: &Value) {
+        let Some(id) = snowflake(&guild["id"]) else { return };
+        if let Some(name) = guild["name"].as_str().or(guild["properties"]["name"].as_str()) {
+            self.guilds.insert(id, name.to_owned());
+        }
+        for channel in guild["channels"].as_array().into_iter().flatten() {
+            self.learn_channel(channel, id);
+        }
+        for member in guild["members"].as_array().into_iter().flatten() {
+            self.learn(&member["user"]);
+        }
+        for state in guild["voice_states"].as_array().into_iter().flatten() {
+            self.move_voice(self::id(&state["user_id"]), self::id(&state["channel_id"]));
         }
     }
 
-    fn user(&self, id: u64) -> String {
-        self.users.get(&id).cloned().unwrap_or_default()
+    /// Records the voice channel a user is in now (0 for none) and returns
+    /// the one they were in, if the host saw it.
+    fn move_voice(&mut self, user: u64, channel: u64) -> Option<u64> {
+        if user == 0 {
+            return None;
+        }
+        if self.voice.len() >= USERS && !self.voice.contains_key(&user) {
+            self.voice.clear();
+        }
+        self.voice.insert(user, channel)
     }
+
+    /// Starts again from `READY`: the account, its friends and blocks, its
+    /// servers and its private conversations.
+    fn ready(&mut self, ready: &Value) {
+        self.relationships.clear();
+        self.guilds.clear();
+        self.voice.clear();
+        self.channels.retain(|_, channel| channel.guild != 0 && !matches!(channel.kind, 1 | 3));
+        self.learn(&ready["user"]);
+        for user in ready["users"].as_array().into_iter().flatten() {
+            self.learn(user);
+        }
+        for relationship in ready["relationships"].as_array().into_iter().flatten() {
+            self.relate(relationship);
+        }
+        for guild in ready["guilds"].as_array().into_iter().flatten() {
+            self.learn_guild(guild);
+        }
+        for channel in ready["private_channels"].as_array().into_iter().flatten() {
+            self.learn_channel(channel, 0);
+        }
+        self.ready = true;
+    }
+
+    /// Learns a relationship object: `{id, type, nickname, user}` or, in
+    /// `READY`, `user_id` with the user among its `users`.
+    fn relate(&mut self, relationship: &Value) {
+        self.learn(&relationship["user"]);
+        let user = snowflake(&relationship["id"])
+            .or_else(|| snowflake(&relationship["user_id"]))
+            .unwrap_or_else(|| id(&relationship["user"]["id"]));
+        if user != 0 {
+            let nickname = relationship["nickname"].as_str().filter(|name| !name.is_empty()).map(str::to_owned);
+            self.relationships.insert(user, (relationship["type"].as_i64().unwrap_or(0), nickname));
+        }
+    }
+
+    /// The name the account sees for a user: the nickname it gave them,
+    /// their display name, or their username; empty when not known.
+    fn user_name(&self, id: u64) -> String {
+        self.relationships
+            .get(&id)
+            .and_then(|(_, nickname)| nickname.clone())
+            .or_else(|| self.users.get(&id).map(|user| user.name.clone()))
+            .unwrap_or_default()
+    }
+
+    /// A conversation's name: its own, or else its recipients' names.
+    fn channel_name(&self, id: u64) -> String {
+        let Some(channel) = self.channels.get(&id) else { return String::new() };
+        if !channel.name.is_empty() {
+            return channel.name.clone();
+        }
+        let names: Vec<String> =
+            channel.recipients.iter().map(|&user| self.user_name(user)).filter(|name| !name.is_empty()).collect();
+        names.join(", ")
+    }
+
+    /// Who is in a voice channel, as far as the host has seen.
+    fn in_voice(&self, channel: u64) -> Vec<u64> {
+        let mut users: Vec<u64> = self.voice.iter().filter(|&(_, &now)| now == channel).map(|(&user, _)| user).collect();
+        users.sort_unstable();
+        users
+    }
+
+    fn describe(&self, kind: u32, id: u64) -> Option<Value> {
+        match kind {
+            NAMED_USER => {
+                let user = self.users.get(&id);
+                let relationship = self.relationships.get(&id);
+                if user.is_none() && relationship.is_none() {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "id": id.to_string(),
+                    "name": self.user_name(id),
+                    "username": user.map(|user| user.username.as_str()),
+                    "bot": user.is_some_and(|user| user.bot),
+                    "relationship": relationship.map_or(0, |(kind, _)| *kind),
+                    "nickname": relationship.and_then(|(_, nickname)| nickname.as_deref()),
+                }))
+            }
+            NAMED_CHANNEL => {
+                let channel = self.channels.get(&id)?;
+                Some(serde_json::json!({
+                    "id": id.to_string(),
+                    "name": self.channel_name(id),
+                    "type": channel.kind,
+                    "guild": (channel.guild != 0).then(|| channel.guild.to_string()),
+                    "recipients": channel.recipients.iter().map(u64::to_string).collect::<Vec<_>>(),
+                    "voice": self.in_voice(id).iter().map(u64::to_string).collect::<Vec<_>>(),
+                }))
+            }
+            NAMED_GUILD => {
+                let name = self.guilds.get(&id)?;
+                Some(serde_json::json!({"id": id.to_string(), "name": name}))
+            }
+            _ => None,
+        }
+    }
+
+    fn list(&self, kind: u32) -> Value {
+        let mut ids: Vec<u64> = match kind {
+            NAMED_USER => self.relationships.keys().copied().collect(),
+            NAMED_CHANNEL => {
+                self.channels.iter().filter(|(_, channel)| matches!(channel.kind, 1 | 3)).map(|(&id, _)| id).collect()
+            }
+            NAMED_GUILD => self.guilds.keys().copied().collect(),
+            _ => Vec::new(),
+        };
+        ids.sort_unstable();
+        Value::Array(ids.into_iter().filter_map(|id| self.describe(kind, id)).collect())
+    }
+}
+
+/// What the host knows of a user, conversation or server, as JSON.
+pub(crate) fn lookup(kind: u32, id: u64) -> Option<String> {
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    directory.describe(kind, id).map(|found| found.to_string())
+}
+
+/// The account's relationships, private conversations or servers, as a
+/// JSON array.
+pub(crate) fn list(kind: u32) -> String {
+    DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).list(kind).to_string()
 }
 
 /// The name Discord shows for a user object: its display name, or else its
@@ -609,9 +923,11 @@ fn id(value: &Value) -> u64 {
 }
 
 /// The events one dispatch becomes.
-fn events(raw: &Raw, account: u64, names: &mut Names) -> Vec<Event> {
-    let json: Arc<str> = Arc::from(String::from_utf8_lossy(&raw.data));
-    let value: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory) -> Vec<Event> {
+    let value: Value = serde_json::from_slice(&raw.data).unwrap_or(Value::Null);
+    // The host's `READY` is its own reading of the account's lists, which
+    // plugins get from `list`.
+    let json: Arc<str> = if raw.kind == EVENT_READY { Arc::from("") } else { Arc::from(String::from_utf8_lossy(&raw.data)) };
     let event = |channel: u64, guild: u64, user: u64, message: u64, text: String| Event {
         kind: raw.kind,
         account,
@@ -628,9 +944,17 @@ fn events(raw: &Raw, account: u64, names: &mut Names) -> Vec<Event> {
     let guild = id(&value["guild_id"]);
     match raw.kind {
         EVENT_MESSAGE_CREATE => {
-            names.learn(&value["author"]);
+            directory.learn(&value["author"]);
+            for user in value["mentions"].as_array().into_iter().flatten() {
+                directory.learn(user);
+            }
             let text = value["content"].as_str().unwrap_or_default().to_owned();
             let (author, message) = (id(&value["author"]["id"]), id(&value["id"]));
+            // Phoenix can apply a message twice: the account's own sent
+            // lines arrived twice within a second.
+            if message != 0 && names.messages.contains_key(&message) {
+                return Vec::new();
+            }
             names.remember(message, author, &text);
             vec![event(channel, guild, author, message, text)]
         }
@@ -668,44 +992,106 @@ fn events(raw: &Raw, account: u64, names: &mut Names) -> Vec<Event> {
                 .collect()
         }
         EVENT_TYPING_START => {
-            names.learn(&value["member"]["user"]);
+            directory.learn(&value["member"]["user"]);
             vec![event(channel, guild, id(&value["user_id"]), 0, String::new())]
         }
         EVENT_PRESENCE_UPDATE => {
+            directory.learn(&value["user"]);
             let status = value["status"].as_str().unwrap_or_default().to_owned();
             vec![event(0, guild, id(&value["user"]["id"]), 0, status)]
         }
         EVENT_RELATIONSHIP_ADD => {
-            names.learn(&value["user"]);
+            directory.relate(&value);
             let user = snowflake(&value["id"]).unwrap_or_else(|| id(&value["user"]["id"]));
-            vec![event(0, 0, user, 0, names.user(user))]
+            vec![event(0, 0, user, 0, directory.user_name(user))]
         }
         EVENT_RELATIONSHIP_REMOVE => {
             let user = id(&value["id"]);
-            vec![event(0, 0, user, 0, names.user(user))]
+            let removed = event(0, 0, user, 0, directory.user_name(user));
+            directory.relationships.remove(&user);
+            vec![removed]
         }
-        EVENT_GUILD_REMOVE => vec![event(0, id(&value["id"]), 0, 0, String::new())],
+        EVENT_GUILD_REMOVE => {
+            let guild = id(&value["id"]);
+            let name = directory.guilds.get(&guild).cloned().unwrap_or_default();
+            // An outage keeps the server; leaving it does not.
+            if value["unavailable"].as_bool() != Some(true) {
+                directory.guilds.remove(&guild);
+            }
+            vec![event(0, guild, 0, 0, name)]
+        }
         EVENT_CHANNEL_RECIPIENT_ADD | EVENT_CHANNEL_RECIPIENT_REMOVE => {
-            names.learn(&value["user"]);
+            directory.learn(&value["user"]);
             let user = id(&value["user"]["id"]);
-            vec![event(channel, 0, user, 0, names.user(user))]
+            if let Some(group) = directory.channels.get_mut(&channel) {
+                group.recipients.retain(|&member| member != user);
+                if raw.kind == EVENT_CHANNEL_RECIPIENT_ADD {
+                    group.recipients.push(user);
+                }
+            }
+            vec![event(channel, 0, user, 0, directory.user_name(user))]
         }
         EVENT_CHANNEL_DELETE => {
             let channel = id(&value["id"]);
             let name = value["name"]
                 .as_str()
-                .map(str::to_owned)
-                .or_else(|| names.channels.get(&channel).cloned())
-                .unwrap_or_default();
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| directory.channel_name(channel), str::to_owned);
+            directory.channels.remove(&channel);
             vec![event(channel, guild, 0, 0, name)]
         }
         EVENT_VOICE_STATE => {
-            names.learn(&value["member"]["user"]);
+            directory.learn(&value["member"]["user"]);
             let user = id(&value["user_id"]);
-            vec![event(channel, guild, user, 0, names.user(user))]
+            let mut moved = event(channel, guild, user, 0, directory.user_name(user));
+            // Where they were, once the host has seen them change.
+            if let Some(before) = directory.move_voice(user, channel) {
+                moved.previous = before.to_string();
+                moved.flags |= EVENT_PREVIOUS_KNOWN;
+            }
+            vec![moved]
         }
-        EVENT_CALL_CREATE => vec![event(channel, 0, 0, id(&value["message_id"]), String::new())],
+        EVENT_CALL_CREATE => {
+            for state in value["voice_states"].as_array().into_iter().flatten() {
+                directory.move_voice(id(&state["user_id"]), id(&state["channel_id"]));
+            }
+            vec![event(channel, 0, 0, id(&value["message_id"]), String::new())]
+        }
         EVENT_READ_STATE => vec![event(channel, 0, 0, id(&value["message_id"]), String::new())],
+        EVENT_READY => {
+            // One the host could not read would look like an account with no
+            // friends or servers.
+            if !value["user"].is_object() {
+                crate::log("events", "WARN", &format!("READY could not be read ({} bytes)", raw.data.len()));
+                return Vec::new();
+            }
+            directory.ready(&value);
+            crate::log(
+                "events",
+                "INFO",
+                &format!(
+                    "ready: {} relationships, {} servers, {} private conversations",
+                    directory.relationships.len(),
+                    directory.guilds.len(),
+                    directory.channels.values().filter(|channel| matches!(channel.kind, 1 | 3)).count()
+                ),
+            );
+            vec![event(0, 0, 0, 0, String::new())]
+        }
+        LEARN_GUILD => {
+            directory.learn_guild(&value);
+            Vec::new()
+        }
+        LEARN_CHANNEL => {
+            directory.learn_channel(&value, 0);
+            Vec::new()
+        }
+        LEARN_MEMBERS => {
+            for member in value["members"].as_array().into_iter().flatten() {
+                directory.learn(&member["user"]);
+            }
+            Vec::new()
+        }
         _ => Vec::new(),
     }
 }
@@ -766,46 +1152,60 @@ fn play(path: &std::path::Path) {
 mod tests {
     use super::*;
 
-    fn raw(kind: u32, json: &str, previous: Vec<(u64, u64, String)>) -> Raw {
-        Raw { kind, data: json.as_bytes().to_vec(), previous }
+    /// The host's state while it turns dispatches into events.
+    #[derive(Default)]
+    struct World {
+        names: Names,
+        directory: Directory,
+    }
+
+    impl World {
+        fn on(&mut self, kind: u32, json: &str) -> Vec<Event> {
+            self.held(kind, json, Vec::new())
+        }
+
+        fn held(&mut self, kind: u32, json: &str, previous: Vec<(u64, u64, String)>) -> Vec<Event> {
+            events(&Raw { kind, data: json.as_bytes().to_vec(), previous }, 7, &mut self.names, &mut self.directory)
+        }
     }
 
     #[test]
     fn a_message_becomes_one_event_with_its_author_and_text() {
-        let mut names = Names::default();
+        let mut world = World::default();
         let json = r#"{"id":"30","channel_id":"20","guild_id":"10","author":{"id":"40","username":"ann","global_name":"Ann"},"content":"hi there"}"#;
-        let events = events(&raw(EVENT_MESSAGE_CREATE, json, Vec::new()), 7, &mut names);
+        let events = world.on(EVENT_MESSAGE_CREATE, json);
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!((event.account, event.channel, event.guild, event.user, event.message), (7, 20, 10, 40, 30));
         assert_eq!(event.text, "hi there");
         assert_eq!(event.flags, 0);
         assert_eq!(&*event.json, json);
-        assert_eq!(names.user(40), "Ann");
+        assert_eq!(world.directory.user_name(40), "Ann");
+        // The same message applied again is not told twice.
+        assert!(world.on(EVENT_MESSAGE_CREATE, json).is_empty());
     }
 
     #[test]
     fn an_edit_carries_what_the_message_said_before() {
-        let mut names = Names::default();
+        let mut world = World::default();
         let json = r#"{"id":"30","channel_id":"20","content":"new"}"#;
-        let events = super::events(&raw(EVENT_MESSAGE_UPDATE, json, vec![(30, 40, "old".into())]), 7, &mut names);
+        let events = world.held(EVENT_MESSAGE_UPDATE, json, vec![(30, 40, "old".into())]);
         assert_eq!(events[0].previous, "old");
         assert_eq!(events[0].text, "new");
         assert_eq!(events[0].user, 40);
         assert_eq!(events[0].flags, EVENT_PREVIOUS_KNOWN);
         // An update without content keeps the text it had.
-        let events = super::events(&raw(EVENT_MESSAGE_UPDATE, r#"{"id":"30","channel_id":"20"}"#, vec![(30, 40, "old".into())]), 7, &mut names);
+        let events = world.held(EVENT_MESSAGE_UPDATE, r#"{"id":"30","channel_id":"20"}"#, vec![(30, 40, "old".into())]);
         assert_eq!(events[0].text, "old");
         // One neither Phoenix nor the host had says so.
-        let events = super::events(&raw(EVENT_MESSAGE_UPDATE, json, Vec::new()), 7, &mut Names::default());
+        let events = World::default().on(EVENT_MESSAGE_UPDATE, json);
         assert_eq!((events[0].flags, events[0].previous.as_str()), (0, ""));
     }
 
     #[test]
     fn a_bulk_delete_is_one_event_a_message() {
-        let mut names = Names::default();
         let json = r#"{"ids":["1","2","3"],"channel_id":"20","guild_id":"10"}"#;
-        let events = events(&raw(EVENT_MESSAGE_DELETE, json, vec![(2, 40, "kept".into())]), 7, &mut names);
+        let events = World::default().held(EVENT_MESSAGE_DELETE, json, vec![(2, 40, "kept".into())]);
         assert_eq!(events.iter().map(|event| event.message).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(events[1].previous, "kept");
         assert_eq!(events[1].user, 40);
@@ -815,26 +1215,120 @@ mod tests {
 
     #[test]
     fn messages_seen_arrive_are_remembered_for_their_edits_and_deletes() {
-        let mut names = Names::default();
-        let create = r#"{"id":"30","channel_id":"20","author":{"id":"40","username":"ann"},"content":"first"}"#;
-        events(&raw(EVENT_MESSAGE_CREATE, create, Vec::new()), 7, &mut names);
-        let update = r#"{"id":"30","channel_id":"20","content":"second"}"#;
-        let edited = events(&raw(EVENT_MESSAGE_UPDATE, update, Vec::new()), 7, &mut names);
+        let mut world = World::default();
+        world.on(EVENT_MESSAGE_CREATE, r#"{"id":"30","channel_id":"20","author":{"id":"40","username":"ann"},"content":"first"}"#);
+        let edited = world.on(EVENT_MESSAGE_UPDATE, r#"{"id":"30","channel_id":"20","content":"second"}"#);
         assert_eq!((edited[0].previous.as_str(), edited[0].flags, edited[0].user), ("first", EVENT_PREVIOUS_KNOWN, 40));
         // Phoenix no longer holds a message the account deleted.
-        let deleted = events(&raw(EVENT_MESSAGE_DELETE, r#"{"id":"30","channel_id":"20"}"#, Vec::new()), 7, &mut names);
+        let deleted = world.on(EVENT_MESSAGE_DELETE, r#"{"id":"30","channel_id":"20"}"#);
         assert_eq!((deleted[0].previous.as_str(), deleted[0].flags, deleted[0].user), ("second", EVENT_PREVIOUS_KNOWN, 40));
-        assert!(names.messages.is_empty());
+        assert!(world.names.messages.is_empty());
     }
 
     #[test]
     fn removals_carry_the_names_seen_before() {
-        let mut names = Names::default();
-        events(&raw(EVENT_RELATIONSHIP_ADD, r#"{"id":"40","type":1,"user":{"id":"40","username":"bob"}}"#, Vec::new()), 7, &mut names);
-        let removed = events(&raw(EVENT_RELATIONSHIP_REMOVE, r#"{"id":"40","type":1}"#, Vec::new()), 7, &mut names);
+        let mut world = World::default();
+        world.on(EVENT_RELATIONSHIP_ADD, r#"{"id":"40","type":1,"user":{"id":"40","username":"bob"}}"#);
+        assert_eq!(world.directory.relationships.get(&40), Some(&(1, None)));
+        let removed = world.on(EVENT_RELATIONSHIP_REMOVE, r#"{"id":"40","type":1}"#);
         assert_eq!((removed[0].user, removed[0].text.as_str()), (40, "bob"));
-        let voice = events(&raw(EVENT_VOICE_STATE, r#"{"user_id":"40","channel_id":null,"guild_id":"10"}"#, Vec::new()), 7, &mut names);
-        assert_eq!((voice[0].channel, voice[0].guild, voice[0].user), (0, 10, 40));
+        assert!(world.directory.relationships.is_empty());
+        let voice = world.on(EVENT_VOICE_STATE, r#"{"user_id":"40","channel_id":null,"guild_id":"10"}"#);
+        assert_eq!((voice[0].channel, voice[0].guild, voice[0].user, voice[0].text.as_str()), (0, 10, 40, "bob"));
+    }
+
+    /// A `READY` as a user account receives it: users listed once, and
+    /// relationships and private channels naming them by ID.
+    const READY: &str = r#"{
+        "user": {"id": "7", "username": "me"},
+        "users": [{"id": "40", "username": "bob", "global_name": "Bob"}, {"id": "41", "username": "cat", "bot": true}],
+        "relationships": [{"id": "40", "type": 1, "nickname": "Bobby", "user_id": "40"}, {"id": "41", "type": 2, "user_id": "41"}],
+        "guilds": [
+            {"id": "10", "properties": {"name": "Tea Room"}, "channels": [{"id": "11", "type": 2, "name": "general"}],
+             "voice_states": [{"user_id": "40", "channel_id": "11"}]},
+            {"id": "12", "name": "Old Style", "channels": []}
+        ],
+        "private_channels": [
+            {"id": "20", "type": 1, "recipient_ids": ["40"]},
+            {"id": "21", "type": 3, "name": "", "recipient_ids": ["40", "41"]}
+        ]
+    }"#;
+
+    #[test]
+    fn ready_fills_the_directory() {
+        let mut world = World::default();
+        let ready = world.on(EVENT_READY, READY);
+        assert_eq!((ready.len(), ready[0].kind, ready[0].account, &*ready[0].json), (1, EVENT_READY, 7, ""));
+        let directory = &world.directory;
+        assert!(directory.ready);
+        // A friend's nickname comes first.
+        assert_eq!(directory.user_name(40), "Bobby");
+        assert_eq!(directory.guilds.get(&10).map(String::as_str), Some("Tea Room"));
+        assert_eq!(directory.guilds.get(&12).map(String::as_str), Some("Old Style"));
+        assert_eq!(directory.channel_name(11), "general");
+        // A group without a name is called by its members.
+        assert_eq!(directory.channel_name(21), "Bobby, cat");
+        let user: Value = serde_json::from_str(&directory.describe(NAMED_USER, 41).unwrap().to_string()).unwrap();
+        assert_eq!((user["name"].as_str(), user["bot"].as_bool(), user["relationship"].as_i64()), (Some("cat"), Some(true), Some(2)));
+        let channel = directory.describe(NAMED_CHANNEL, 20).unwrap();
+        assert_eq!((channel["type"].as_i64(), channel["recipients"][0].as_str(), channel["guild"].is_null()), (Some(1), Some("40"), true));
+        assert_eq!(directory.describe(NAMED_GUILD, 10).unwrap()["name"], "Tea Room");
+        assert!(directory.describe(NAMED_USER, 99).is_none());
+        // The lists: relationships, private conversations, servers.
+        let ids = |kind| directory.list(kind).as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(ids(NAMED_USER), ["40", "41"]);
+        assert_eq!(ids(NAMED_CHANNEL), ["20", "21"]);
+        assert_eq!(ids(NAMED_GUILD), ["10", "12"]);
+    }
+
+    #[test]
+    fn voice_moves_say_where_the_user_was() {
+        let mut world = World::default();
+        world.on(EVENT_READY, READY);
+        assert_eq!(world.directory.describe(NAMED_CHANNEL, 11).unwrap()["voice"], serde_json::json!(["40"]));
+        // Someone the host has not seen in voice: it cannot tell.
+        let unseen = world.on(EVENT_VOICE_STATE, r#"{"user_id":"41","channel_id":null,"guild_id":"10"}"#);
+        assert_eq!((unseen[0].flags, unseen[0].previous.as_str()), (0, ""));
+        // Someone seen in no voice channel joins one.
+        let joined = world.on(EVENT_VOICE_STATE, r#"{"user_id":"41","channel_id":"11","guild_id":"10"}"#);
+        assert_eq!((joined[0].channel, joined[0].previous.as_str(), joined[0].flags), (11, "0", EVENT_PREVIOUS_KNOWN));
+        assert_eq!(world.directory.describe(NAMED_CHANNEL, 11).unwrap()["voice"], serde_json::json!(["40", "41"]));
+        // Someone leaves the channel they were in.
+        let left = world.on(EVENT_VOICE_STATE, r#"{"user_id":"40","channel_id":null,"guild_id":"10"}"#);
+        assert_eq!((left[0].channel, left[0].previous.as_str(), left[0].text.as_str()), (0, "11", "Bobby"));
+        assert_eq!(world.directory.describe(NAMED_CHANNEL, 11).unwrap()["voice"], serde_json::json!(["41"]));
+    }
+
+    #[test]
+    fn leaving_and_changes_after_ready_keep_the_directory_current() {
+        let mut world = World::default();
+        world.on(EVENT_READY, READY);
+        // Leaving a server names it once more, then forgets it; an outage
+        // keeps it.
+        let outage = world.on(EVENT_GUILD_REMOVE, r#"{"id":"10","unavailable":true}"#);
+        assert_eq!(outage[0].text, "Tea Room");
+        let left = world.on(EVENT_GUILD_REMOVE, r#"{"id":"10"}"#);
+        assert_eq!((left[0].guild, left[0].text.as_str()), (10, "Tea Room"));
+        assert!(world.directory.describe(NAMED_GUILD, 10).is_none());
+        // A member leaving a group is named, and the group's members change.
+        let gone = world.on(EVENT_CHANNEL_RECIPIENT_REMOVE, r#"{"channel_id":"21","user":{"id":"41","username":"cat"}}"#);
+        assert_eq!(gone[0].text, "cat");
+        assert_eq!(world.directory.channel_name(21), "Bobby");
+        // A deleted group is named by its members.
+        let deleted = world.on(EVENT_CHANNEL_DELETE, r#"{"id":"21","type":3}"#);
+        assert_eq!(deleted[0].text, "Bobby");
+        // Name-only dispatches are learned and never delivered.
+        assert!(world.on(LEARN_GUILD, r#"{"id":"13","name":"New Place","channels":[{"id":"14","name":"lobby"}],"members":[{"user":{"id":"50","username":"dee"}}]}"#).is_empty());
+        assert_eq!((world.directory.channel_name(14).as_str(), world.directory.user_name(50).as_str()), ("lobby", "dee"));
+        world.on(LEARN_CHANNEL, r#"{"id":"14","guild_id":"13","name":"hall","type":0}"#);
+        assert_eq!(world.directory.describe(NAMED_CHANNEL, 14).unwrap()["guild"], "13");
+        assert_eq!(world.directory.channel_name(14), "hall");
+        world.on(LEARN_MEMBERS, r#"{"guild_id":"13","members":[{"user":{"id":"51","username":"eve"}}]}"#);
+        assert_eq!(world.directory.user_name(51), "eve");
+        // A second `READY` starts the lists again.
+        world.on(EVENT_READY, r#"{"user":{"id":"7","username":"me"},"guilds":[],"relationships":[],"private_channels":[]}"#);
+        assert_eq!(world.directory.list(NAMED_GUILD), Value::Array(Vec::new()));
+        assert_eq!(world.directory.list(NAMED_CHANNEL), Value::Array(Vec::new()));
     }
 
     #[test]
@@ -842,7 +1336,10 @@ mod tests {
         assert_eq!(permission(EVENT_MESSAGE_DELETE), "messages:read");
         assert_eq!(permission(EVENT_READ_STATE), "messages:read");
         assert_eq!(permission(EVENT_TYPING_START), "account:conversations");
+        assert_eq!(permission(EVENT_READY), "account:conversations");
         assert_eq!(kinds(event_bit(EVENT_MESSAGE_CREATE) | event_bit(EVENT_VOICE_STATE)).collect::<Vec<_>>(), [1, 12]);
+        // Name-only dispatches are not kinds a plugin can ask for.
+        assert!(EVENTS.iter().all(|&(_, kind)| kind <= EVENT_LAST || kind >= LEARN_GUILD));
     }
 
     /// Runs the locator and check, offline, on the installed Phoenix and on

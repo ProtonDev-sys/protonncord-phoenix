@@ -1,0 +1,25 @@
+{
+  "id": "protonncord.relationship-notifier",
+  "name": "RelationshipNotifier",
+  "version": "0.1.0",
+  "library": "protonncord_relationship_notifier_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "account": ["conversations"], "discord": ["notifications"] },
+  "description": "Tells you when a friend, server or group DM is gone.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "RelationshipNotifier",
+    "description": "Tells you when a friend, server or group DM is gone.",
+    "items": [
+      {"kind": "section", "title": "Notify when"},
+      {"kind": "switch", "id": "friends", "title": "A friend is gone", "subtitle": "Removed you, or you them", "checked": true},
+      {"kind": "switch", "id": "requests", "title": "A friend request is gone", "subtitle": "One sent to you", "checked": true},
+      {"kind": "switch", "id": "servers", "title": "You are no longer in a server", "checked": true},
+      {"kind": "switch", "id": "groups", "title": "You are no longer in a group DM", "checked": true},
+      {"kind": "switch", "id": "offline", "title": "While Discord was closed", "subtitle": "Checked when it connects", "checked": true}
+    ]
+  }
+}
