@@ -4362,21 +4362,17 @@ fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// The account's name in the panel at the bottom of the channel list: the
-/// lowest line there that is not its status ("• ...").
-fn account_name(capture: &screen::Capture, lines: &[screen::Line]) -> Option<screen::Line> {
-    lines
-        .iter()
-        .filter(|line| line.x < capture.width / 3 && line.y > capture.height - 120 && !line.text.contains('•'))
-        .filter(|line| line.text.chars().filter(|c| c.is_alphanumeric()).count() >= 3)
-        .min_by_key(|line| (line.y, line.x))
-        .cloned()
-}
+/// The test server's other text channel, which has the account's join
+/// message; the test channel's authors are an app's webhook, no member.
+const JOIN_CHANNEL: &str = "landing";
+/// The account's join message there reads "<name> just landed."; the name
+/// is in a display font the OCR does not read.
+const JOINED: &str = "justlanded";
 
 /// PermissionsViewer: Server Permissions on the test server's menu lists
 /// its roles and @everyone; Permissions on the account's own menu, opened
-/// from its name in the account panel, says what it may do there. (The
-/// test channel's authors are an app's webhook, which is no member.)
+/// from its name on its join message in #landing (opened to read), says
+/// what it may do there.
 fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     let (window, header) = open_the_test_server(phoenix, captures, "permissions")?;
     click_in_menu(window, captures, "permissions-server", header, Some("Hide Muted Channels"), "Server Permissions")?;
@@ -4390,10 +4386,23 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     screen::close(dialog);
     thread::sleep(Duration::from_secs(1));
+    let list = screen::capture(window)?;
+    let channel = screen::read_text(&list)?
+        .into_iter()
+        .find(|line| line.x < list.width / 3 && line.text.contains('#') && squeezed(&line.text).ends_with(JOIN_CHANNEL))
+        .ok_or("no #landing in the channel list")?;
+    let (x, y) = channel.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(4));
     let capture = screen::capture(window)?;
-    capture.save(&captures.join("permissions-panel.bmp"));
-    let member = account_name(&capture, &screen::read_text(&capture)?).ok_or("no account name in the panel; see permissions-panel.bmp")?;
-    click_in_menu(window, captures, "permissions-user", member.center(), None, "Permissions")?;
+    capture.save(&captures.join("permissions-landing.bmp"));
+    let lines = screen::read_text(&capture)?;
+    let member = lines.iter().find(|line| line.x > capture.width / 3 && squeezed(&line.text).contains(JOINED)).ok_or_else(|| {
+        let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        format!("no join message of the account in #{JOIN_CHANNEL} (it reads {read:?})")
+    })?;
+    // The name is just left of the text.
+    click_in_menu(window, captures, "permissions-user", (member.x - 25, member.center().1), None, "Permissions")?;
     let (dialog, lines) = plugin_window(phoenix, captures, "Permissions", "permissions-user-window")?;
     let read: Vec<String> = lines.iter().map(|shown| shown.text.clone()).collect();
     let squeezed_read: String = read.iter().map(|text| squeezed(text)).collect();
@@ -4401,7 +4410,7 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     if !squeezed_read.contains(&squeezed(&format!("In {TEST_SERVER}"))) || !squeezed_read.contains("roles:") {
         return Err(format!("the member's window does not say their roles in {TEST_SERVER}; it reads {read:?}"));
     }
-    println!("PermissionsViewer: the server's roles, and for the account {:?}: {read:?}.", member.text);
+    println!("PermissionsViewer: the server's roles, and for the account, from {:?}: {read:?}.", member.text);
     Ok(())
 }
 
@@ -4413,8 +4422,9 @@ fn list_who_is_not_a_friend(phoenix: &Phoenix, captures: &Path) -> Result {
     let lines = crate::e2e::plugin_page(phoenix, window, captures, "ImplicitRelationships", heading, "implicit-page")?;
     screen::press_escape(window);
     let at = lines.iter().position(|line| heading(&line.text)).ok_or("the page has no \"Not your friends\" heading")?;
-    // How many, and the first few rows; names are the test account's DMs.
-    let read: Vec<&str> = lines[at..].iter().take(4).map(|line| line.text.as_str()).collect();
+    // The heading and how many; the names below are the account's DMs and
+    // are not printed.
+    let read: Vec<&str> = lines[at..].iter().take(2).map(|line| line.text.as_str()).collect();
     println!("ImplicitRelationships' page reads {read:?}.");
     Ok(())
 }
@@ -4425,18 +4435,21 @@ fn show_mutual_groups(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "mutual-groups")?;
     let (capture, _) = show_the_profile(window, captures, "mutual-groups-profile")?;
     let lines = screen::read_text(&capture)?;
-    // The line is small; the OCR does not always read it whole.
+    // The line is small, and the OCR sometimes drops a word of it. Only
+    // what comes before the group names is printed.
+    let counted = |text: &str| text.split(':').next().unwrap_or_default().trim().to_owned();
     let line = lines
         .iter()
         .find(|line| {
             let text = squeezed(&line.text);
-            text.contains("group") && (text.contains("mutual") || text.contains("dm"))
+            text.contains("mutual") && (text.contains("group") || text.contains("dm"))
         })
         .ok_or_else(|| {
-            let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).filter(|text| text.to_lowercase().contains("mutual")).collect();
+            let read: Vec<String> =
+                lines.iter().filter(|line| line.text.to_lowercase().contains("mutual")).map(|line| counted(&line.text)).collect();
             format!("the profile shows no mutual group DMs (it reads {read:?}); see mutual-groups-profile.bmp")
         })?;
-    println!("@{}'s profile reads {:?}.", crate::live::CONVERSATION, line.text);
+    println!("@{}'s profile reads {:?}.", crate::live::CONVERSATION, counted(&line.text));
     Ok(())
 }
 

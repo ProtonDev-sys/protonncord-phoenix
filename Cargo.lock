@@ -1245,6 +1245,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-implicit-relationships-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-ingtoninator-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1384,6 +1392,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-mutual-group-dms-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-no-blocked-messages-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1504,6 +1521,14 @@ dependencies = [
  "sha2 0.10.9",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "protonncord-permissions-viewer-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1678,6 +1703,14 @@ dependencies = [
  "protonncord-plugin-kit",
  "regex",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "protonncord-server-info-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

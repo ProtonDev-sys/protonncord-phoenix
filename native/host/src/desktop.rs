@@ -37,6 +37,7 @@ use windows_sys::{
                     OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
                 },
             },
+            Input::KeyboardAndMouse::SetFocus,
             Shell::{IUnknown_AtomicRelease, SHCreateMemStream},
             WindowsAndMessaging::*,
         },
@@ -694,6 +695,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: usize, lp: isi
                             set_text.as_ptr() as usize,
                             (*view).content.as_ptr() as isize,
                         );
+                        // Close takes the focus: the text box would select
+                        // all its text and scroll to the end.
+                        SetFocus(GetDlgItem(hwnd, 2));
+                        return 0;
                     }
                     1
                 }
