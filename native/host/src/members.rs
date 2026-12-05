@@ -675,6 +675,23 @@ pub(crate) fn role(store: usize, guild: u64, role: u64) -> Option<Role> {
 /// client state at `store` has it: for a role's menu in a profile, which
 /// knows only the role's ID.
 pub(crate) fn role_anywhere(store: usize, role: u64) -> Option<(u64, Role)> {
+    // Phoenix builds an open menu again as it draws, so the last answer is
+    // kept for a moment.
+    static LAST: Mutex<Option<(u64, Instant, Option<(u64, Role)>)>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((id, read, found)) = last.as_ref()
+        && *id == role
+        && now.duration_since(*read) < FRESH
+    {
+        return found.clone();
+    }
+    let found = find_role(store, role);
+    *last = Some((role, now, found.clone()));
+    found
+}
+
+fn find_role(store: usize, role: u64) -> Option<(u64, Role)> {
     let layout = LAYOUT.get()?;
     let table = memory::read(store + layout.guilds, 0x20)?;
     let (ctrl, mask) = (word(&table, 0)? as usize, word(&table, 8)? as usize);
