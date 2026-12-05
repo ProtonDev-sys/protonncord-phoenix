@@ -2706,6 +2706,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(DesktopApiV1, unprotect), 72);
         assert_eq!(std::mem::offset_of!(DesktopApiV1, set_clipboard_text), 80);
         assert_eq!(size_of::<DesktopApiV1>(), 88);
+        assert_eq!(std::mem::offset_of!(SendApiV1, insert_text), 24);
+        assert_eq!(size_of::<SendApiV1>(), 32);
         assert_eq!(std::mem::offset_of!(MenuItemV1, id), 16);
         assert_eq!(size_of::<MenuItemV1>(), 48);
         assert_eq!(std::mem::offset_of!(MenusApiV1, set_handler), 24);

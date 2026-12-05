@@ -581,6 +581,7 @@ impl PluginContext {
                 version: SEND_INTERFACE_VERSION,
                 context: null_mut(),
                 set_hook: extensions::set_send_hook,
+                insert_text: extensions::insert_text,
             },
             client: ClientApiV1 {
                 struct_size: size_of::<ClientApiV1>() as u32,

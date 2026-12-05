@@ -334,19 +334,25 @@ pub(crate) fn set_composer_menu(plugin: &str, channel: u64, menu: Option<Extensi
 }
 
 /// Toggles the open composer menu for `(plugin, channel)`. Returns `true` if
-/// it is now open.
+/// it is now open, and the plugin should hear of the click.
+///
+/// A menu that is open but has nothing in it shows nothing, so a click then
+/// opens it again rather than closing it. A plugin whose button only acts,
+/// such as one that shows a dialog, hears of every click.
 pub(crate) fn toggle_composer_menu(plugin: &str, channel: u64) -> bool {
     let mut open = OPEN_COMPOSER_MENU
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if open
-        .as_ref()
-        .is_some_and(|(p, ch)| p == plugin && *ch == channel)
-    {
+    let key = (plugin.to_owned(), channel);
+    let shown = COMPOSER_MENUS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&key);
+    if shown && open.as_ref() == Some(&key) {
         *open = None;
         false
     } else {
-        *open = Some((plugin.to_owned(), channel));
+        *open = Some(key);
         true
     }
 }
@@ -1284,6 +1290,20 @@ pub(crate) fn action_error() -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_button_without_a_menu_hears_every_click() {
+        let (plugin, channel) = ("test.composer-toggle", 0x7E57);
+        assert!(toggle_composer_menu(plugin, channel));
+        assert!(toggle_composer_menu(plugin, channel));
+        let menu = ExtensionPage { title: "Menu".into(), description: String::new(), items: vec![] };
+        set_composer_menu(plugin, channel, Some(menu));
+        // Shown now: the next click closes it, and the one after opens it.
+        assert!(!toggle_composer_menu(plugin, channel));
+        assert!(toggle_composer_menu(plugin, channel));
+        set_composer_menu(plugin, channel, None);
+        close_composer_menu(plugin, channel);
+    }
 
     #[test]
     fn a_change_ends_the_wait_and_a_missing_folder_is_watched_once_it_exists() {

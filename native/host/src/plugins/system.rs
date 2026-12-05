@@ -45,7 +45,7 @@ unsafe fn lent<'a, T>(pointer: *const T) -> Option<&'a T> {
     (size >= size_of::<T>()).then(|| unsafe { &*pointer })
 }
 
-fn clicked(context: &PluginContext) -> bool {
+pub(super) fn clicked(context: &PluginContext) -> bool {
     let clicked = context.clicked.load(Ordering::Relaxed);
     clicked != 0 && super::now_ms().saturating_sub(clicked) <= CLICK_MS
 }

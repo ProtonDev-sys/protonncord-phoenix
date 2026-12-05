@@ -1023,6 +1023,17 @@ unsafe extern "C" fn send_set_hook(_: *mut c_void, hook: Option<SendHookFn>, use
     register(host::SEND_SET_HOOK, hook.map(|call| call as usize), user)
 }
 
+unsafe extern "C" fn send_insert_text(_: *mut c_void, channel: u64, text_: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let value = check!(unsafe { text(text_) });
+    if value.len() > MAX_INSERT_TEXT {
+        return INVALID_ARGUMENT;
+    }
+    status(host::SEND_INSERT_TEXT, |request| {
+        request.u64(channel).str(value);
+    })
+}
+
 unsafe extern "C" fn render_set_renderer(_: *mut c_void, renderer: Option<RenderFn>, user: *mut c_void) -> Status {
     register(host::RENDER_SET_RENDERER, renderer.map(|call| call as usize), user)
 }
@@ -1890,6 +1901,7 @@ static TABLES: Tables = Tables {
         version: SEND_INTERFACE_VERSION,
         context: null_mut(),
         set_hook: send_set_hook,
+        insert_text: send_insert_text,
     },
     client: ClientApiV1 {
         struct_size: size_of::<ClientApiV1>() as u32,

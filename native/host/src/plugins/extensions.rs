@@ -187,6 +187,33 @@ pub(super) unsafe extern "C" fn set_menu_handler(
     })
 }
 
+/// Types one line into the message box of the conversation Phoenix shows,
+/// within a few seconds of the user clicking something of the plugin's.
+pub(super) unsafe extern "C" fn insert_text(context: *mut c_void, channel: u64, text: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "send", &["messages:rewrite"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(text) = pc_str(text, "text") else {
+            return INVALID_ARGUMENT;
+        };
+        if !crate::composer::typable(text) {
+            return INVALID_ARGUMENT;
+        }
+        if !super::system::clicked(context) {
+            return DENIED;
+        }
+        match crate::composer::type_text(channel, text) {
+            Ok(()) => OK,
+            Err(crate::composer::TypeError::Text) => INVALID_ARGUMENT,
+            Err(crate::composer::TypeError::NotOpen) => NOT_FOUND,
+            Err(crate::composer::TypeError::Unavailable) => UNSUPPORTED,
+            Err(crate::composer::TypeError::PhoenixThread) => INVALID_STATE,
+        }
+    })
+}
+
 pub(super) unsafe extern "C" fn set_send_hook(
     context: *mut c_void,
     hook: Option<protoncord_phoenix_api::SendHookFn>,

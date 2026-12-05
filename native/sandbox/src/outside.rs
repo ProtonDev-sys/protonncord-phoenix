@@ -1110,6 +1110,15 @@ impl Inner {
                     (table.set_hook)(table.context, set.then_some(remote_send_hook as SendHookFn), user)
                 }));
             }
+            host::SEND_INSERT_TEXT => {
+                let (channel, text) = (call.u64()?, call.str()?);
+                reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<SendApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.insert_text)(table.context, channel, PcStr::from_borrowed(text))
+                }));
+            }
             host::RENDER_SET_RENDERER => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::RENDER, |table: &RenderApiV1| unsafe {

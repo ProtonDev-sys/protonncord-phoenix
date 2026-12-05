@@ -4,11 +4,11 @@
   "version": "0.1.0",
   "library": "protonncord_send_timestamps_plugin.dll",
   "abi_major": 1,
-  "min_abi_minor": 8,
+  "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["send", "settings"],
-  "permissions": { "messages": ["rewrite"] },
-  "description": "Turns a time you write in backticks into a timestamp everyone sees in their own time zone.",
+  "capabilities": ["send", "settings", "desktop"],
+  "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
+  "description": "Turns a time you write in backticks into a timestamp everyone sees in their own time zone, and puts the time now in the message box.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Commands"],
   "settings": {
@@ -16,7 +16,9 @@
     "description": "Turns a time you write in backticks into a timestamp everyone sees in their own time zone.",
     "items": [
       {"kind": "section", "title": "Writing a time"},
-      {"kind": "text", "title": "`18:30` or `6:30 pm`", "subtitle": "Becomes the next time it is 18:30 where you are"}
+      {"kind": "text", "title": "`18:30` or `6:30 pm`", "subtitle": "Becomes the next time it is 18:30 where you are"},
+      {"kind": "section", "title": "The time now"},
+      {"kind": "text", "title": "The calendar button beside the message box", "subtitle": "Puts the time now in the message box, as a time, a date or how long ago"}
     ]
   }
 }

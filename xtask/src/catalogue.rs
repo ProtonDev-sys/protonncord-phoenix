@@ -125,7 +125,11 @@ const CHECKS: &[Check] = &[Check {
     action: Some(send_with_a_rule),
 }, Check {
     folder: "send-timestamps",
-    lines: &["[protonncord.send-timestamps] active", "a plugin changed a message before it was sent"],
+    lines: &[
+        "[protonncord.send-timestamps] active",
+        "a plugin changed a message before it was sent",
+        "put a timestamp in the message box",
+    ],
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(send_a_time),
@@ -1790,11 +1794,89 @@ fn send_a_time(phoenix: &Phoenix, captures: &Path) -> Result {
     if shown.contains("9:05 pm") || shown.contains('`') {
         return Err(format!("the sent line reads \"{shown}\", with the time as written"));
     }
-    if shown.contains("21:05") || shown.contains("9:05 PM") {
-        Ok(())
-    } else {
-        Err(format!("the sent line reads \"{shown}\", without the time"))
+    if !shown.contains("21:05") && !shown.contains("9:05 PM") {
+        return Err(format!("the sent line reads \"{shown}\", without the time"));
     }
+    insert_a_timestamp(phoenix, captures)
+}
+
+/// Clicks SendTimestamps' button beside the message box, picks Relative,
+/// and checks that the message box then holds a timestamp, typed in where
+/// the button had taken the focus. Clears it again.
+fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
+    const TITLE: &str = "Timestamp";
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let (field, x) = crate::live::lock(&screen::capture(window)?)?;
+    let y = field.center().1;
+    screen::click(window, x, y);
+    let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "timestamp-window")?;
+    if !lines.iter().any(|line| line.text.contains("their own time")) {
+        let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        return Err(format!("the window reads {read:?}"));
+    }
+    press(phoenix, dialog, TITLE, "Relative")?;
+    phoenix.wait_for_log("put a timestamp in the message box", 1, Duration::from_secs(5))?;
+    thread::sleep(Duration::from_secs(1));
+    let typed = screen::capture(window)?;
+    typed.save(&captures.join("timestamp-typed.bmp"));
+    // Only the message box: the account's name is on the same row.
+    let in_the_box: String = screen::read_text(&typed)?
+        .into_iter()
+        .filter(|line| (line.y - y).abs() < 30 && line.x >= field.x - 10 && line.x < x - 40)
+        .map(|line| line.text)
+        .collect();
+    let in_the_box = squeezed(&in_the_box);
+    // The message box shows a relative timestamp as it will read, such as
+    // "3 seconds ago". The focus press's letter must not be left before it.
+    if !in_the_box.ends_with("ago") || in_the_box.contains('q') {
+        return Err(format!("the message box reads {in_the_box:?}, not the timestamp alone"));
+    }
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let empty = |name: &str| -> Result<bool> {
+        thread::sleep(Duration::from_secs(1));
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("{name}.bmp")));
+        Ok(screen::read_text(&capture)?.iter().any(|line| squeezed(&line.text).contains(&placeholder)))
+    };
+    // The cursor is after the timestamp, which one Backspace may take as a
+    // whole, or one character at a time: `<t:`, ten digits and `:R>`.
+    screen::press_backspace(window, 1);
+    if !empty("timestamp-cleared")? {
+        screen::press_backspace(window, 15);
+        if !empty("timestamp-cleared")? {
+            return Err("the message box was not empty again; see timestamp-cleared.bmp".into());
+        }
+    }
+    // Again with the message box holding the focus and some text, typed
+    // while the window is open: the timestamp follows the text, and none of
+    // it is lost.
+    screen::click(window, x, y);
+    let (dialog, _) = plugin_window(phoenix, captures, TITLE, "timestamp-window-2")?;
+    screen::click(window, field.x + 10, y);
+    thread::sleep(Duration::from_secs(1));
+    screen::type_text(window, "abc ");
+    thread::sleep(Duration::from_secs(1));
+    press(phoenix, dialog, TITLE, "Time")?;
+    phoenix.wait_for_log("put a timestamp in the message box", 2, Duration::from_secs(5))?;
+    thread::sleep(Duration::from_secs(1));
+    let typed = screen::capture(window)?;
+    typed.save(&captures.join("timestamp-typed-2.bmp"));
+    let in_the_box: String = screen::read_text(&typed)?
+        .into_iter()
+        .filter(|line| (line.y - y).abs() < 30 && line.x >= field.x - 10 && line.x < x - 40)
+        .map(|line| line.text)
+        .collect();
+    let in_the_box = squeezed(&in_the_box);
+    // A short time, such as "14:05", after the text.
+    if !in_the_box.starts_with("abc") || !in_the_box.contains(':') || in_the_box.contains('q') {
+        return Err(format!("the message box reads {in_the_box:?}, not the text and then the time"));
+    }
+    // The text, and the timestamp as one chip or as its sixteen characters.
+    screen::press_backspace(window, 20);
+    if !empty("timestamp-cleared-2")? {
+        return Err("the message box was not empty again; see timestamp-cleared-2.bmp".into());
+    }
+    Ok(())
 }
 
 /// In the open @Protonn DM, clicks the message box and opens the editor of
