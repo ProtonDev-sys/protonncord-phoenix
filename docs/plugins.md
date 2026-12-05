@@ -148,6 +148,14 @@ Keeps what deleted messages said, and what edited ones said before. Its settings
 
 Shows a notification for each message that matches one of your keywords, and keeps the last 50 in an inbox on its settings page. The keywords are regular expressions in `keywords.json` in the plugin's data folder: **Edit keywords** opens it. Each keyword can ignore case, leave out bots, and look only in, or never in, the channels, users or servers whose IDs it lists, as in Equicord. Your own messages never notify you.
 
+## CustomIdle
+
+Choose how many minutes without input pass before Discord shows you as idle, from Discord's own 10 up to a day, or switch on **Never go idle**.
+
+## DisableCallIdle
+
+Discord no longer ends a DM call after you have been alone in it for a few minutes.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

@@ -18,6 +18,12 @@ pub const TWEAK_TITLE: &str = "title";
 pub const TWEAK_ALWAYS_TRUST: &str = "always-trust";
 /// No unread badge on the taskbar button. Needs `discord: notifications`.
 pub const TWEAK_NO_SYSTEM_BADGE: &str = "no-system-badge";
+/// Discord goes idle after the value's minutes without input, 10 to 1440,
+/// or never for "0". Needs `discord: interface`.
+pub const TWEAK_CUSTOM_IDLE: &str = "custom-idle";
+/// A DM call is not ended after a few minutes alone in it. Needs
+/// `discord: interface`.
+pub const TWEAK_DISABLE_CALL_IDLE: &str = "disable-call-idle";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
