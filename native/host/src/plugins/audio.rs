@@ -1,6 +1,7 @@
 //! `protoncord.audio` for plugins: each call checks the plugin has the
 //! interface and `discord: notifications`, then hands over to
-//! `crate::sounds` or the desktop's Open dialog.
+//! `crate::sounds` or the desktop's Open dialog, which, as every window of
+//! the host's a plugin opens, also needs `desktop: dialogs`.
 
 use super::{PluginContext, generation::catch_host_status, pc_bytes, pc_str, plugin_context};
 use crate::{desktop, sounds};
@@ -61,6 +62,9 @@ pub(super) unsafe extern "C" fn choose_file(
         };
         if name.is_null() || bytes.is_null() {
             return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_desktop("dialogs") {
+            return DENIED;
         }
         // Counted with the plugin's other windows.
         let open = context.dialogs.fetch_add(1, Ordering::AcqRel);

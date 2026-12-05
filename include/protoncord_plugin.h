@@ -777,7 +777,7 @@ typedef struct pc_actions_api_v1 {
  * underscores, such as message1 or call_ringing). Empty bytes give the
  * sound back to Phoenix, and so does unloading. PC_INVALID_ARGUMENT for a
  * file of another kind. A sound already playing finishes as it was.
- * choose_file (discord: notifications) opens Windows' Open dialog for a
+ * choose_file (discord: notifications, desktop: dialogs) opens Windows' Open dialog for a
  * sound file and writes the chosen file's name and contents;
  * PC_CANCELLED when the user chose none. It waits for the user: call it
  * from a task or a handler of the plugin's own. */

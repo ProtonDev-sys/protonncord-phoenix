@@ -7,7 +7,7 @@
   "min_abi_minor": 9,
   "enabled": false,
   "capabilities": ["audio", "settings"],
-  "permissions": {"discord": ["notifications"]},
+  "permissions": {"discord": ["notifications"], "desktop": ["dialogs"]},
   "description": "Plays sound files of your own in place of Phoenix's sounds.",
   "authors": ["ProtonnCord"],
   "tags": ["Customisation", "Media"],

@@ -18,7 +18,7 @@ pub const MAX_SOUND_NAME: usize = 64;
 pub type AudioSetSoundFn = unsafe extern "C" fn(*mut c_void, PcStr, PcBytes) -> Status;
 /// `(context, name, bytes)`: opens Windows' Open dialog for a sound file
 /// and writes the chosen file's name and contents. `CANCELLED` when the
-/// user chose none. Needs `discord: notifications`.
+/// user chose none. Needs `discord: notifications` and `desktop: dialogs`.
 pub type AudioChooseFileFn = unsafe extern "C" fn(*mut c_void, *const TextSinkV1, *const BytesSinkV1) -> Status;
 
 #[repr(C)]
