@@ -553,6 +553,12 @@ const CHECKS: &[Check] = &[Check {
     environment: &[("PROTONCORD_PROBE_PROFILE", HIDDEN_RED_THEME)],
     within: Duration::from_secs(60),
     action: Some(open_a_hidden_theme),
+}, Check {
+    folder: "keep-current-channel",
+    lines: &["[protonncord.keep-current-channel] active", "[tweaks] Navigation: installed"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(reopen_the_test_dm),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -2456,6 +2462,45 @@ fn emoji_list(window: HWND, captures: &Path, name: &str) -> Result<Vec<String>> 
         .map(|line| line.text.trim().to_owned())
         .filter(|text| !text.is_empty())
         .collect())
+}
+
+/// Opens the @Protonn DM, stops Phoenix and starts it again in the same
+/// home: the DM is open again without a click.
+fn reopen_the_test_dm(phoenix: &Phoenix, captures: &Path) -> Result {
+    open_the_test_dm(phoenix, captures, "keep-first")?;
+    // The plugin is told of the DM on a thread of its own, and names it.
+    let start = phoenix.home.join("data").join("protoncord-host").join("start-channel.txt");
+    let named = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_to_string(&start).is_ok_and(|text| text.starts_with("protonncord.keep-current-channel ")) {
+        if Instant::now() > named {
+            return Err("the plugin never named a channel to start in".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    crate::phoenix::stop(phoenix.pid);
+    thread::sleep(Duration::from_secs(3));
+    let again = Phoenix::launch(&phoenix.home, &[])?;
+    println!("Started Phoenix again, PID {}", again.pid);
+    let mut window = screen::wait_for_window(again.pid, Duration::from_secs(45))?;
+    screen::send_to_back(window);
+    // Nothing is clicked or typed: Phoenix opens the DM once it has signed in.
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        thread::sleep(Duration::from_secs(3));
+        window = screen::wait_for_window(again.pid, Duration::from_secs(30))?;
+        let capture = screen::capture(window)?;
+        let lines = screen::read_text(&capture)?;
+        if lines.iter().any(|line| line.text.to_lowercase().split_whitespace().collect::<String>().contains(&placeholder)) {
+            capture.save(&captures.join("keep-reopened.bmp"));
+            println!("Phoenix started in @{}", crate::live::CONVERSATION);
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            capture.save(&captures.join("keep-reopened.bmp"));
+            return Err(format!("Phoenix started without @{} open", crate::live::CONVERSATION));
+        }
+    }
 }
 
 /// Opens the @Protonn DM and types in its message box without sending,

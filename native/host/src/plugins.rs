@@ -63,6 +63,7 @@ use protoncord_phoenix_api::{
     COMMANDS_INTERFACE_VERSION, CommandsApiV1,
     HEADER_INTERFACE_VERSION, HeaderApiV1,
     PROFILES_INTERFACE_VERSION, ProfilesApiV1,
+    NAVIGATION_INTERFACE_VERSION, NavigationApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -375,6 +376,7 @@ struct PluginContext {
     commands: CommandsApiV1,
     header: HeaderApiV1,
     profiles: ProfilesApiV1,
+    navigation: NavigationApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -647,6 +649,14 @@ impl PluginContext {
                 set_hook: extensions::set_profile_hook,
                 get: extensions::get_profile,
             },
+            navigation: NavigationApiV1 {
+                struct_size: size_of::<NavigationApiV1>() as u32,
+                version: NAVIGATION_INTERFACE_VERSION,
+                context: null_mut(),
+                current: extensions::navigation_current,
+                watch: extensions::navigation_watch,
+                set_start_channel: extensions::navigation_set_start_channel,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -686,6 +696,7 @@ impl PluginContext {
             (&raw mut (*raw).commands.context).write(pointer);
             (&raw mut (*raw).header.context).write(pointer);
             (&raw mut (*raw).profiles.context).write(pointer);
+            (&raw mut (*raw).navigation.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3119,6 +3130,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Commands => (&raw const context.commands).cast(),
                     LiveInterface::Header => (&raw const context.header).cast(),
                     LiveInterface::Profiles => (&raw const context.profiles).cast(),
+                    LiveInterface::Navigation => (&raw const context.navigation).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

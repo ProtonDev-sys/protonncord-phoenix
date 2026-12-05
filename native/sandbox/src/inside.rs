@@ -1130,6 +1130,28 @@ unsafe extern "C" fn header_refresh(_: *mut c_void) -> Status {
     status(host::HEADER_REFRESH, |_| {})
 }
 
+unsafe extern "C" fn navigation_current(_: *mut c_void, channel: *mut u64) -> Status {
+    if channel.is_null() || !channel.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    let Ok(reply) = ask(host::NAVIGATION_CURRENT, |_| {}) else { return ERROR };
+    let mut reply = Reader::new(&reply);
+    let (Ok(status), Ok(open)) = (reply.i32(), reply.u64()) else { return ERROR };
+    // SAFETY: checked above; the plugin lends it for the call.
+    unsafe { *channel = if status == OK { open } else { 0 } };
+    status
+}
+
+unsafe extern "C" fn navigation_watch(_: *mut c_void, handler: Option<NavigationFn>, user: *mut c_void) -> Status {
+    register(host::NAVIGATION_WATCH, handler.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn navigation_set_start_channel(_: *mut c_void, channel: u64) -> Status {
+    status(host::NAVIGATION_SET_START_CHANNEL, |request| {
+        request.u64(channel);
+    })
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1669,6 +1691,7 @@ struct Tables {
     commands: CommandsApiV1,
     header: HeaderApiV1,
     profiles: ProfilesApiV1,
+    navigation: NavigationApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1702,6 +1725,7 @@ impl Tables {
             protocol::COMMANDS => (&raw const self.commands).cast(),
             protocol::HEADER => (&raw const self.header).cast(),
             protocol::PROFILES => (&raw const self.profiles).cast(),
+            protocol::NAVIGATION => (&raw const self.navigation).cast(),
             _ => null(),
         }
     }
@@ -1933,6 +1957,14 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_hook: profiles_set_hook,
         get: profiles_get,
+    },
+    navigation: NavigationApiV1 {
+        struct_size: size_of::<NavigationApiV1>() as u32,
+        version: NAVIGATION_INTERFACE_VERSION,
+        context: null_mut(),
+        current: navigation_current,
+        watch: navigation_watch,
+        set_start_channel: navigation_set_start_channel,
     },
 };
 
@@ -2246,6 +2278,12 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
             };
             reply.u8(done);
             written.reply(reply);
+        }
+        plugin::NAVIGATION_OPENED => {
+            let (handler, user, channel) = (call.u64()?, call.u64()?, call.u64()?);
+            // SAFETY: as for a task.
+            let status = unsafe { transmute::<usize, NavigationFn>(handler as usize)(user as *mut c_void, channel) };
+            reply.i32(status);
         }
         plugin::COMMAND => {
             let (run, user) = (call.u64()?, call.u64()?);

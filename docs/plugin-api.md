@@ -136,7 +136,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions` and `profiles`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles` and `navigation`.
 
 ## Host APIs
 
@@ -523,6 +523,18 @@ Keys the host does not know are ignored. Phoenix themes every Nitro profile, fro
 `protoncord.features` reports the site `profiles.received`.
 
 In Rust: `host.profiles()?.set(|profile| ...)` with `Received { account, user, guild, json }`, returning `Option<String>`; `.clear()` and `.get(user)`.
+
+### `protoncord.navigation` v1 (`navigation`, since 1.9)
+
+The channel open in Phoenix's main view, and the channel Phoenix opens when it starts.
+
+- `current(&channel)` writes the channel or DM open now. `PC_NOT_FOUND` before the user has opened one in this session (Phoenix starts on Friends). Needs `account: conversations`.
+- `watch(handler, user)` sets, or with `NULL` removes, the plugin's watcher. It is called with the channel open now, then with each channel the user opens, on a host thread of the plugin's own; Phoenix never waits for it. A channel opened beside the main view does not count. The return value is ignored. The watch ends when the plugin unloads. Needs `account: conversations`.
+- `set_start_channel(channel)` names the channel Phoenix opens when it next starts, as a `discord://-/channels/@me/<channel>` link would; 0 clears it. It stays until changed and is used only while the plugin is switched on. A start with a link or a share of its own (`discord://...`, `--url`, `--share-...`) keeps it. Needs `discord: interface`.
+
+A plugin cannot yet move the running window to a channel: Phoenix opens one only from inside its own interface code, and links it is handed go to whichever Phoenix owns the shared data folder. `PC_UNSUPPORTED` when this Phoenix build has no channel operation (**ProtonnCord → Developer** says why).
+
+In Rust: `host.navigation()?` with `current()` (`Option<u64>`), `watch(|channel| ...)`, `unwatch()` and `set_start_channel(channel)`.
 
 ## Options in Rust
 

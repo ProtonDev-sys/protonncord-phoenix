@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.keep-current-channel",
+  "name": "KeepCurrentChannel",
+  "version": "0.1.0",
+  "library": "protonncord_keep_current_channel_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["navigation", "settings"],
+  "permissions": { "account": ["conversations"], "discord": ["interface"] },
+  "description": "Open the channel you were in when Discord starts.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility", "Servers"],
+  "settings": {
+    "title": "KeepCurrentChannel",
+    "description": "Open the channel you were in when Discord starts.",
+    "items": [
+      {"kind": "text", "title": "On start", "subtitle": "Opens the last channel or DM you had open"}
+    ]
+  }
+}

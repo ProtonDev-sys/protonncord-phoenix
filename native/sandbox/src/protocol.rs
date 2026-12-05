@@ -30,6 +30,8 @@ pub mod plugin {
     pub const MENU_CLICK: u16 = 260;
     /// Running one of the plugin's slash commands.
     pub const COMMAND: u16 = 351;
+    /// A channel the user opened, for the plugin's navigation watcher.
+    pub const NAVIGATION_OPENED: u16 = 565;
 }
 
 /// What the plugin's process asks of the host.
@@ -154,10 +156,13 @@ pub mod host {
 
     pub const PROFILES_SET_HOOK: u16 = 530;
     pub const PROFILES_GET: u16 = 531;
+    pub const NAVIGATION_CURRENT: u16 = 560;
+    pub const NAVIGATION_WATCH: u16 = 561;
+    pub const NAVIGATION_SET_START_CHANNEL: u16 = 562;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 28] = [
+pub const INTERFACES: [&str; 29] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -187,6 +192,7 @@ pub const INTERFACES: [&str; 28] = [
     "protoncord.reserved-25",
     "protoncord.reserved-26",
     protoncord_phoenix_api::PROFILES_INTERFACE_NAME,
+    protoncord_phoenix_api::NAVIGATION_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -214,3 +220,4 @@ pub const COMMANDS: usize = 21;
 pub const HEADER: usize = 22;
 pub const EXPRESSIONS: usize = 23;
 pub const PROFILES: usize = 27;
+pub const NAVIGATION: usize = 28;

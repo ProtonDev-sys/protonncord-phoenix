@@ -813,6 +813,25 @@ typedef struct pc_header_api_v1 {
     /* The decorator's answers changed: every author line shown is asked again. */
     pc_status (PC_CALL *refresh)(void *context);
 } pc_header_api_v1;
+/* Lookup "protoncord.navigation" (since 1.9) with the "navigation"
+ * capability: the channel open in Phoenix's main view, and the channel
+ * Phoenix opens when it starts. current writes the channel open now, or
+ * returns PC_NOT_FOUND before the user has opened one. watch sets, or with
+ * NULL removes, a watcher told the channel open now and then each channel
+ * the user opens, on a host thread of the plugin's own; its return value is
+ * ignored. Both need the account:conversations permission.
+ * set_start_channel names the channel Phoenix opens when it next starts, as
+ * a discord:// link would, or with 0 clears it; it stays until changed and
+ * is used while the plugin is switched on. It needs discord:interface. */
+typedef pc_status (PC_CALL *pc_navigation_fn)(void *user, uint64_t channel);
+typedef struct pc_navigation_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *current)(void *context, uint64_t *channel);
+    pc_status (PC_CALL *watch)(void *context, pc_navigation_fn handler, void *user);
+    pc_status (PC_CALL *set_start_channel)(void *context, uint64_t channel);
+} pc_navigation_api_v1;
 
 /* Lookup "protoncord.profiles" (since 1.9) with the "profiles" capability:
  * the profiles Phoenix receives, and how they are shown. The hook is called
@@ -1122,6 +1141,7 @@ static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 l
 static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
 static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
+static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1169,6 +1189,7 @@ _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 
 _Static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
 _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
+_Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

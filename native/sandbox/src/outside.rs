@@ -1192,6 +1192,29 @@ impl Inner {
             host::HEADER_REFRESH => {
                 reply.i32(self.with(protocol::HEADER, |table: &HeaderApiV1| unsafe { (table.refresh)(table.context) }));
             }
+            host::NAVIGATION_CURRENT => {
+                let mut channel = 0u64;
+                reply.i32(self.with(protocol::NAVIGATION, |table: &NavigationApiV1| unsafe {
+                    (table.current)(table.context, &mut channel)
+                }));
+                reply.u64(channel);
+            }
+            host::NAVIGATION_WATCH => {
+                let (handler, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::NAVIGATION, |table: &NavigationApiV1| unsafe {
+                    if handler == 0 {
+                        (table.watch)(table.context, None, null_mut())
+                    } else {
+                        (table.watch)(table.context, Some(remote_navigation), self.remember([handler, 0], user))
+                    }
+                }));
+            }
+            host::NAVIGATION_SET_START_CHANNEL => {
+                let channel = call.u64()?;
+                reply.i32(self.with(protocol::NAVIGATION, |table: &NavigationApiV1| unsafe {
+                    (table.set_start_channel)(table.context, channel)
+                }));
+            }
             host::BLOCKED_MESSAGES_CONFIGURE => {
                 let flags = call.u32()?;
                 let count = call.count(8)?;
@@ -1560,6 +1583,23 @@ unsafe extern "C" fn remote_menu_click(user: *mut c_void, menu: u32, item: PcStr
             request.u64(remote.functions[0]).u64(remote.user).u32(menu).str(item).str(target);
         });
     });
+}
+
+/// A channel the user opened, delivered on the host thread that serves this
+/// plugin's watch.
+unsafe extern "C" fn remote_navigation(user: *mut c_void, channel: u64) -> Status {
+    contained(PLUGIN_PANICKED, || {
+        // SAFETY: the host passes back what was registered.
+        let Some(remote) = (unsafe { remote(user) }) else {
+            return INVALID_ARGUMENT;
+        };
+        remote
+            .ask(plugin::NAVIGATION_OPENED, |request| {
+                request.u64(remote.functions[0]).u64(remote.user).u64(channel);
+            })
+            .and_then(|reply| Reader::new(&reply).i32().ok())
+            .unwrap_or(INVALID_STATE)
+    })
 }
 
 /// A gateway event, delivered on the host thread that serves this

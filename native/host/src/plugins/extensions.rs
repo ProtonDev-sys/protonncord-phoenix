@@ -32,6 +32,7 @@ pub(super) fn revoke(owner: u64) {
     crate::expressions::revoke(owner);
     crate::reactions::revoke(owner);
     crate::profiles::revoke(owner);
+    crate::navigation::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -320,6 +321,72 @@ pub(super) unsafe extern "C" fn refresh_header(context: *mut c_void) -> Status {
         };
         crate::header::refresh(context.generation.id());
         OK
+    })
+}
+
+pub(super) unsafe extern "C" fn navigation_current(context: *mut c_void, channel: *mut u64) -> Status {
+    catch_host_status(|| {
+        if channel.is_null() || !channel.is_aligned() {
+            return INVALID_ARGUMENT;
+        }
+        let (_context, _guard) = match permitted(context, "navigation", &["account:conversations"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let (status, open) = match crate::navigation::current() {
+            Ok(open) => (OK, open),
+            Err(status) => (status, 0),
+        };
+        // SAFETY: checked above; the plugin lends it for the call.
+        unsafe { *channel = open };
+        status
+    })
+}
+
+pub(super) unsafe extern "C" fn navigation_watch(
+    context: *mut c_void,
+    handler: Option<protoncord_phoenix_api::NavigationFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "navigation", &["account:conversations"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(handler) = handler else {
+            crate::navigation::revoke(owner);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let deliver: crate::navigation::Deliver = Box::new(move |channel| {
+            // A draining or faulted plugin is told no more.
+            let _guard = generation.try_enter()?;
+            // SAFETY: the plugin registered `handler` with `user`.
+            catch_plugin_status(|| unsafe { handler(user as *mut c_void, channel) });
+            Some(())
+        });
+        let status = crate::navigation::watch(owner, deliver);
+        if status == OK && !context.generation.is_active() {
+            crate::navigation::revoke(owner);
+            return INVALID_STATE;
+        }
+        status
+    })
+}
+
+pub(super) unsafe extern "C" fn navigation_set_start_channel(context: *mut c_void, channel: u64) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "navigation", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if !crate::navigation::installed() {
+            return UNSUPPORTED;
+        }
+        let Ok(home) = crate::home_directory() else { return ERROR };
+        crate::navigation::set_start_channel(&home.join("data"), &context.id, channel)
     })
 }
 
