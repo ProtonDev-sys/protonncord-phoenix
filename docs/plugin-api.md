@@ -301,7 +301,11 @@ Adds items to Phoenix's menus, and tells the plugin which was clicked on what.
 - `set_items(items, count)` replaces the plugin's items, at most `PC_MAX_MENU_ITEMS` (32); none removes them. An item (`pc_menu_item_v1`) names the kind of menu (`PC_MENU_*`), an ID of 1 to 64 printable ASCII characters that comes back on a click, a label of 1 to 64 characters, and an icon. Items go at the end of the menu, below a line, in the order plugins set them.
 - `PC_MENU_ITEM_NEEDS_TEXT` shows the item only on messages that have text.
 - `PC_MENU_ITEM_NEEDS_STICKER` (2) shows it only on messages that have a sticker.
-- `PC_MENU_ITEM_NEEDS_ATTACHMENT` (4) shows it only on messages that have an attachment, and never in a conversation Secure Messaging protects. The two are new: a 1.9 host without them returns `PC_INVALID_ARGUMENT`, so set the items again without the flag.
+- `PC_MENU_ITEM_NEEDS_ATTACHMENT` (4) shows it only on messages that have an attachment, and never in a conversation Secure Messaging protects.
+- `PC_MENU_ITEM_NEEDS_MANAGE` (8) shows it only on messages the signed-in user may manage: their own, and others' in a server they own or where their roles give Administrator or Manage Messages. A channel's own permission overrides are not read, so Discord may still refuse in a channel that takes the permission away.
+- `PC_MENU_ITEM_NEEDS_EMBEDS` (16) shows it only on messages that show embeds: they have some and `SUPPRESS_EMBEDS` is not set.
+- `PC_MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS` (32) shows it only on messages with `SUPPRESS_EMBEDS` set.
+- An item with several `NEEDS_` flags shows only where all of them are met. All but `NEEDS_TEXT` are new: a 1.9 host without them returns `PC_INVALID_ARGUMENT`, so set the items again without the flag.
 - The icon is one of Phoenix's own, as on its items: `PC_MENU_ICON_COPY` (Copy Text), `_LINK` (Copy Message Link), `_ID` (Copy Message ID), `_SEARCH` (Search with Google), `_OPEN` (an arrow out of a box, as on opening a link outside Phoenix) and `_DETAILS` (an i in a circle). `PC_MENU_ICON_NONE` leaves the label where an icon would be. An icon this host does not know shows none.
 - `set_handler(handler, user)` sets the function told about clicks: the kind of menu, the item's ID and a JSON object for what the menu was opened on. It runs on a host worker thread, so it may block, show a window or copy. A click starts the five seconds in which the plugin may use the clipboard.
 

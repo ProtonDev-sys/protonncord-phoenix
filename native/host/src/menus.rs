@@ -8,8 +8,9 @@
 //! first set them, below a separator of their own.
 
 use protoncord_phoenix_api::{
-    MENU_CHANNEL, MENU_EMOJI, MENU_GUILD, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_STICKER, MENU_ITEM_NEEDS_TEXT,
-    MENU_LINK, MENU_MEDIA, MENU_MESSAGE, MENU_USER,
+    MENU_CHANNEL, MENU_EMOJI, MENU_GUILD, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_EMBEDS, MENU_ITEM_NEEDS_MANAGE,
+    MENU_ITEM_NEEDS_STICKER, MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS, MENU_ITEM_NEEDS_TEXT, MENU_LINK, MENU_MEDIA,
+    MENU_MESSAGE, MENU_USER,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -22,7 +23,14 @@ use std::{
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
 
 /// The flags an item may have, all about the message it is on.
-const ITEM_FLAGS: u32 = MENU_ITEM_NEEDS_TEXT | MENU_ITEM_NEEDS_STICKER | MENU_ITEM_NEEDS_ATTACHMENT;
+const ITEM_FLAGS: u32 = MENU_ITEM_NEEDS_TEXT
+    | MENU_ITEM_NEEDS_STICKER
+    | MENU_ITEM_NEEDS_ATTACHMENT
+    | MENU_ITEM_NEEDS_MANAGE
+    | MENU_ITEM_NEEDS_EMBEDS
+    | MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS;
+/// Discord's `SUPPRESS_EMBEDS` message flag.
+const SUPPRESS_EMBEDS: u32 = 1 << 2;
 
 /// A bit for each kind of menu this build can add to: the message menu, and
 /// the others whose hooks were installed (see `support`).
@@ -64,7 +72,7 @@ impl Item {
         let id_ok = (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic());
         let label = label.trim();
         let label_ok = (1..=MAX_LABEL).contains(&label.chars().count()) && !label.chars().any(char::is_control);
-        // Only a message has text, stickers or attachments to need.
+        // Only a message has text, stickers, attachments or embeds to need.
         let flags_ok = flags & !ITEM_FLAGS == 0 && (menu == MENU_MESSAGE || flags == 0);
         if !id_ok || !label_ok || !(MENU_MESSAGE..=MENU_LINK).contains(&menu) || !flags_ok {
             return Err(false);
@@ -148,7 +156,8 @@ pub(crate) struct Shown {
 
 /// The items to add to a menu opened on `target` that takes items of these
 /// kinds, in order. Image and link items need an image or a link, and an
-/// item may need the message's text, a sticker or an attachment.
+/// item may need the message's text, a sticker, an attachment, a message
+/// the user may manage, or embeds shown or suppressed.
 pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
     let has = target.has();
     let needs_met = move |flags: u32| flags & ITEM_FLAGS & !has == 0;
@@ -263,6 +272,9 @@ impl Target {
         flag(message.content.as_deref().is_some_and(|text| !text.is_empty()), MENU_ITEM_NEEDS_TEXT)
             | flag(!message.stickers.is_empty(), MENU_ITEM_NEEDS_STICKER)
             | flag(!message.attachments.is_empty(), MENU_ITEM_NEEDS_ATTACHMENT)
+            | flag(message.manage, MENU_ITEM_NEEDS_MANAGE)
+            | flag(message.embeds > 0 && message.flags & SUPPRESS_EMBEDS == 0, MENU_ITEM_NEEDS_EMBEDS)
+            | flag(message.flags & SUPPRESS_EMBEDS != 0, MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS)
     }
 
     /// The JSON object a plugin is given. Without `read_selected` a
@@ -321,6 +333,10 @@ pub(crate) struct MessageTarget {
     pub(crate) stickers: Vec<(u64, String)>,
     /// Its attachments, empty where its text is not the plugin's to read.
     pub(crate) attachments: Vec<AttachmentTarget>,
+    /// The signed-in account wrote it, or may manage messages where it is.
+    pub(crate) manage: bool,
+    /// How many embeds it has.
+    pub(crate) embeds: usize,
 }
 
 /// One of a message's attachments.
@@ -446,6 +462,10 @@ const MESSAGE_CHANNEL: usize = 0x1e0;
 const MESSAGE_FLAGS: usize = 0x200;
 const MESSAGE_KIND: usize = 0x29d;
 const MESSAGE_ATTACHMENTS: usize = 0x90;
+/// The embeds `Vec`'s length: its capacity is at +0xa8, its pointer at +0xb0.
+const MESSAGE_EMBEDS_LENGTH: usize = 0xb8;
+/// Discord allows ten embeds on a message; a length past this is not one.
+const MAX_EMBEDS: usize = 64;
 // `Attachment`, from its serializer in 2208 and 2498 (`"Attachment"`
 // followed by its field names), and the 0x230 bytes a `Vec<Attachment>`
 // steps by. `filename` and `url` are `Arc<str>`, `content_type` an
@@ -467,6 +487,28 @@ const USER_GLOBAL_NAME: usize = 0x10 + 0x48;
 /// Messaging protects it, or that is not known.
 pub(crate) fn protected(account: u64, channel_id: u64) -> bool {
     account == 0 || crate::policy::try_is_protected(account, channel_id) != Some(false)
+}
+
+/// Discord's `ADMINISTRATOR` and `MANAGE_MESSAGES` permissions.
+const ADMINISTRATOR: u64 = 1 << 3;
+const MANAGE_MESSAGES: u64 = 1 << 13;
+
+/// Whether what Phoenix knows of `author` in a server lets them manage its
+/// messages: they own the server, or their roles give Administrator or
+/// Manage Messages. A member Phoenix has not loaded does not.
+fn manages(author: &crate::members::Author) -> bool {
+    author.owner
+        || author.member.as_ref().is_some_and(|member| member.permissions & (ADMINISTRATOR | MANAGE_MESSAGES) != 0)
+}
+
+/// Whether the account may manage the messages of `channel`, as its roles
+/// in the channel's server say. The channel's own permission overrides are
+/// not read, and a DM has no one who may.
+fn may_manage(account: u64, channel: u64) -> bool {
+    let Some(store) = crate::events::store() else { return false };
+    crate::members::channel_server(store, channel)
+        .and_then(|server| crate::members::author(store, server, account))
+        .is_some_and(|author| manages(&author))
 }
 
 /// Text of a `String` kept as capacity, pointer and length, if it is
@@ -569,6 +611,10 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
                     .collect(),
                 // A protected conversation's attachments are sealed.
                 attachments: if protected { Vec::new() } else { attachments(message) },
+                manage: account != 0 && (author_id == account || may_manage(account, channel_id)),
+                embeds: Some(message.add(MESSAGE_EMBEDS_LENGTH).cast::<usize>().read())
+                    .filter(|&length| length <= MAX_EMBEDS)
+                    .unwrap_or(0),
             }),
         })
     }
@@ -592,7 +638,7 @@ mod tests {
         assert_eq!(Item::new(MENU_MESSAGE, 0, "has space", "Copy"), Err(false));
         assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", ""), Err(false));
         assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", "a\nb"), Err(false));
-        assert_eq!(Item::new(MENU_MESSAGE, 8, "copy", "Copy"), Err(false));
+        assert_eq!(Item::new(MENU_MESSAGE, 64, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(99, 0, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(protoncord_phoenix_api::MENU_EMOJI, 0, "copy", "Copy"), Err(true));
         assert_eq!(Item::new(MENU_LINK + 1, 0, "copy", "Copy"), Err(false));
@@ -629,6 +675,8 @@ mod tests {
                 flags: 4,
                 stickers: Vec::new(),
                 attachments: Vec::new(),
+                manage: false,
+                embeds: 0,
             }),
             ..Target::default()
         };
@@ -771,6 +819,49 @@ mod tests {
             json!([{"id": "5", "filename": "a.txt", "url": "https://x/a.txt", "content_type": null, "size": 0}])
         );
         revoke(owner);
+    }
+
+    #[test]
+    fn embed_items_show_only_on_messages_managed_with_embeds_shown_or_suppressed() {
+        let owner = 0xfeed_0008;
+        set_items(
+            owner,
+            vec![
+                Item::new(MENU_MESSAGE, MENU_ITEM_NEEDS_MANAGE | MENU_ITEM_NEEDS_EMBEDS, "hide", "Hide").unwrap(),
+                Item::new(MENU_MESSAGE, MENU_ITEM_NEEDS_MANAGE | MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS, "show", "Show").unwrap(),
+            ],
+        );
+        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_MANAGE, "x", "X"), Err(false));
+        let shown = |message: MessageTarget| -> Vec<String> {
+            items(&[MENU_MESSAGE], &Target { message: Some(message), ..Target::default() })
+                .into_iter()
+                .filter(|shown| shown.owner == owner)
+                .map(|shown| shown.id)
+                .collect()
+        };
+        let plain = MessageTarget { id: 1, channel_id: 1, manage: true, ..Default::default() };
+        assert!(shown(plain.clone()).is_empty());
+        let embeds = MessageTarget { embeds: 1, ..plain.clone() };
+        assert_eq!(shown(embeds.clone()), ["hide"]);
+        let suppressed = MessageTarget { flags: SUPPRESS_EMBEDS | 1 << 12, ..plain };
+        assert_eq!(shown(suppressed.clone()), ["show"]);
+        // Embeds still listed on a suppressed message are not shown ones.
+        assert_eq!(shown(MessageTarget { embeds: 1, ..suppressed.clone() }), ["show"]);
+        // A message the user may not manage: neither.
+        assert!(shown(MessageTarget { manage: false, ..embeds }).is_empty());
+        assert!(shown(MessageTarget { manage: false, ..suppressed }).is_empty());
+        revoke(owner);
+    }
+
+    #[test]
+    fn owners_administrators_and_message_managers_manage() {
+        use crate::members::{Author, Member};
+        let with = |permissions: u64| Author { owner: false, member: Some(Member { roles: Vec::new(), permissions }) };
+        assert!(manages(&Author { owner: true, member: None }));
+        assert!(manages(&with(MANAGE_MESSAGES | 1)));
+        assert!(manages(&with(ADMINISTRATOR)));
+        assert!(!manages(&with(1 << 11)));
+        assert!(!manages(&Author { owner: false, member: None }));
     }
 
     #[test]

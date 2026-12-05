@@ -3182,23 +3182,79 @@ fn media_under(window: HWND, captures: &Path, name: &str, stamp: &str) -> Result
     Ok((lines, share))
 }
 
-/// Sends a line with an image link, takes its embed off from its menu,
-/// checks Discord took it off, then puts it back and checks it is shown.
+/// Opens the menu of the sent `line`, shown in `lines`, checks it reads
+/// each of `wanted` and none of `unwanted` (whole items: "Suppress Embeds"
+/// is not "Unsuppress Embeds"), then clicks `click`, or closes it.
+fn menu_reads(
+    window: HWND,
+    captures: &Path,
+    name: &str,
+    (line, lines): (&str, &[screen::Line]),
+    wanted: &[&str],
+    unwanted: &[&str],
+    click: Option<&str>,
+) -> Result {
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    let (x, y) = sent.center();
+    screen::right_click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let menu = screen::capture(window)?;
+    menu.save(&captures.join(format!("{name}-menu.bmp")));
+    let shown = screen::read_text(&menu)?;
+    let items: Vec<String> = shown.iter().map(|shown| squeezed(&shown.text)).collect();
+    let fail = |why: String| {
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        Err(why)
+    };
+    if !items.iter().any(|text| text.contains("copytext")) {
+        return fail(format!("the message's menu did not open; see {name}-menu.bmp"));
+    }
+    if let Some(missing) = wanted.iter().find(|item| !items.contains(&squeezed(item))) {
+        return fail(format!("the menu has no {missing}; see {name}-menu.bmp"));
+    }
+    if let Some(extra) = unwanted.iter().find(|item| items.contains(&squeezed(item))) {
+        return fail(format!("{extra} shows on a message it is not for; see {name}-menu.bmp"));
+    }
+    match click {
+        Some(item) => click_item(window, captures, name, &shown, item),
+        None => {
+            screen::press_escape(window);
+            thread::sleep(Duration::from_secs(1));
+            Ok(())
+        }
+    }
+}
+
+/// Checks a line without a link offers neither item. Then sends a line
+/// with an image link, checks its menu offers only Suppress Embeds, takes
+/// its embed off and checks Discord took it off, then checks the menu
+/// offers only Unsuppress Embeds, puts it back and checks it is shown.
 fn suppress_and_unsuppress_embeds(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ITEMS: [&str; 2] = ["Suppress Embeds", "Unsuppress Embeds"];
     let window = open_the_test_dm(phoenix, captures, "embeds")?;
+    // Both lines are sent first: once a menu closes, typing no longer
+    // reaches the composer.
+    let (plain, _) = send_another(window, captures, "embeds-plain", "embeds check without a link")?;
     let (line, _) = send_another(window, captures, "embeds", "embeds check https://cdn.discordapp.com/embed/avatars/0.png")?;
     let stamp = line.rsplit(' ').next().unwrap_or_default();
     let (lines, before) = media_under(window, captures, "embeds-shown", stamp)?;
     if before < 0.02 {
         return Err(format!("no embed is shown under the sent line ({:.1}%); see embeds-shown.bmp", before * 100.0));
     }
-    pick_from_the_menu(window, captures, "embeds-suppress", &line, &lines, "Suppress Embeds")?;
+    menu_reads(window, captures, "embeds-plain", (&plain, &lines), &[], &ITEMS, None)?;
+    menu_reads(window, captures, "embeds-suppress", (&line, &lines), &ITEMS[..1], &ITEMS[1..], Some(ITEMS[0]))?;
     thread::sleep(Duration::from_secs(4));
     let (lines, hidden) = media_under(window, captures, "embeds-suppressed", stamp)?;
     if hidden > before / 4.0 {
         return Err(format!("the embed is still shown ({:.1}%, was {:.1}%); see embeds-suppressed.bmp", hidden * 100.0, before * 100.0));
     }
-    pick_from_the_menu(window, captures, "embeds-unsuppress", &line, &lines, "Unsuppress Embeds")?;
+    menu_reads(window, captures, "embeds-unsuppress", (&line, &lines), &ITEMS[1..], &ITEMS[..1], Some(ITEMS[1]))?;
     let deadline = Instant::now() + Duration::from_secs(20);
     let shown = loop {
         thread::sleep(Duration::from_secs(2));

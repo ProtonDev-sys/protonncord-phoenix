@@ -15,7 +15,7 @@
     "title": "UnsuppressEmbeds",
     "description": "Show or hide a message's link embeds from its menu.",
     "items": [
-      {"kind": "text", "title": "Menu items", "subtitle": "Unsuppress Embeds and Suppress Embeds, on your messages and where you may manage messages"}
+      {"kind": "text", "title": "Menu items", "subtitle": "On messages you may manage: Unsuppress Embeds when they were taken off, Suppress Embeds when shown"}
     ]
   }
 }
