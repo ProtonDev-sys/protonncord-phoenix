@@ -24,6 +24,8 @@ use std::{
 };
 
 pub const ABI_MAJOR: u16 = 1;
+mod chat;
+pub use chat::*;
 mod client;
 pub use client::*;
 mod events;

@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.unsuppress-embeds",
+  "name": "UnsuppressEmbeds",
+  "version": "0.1.0",
+  "library": "protonncord_unsuppress_embeds_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "chat", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["send", "read_selected"] },
+  "description": "Show or hide a message's link embeds from its menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "UnsuppressEmbeds",
+    "description": "Show or hide a message's link embeds from its menu.",
+    "items": [
+      {"kind": "text", "title": "Menu items", "subtitle": "Unsuppress Embeds and Suppress Embeds, on your messages and where you may manage messages"}
+    ]
+  }
+}

@@ -1373,6 +1373,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-unsuppress-embeds-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-view-raw-plugin"
 version = "0.3.0"
 dependencies = [

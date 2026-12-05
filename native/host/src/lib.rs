@@ -2,6 +2,7 @@
 
 mod backdrop;
 mod blocked_messages;
+mod chat;
 mod client;
 mod code;
 mod commands;

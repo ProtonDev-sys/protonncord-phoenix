@@ -476,6 +476,17 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(hide_and_show_media),
 }, Check {
+    folder: "unsuppress-embeds",
+    lines: &[
+        "[protonncord.unsuppress-embeds] active",
+        "suppressed a message's embeds",
+        "unsuppressed a message's embeds",
+        "[chat] a plugin edited a message",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(suppress_and_unsuppress_embeds),
+}, Check {
     folder: "image-link",
     lines: &["[protonncord.image-link] active", "a plugin changed how a message is drawn"],
     environment: &[],
@@ -1973,7 +1984,10 @@ fn pick_from_the_menu(window: HWND, captures: &Path, name: &str, line: &str, lin
         let text = squeezed(text);
         text.ends_with(&wanted) && text.len() <= wanted.len() + 2
     };
-    let Some(entry) = shown.iter().find(|shown| is_item(&shown.text)) else {
+    // An exact reading first, so "Suppress Embeds" is not taken for
+    // "Unsuppress Embeds".
+    let exact = shown.iter().find(|shown| squeezed(&shown.text) == wanted);
+    let Some(entry) = exact.or_else(|| shown.iter().find(|shown| is_item(&shown.text))) else {
         let read: Vec<&str> = shown.iter().map(|shown| shown.text.as_str()).collect();
         return Err(format!("the message's menu has no \"{item}\"; the window reads {read:?}"));
     };
@@ -2079,6 +2093,38 @@ fn media_under(window: HWND, captures: &Path, name: &str, stamp: &str) -> Result
         .ok_or_else(|| format!("the sent line is not shown; see {name}.bmp"))?;
     let share = blurple_under(&capture, sent.bottom, 260);
     Ok((lines, share))
+}
+
+/// Sends a line with an image link, takes its embed off from its menu,
+/// checks Discord took it off, then puts it back and checks it is shown.
+fn suppress_and_unsuppress_embeds(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "embeds")?;
+    let (line, _) = send_another(window, captures, "embeds", "embeds check https://cdn.discordapp.com/embed/avatars/0.png")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let (lines, before) = media_under(window, captures, "embeds-shown", stamp)?;
+    if before < 0.02 {
+        return Err(format!("no embed is shown under the sent line ({:.1}%); see embeds-shown.bmp", before * 100.0));
+    }
+    pick_from_the_menu(window, captures, "embeds-suppress", &line, &lines, "Suppress Embeds")?;
+    thread::sleep(Duration::from_secs(4));
+    let (lines, hidden) = media_under(window, captures, "embeds-suppressed", stamp)?;
+    if hidden > before / 4.0 {
+        return Err(format!("the embed is still shown ({:.1}%, was {:.1}%); see embeds-suppressed.bmp", hidden * 100.0, before * 100.0));
+    }
+    pick_from_the_menu(window, captures, "embeds-unsuppress", &line, &lines, "Unsuppress Embeds")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let shown = loop {
+        thread::sleep(Duration::from_secs(2));
+        let (_, shown) = media_under(window, captures, "embeds-back", stamp)?;
+        if shown >= before / 2.0 || Instant::now() > deadline {
+            break shown;
+        }
+    };
+    if shown < before / 2.0 {
+        return Err(format!("the embed did not come back ({:.1}%, was {:.1}%); see embeds-back.bmp", shown * 100.0, before * 100.0));
+    }
+    println!("The embed under the line: {:.1}%, suppressed {:.1}%, back {:.1}%.", before * 100.0, hidden * 100.0, shown * 100.0);
+    Ok(())
 }
 
 /// Sends a line with an image link, hides its media from its menu, checks

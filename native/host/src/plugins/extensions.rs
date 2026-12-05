@@ -854,6 +854,17 @@ pub(super) unsafe extern "C" fn hide_quest_bar(context: *mut c_void, hidden: u8)
     })
 }
 
+pub(super) unsafe extern "C" fn chat_edit_message(context: *mut c_void, channel: u64, message: u64, edit: PcStr) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "chat", &["messages:send"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(edit) = pc_str(edit, "message edit") else { return INVALID_ARGUMENT };
+        crate::chat::edit_message(channel, message, edit)
+    })
+}
+
 pub(super) unsafe extern "C" fn expressions_set_rules(context: *mut c_void, rules: PcStr) -> Status {
     catch_host_status(|| {
         let (context, _guard) = match permitted(context, "expressions", &["discord:interface"]) {

@@ -56,6 +56,7 @@ use protoncord_phoenix_api::{
     NET_INTERFACE_VERSION, NetApiV1, REQUESTS_INTERFACE_VERSION, RequestsApiV1, SEND_INTERFACE_VERSION, SendApiV1,
     CLIENT_INTERFACE_VERSION, ClientApiV1,
     EXPRESSIONS_INTERFACE_VERSION, ExpressionsApiV1,
+    CHAT_INTERFACE_VERSION, ChatApiV1,
     RENDER_INTERFACE_VERSION, RenderApiV1,
     THEME_INTERFACE_VERSION, ThemeApiV1,
     MENUS_INTERFACE_VERSION, MenusApiV1,
@@ -373,6 +374,7 @@ struct PluginContext {
     events: EventsApiV1,
     commands: CommandsApiV1,
     header: HeaderApiV1,
+    chat: ChatApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -599,6 +601,12 @@ impl PluginContext {
                 set_rules: extensions::expressions_set_rules,
                 react: extensions::expressions_react,
             },
+            chat: ChatApiV1 {
+                struct_size: size_of::<ChatApiV1>() as u32,
+                version: CHAT_INTERFACE_VERSION,
+                context: null_mut(),
+                edit_message: extensions::chat_edit_message,
+            },
             render: RenderApiV1 {
                 struct_size: size_of::<RenderApiV1>() as u32,
                 version: RENDER_INTERFACE_VERSION,
@@ -676,6 +684,7 @@ impl PluginContext {
             (&raw mut (*raw).events.context).write(pointer);
             (&raw mut (*raw).commands.context).write(pointer);
             (&raw mut (*raw).header.context).write(pointer);
+            (&raw mut (*raw).chat.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3098,6 +3107,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Send => (&raw const context.send).cast(),
                     LiveInterface::Client => (&raw const context.client).cast(),
                     LiveInterface::Expressions => (&raw const context.expressions).cast(),
+                    LiveInterface::Chat => (&raw const context.chat).cast(),
                     LiveInterface::Render => (&raw const context.render).cast(),
                     LiveInterface::Theme => (&raw const context.theme).cast(),
                     LiveInterface::Menus => (&raw const context.menus).cast(),
