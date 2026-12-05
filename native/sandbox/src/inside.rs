@@ -1347,6 +1347,59 @@ unsafe extern "C" fn sound_clear_key_sounds(_: *mut c_void) -> Status {
     status(host::SOUND_CLEAR_KEY_SOUNDS, |_| {})
 }
 
+unsafe extern "C" fn channels_guild(_: *mut c_void, guild: PcId, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::CHANNELS_GUILD, |request| {
+                request.u64(guild);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn channels_member(_: *mut c_void, guild: PcId, user: PcId, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::CHANNELS_MEMBER, |request| {
+                request.u64(guild).u64(user);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn channels_guilds(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe { written(ask(host::CHANNELS_GUILDS, |_| {}), sink) }
+}
+
+unsafe extern "C" fn channels_channel(_: *mut c_void, channel: PcId, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe {
+        written(
+            ask(host::CHANNELS_CHANNEL, |request| {
+                request.u64(channel);
+            }),
+            sink,
+        )
+    }
+}
+
 unsafe extern "C" fn chat_edit_message(_: *mut c_void, channel: u64, message: u64, edit: PcStr) -> Status {
     // SAFETY: the plugin lends the edit for this call.
     let edit = check!(unsafe { text(edit) });
@@ -1948,6 +2001,7 @@ struct Tables {
     navigation: NavigationApiV1,
     presence: PresenceApiV1,
     sound: SoundApiV1,
+    channels: ChannelsApiV1,
     chat: ChatApiV1,
     actions: ActionsApiV1,
     audio: AudioApiV1,
@@ -1987,6 +2041,7 @@ impl Tables {
             protocol::NAVIGATION => (&raw const self.navigation).cast(),
             protocol::PRESENCE => (&raw const self.presence).cast(),
             protocol::SOUND => (&raw const self.sound).cast(),
+            protocol::CHANNELS => (&raw const self.channels).cast(),
             protocol::CHAT => (&raw const self.chat).cast(),
             protocol::ACTIONS => (&raw const self.actions).cast(),
             protocol::AUDIO => (&raw const self.audio).cast(),
@@ -2250,6 +2305,15 @@ static TABLES: Tables = Tables {
         stop: sound_stop,
         add_key_sound: sound_add_key_sound,
         clear_key_sounds: sound_clear_key_sounds,
+    },
+    channels: ChannelsApiV1 {
+        struct_size: size_of::<ChannelsApiV1>() as u32,
+        version: CHANNELS_INTERFACE_VERSION,
+        context: null_mut(),
+        guild: channels_guild,
+        member: channels_member,
+        guilds: channels_guilds,
+        channel: channels_channel,
     },
     chat: ChatApiV1 {
         struct_size: size_of::<ChatApiV1>() as u32,

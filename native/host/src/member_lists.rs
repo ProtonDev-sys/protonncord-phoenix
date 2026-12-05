@@ -32,7 +32,7 @@ const MOST_MEMBERS: usize = 5000;
 const MOST_CHANNELS: usize = 20_000;
 
 static WATCHING: AtomicBool = AtomicBool::new(false);
-static STATE: Mutex<State> = Mutex::new(State { guilds: None, channels: None });
+static STATE: Mutex<State> = Mutex::new(State { guilds: None, channels: None, counts: None });
 
 /// Starts keeping members; called when a plugin is given the actions
 /// interface.
@@ -64,6 +64,8 @@ struct State {
     guilds: Option<Bounded<u64, Bounded<u64, Member>>>,
     /// Each channel's server, as dispatches name them.
     channels: Option<Bounded<u64, u64>>,
+    /// Each server's member and online counts, from its member list.
+    counts: Option<Bounded<u64, (u64, u64)>>,
 }
 
 /// A map that forgets what was added first once it holds `most`.
@@ -145,6 +147,25 @@ fn named(kind: u32, value: &Value) -> (u64, u64, Vec<Member>) {
     (guild, channel, found)
 }
 
+/// A member list's member and online counts.
+fn counts(kind: u32, value: &Value) -> Option<(u64, u64)> {
+    (kind == MEMBER_LIST).then_some(())?;
+    Some((value["member_count"].as_u64()?, value["online_count"].as_u64()?))
+}
+
+/// The member and online counts of a server's member list, as Discord last
+/// sent them.
+pub(crate) fn counts_of(guild: u64) -> Option<(u64, u64)> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner).counts.as_ref()?.values.get(&guild).copied()
+}
+
+/// The name a server's member list or chat last showed for a member.
+pub(crate) fn name_of(guild: u64, user: u64) -> Option<String> {
+    let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let member = state.guilds.as_ref()?.values.get(&guild)?.values.get(&user)?;
+    (!member.name.is_empty()).then(|| member.name.clone())
+}
+
 /// Reads one dispatch the events hook copied.
 pub(crate) fn learn(kind: u32, data: &[u8]) {
     let Ok(value) = serde_json::from_slice::<Value>(data) else { return };
@@ -153,6 +174,13 @@ pub(crate) fn learn(kind: u32, data: &[u8]) {
         return;
     }
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(counts) = counts(kind, &value) {
+        let known = state.counts.get_or_insert_with(|| Bounded::new(MOST_GUILDS));
+        match known.values.get_mut(&guild) {
+            Some(known) => *known = counts,
+            None => known.insert(guild, counts),
+        }
+    }
     if channel != 0 {
         state.channels.get_or_insert_with(|| Bounded::new(MOST_CHANNELS)).insert(channel, guild);
     }
@@ -232,6 +260,14 @@ mod tests {
         assert_eq!(named(MEMBERS_CHUNK, &chunk).2, [Member { id: 8, name: "fay".into(), bot: false }]);
         let dm = json!({"channel_id": "5", "author": {"id": "4"}});
         assert_eq!(named(EVENT_MESSAGE_CREATE, &dm).0, 0);
+    }
+
+    #[test]
+    fn a_member_list_counts_its_members() {
+        let list = json!({"guild_id": "9", "member_count": 12, "online_count": 5, "ops": []});
+        assert_eq!(counts(MEMBER_LIST, &list), Some((12, 5)));
+        assert_eq!(counts(MEMBERS_CHUNK, &list), None);
+        assert_eq!(counts(MEMBER_LIST, &json!({"guild_id": "9", "ops": []})), None);
     }
 
     #[test]

@@ -276,6 +276,30 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(copy_from_the_server_menu),
 }, Check {
+    folder: "server-info",
+    lines: &["[protonncord.server-info] active", "showing a server's info", "copied a server's info"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(show_a_servers_info),
+}, Check {
+    folder: "permissions-viewer",
+    lines: &["[protonncord.permissions-viewer] active", "showing a server's permissions", "showing a member's permissions"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(view_permissions),
+}, Check {
+    folder: "implicit-relationships",
+    lines: &["[protonncord.implicit-relationships] active", "people who are not friends"],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(list_who_is_not_a_friend),
+}, Check {
+    folder: "mutual-group-dms",
+    lines: &["[protonncord.mutual-group-dms] active", "the account is in", "showed mutual group DMs on a profile"],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(show_mutual_groups),
+}, Check {
     folder: "link-menu-check",
     lines: &["[protoncord.link-menu-check] active", "copied the link"],
     environment: &[],
@@ -4295,6 +4319,137 @@ fn copy_from_the_server_menu(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err("the server menu's item was told of a server other than the one Copy Server ID gives".into());
     }
     println!("The server menu's item was told the ID Copy Server ID gives.");
+    Ok(())
+}
+
+/// The test server's ID, from Phoenix's own Copy Server ID in the menu on
+/// its name above its channels (`at`). It is not printed.
+fn copy_the_test_servers_id(window: HWND, captures: &Path, name: &str, at: (i32, i32)) -> Result<String> {
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, &format!("{name}-native"), at, Some("Hide Muted Channels"), "Copy Server Info")?;
+    let submenu = screen::capture(window)?;
+    click_item(window, captures, &format!("{name}-submenu"), &screen::read_text(&submenu)?, "Copy Server ID")?;
+    let id = copied(&before)?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Copy Server ID copied something that is not an ID".into());
+    }
+    Ok(id)
+}
+
+/// ServerInfo: Server Info on the test server's menu shows a window with
+/// its name, creation date, owner and roles, and its Copy button copies the
+/// ID Phoenix's own Copy Server ID gives.
+fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
+    const TITLE: &str = "Server info";
+    let _saved = crate::clipboard::Saved::take();
+    let (window, header) = open_the_test_server(phoenix, captures, "server-info")?;
+    let id = copy_the_test_servers_id(window, captures, "server-info", header)?;
+    click_in_menu(window, captures, "server-info", header, Some("Hide Muted Channels"), "Server Info")?;
+    let (dialog, lines) = plugin_window(phoenix, captures, TITLE, "server-info-window")?;
+    let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
+    for wanted in [TEST_SERVER, "Created:", "Owner", "Roles:", "Members"] {
+        if !read.contains(&squeezed(wanted)) {
+            return Err(format!("the window does not show \"{wanted}\"; see server-info-window.bmp"));
+        }
+    }
+    press(phoenix, dialog, TITLE, "Copy")?;
+    let text = copied(&Some(id.clone()))?;
+    if !text.starts_with(TEST_SERVER) || !text.lines().any(|line| line == format!("ID: {id}")) {
+        return Err("Copy did not copy the server's name and the ID Copy Server ID gives".into());
+    }
+    let shown: Vec<&str> = text.lines().filter(|line| !line.starts_with("ID:")).collect();
+    println!("Server Info showed and copied the server Copy Server ID names: {shown:?}.");
+    Ok(())
+}
+
+/// The test server's other text channel, which has the account's join
+/// message; the test channel's authors are an app's webhook, no member.
+const JOIN_CHANNEL: &str = "landing";
+/// The account's join message there reads "<name> just landed."; the name
+/// is in a display font the OCR does not read.
+const JOINED: &str = "justlanded";
+
+/// PermissionsViewer: Server Permissions on the test server's menu lists
+/// its roles and @everyone; Permissions on the account's own menu, opened
+/// from its name on its join message in #landing (opened to read), says
+/// what it may do there.
+fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (window, header) = open_the_test_server(phoenix, captures, "permissions")?;
+    click_in_menu(window, captures, "permissions-server", header, Some("Hide Muted Channels"), "Server Permissions")?;
+    let (dialog, lines) = plugin_window(phoenix, captures, "Server permissions", "permissions-server-window")?;
+    let read: String = lines.iter().map(|shown| squeezed(&shown.text)).collect();
+    for wanted in [TEST_SERVER, "@everyone"] {
+        if !read.contains(&squeezed(wanted)) {
+            let lines: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+            return Err(format!("the window does not show \"{wanted}\" (it reads {lines:?}); see permissions-server-window.bmp"));
+        }
+    }
+    screen::close(dialog);
+    thread::sleep(Duration::from_secs(1));
+    let list = screen::capture(window)?;
+    let channel = screen::read_text(&list)?
+        .into_iter()
+        .find(|line| line.x < list.width / 3 && line.text.contains('#') && squeezed(&line.text).ends_with(JOIN_CHANNEL))
+        .ok_or("no #landing in the channel list")?;
+    let (x, y) = channel.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(4));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("permissions-landing.bmp"));
+    let lines = screen::read_text(&capture)?;
+    let member = lines.iter().find(|line| line.x > capture.width / 3 && squeezed(&line.text).contains(JOINED)).ok_or_else(|| {
+        let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        format!("no join message of the account in #{JOIN_CHANNEL} (it reads {read:?})")
+    })?;
+    // The name is just left of the text.
+    click_in_menu(window, captures, "permissions-user", (member.x - 25, member.center().1), None, "Permissions")?;
+    let (dialog, lines) = plugin_window(phoenix, captures, "Permissions", "permissions-user-window")?;
+    let read: Vec<String> = lines.iter().map(|shown| shown.text.clone()).collect();
+    let squeezed_read: String = read.iter().map(|text| squeezed(text)).collect();
+    screen::close(dialog);
+    if !squeezed_read.contains(&squeezed(&format!("In {TEST_SERVER}"))) || !squeezed_read.contains("roles:") {
+        return Err(format!("the member's window does not say their roles in {TEST_SERVER}; it reads {read:?}"));
+    }
+    println!("PermissionsViewer: the server's roles, and for the account, from {:?}: {read:?}.", member.text);
+    Ok(())
+}
+
+/// ImplicitRelationships: its page lists who is not a friend under its
+/// heading.
+fn list_who_is_not_a_friend(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (window, _) = crate::live::open_conversation(phoenix, captures, "implicit")?;
+    let heading = |text: &str| squeezed(text) == "notyourfriends";
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "ImplicitRelationships", heading, "implicit-page")?;
+    screen::press_escape(window);
+    let at = lines.iter().position(|line| heading(&line.text)).ok_or("the page has no \"Not your friends\" heading")?;
+    // The heading and how many; the names below are the account's DMs and
+    // are not printed.
+    let read: Vec<&str> = lines[at..].iter().take(2).map(|line| line.text.as_str()).collect();
+    println!("ImplicitRelationships' page reads {read:?}.");
+    Ok(())
+}
+
+/// MutualGroupDMs: @Protonn's full profile shows the group DMs the test
+/// account shares with them, under the bio.
+fn show_mutual_groups(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "mutual-groups")?;
+    let (capture, _) = show_the_profile(window, captures, "mutual-groups-profile")?;
+    let lines = screen::read_text(&capture)?;
+    // The line is small, and the OCR sometimes drops a word of it. Only
+    // what comes before the group names is printed.
+    let counted = |text: &str| text.split(':').next().unwrap_or_default().trim().to_owned();
+    let line = lines
+        .iter()
+        .find(|line| {
+            let text = squeezed(&line.text);
+            text.contains("mutual") && (text.contains("group") || text.contains("dm"))
+        })
+        .ok_or_else(|| {
+            let read: Vec<String> =
+                lines.iter().filter(|line| line.text.to_lowercase().contains("mutual")).map(|line| counted(&line.text)).collect();
+            format!("the profile shows no mutual group DMs (it reads {read:?}); see mutual-groups-profile.bmp")
+        })?;
+    println!("@{}'s profile reads {:?}.", crate::live::CONVERSATION, counted(&line.text));
     Ok(())
 }
 

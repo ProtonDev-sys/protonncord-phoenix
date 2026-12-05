@@ -69,6 +69,7 @@ use protoncord_phoenix_api::{
     NAVIGATION_INTERFACE_VERSION, NavigationApiV1,
     PRESENCE_INTERFACE_VERSION, PresenceApiV1,
     SOUND_INTERFACE_VERSION, SoundApiV1,
+    CHANNELS_INTERFACE_VERSION, ChannelsApiV1,
     ACTIONS_INTERFACE_VERSION, ActionsApiV1,
     AUDIO_INTERFACE_VERSION, AudioApiV1,
 };
@@ -386,6 +387,7 @@ struct PluginContext {
     navigation: NavigationApiV1,
     presence: PresenceApiV1,
     sound: SoundApiV1,
+    channels: ChannelsApiV1,
     chat: ChatApiV1,
     actions: ActionsApiV1,
     audio: AudioApiV1,
@@ -699,6 +701,15 @@ impl PluginContext {
                 add_key_sound: extensions::add_key_sound,
                 clear_key_sounds: extensions::clear_key_sounds,
             },
+            channels: ChannelsApiV1 {
+                struct_size: size_of::<ChannelsApiV1>() as u32,
+                version: CHANNELS_INTERFACE_VERSION,
+                context: null_mut(),
+                guild: extensions::channels_guild,
+                member: extensions::channels_member,
+                guilds: extensions::channels_guilds,
+                channel: extensions::channels_channel,
+            },
             actions: ActionsApiV1 {
                 struct_size: size_of::<ActionsApiV1>() as u32,
                 version: ACTIONS_INTERFACE_VERSION,
@@ -758,6 +769,7 @@ impl PluginContext {
             (&raw mut (*raw).navigation.context).write(pointer);
             (&raw mut (*raw).presence.context).write(pointer);
             (&raw mut (*raw).sound.context).write(pointer);
+            (&raw mut (*raw).channels.context).write(pointer);
             (&raw mut (*raw).chat.context).write(pointer);
             (&raw mut (*raw).actions.context).write(pointer);
             (&raw mut (*raw).audio.context).write(pointer);
@@ -3203,6 +3215,12 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Navigation => (&raw const context.navigation).cast(),
                     LiveInterface::Presence => (&raw const context.presence).cast(),
                     LiveInterface::Sound => (&raw const context.sound).cast(),
+                    LiveInterface::Channels => {
+                        // Names and member lists are learned from the first
+                        // plugin that may ask.
+                        crate::channels::learn();
+                        (&raw const context.channels).cast()
+                    }
                     LiveInterface::Actions => {
                         // Members are kept from the first plugin that may ask.
                         crate::member_lists::watch();

@@ -3,6 +3,7 @@
 mod actions;
 mod backdrop;
 mod blocked_messages;
+mod channels;
 mod chat;
 mod client;
 mod code;

@@ -1116,6 +1116,21 @@ impl Inner {
                     (table.clear_key_sounds)(table.context)
                 }));
             }
+            host::CHANNELS_GUILD | host::CHANNELS_MEMBER | host::CHANNELS_GUILDS | host::CHANNELS_CHANNEL => {
+                let first = if method == host::CHANNELS_GUILDS { 0 } else { call.u64()? };
+                let user = if method == host::CHANNELS_MEMBER { call.u64()? } else { 0 };
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::CHANNELS, |table: &ChannelsApiV1| unsafe {
+                    match method {
+                        host::CHANNELS_GUILD => (table.guild)(table.context, first, &sink),
+                        host::CHANNELS_MEMBER => (table.member)(table.context, first, user, &sink),
+                        host::CHANNELS_GUILDS => (table.guilds)(table.context, &sink),
+                        _ => (table.channel)(table.context, first, &sink),
+                    }
+                });
+                reply.i32(status).str(&output.0);
+            }
             host::EVENTS_LOOKUP => {
                 let (kind, id) = (call.u32()?, call.u64()?);
                 let mut output = Gathered(String::new());

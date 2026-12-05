@@ -1303,3 +1303,45 @@ pub(super) unsafe extern "C" fn clear_key_sounds(context: *mut c_void) -> Status
         OK
     })
 }
+
+/// Writes what a `protoncord.channels` call found to the plugin's sink, or
+/// says it was not found.
+fn channels_answer(context: *mut c_void, sink: *const TextSinkV1, find: impl FnOnce() -> Option<String>) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "channels", &["account:conversations"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        if crate::channels::available().is_err() {
+            return UNSUPPORTED;
+        }
+        let Some(found) = find() else { return NOT_FOUND };
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn channels_guild(context: *mut c_void, guild: PcId, sink: *const TextSinkV1) -> Status {
+    channels_answer(context, sink, || crate::channels::guild(guild))
+}
+
+pub(super) unsafe extern "C" fn channels_member(
+    context: *mut c_void,
+    guild: PcId,
+    user: PcId,
+    sink: *const TextSinkV1,
+) -> Status {
+    channels_answer(context, sink, || crate::channels::member(guild, user))
+}
+
+pub(super) unsafe extern "C" fn channels_guilds(context: *mut c_void, sink: *const TextSinkV1) -> Status {
+    channels_answer(context, sink, || Some(crate::channels::guilds()))
+}
+
+pub(super) unsafe extern "C" fn channels_channel(context: *mut c_void, channel: PcId, sink: *const TextSinkV1) -> Status {
+    channels_answer(context, sink, || crate::channels::channel(channel))
+}

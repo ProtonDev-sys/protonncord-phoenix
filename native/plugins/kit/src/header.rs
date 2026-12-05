@@ -68,7 +68,7 @@ pub mod permission {
     pub const MODERATE_MEMBERS: u64 = 1 << 40;
 }
 
-fn role(value: &Value) -> Role {
+pub(crate) fn role(value: &Value) -> Role {
     let flag = |key: &str| value[key].as_bool().unwrap_or(false);
     Role {
         id: id(&value["id"]),

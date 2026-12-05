@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.mutual-group-dms",
+  "name": "MutualGroupDMs",
+  "version": "0.1.0",
+  "library": "protonncord_mutual_group_dms_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "profiles", "settings"],
+  "permissions": { "account": ["conversations", "profiles"], "discord": ["interface"] },
+  "description": "Shows the group DMs you share with someone on their profile.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Friends"],
+  "settings": {
+    "title": "MutualGroupDMs",
+    "description": "Shows the group DMs you share with someone on their profile.",
+    "items": [
+      {"kind": "text", "title": "Mutual group DMs", "subtitle": "Under the bio of a profile you open, when you share any"}
+    ]
+  }
+}

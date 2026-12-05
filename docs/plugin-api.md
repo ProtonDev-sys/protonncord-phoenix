@@ -141,7 +141,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `audio` and `sound`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio` and `sound`.
 
 ## Host APIs
 
@@ -278,7 +278,7 @@ What a sandboxed plugin can no longer do for itself, done by the host as far as 
 - `set_clipboard_text(text)` (`clipboard`, since 1.9) puts text on the clipboard, at most `PC_MAX_CLIPBOARD_TEXT` (1 MiB). The same five seconds apply, so a plugin copies only when the user asked it to. It is at the end of the table: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on older hosts).
 - `open_link(url)` (`links`) opens a web link in the user's browser: `http` or `https` with a host, at most `PC_MAX_LINK` (4096) bytes, no spaces, quotes or control characters; anything else is `PC_INVALID_ARGUMENT`. The same five seconds apply. It was appended to the 1.9 table after `set_clipboard_text`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without it).
 - `edit_file(name)` (`edit`) opens a file from the plugin's own data folder in Windows' Notepad, by its name there. The same five seconds apply.
-- `show(dialog, &outcome)` (`dialogs`) shows a read-only window of text with up to five buttons and waits for it to close: `PC_DIALOG_CLOSED`, `PC_DIALOG_INVALIDATED` or `PC_DIALOG_BUTTON + n`. With `PC_DIALOG_MARKDOWN` the body's bold, italic, strikethrough and code markdown is shown as formatting; nothing in the text can become a link or a control. An optional PNG or JPEG is shown under the text: at most 4 MiB, 4096 pixels a side and four million pixels, stripped to its picture data before it is decoded; `PC_UNSUPPORTED` if it cannot be shown. The optional `active` callback is asked about twice a second, on the thread that called `show`, whether the dialog is still wanted; 0 closes it.
+- `show(dialog, &outcome)` (`dialogs`) shows a read-only window of text with up to five buttons and waits for it to close. It opens at the top of the text, with **Close** focused. It returns `PC_DIALOG_CLOSED`, `PC_DIALOG_INVALIDATED` or `PC_DIALOG_BUTTON + n`. With `PC_DIALOG_MARKDOWN` the body's bold, italic, strikethrough and code markdown is shown as formatting; nothing in the text can become a link or a control. An optional PNG or JPEG is shown under the text: at most 4 MiB, 4096 pixels a side and four million pixels, stripped to its picture data before it is decoded; `PC_UNSUPPORTED` if it cannot be shown. The optional `active` callback is asked about twice a second, on the thread that called `show`, whether the dialog is still wanted; 0 closes it.
 - `ask(title, accept, active, user, sink)` (`dialogs`) asks for one line of text; `PC_CANCELLED` if the user closed it instead.
 - `save_file(name, bytes)` (`save`) opens Windows' Save dialog starting from the suggested name and writes the bytes, at most 192 MiB (`PC_INVALID_ARGUMENT` beyond), where the user chooses. The file keeps the suggested name's extension, is marked as coming from the internet, and cannot be something Windows runs (`.exe`, `.bat`, `.lnk`, `.js` and the like are `PC_INVALID_ARGUMENT`). `PC_CANCELLED` if the user chose nowhere.
 - `read_file(path, max, sink)` reads a file listed under `permissions.read`, or in a folder listed there. The path may start with a `%VARIABLE%` that one of the plugin's own `read` entries starts with: the host fills it in from Phoenix's environment, so the plugin needs neither the variable nor the `environment` permission to read there. `PC_NOT_FOUND` when there is no such file or the variable is not set, `PC_BUFFER_TOO_SMALL` when it is larger than `max`. Paths that pass through a link or junction are refused.
@@ -688,6 +688,21 @@ Phoenix's sounds: notifications, ringing, voice and the rest.
 The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). `PC_UNSUPPORTED` when this Phoenix build's sound loader was not found (**ProtonnCord → Developer** says why).
 
 In Rust: `host.audio()?` with `set_sound(name, bytes)` and `choose_file()` (`Option<ChosenFile>`); `sound_kind(bytes)` names a file's kind.
+
+### `protoncord.channels` v1 (`channels`, since 1.9)
+
+Servers, their roles, and the roles of their members, as Phoenix holds them. Nothing is asked of Discord: a plugin learns only what Discord already sent Phoenix, so a member Phoenix has not loaded is `PC_NOT_FOUND`. Each call writes JSON to the sink; IDs are strings.
+
+- `guild(guild, sink)`: `id`, `name`, `owner_id`, `owner_name`, `icon`, `description`, `vanity_url_code`, `premium_tier`, `premium_subscription_count`, `verification_level`, `roles`, `members_loaded`, `member_count` and `online_count`. `roles` is highest first, each with `id`, `name`, `color` (`#rrggbb` or `null`), `position`, `permissions` (a string of bits), `hoist`, `managed` and `mentionable`; `@everyone` has the server's ID. The counts are `null` until Phoenix has shown the server's member list, which carries them. Names are `null` when the host has not seen them.
+- `member(guild, user, sink)`: `owner`, `roles` (IDs) and `permissions`, the server-wide permissions their roles give (channel overwrites are not counted). `PC_NOT_FOUND` until Phoenix has loaded the member, as it does for the member list and the authors in chat.
+- `guilds(sink)`: every server Phoenix holds, `[{"id", "name"}]` by name.
+- `channel(channel, sink)`: `id`, `guild_id` (`null` for a DM), `name` and `type`, Discord's channel type. `PC_NOT_FOUND` for a channel the host has not seen.
+
+`PC_UNSUPPORTED` when this Phoenix build's client state cannot be read (**ProtonnCord → Developer** says why). Needs `account: conversations`.
+
+It is a new table, not added to an older one, at interface index 31.
+
+In Rust: `host.channels()?` with `guild(id)`, `member(guild, user)`, `guilds()` and `channel(id)`, each a `Result<String, Status>`. The kit's `servers` module parses them (`servers::guild`, `servers::member`, `servers::channel_guild`) and names the permission bits in Discord's order (`servers::permission_names`).
 
 ## Options in Rust
 
