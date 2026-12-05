@@ -235,7 +235,7 @@ Quest `request`s run as the signed-in account and are limited to the quest route
 
 ### `protoncord.spotify` v1 (`spotify`)
 
-Adjusts Phoenix's Spotify integration. `configure(flags)` replaces the plugin's flags: `SPOTIFY_PREMIUM` (`PC_SPOTIFY_PREMIUM`) makes Phoenix store the linked account as Premium whenever it refreshes it, so Listen Along is offered; `SPOTIFY_NO_AUTO_PAUSE` skips the routine that pauses Spotify, logs the event and shows the notice while you talk in voice. Flags from every plugin are combined and removed when a plugin unloads.
+Adjusts Phoenix's Spotify integration. `configure(flags)` replaces the plugin's flags: `SPOTIFY_PREMIUM` (`PC_SPOTIFY_PREMIUM`) makes Phoenix store the linked account as Premium whenever it refreshes it, so Listen Along is offered, and follows each Listen Along play that Spotify accepts with a seek to the host's position, since Spotify starts the track at 0 for an account without Premium; `SPOTIFY_NO_AUTO_PAUSE` skips the routine that pauses Spotify, logs the event and shows the notice while you talk in voice. Flags from every plugin are combined and removed when a plugin unloads.
 
 Needs `discord: connections`.
 

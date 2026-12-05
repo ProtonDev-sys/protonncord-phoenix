@@ -1,0 +1,397 @@
+//! Listen Along starts at the host's position on accounts without Premium.
+//!
+//! Phoenix joins a Listen Along with `PUT /me/player/play` carrying
+//! `position_ms`, the time since the host's track started. Spotify accepts
+//! that from an account without Premium (once `protoncord.spotify` stores it
+//! as Premium) but starts the track at 0, and Phoenix sends nothing after
+//! the play to correct it.
+//!
+//! Each Spotify request Phoenix makes is a small future polled by one
+//! function per copy of the Spotify code (four in 0.1.0.2498): it takes the
+//! request's JSON body, its fixed parts and its route, and resolves to
+//! `Ok(())` or an error. While `SPOTIFY_PREMIUM` is on, the detour notes the
+//! `position_ms` of a play when it first polls it; when the play succeeds,
+//! it reuses the finished future for `PUT /me/player/seek` to that position
+//! plus the time since, through Phoenix's own client and authorisation, and
+//! only then hands Phoenix the play's result. The seek's own result is
+//! logged and never reaches Phoenix.
+
+use crate::{code, sites::Site, tweaks::Tweak};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
+use protoncord_hook::{Image, memory};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
+
+/// The play route's format template: its length, the text, an argument.
+const PLAY_ROUTE: &[u8] = b"\x1a/me/player/play?device_id=\xc0";
+const PLAY_PREFIX: &[u8] = b"/me/player/play?device_id=";
+const POSITION: &[u8] = b"position_ms";
+/// The request future's state byte (0 before its first poll).
+const STATE: usize = 0x2c0;
+/// The route: a pointer and a length, borrowed from the caller.
+const ROUTE: usize = 0x78;
+/// The poll's output: a 32-bit tag (-1 `Ok`, -2 pending), then the error.
+const OUTPUT: usize = 0x80;
+const OK: i32 = -1;
+const PENDING: i32 = -2;
+/// The body, an `Option<serde_json::Value>`, first word -1 for none.
+const NO_BODY: u64 = u64::MAX;
+/// `serde_json::Value::Number` of a `u64`: this tag, 0, the value.
+const NUMBER: u64 = 0x8000_0000_0000_0002;
+/// An object's entries: key `String`, value `Value` at +0x18.
+const ENTRY: usize = 0x68;
+/// A position this close to the start is left as Spotify plays it.
+const MIN_SEEK_MS: u64 = 2_000;
+const SLOTS: usize = 4;
+
+pub(crate) const TWEAK: Tweak = Tweak {
+    title: "Listen Along position",
+    sites: &[
+        "spotify_request_1",
+        "spotify_request_2",
+        "spotify_request_3",
+        "spotify_request_4",
+    ],
+    find,
+    check,
+    install,
+};
+
+type PollFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void) -> *mut u8;
+
+static ORIGINALS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+
+/// A play being sent: where it should start, and when that was worked out.
+struct Play {
+    position_ms: u64,
+    since: Instant,
+    device: String,
+}
+
+/// A seek sent in a play's finished future, and the play's result to hand
+/// Phoenix when it is done.
+struct Seek {
+    /// The seek's route, which the future borrows until it is done.
+    _route: Box<[u8]>,
+    play: [u8; OUTPUT],
+}
+
+/// By the future's address.
+static PLAYS: Mutex<Option<HashMap<usize, Play>>> = Mutex::new(None);
+static SEEKS: Mutex<Option<HashMap<usize, Seek>>> = Mutex::new(None);
+
+/// Whether `function` polls a Spotify request future of the known layout.
+fn is_request_poll(body: &[Instruction]) -> bool {
+    let dispatches = body.iter().enumerate().take(32).any(|(index, i)| {
+        i.code() == Code::Movzx_r32_rm8
+            && i.memory_index() == Register::None
+            && i.memory_displacement64() as usize == STATE
+            && code::argument_in(body, index, i.memory_base()) == Some(Register::RDX)
+    });
+    let reads = |offset: usize| {
+        body.iter().enumerate().any(|(index, i)| {
+            i.code() == Code::Mov_r64_rm64
+                && i.memory_index() == Register::None
+                && i.memory_displacement64() as usize == offset
+                && code::argument_in(body, index, i.memory_base()) == Some(Register::RDX)
+        })
+    };
+    // Its first poll moves the body out: `mov rsi, future; rep movsb`.
+    let moves_body = body.windows(2).enumerate().any(|(index, pair)| {
+        pair[0].mnemonic() == Mnemonic::Mov
+            && pair[0].op0_register() == Register::RSI
+            && pair[0].op1_kind() == OpKind::Register
+            && code::argument_in(body, index, pair[0].op1_register()) == Some(Register::RDX)
+            && pair[1].has_rep_prefix()
+            && pair[1].mnemonic() == Mnemonic::Movsb
+    });
+    dispatches && reads(ROUTE) && reads(ROUTE + 8) && moves_body
+}
+
+fn find(image: &Image) -> Vec<Site> {
+    let found = find_polls(image);
+    match found {
+        Ok(polls) => (0..SLOTS)
+            .map(|slot| Ok(polls[slot.min(polls.len() - 1)]))
+            .collect(),
+        Err(why) => vec![Err(why); SLOTS],
+    }
+}
+
+/// The request poll of every function that sends a play with a position.
+fn find_polls(image: &Image) -> Result<Vec<usize>, String> {
+    let routes = image.find_data_all(&[PLAY_ROUTE]).pop().unwrap_or_default();
+    let mut players: Vec<usize> = image
+        .lea_references(&routes)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .filter(|&start| code::loads_text(image, start, POSITION).is_some())
+        .collect();
+    players.sort_unstable();
+    players.dedup();
+    let mut polls = Vec::new();
+    for player in players {
+        let body = code::function(image, player).ok_or("a Spotify play function is unreadable")?;
+        let mut targets: Vec<usize> = code::calls(&body).iter().map(|call| call.target).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let found: Vec<usize> = targets
+            .into_iter()
+            .filter(|&target| {
+                image.function(target).is_some_and(|(start, _)| start == target)
+                    && code::function(image, target).is_some_and(|body| is_request_poll(&body))
+            })
+            .collect();
+        match found[..] {
+            [poll] => polls.push(poll),
+            _ => return Err(format!("a Spotify play at {player:#x} has {} request polls", found.len())),
+        }
+    }
+    polls.sort_unstable();
+    polls.dedup();
+    match polls.len() {
+        0 => Err("no Spotify play with a position was found".into()),
+        1..=SLOTS => Ok(polls),
+        count => Err(format!("{count} Spotify request polls, more than expected")),
+    }
+}
+
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    for &site in sites {
+        let body = code::function(image, site)
+            .filter(|_| image.function(site).is_some_and(|(start, _)| start == site))
+            .ok_or("a Spotify request poll is not a function entry")?;
+        if !is_request_poll(&body) {
+            return Err("a Spotify request poll changed".into());
+        }
+    }
+    Ok(())
+}
+
+macro_rules! detours {
+    ($($slot:literal),*) => {
+        const DETOURS: [PollFn; SLOTS] = [$({
+            unsafe extern "C" fn detour(out: *mut u8, future: *mut u8, cx: *mut c_void) -> *mut u8 {
+                // SAFETY: Phoenix's own call, forwarded.
+                unsafe { poll($slot, out, future, cx) }
+            }
+            detour
+        }),*];
+    };
+}
+detours!(0, 1, 2, 3);
+
+unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let mut hooked: Vec<(usize, usize)> = Vec::new();
+    for (slot, &site) in sites.iter().enumerate() {
+        let original = match hooked.iter().find(|&&(done, _)| done == site) {
+            Some(&(_, original)) => original,
+            None => {
+                // SAFETY: the caller guarantees nothing runs the function
+                // yet; the detour has its signature.
+                let original = unsafe { protoncord_hook::hook(image, site, DETOURS[slot] as usize)? };
+                hooked.push((site, original));
+                original
+            }
+        };
+        ORIGINALS[slot].store(original, Ordering::Release);
+    }
+    Ok(())
+}
+
+fn original(slot: usize) -> PollFn {
+    // SAFETY: stored by `install` before the hook was live.
+    unsafe { std::mem::transmute::<usize, PollFn>(ORIGINALS[slot].load(Ordering::Acquire)) }
+}
+
+/// The request's route, if it can be read.
+fn route(future: *const u8) -> Option<Vec<u8>> {
+    let pointer = memory::read_usize(future as usize + ROUTE)?;
+    let len = memory::read_usize(future as usize + ROUTE + 8)?;
+    (len <= 512).then_some(())?;
+    memory::read(pointer, len)
+}
+
+/// The `position_ms` in the request's body, if it has one.
+fn body_position(future: *const u8) -> Option<u64> {
+    let [capacity, entries, count] = words(future as usize, 3)?[..] else { return None };
+    if capacity as u64 == NO_BODY || capacity >> 63 != 0 || count > capacity || count > 16 {
+        return None;
+    }
+    (0..count).find_map(|index| {
+        let entry = entries + index * ENTRY;
+        let [_, key, key_len, tag, kind, value] = words(entry, 6)?[..] else { return None };
+        (key_len == POSITION.len() && memory::read(key, key_len)? == POSITION).then_some(())?;
+        (tag as u64 == NUMBER && kind == 0).then_some(value as u64)
+    })
+}
+
+fn words(address: usize, count: usize) -> Option<Vec<usize>> {
+    let bytes = memory::read(address, count * 8)?;
+    Some(bytes.as_chunks::<8>().0.iter().map(|&word| usize::from_le_bytes(word)).collect())
+}
+
+fn table<T>(map: &Mutex<Option<HashMap<usize, T>>>) -> std::sync::MutexGuard<'_, Option<HashMap<usize, T>>> {
+    map.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn log(message: &str) {
+    crate::log("spotify", "INFO", message);
+}
+
+/// # Safety
+/// `out`, `future` and `cx` are Phoenix's arguments to the poll in `slot`.
+unsafe fn poll(slot: usize, out: *mut u8, future: *mut u8, cx: *mut c_void) -> *mut u8 {
+    let original = original(slot);
+    let key = future as usize;
+    // SAFETY: the state byte is inside the future Phoenix passed.
+    let fresh = unsafe { future.add(STATE).read() } == 0;
+    if fresh {
+        // A new request at this address: anything noted for it is stale.
+        if let Some(plays) = table(&PLAYS).as_mut() {
+            plays.remove(&key);
+        }
+        if let Some(seeks) = table(&SEEKS).as_mut() {
+            seeks.remove(&key);
+        }
+        if crate::spotify::premium_enabled() {
+            let _ = std::panic::catch_unwind(|| note_play(future));
+        }
+    }
+    // SAFETY: forwards Phoenix's call.
+    unsafe { original(out, future, cx) };
+    // SAFETY: the poll wrote at least the tag.
+    let tag = unsafe { out.cast::<i32>().read() };
+    if tag == PENDING {
+        return out;
+    }
+    let seek = table(&SEEKS).as_mut().and_then(|seeks| seeks.remove(&key));
+    if let Some(seek) = seek {
+        // SAFETY: as below, restoring the play's result.
+        unsafe { finish_seek(out, tag, &seek) };
+        return out;
+    }
+    let play = table(&PLAYS).as_mut().and_then(|plays| plays.remove(&key));
+    match play {
+        Some(play) if tag == OK => {
+            // SAFETY: Phoenix's arguments; the future has just finished.
+            unsafe { start_seek(original, out, future, cx, &play) }
+        }
+        Some(_) => log("Listen Along: Spotify refused the play, so no seek"),
+        None => {}
+    }
+    out
+}
+
+fn note_play(future: *const u8) {
+    let Some(route) = route(future) else { return };
+    let Some(device) = route.strip_prefix(PLAY_PREFIX) else { return };
+    let Some(position_ms) = body_position(future) else {
+        log("Listen Along: a play's position could not be read");
+        return;
+    };
+    let Ok(device) = String::from_utf8(device.to_vec()) else { return };
+    if !device.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return;
+    }
+    let play = Play { position_ms, since: Instant::now(), device };
+    table(&PLAYS).get_or_insert_default().insert(future as usize, play);
+}
+
+/// Sends a seek to where the play should be, in the play's finished future.
+///
+/// # Safety
+/// The future has just returned `Ok` from its poll, `original`, which wrote
+/// `out`.
+unsafe fn start_seek(original: PollFn, out: *mut u8, future: *mut u8, cx: *mut c_void, play: &Play) {
+    let elapsed = u64::try_from(play.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let position = play.position_ms.saturating_add(elapsed);
+    if position < MIN_SEEK_MS {
+        return;
+    }
+    let mut route = format!("/me/player/seek?position_ms={position}");
+    if !play.device.is_empty() {
+        route.push_str("&device_id=");
+        route.push_str(&play.device);
+    }
+    let route = route
+        .into_bytes()
+        .into_boxed_slice();
+    let mut result = [0u8; OUTPUT];
+    // SAFETY: the poll wrote its whole output.
+    unsafe { std::ptr::copy_nonoverlapping(out, result.as_mut_ptr(), OUTPUT) };
+    // The finished future keeps its fixed parts and client; give it no
+    // body and the seek's route, and start it again. Seek, like play, is a
+    // PUT.
+    // SAFETY: fields of the future, which has finished and holds nothing.
+    unsafe {
+        future.cast::<u64>().write(NO_BODY);
+        future.add(ROUTE).cast::<usize>().write(route.as_ptr() as usize);
+        future.add(ROUTE + 8).cast::<usize>().write(route.len());
+        future.add(STATE).write(0);
+    }
+    log(&format!(
+        "Listen Along: Spotify started the track; seeking to {}.{:03} s",
+        position / 1000,
+        position % 1000
+    ));
+    let seek = Seek { _route: route, play: result };
+    // SAFETY: the future is a fresh request now.
+    unsafe { original(out, future, cx) };
+    // SAFETY: the poll wrote at least the tag.
+    let tag = unsafe { out.cast::<i32>().read() };
+    if tag == PENDING {
+        table(&SEEKS).get_or_insert_default().insert(future as usize, seek);
+    } else {
+        // SAFETY: restores the play's result into Phoenix's output.
+        unsafe { finish_seek(out, tag, &seek) };
+    }
+}
+
+/// Logs the seek's result and gives Phoenix the play's.
+///
+/// # Safety
+/// `out` is the poll's output, `OUTPUT` bytes.
+unsafe fn finish_seek(out: *mut u8, tag: i32, seek: &Seek) {
+    // An error is left as it is rather than dropped with code of Phoenix's
+    // that is not located; it is small and rare.
+    log(if tag == OK {
+        "Listen Along: Spotify took the seek"
+    } else {
+        "Listen Along: Spotify refused the seek"
+    });
+    // SAFETY: the caller's guarantee.
+    unsafe { std::ptr::copy_nonoverlapping(seek.play.as_ptr(), out, OUTPUT) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The installed Phoenix has a request poll for every play with a
+    /// position, and each can be hooked. Opened offline, nothing runs.
+    #[test]
+    fn finds_and_hooks_the_installed_request_polls() {
+        let Some(path) = std::env::var_os("LOCALAPPDATA")
+            .map(|local| std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"))
+            .filter(|path| path.is_file())
+        else {
+            return;
+        };
+        let image = Image::open(&path, None).unwrap();
+        let polls = find_polls(&image).unwrap();
+        eprintln!("request polls: {:x?}", polls.iter().map(|poll| poll - image.base()).collect::<Vec<_>>());
+        let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap();
+        assert_eq!(sites.len(), SLOTS);
+        check(&image, &sites).unwrap();
+        // SAFETY: the image is an offline copy; nothing runs it.
+        unsafe { install(&image, &sites).unwrap() };
+    }
+}
