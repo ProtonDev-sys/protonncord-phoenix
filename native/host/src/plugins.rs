@@ -172,7 +172,38 @@ struct Manifest {
     /// The host shows it for a plugin that has not run yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<settings::ExtensionPage>,
+    /// What kind of plugin it is, for filtering the Plugins page: one to
+    /// three of [`PLUGIN_TAGS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
+
+/// The tags a plugin may have: Equicord's plugin tags, so a ported plugin
+/// keeps the ones it had.
+const PLUGIN_TAGS: &[&str] = &[
+    "Accessibility",
+    "Activity",
+    "Appearance",
+    "Chat",
+    "Commands",
+    "Console",
+    "Customisation",
+    "Developers",
+    "Emotes",
+    "Friends",
+    "Fun",
+    "Media",
+    "Notifications",
+    "Organisation",
+    "Privacy",
+    "Reactions",
+    "Roles",
+    "Servers",
+    "Shortcuts",
+    "Utility",
+    "Voice",
+];
+const MAX_TAGS: usize = 3;
 
 impl Manifest {
     /// Everything it asks for, which is what the user approves.
@@ -2757,6 +2788,15 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if let Some(page) = &manifest.settings {
         declared_page(page).map_err(|error| format!("settings: {error}"))?;
     }
+    if manifest.tags.len() > MAX_TAGS {
+        return Err(format!("at most {MAX_TAGS} tags"));
+    }
+    if let Some(tag) = manifest.tags.iter().find(|tag| !PLUGIN_TAGS.contains(&tag.as_str())) {
+        return Err(format!("{tag:?} is not a plugin tag"));
+    }
+    if manifest.tags.iter().collect::<BTreeSet<_>>().len() != manifest.tags.len() {
+        return Err("tags must be unique".into());
+    }
     manifest.permissions.validate(&manifest.capabilities)
 }
 
@@ -4386,6 +4426,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tags_come_from_the_one_list() {
+        let with = |tags: &str| {
+            let text = format!(
+                r#"{{"id":"example.tags","name":"Example","version":"1","library":"example.dll","abi_major":{ABI_MAJOR},"min_abi_minor":0,"tags":{tags}}}"#
+            );
+            validate_manifest(&serde_json::from_str::<Manifest>(&text).unwrap())
+        };
+        assert!(with("[]").is_ok());
+        assert!(with(r#"["Chat","Utility"]"#).is_ok());
+        assert!(with(r#"["Chat","Utility","Fun"]"#).is_ok());
+        assert!(with(r#"["Chat","Utility","Fun","Media"]"#).is_err());
+        assert!(with(r#"["chat"]"#).is_err());
+        assert!(with(r#"["Chat","Chat"]"#).is_err());
+    }
+
     /// Every bundled plugin's manifest is one this host loads, with the
     /// settings page it declares.
     #[test]
@@ -4448,6 +4504,7 @@ mod tests {
             authors: vec![],
             permissions: Scopes::default(),
             settings: None,
+            tags: vec![],
         };
         assert!(validate_manifest(&manifest).is_err());
         manifest.library = "test.dll".into();
@@ -4727,6 +4784,7 @@ mod tests {
             authors: vec![],
             permissions: Scopes::default(),
             settings: None,
+            tags: vec![],
         };
 
         // 8-byte prefix-only descriptor must be rejected without reading past 8 bytes.
