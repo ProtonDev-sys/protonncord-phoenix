@@ -94,6 +94,12 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_in_lower_case),
 }, Check {
+    folder: "talk-in-reverse",
+    lines: &["[protonncord.talk-in-reverse] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_backwards),
+}, Check {
     folder: "silent-message-toggle",
     lines: &["[protonncord.silent-message-toggle] active", "a plugin changed a message before it was sent"],
     environment: &[],
@@ -724,6 +730,17 @@ fn send_in_lower_case(phoenix: &Phoenix, captures: &Path) -> Result {
         return Ok(());
     }
     let near: Vec<&str> = lines.iter().filter(|shown| shown.text.to_lowercase().contains("case check")).map(|shown| shown.text.as_str()).collect();
+    Err(format!("the sent line is not \"{expected}\": the window shows {near:?}"))
+}
+
+/// Sends a line and checks it arrives backwards.
+fn send_backwards(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "reverse", "reverse check")?;
+    let expected: String = line.chars().rev().collect();
+    if lines.iter().any(|shown| shown.text.contains(&expected)) {
+        return Ok(());
+    }
+    let near: Vec<&str> = lines.iter().filter(|shown| shown.text.contains("kcehc")).map(|shown| shown.text.as_str()).collect();
     Err(format!("the sent line is not \"{expected}\": the window shows {near:?}"))
 }
 

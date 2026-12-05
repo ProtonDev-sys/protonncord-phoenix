@@ -439,7 +439,7 @@ Small, but people install them:
 | SecretRingTone | Always play Discord's secret ringtone | planned |
 | HopOn | Replies "hop on" when someone mentions a game | planned |
 | Petpet | Adds a /petpet slash command to create headpet gifs from any image | planned |
-| TalkInReverse | Reverses the message content before sending it | planned |
+| TalkInReverse | Reverses the message content before sending it | done |
 | Remix | Edit images before you send them | planned |
 | LoadingQuotes | Your own quotes on the loading screen | planned |
 

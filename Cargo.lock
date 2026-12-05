@@ -1073,6 +1073,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-talk-in-reverse-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-text-replace-plugin"
 version = "0.3.0"
 dependencies = [

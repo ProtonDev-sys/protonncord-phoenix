@@ -42,6 +42,10 @@ A button beside the message box sends your messages without notifying anyone, as
 
 Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Left as they are** (`http, https, ok` to begin with) are not changed, and neither is code.
 
+## TalkInReverse
+
+Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. **Edited messages** reverses a message when you edit it too; it is off to begin with.
+
 ## PolishWording
 
 Tidies what you send: puts apostrophes back into contractions (`dont` becomes `don't`), and, when switched on, expands contractions, starts sentences with capitals and ends lines with full stops (in the share of messages you choose). Words that are words without their apostrophe, such as "ill" and "wed", are left alone, and so is code.
