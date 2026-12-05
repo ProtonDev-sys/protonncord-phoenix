@@ -137,7 +137,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles` and `navigation`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation` and `presence`.
 
 ## Host APIs
 
@@ -554,6 +554,20 @@ The channel open in Phoenix's main view, and the channel Phoenix opens when it s
 A plugin cannot yet move the running window to a channel: Phoenix opens one only from inside its own interface code, and links it is handed go to whichever Phoenix owns the shared data folder. `PC_UNSUPPORTED` when this Phoenix build has no channel operation (**ProtonnCord → Developer** says why).
 
 In Rust: `host.navigation()?` with `current()` (`Option<u64>`), `watch(|channel| ...)`, `unwatch()` and `set_start_channel(channel)`.
+
+### `protoncord.presence` v1 (`presence`, since 1.9)
+
+The activities the account shows, as Phoenix sends them to Discord's gateway: games, Spotify, the custom status, and any a plugin adds.
+
+`set_hook(hook, user)` sets, or with `NULL` removes, the plugin's hook. It is called with each presence Phoenix sends: the account and the presence as JSON (`status`, `since`, `afk` and `activities`, with what earlier hooks changed). It returns `PC_PRESENCE_PASS`, or `PC_PRESENCE_CHANGE` having written `{"activities": [...]}`, at most `PC_MAX_PRESENCE_OUTPUT` (64 KiB): the activities to send in place of the ones it was given. So a hook adds an activity by sending the list with it, and hides one by leaving it out. At most `PC_MAX_PRESENCE_ACTIVITIES` (16). Each activity needs a `name` (1 to 128 characters) and a `type` from 0 to 6 (Playing, Streaming, Listening, Watching, Custom, Competing, Hang Status); its other keys are Discord's (`details`, `state`, `url`, `application_id`, `timestamps`, `assets`, `party`, `buttons` with `metadata.button_urls`, and the rest). An answer with anything else is not used and the presence goes as it was. Status, `since` and `afk` stay Phoenix's. Hooks from several plugins run in the order they were set. Phoenix waits for them while it sends, so a hook must be quick. Needs `discord: requests`.
+
+Setting or removing a hook sends the presence again, so the change shows within a few seconds. `refresh()` does the same when the plugin's own activities changed, such as a setting; several close together go once, and the host sends at most one every four seconds.
+
+`get(sink)` writes the last presence sent, with the hooks' changes, or returns `PC_NOT_FOUND` before Phoenix has sent one. Needs `discord: requests`.
+
+Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. `PC_UNSUPPORTED` when this Phoenix build has no gateway presence (**ProtonnCord → Developer** says why). `protoncord.features` reports the site `presence.gateway`.
+
+In Rust: `host.presence()?.set(|presence| ...)` with `Presence { account, json }`, returning `Option<String>`; `.clear()`, `.refresh()` and `.get()`. The kit's `presence` module edits the list (`presence::edit(json, |activities| ...)`) and names the types.
 
 ## Options in Rust
 
