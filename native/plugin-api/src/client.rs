@@ -13,6 +13,9 @@ pub const TWEAK_NO_F1: &str = "no-f1";
 /// The window's title says the value where it says "Discord". Needs
 /// `discord: interface`.
 pub const TWEAK_TITLE: &str = "title";
+/// Links open without asking whether to leave Discord. Needs `discord:
+/// interface`.
+pub const TWEAK_ALWAYS_TRUST: &str = "always-trust";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

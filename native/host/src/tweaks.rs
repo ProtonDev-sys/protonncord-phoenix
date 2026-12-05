@@ -24,7 +24,12 @@ pub(crate) struct Tweak {
     pub(crate) install: unsafe fn(&Image, &[usize]) -> Result<(), String>,
 }
 
-const TWEAKS: &[&Tweak] = &[&crate::metrics::TWEAK, &crate::client::NO_F1_TWEAK, &crate::client::TITLE_TWEAK];
+const TWEAKS: &[&Tweak] = &[
+    &crate::metrics::TWEAK,
+    &crate::client::NO_F1_TWEAK,
+    &crate::client::TITLE_TWEAK,
+    &crate::client::ALWAYS_TRUST_TWEAK,
+];
 
 /// What became of each tweak at startup.
 static REPORT: OnceLock<Vec<Result<(), String>>> = OnceLock::new();

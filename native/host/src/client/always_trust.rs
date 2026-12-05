@@ -1,0 +1,191 @@
+//! `always-trust`: links open without the "Leaving Discord" dialog, as
+//! Vencord's AlwaysTrust does.
+//!
+//! Before opening a masked link, Phoenix asks whether its domain (or, for a
+//! link to an application, its protocol) is trusted. Each question is a
+//! function `fn(ops, &str) -> bool` that reads the trusted lists kept in
+//! local storage under `libdiscord.masked_link.trusted`; the dialog's
+//! "Trust ... links from now on" first asks the same question, then adds to
+//! the list. The tweak finds both questions through that key (see
+//! [`questions`]). While a plugin asks, both answer yes. The trusted lists
+//! are never changed.
+
+use super::ClientTweak;
+use crate::{sites::Site, tweaks::Tweak};
+use protoncord_hook::Image;
+use std::{
+    collections::BTreeSet,
+    ffi::c_void,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+/// The local storage key of the trusted domains and protocols.
+const KEY: &[u8] = b"libdiscord.masked_link.trusted";
+
+pub(crate) const TWEAK: Tweak = Tweak {
+    title: "Always trust links",
+    sites: &["trusted_domain", "trusted_protocol"],
+    find,
+    check,
+    install,
+};
+
+pub(super) const CLIENT: ClientTweak = ClientTweak {
+    name: protoncord_phoenix_api::TWEAK_ALWAYS_TRUST,
+    feature: "client.always-trust",
+    permission: "discord:interface",
+    tweak: &TWEAK,
+    accepts: super::no_value,
+    apply,
+};
+
+static ON: AtomicBool = AtomicBool::new(false);
+static ORIGINALS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+type Question = unsafe extern "C" fn(*const c_void, *const u8, usize) -> bool;
+
+/// The `&'static str`s (pointer and length) that name the key.
+fn key_strings(image: &Image) -> Vec<usize> {
+    let names: Vec<[u8; 8]> = image.find_data(KEY).into_iter().map(usize::to_le_bytes).collect();
+    let needles: Vec<&[u8]> = names.iter().map(|bytes| &bytes[..]).collect();
+    image
+        .find_data_all(&needles)
+        .into_iter()
+        .flatten()
+        .filter(|&at| image.read_usize(at + 8) == Some(KEY.len()))
+        .collect()
+}
+
+/// The functions that contain a call to one of `targets`.
+fn callers(image: &Image, targets: &[usize]) -> BTreeSet<usize> {
+    image.call_references(targets).into_iter().filter_map(|(_, site)| image.function(site)).map(|(start, _)| start).collect()
+}
+
+fn find(image: &Image) -> Vec<Site> {
+    let found = questions(image);
+    match found[..] {
+        [domain, protocol] => vec![Ok(domain), Ok(protocol)],
+        _ => {
+            let why = format!("found {} trusted link questions, not 2", found.len());
+            vec![Err(why.clone()), Err(why)]
+        }
+    }
+}
+
+/// The two questions: the functions that call one loading the key (the
+/// reader, and in some builds the writers too), less those that call
+/// another of them (the "trust from now on" functions, which ask first).
+/// One function, deciding whether to ask before opening a link, calls
+/// both. The larger, which first compares with Discord's own host, asks
+/// about domains.
+fn questions(image: &Image) -> Vec<usize> {
+    let strings = key_strings(image);
+    let users: Vec<usize> = image
+        .lea_references(&strings)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site))
+        .map(|(start, _)| start)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let around = callers(image, &users);
+    let mut found: Vec<(usize, usize)> = around
+        .iter()
+        .copied()
+        .filter(|&candidate| calls_in(image, candidate).iter().all(|callee| *callee == candidate || !around.contains(callee)))
+        .filter_map(|start| image.function(start).map(|(start, end)| (end - start, start)))
+        .collect();
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    let found: Vec<usize> = found.into_iter().map(|(_, start)| start).collect();
+    if let [domain, protocol] = found[..] {
+        let asks_both = callers(image, &[domain]).into_iter().any(|caller| calls_in(image, caller).contains(&protocol));
+        if !asks_both {
+            return Vec::new();
+        }
+    }
+    found
+}
+
+/// The targets of the direct calls in the function at `start`.
+fn calls_in(image: &Image, start: usize) -> BTreeSet<usize> {
+    let Some(code) = image.function_code(start) else {
+        return BTreeSet::new();
+    };
+    code.windows(5)
+        .enumerate()
+        .filter(|(_, bytes)| bytes[0] == 0xe8)
+        .filter_map(|(at, _)| image.call_target(start + at))
+        .filter(|&target| image.function(target).is_some_and(|(begin, _)| begin == target))
+        .collect()
+}
+
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    for &site in sites {
+        if image.function(site).map(|(start, _)| start) != Some(site) {
+            return Err("a trusted link question is not a function".into());
+        }
+        if !reads_the_key(image, site) {
+            return Err("a trusted link question no longer reads the trusted lists".into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether the function at `start` calls one that loads the key.
+fn reads_the_key(image: &Image, start: usize) -> bool {
+    calls_in(image, start).into_iter().any(|target| {
+        let Some(callee) = image.function_code(target) else {
+            return false;
+        };
+        callee.windows(7).enumerate().any(|(at, bytes)| {
+            matches!(bytes[0], 0x48 | 0x4c)
+                && bytes[1] == 0x8d
+                && bytes[2] & 0xc7 == 0x05
+                && (target + at + 7)
+                    .checked_add_signed(i32::from_le_bytes(bytes[3..7].try_into().unwrap()) as isize)
+                    .is_some_and(|string| {
+                        image.read_usize(string + 8) == Some(KEY.len())
+                            && image.read_usize(string).and_then(|text| image.read(text, KEY.len())) == Some(KEY)
+                    })
+        })
+    })
+}
+
+unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let entries: [usize; 2] = [domain_entry as *const () as usize, protocol_entry as *const () as usize];
+    for (index, (&site, entry)) in sites.iter().zip(entries).enumerate() {
+        // SAFETY: the caller guarantees no thread runs the question; the
+        // detour takes and gives its arguments as Phoenix's code does.
+        let original = unsafe { protoncord_hook::hook(image, site, entry)? };
+        ORIGINALS[index].store(original, Ordering::Release);
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn domain_entry(ops: *const c_void, text: *const u8, len: usize) -> bool {
+    unsafe { answer(0, ops, text, len) }
+}
+
+unsafe extern "C" fn protocol_entry(ops: *const c_void, text: *const u8, len: usize) -> bool {
+    unsafe { answer(1, ops, text, len) }
+}
+
+/// Phoenix's answer, or yes while a plugin asks.
+unsafe fn answer(index: usize, ops: *const c_void, text: *const u8, len: usize) -> bool {
+    // SAFETY: the trampoline is installed before the hook can be reached.
+    let original: Question = unsafe { std::mem::transmute(ORIGINALS[index].load(Ordering::Acquire)) };
+    // SAFETY: Phoenix's own arguments, passed on unchanged.
+    let trusted = unsafe { original(ops, text, len) };
+    if trusted || !ON.load(Ordering::Relaxed) {
+        return trusted;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        let to = if index == 0 { "a website" } else { "an application" };
+        crate::log("client", "INFO", &format!("trusted a link to {to} without asking"));
+    });
+    true
+}
+
+fn apply(value: Option<&str>) {
+    ON.store(value.is_some(), Ordering::Relaxed);
+}

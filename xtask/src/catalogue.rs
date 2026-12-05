@@ -138,6 +138,19 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(read_the_title),
 }, Check {
+    folder: "always-trust",
+    lines: &[
+        "[protonncord.always-trust] active",
+        "always-trust is on, as a plugin asked",
+        "trusted a link to a website without asking",
+        "always-trust is off",
+    ],
+    // The link's shell open is refused and logged, so it never reaches the
+    // desktop's browser.
+    environment: &[("PROTONCORD_PROBE_OPEN", "1")],
+    within: Duration::from_secs(90),
+    action: Some(click_a_masked_link),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -225,6 +238,72 @@ fn read_the_title(phoenix: &Phoenix, captures: &Path) -> Result {
         }
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// The shell opens of the trust check's link the probe refused so far. The
+/// probe logs the host and the last part of the path.
+fn link_opens(phoenix: &Phoenix) -> usize {
+    phoenix
+        .log()
+        .lines()
+        .filter(|line| line.contains("shell open refused") && line.contains("https://example.org") && line.contains(TRUST_PAGE))
+        .count()
+}
+
+const TRUST_PAGE: &str = "protonncord-trust-check";
+
+/// Sends a masked link in the @Protonn DM and clicks it with AlwaysTrust
+/// on, which must open it at once, then switches the plugin off and clicks
+/// it again, which must ask first ("Leaving Discord") and open nothing.
+fn click_a_masked_link(phoenix: &Phoenix, captures: &Path) -> Result {
+    const VK_ESCAPE: usize = 0x1B;
+    const SCAN_ESCAPE: isize = 0x01;
+    let window = open_the_test_dm(phoenix, captures, "trust")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    screen::type_text(window, &format!("[trust check {stamp}](https://example.org/{TRUST_PAGE})"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    // Other lines may arrive in the conversation and move the link, so it
+    // is found again before each click.
+    let click_the_link = |name: &str| -> Result {
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("trust-{name}.bmp")));
+        let lines = screen::read_text(&capture)?;
+        let link = lines
+            .iter()
+            .filter(|line| line.text.contains(&stamp.to_string()) && !line.text.contains(TRUST_PAGE))
+            .max_by_key(|line| line.y)
+            .ok_or("the sent link is not shown")?;
+        let (x, y) = link.center();
+        screen::click(window, x, y);
+        Ok(())
+    };
+    click_the_link("sent")?;
+    phoenix.wait_for_log("trusted a link to a website without asking", 1, Duration::from_secs(10))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while link_opens(phoenix) == 0 {
+        if Instant::now() > deadline {
+            return Err("the link did not open with AlwaysTrust on".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    screen::capture(window)?.save(&captures.join("trust-on.bmp"));
+    switch_off(phoenix, captures, "protonncord.always-trust", "always-trust is off")?;
+    click_the_link("before-off")?;
+    thread::sleep(Duration::from_secs(4));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("trust-off.bmp"));
+    let asks = screen::read_text(&capture)?.iter().any(|line| line.text.contains("Leaving Discord"));
+    // Closes the dialog without trusting the site.
+    screen::press_key(window, VK_ESCAPE, SCAN_ESCAPE);
+    if link_opens(phoenix) != 1 {
+        return Err("the link opened without asking once AlwaysTrust was off".into());
+    }
+    if !asks {
+        return Err("Phoenix did not ask before opening the link once AlwaysTrust was off, so the check proves nothing".into());
+    }
+    Ok(())
 }
 
 /// Sends a line in the @Protonn DM, which the requests check stops, and
