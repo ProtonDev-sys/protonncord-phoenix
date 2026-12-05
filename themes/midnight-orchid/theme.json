@@ -3,6 +3,9 @@
   "description": "Deep violet surfaces with orchid accents. An example of a ProtonnCord theme.",
   "version": "1.0.0",
   "authors": ["Protonn"],
+  "radius": "6px",
+  "shadows": "#07040fcc",
+  "text-size": 1,
   "colors": {
     "app-frame-background": "#0d0a16",
     "app-frame-border": "#2a2140",

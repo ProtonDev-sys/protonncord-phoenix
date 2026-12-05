@@ -1,6 +1,6 @@
 # ProtonnCord themes
 
-A theme is a folder in `%APPDATA%\ProtonnCord\themes` with a `theme.json` in it. It recolours Phoenix's design tokens, can base itself on one of Phoenix's own themes, set how saturated Phoenix's colours are, choose the fonts, and draw an image behind the interface. The folder's name is the theme's ID; any name works.
+A theme is a folder in `%APPDATA%\ProtonnCord\themes` with a `theme.json` in it. It recolours Phoenix's design tokens, can base itself on one of Phoenix's own themes, set how saturated Phoenix's colours are, choose the fonts, round corners more or less, turn shadows off or recolour them, scale all text, and draw an image behind the interface. The folder's name is the theme's ID; any name works.
 
 ```text
 themes\midnight-orchid\theme.json
@@ -22,6 +22,9 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
   "saturation": 1,
   "panels": "#130f20",
   "fonts": { "text": "Segoe UI", "code": "Cascadia Code" },
+  "radius": "6px",
+  "shadows": "#07040fcc",
+  "text-size": 1.1,
   "background": { "image": "sky.gif", "fit": "cover", "opacity": 1.0, "dim": 0.3, "surfaces": 0.7 }
 }
 ```
@@ -36,6 +39,9 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
 | `saturation` | 0 to 1, how saturated Phoenix's colours are: 0 is grey. | 1 |
 | `panels` | One colour for the panels of a gradient client theme. | see below |
 | `fonts` | The fonts for text, code and headings. | Phoenix's |
+| `radius` | How round corners are: a scale from 0 (square) to 3, or the most any corner is rounded, from `"0px"` to `"64px"`. | Phoenix's |
+| `shadows` | `false` or `"none"` for no shadows, or a colour to paint them in. | Phoenix's |
+| `text-size` | 0.5 to 2: the size of all text, times Phoenix's own. | 1 |
 | `background` | An image behind the interface. | none |
 
 ## Colours
@@ -74,6 +80,18 @@ An account with one of Discord's gradient client themes has its window, server l
 
 A font is a family installed in Windows, named as the Fonts settings page shows it, such as `Segoe UI` or `Cascadia Code`. A family that is not installed is left out and Phoenix's own font is used, and the theme's card says so ("Inter is not installed"). Text that names another font, such as emoji, is not changed. Phoenix's bold and other weights use the family's nearest weight.
 
+## Corners, shadows and text size
+
+[themes/midnight-orchid/theme.json](../themes/midnight-orchid/theme.json) sets all three.
+
+`radius` changes every rounded corner Phoenix draws: panels, cards, buttons, menus, pop-outs, dialogs, images and their shadows. A number scales each corner: `0` makes every corner square, `0.5` halves it, `2` doubles it. A size in pixels, such as `"4px"`, rounds no corner more than that, at 100% display scaling, and leaves smaller corners as they are. Shapes that are round all the way (avatars, status dots, pills) stay round, and no corner is rounded past half its shape.
+
+`shadows` changes the shadows under menus, pop-outs, dialogs and cards. `false` or `"none"` removes them. A colour paints them in it, its alpha times each shadow's own, so `"#ff000080"` gives red shadows half as strong as Phoenix's. `true` leaves them as Phoenix draws them.
+
+`text-size` scales all of Phoenix's text and the lines it sits in, on top of Phoenix's own zoom and chat font scaling in **Appearance**. Rows, buttons and bars whose height Phoenix fixes keep that height, so a large size can crowd them: 1.1 to 1.25 works well.
+
+All three apply live, like everything else in the file, in every window.
+
 ## Background
 
 `background` draws an image from the theme's own folder behind Phoenix's interface: PNG, JPEG, WebP, BMP or an animated GIF, which plays.
@@ -101,9 +119,13 @@ The Themes page lists every folder with a `theme.json`, and says on its card wha
 
 ## What a theme cannot change
 
-Corner radii, spacing, shadows and the size of text are built into Phoenix's code rather than read from data, so no theme changes them. Phoenix's own **Appearance** settings (zoom, chat font scaling, density) still apply under any theme.
+Spacing. Phoenix sets each element's padding, gaps and height in its own code, in pixels, and lays them out as it draws: there is no one value for spacing to change. Scaling every length would also scale text, which `text-size` and Phoenix's zoom do already; scaling only padding and gaps would squeeze the content of rows whose height is fixed. Phoenix's own **Appearance** settings (zoom, chat font scaling, message spacing) still apply under any theme.
 
-Plugins can lay colours, saturation, `panels` and fonts over the active theme with [`protoncord.theme`](plugin-api.md#protoncordtheme-v1-theme-since-19). What a plugin sets wins over the theme.
+Corners and shadows a theme can only scale, cap or recolour; it cannot round a square corner or add a shadow Phoenix does not draw. `text-size` scales every font size alike; a theme cannot set one size for headings and another for messages.
+
+The voice panel, shown over the account panel during a call, has not been checked against themes: the theme checks never join voice.
+
+Plugins can lay colours, saturation, `panels`, fonts, `radius`, `shadows` and `text-size` over the active theme with [`protoncord.theme`](plugin-api.md#protoncordtheme-v1-theme-since-19). What a plugin sets wins over the theme.
 
 ## Sharing a theme
 

@@ -963,16 +963,19 @@ pub(crate) fn theme_report() -> String {
     let active = catalog.selected_theme().map(|theme| theme.id.clone());
     drop(catalog);
     let applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
-    let (saturation, fonts) = applied
+    let (saturation, fonts, shapes, text_size) = applied
         .as_ref()
-        .map(|look| (look.saturation, look.fonts.clone()))
-        .unwrap_or((1.0, crate::fonts::Fonts::default()));
+        .map(|look| (look.saturation, look.fonts.clone(), look.shapes, look.text_size))
+        .unwrap_or((1.0, crate::fonts::Fonts::default(), crate::shapes::Shapes::default(), 1.0));
     drop(applied);
     serde_json::json!({
         "active": active,
         "themes": themes,
         "saturation": saturation,
         "fonts": { "text": fonts.text, "code": fonts.code, "headings": fonts.headings },
+        "radius": shapes.radius.map(crate::shapes::Radius::to_json),
+        "shadows": crate::shapes::Shadows::to_json(shapes.shadows),
+        "text-size": text_size,
     })
     .to_string()
 }
@@ -1006,6 +1009,17 @@ fn apply_look(catalog: &Catalog) -> bool {
         );
     }
     changed |= crate::focus::set(look.focus, look.saturation);
+    if crate::shapes::set(look.shapes) {
+        changed = true;
+        crate::log("theme", "INFO", &format!("radius {:?}, shadows {:?}", look.shapes.radius, look.shapes.shadows));
+    }
+    if crate::text_size::set(look.text_size) {
+        changed = true;
+        match crate::text_size::status() {
+            Ok(()) => crate::log("theme", "INFO", &format!("text size {}", look.text_size)),
+            Err(why) => crate::log("theme", "WARN", &format!("text size {} cannot be shown: {why}", look.text_size)),
+        }
+    }
     crate::backdrop::set(look.background.clone());
     crate::backdrop::set_recolour(look.recolour);
     if crate::startup::palette_status().is_ok() {

@@ -941,22 +941,26 @@ unsafe extern "system" fn map_detour(
 /// Whether anything changes GPUI's records in every window, background or
 /// not.
 fn changes_scene() -> bool {
-    crate::focus::active()
+    crate::focus::active() || crate::shapes::active()
 }
 
 /// Whether the records of a buffer `stride` bytes apart are changed for
 /// every window.
 fn scene_handles(stride: u32) -> bool {
-    stride == QUAD_SIZE
+    (stride == QUAD_SIZE && crate::focus::active()) || (crate::shapes::active() && crate::shapes::handles(stride))
 }
 
-/// Changes GPUI's records for every window: the focus ring.
+/// Changes GPUI's records for every window: the focus ring, corners and
+/// shadows.
 fn change_scene(data: usize, count: u32, stride: u32) {
     // SAFETY: the buffer's mapped memory holds `count` records until
     // unmapped.
     let records = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, count as usize * stride as usize / 4) };
     if stride == QUAD_SIZE {
         crate::focus::apply(records);
+    }
+    if crate::shapes::active() {
+        crate::shapes::apply(records, stride, crate::window::dpi().unwrap_or(96) as f32);
     }
 }
 
