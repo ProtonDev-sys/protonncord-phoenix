@@ -548,6 +548,12 @@ Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu!
 
 A server's menu gets **Server Info**, a window with its name, ID, when it was made, its owner, members, roles, boosts, verification level, invite link and description. **Copy** copies the text. The member and online counts come from the server's member list, so they show once you have seen it; before that the window counts the members Discord has sent so far, as "at least". The owner is named when Discord has sent their name, otherwise shown by ID.
 
+## CleanChannelName
+
+A server's channel list shows channel names without emoji and decoration: `🆕-product-updates` as `product-updates`, `📢 | Announcements` as `Announcements`, small capitals and full-width letters as plain ones. Voice channels and categories keep spaces between words; other channels get dashes. A name made only of emoji is left. The channels keep their names everywhere else, in the window title and in channel settings among them, and nothing is changed on Discord.
+
+A channel's menu gets **Keep Original Name**, which leaves that channel as it is, or cleans it again when it was kept. The plugin's page lists the kept channels by ID. A change shows from the next time Phoenix builds the list, which it does whenever something in it changes; switched off, the list goes back to Phoenix's names the same way.
+
 ## PermissionsViewer
 
 A server's menu gets **Server Permissions**, which lists every role, highest first, with what it allows. Someone's menu gets **Permissions**, which says what they may do in the server whose channel is open: their roles, and for each permission the roles that give it. Channel overwrites are not counted. Their roles show once Discord has sent the member, as it does for the member list and the people writing in chat.

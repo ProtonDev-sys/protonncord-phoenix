@@ -1221,6 +1221,14 @@ unsafe extern "C" fn audio_choose_file(_: *mut c_void, name: *const TextSinkV1, 
     status
 }
 
+unsafe extern "C" fn lists_set_channel_namer(_: *mut c_void, namer: Option<ChannelNameFn>, user: *mut c_void) -> Status {
+    register(host::LISTS_SET_CHANNEL_NAMER, namer.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn lists_refresh(_: *mut c_void) -> Status {
+    status(host::LISTS_REFRESH, |_| {})
+}
+
 unsafe extern "C" fn account_sessions(_: *mut c_void, sink: *const TextSinkV1) -> Status {
     if sink.is_null() {
         return INVALID_ARGUMENT;
@@ -2023,6 +2031,7 @@ struct Tables {
     audio: AudioApiV1,
     account: AccountApiV1,
     member_list: MemberListApiV1,
+    lists: ListsApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -2065,6 +2074,7 @@ impl Tables {
             protocol::AUDIO => (&raw const self.audio).cast(),
             protocol::ACCOUNT => (&raw const self.account).cast(),
             protocol::MEMBER_LIST => (&raw const self.member_list).cast(),
+            protocol::LISTS => (&raw const self.lists).cast(),
             _ => null(),
         }
     }
@@ -2373,6 +2383,13 @@ static TABLES: Tables = Tables {
         version: ACCOUNT_INTERFACE_VERSION,
         context: null_mut(),
         sessions: account_sessions,
+    },
+    lists: ListsApiV1 {
+        struct_size: size_of::<ListsApiV1>() as u32,
+        version: LISTS_INTERFACE_VERSION,
+        context: null_mut(),
+        set_channel_namer: lists_set_channel_namer,
+        refresh: lists_refresh,
     },
 };
 

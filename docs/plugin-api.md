@@ -757,6 +757,21 @@ The list never waits for a decorator. It is asked on the host's own threads once
 
 In Rust: `host.member_list()?.set(|row| ...)` with `Listed { guild, member, channel, json }`, returning `Option<String>`, and `host.member_list()?.refresh()`. The `member_list` module of `protonncord-plugin-kit` reads the JSON into a `Listed` (with `Presence` and `Role`s) and `iso_millis` reads a time such as `communication_disabled_until`; answers are written with the `header` module's `Decoration`, whose `time` is ignored here.
 
+### `protoncord.lists` v1 (`lists`, since 1.9)
+
+The channel list of a server: a plugin can show its channels under other names. Only the list changes; the channel keeps its name everywhere else, and nothing is sent or saved.
+
+- `set_channel_namer(namer, user)` sets, or with `NULL` removes, the plugin's namer. It is called with each channel the list is about to show under a name it has not been asked about: the channel's ID, 0, 0 and the JSON object `{"id", "type", "name"}`, with the ID as a string, Discord's channel type (0 text, 2 voice, 4 category, 5 announcement, 13 stage, 15 forum and so on) and the name the list would show. It returns `PC_LISTS_PASS`, or `PC_LISTS_CHANGE` having written the name to show: one line of at most `PC_MAX_CHANNEL_NAME` (200) bytes. Other answers are ignored. Namers from several plugins run in the order they were set, each given the name the one before it left.
+- `refresh()` drops every answer: call it when the plugin's options change. Needs `discord: interface`.
+
+Phoenix builds the list on its own threads whenever something in it changes: a message, someone joining a voice channel, the channel opened. Answers are kept, so a namer is asked about a channel once per name. A channel not asked about yet waits for its answer a short while (150 ms); when a namer is slower, the list is built with Phoenix's name and shows the answer from its next build. The same goes for `refresh()` and for removing the namer: the list shows the new names, or Phoenix's own, the next time Phoenix builds it, which in a busy server is within seconds. The namer runs on a host thread; a plugin that keeps it waiting more than three seconds is ended. It ends when the plugin unloads. `set_channel_namer` needs `discord: interface` and `account: conversations`.
+
+`PC_UNSUPPORTED` when this Phoenix build's channel list was not found (**ProtonnCord → Developer** says why, and `protoncord.features` reports the interface).
+
+It is a new table, not added to an older one, at interface index 41.
+
+In Rust: `host.lists()?` with `set_channel_namer(|listed| ...)` (`Listed { channel, json }`, returning `Option<String>`), `clear_channel_namer()` and `refresh()`.
+
 ## Options in Rust
 
 Most plugins' settings are a few switches and lines of text. `protoncord_phoenix_api::options` keeps them in the plugin's storage and shows them on its page, so a plugin declares them once:

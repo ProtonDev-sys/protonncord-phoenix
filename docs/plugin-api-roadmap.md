@@ -60,6 +60,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.services` | Versioned services and topics between plugins. | P1 |
 | `protoncord.theme` | Read the themes, choose one by name, and lay colours, saturation, panels and fonts over the active theme (live, v1). Next: surface styles and assets. | P2 |
 | `protoncord.navigation` | The channel open in the main view and each change, and the channel Phoenix starts in (live, v1). Next: opening a channel in the running window; server, channel, DM and member list decorations, ordering and badges. | P2 |
+| `protoncord.lists` | A server's channels shown under other names in its channel list (live, v1). Next: the server list: hiding servers, and folders. | P2 |
 | `protoncord.profiles` | The profiles Phoenix receives: lines under the bio and theme colours (live, v1). Next: banners, avatars and decorations from other services, badges, and sections of their own. | P2 |
 | `protoncord.audio` | Phoenix's sounds played from a plugin's files, and the Open dialog for a sound file (live, v1). Sounds played on demand are `protoncord.sound`. | P2 |
 | `protoncord.member_list` | A server member list's rows: the name, its colour and tags after it, told each member's roles, presence and timeout (live, v1). Next: the status line under a name, headings, icons and banners. | P2 |

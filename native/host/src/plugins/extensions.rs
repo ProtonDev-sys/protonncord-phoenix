@@ -37,6 +37,7 @@ pub(super) fn revoke(owner: u64) {
     crate::presence::revoke(owner);
     crate::sounds::revoke(owner);
     crate::sound::revoke(owner);
+    crate::lists::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -353,6 +354,72 @@ pub(super) unsafe extern "C" fn refresh_header(context: *mut c_void) -> Status {
         crate::header::refresh(context.generation.id());
         OK
     })
+}
+
+pub(super) unsafe extern "C" fn set_channel_namer(
+    context: *mut c_void,
+    namer: Option<protoncord_phoenix_api::ChannelNameFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "lists", &["discord:interface", "account:conversations"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(namer) = namer else {
+            crate::lists::set_namer(owner, None);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let call: crate::lists::Namer = Box::new(move |channel, json| {
+            // A draining or faulted plugin changes nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_channel_name };
+            // SAFETY: the plugin registered `namer` with `user`; the text
+            // and sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(namer(user as *mut c_void, channel, 0, 0, PcStr::from_borrowed(json), &sink))
+            });
+            (answer == i32::from(protoncord_phoenix_api::LISTS_CHANGE)).then_some(output)
+        });
+        crate::lists::set_namer(owner, Some(call));
+        if !context.generation.is_active() {
+            crate::lists::set_namer(owner, None);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn refresh_lists(context: *mut c_void) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "lists", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::lists::refresh(context.generation.id());
+        OK
+    })
+}
+
+/// Collects a channel namer's answer into the `String` at `context`. An
+/// answer longer than a name may be is refused whole.
+unsafe extern "C" fn write_channel_name(context: *mut c_void, part: PcStr) {
+    // SAFETY: the sink's context is the `String` the host lent with it;
+    // the part is lent for the call.
+    let (output, part) = unsafe { (&mut *context.cast::<String>(), part.as_str()) };
+    if let Ok(part) = part {
+        if output.len() + part.len() <= protoncord_phoenix_api::MAX_CHANNEL_NAME {
+            output.push_str(part);
+        } else {
+            // Longer than a name may be: never shown.
+            output.clear();
+            output.push('\n');
+        }
+    }
 }
 
 pub(super) unsafe extern "C" fn navigation_current(context: *mut c_void, channel: *mut u64) -> Status {

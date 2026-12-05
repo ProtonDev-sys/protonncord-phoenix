@@ -1150,6 +1150,36 @@ typedef struct pc_sound_api_v1 {
     pc_status (PC_CALL *add_key_sound)(void *context, uint32_t kind, pc_bytes clip, uint32_t volume);
     pc_status (PC_CALL *clear_key_sounds)(void *context);
 } pc_sound_api_v1;
+/* Lookup "protoncord.lists" (since 1.9) with the "lists" capability: the
+ * channel list of a server. The channel namer is called on a host thread
+ * with each channel the list is about to show under a name it was not
+ * asked about: the channel's ID, 0, 0 and a JSON object {"id", "type",
+ * "name"} (the ID as a string, Discord's channel type, the name the list
+ * would show). It returns PC_LISTS_PASS, or PC_LISTS_CHANGE having written
+ * the name to show instead: one line of at most PC_MAX_CHANNEL_NAME bytes.
+ * The answer is kept until the name changes or refresh is called; the list
+ * shows it from the next time Phoenix builds it. set_channel_namer needs
+ * discord: interface and account: conversations. */
+#define PC_LISTS_PASS 0u
+#define PC_LISTS_CHANGE 1u
+#define PC_MAX_CHANNEL_NAME 200u
+typedef uint8_t (PC_CALL *pc_channel_name_fn)(
+    void *user,
+    uint64_t channel,
+    uint64_t reserved1,
+    uint64_t reserved2,
+    pc_str json,
+    const pc_text_sink_v1 *sink
+);
+typedef struct pc_lists_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Sets, or with NULL removes, this plugin's channel namer. */
+    pc_status (PC_CALL *set_channel_namer)(void *context, pc_channel_name_fn namer, void *user);
+    /* The namer's answers changed: every channel is asked again. */
+    pc_status (PC_CALL *refresh)(void *context);
+} pc_lists_api_v1;
 
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
@@ -1442,6 +1472,7 @@ static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout"
 static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
+static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1498,6 +1529,7 @@ _Static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout
 _Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 _Static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 _Static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
+_Static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

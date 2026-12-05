@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.clean-channel-name",
+  "name": "CleanChannelName",
+  "version": "0.1.0",
+  "library": "protonncord_clean_channel_name_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["lists", "menus", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["interface"], "account": ["conversations"], "desktop": ["dialogs"] },
+  "description": "Shows channel names in the channel list without emoji and decoration.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Customisation", "Servers"],
+  "settings": {
+    "title": "CleanChannelName",
+    "description": "Shows channel names in the channel list without emoji and decoration.",
+    "items": [
+      {"kind": "section", "title": "Channel names"},
+      {"kind": "button", "id": "kept.change", "title": "Left as they are", "subtitle": "Channel IDs, separated by commas · Not set", "label": "Change"}
+    ]
+  }
+}

@@ -1340,6 +1340,18 @@ impl Inner {
                     (table.set_decorator)(table.context, set.then_some(remote_render as HeaderFn), user)
                 }));
             }
+            host::LISTS_SET_CHANNEL_NAMER => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::LISTS, |table: &ListsApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    // A namer is called as a renderer is: one signature.
+                    (table.set_channel_namer)(table.context, set.then_some(remote_render as ChannelNameFn), user)
+                }));
+            }
+            host::LISTS_REFRESH => {
+                reply.i32(self.with(protocol::LISTS, |table: &ListsApiV1| unsafe { (table.refresh)(table.context) }));
+            }
             host::HEADER_REFRESH => {
                 reply.i32(self.with(protocol::HEADER, |table: &HeaderApiV1| unsafe { (table.refresh)(table.context) }));
             }
