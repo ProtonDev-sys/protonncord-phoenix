@@ -252,6 +252,30 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(decode_a_message),
 }, Check {
+    folder: "copy-user-urls",
+    lines: &["[protonncord.copy-user-urls] active", "copied a user URL"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(copy_a_user_url),
+}, Check {
+    folder: "copy-user-mention",
+    lines: &["[protonncord.copy-user-mention] active", "copied a user mention"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(copy_a_user_mention),
+}, Check {
+    folder: "copy-channel-mention",
+    lines: &["[protonncord.copy-channel-mention] active", "copied a channel mention"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(copy_a_channel_mention),
+}, Check {
+    folder: "server-menu-check",
+    lines: &["[protoncord.server-menu-check] active", "copied the server's ID"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(copy_from_the_server_menu),
+}, Check {
     folder: "message-logger",
     lines: &["[protonncord.message-logger] active", "logged an edited message", "logged a deleted message"],
     environment: &[],
@@ -2061,21 +2085,42 @@ fn pick_from_the_menu(window: HWND, captures: &Path, name: &str, line: &str, lin
         .filter(|shown| shown.text.contains(stamp))
         .max_by_key(|shown| shown.y)
         .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
-    let (x, y) = sent.center();
+    click_in_menu(window, captures, name, sent.center(), None, item)
+}
+
+/// Right-clicks `at` and clicks `item` on the menu that opens, if it reads
+/// `confirm`, saving captures of the menu and of what followed.
+fn click_in_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), confirm: Option<&str>, item: &str) -> Result {
     screen::right_click(window, x, y);
     thread::sleep(Duration::from_secs(2));
     let menu = screen::capture(window)?;
     menu.save(&captures.join(format!("{name}-menu.bmp")));
     let shown = screen::read_text(&menu)?;
-    // The item's icon is sometimes read as a letter or two before it.
+    if let Some(confirm) = confirm {
+        let confirm = squeezed(confirm);
+        if !shown.iter().any(|line| squeezed(&line.text).contains(&confirm)) {
+            screen::press_escape(window);
+            return Err(format!("the menu opened is not the one that reads \"{confirm}\"; see {name}-menu.bmp"));
+        }
+    }
+    click_item(window, captures, name, &shown, item)
+}
+
+/// Clicks `item` on the open menu, which reads `shown`, and saves a
+/// capture of what followed.
+fn click_item(window: HWND, captures: &Path, name: &str, shown: &[screen::Line], item: &str) -> Result {
+    // The item's icon is sometimes read as a letter or two before it, and a
+    // submenu's arrow as a sign after it.
     let wanted = squeezed(item);
     let is_item = |text: &str| {
         let text = squeezed(text);
+        let text = text.trim_end_matches(|character: char| !character.is_alphanumeric());
         text.ends_with(&wanted) && text.len() <= wanted.len() + 2
     };
     let Some(entry) = shown.iter().find(|shown| is_item(&shown.text)) else {
         let read: Vec<&str> = shown.iter().map(|shown| shown.text.as_str()).collect();
-        return Err(format!("the message's menu has no \"{item}\"; the window reads {read:?}"));
+        screen::press_escape(window);
+        return Err(format!("the menu has no \"{item}\"; the window reads {read:?}"));
     };
     let (x, y) = entry.center();
     screen::click(window, x, y);
@@ -2333,6 +2378,162 @@ fn send_an_image_link(phoenix: &Phoenix, captures: &Path) -> Result {
     if !lines.iter().any(|shown| shown.text.contains(&stamp.to_string())) {
         return Err("the image's link is not shown; see image-sent.bmp".into());
     }
+    Ok(())
+}
+
+/// Where a check opens a menu: a row it finds afresh each time, since
+/// lists move, and text only that row's menu reads.
+struct MenuOn<'a> {
+    window: HWND,
+    /// The row's text, in the left third of the window.
+    row: &'a str,
+    confirm: Option<&'a str>,
+}
+
+impl MenuOn<'_> {
+    fn at(&self) -> Result<(i32, i32)> {
+        // A row's tooltip repeats its text above it: move away first.
+        let width = screen::capture(self.window)?.width;
+        screen::hover(self.window, width / 2, 12);
+        thread::sleep(Duration::from_secs(1));
+        let shown = screen::capture(self.window)?;
+        let wanted = squeezed(self.row);
+        screen::read_text(&shown)?
+            .into_iter()
+            // A channel's row is read with its # before it, or a letter
+            // for it.
+            .filter(|line| {
+                let text = squeezed(&line.text);
+                line.x < shown.width / 3 && line.y < shown.height * 7 / 8 && text.ends_with(&wanted) && text.len() <= wanted.len() + 2
+            })
+            // Below any tooltip that is left.
+            .max_by_key(|line| line.y)
+            .map(|line| line.center())
+            .ok_or_else(|| format!("no \"{}\" row to open a menu on", self.row))
+    }
+}
+
+/// Copies with Phoenix's own `native` item on the menu, then with `item`
+/// on the same menu, and returns what each copied. Neither is printed:
+/// they are IDs.
+fn copy_twice_from_a_menu(on: &MenuOn<'_>, captures: &Path, name: &str, native: &str, item: &str) -> Result<(String, String)> {
+    let before = crate::clipboard::text();
+    click_in_menu(on.window, captures, &format!("{name}-native"), on.at()?, on.confirm, native)?;
+    let id = copied(&before)?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("{native} copied something that is not an ID"));
+    }
+    click_in_menu(on.window, captures, name, on.at()?, on.confirm, item)?;
+    Ok((id.clone(), copied(&Some(id))?))
+}
+
+/// Copies with `item` on the user menu of @Protonn's row in the DM list,
+/// and checks it copied `expected` of the ID Copy User ID gives.
+fn copy_from_the_test_users_menu(phoenix: &Phoenix, captures: &Path, name: &str, item: &str, expected: fn(&str) -> String) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    let (window, _) = crate::live::open_conversation(phoenix, captures, name)?;
+    let mute = format!("Mute @{}", crate::live::CONVERSATION);
+    let on = MenuOn { window, row: crate::live::CONVERSATION, confirm: Some(&mute) };
+    let (id, text) = copy_twice_from_a_menu(&on, captures, name, "Copy User ID", item)?;
+    if text != expected(&id) {
+        return Err(format!("{item} did not copy {} for the user Copy User ID gives", expected("<id>")));
+    }
+    println!("{item} copied {} for the user Copy User ID gives.", expected("<id>"));
+    Ok(())
+}
+
+fn copy_a_user_url(phoenix: &Phoenix, captures: &Path) -> Result {
+    copy_from_the_test_users_menu(phoenix, captures, "user-url", "Copy User URL", |id| format!("<https://discord.com/users/{id}>"))
+}
+
+fn copy_a_user_mention(phoenix: &Phoenix, captures: &Path) -> Result {
+    copy_from_the_test_users_menu(phoenix, captures, "user-mention", "Copy User Mention", |id| format!("<@{id}>"))
+}
+
+/// The test account's own server the checks of channel and server menus
+/// use, and a text channel in it.
+const TEST_SERVER: &str = "Probe Atlas";
+const TEST_CHANNEL: &str = "alerts";
+/// Opens the test server's channel through the quick switcher ("Find or
+/// start a conversation"), so the server icons, and any folder they are
+/// in, are left as they are. Returns the window and where the server's
+/// name heads its list of channels. Nothing but the test server is opened.
+fn open_the_test_server(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, (i32, i32))> {
+    let (window, opened) = crate::live::open_conversation(phoenix, captures, name)?;
+    let server = squeezed(TEST_SERVER);
+    let find = screen::read_text(&opened)?
+        .into_iter()
+        .find(|line| line.x < opened.width / 3 && squeezed(&line.text).contains("findorstart"))
+        .ok_or("no \"Find or start a conversation\" button")?;
+    let (x, y) = find.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    screen::type_text(window, &format!("#{TEST_CHANNEL}"));
+    thread::sleep(Duration::from_secs(3));
+    let switcher = screen::capture(window)?;
+    switcher.save(&captures.join(format!("{name}-switcher.bmp")));
+    let lines = screen::read_text(&switcher)?;
+    // A result names the channel, and its server on the same row.
+    let result = lines.iter().filter(|line| squeezed(&line.text).contains(&server)).find_map(|beside| {
+        lines.iter().find(|line| {
+            let text = squeezed(&line.text);
+            // Read as "# alerts", with the category after it.
+            (line.y - beside.y).abs() < 24 && text.trim_start_matches(|character: char| !character.is_alphanumeric()).starts_with(TEST_CHANNEL)
+        })
+    });
+    let Some(result) = result else {
+        // Whatever was typed goes, wherever it went.
+        screen::press_backspace(window, 20);
+        screen::press_escape(window);
+        return Err(format!("the quick switcher shows no #{TEST_CHANNEL} in {TEST_SERVER}; see {name}-switcher.bmp"));
+    };
+    let (x, y) = result.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(4));
+    let shown = screen::capture(window)?;
+    shown.save(&captures.join(format!("{name}-server.bmp")));
+    let header = screen::read_text(&shown)?
+        .into_iter()
+        .find(|line| line.x < shown.width / 3 && line.y < shown.height / 6 && squeezed(&line.text).contains(&server))
+        .ok_or_else(|| format!("\"{TEST_SERVER}\" did not open; see {name}-server.bmp"))?;
+    Ok((window, header.center()))
+}
+
+fn copy_a_channel_mention(phoenix: &Phoenix, captures: &Path) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    let (window, _) = open_the_test_server(phoenix, captures, "channel-mention")?;
+    let on = MenuOn { window, row: TEST_CHANNEL, confirm: Some("Copy Channel ID") };
+    let (id, text) = copy_twice_from_a_menu(&on, captures, "channel-mention", "Copy Channel ID", "Copy Channel Mention")?;
+    if text != format!("<#{id}>") {
+        return Err("Copy Channel Mention did not copy <#id> for the channel Copy Channel ID gives".into());
+    }
+    println!("Copy Channel Mention copied <#id> for the channel Copy Channel ID gives.");
+    Ok(())
+}
+
+/// Copies the test server's ID with the fixture's item on its menu, and
+/// checks it is the ID Phoenix's own Copy Server ID gives.
+fn copy_from_the_server_menu(phoenix: &Phoenix, captures: &Path) -> Result {
+    // Only the server menu reads this.
+    const CONFIRM: Option<&str> = Some("Hide Muted Channels");
+    let _saved = crate::clipboard::Saved::take();
+    // A right-click on the server's name above its channels opens the
+    // same menu as on its icon, which may be shut away in a folder.
+    let (window, icon) = open_the_test_server(phoenix, captures, "server-menu")?;
+    let before = crate::clipboard::text();
+    // Phoenix's own item is in a submenu.
+    click_in_menu(window, captures, "server-menu-native", icon, CONFIRM, "Copy Server Info")?;
+    let submenu = screen::capture(window)?;
+    click_item(window, captures, "server-menu-submenu", &screen::read_text(&submenu)?, "Copy Server ID")?;
+    let id = copied(&before)?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Copy Server ID copied something that is not an ID".into());
+    }
+    click_in_menu(window, captures, "server-menu", icon, CONFIRM, "Server Menu Check")?;
+    if copied(&Some(id.clone()))? != format!("server {id}") {
+        return Err("the server menu's item was told of a server other than the one Copy Server ID gives".into());
+    }
+    println!("The server menu's item was told the ID Copy Server ID gives.");
     Ok(())
 }
 

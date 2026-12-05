@@ -21,10 +21,19 @@ use std::{
 pub(crate) const MENU_ANCHOR: &[u8] = b"MessageContextMenu";
 pub(crate) const CONTENT_ANCHOR: &[u8] = b"useMessageRenderedContent";
 
+/// Only the user menu's builder names its menu so.
+pub(crate) const USER_MENU_ANCHOR: &[u8] = b"guild channel user menu";
+/// The channel menu's builder, and a helper of it, load both.
+pub(crate) const CHANNEL_MENU_ANCHORS: [&[u8]; 2] = [b"Copy Category ID", b"Copy Channel ID"];
+/// Only the server menu's builder loads both.
+pub(crate) const GUILD_MENU_ANCHORS: [&[u8]; 2] = [b"Hide Muted Channels", b"Move to..."];
+
 pub(crate) struct Found {
     pub(crate) menu: Site,
     pub(crate) content: Site,
     pub(crate) row: Site,
+    /// The builders of the user, channel and server menus, in that order.
+    pub(crate) others: [Site; 3],
 }
 
 const LARGE_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
@@ -36,6 +45,17 @@ const MENU_MESSAGE_FIELD: Pattern = Pattern::new("48 8D 4A 70 E8 ?? ?? ?? ?? 90 
 /// (2498).
 const MENU_MESSAGE_IDS: Pattern = Pattern::new("4C 8B B8 D8 01 00 00 4C 8B B0 E0 01 00 00");
 const MENU_MESSAGE_ID_PAIR: Pattern = Pattern::new("0F 10 ?? D8 01 00 00");
+/// The server menu's builder has a fixed frame.
+const SMALL_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00");
+/// The user menu's builder keeps the user's ID (`rdx`) in its frame.
+const USER_MENU_ID: Pattern = Pattern::new("48 89 95 ?? ?? 00 00");
+/// The channel menu's builder keeps its arguments, the channel's ID in
+/// `r14`, and passes them to its helper.
+const CHANNEL_MENU_ID: Pattern = Pattern::new("4D 89 ?? 4C 89 C6 49 89 D6 48 89 CF 48 89 D1");
+/// The server menu's builder keeps the server's ID in `r14`, its list and
+/// the window in its frame.
+const GUILD_MENU_ID: Pattern =
+    Pattern::new("45 89 ?? 49 89 D6 48 89 8D ?? ?? 00 00 4C 89 8D ?? ?? 00 00 4C 89 C9");
 const ITEM_BASE: Pattern =
     Pattern::new("48 89 C8 B1 FF 88 88 A8 00 00 00 0F 10 02 0F 11 80 90 00 00 00");
 
@@ -56,7 +76,23 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Found {
     );
     let content = crate::projection::find_content(anchors);
     let row = crate::projection::find_row(anchors);
-    Found { menu, content, row }
+    let image = anchors.image;
+    let loading_all = |texts: [&[u8]; 2]| -> Vec<usize> {
+        let [first, second] = texts.map(|text| anchors.functions_loading(text));
+        first.into_iter().filter(|function| second.contains(function)).collect()
+    };
+    let user = unique(anchors.functions_loading(USER_MENU_ANCHOR), "user menu");
+    // The builder calls its helper, which loads the same labels.
+    let channels = loading_all(CHANNEL_MENU_ANCHORS);
+    let channel = unique(
+        channels.iter().copied().filter(|&function| {
+            code::call_targets(image, function)
+                .is_some_and(|targets| channels.iter().any(|other| *other != function && targets.contains(other)))
+        }),
+        "channel menu",
+    );
+    let guild = unique(loading_all(GUILD_MENU_ANCHORS), "server menu");
+    Found { menu, content, row, others: [user, channel, guild] }
 }
 
 fn at(image: &Image, address: usize, pattern: Pattern) -> bool {
@@ -85,6 +121,9 @@ pub(crate) struct Plan {
     item_base: usize,
     item_id: usize,
     layout: Layout,
+    /// The user, channel and server menus' builders, or why each is not
+    /// the code its hook expects.
+    others: [Result<usize, String>; 3],
     /// Phoenix's icon for each `MENU_ICON_*` from 1, where this build has it.
     icons: [Option<u16>; ICONS.len()],
     /// Translate's own half, the Markdown cache and where the message ID is
@@ -110,9 +149,49 @@ fn icon_of(image: &Image, menu: usize, icon: usize, id: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
+/// The kinds of menu the other builders make, in the order of `Found::others`.
+pub(crate) const OTHER_MENUS: [u32; 3] = [
+    protoncord_phoenix_api::MENU_USER,
+    protoncord_phoenix_api::MENU_CHANNEL,
+    protoncord_phoenix_api::MENU_GUILD,
+];
+const OTHER_NAMES: [&str; 3] = ["user menu", "channel menu", "server menu"];
+
+/// Whether `pattern` matches in the first bytes of the function.
+fn in_prologue(image: &Image, function: usize, pattern: Pattern) -> bool {
+    first_match(image, function, pattern).is_some_and(|at| at - function < 0x80)
+}
+
+/// The builder of the other menu `index` (user, channel, server), if it is
+/// `fn(out, id, ...) -> out` as on the checked builds: its list of items
+/// out first, the ID of what it was opened on second.
+fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String> {
+    let function = site.clone()?;
+    let loads = |texts: &[&[u8]]| texts.iter().all(|text| code::loads_text(image, function, text).is_some());
+    let checked = match index {
+        0 => at(image, function, LARGE_ENTRY) && in_prologue(image, function, USER_MENU_ID) && loads(&[USER_MENU_ANCHOR]),
+        1 => {
+            at(image, function, LARGE_ENTRY)
+                && in_prologue(image, function, CHANNEL_MENU_ID)
+                && loads(&CHANNEL_MENU_ANCHORS)
+        }
+        _ => at(image, function, SMALL_ENTRY) && in_prologue(image, function, GUILD_MENU_ID) && loads(&GUILD_MENU_ANCHORS),
+    };
+    if checked { Ok(function) } else { Err(format!("{} ABI changed", OTHER_NAMES[index])) }
+}
+
+impl Plan {
+    /// Whether one of the other menus was found but is not the code its hook
+    /// expects: the cached site is stale.
+    pub(crate) fn others_changed(&self, sites: [&Site; 3]) -> bool {
+        self.others.iter().zip(sites).any(|(plan, site)| plan.is_err() && site.is_ok())
+    }
+}
+
 /// The plan for the message menu, with Translate's half if this build's
-/// content and row sites are found and checked.
-pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Result<Plan, String> {
+/// content and row sites are found and checked, and the user, channel and
+/// server menus where theirs are.
+pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, others: [&Site; 3]) -> Result<Plan, String> {
     let menu = menu.clone()?;
     if !at(image, menu, LARGE_ENTRY)
         || !has(image, menu, MENU_OPTIONS)
@@ -164,6 +243,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Re
         .filter(|&target| at(image, target, ITEM_BASE))
         .ok_or("menu item builder ABI changed")?;
     let icons = ICONS.map(|id| icon_of(image, menu, icon.target, id));
+    let others = [0, 1, 2].map(|index| plan_other(image, index, others[index]));
 
     let parse = (|| {
         let (content, row) = (content.clone()?, row.clone()?);
@@ -184,6 +264,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Re
         item_base,
         item_id: id.target,
         layout,
+        others,
         icons,
         parse,
     })
@@ -288,6 +369,18 @@ fn first_match(image: &Image, function: usize, pattern: Pattern) -> Option<usize
     pattern.find_in(bytes).first().map(|&offset| function + offset)
 }
 
+/// Whether each other menu's hook was installed, or why not.
+static OTHER_STATUS: OnceLock<[Result<(), String>; 3]> = OnceLock::new();
+
+/// Whether plugins' items go into the menu of this `MENU_*` kind (user,
+/// channel or server), or why not.
+pub(crate) fn menu_status(kind: u32) -> Result<(), String> {
+    let index = OTHER_MENUS.iter().position(|&other| other == kind).ok_or("not a menu with a hook of its own")?;
+    OTHER_STATUS
+        .get()
+        .map_or_else(|| Err("menus were not installed".into()), |status| status[index].clone())
+}
+
 /// Whether Translate's half of the plan was installed, or why not.
 static TRANSLATE: OnceLock<Result<(), String>> = OnceLock::new();
 /// Phoenix's icons by `MENU_ICON_*` from 1, as the plan found them.
@@ -313,6 +406,41 @@ static ID: OnceLock<IdFn> = OnceLock::new();
 static PARSE: OnceLock<ParseFn> = OnceLock::new();
 /// Where the message ID is in the Markdown cache's key.
 static KEY_ID: OnceLock<usize> = OnceLock::new();
+/// A menu builder `fn(out, id, ...) -> out`, with as many arguments as the
+/// largest takes (the user menu's seven) and room to spare. Extra ones are
+/// the caller's stack, passed on unread.
+type OtherFn = unsafe extern "C" fn(Ptr, u64, usize, usize, usize, usize, usize, usize, usize, usize) -> Ptr;
+static OTHER: [OnceLock<OtherFn>; 3] = [const { OnceLock::new() }; 3];
+
+macro_rules! other_menu {
+    ($name:ident, $index:expr) => {
+        unsafe extern "C" fn $name(
+            out: Ptr,
+            id: u64,
+            a: usize,
+            b: usize,
+            c: usize,
+            d: usize,
+            e: usize,
+            f: usize,
+            g: usize,
+            h: usize,
+        ) -> Ptr {
+            // SAFETY: the original builder, called as Phoenix called it.
+            let result = unsafe { OTHER[$index].get().expect("menu original")(out, id, a, b, c, d, e, f, g, h) };
+            let kind = OTHER_MENUS[$index];
+            if id != 0 && menus::wanted(kind) {
+                // SAFETY: the checked builder returned its items in `out`.
+                let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, kind, menus::Target::on(kind, id)) });
+            }
+            result
+        }
+    };
+}
+other_menu!(user_menu, 0);
+other_menu!(channel_menu, 1);
+other_menu!(guild_menu, 2);
+const OTHER_DETOURS: [OtherFn; 3] = [user_menu, channel_menu, guild_menu];
 
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     // SAFETY: all targets were checked by `plan`. Phoenix has not started.
@@ -334,6 +462,13 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             Err(why) => Err(why),
         };
         let _ = TRANSLATE.set(translate);
+        let others = plan.others.into_iter().enumerate().map(|(index, site)| {
+            let orig = protoncord_hook::hook(image, site?, OTHER_DETOURS[index] as usize)?;
+            let _ = OTHER[index].set(std::mem::transmute::<usize, OtherFn>(orig));
+            menus::support(OTHER_MENUS[index]);
+            Ok(())
+        });
+        let _ = OTHER_STATUS.set(others.collect::<Vec<_>>().try_into().expect("three menus"));
     }
     Ok(())
 }
@@ -411,7 +546,7 @@ unsafe extern "C" fn menu(
         result
     });
     if let Some(target) = target {
-        let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, target) });
+        let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, protoncord_phoenix_api::MENU_MESSAGE, target) });
     }
     result
 }
@@ -429,10 +564,11 @@ unsafe fn plugin_target(options: Ptr) -> Option<menus::Target> {
 /// The most items a native menu holds that the host will add to.
 const MAX_MENU_LENGTH: usize = 256;
 
-/// Adds the plugins' items to the end of the menu the builder returned in
-/// `list`, a `Vec` of native items, below a separator.
-unsafe fn add_plugin_items(list: Ptr, target: menus::Target) {
-    let shown = menus::items(protoncord_phoenix_api::MENU_MESSAGE, &target);
+/// Adds the plugins' items for menus of kind `menu` to the end of the menu
+/// the builder returned in `list`, a `Vec` of native items, below a
+/// separator.
+unsafe fn add_plugin_items(list: Ptr, menu: u32, target: menus::Target) {
+    let shown = menus::items(menu, &target);
     if shown.is_empty() {
         return;
     }
@@ -450,7 +586,7 @@ unsafe fn add_plugin_items(list: Ptr, target: menus::Target) {
         crate::log(
             "menus",
             "WARN",
-            &format!("the message menu is not a list of items (capacity {capacity}, length {length}); nothing was added"),
+            &format!("menu {menu} is not a list of items (capacity {capacity}, length {length}); nothing was added"),
         );
         return;
     }
@@ -469,7 +605,7 @@ unsafe fn add_plugin_items(list: Ptr, target: menus::Target) {
         let id = settings::intern(&format!("protoncord-menu-{place}"));
         let (owner, item_id) = (item.owner, item.id);
         let on_click: OnClick = Box::new(move || {
-            menus::click(owner, protoncord_phoenix_api::MENU_MESSAGE, &item_id, &target);
+            menus::click(owner, menu, &item_id, &target);
         });
         // SAFETY: `list` is the menu's item list, as checked above.
         let label = SharedString::from_str(&item.label);
@@ -678,11 +814,11 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
 mod tests {
     use super::*;
 
-    /// The message menu plans, with Phoenix's icon for every `MENU_ICON_*`
+    /// Every menu plans, with Phoenix's icon for every `MENU_ICON_*`
     /// and Translate's own half, on each Windows x64 Phoenix kept for the
     /// tests (docs/platforms.md).
     #[test]
-    fn the_message_menu_plans_on_every_windows_build() {
+    fn every_menu_plans_on_every_windows_build() {
         for (target, path) in protoncord_hook::builds::all() {
             if target != "win-x64" {
                 continue;
@@ -690,8 +826,23 @@ mod tests {
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
             let sites = crate::sites::Sites::find(&image, ui);
-            let plan = plan(&image, &sites.translation_menu, &sites.translation_content, &sites.translation_row)
+            let others = [&sites.menu_user, &sites.menu_channel, &sites.menu_guild];
+            let plan = plan(&image, &sites.translation_menu, &sites.translation_content, &sites.translation_row, others)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            // The user, channel and server menus each plan too, on builders
+            // of their own.
+            let builders: Vec<usize> = plan
+                .others
+                .iter()
+                .map(|other| other.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display())))
+                .collect();
+            assert!(builders.iter().all(|&builder| builder != plan.menu));
+            assert!(builders[0] != builders[1] && builders[1] != builders[2] && builders[0] != builders[2]);
+            eprintln!(
+                "{}: other menus at {:x?}",
+                path.display(),
+                builders.iter().map(|builder| builder - image.base()).collect::<Vec<_>>()
+            );
             eprintln!(
                 "{}: {:x?}, icons {:x?}, Translate {:?}",
                 path.display(),

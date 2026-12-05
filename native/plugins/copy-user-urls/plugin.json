@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.copy-user-urls",
+  "name": "CopyUserURLs",
+  "version": "0.1.0",
+  "library": "protonncord_copy_user_urls_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
+  "description": "Adds Copy User URL to a user's menu.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "CopyUserURLs",
+    "description": "Adds Copy User URL to a user's menu.",
+    "items": [
+      {"kind": "text", "title": "Copy User URL", "subtitle": "On a user's menu: their profile's link"}
+    ]
+  }
+}

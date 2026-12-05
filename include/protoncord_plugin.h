@@ -494,7 +494,9 @@ typedef struct pc_requests_api_v1 {
  * {"message":{"id","channel_id","author":{"id","username","global_name"},
  * "content","timestamp","type","flags"}}, IDs as strings. Without the
  * messages:read_selected permission a message is only its id and
- * channel_id. A click lets the plugin use the clipboard for a few seconds. */
+ * channel_id. For a user, channel or server it is {"user":{"id"}},
+ * {"channel":{"id"}} or {"guild":{"id"}}. A click lets the plugin use the
+ * clipboard for a few seconds. */
 #define PC_MENU_MESSAGE 1u
 #define PC_MENU_USER 2u
 #define PC_MENU_CHANNEL 3u

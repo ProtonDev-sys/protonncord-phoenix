@@ -298,9 +298,18 @@ Adds items to Phoenix's menus, and tells the plugin which was clicked on what.
 - The icon is one of Phoenix's own, as on its items: `PC_MENU_ICON_COPY` (Copy Text), `_LINK` (Copy Message Link), `_ID` (Copy Message ID), `_SEARCH` (Search with Google), `_OPEN` (an arrow out of a box, as on opening a link outside Phoenix) and `_DETAILS` (an i in a circle). `PC_MENU_ICON_NONE` leaves the label where an icon would be. An icon this host does not know shows none.
 - `set_handler(handler, user)` sets the function told about clicks: the kind of menu, the item's ID and a JSON object for what the menu was opened on. It runs on a host worker thread, so it may block, show a window or copy. A click starts the five seconds in which the plugin may use the clipboard.
 
-This Phoenix build has a place for `PC_MENU_MESSAGE` only, the menu of a message. `set_items` with any other kind returns `PC_UNSUPPORTED` and sets nothing; the other kinds (`USER`, `CHANNEL`, `GUILD`, `MEDIA`, `EMOJI`) are defined so a later host can add them without a new ABI.
+This Phoenix build has a place for these kinds of menu:
 
-For a message the object is `{"message": {"id", "channel_id"}}`, with IDs as strings. With `messages: read_selected` it also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type` and `flags`. Conversations Secure Messaging protects never give their `content`.
+| Kind | The menu of | The object |
+|---|---|---|
+| `PC_MENU_MESSAGE` | a message | `{"message": {"id", "channel_id"}}` |
+| `PC_MENU_USER` | a user: their name, avatar or row in the DM list | `{"user": {"id"}}` |
+| `PC_MENU_CHANNEL` | a channel or category in a server's list | `{"channel": {"id"}}` |
+| `PC_MENU_GUILD` | a server: its icon, or its name above its channels | `{"guild": {"id"}}` |
+
+IDs are strings. `set_items` with another kind (`MEDIA`, `EMOJI`), or with one whose place this build could not find, returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. `PC_MENU_ITEM_NEEDS_TEXT` is for a message's items only; on another kind it is `PC_INVALID_ARGUMENT`.
+
+With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type` and `flags`. Conversations Secure Messaging protects never give their `content`.
 
 Items and the handler end when the plugin unloads. Needs `discord: interface`.
 

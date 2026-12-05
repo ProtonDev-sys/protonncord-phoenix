@@ -188,6 +188,18 @@ A message's menu gets **Copy Timestamp** and **Copy Relative Timestamp**, which 
 
 **Decode Base64** on the menu of a message with text decodes the Base64 in it and shows what decodes to readable text, with **Copy**. Runs of fewer than four characters are skipped, as in the original. It can show each piece of Base64 above what it decodes to.
 
+## CopyUserURLs
+
+**Copy User URL** on a user's menu copies the link to their profile, `<https://discord.com/users/…>`. The angle brackets stop it unfurling when pasted into a message.
+
+## CopyUserMention
+
+**Copy User Mention** on a user's menu copies `<@…>`, which mentions them when pasted into a message.
+
+## CopyChannelMention
+
+**Copy Channel Mention** on a channel's menu copies `<#…>`, which links to the channel when pasted into a message.
+
 ## MessageLogger
 
 Keeps what deleted messages said, and what edited ones said before. Its settings page lists the newest 30 of up to 1000 kept, with who wrote them and when; **Clear** forgets them all. You can leave out bots, your own messages, and users, channels or servers by ID. A message is known if Phoenix had loaded it, or it arrived while the plugin was on. Showing deleted messages and old edits in the chat itself is not done yet.

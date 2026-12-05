@@ -834,6 +834,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protoncord-server-menu-check"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-always-trust-plugin"
 version = "0.3.0"
 dependencies = [
@@ -895,7 +903,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-copy-channel-mention-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-copy-message-timestamp-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-copy-user-mention-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-copy-user-urls-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
