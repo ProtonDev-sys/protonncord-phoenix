@@ -733,6 +733,9 @@ mod tests {
         assert!(!sent && revoked);
         assert!(started.elapsed() < Duration::from_secs(8), "ended by the unload, not by a timeout");
         assert!(!FOR_PLUGINS.lock().unwrap().values().any(|held| held.0 == owner));
+        // Under load the unload can come before WinHTTP connects, and then
+        // nothing ever reaches the server: connect once so its accept ends.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         drop(held.join());
     }
 
