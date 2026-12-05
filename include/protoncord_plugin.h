@@ -687,8 +687,9 @@ typedef struct pc_commands_api_v1 {
  * channel_id, guild_id, author, content, type, flags, timestamp,
  * attachments, embeds). It returns PC_RENDER_PASS, or PC_RENDER_CHANGE
  * having written a JSON object (at most PC_MAX_RENDER_OUTPUT bytes):
- * "content" to draw instead, "accessories" (lines of small text under it)
- * and "hide" (take it out of chat; needs messages: hide). The answer is
+ * "content" to draw instead, "accessories" (lines of small text under it),
+ * "hide" (take it out of chat; needs messages: hide) and "hide_media"
+ * (draw it without its attachments and embeds). The answer is
  * kept until the message changes or refresh is called. set_renderer needs
  * the messages: read and display permissions. */
 #define PC_RENDER_PASS 0u

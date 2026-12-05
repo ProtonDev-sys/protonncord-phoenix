@@ -940,12 +940,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-hide-attachments-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-hide-messages-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-i-remember-you-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-image-link-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1128,6 +1152,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-reveal-all-spoilers-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

@@ -138,6 +138,22 @@ Amounts in the other system's units are converted into yours in a small line und
 
 A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Name the words** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
 
+## HideMessages
+
+**Hide Message** on a message's menu takes it out of chat. It comes back when Phoenix restarts, or with **Show again** on the settings page; with **Keep hidden** on, it stays hidden after a restart too. Hiding a DM from the list is not done yet.
+
+## HideAttachments
+
+**Hide Media** on a message's menu draws it without its attachments and embeds, with a small "Media hidden" line in their place. **Show Media** brings them back, and **Show all** on the settings page does it for every message. Which messages are kept after Phoenix restarts.
+
+## RevealAllSpoilers
+
+**Reveal Spoilers** on a message's menu draws its text spoilers revealed, and **Reveal Spoilers in Chat** does it for every message in the conversation sent until then. Both last until Phoenix restarts, and either item can be switched off. Spoilered attachments are left as they are.
+
+## ImageLink
+
+A message that is only a link to an image shows the link above the image, where Phoenix would show the image alone.
+
 ## ClientTheme
 
 One colour tints the whole client. Phoenix's sidebars, chat and panels take the colour's hue, each as much lighter or darker than it as in Phoenix's own theme, and a light colour switches Phoenix to its light theme so text stays readable. Type a hex colour under **Colour**, or use one of the ready-made ones. It goes over the active theme, so it also replaces a gradient client theme's panels.

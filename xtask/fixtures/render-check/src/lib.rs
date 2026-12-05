@@ -27,7 +27,7 @@ impl Plugin for RenderCheck {
             Change {
                 content: Some(message.content.replace("render check", "render check drawn")),
                 accessories: vec!["render accessory check".into()],
-                hide: false,
+                ..Change::default()
             }
             .answer()
         })

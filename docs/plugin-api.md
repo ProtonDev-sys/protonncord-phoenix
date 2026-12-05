@@ -382,13 +382,14 @@ Changes how messages are drawn in chat: their text, a small line under them, or 
 
 - `content`: markdown to draw in place of the message's text (at most 16 KiB);
 - `accessories`: lines of small text drawn under the message (at most 8, each at most 300 characters);
-- `hide`: `true` to take the message out of chat. Needs `messages: hide` as well; without it the rest of the answer still counts.
+- `hide`: `true` to take the message out of chat. Needs `messages: hide` as well; without it the rest of the answer still counts;
+- `hide_media`: `true` to draw the message without its attachments and embeds.
 
 Keys the host does not know are ignored. Renderers from several plugins run in the order they were set, each given the text the one before it drew, and their small lines are drawn in that order.
 
-Chat never waits for a renderer. It is asked on the host's own threads once for each revision of a message (its text, flags, attachments and embeds), and the message is drawn as it is until the answer arrives, then drawn again. Answers are kept, so a renderer is not asked again when the user scrolls back. `refresh()` asks again about every message on screen: call it when the plugin's options change. A plugin that keeps a renderer waiting more than three seconds is ended. Conversations Secure Messaging protects are drawn by it and not given to renderers. The renderer ends when the plugin unloads, and chat is drawn as it was. Needs `messages: read` and `messages: display`; `refresh` needs `messages: display`.
+Chat never waits for a renderer. It is asked on the host's own threads once for each revision of a message (its text, flags, attachments and embeds), and the message is drawn as it is until the answer arrives, then drawn again. Answers are kept, so a renderer is not asked again when the user scrolls back. `refresh()` asks again about every message on screen: call it when the plugin's options change, or whatever its answers depend on, such as a menu item that marks a message. A plugin that keeps a renderer waiting more than three seconds is ended. Conversations Secure Messaging protects are drawn by it and not given to renderers. The renderer ends when the plugin unloads, and chat is drawn as it was. Needs `messages: read` and `messages: display`; `refresh` needs `messages: display`.
 
-In Rust: `host.render()?.set(|shown| ...)` with `Shown { channel, message, guild, json }`, returning `Option<String>`, and `host.render()?.refresh()`. The `render` module of `protonncord-plugin-kit` reads the JSON into a `Message` and writes answers with `Change`; `change_content(json, |message| ...)` covers a renderer that only changes the text.
+In Rust: `host.render()?.set(|shown| ...)` with `Shown { channel, message, guild, json }`, returning `Option<String>`, and `host.render()?.refresh()`. The `render` module of `protonncord-plugin-kit` reads the JSON into a `Message` and writes answers with `Change` (`Change::hide()`, `Change::hide_media()`, `Change::accessory(..)`, `Change::content(..)`); `change_content(json, |message| ...)` covers a renderer that only changes the text.
 
 ### `protoncord.theme` v1 (`theme`, since 1.9)
 
