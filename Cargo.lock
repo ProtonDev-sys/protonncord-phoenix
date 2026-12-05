@@ -841,6 +841,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-auto-codeblock-language-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
+]
+
+[[package]]
 name = "protonncord-base-decoder-plugin"
 version = "0.3.0"
 dependencies = [
@@ -913,6 +922,14 @@ name = "protonncord-disable-call-idle-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-export-messages-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

@@ -61,6 +61,10 @@ use windows::{
                 EnumChildWindows,
                 FindWindowExW,
                 GetDlgCtrlID,
+                GetClassNameW,
+                GetParent,
+                WM_GETTEXT,
+                WM_SETTEXT,
                 WM_MOUSEMOVE,
                 WM_MOUSEWHEEL,
                 WM_NCHITTEST,
@@ -494,6 +498,67 @@ pub fn type_in_dialog(dialog: HWND, text: &str) -> bool {
     let Ok(entry) = (unsafe { FindWindowExW(Some(dialog), None, w!("Edit"), None) }) else { return false };
     type_text(entry, text);
     true
+}
+
+/// The file name box of a Save As dialog.
+pub fn file_name_box(dialog: HWND) -> Option<HWND> {
+    fn class_of(window: HWND) -> String {
+        let mut buffer = [0u16; 64];
+        // SAFETY: a read-only query into a buffer of this size.
+        let length = unsafe { GetClassNameW(window, &mut buffer) };
+        String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+    }
+    // The box is the edit (1001) of a plain combo box; the address bar's
+    // edit has the same ID, in a ComboBoxEx32.
+    unsafe extern "system" fn visit(child: HWND, state: LPARAM) -> BOOL {
+        // SAFETY: state points at the Option below for this call; the
+        // queries are read-only.
+        let found = unsafe { &mut *(state.0 as *mut Option<HWND>) };
+        let parent = unsafe { GetParent(child) }.ok();
+        if unsafe { GetDlgCtrlID(child) } == 1001
+            && class_of(child) == "Edit"
+            && parent.is_some_and(|parent| class_of(parent) == "ComboBox")
+        {
+            *found = Some(child);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found: Option<HWND> = None;
+    // SAFETY: the callback only uses `found` during this call.
+    let _ = unsafe { EnumChildWindows(Some(dialog), Some(visit), LPARAM(&raw mut found as isize)) };
+    found
+}
+
+/// The text in a control of another process, such as an edit box.
+pub fn text_of(control: HWND) -> String {
+    let mut buffer = [0u16; 1024];
+    let mut length = 0usize;
+    // SAFETY: WM_GETTEXT is marshalled to the control's process and writes
+    // at most the buffer's length, which outlives the call.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            control,
+            WM_GETTEXT,
+            WPARAM(buffer.len()),
+            LPARAM(buffer.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut length),
+        );
+    }
+    String::from_utf16_lossy(&buffer[..length.min(buffer.len())])
+}
+
+/// Empties a control of another process, such as an edit box.
+pub fn clear_text(control: HWND) {
+    let empty = [0u16];
+    let mut answer = 0usize;
+    // SAFETY: WM_SETTEXT is marshalled to the control's process; the text
+    // outlives the call.
+    unsafe {
+        let _ = SendMessageTimeoutW(control, WM_SETTEXT, WPARAM(0), LPARAM(empty.as_ptr() as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut answer));
+    }
 }
 
 /// Posts a mouse move to a point of a capture, so the window renders a

@@ -115,60 +115,60 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageLogger | Keeps what deleted and edited messages said, listed on its settings page. Showing them in chat is not done yet. Folds in MessageLoggerEnhanced | done |
 | ViewRaw | View Raw on a message's menu shows its text as written and its data as JSON, with buttons that copy either | done |
 | BaseDecoder | Decode Base64 on a message's menu shows the Base64 in it decoded, with a button that copies it | done |
-| MessageLinkEmbeds | Background color for messages in rich embeds | planned |
-| MessageLinkTooltip | Show tooltip when hovering over message links | planned |
+| MessageLinkEmbeds | Background color for messages in rich embeds | planned: needs the linked message read in any channel; plugins can read only DMs' messages |
+| MessageLinkTooltip | Show tooltip when hovering over message links | planned: needs a popup on hovering a link; no interface draws one |
 | NormalizeMessageLinks | Turns Canary and PTB links into discord.com links, in what you send and what chat shows | done |
-| ReplyTimestamp | Shows a timestamp on replied-message previews | planned |
-| ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned |
-| ValidUser | Active Developer | planned |
-| FindReply | Will also search for messages that @ the author directly | planned |
+| ReplyTimestamp | Shows a timestamp on replied-message previews | planned: left to the work on timestamps |
+| ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned: needs the reply line redrawn from a fetched message; no interface draws reply lines |
+| ValidUser | Active Developer | planned: needs unknown mentions filled from a fetched profile; no interface draws mentions |
+| FindReply | Will also search for messages that @ the author directly | planned: needs chat moved to a message; no interface does that yet |
 | RevealAllSpoilers | Reveal Spoilers on a message's menu reveals its text spoilers, and Reveal Spoilers in Chat every one in the conversation | done |
 | ContentWarning | Draws messages holding your trigger words as a spoiler, with the words named under them | done |
 | HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds until Show Media. Upstream HideMedia | done |
 | HideMessages | Hide Message on a message's menu takes it out of chat until Phoenix restarts, or for good. Hiding DMs from the list is not done yet | done |
-| ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned |
-| UnsuppressEmbeds | Allows you to unsuppress embeds in messages | planned |
+| ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned: needs Discord asked to embed a link; no interface asks for embeds |
+| UnsuppressEmbeds | Allows you to unsuppress embeds in messages | planned: needs a message's flags edited; plugins cannot edit messages |
 | ImageLink | A message that is only an image link shows the link as well as the image | done |
-| MessageColors | Show hex codes as colour swatches | planned |
-| MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned |
+| MessageColors | Show hex codes as colour swatches | planned: needs colour swatches drawn in text; renderers give markdown only |
+| MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned: needs Phoenix's table drawing found; renderers give markdown only |
 | Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
-| AutoCodeblockLanguage | Detects languages for fenced code blocks that were sent without a language tag | planned |
-| Code highlighting | Replaces ShikiCodeblocks | planned |
-| CopyFileContents | Adds a button to text file attachments to copy their contents | planned |
-| ZipPreview | Previews ZIP contents inside file attachments | planned |
-| RichMagnetLinks | Renders magnet links like message links | planned |
-| UrlHighlighter | URL patterns to highlight using glob patterns | planned |
+| AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
+| Code highlighting | Replaces ShikiCodeblocks | planned: Phoenix highlights code blocks with a language itself; colours of its own need its highlighter found |
+| CopyFileContents | Adds a button to text file attachments to copy their contents | planned: needs a message's attachments in its menu; left to the media menu work |
+| ZipPreview | Previews ZIP contents inside file attachments | planned: needs a message's attachments in its menu; left to the media menu work |
+| RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers give markdown only |
+| UrlHighlighter | URL patterns to highlight using glob patterns | planned: needs coloured text; renderers give markdown only |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
 | ToneIndicators | Spells out tone indicators such as /j under the message | done |
-| PinIcon | Adds a pin icon to pinned messages | planned |
-| MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned |
-| MessageFetchTimer | Show fetch time icon in message bar | planned |
-| MessageClickActions | Double-click to edit or reply | planned |
-| ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | planned |
-| QuickMention | Adds a quick mention button to the message actions bar | planned |
-| JumpTo | Adds context menu options to jump to the start or bottom of a channel/DM | planned |
-| LastActive | A plugin to jump to last active message from yourself or another user in a channel/server | planned |
-| AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned |
+| PinIcon | Adds a pin icon to pinned messages | planned: needs a message's pinned flag; left to the header work |
+| MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned: needs a message's nonce; left to the header work |
+| MessageFetchTimer | Show fetch time icon in message bar | planned: needs how long a channel's messages took to load; no interface reports it |
+| MessageClickActions | Double-click to edit or reply | planned: needs double-clicks on messages; no interface reports clicks in chat |
+| ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | planned: needs Phoenix's message hover bar found |
+| QuickMention | Adds a quick mention button to the message actions bar | planned: needs a button on the message hover bar; no interface adds one |
+| JumpTo | Adds context menu options to jump to the start or bottom of a channel/DM | planned: needs chat moved to a message; no interface does that yet |
+| LastActive | A plugin to jump to last active message from yourself or another user in a channel/server | planned: needs chat moved to a message; no interface does that yet |
+| AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned: needs Phoenix's jump to new messages found |
 | NoUnblockToJump | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them | planned: a check needs a message from a blocked user, and tests may not block anyone |
-| ILoveSpam | Show messages from likely spammers | planned |
-| SeeSummaries | Show conversation summaries | planned |
-| WhoReacted | Toggle clicking avatars in reactions | planned |
-| TypingIndicator | Show who is typing beside each channel | planned |
-| TypingTweaks | Show avatars in the typing indicator | planned |
-| HomeTyping | Changes the home button to a typing indicator if someone in your dms is typing | planned |
+| ILoveSpam | Show messages from likely spammers | planned: a check needs a message Discord flagged as spam |
+| SeeSummaries | Show conversation summaries | planned: needs Discord's conversation summaries, which no interface reads |
+| WhoReacted | Toggle clicking avatars in reactions | planned: needs reactions drawn with avatars; no interface reaches reactions |
+| TypingIndicator | Show who is typing beside each channel | planned: a check needs someone else typing in the test conversation; the test account never sees its own typing |
+| TypingTweaks | Show avatars in the typing indicator | planned: a check needs someone else typing in the test conversation; the test account never sees its own typing |
+| HomeTyping | Changes the home button to a typing indicator if someone in your dms is typing | planned: a check needs someone else typing in the test conversation; the test account never sees its own typing |
 | NoTypingAnimation | Disables the CPU-intensive typing dots animation | planned: a check needs someone else typing in the test conversation; the test account never sees its own typing |
-| Declutter | Remove avatar decorations. This is/will be disabled if Decor is enabled | planned |
+| Declutter | Remove avatar decorations. This is/will be disabled if Decor is enabled | planned: needs avatar decorations found in Phoenix |
 | BlockKeywords | Hides messages holding words or patterns you block | done |
-| MessageBurst | Merge quick follow-up messages into the one before | planned |
-| Streaks | Shows a streak next to a user when you exchange DMs with them on consecutive days | planned |
-| ExportMessages | Open the exported file in the default file handler after export | planned |
-| MessageImage | Copy a message as a PNG | planned |
-| Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned |
+| MessageBurst | Merge quick follow-up messages into the one before | planned: needs a send turned into an edit of the last message; plugins cannot edit messages |
+| Streaks | Shows a streak next to a user when you exchange DMs with them on consecutive days | planned: needs a mark beside names; left to the author-line work |
+| ExportMessages | Export Message on a message's menu saves it as a line of text, or as JSON, where you choose | done |
+| MessageImage | Copy a message as a PNG | planned: needs a message drawn to a picture; no interface draws off screen |
+| Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned: needs a message drawn to a picture; no interface draws off screen |
 | CopyMessageTimestamp | Items on a message's menu copy when it was sent as Discord timestamp markdown | done |
-| CopyAttachmentLinks | Adds message context menu items to copy attachment URLs or Markdown links | planned |
-| DownloadAllAttachments | Adds a popover button to download all attachments in a message at once | planned |
-| ReverseImageSearch | Adds ImageSearch to image context menus | planned |
-| ReplaceGoogleSearch | Name of the custom search engine | planned |
+| CopyAttachmentLinks | Adds message context menu items to copy attachment URLs or Markdown links | planned: needs a message's attachments in its menu; left to the media menu work |
+| DownloadAllAttachments | Adds a popover button to download all attachments in a message at once | planned: needs a message's attachments in its menu; left to the media menu work |
+| ReverseImageSearch | Adds ImageSearch to image context menus | planned: an image's menu; left to the media menu work |
+| ReplaceGoogleSearch | Name of the custom search engine | planned: needs plugins to open web pages; no interface opens one |
 
 ## Names, roles and tags in chat
 
