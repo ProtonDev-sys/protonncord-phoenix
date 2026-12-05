@@ -35,8 +35,10 @@ const NAME_RUN: &[u8] = b"UserProfileuseruser_profilebadges";
 const MOST_PARSE: usize = 0x100;
 /// The longest profile text the hooks are given.
 const MOST_TEXT: usize = 1 << 20;
-/// Profiles kept for `get`, newest last.
+/// Profiles kept for `get`, newest last, and the most text they may hold
+/// together.
 const MOST_KEPT: usize = 256;
+const MOST_KEPT_TEXT: usize = 4 << 20;
 /// Lines a plugin may add under the bio, and the length of each.
 pub(crate) const MOST_LINES: usize = 8;
 pub(crate) const MOST_LINE: usize = 300;
@@ -94,8 +96,9 @@ pub(crate) fn get(user: u64) -> Option<String> {
 fn keep(user: u64, text: &str) {
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     kept.retain(|(id, _)| *id != user);
-    if kept.len() >= MOST_KEPT {
-        kept.pop_front();
+    let mut held: usize = kept.iter().map(|(_, text)| text.len()).sum();
+    while kept.len() >= MOST_KEPT || (!kept.is_empty() && held + text.len() > MOST_KEPT_TEXT) {
+        held -= kept.pop_front().map_or(0, |(_, text)| text.len());
     }
     kept.push_back((user, text.to_owned()));
 }
