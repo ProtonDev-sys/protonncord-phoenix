@@ -3235,7 +3235,7 @@ fn show_zip_contents(phoenix: &Phoenix, captures: &Path) -> Result {
     press(phoenix, dialog, &file, "Close")?;
     for wanted in ["readme.txt", "data/numbers.csv", "2files"] {
         if !read.contains(wanted) {
-            return Err(format!("the dialog does not read {wanted:?}; see zip-dialog.bmp"));
+            return Err(format!("the dialog does not read {wanted:?} but {read:?}; see zip-dialog.bmp"));
         }
     }
     println!("The dialog lists the archive's two files.");

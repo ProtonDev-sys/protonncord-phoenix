@@ -61,6 +61,7 @@ use windows::{
                 EnumChildWindows,
                 FindWindowExW,
                 GetDlgCtrlID,
+                GetDlgItem,
                 GetClassNameW,
                 GetParent,
                 WM_GETTEXT,
@@ -527,12 +528,12 @@ pub fn type_in_dialog(dialog: HWND, text: &str) -> bool {
     true
 }
 
-/// The text of the first text box of a dialog a plugin showed, such as its
-/// body. `None` if it has none.
+/// The text of a plugin dialog's body or text box: the host's control 100,
+/// a rich edit or an edit. `None` if it has none.
 pub fn dialog_text(dialog: HWND) -> Option<String> {
     // SAFETY: a read-only query for a child of a live window.
-    let entry = unsafe { FindWindowExW(Some(dialog), None, w!("Edit"), None) }.ok()?;
-    Some(text_of(entry))
+    let body = unsafe { GetDlgItem(Some(dialog), 100) }.ok()?;
+    Some(text_of(body))
 }
 
 /// The file name box of a Save As or Open dialog.
