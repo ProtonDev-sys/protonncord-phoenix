@@ -103,11 +103,12 @@ Every registration a plugin makes (tasks, timers, open transactions, settings pa
   "capabilities": ["window", "settings", "features", "tasks", "storage", "secrets"],
   "permissions": {},
   "description": "One sentence about what the plugin does.",
-  "authors": ["Your Name"]
+  "authors": ["Your Name"],
+  "tags": ["Utility"]
 }
 ```
 
-`description`, `authors` and `permissions` are optional (see [Sandbox and permissions](#sandbox-and-permissions) for the last): the description is shown on the plugin's row in **ProtonnCord → Plugins**, and the version and authors on its settings page. A plugin can live in a folder of any name under `plugins`; if two folders declare the same `id`, only the first, by folder name, loads. IDs use lowercase ASCII letters, digits, dots, and hyphens. The compiled descriptor must exactly match the manifest identity and capability list.
+`description`, `authors`, `tags` and `permissions` are optional (see [Sandbox and permissions](#sandbox-and-permissions) for the last): the description is shown on the plugin's row in **ProtonnCord → Plugins**, and the version and authors on its settings page. A plugin can live in a folder of any name under `plugins`; if two folders declare the same `id`, only the first, by folder name, loads. IDs use lowercase ASCII letters, digits, dots, and hyphens. `tags` are one to three of Equicord's plugin tags: Accessibility, Activity, Appearance, Chat, Commands, Console, Customisation, Developers, Emotes, Friends, Fun, Media, Notifications, Organisation, Privacy, Reactions, Roles, Servers, Shortcuts, Utility or Voice; a bundled plugin uses the ones its original declares. The compiled descriptor must exactly match the manifest identity and capability list.
 
 `tags` is optional too: one to three of Equicord's plugin tags, such as `["Chat", "Utility"]`, for filtering the Plugins page. A ported plugin keeps the tags it had. The allowed tags are Accessibility, Activity, Appearance, Chat, Commands, Console, Customisation, Developers, Emotes, Friends, Fun, Media, Notifications, Organisation, Privacy, Reactions, Roles, Servers, Shortcuts, Utility and Voice; a manifest with any other is refused.
 
@@ -461,7 +462,7 @@ For `VOICE_STATE`, `previous` is the ID of the channel the user was in, or `0` f
 
 `READY` comes once, when the host has read the account's friends, servers and private conversations, and at once to a plugin that subscribes later. Its `json` is empty: `list` has what it read.
 
-**Appended in 1.9:** `lookup` and `list` were added to the end of `pc_events_api_v1` after its first 1.9 release, which had 32 bytes and no `READY`. Check `struct_size` before calling them; the Rust SDK does, and returns `PC_UNSUPPORTED` on a host without them.
+**Appended in 1.9:** `lookup` and `list` were added to the end of `pc_events_api_v1` after its first 1.9 release, which had 32 bytes and no `READY`, and then `set_notification_rules`, which makes it 56 bytes. Check `struct_size` before calling them; the Rust SDK does, and returns `PC_UNSUPPORTED` on a host without them.
 
 `lookup(kind, id, sink)` writes what the host knows of one user (`PC_NAMED_USER`), conversation (`PC_NAMED_CHANNEL`) or server (`PC_NAMED_GUILD`) as JSON, or returns `PC_NOT_FOUND`. A user has `id`, `name` (your nickname for them, else their display name, else their username), `username`, `bot`, `relationship` (1 friend, 2 blocked, 3 incoming request, 4 outgoing, 0 none) and `nickname`. A conversation has `id`, `name`, `type`, `guild`, `recipients` and `voice`, who is in it now. A server has `id` and `name`. `list(kind, sink)` writes a JSON array of the same: every relationship, every DM and group DM, or every server. Both need `account: conversations`. The host learns names from what Phoenix receives: the lists it reads at `READY`, and servers, channels, members and messages as they arrive.
 
@@ -469,9 +470,11 @@ Events arrive in the order Phoenix applied them, one at a time, on a thread of t
 
 `notify(title, body, sound, volume)` shows a Windows notification. With `volume` above 0 it also plays `sound`, a file in Windows' Media folder by name, such as `Windows Notify.wav`. A plugin may show 5 notifications in 10 seconds; past that, `PC_CONFLICT`. Needs `discord: notifications`. Under `cargo xtask` tests it only logs.
 
+`set_notification_rules(rules)` replaces the plugin's rules for Phoenix's own notifications, as JSON: `{"silence": ["user id", ...], "once": {"dms": true, "groups": false}}`. Messages from a silenced user show no notification, play no sound and do not count toward unread or mention badges; they still show in chat. A DM or group DM under `once` notifies for its first message, and stays quiet until the account reads it (Phoenix sends a read receipt, or another device's arrives) or writes in it. Phoenix is asked first: the rules only take away what it would have shown. The rules of every plugin add up. `{}` clears them, and so does unloading. Needs `discord: notifications`; `PC_INVALID_ARGUMENT` for anything else in the JSON, and `PC_UNSUPPORTED` when this Phoenix build's notification hooks were not found.
+
 `PC_UNSUPPORTED` when this Phoenix build has no place to read events from: **ProtonnCord → Developer** says why.
 
-In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, `.notify(title, body, sound, volume)`, `.lookup(NAMED_USER, id)` and `.list(NAMED_GUILD)`, which return the JSON as a `String`.
+In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, `.notify(title, body, sound, volume)`, `.lookup(NAMED_USER, id)` and `.list(NAMED_GUILD)`, which return the JSON as a `String`, and `.set_notification_rules(json)`.
 
 ### `protoncord.expressions` v1 (`expressions`, since 1.9)
 

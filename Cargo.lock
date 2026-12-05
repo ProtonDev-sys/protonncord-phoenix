@@ -1119,6 +1119,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-one-ping-per-dm-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-pcem"
 version = "0.3.0"
 dependencies = [
@@ -1259,6 +1266,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-silence-users-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-silent-message-toggle-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1350,6 +1366,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-view-raw-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-voice-channel-log-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",

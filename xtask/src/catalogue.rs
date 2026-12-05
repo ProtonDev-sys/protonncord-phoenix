@@ -312,6 +312,28 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(answer_a_dm),
 }, Check {
+    // Pings can only come from another account: this proves the host took
+    // the plugin's rule.
+    folder: "silence-users",
+    lines: &["[protonncord.silence-users] active", "a plugin set notification rules: 0 silenced users"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(silence_yourself),
+}, Check {
+    // As for SilenceUsers: the host takes the rule; a DM can only ping
+    // from another account.
+    folder: "one-ping-per-dm",
+    lines: &["[protonncord.one-ping-per-dm] active", "one ping per DM: DMs and group DMs"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(show_the_ping_page),
+}, Check {
+    folder: "voice-channel-log",
+    lines: &["[protonncord.voice-channel-log] active", "logging voice changes"],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(show_the_voice_log),
+}, Check {
     folder: "more-commands",
     lines: &[
         "[protonncord.more-commands] active",
@@ -1700,6 +1722,32 @@ fn answer_a_dm(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("[protonncord.ghosted] you ", 1, Duration::from_secs(30))?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     crate::e2e::plugin_page(phoenix, window, captures, "Ghosted", |text| text.contains("waiting for you"), "ghosted-page")?;
+    Ok(())
+}
+
+/// Lists the account itself in SilenceUsers, whose own messages never ping
+/// anyway, and waits for the host to take the rule.
+fn silence_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
+    let account = account_id(phoenix)?;
+    set_text_option(phoenix, captures, "SilenceUsers", "Users", &account, "silence")?;
+    phoenix.wait_for_log("a plugin set notification rules: 1 silenced users", 1, Duration::from_secs(15))
+}
+
+/// Opens OnePingPerDM's page.
+fn show_the_ping_page(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "OnePingPerDM", |text| text == "Group DMs", "one-ping-page")?;
+    Ok(())
+}
+
+/// Opens VoiceChannelLog's page once voice changes arrive, and checks it
+/// lists them.
+fn show_the_voice_log(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("logging voice changes", 1, Duration::from_secs(240))?;
+    // The page is drawn again every two seconds.
+    thread::sleep(Duration::from_secs(5));
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "VoiceChannelLog", |text| text == "Recent", "voice-log-page")?;
     Ok(())
 }
 

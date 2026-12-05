@@ -75,6 +75,7 @@ const OFF_MSG_INTERACTION_META: usize = 0x270; // Option<Box<InteractionMetadata
 const OFF_MSG_REFERENCE_TYPE: usize = 0x29b; // u8 (0 = Default/Reply, 1 = Forward)
 const OFF_MSG_KIND: usize = 0x29d; // u8
 const OFF_MSG_ID: usize = 0x1d8; // u64
+const OFF_MSG_CHANNEL: usize = 0x1e0; // u64
 /// `Arc<Message>` inside the message row's `this` (see projection.rs).
 const OFF_ROW_MESSAGE: usize = 0x7c0;
 
@@ -1498,6 +1499,26 @@ unsafe fn should_disable_notification(store: *const c_void, msg: *const u8) -> b
     .unwrap_or(false)
 }
 
+/// Whether plugins' notification rules keep `msg` from `path`.
+unsafe fn plugins_mute(path: crate::notifications::Path, msg: *const u8) -> bool {
+    if msg.is_null() || !crate::notifications::active() {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: `msg` is the message Phoenix is deciding about.
+        let (author, message, channel) = unsafe {
+            (read_author_id(msg), msg.add(OFF_MSG_ID).cast::<u64>().read(), msg.add(OFF_MSG_CHANNEL).cast::<u64>().read())
+        };
+        crate::notifications::mutes(path, author, channel, message, crate::events::channel_kind(channel))
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a message stays out of the unread and mention counts.
+unsafe fn no_badge(store: *const c_void, msg: *const u8) -> bool {
+    unsafe { should_disable_notification(store, msg) || plugins_mute(crate::notifications::Path::Badge, msg) }
+}
+
 // ---------------------------------------------------------------------------
 // Detours
 
@@ -1672,7 +1693,7 @@ unsafe extern "C" fn update_read_state_detour(
     msg: *const u8,
     mention_kind: u8,
 ) {
-    if unsafe { should_disable_notification(store, msg) } {
+    if unsafe { no_badge(store, msg) } {
         return;
     }
     let original = HOOKS
@@ -1683,7 +1704,7 @@ unsafe extern "C" fn update_read_state_detour(
 }
 
 unsafe extern "C" fn update_last_msg_detour(store: *mut c_void, msg: *const u8) {
-    if unsafe { should_disable_notification(store, msg) } {
+    if unsafe { no_badge(store, msg) } {
         return;
     }
     let original = HOOKS
@@ -1694,7 +1715,7 @@ unsafe extern "C" fn update_last_msg_detour(store: *mut c_void, msg: *const u8) 
 }
 
 unsafe extern "C" fn update_dm_unread_detour(store: *mut c_void, msg: *const u8) {
-    if unsafe { should_disable_notification(store, msg) } {
+    if unsafe { no_badge(store, msg) } {
         return;
     }
     let original = HOOKS
@@ -1709,7 +1730,13 @@ unsafe extern "C" fn should_notify_detour(store: *const c_void, msg: *const u8) 
         return 0;
     }
     let original = HOOKS.get().expect("should_notify original").should_notify;
-    unsafe { original(store, msg) }
+    // Plugins' rules are asked only about what Phoenix would show, so a
+    // message that never pinged does not count as a conversation's ping.
+    match unsafe { original(store, msg) } {
+        0 => 0,
+        _ if unsafe { plugins_mute(crate::notifications::Path::Notify, msg) } => 0,
+        shown => shown,
+    }
 }
 
 unsafe extern "C" fn should_sound_detour(
@@ -1722,7 +1749,11 @@ unsafe extern "C" fn should_sound_detour(
         return 0;
     }
     let original = HOOKS.get().expect("should_sound original").should_sound;
-    unsafe { original(store, msg, flag, channel_id) }
+    match unsafe { original(store, msg, flag, channel_id) } {
+        0 => 0,
+        _ if unsafe { plugins_mute(crate::notifications::Path::Sound, msg) } => 0,
+        played => played,
+    }
 }
 
 /// The reply header builder's entry. Phoenix calls it from several places;

@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.silence-users",
+  "name": "SilenceUsers",
+  "version": "0.1.0",
+  "library": "protonncord_silence_users_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["notifications"], "desktop": ["dialogs"] },
+  "description": "Messages from these users never ping you.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Notifications"],
+  "settings": {
+    "title": "SilenceUsers",
+    "description": "Messages from these users never ping you.",
+    "items": [
+      {"kind": "section", "title": "Silence"},
+      {"kind": "button", "id": "users.change", "title": "Users", "subtitle": "User IDs, separated by commas · Not set", "label": "Change"}
+    ]
+  }
+}

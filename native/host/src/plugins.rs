@@ -163,6 +163,10 @@ struct Manifest {
     description: String,
     #[serde(default)]
     authors: Vec<String>,
+    /// One to three of Equicord's plugin tags, as the original plugin
+    /// declares them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     /// What it asks to be allowed, from the one list every plugin draws
     /// from, with the hosts, files and devices it names.
     #[serde(default, skip_serializing_if = "Scopes::is_empty")]
@@ -616,6 +620,7 @@ impl PluginContext {
                 notify: extensions::notify,
                 lookup: extensions::lookup_named,
                 list: extensions::list_named,
+                set_notification_rules: extensions::set_notification_rules,
             },
             commands: CommandsApiV1 {
                 struct_size: size_of::<CommandsApiV1>() as u32,
@@ -2752,6 +2757,13 @@ pub(crate) fn permit(directory: &Path, key: &str, allow: bool) -> Result<(), Str
     Ok(())
 }
 
+/// Equicord's plugin tags, which a manifest's `tags` are drawn from.
+const TAGS: [&str; 21] = [
+    "Accessibility", "Activity", "Appearance", "Chat", "Commands", "Console", "Customisation", "Developers", "Emotes",
+    "Friends", "Fun", "Media", "Notifications", "Organisation", "Privacy", "Reactions", "Roles", "Servers", "Shortcuts",
+    "Utility", "Voice",
+];
+
 fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if !valid_id(&manifest.id) {
         return Err("id must use lowercase ASCII letters, digits, dots, or hyphens".into());
@@ -2761,6 +2773,15 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     }
     if manifest.name.trim().is_empty() || manifest.version.trim().is_empty() {
         return Err("name and version must not be empty".into());
+    }
+    if !manifest.tags.is_empty() {
+        let unique: BTreeSet<&String> = manifest.tags.iter().collect();
+        if manifest.tags.len() > 3 || unique.len() != manifest.tags.len() {
+            return Err("tags must be one to three different tags".into());
+        }
+        if let Some(unknown) = manifest.tags.iter().find(|tag| !TAGS.contains(&tag.as_str())) {
+            return Err(format!("{unknown} is not one of the plugin tags"));
+        }
     }
     if manifest.abi_major != ABI_MAJOR || manifest.min_abi_minor > ABI_MINOR {
         return Err(format!(
@@ -4502,6 +4523,7 @@ mod tests {
             ],
             description: String::new(),
             authors: vec![],
+            tags: vec![],
             permissions: Scopes::default(),
             settings: None,
             tags: vec![],
@@ -4511,6 +4533,13 @@ mod tests {
         assert!(validate_manifest(&manifest).is_ok());
         manifest.capabilities.push("unknown".into());
         assert!(validate_manifest(&manifest).is_err());
+        manifest.capabilities.pop();
+        manifest.tags = vec!["Notifications".into(), "Voice".into()];
+        assert!(validate_manifest(&manifest).is_ok());
+        for tags in [vec!["Notes"], vec!["Chat", "Chat"], vec!["Chat", "Fun", "Media", "Voice"]] {
+            manifest.tags = tags.into_iter().map(String::from).collect();
+            assert!(validate_manifest(&manifest).is_err(), "{:?}", manifest.tags);
+        }
     }
 
     #[test]
@@ -4782,6 +4811,7 @@ mod tests {
             capabilities: vec![],
             description: String::new(),
             authors: vec![],
+            tags: vec![],
             permissions: Scopes::default(),
             settings: None,
             tags: vec![],

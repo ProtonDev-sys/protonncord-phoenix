@@ -1106,6 +1106,14 @@ unsafe extern "C" fn events_notify(_: *mut c_void, title: PcStr, body: PcStr, so
     })
 }
 
+unsafe extern "C" fn events_set_notification_rules(_: *mut c_void, rules: PcStr) -> Status {
+    // SAFETY: the plugin lends the rules for this call.
+    let rules = check!(unsafe { text(rules) });
+    status(host::EVENTS_SET_NOTIFICATION_RULES, |request| {
+        request.str(rules);
+    })
+}
+
 unsafe extern "C" fn events_lookup(_: *mut c_void, kind: u32, id: PcId, sink: *const TextSinkV1) -> Status {
     if sink.is_null() {
         return INVALID_ARGUMENT;
@@ -1856,6 +1864,7 @@ static TABLES: Tables = Tables {
         notify: events_notify,
         lookup: events_lookup,
         list: events_list,
+        set_notification_rules: events_set_notification_rules,
     },
     commands: CommandsApiV1 {
         struct_size: size_of::<CommandsApiV1>() as u32,
