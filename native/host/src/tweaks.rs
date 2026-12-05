@@ -30,6 +30,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::TITLE_TWEAK,
     &crate::client::ALWAYS_TRUST_TWEAK,
     &crate::client::NO_SYSTEM_BADGE_TWEAK,
+    &crate::client::NO_MIDDLE_CLICK_OPEN_TWEAK,
     &crate::events::TWEAK,
     &crate::commands::TWEAK,
     &crate::client::CUSTOM_IDLE_TWEAK,

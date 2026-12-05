@@ -13,6 +13,7 @@ mod disable_call_idle;
 mod no_f1;
 mod no_rpc;
 mod platform_spoofer;
+mod no_middle_click_open;
 mod no_system_badge;
 mod title;
 
@@ -28,6 +29,7 @@ pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
 pub(crate) use no_f1::TWEAK as NO_F1_TWEAK;
 pub(crate) use no_rpc::TWEAK as NO_RPC_TWEAK;
 pub(crate) use platform_spoofer::TWEAK as PLATFORM_TWEAK;
+pub(crate) use no_middle_click_open::TWEAK as NO_MIDDLE_CLICK_OPEN_TWEAK;
 pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
 pub(crate) use title::TWEAK as TITLE_TWEAK;
 
@@ -56,6 +58,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &disable_call_idle::CLIENT,
     &no_rpc::CLIENT,
     &platform_spoofer::CLIENT,
+    &no_middle_click_open::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.

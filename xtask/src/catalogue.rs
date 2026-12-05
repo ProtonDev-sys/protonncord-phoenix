@@ -193,6 +193,17 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(90),
     action: None,
 }, Check {
+    folder: "middle-click-tweaks",
+    lines: &[
+        "[protonncord.middle-click-tweaks] active",
+        "no-middle-click-open is on, as a plugin asked",
+        "kept a middle click from opening a link",
+        "no-middle-click-open is off",
+    ],
+    environment: &[("PROTONCORD_PROBE_OPEN", "1")],
+    within: Duration::from_secs(90),
+    action: Some(middle_click_a_link),
+}, Check {
     folder: "client-theme",
     lines: &["[protonncord.client-theme] active", "protonncord.client-theme set its theme layer"],
     environment: &[],
@@ -776,6 +787,64 @@ fn click_a_masked_link(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     if !asks {
         return Err("Phoenix did not ask before opening the link once AlwaysTrust was off, so the check proves nothing".into());
+    }
+    Ok(())
+}
+
+const MIDDLE_PAGE: &str = "protonncord-middle-click-check";
+
+fn middle_opens(phoenix: &Phoenix) -> usize {
+    phoenix
+        .log()
+        .lines()
+        .filter(|line| line.contains("shell open refused") && line.contains("https://example.org") && line.contains(MIDDLE_PAGE))
+        .count()
+}
+
+/// Sends a link in the @Protonn DM and middle-clicks it with
+/// MiddleClickTweaks on, which must open nothing, then switches the plugin
+/// off and middle-clicks it again, which must open it (refused by the
+/// probe).
+fn middle_click_a_link(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "middle")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    screen::type_text(window, &format!("https://example.org/{MIDDLE_PAGE}-{stamp}"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    // Other lines may arrive in the conversation and move the link, so it
+    // is found again before each click.
+    let middle_click = |name: &str| -> Result {
+        // An underlined, hovered link does not read, so the pointer moves
+        // to the title bar first.
+        screen::hover(window, screen::capture(window)?.width / 2, 20);
+        thread::sleep(Duration::from_secs(1));
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("middle-{name}.bmp")));
+        let lines = screen::read_text(&capture)?;
+        let link = lines
+            .iter()
+            .filter(|line| line.text.contains(&stamp.to_string()))
+            .max_by_key(|line| line.y)
+            .ok_or("the sent link is not shown")?;
+        let (x, y) = link.center();
+        screen::middle_click(window, x, y);
+        Ok(())
+    };
+    middle_click("on")?;
+    phoenix.wait_for_log("kept a middle click from opening a link", 1, Duration::from_secs(10))?;
+    thread::sleep(Duration::from_secs(2));
+    if middle_opens(phoenix) != 0 {
+        return Err("the link opened on a middle click with MiddleClickTweaks on".into());
+    }
+    switch_off(phoenix, captures, "protonncord.middle-click-tweaks", "no-middle-click-open is off")?;
+    middle_click("off")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while middle_opens(phoenix) == 0 {
+        if Instant::now() > deadline {
+            return Err("the link did not open on a middle click once MiddleClickTweaks was off, so the check proves nothing".into());
+        }
+        thread::sleep(Duration::from_millis(250));
     }
     Ok(())
 }

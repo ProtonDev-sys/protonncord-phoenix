@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.middle-click-tweaks",
+  "name": "MiddleClickTweaks",
+  "version": "0.1.0",
+  "library": "protonncord_middle_click_tweaks_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Middle-clicking a link or an image does not open it in the browser.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "MiddleClickTweaks",
+    "description": "Middle-clicking a link or an image does not open it in the browser.",
+    "items": [
+      {"kind": "text", "title": "Links and images", "subtitle": "A left click still opens them"}
+    ]
+  }
+}
