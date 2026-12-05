@@ -943,6 +943,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-copy-emoji-markdown-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-copy-file-contents-plugin"
 version = "0.3.0"
 dependencies = [

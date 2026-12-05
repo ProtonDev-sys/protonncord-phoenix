@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.copy-emoji-markdown",
+  "name": "CopyEmojiMarkdown",
+  "version": "0.1.0",
+  "library": "protonncord_copy_emoji_markdown_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["clipboard"] },
+  "description": "Copy a server emoji's markdown from its menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Emotes", "Utility"],
+  "settings": {
+    "title": "CopyEmojiMarkdown",
+    "description": "Copy a server emoji's markdown from its menu.",
+    "items": [
+      {"kind": "text", "title": "Copy Emoji Markdown", "subtitle": "On a server emoji in a message: copies <:name:id>, or <a:name:id> for an animated one"}
+    ]
+  }
+}

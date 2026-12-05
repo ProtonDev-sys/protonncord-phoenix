@@ -84,8 +84,8 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | DragFavoriteEmotes | Reorder your favourite emojis by dragging | planned |
 | NoServerEmojis | Typing `:name` in the message box offers only standard emojis; server emojis stay in the picker | done |
 | WhitelistedEmojis | Only show emojis you allowed in the picker | planned: the emoji picker's grid and search do not go through the autocomplete's search and are not found yet |
-| CopyEmojiMarkdown | Copy an emoji's markdown from its menu | planned: waits for an emoji menu in `protoncord.menus` |
-| ExpressionCloner | Copy emojis and stickers to your own server | planned: needs an emoji and sticker menu, and adding emojis to a server as the user |
+| CopyEmojiMarkdown | Copy Emoji Markdown on a server emoji's menu in a message copies `<:name:id>`. The emoji picker's menu is not done yet | done |
+| ExpressionCloner | Copy emojis and stickers to your own server | planned: a message's emoji menu gives the emoji (`protoncord.menus`); adding it to a server as the user is not done |
 | GuildPickerDumper | Download a server's emojis | planned |
 | MoreStickers | Sticker packs from LINE and elsewhere | planned |
 | StickerPaste | Picking a sticker puts its link in the message box instead of sending it | done |

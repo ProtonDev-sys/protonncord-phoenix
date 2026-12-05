@@ -140,6 +140,41 @@ pub fn clicked_link(target: &str) -> Option<String> {
     target.get("link")?.get("url")?.as_str().map(str::to_owned)
 }
 
+/// A server emoji a message's menu was opened on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClickedEmoji {
+    pub id: u64,
+    /// From the message's text; `None` when the text does not write it.
+    pub name: Option<String>,
+    pub animated: bool,
+}
+
+impl ClickedEmoji {
+    /// Its markdown, `<:name:id>` or `<a:name:id>`, when its name is known.
+    pub fn markdown(&self) -> Option<String> {
+        let name = self.name.as_deref()?;
+        Some(format!("<{}:{name}:{}>", if self.animated { "a" } else { "" }, self.id))
+    }
+
+    /// Its image on Discord's CDN, a GIF when it is animated.
+    pub fn image_url(&self) -> String {
+        let extension = if self.animated { "gif" } else { "png" };
+        format!("https://cdn.discordapp.com/emojis/{}.{extension}", self.id)
+    }
+}
+
+/// The server emoji a message's menu was opened on, from the click's
+/// target. Given only to a plugin with `messages: read_selected`.
+pub fn clicked_emoji(target: &str) -> Option<ClickedEmoji> {
+    let target: Value = serde_json::from_str(target).ok()?;
+    let emoji = target.get("emoji")?.as_object()?;
+    Some(ClickedEmoji {
+        id: id_field(emoji, "id")?,
+        name: emoji.get("name").and_then(Value::as_str).map(str::to_owned),
+        animated: emoji.get("animated").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
 /// A snowflake given as a string in a JSON object, such as a message's `id`.
 pub fn id_field(object: &Map<String, Value>, key: &str) -> Option<u64> {
     object.get(key)?.as_str()?.parse().ok()
@@ -358,6 +393,19 @@ mod tests {
         assert!(clicked_media(r#"{"message":{"id":"1"}}"#).is_none());
         assert_eq!(clicked_link(r#"{"link":{"url":"https://example.com/"}}"#).as_deref(), Some("https://example.com/"));
         assert!(clicked_link("not json").is_none());
+    }
+
+    #[test]
+    fn a_clicked_emoji_gives_its_markdown_and_image() {
+        let emoji = clicked_emoji(r#"{"message":{"id":"1"},"emoji":{"id":"42","name":"wave","animated":false}}"#).unwrap();
+        assert_eq!(emoji.markdown().as_deref(), Some("<:wave:42>"));
+        assert_eq!(emoji.image_url(), "https://cdn.discordapp.com/emojis/42.png");
+        let spin = ClickedEmoji { id: 7, name: Some("spin".into()), animated: true };
+        assert_eq!(spin.markdown().as_deref(), Some("<a:spin:7>"));
+        assert_eq!(spin.image_url(), "https://cdn.discordapp.com/emojis/7.gif");
+        let unnamed = clicked_emoji(r#"{"emoji":{"id":"42","name":null,"animated":false}}"#).unwrap();
+        assert_eq!(unnamed.markdown(), None);
+        assert_eq!(clicked_emoji(r#"{"message":{"id":"1"}}"#), None);
     }
 
     #[test]
