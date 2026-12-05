@@ -8,12 +8,17 @@ use std::{
 
 pub type Result<T = ()> = std::result::Result<T, String>;
 
-/// The repository root.
+/// The repository root: the one xtask runs from, `<root>\target\release`,
+/// or else the one it was built in. An xtask built on another machine and
+/// copied into `target\release` then works on this checkout.
 pub fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives in the repository")
-        .to_owned()
+    let running = env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.parent()?.to_owned()));
+    running.filter(|root| root.join("xtask").join("Cargo.toml").is_file()).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives in the repository")
+            .to_owned()
+    })
 }
 
 pub fn release() -> PathBuf {
@@ -69,7 +74,18 @@ pub fn cargo(args: &[&str]) -> Result {
 }
 
 /// Builds the runtime and plugins. xtask itself is running, so it is left out.
+///
+/// With `PROTONCORD_PREBUILT` set, nothing is built: the runtime and plugins
+/// in `target\release` were built elsewhere (on a build machine) and copied
+/// in, and are used as they are.
 pub fn build() -> Result {
+    if env::var_os("PROTONCORD_PREBUILT").is_some() {
+        let host = root().join("target").join("release").join("protoncord_phoenix_host.dll");
+        return host
+            .is_file()
+            .then(|| println!("PROTONCORD_PREBUILT: using the runtime and plugins already in target\\release"))
+            .ok_or_else(|| format!("PROTONCORD_PREBUILT is set, but {} is not there", host.display()));
+    }
     cargo(&["build", "--release", "--workspace", "--exclude", "xtask"])
 }
 
