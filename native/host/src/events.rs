@@ -16,7 +16,7 @@
 //! its own that hands them to its plugin in order, so a slow plugin holds
 //! up only itself and never Phoenix.
 
-use crate::{sites::Site, tweaks::Tweak};
+use crate::{members, sites::Site, tweaks::Tweak};
 use protoncord_hook::Image;
 use protoncord_phoenix_api::{
     EVENT_CALL_CREATE, EVENT_CHANNEL_DELETE, EVENT_CHANNEL_RECIPIENT_ADD, EVENT_CHANNEL_RECIPIENT_REMOVE,
@@ -40,13 +40,15 @@ use std::{
 /// Dispatches the host only learns names from, past every kind plugins get.
 const LEARN_GUILD: u32 = 0x100;
 const LEARN_CHANNEL: u32 = 0x101;
-const LEARN_MEMBERS: u32 = 0x102;
+pub(crate) const LEARN_MEMBERS: u32 = 0x102;
+/// A server's member list, read only by `members.rs`.
+pub(crate) const LEARN_MEMBER_LIST: u32 = 0x103;
 
 /// The gateway events plugins can subscribe to, by Discord's names, and
 /// the kind each is delivered as, then those the host learns names from.
 /// Some share a handler in Phoenix (`MESSAGE_DELETE` and
 /// `MESSAGE_DELETE_BULK`, `CHANNEL_CREATE` and `CHANNEL_UPDATE`).
-const EVENTS: [(&str, u32); 20] = [
+const EVENTS: [(&str, u32); 21] = [
     ("MESSAGE_CREATE", EVENT_MESSAGE_CREATE),
     ("MESSAGE_UPDATE", EVENT_MESSAGE_UPDATE),
     ("MESSAGE_DELETE", EVENT_MESSAGE_DELETE),
@@ -67,9 +69,10 @@ const EVENTS: [(&str, u32); 20] = [
     ("CHANNEL_CREATE", LEARN_CHANNEL),
     ("CHANNEL_UPDATE", LEARN_CHANNEL),
     ("GUILD_MEMBERS_CHUNK", LEARN_MEMBERS),
+    ("GUILD_MEMBER_LIST_UPDATE", LEARN_MEMBER_LIST),
 ];
 
-const SITES: [&str; 20] = [
+const SITES: [&str; 21] = [
     "event_message_create",
     "event_message_update",
     "event_message_delete",
@@ -90,6 +93,7 @@ const SITES: [&str; 20] = [
     "event_channel_create",
     "event_channel_update",
     "event_guild_members_chunk",
+    "event_guild_member_list_update",
 ];
 
 pub(crate) const TWEAK: Tweak = Tweak { title: "Gateway events", sites: &SITES, find, check, install };
@@ -385,7 +389,7 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
     let _ = std::panic::catch_unwind(|| {
         let wanted = WANTED.load(Ordering::Acquire);
         let learning = LEARNING.load(Ordering::Acquire);
-        if (wanted == 0 && !learning) || dispatch.is_null() {
+        if (wanted == 0 && !learning && !members::watching()) || dispatch.is_null() {
             return;
         }
         // SAFETY: Phoenix lends the dispatch, its name and its data for the
@@ -407,7 +411,7 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
         let delivered =
             kind <= EVENT_LAST && (wanted & event_bit(kind) != 0 || (kind == EVENT_MESSAGE_CREATE && wanted & edits != 0));
         // While a plugin may look names up, every dispatch is read for them.
-        if !delivered && !learning {
+        if !delivered && !learning && !members::wants(kind) {
             return;
         }
         let data = if data.len() <= LARGEST_JSON { data.to_vec() } else { Vec::new() };
@@ -592,7 +596,7 @@ fn update_wanted(subscriptions: &[Subscription]) {
     WANTED.store(wanted, Ordering::Release);
 }
 
-fn start_dispatcher() {
+pub(crate) fn start_dispatcher() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("protoncord-events".into()).spawn(dispatch);
@@ -615,6 +619,9 @@ fn dispatch() {
                 raw = queue.ready.wait(raw).unwrap_or_else(PoisonError::into_inner);
             }
         };
+        if members::wants(raw.kind) {
+            members::learn(raw.kind, &raw.data);
+        }
         let account = crate::session::account().unwrap_or(0);
         // Subscriptions first, then the directory, as `subscribe` takes them.
         let subscriptions = SUBSCRIPTIONS.read().unwrap_or_else(PoisonError::into_inner);

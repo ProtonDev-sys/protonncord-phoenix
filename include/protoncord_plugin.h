@@ -680,6 +680,47 @@ typedef struct pc_commands_api_v1 {
     pc_status (PC_CALL *set)(void *context, const pc_command_v1 *commands, size_t count, pc_command_fn run, void *user);
 } pc_commands_api_v1;
 
+/* Lookup "protoncord.actions" (since 1.9) with the "actions" capability:
+ * what a plugin does, or looks up, as the signed-in account through
+ * Discord's API. Each call waits for Discord's answer, so make it from a
+ * task or a handler of the plugin's own, never from a command's run.
+ * PC_INVALID_STATE before Phoenix has signed in; PC_ERROR when Discord
+ * refuses, and the host logs why.
+ *
+ * post (messages: send) posts text (1 to PC_MAX_POST_TEXT bytes) in a
+ * conversation as the user, as a reply to reply_to unless it is 0, and
+ * writes the new message's ID. PC_POST_NO_PINGS pings no one. PC_DENIED in
+ * a conversation Secure Messaging protects.
+ * pin (messages: manage) pins, unpins or toggles a message (PC_PIN_*) and
+ * writes whether it is pinned now.
+ * members (account: conversations) writes the people in a conversation as
+ * a JSON array of {"id", "name", "bot"}: a DM's or group DM's recipients,
+ * or the members Phoenix has been sent of a channel's server.
+ * friend_invites (account: friends) lists, creates or revokes friend
+ * invites (PC_FRIEND_INVITES_*; revoke takes a code, or "" for all) and
+ * writes Discord's answer.
+ * now_playing (account: activity) writes the track Spotify is playing for
+ * the account as JSON (name, url, album, artists); PC_NOT_FOUND when
+ * nothing is, PC_INVALID_STATE when no Spotify account is linked. */
+#define PC_POST_NO_PINGS 1u
+#define PC_MAX_POST_TEXT 4000u
+#define PC_PIN_REMOVE 0u
+#define PC_PIN_ADD 1u
+#define PC_PIN_TOGGLE 2u
+#define PC_FRIEND_INVITES_LIST 0u
+#define PC_FRIEND_INVITES_CREATE 1u
+#define PC_FRIEND_INVITES_REVOKE 2u
+typedef struct pc_actions_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *post)(void *context, pc_id channel, pc_str text, pc_id reply_to, uint32_t flags, pc_id *message);
+    pc_status (PC_CALL *pin)(void *context, pc_id channel, pc_id message, uint32_t action, uint8_t *pinned);
+    pc_status (PC_CALL *members)(void *context, pc_id channel, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *friend_invites)(void *context, uint32_t action, pc_str code, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *now_playing)(void *context, const pc_text_sink_v1 *sink);
+} pc_actions_api_v1;
+
 /* Lookup "protoncord.render" (since 1.9) with the "render" capability:
  * how messages are drawn in Phoenix's chat. The renderer is called on a
  * host worker thread with each message about to be drawn: its channel, ID
@@ -1026,6 +1067,7 @@ static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_
 static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
+static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1071,6 +1113,7 @@ _Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option
 _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 _Static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
+_Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

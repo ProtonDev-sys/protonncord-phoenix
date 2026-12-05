@@ -85,6 +85,17 @@ pub fn outside_code(text: &str, mut change: impl FnMut(&str) -> String) -> Strin
     code_spans(text).into_iter().map(|(code, part)| if code { part.to_owned() } else { change(part) }).collect()
 }
 
+/// The local time of day: hours, minutes and seconds.
+pub fn local_clock() -> (u32, u32, u32) {
+    // SAFETY: GetLocalTime fills the structure it is given.
+    let time = unsafe {
+        let mut time = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);
+        time
+    };
+    (u32::from(time.wHour), u32::from(time.wMinute), u32::from(time.wSecond))
+}
+
 /// The local time, as `14:02, 4 Dec`.
 pub fn local_time() -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

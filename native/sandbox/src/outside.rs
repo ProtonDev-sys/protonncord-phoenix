@@ -1081,6 +1081,48 @@ impl Inner {
             host::RENDER_REFRESH => {
                 reply.i32(self.with(protocol::RENDER, |table: &RenderApiV1| unsafe { (table.refresh)(table.context) }));
             }
+            host::ACTIONS_POST => {
+                let (channel, text, reply_to, flags) = (call.u64()?, call.str()?, call.u64()?, call.u32()?);
+                let mut message = 0u64;
+                let status = self.with(protocol::ACTIONS, |table: &ActionsApiV1| unsafe {
+                    (table.post)(table.context, channel, PcStr::from_borrowed(text), reply_to, flags, &mut message)
+                });
+                reply.i32(status).u64(message);
+            }
+            host::ACTIONS_PIN => {
+                let (channel, message, action) = (call.u64()?, call.u64()?, call.u32()?);
+                let mut pinned = 0u8;
+                let status = self.with(protocol::ACTIONS, |table: &ActionsApiV1| unsafe {
+                    (table.pin)(table.context, channel, message, action, &mut pinned)
+                });
+                reply.i32(status).u64(u64::from(pinned));
+            }
+            host::ACTIONS_MEMBERS => {
+                let channel = call.u64()?;
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::ACTIONS, |table: &ActionsApiV1| unsafe {
+                    (table.members)(table.context, channel, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
+            host::ACTIONS_FRIEND_INVITES => {
+                let (action, code) = (call.u32()?, call.str()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::ACTIONS, |table: &ActionsApiV1| unsafe {
+                    (table.friend_invites)(table.context, action, PcStr::from_borrowed(code), &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
+            host::ACTIONS_NOW_PLAYING => {
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::ACTIONS, |table: &ActionsApiV1| unsafe {
+                    (table.now_playing)(table.context, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
             host::COMMANDS_SET => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 let count = call.count(12)?;

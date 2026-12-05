@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.bypass-pin-prompt",
+  "name": "BypassPinPrompt",
+  "version": "0.1.0",
+  "library": "protonncord_bypass_pin_prompt_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "actions", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["manage"] },
+  "description": "Pins and unpins messages without asking first.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Shortcuts"],
+  "settings": {
+    "title": "BypassPinPrompt",
+    "description": "Pins and unpins messages without asking first.",
+    "items": [
+      {"kind": "section", "title": "Message menu"},
+      {"kind": "text", "title": "Pin or Unpin", "subtitle": "Pins the message, or unpins it, at once"}
+    ]
+  }
+}

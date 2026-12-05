@@ -246,6 +246,30 @@ Replies you send do not ping the person you reply to. Mentions you write in the 
 
 Shows a notification for a reply to one of your messages that was sent without a ping, so you still hear about it. With **Every reply** off, only replies from the user IDs in **Always from** notify. Replies that ping you notify as before. The original also takes the ping off everyone else's replies; that needs Phoenix's mention state, which plugins cannot change yet, so this part is not ported.
 
+## RepeatMessages
+
+A message's menu gets **Repeat**, which sends its text again in the same conversation, and **Repeat and Reply**, which sends it as a reply to it. Neither pings anyone. The original tells the two apart by whether Shift is held; Phoenix's menus cannot change while open, so each has an item. Only the text is repeated: the menu is not given a message's attachments or stickers.
+
+## BypassPinPrompt
+
+A message's menu gets **Pin or Unpin**, which pins the message, or unpins it if it is pinned, without Phoenix asking first. Phoenix's own **Pin Message** still asks.
+
+## AtSomeone
+
+Each `@someone` in a message you send becomes a mention of someone in the conversation, picked at random. In a DM or group DM that is one of its other people; in a server, one of the members Discord has sent Phoenix, such as those in the member list of a channel you opened and people who wrote or typed. Bots are not picked. If nobody is known yet, `@someone` is sent as it is. `@someone` is not offered among Phoenix's mention suggestions.
+
+## ScheduledMessages
+
+`/send-later` keeps a message and sends it in the same conversation later: `in` takes a length of time (`10m`, `1h30m`, `45s`) and `at` a time of day (`14:30`, today or tomorrow). The settings page lists what is waiting, each with **Cancel**, and `/scheduled-messages` shows the list. Messages wait in `scheduled.json` in the plugin's data folder, so they are sent after a restart too, at most three to one conversation in the same minute. A message for a conversation Secure Messaging protects is dropped: it would leave unencrypted.
+
+## FriendInvites
+
+`/create-friend-invite` makes a friend invite link and shows it in a window with **Copy link**. `/view-friend-invites` lists your invites with when each expires and how often it was used. `/revoke-friend-invites` revokes all of them, or only the one whose code you give.
+
+## SpotifyShareCommands
+
+`/track`, `/album` and `/artist` send the Spotify link of the song you are listening to, its album, or its first artist. What is playing comes from Spotify, through the account Discord has linked. With nothing playing, or no Spotify account linked, a window says so and nothing is sent.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

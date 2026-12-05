@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+mod actions;
 mod backdrop;
 mod blocked_messages;
 mod client;
@@ -15,6 +16,7 @@ mod fonts;
 mod events;
 mod gate;
 mod media;
+mod members;
 mod menus;
 mod metrics;
 mod net;

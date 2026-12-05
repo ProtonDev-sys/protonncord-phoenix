@@ -17,6 +17,7 @@
 //! and marks the plugin `faulted`, while reconciliation continues for all
 //! other plugins.
 
+mod actions;
 mod check;
 mod extensions;
 mod features;
@@ -60,6 +61,7 @@ use protoncord_phoenix_api::{
     MENUS_INTERFACE_VERSION, MenusApiV1,
     EVENTS_INTERFACE_VERSION, EventsApiV1,
     COMMANDS_INTERFACE_VERSION, CommandsApiV1,
+    ACTIONS_INTERFACE_VERSION, ActionsApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -363,6 +365,7 @@ struct PluginContext {
     menus: MenusApiV1,
     events: EventsApiV1,
     commands: CommandsApiV1,
+    actions: ActionsApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -618,6 +621,16 @@ impl PluginContext {
                 context: null_mut(),
                 set: extensions::set_commands,
             },
+            actions: ActionsApiV1 {
+                struct_size: size_of::<ActionsApiV1>() as u32,
+                version: ACTIONS_INTERFACE_VERSION,
+                context: null_mut(),
+                post: actions::post,
+                pin: actions::pin,
+                members: actions::members,
+                friend_invites: actions::friend_invites,
+                now_playing: actions::now_playing,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -655,6 +668,7 @@ impl PluginContext {
             (&raw mut (*raw).menus.context).write(pointer);
             (&raw mut (*raw).events.context).write(pointer);
             (&raw mut (*raw).commands.context).write(pointer);
+            (&raw mut (*raw).actions.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3070,6 +3084,11 @@ unsafe extern "C" fn host_get_interface(
                         (&raw const context.events).cast()
                     }
                     LiveInterface::Commands => (&raw const context.commands).cast(),
+                    LiveInterface::Actions => {
+                        // Members are kept from the first plugin that may ask.
+                        crate::members::watch();
+                        (&raw const context.actions).cast()
+                    }
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

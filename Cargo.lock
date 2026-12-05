@@ -841,6 +841,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-at-someone-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-auto-codeblock-language-plugin"
 version = "0.3.0"
 dependencies = [
@@ -864,6 +872,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "regex",
+]
+
+[[package]]
+name = "protonncord-bypass-pin-prompt-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -934,6 +950,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-font-loader-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-friend-invites-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1180,6 +1204,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-repeat-messages-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-reply-ping-control-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1190,6 +1222,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-reveal-all-spoilers-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-scheduled-messages-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1248,6 +1288,14 @@ name = "protonncord-silent-typing-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-spotify-share-commands-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

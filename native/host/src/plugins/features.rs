@@ -31,6 +31,7 @@ use protoncord_phoenix_api::{
     MENUS_INTERFACE_NAME, MENUS_INTERFACE_VERSION,
     EVENTS_INTERFACE_NAME, EVENTS_INTERFACE_VERSION,
     COMMANDS_INTERFACE_NAME, COMMANDS_INTERFACE_VERSION,
+    ACTIONS_INTERFACE_NAME, ACTIONS_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -59,6 +60,7 @@ pub(crate) enum LiveInterface {
     Menus,
     Events,
     Commands,
+    Actions,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -221,6 +223,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: Some((LiveInterface::Commands, COMMANDS_INTERFACE_VERSION)),
     },
     InterfaceSpec {
+        name: ACTIONS_INTERFACE_NAME,
+        capability: "actions",
+        live: Some((LiveInterface::Actions, ACTIONS_INTERFACE_VERSION)),
+    },
+    InterfaceSpec {
         name: "protoncord.services",
         capability: "services",
         live: None,
@@ -325,7 +332,8 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         // Each tweak says for itself whether this build has its sites.
         | LiveInterface::Client
         | LiveInterface::Expressions => Ok(()),
-        LiveInterface::Messaging | LiveInterface::Requests | LiveInterface::Send => {
+        // Actions use the session the send guard recognises.
+        LiveInterface::Messaging | LiveInterface::Requests | LiveInterface::Send | LiveInterface::Actions => {
             startup::site_status(SiteKind::SendGuard)
         }
         LiveInterface::Theme => crate::startup::palette_status().map_err(str::to_owned),
