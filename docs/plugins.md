@@ -190,6 +190,30 @@ Others see you on the platform you choose: `android`, `ios`, `web`, `xbox`, `pla
 
 Typing `:name` in the message box offers only standard emojis, as many as before. Server emojis stay in the emoji picker. Vencord's choice of the current server's emojis is not there yet: Phoenix's results name a server only by its name.
 
+## MessageNotifier
+
+Shows a notification when one of the users you list sends a message anywhere you can see it, saying where. **Users** takes their IDs, separated by commas.
+
+## PingNotifications
+
+Shows a notification for mentions of you and for direct messages, with mentions written out as names. It can also notify for anything your friends send in servers, and leaves out blocked users. Phoenix's own notifications still show; this plugin cannot change or stop them.
+
+## RelationshipNotifier
+
+Shows a notification when a friend, a friend request, a server or a group DM is gone. When Discord connects, it also compares what you have with what it saw last time and tells you what went while Discord was closed; more than three at once become one notification. Its settings page counts what it watches and lists the latest notices. Phoenix does not say who ended a friendship or left a server, so changes you make show too.
+
+## VoiceJoinMessages
+
+Shows a notification when a friend joins a voice channel, with where and who else is there, and when they leave. You can choose to see a count instead of names, to be told when you are in the channel too, and to list only some friends or leave some out. Vencord posts these in your DM with the friend; Phoenix has no such messages, so they are notifications and lines on the settings page. A friend already in voice when Discord started may be told about once, at their first change.
+
+## IRememberYou
+
+Keeps the names and IDs of your friends and of everyone in your DMs and group DMs, so you still have them if a friend, a DM or a server is lost. Nobody is forgotten; a new name replaces the old one. Its settings page lists them. Bots are left out unless you switch them on.
+
+## Ghosted
+
+Counts the DMs whose last message is from the other person. Its settings page lists them, each with **Done** to take it off; answering takes it off by itself. Group DMs and bots are left out unless you switch them on, and you can list users never to count. It learns from what arrives while Discord is open, so an answer sent from another device while Discord was closed needs **Done**.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

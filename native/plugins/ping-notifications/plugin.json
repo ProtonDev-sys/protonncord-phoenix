@@ -1,0 +1,25 @@
+{
+  "id": "protonncord.ping-notifications",
+  "name": "PingNotifications",
+  "version": "0.1.0",
+  "library": "protonncord_ping_notifications_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "messages": ["read"], "account": ["conversations"], "discord": ["notifications"] },
+  "description": "Notifies you of mentions, direct messages and friends.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "PingNotifications",
+    "description": "Notifies you of mentions, direct messages and friends.",
+    "items": [
+      {"kind": "section", "title": "Notify for"},
+      {"kind": "switch", "id": "mentions", "title": "Mentions of you", "checked": true},
+      {"kind": "switch", "id": "dms", "title": "Direct messages", "subtitle": "And group DMs", "checked": true},
+      {"kind": "switch", "id": "friends", "title": "Friends in servers", "subtitle": "Anything they send", "checked": false},
+      {"kind": "section", "title": "Leave out"},
+      {"kind": "switch", "id": "blocked", "title": "Blocked users", "checked": true}
+    ]
+  }
+}

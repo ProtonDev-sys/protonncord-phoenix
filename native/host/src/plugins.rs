@@ -581,6 +581,8 @@ impl PluginContext {
                 context: null_mut(),
                 subscribe: extensions::subscribe_events,
                 notify: extensions::notify,
+                lookup: extensions::lookup_named,
+                list: extensions::list_named,
             },
             commands: CommandsApiV1 {
                 struct_size: size_of::<CommandsApiV1>() as u32,
@@ -3028,7 +3030,11 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Render => (&raw const context.render).cast(),
                     LiveInterface::Theme => (&raw const context.theme).cast(),
                     LiveInterface::Menus => (&raw const context.menus).cast(),
-                    LiveInterface::Events => (&raw const context.events).cast(),
+                    LiveInterface::Events => {
+                        // From now on the host learns names for plugins.
+                        crate::events::learn_names();
+                        (&raw const context.events).cast()
+                    }
                     LiveInterface::Commands => (&raw const context.commands).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.

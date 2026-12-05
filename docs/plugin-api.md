@@ -418,13 +418,22 @@ What Discord's gateway tells Phoenix, and notifications.
 | `TYPING_START` | typer | | `account: conversations` |
 | `PRESENCE_UPDATE` | user | `online`, `idle`, `dnd` or `offline` | `account: conversations` |
 | `RELATIONSHIP_ADD`, `_REMOVE` | friend | name, if known | `account: conversations` |
-| `GUILD_REMOVE` | | | `account: conversations` |
+| `GUILD_REMOVE` | | the server's name, if known | `account: conversations` |
 | `CHANNEL_RECIPIENT_ADD`, `_REMOVE` | member | name, if known | `account: conversations` |
 | `CHANNEL_DELETE` | | name, if known | `account: conversations` |
-| `VOICE_STATE` | user | name, if known; `channel` is 0 once they left | `account: conversations` |
+| `VOICE_STATE` | user | name, if known; `channel` is 0 once they left; `previous` is the channel they were in | `account: conversations` |
 | `CALL_CREATE` | | | `account: conversations` |
+| `READY` | | | `account: conversations` |
 
 `previous` is set, with `PC_EVENT_PREVIOUS_KNOWN` in `flags`, when Phoenix had the message loaded or the host saw it arrive or change while a plugin wanted edits or deletes. A message the account deletes is gone from Phoenix before Discord's event comes, so only the second applies to it. A bulk delete arrives as one event a message. Subscribing to a kind the plugin lacks the permission for returns `PC_DENIED`.
+
+For `VOICE_STATE`, `previous` is the ID of the channel the user was in, or `0` for none, once the host has seen them in voice or out of it. Phoenix does not say who was in voice when it started, so the first change of someone already there has no `previous`.
+
+`READY` comes once, when the host has read the account's friends, servers and private conversations, and at once to a plugin that subscribes later. Its `json` is empty: `list` has what it read.
+
+**Appended in 1.9:** `lookup` and `list` were added to the end of `pc_events_api_v1` after its first 1.9 release, which had 32 bytes and no `READY`. Check `struct_size` before calling them; the Rust SDK does, and returns `PC_UNSUPPORTED` on a host without them.
+
+`lookup(kind, id, sink)` writes what the host knows of one user (`PC_NAMED_USER`), conversation (`PC_NAMED_CHANNEL`) or server (`PC_NAMED_GUILD`) as JSON, or returns `PC_NOT_FOUND`. A user has `id`, `name` (your nickname for them, else their display name, else their username), `username`, `bot`, `relationship` (1 friend, 2 blocked, 3 incoming request, 4 outgoing, 0 none) and `nickname`. A conversation has `id`, `name`, `type`, `guild`, `recipients` and `voice`, who is in it now. A server has `id` and `name`. `list(kind, sink)` writes a JSON array of the same: every relationship, every DM and group DM, or every server. Both need `account: conversations`. The host learns names from what Phoenix receives: the lists it reads at `READY`, and servers, channels, members and messages as they arrive.
 
 Events arrive in the order Phoenix applied them, one at a time, on a thread of the plugin's own; Phoenix never waits for them. A plugin that falls more than 4096 events behind misses the newest, and the log says so.
 
@@ -432,7 +441,7 @@ Events arrive in the order Phoenix applied them, one at a time, on a thread of t
 
 `PC_UNSUPPORTED` when this Phoenix build has no place to read events from: **ProtonnCord → Developer** says why.
 
-In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, and `.notify(title, body, sound, volume)`.
+In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, `.notify(title, body, sound, volume)`, `.lookup(NAMED_USER, id)` and `.list(NAMED_GUILD)`, which return the JSON as a `String`.
 
 ### `protoncord.expressions` v1 (`expressions`, since 1.9)
 

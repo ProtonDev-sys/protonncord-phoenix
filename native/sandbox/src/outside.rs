@@ -1044,6 +1044,24 @@ impl Inner {
                     (table.set_rules)(table.context, PcStr::from_borrowed(rules))
                 }));
             }
+            host::EVENTS_LOOKUP => {
+                let (kind, id) = (call.u32()?, call.u64()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::EVENTS, |table: &EventsApiV1| unsafe {
+                    (table.lookup)(table.context, kind, id, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
+            host::EVENTS_LIST => {
+                let kind = call.u32()?;
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::EVENTS, |table: &EventsApiV1| unsafe {
+                    (table.list)(table.context, kind, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
             host::SEND_SET_HOOK => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {

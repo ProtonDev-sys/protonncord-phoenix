@@ -590,7 +590,8 @@ typedef struct pc_client_api_v1 {
 #define PC_EVENT_VOICE_STATE 12u            /* channel: 0 once they left. */
 #define PC_EVENT_CALL_CREATE 13u
 #define PC_EVENT_READ_STATE 14u             /* message: read up to. */
-#define PC_EVENT_LAST 14u
+#define PC_EVENT_READY 15u                  /* list is complete; json is empty. */
+#define PC_EVENT_LAST 15u
 #define PC_EVENT_BIT(kind) (1ull << ((kind) - 1u))
 #define PC_EVENTS_ALL ((1ull << PC_EVENT_LAST) - 1u)
 #define PC_EVENT_PREVIOUS_KNOWN 1u          /* previous holds what Phoenix had. */
@@ -615,7 +616,17 @@ typedef struct pc_events_api_v1 {
     void *context;
     pc_status (PC_CALL *subscribe)(void *context, uint64_t kinds, pc_event_fn handler, void *user);
     pc_status (PC_CALL *notify)(void *context, pc_str title, pc_str body, pc_str sound, uint32_t volume);
+    /* Appended in 1.9: present when struct_size >= 48. Both need
+     * account: conversations and write JSON. lookup describes one user,
+     * conversation or server (PC_NAMED_*), PC_NOT_FOUND when the host has
+     * not seen it; list writes the account's relationships, private
+     * conversations or servers, complete once PC_EVENT_READY came. */
+    pc_status (PC_CALL *lookup)(void *context, uint32_t kind, pc_id id, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *list)(void *context, uint32_t kind, const pc_text_sink_v1 *sink);
 } pc_events_api_v1;
+#define PC_NAMED_USER 1u
+#define PC_NAMED_CHANNEL 2u
+#define PC_NAMED_GUILD 3u
 
 /* Lookup "protoncord.commands" with the "commands" capability; needs the
  * discord: interface permission. The plugin's slash commands are listed in
@@ -1009,7 +1020,7 @@ static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout"
 static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
 static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
-static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layout");
+static_assert(sizeof(pc_events_api_v1) == 48, "unexpected pc_events_api_v1 layout");
 static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
@@ -1054,7 +1065,7 @@ _Static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout
 _Static_assert(sizeof(pc_menu_item_v1) == 48, "unexpected pc_menu_item_v1 layout");
 _Static_assert(sizeof(pc_menus_api_v1) == 32, "unexpected pc_menus_api_v1 layout");
 _Static_assert(sizeof(pc_event_v1) == 104, "unexpected pc_event_v1 layout");
-_Static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layout");
+_Static_assert(sizeof(pc_events_api_v1) == 48, "unexpected pc_events_api_v1 layout");
 _Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");

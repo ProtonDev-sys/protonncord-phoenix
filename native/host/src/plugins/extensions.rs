@@ -619,6 +619,38 @@ pub(super) unsafe extern "C" fn notify(context: *mut c_void, title: PcStr, body:
     })
 }
 
+pub(super) unsafe extern "C" fn lookup_named(context: *mut c_void, kind: u32, id: u64, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "events", &["account:conversations"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() || !(protoncord_phoenix_api::NAMED_USER..=protoncord_phoenix_api::NAMED_GUILD).contains(&kind) {
+            return INVALID_ARGUMENT;
+        }
+        let Some(found) = crate::events::lookup(kind, id) else { return NOT_FOUND };
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn list_named(context: *mut c_void, kind: u32, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "events", &["account:conversations"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() || !(protoncord_phoenix_api::NAMED_USER..=protoncord_phoenix_api::NAMED_GUILD).contains(&kind) {
+            return INVALID_ARGUMENT;
+        }
+        let found = crate::events::list(kind);
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
+    })
+}
+
 /// The calling plugin's context, if it has the interface and every one of
 /// the permissions in `needs`, each written as `grants::Scopes::holds`
 /// takes them. An interface by itself allows nothing of the user's.

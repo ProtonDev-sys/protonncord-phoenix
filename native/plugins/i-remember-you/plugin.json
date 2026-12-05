@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.i-remember-you",
+  "name": "IRememberYou",
+  "version": "0.1.0",
+  "library": "protonncord_i_remember_you_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "tasks"],
+  "permissions": { "messages": ["read"], "account": ["conversations"] },
+  "description": "Keeps the names of everyone you talk with.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "IRememberYou",
+    "description": "Keeps the names of everyone you talk with.",
+    "items": [
+      {"kind": "section", "title": "Remember"},
+      {"kind": "switch", "id": "friends", "title": "Friends", "checked": true},
+      {"kind": "switch", "id": "dms", "title": "People in your DMs", "subtitle": "And group DMs", "checked": true},
+      {"kind": "switch", "id": "bots", "title": "Bots", "checked": false}
+    ]
+  }
+}

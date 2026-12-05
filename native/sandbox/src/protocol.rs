@@ -128,6 +128,8 @@ pub mod host {
 
     pub const EVENTS_SUBSCRIBE: u16 = 231;
     pub const EVENTS_NOTIFY: u16 = 232;
+    pub const EVENTS_LOOKUP: u16 = 233;
+    pub const EVENTS_LIST: u16 = 234;
 
     pub const THEME_READ: u16 = 290;
     pub const THEME_SELECT: u16 = 291;

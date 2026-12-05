@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.ghosted",
+  "name": "Ghosted",
+  "version": "0.1.0",
+  "library": "protonncord_ghosted_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read"], "account": ["conversations"], "desktop": ["dialogs"] },
+  "description": "Counts the DMs you have left unanswered.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "Ghosted",
+    "description": "Counts the DMs you have left unanswered.",
+    "items": [
+      {"kind": "section", "title": "Count"},
+      {"kind": "switch", "id": "groups", "title": "Group DMs", "checked": false},
+      {"kind": "switch", "id": "bots", "title": "DMs from bots", "checked": false},
+      {"kind": "section", "title": "Never count"},
+      {"kind": "button", "id": "exempt.change", "title": "These users", "subtitle": "User IDs, separated by commas · Not set", "label": "Change"}
+    ]
+  }
+}
