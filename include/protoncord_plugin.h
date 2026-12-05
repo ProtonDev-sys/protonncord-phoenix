@@ -800,6 +800,22 @@ typedef struct pc_audio_api_v1 {
     pc_status (PC_CALL *choose_file)(void *context, const pc_text_sink_v1 *name, const pc_bytes_sink_v1 *bytes);
 } pc_audio_api_v1;
 
+/* Lookup "protoncord.account" (since 1.9) with the "account" capability:
+ * what a plugin may read about the signed-in account itself, through the
+ * session the host borrows from Phoenix. Nothing in it changes the account
+ * or signs a device out. Each call waits for Discord's answer.
+ * sessions (account: sessions) writes the devices signed in to the account
+ * as Discord gives them: {"user_sessions": [{"id_hash",
+ * "approx_last_used_time", "client_info": {"os", "platform",
+ * "location"}}]}. PC_INVALID_STATE before Phoenix has signed in, PC_ERROR
+ * when Discord refused. */
+typedef struct pc_account_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *sessions)(void *context, const pc_text_sink_v1 *sink);
+} pc_account_api_v1;
+
 /* Lookup "protoncord.render" (since 1.9) with the "render" capability:
  * how messages are drawn in Phoenix's chat. The renderer is called on a
  * host worker thread with each message about to be drawn: its channel, ID
@@ -1391,6 +1407,7 @@ static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 lay
 static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
 static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
+static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1445,6 +1462,7 @@ _Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 la
 _Static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
 _Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 _Static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
+_Static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

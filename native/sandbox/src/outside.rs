@@ -1264,6 +1264,14 @@ impl Inner {
                 });
                 reply.i32(status).str(&name.0).bytes(&contents.0);
             }
+            host::ACCOUNT_SESSIONS => {
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::ACCOUNT, |table: &AccountApiV1| unsafe {
+                    (table.sessions)(table.context, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
             host::COMMANDS_SET => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 let count = call.count(12)?;

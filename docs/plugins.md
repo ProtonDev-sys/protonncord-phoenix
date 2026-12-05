@@ -566,6 +566,10 @@ A friend's profile shows the rank of the friendship under the bio, by how long y
 
 User Settings lists Discord's staff-only pages under **Staff Only**: **Experiments**, which lists the client's experiments and lets you override them on this client, **Build Overrides** and **Developer Options**. The account is not made staff: Discord sees nothing different, and the pages show what they hold for anyone. Turning the plugin off hides them again.
 
+## BetterSessions
+
+Every ten minutes while Discord is open, the plugin reads the devices signed in to your account, and a device it has not seen before shows a notification: **New sign-in to your account**, with its system, app and rough place as Discord gives them. More than three at once share the third notification's count. The first check only learns the devices signed in then. It only reads the list: it never signs a device out. Vencord's plugin also names devices and lets you rename them on Discord's Devices page; that part is not ported.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
