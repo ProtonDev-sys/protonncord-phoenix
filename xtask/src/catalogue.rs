@@ -538,6 +538,31 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_trigger_word),
 }, Check {
+    folder: "gif-paste",
+    lines: &[
+        "[protonncord.gif-paste] active",
+        "[tweaks] GIF picks: installed",
+        "picked GIFs go into the message box, as a plugin asked",
+        "a picked GIF's link goes into the message box",
+        "picked GIFs are sent again",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(pick_a_gif),
+}, Check {
+    folder: "sticker-paste",
+    lines: &[
+        "[protonncord.sticker-paste] active",
+        "[tweaks] Sticker picks: installed",
+        "picked stickers go into the message box, as a plugin asked",
+        "a picked sticker's link goes into the message box",
+        "characters into the message box",
+        "picked stickers are sent again",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(pick_a_sticker),
+}, Check {
     // The test account is in servers with emojis named like "smile".
     folder: "no-server-emojis",
     lines: &[
@@ -4059,6 +4084,107 @@ fn type_an_emoji_name(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err("without the plugin, the list offers nothing it left out".into());
     }
     Ok(())
+}
+
+/// Opens the GIF picker beside the @Protonn message box, opens Trending
+/// GIFs and picks the first. With GifPaste on, its link must be in the
+/// message box and nothing sent. Clears the box, then switches the plugin
+/// off.
+fn pick_a_gif(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "gif")?;
+    let (field, buttons) = crate::live::composer_row(&screen::capture(window)?)?;
+    // Gift, GIF, sticker, emoji and apps.
+    let [_, (left, right), _, _, _] = buttons[..] else {
+        return Err(format!("the composer's row has {} buttons, not 5", buttons.len()));
+    };
+    let y = field.center().1;
+    screen::click(window, (left + right) / 2, y);
+    thread::sleep(Duration::from_secs(4));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("gif-picker.bmp"));
+    let lines = screen::read_text(&capture)?;
+    let trending = lines.iter().find(|line| line.text.contains("Trending")).ok_or("the GIF picker shows no Trending GIFs")?;
+    let (x, y_trending) = trending.center();
+    screen::click(window, x, y_trending);
+    thread::sleep(Duration::from_secs(5));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("gif-trending.bmp"));
+    let lines = screen::read_text(&capture)?;
+    let heading = lines.iter().find(|line| line.text.contains("Trending")).ok_or("Trending GIFs did not open")?;
+    // The first GIF is under the heading, on the left; its star is on the right.
+    screen::hover(window, heading.x + 20, heading.bottom + 110);
+    thread::sleep(Duration::from_millis(500));
+    screen::click(window, heading.x + 20, heading.bottom + 110);
+    phoenix.wait_for_log("a picked GIF's link goes into the message box", 1, Duration::from_secs(10))?;
+    thread::sleep(Duration::from_secs(2));
+    let picked = screen::capture(window)?;
+    picked.save(&captures.join("gif-picked.bmp"));
+    let in_the_box: String = screen::read_text(&picked)?
+        .into_iter()
+        .filter(|line| (line.y - y).abs() < 30 && line.x >= field.x - 10 && line.right < left)
+        .map(|line| line.text)
+        .collect();
+    let in_the_box = squeezed(&in_the_box);
+    println!("the message box reads {in_the_box:?}");
+    if !in_the_box.starts_with("https://") || !in_the_box.contains("/gifs/") {
+        return Err(format!("the message box reads {in_the_box:?}, not a GIF's link"));
+    }
+    if !message_box_empty(window, captures, "gif-cleared")? {
+        return Err("the message box did not clear".into());
+    }
+    switch_off(phoenix, captures, "protonncord.gif-paste", "picked GIFs are sent again")
+}
+
+/// Opens the sticker picker beside the @Protonn message box and picks the
+/// first sticker. With StickerPaste on, the picker must close with the
+/// sticker's link in the message box and nothing sent. Clears the box,
+/// then switches the plugin off.
+fn pick_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "sticker")?;
+    let (field, buttons) = crate::live::composer_row(&screen::capture(window)?)?;
+    // Gift, GIF, sticker, emoji and apps.
+    let [_, _, (left, right), _, _] = buttons[..] else {
+        return Err(format!("the composer's row has {} buttons, not 5", buttons.len()));
+    };
+    let y = field.center().1;
+    screen::click(window, (left + right) / 2, y);
+    thread::sleep(Duration::from_secs(5));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("sticker-picker.bmp"));
+    let lines = screen::read_text(&capture)?;
+    let search = lines.iter().find(|line| line.text.contains("perfect sticker")).ok_or("the sticker picker did not open")?;
+    // The first sticker, under the search box and the first row's heading.
+    let (x, y_sticker) = (search.x + 75, search.y + 120);
+    println!("picking the sticker at {x},{y_sticker}, under {:?} at {},{}", search.text, search.x, search.y);
+    screen::hover(window, x, y_sticker);
+    thread::sleep(Duration::from_millis(500));
+    screen::click(window, x, y_sticker);
+    thread::sleep(Duration::from_secs(2));
+    screen::capture(window)?.save(&captures.join("sticker-clicked.bmp"));
+    phoenix.wait_for_log("a picked sticker's link goes into the message box", 1, Duration::from_secs(10))?;
+    phoenix.wait_for_log("characters into the message box", 1, Duration::from_secs(10))?;
+    thread::sleep(Duration::from_secs(2));
+    let picked = screen::capture(window)?;
+    picked.save(&captures.join("sticker-picked.bmp"));
+    let lines = screen::read_text(&picked)?;
+    if lines.iter().any(|line| line.text.contains("perfect sticker")) {
+        return Err("the sticker picker is still open".into());
+    }
+    // The link may wrap onto a second line above the first.
+    let in_the_box: String = lines
+        .into_iter()
+        .filter(|line| line.y > y - 60 && line.y < y + 30 && line.x >= field.x - 10 && line.right < left)
+        .map(|line| line.text)
+        .collect();
+    let in_the_box = squeezed(&in_the_box);
+    println!("the message box reads {in_the_box:?}");
+    if !in_the_box.starts_with("https://media.discordapp.net/stickers/") {
+        return Err(format!("the message box reads {in_the_box:?}, not a sticker's link"));
+    }
+    if !message_box_empty(window, captures, "sticker-cleared")? {
+        return Err("the message box did not clear".into());
+    }
+    switch_off(phoenix, captures, "protonncord.sticker-paste", "picked stickers are sent again")
 }
 
 /// Types `:smi` and reads the emoji list that opens above the message box.

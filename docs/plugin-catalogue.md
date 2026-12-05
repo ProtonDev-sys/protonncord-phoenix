@@ -88,11 +88,11 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | ExpressionCloner | Copy emojis and stickers to your own server | planned: needs an emoji and sticker menu, and adding emojis to a server as the user |
 | GuildPickerDumper | Download a server's emojis | planned |
 | MoreStickers | Sticker packs from LINE and elsewhere | planned |
-| StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned: a sticker leaves as a message with `sticker_ids`, and the host can neither stop that send nor put text in the message box yet |
+| StickerPaste | Picking a sticker puts its link in the message box instead of sending it | done |
 | SekaiStickers | Make Project Sekai stickers with your own text | planned |
 | GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned |
 | StickerBlocker | Block Sticker on the menu of a message with a sticker; messages are drawn without a blocked sticker, with a line naming it | done |
-| GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned: what picking a GIF does is not traced, and the host cannot put text in the message box yet |
+| GifPaste | Picking a GIF puts its link in the message box instead of sending it | done |
 | BetterGifPicker | Open the GIF picker on your favourites | planned |
 | BetterGifAltText | GIF alt text from its tags or file name | planned |
 | TenorGifSearch | Restore Tenor GIF search | planned |

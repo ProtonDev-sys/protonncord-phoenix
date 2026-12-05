@@ -1,6 +1,7 @@
 //! `protoncord.expressions`: how Phoenix offers emojis, stickers and GIFs,
-//! changed by rules plugins give. Version 1 has one place, the emoji
-//! autocomplete in the message box (typing `:smi`).
+//! changed by rules plugins give. Version 1 has two places: the emoji
+//! autocomplete in the message box (typing `:smi`), here, and what picking
+//! a GIF or a sticker does (`picks.rs`).
 //!
 //! Phoenix searches emojis for the autocomplete in one function of
 //! `markup/src\emoji\search.rs`'s caller chain: of the functions that load
@@ -86,6 +87,10 @@ thread_local! {
 struct Rules {
     /// No server emojis in the autocomplete.
     no_server_emojis: bool,
+    /// A picked GIF goes into the message box instead of being sent.
+    gif_insert: bool,
+    /// So does a picked sticker's link.
+    sticker_insert: bool,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +98,28 @@ struct Rules {
 struct RulesText {
     #[serde(default)]
     emoji_autocomplete: Option<EmojiAutocompleteText>,
+    #[serde(default)]
+    gif_picker: Option<PickerText>,
+    #[serde(default)]
+    sticker_picker: Option<PickerText>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickerText {
+    #[serde(default)]
+    pick: Pick,
+}
+
+/// What picking does.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Pick {
+    /// Phoenix's own way: the pick is sent.
+    #[default]
+    Send,
+    /// The pick goes into the message box.
+    Insert,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +147,9 @@ fn parse(text: &str) -> Result<Option<Rules>, String> {
     }
     let rules: RulesText = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let no_server_emojis = rules.emoji_autocomplete.is_some_and(|emoji| emoji.servers == Servers::None);
-    Ok(Some(Rules { no_server_emojis }))
+    let gif_insert = rules.gif_picker.is_some_and(|picker| picker.pick == Pick::Insert);
+    let sticker_insert = rules.sticker_picker.is_some_and(|picker| picker.pick == Pick::Insert);
+    Ok(Some(Rules { no_server_emojis, gif_insert, sticker_insert }))
 }
 
 /// Whether this Phoenix build has each place, by feature name.
@@ -128,6 +157,8 @@ pub(crate) fn features() -> Vec<(&'static str, Result<(), String>)> {
     vec![
         ("expressions.emoji_autocomplete", crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title)),
         ("expressions.react", crate::reactions::available()),
+        ("expressions.gif_pick", crate::picks::gif_available()),
+        ("expressions.sticker_pick", crate::picks::sticker_available()),
     ]
 }
 
@@ -141,6 +172,12 @@ pub(crate) fn set(owner: u64, text: &str) -> Status {
         }
     };
     if rules.is_some_and(|rules| rules.no_server_emojis) && crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_err() {
+        return UNSUPPORTED;
+    }
+    if rules.is_some_and(|rules| rules.gif_insert) && crate::picks::gif_available().is_err() {
+        return UNSUPPORTED;
+    }
+    if rules.is_some_and(|rules| rules.sticker_insert) && crate::picks::sticker_available().is_err() {
         return UNSUPPORTED;
     }
     change(|all| match rules {
@@ -169,6 +206,8 @@ fn change(edit: impl FnOnce(&mut BTreeMap<u64, Rules>)) {
         let what = if now == 1 { "leaves server emojis out, as a plugin asked" } else { "shows server emojis again" };
         crate::log("expressions", "INFO", &format!("emoji autocomplete {what}"));
     }
+    crate::picks::set_gif_insert(all.values().any(|rules| rules.gif_insert));
+    crate::picks::set_sticker_insert(all.values().any(|rules| rules.sticker_insert));
 }
 
 /// The functions that load a panic location in [`SOURCE`].
@@ -552,11 +591,15 @@ mod tests {
         assert_eq!(parse(""), Ok(None));
         assert_eq!(parse("  "), Ok(None));
         assert_eq!(parse("{}"), Ok(Some(Rules::default())));
-        assert_eq!(parse(r#"{"emoji_autocomplete": {"servers": "none"}}"#), Ok(Some(Rules { no_server_emojis: true })));
+        assert_eq!(parse(r#"{"emoji_autocomplete": {"servers": "none"}}"#), Ok(Some(Rules { no_server_emojis: true, ..Rules::default() })));
         assert_eq!(parse(r#"{"emoji_autocomplete": {"servers": "all"}}"#), Ok(Some(Rules::default())));
         assert_eq!(parse(r#"{"emoji_autocomplete": {}}"#), Ok(Some(Rules::default())));
         assert!(parse(r#"{"emoji_autocomplete": {"servers": "some"}}"#).is_err());
-        assert!(parse(r#"{"sticker_picker": {}}"#).is_err());
+        assert_eq!(parse(r#"{"gif_picker": {"pick": "insert"}}"#), Ok(Some(Rules { gif_insert: true, ..Rules::default() })));
+        assert_eq!(parse(r#"{"gif_picker": {"pick": "send"}}"#), Ok(Some(Rules::default())));
+        assert!(parse(r#"{"gif_picker": {"pick": "drop"}}"#).is_err());
+        assert_eq!(parse(r#"{"sticker_picker": {"pick": "insert"}}"#), Ok(Some(Rules { sticker_insert: true, ..Rules::default() })));
+        assert!(parse(r#"{"sticker_shop": {}}"#).is_err());
         assert!(parse("[]").is_err());
     }
 

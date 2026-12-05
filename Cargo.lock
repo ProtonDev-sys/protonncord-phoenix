@@ -1080,6 +1080,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-gif-paste-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-google-that-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1588,6 +1596,14 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-sticker-paste-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
  "serde_json",
 ]
 

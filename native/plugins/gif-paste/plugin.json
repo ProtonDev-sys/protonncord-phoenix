@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.gif-paste",
+  "name": "GifPaste",
+  "version": "0.1.0",
+  "library": "protonncord_gif_paste_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["expressions", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Picking a GIF puts its link in the message box instead of sending it.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Media"],
+  "settings": {
+    "title": "GifPaste",
+    "description": "Picking a GIF puts its link in the message box instead of sending it.",
+    "items": [
+      {"kind": "text", "title": "GIF picker", "subtitle": "Add text around the link, then send it yourself"}
+    ]
+  }
+}

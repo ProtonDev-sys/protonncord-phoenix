@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.sticker-paste",
+  "name": "StickerPaste",
+  "version": "0.1.0",
+  "library": "protonncord_sticker_paste_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["expressions", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Picking a sticker puts its link in the message box instead of sending it.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Emotes"],
+  "settings": {
+    "title": "StickerPaste",
+    "description": "Picking a sticker puts its link in the message box instead of sending it.",
+    "items": [
+      {"kind": "text", "title": "Sticker picker", "subtitle": "Add text around the link, then send it yourself"}
+    ]
+  }
+}

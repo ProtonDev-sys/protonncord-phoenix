@@ -328,6 +328,14 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 **Show ZIP Contents** on the menu of a message with files lists what its first ZIP archive holds, with sizes, without saving it. Archives up to 64 MB. It shows on any message with files, and does nothing when none is a ZIP archive.
 
+## GifPaste
+
+Picking a GIF in the GIF picker puts its link in the message box, at the cursor, instead of sending it, so you can write around it and send it yourself. Phoenix puts it in itself, after a space when the text before it has none.
+
+## StickerPaste
+
+Picking a sticker, in the sticker picker or from the suggestions while you type, puts its link in the message box instead of sending it: `https://media.discordapp.net/stickers/<id>.png` (`.gif` for GIF stickers, `.json` for animated ones made with Lottie, which Discord does not show as a picture). The picker closes, and the link is typed in at the cursor a moment later.
+
 ## CustomRPC
 
 Adds an activity of your own to what your profile shows, such as Playing Something: a name, a type (Playing, Listening, Watching, Competing or Streaming), details, a state, the time since it started, and with an application of your own its images and up to two buttons. Changes go to Discord within a few seconds, and switching the plugin off takes the activity away. Others see it only while **Activity Privacy → Share my activity** is on; otherwise Discord keeps it hidden.
