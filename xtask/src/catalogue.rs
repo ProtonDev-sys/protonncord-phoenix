@@ -6680,46 +6680,62 @@ fn show_github_repositories(phoenix: &Phoenix, captures: &Path) -> Result {
 }
 
 /// CleanChannelName: the test server's channel list (read only) shows the
-/// names the plugin logged as they are, where Phoenix's own have emoji;
-/// switched off, the list goes back to Phoenix's names.
+/// names the plugin logged as they are, where Phoenix's own have emoji.
+/// Keep Original Name on one of those channels' menu brings its own name
+/// back, and again cleans it. Switched off, the list goes back to Phoenix's
+/// names.
 fn clean_the_channel_list(phoenix: &Phoenix, captures: &Path) -> Result {
     const NAME: &str = "clean-channel-name";
+    const KEPT: &str = "changed the channels left as they are";
     let (window, _) = crate::live::open_server_channel(phoenix, captures, NAME)?;
     let cleaned = quoted_after(&phoenix.log(), "showing a channel as ");
     if cleaned.is_empty() {
         return Err("the plugin cleaned no channel name in the test server's list".into());
     }
-    // The channel list is the column left of chat.
-    let listed = |name: &str| -> Result<Vec<String>> {
+    // The cleaned names the channel list, left of chat, shows as they are,
+    // and where.
+    let listed = |name: &str| -> Result<Vec<(String, (i32, i32))>> {
         let capture = screen::capture(window)?;
         capture.save(&captures.join(format!("{name}.bmp")));
         let lines = screen::read_text(&capture)?;
-        let column: Vec<&str> = lines
+        Ok(lines
             .iter()
             .filter(|line| line.x < capture.width / 4)
-            .map(|line| line.text.trim_start_matches(['#', ' ']))
-            .collect();
-        Ok(cleaned.iter().filter(|name| column.contains(&name.as_str())).cloned().collect())
+            .filter(|line| cleaned.iter().any(|name| name == line.text.trim_start_matches(['#', ' '])))
+            .map(|line| (line.text.trim_start_matches(['#', ' ']).to_owned(), line.center()))
+            .collect())
+    };
+    // Phoenix shows a change when it next builds the list, which a busy
+    // server does every few seconds.
+    let wait_for = |name: &str, done: &dyn Fn(&[(String, (i32, i32))]) -> bool, what: &str| -> Result {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            thread::sleep(Duration::from_secs(3));
+            if done(&listed(name)?) {
+                println!("{NAME}: {what}");
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("{what} did not happen; see {name}.bmp"));
+            }
+        }
     };
     thread::sleep(Duration::from_secs(2));
     let shown = listed(NAME)?;
-    if shown.is_empty() {
+    let Some((first, at)) = shown.first().cloned() else {
         return Err(format!("the list does not show any of {cleaned:?} as it is; see {NAME}.bmp"));
+    };
+    println!("{NAME}: the list shows {:?}", shown.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    // Right-clicking a channel opens its menu, not the channel.
+    for round in 1..=2 {
+        click_in_menu(window, captures, &format!("{NAME}-keep{round}"), at, Some("Copy Channel ID"), "Keep Original Name")?;
+        phoenix.wait_for_log(KEPT, round, Duration::from_secs(15))?;
+        if round == 1 {
+            wait_for(&format!("{NAME}-kept"), &|now| !now.iter().any(|(name, _)| *name == first), &format!("\"{first}\" kept its own name"))?;
+        } else {
+            wait_for(&format!("{NAME}-again"), &|now| now.iter().any(|(name, _)| *name == first), &format!("\"{first}\" is cleaned again"))?;
+        }
     }
-    println!("{NAME}: the list shows {shown:?}");
     switch_off(phoenix, captures, "protonncord.clean-channel-name", "no plugin names channels any more")?;
-    // Phoenix's names come back when it next builds the list, which a busy
-    // server does every few seconds.
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
-        thread::sleep(Duration::from_secs(3));
-        let left = listed(&format!("{NAME}-off"))?;
-        if left.is_empty() {
-            println!("{NAME}: switched off, the list shows Phoenix's names again");
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            return Err(format!("switched off, the list still shows {left:?}; see {NAME}-off.bmp"));
-        }
-    }
+    wait_for(&format!("{NAME}-off"), &|now| now.is_empty(), "switched off, the list shows Phoenix's names again")
 }

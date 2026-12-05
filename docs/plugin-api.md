@@ -770,7 +770,7 @@ Phoenix builds the list on its own threads whenever something in it changes: a m
 
 It is a new table, not added to an older one, at interface index 41.
 
-In Rust: `host.lists()?` with `set_channel_namer(|listed| ...)` (`Listed { channel, json }`, returning `Option<String>`), `clear_channel_namer()` and `refresh()`.
+In Rust: `host.lists()?` with `set_channel_namer(|listed| ...)` (`ListedChannel { channel, json }`, returning `Option<String>`), `clear_channel_namer()` and `refresh()`.
 
 ## Options in Rust
 

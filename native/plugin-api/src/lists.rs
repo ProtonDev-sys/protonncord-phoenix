@@ -36,13 +36,13 @@ pub struct ListsApiV1 {
 }
 
 /// A channel the list is about to show, as a namer sees it.
-pub struct Listed<'a> {
+pub struct ListedChannel<'a> {
     pub channel: u64,
     /// `{"id", "type", "name"}`.
     pub json: &'a str,
 }
 
-type BoxedNamer = Box<dyn Fn(&Listed<'_>) -> Option<String> + Send + Sync>;
+type BoxedNamer = Box<dyn Fn(&ListedChannel<'_>) -> Option<String> + Send + Sync>;
 
 #[derive(Clone, Copy)]
 pub struct Lists {
@@ -72,7 +72,7 @@ impl Lists {
     /// to show, it returns the name to show instead, or `None` to leave it.
     /// Its answer is kept until the channel's name changes or
     /// [`Lists::refresh`] is called, so it should depend on nothing else.
-    pub fn set_channel_namer(self, namer: impl Fn(&Listed<'_>) -> Option<String> + Send + Sync + 'static) -> Result<(), Status> {
+    pub fn set_channel_namer(self, namer: impl Fn(&ListedChannel<'_>) -> Option<String> + Send + Sync + 'static) -> Result<(), Status> {
         // The namer lives until the plugin unloads; replacing it keeps the
         // old one, which the host may still be calling.
         let user: *mut BoxedNamer = Box::into_raw(Box::new(Box::new(namer)));
@@ -108,7 +108,7 @@ unsafe extern "C" fn namer_trampoline(
         // registered; the text and sink are lent for this call.
         let namer = unsafe { &*user.cast::<BoxedNamer>() };
         let Ok(json) = (unsafe { json.as_str() }) else { return LISTS_PASS };
-        let Some(answer) = namer(&Listed { channel, json }) else { return LISTS_PASS };
+        let Some(answer) = namer(&ListedChannel { channel, json }) else { return LISTS_PASS };
         if sink.is_null() || answer.is_empty() || answer.len() > MAX_CHANNEL_NAME {
             return LISTS_PASS;
         }
