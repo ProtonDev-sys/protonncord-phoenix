@@ -1080,6 +1080,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-fav-emoji-first-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-find-reply-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1157,6 +1165,15 @@ name = "protonncord-google-that-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-guild-picker-dumper-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]
@@ -1581,6 +1598,15 @@ dependencies = [
 
 [[package]]
 name = "protonncord-rpc-stats-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-save-favorite-gifs-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
