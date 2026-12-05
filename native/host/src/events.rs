@@ -771,6 +771,9 @@ struct Directory {
     users: HashMap<u64, User>,
     channels: HashMap<u64, Channel>,
     guilds: HashMap<u64, String>,
+    /// By server: the hashes of its icon and banner, from its server
+    /// object.
+    guild_images: HashMap<u64, Images>,
     /// By user: Discord's relationship type (1 friend, 2 blocked, 3
     /// incoming request, 4 outgoing) and the nickname given them.
     relationships: HashMap<u64, (i64, Option<String>)>,
@@ -785,6 +788,23 @@ struct User {
     name: String,
     username: String,
     bot: bool,
+    /// The hash of the user's avatar; `None` for Discord's default one.
+    avatar: Option<String>,
+}
+
+/// The hashes of a server's icon and banner, `None` where it has none.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+struct Images {
+    icon: Option<String>,
+    banner: Option<String>,
+}
+
+/// An image hash as Discord gives one: letters, digits and `_`, which
+/// `a_` starts for an animated image. Anything else is not kept.
+fn image_hash(value: &Value) -> Option<String> {
+    let hash = value.as_str()?;
+    (!hash.is_empty() && hash.len() <= 64 && hash.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        .then(|| hash.to_owned())
 }
 
 #[derive(Clone, Default)]
@@ -807,7 +827,13 @@ impl Directory {
             self.users.clear();
         }
         let name = display_name(user).unwrap_or_else(|| username.to_owned());
-        self.users.insert(id, User { name, username: username.to_owned(), bot: user["bot"].as_bool() == Some(true) });
+        // A user object without the key, such as some partial ones, keeps
+        // what was known.
+        let avatar = match user.get("avatar") {
+            Some(avatar) => image_hash(avatar),
+            None => self.users.get(&id).and_then(|known| known.avatar.clone()),
+        };
+        self.users.insert(id, User { name, username: username.to_owned(), bot: user["bot"].as_bool() == Some(true), avatar });
     }
 
     /// Learns a channel object, in `guild` or outside any.
@@ -835,6 +861,12 @@ impl Directory {
         let Some(id) = snowflake(&guild["id"]) else { return };
         if let Some(name) = guild["name"].as_str().or(guild["properties"]["name"].as_str()) {
             self.guilds.insert(id, name.to_owned());
+        }
+        // `READY`'s servers keep theirs under `properties`.
+        let properties = if guild.get("properties").is_some_and(Value::is_object) { &guild["properties"] } else { guild };
+        if properties.get("icon").is_some() || properties.get("banner").is_some() {
+            let images = Images { icon: image_hash(&properties["icon"]), banner: image_hash(&properties["banner"]) };
+            self.guild_images.insert(id, images);
         }
         for channel in guild["channels"].as_array().into_iter().flatten() {
             self.learn_channel(channel, id);
@@ -864,6 +896,7 @@ impl Directory {
     fn ready(&mut self, ready: &Value) {
         self.relationships.clear();
         self.guilds.clear();
+        self.guild_images.clear();
         self.voice.clear();
         self.channels.retain(|_, channel| channel.guild != 0 && !matches!(channel.kind, 1 | 3));
         self.learn(&ready["user"]);
@@ -936,6 +969,7 @@ impl Directory {
                     "name": self.user_name(id),
                     "username": user.map(|user| user.username.as_str()),
                     "bot": user.is_some_and(|user| user.bot),
+                    "avatar": user.and_then(|user| user.avatar.as_deref()),
                     "relationship": relationship.map_or(0, |(kind, _)| *kind),
                     "nickname": relationship.and_then(|(_, nickname)| nickname.as_deref()),
                 }))
@@ -953,7 +987,8 @@ impl Directory {
             }
             NAMED_GUILD => {
                 let name = self.guilds.get(&id)?;
-                Some(serde_json::json!({"id": id.to_string(), "name": name}))
+                let images = self.guild_images.get(&id).cloned().unwrap_or_default();
+                Some(serde_json::json!({"id": id.to_string(), "name": name, "icon": images.icon, "banner": images.banner}))
             }
             _ => None,
         }
@@ -1106,6 +1141,7 @@ fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory)
             // An outage keeps the server; leaving it does not.
             if value["unavailable"].as_bool() != Some(true) {
                 directory.guilds.remove(&guild);
+                directory.guild_images.remove(&guild);
             }
             vec![event(0, guild, 0, 0, name)]
         }
@@ -1333,10 +1369,10 @@ mod tests {
     /// relationships and private channels naming them by ID.
     const READY: &str = r#"{
         "user": {"id": "7", "username": "me"},
-        "users": [{"id": "40", "username": "bob", "global_name": "Bob"}, {"id": "41", "username": "cat", "bot": true}],
+        "users": [{"id": "40", "username": "bob", "global_name": "Bob", "avatar": "a_0123abcd"}, {"id": "41", "username": "cat", "bot": true, "avatar": null}],
         "relationships": [{"id": "40", "type": 1, "nickname": "Bobby", "user_id": "40"}, {"id": "41", "type": 2, "user_id": "41"}],
         "guilds": [
-            {"id": "10", "properties": {"name": "Tea Room"}, "channels": [{"id": "11", "type": 2, "name": "general"}],
+            {"id": "10", "properties": {"name": "Tea Room", "icon": "f00d", "banner": null}, "channels": [{"id": "11", "type": 2, "name": "general"}],
              "voice_states": [{"user_id": "40", "channel_id": "11"}]},
             {"id": "12", "name": "Old Style", "channels": []}
         ],
@@ -1365,12 +1401,32 @@ mod tests {
         let channel = directory.describe(NAMED_CHANNEL, 20).unwrap();
         assert_eq!((channel["type"].as_i64(), channel["recipients"][0].as_str(), channel["guild"].is_null()), (Some(1), Some("40"), true));
         assert_eq!(directory.describe(NAMED_GUILD, 10).unwrap()["name"], "Tea Room");
+        // Images by their hashes, `null` where there is none.
+        assert_eq!(directory.describe(NAMED_GUILD, 10).unwrap()["icon"], "f00d");
+        assert!(directory.describe(NAMED_GUILD, 10).unwrap()["banner"].is_null());
+        assert!(directory.describe(NAMED_GUILD, 12).unwrap()["icon"].is_null());
+        assert_eq!(directory.describe(NAMED_USER, 40).unwrap()["avatar"], "a_0123abcd");
+        assert!(user["avatar"].is_null());
         assert!(directory.describe(NAMED_USER, 99).is_none());
         // The lists: relationships, private conversations, servers.
         let ids = |kind| directory.list(kind).as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!(ids(NAMED_USER), ["40", "41"]);
         assert_eq!(ids(NAMED_CHANNEL), ["20", "21"]);
         assert_eq!(ids(NAMED_GUILD), ["10", "12"]);
+    }
+
+    #[test]
+    fn avatars_are_kept_until_an_object_says_otherwise() {
+        let mut directory = Directory::default();
+        directory.learn(&serde_json::json!({"id": "5", "username": "five", "avatar": "abc_123"}));
+        // A partial user object without the key keeps it.
+        directory.learn(&serde_json::json!({"id": "5", "username": "five"}));
+        assert_eq!(directory.describe(NAMED_USER, 5).unwrap()["avatar"], "abc_123");
+        directory.learn(&serde_json::json!({"id": "5", "username": "five", "avatar": null}));
+        assert!(directory.describe(NAMED_USER, 5).unwrap()["avatar"].is_null());
+        // A hash that is not one is not kept.
+        directory.learn(&serde_json::json!({"id": "5", "username": "five", "avatar": "../x"}));
+        assert!(directory.describe(NAMED_USER, 5).unwrap()["avatar"].is_null());
     }
 
     #[test]

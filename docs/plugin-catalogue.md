@@ -280,9 +280,9 @@ Needs: `protoncord.users` and `protoncord.profiles`
 | ShowConnections | Show someone's connected accounts in their profile | left out: Phoenix's popout and full profile already show connected accounts (seen live) |
 | UserVoiceShow | Show a user's Voice Channel indicator in their profile next to the name | planned: Phoenix's profile already has a voice card with a join button (`nav/profile/voice_card.rs`), not seen live because tests may not join voice; the member list and message indicators need places in those lists, not found yet |
 | BetterActivities | Shows activity icons in the member list and allows showing all activities | planned: needs a place to draw icons in the member list, not found yet |
-| IgnoreActivities | Hide chosen games and activities from your status | planned: where Phoenix builds the activities it reports is not found yet |
+| IgnoreActivities | Hide chosen games and activities from your status | done |
 | ShowSongName | Shows song name instead of artist for Spotify activity | planned: where Phoenix draws a Spotify activity's title in the member list and profile is not found yet |
-| ViewIcons | Open avatars, banners and icons full size | planned: the user menu is in `protoncord.menus`; it waits for a viewer for an image by its address |
+| ViewIcons | View Avatar, View Banner and View Icon on user and server menus show the image large, with its full-size link | done |
 | UnlockedAvatarZoom | Zoom avatars further | planned: the zoom limit of Phoenix's avatar crop is not found yet, and a check would open the account's profile editor |
 | AlwaysExpandProfiles | Always expands profile popouts to the full modal | planned: where a click on a name chooses the popout (`ui/view_tree/user_popout.rs`) over the full profile is not found yet |
 | BannersEverywhere | Profile banners in the member list | planned: needs a place to draw banners in the member list, not found yet |
@@ -290,26 +290,26 @@ Needs: `protoncord.users` and `protoncord.profiles`
 | NoProfileThemes | Completely removes Nitro profile themes from everyone but yourself | done |
 | CopyUserURLs | Adds a 'Copy User URL' option to the user context menu | done |
 | CopyUserMention | Adds a button to copy user's mention on the user context menu, works best with ValidUser | done |
-| CopyUserMediaUrls | Adds user context menu items to copy avatar and profile banner URLs | planned: the user menu is in `protoncord.menus`, but its target gives only the user's ID, not their avatar or banner |
-| CopyProfileColors | A plugin to copy people's profile gradient colors to clipboard | planned: the user menu is in `protoncord.menus`; the colours come from `protoncord.profiles` |
-| CopyStatusUrls | Copy the users status url when you right-click it | planned: the user menu is in `protoncord.menus`, but its target gives only the user's ID, not their status |
+| CopyUserMediaUrls | Adds user context menu items to copy avatar and profile banner URLs | done |
+| CopyProfileColors | Copy Profile Colors on a user's menu copies their profile's two theme colours | done |
+| CopyStatusUrls | Right-click a button on someone's activity to copy its link | planned: the buttons' links come from Discord's activity metadata request, which no interface makes, and Phoenix's activity buttons are not mapped yet |
 | FriendsSince | Shows when you became friends with someone in the user popout | left out: Phoenix's full profile already shows Friends Since (seen live) |
-| FriendCodes | Generate FriendCodes to easily add friends | planned: a friend code is a lasting invite on the account; a check would make one and revoke it, through Discord's API, which no interface offers yet |
+| FriendCodes | Make, copy and revoke your friend codes from the plugin's page | done |
 | SortFriendRequests | Sort friend requests by date | planned: the Pending tab of Phoenix's Friends page is not mapped yet |
-| PendingFriendRequest | Show the friend requests you sent | planned: the Pending tab of Phoenix's Friends page is not mapped yet |
+| PendingFriendRequest | Cancel a friend request you sent, from the user's profile | planned: a check would cancel a friend request, which tests may not do |
 | BetterNotes | Notes on users that are easier to edit | planned: Phoenix's full profile has a Note box (seen live); how it edits and saves notes is not mapped yet |
 | BetterBlockedUsers | Allows you to search in blocked users list and makes names selectable in settings | planned: Phoenix's blocked users page is not mapped yet |
 | VoiceStats | Shows how long you've spent in voice with each user in their profile | planned: it counts time in voice with each user, which a check could only make by joining voice, and tests may not |
 | CustomStatusTimeouts | More choices for when a custom status clears | planned: Phoenix's custom status dialog is not mapped yet |
 | StatusPresets | Save custom statuses and switch between them | planned: Phoenix's custom status dialog is not mapped yet |
 | ProfileSets | Save sets of avatar, banner and bio and switch between them | planned: it changes the account's real profile; a check would have to change and restore it, and Phoenix's profile editor is not mapped yet |
-| SongSpotlight | Show off songs on your profile | planned: songs are kept by a service of its own and shown in a profile section; `protoncord.profiles` v1 adds only lines under the bio |
-| GithubRepos | Show repository stars | planned: next on `api/profiles`, as lines under the bio from `api.github.com` |
-| Decor | Avatar decorations from the Decor community | planned: decorations are images from another host; `protoncord.profiles` v1 changes text and colours, not images |
+| SongSpotlight | Show off songs on your profile | planned: songs are kept by a service of its own, which you sign in to through Discord's OAuth, and shown in a profile section of their own |
+| GithubRepos | A profile's GitHub repositories and their stars, under its bio | done |
+| Decor | Avatar decorations from the Decor community | planned: decorations are images from another host, which Phoenix's avatars cannot draw yet, and making your own needs a sign-in to Decor through Discord's OAuth |
 | USRBG | Profile banners from the USRBG community | planned: banners are images from another host; `protoncord.profiles` v1 changes text and colours, not images |
 | UserPFP | Animated avatars from the UserPFP community | planned: avatars are images from another host, and avatars are drawn in many places besides profiles |
 | GlobalBadges | Adds global badges from other client mods | planned: badges are images from other mods' hosts; `protoncord.profiles` v1 has no badges of its own |
-| ReviewDB | Review other users (Adds a new settings to profiles) | planned: needs a section of its own in profiles and a sign-in to ReviewDB through Discord |
+| ReviewDB | Review other users (Adds a new settings to profiles) | planned: writing reviews needs a sign-in to ReviewDB through Discord's OAuth, and reviews need a section of their own in profiles |
 
 ## Voice, video and streaming
 

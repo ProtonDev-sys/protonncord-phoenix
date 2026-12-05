@@ -452,6 +452,30 @@ Images in messages load at full resolution instead of at the size chat draws the
 
 YouTube embeds play without ads: the host adds a script of its own to the player, which takes the ads out of the video's data before YouTube's player reads it and skips one that plays anyway. A video already playing when the plugin is switched on keeps its ads.
 
+## CopyProfileColors
+
+**Copy Profile Colors** on a user's menu copies the two theme colours of their profile, primary first, as `#c02020,#2040c0`: the form FakeProfileThemes' **Colours** takes. A server profile's own colours are copied when the user has none. The colours come from the profile Phoenix last received, so open their profile first; otherwise a window says so, as it does for a profile without colours.
+
+## CopyUserMediaUrls
+
+**Copy Avatar URL** and **Copy Banner URL** on a user's menu copy the links to their avatar and profile banner at full size (4096 pixels), animated where the image is. The avatar is known for anyone Phoenix has been told about, such as friends, people in your conversations and authors of messages it showed; someone without an avatar gets Discord's default one. The banner comes from their profile, so open it first; otherwise, or when they have no banner, a window says so. Server avatars and banners are not offered: the user menu does not say which server it was opened in.
+
+## IgnoreActivities
+
+Games and other activities you choose are left out of the presence Phoenix sends, so others do not see them. Hide every activity of a type (Playing, Streaming, Listening, Watching, Competing), or list names or application IDs under **Hidden activities**. The page lists the activities Phoenix sends now, each with a switch that adds it to the list or takes it off. The custom status is never hidden, and the account's **Activity Privacy** setting is not changed.
+
+## FriendCodes
+
+The plugin's page lists your friend codes, Discord's friend invites, with when each expires and how often it was used. **Make** makes a new one, **Copy** copies a code's link, and **Revoke all** revokes them. The list is read once Discord has signed in, after each change, and every five minutes. The original puts this on the Add Friend page; Phoenix's is not mapped yet, so it is on the plugin's page.
+
+## ViewIcons
+
+**View Avatar** and **View Banner** on a user's menu, and **View Icon** and **View Banner** on a server's, show the image large in a window, with **Open in browser** and **Copy link** for the full-size image, animated where it is. The window shows a still copy at 1024 pixels, fetched from Discord's CDN. A user's banner comes from their profile, so open it first. The original also makes avatars and banners in profiles clickable; Phoenix's profile is not mapped for clicks yet, so the menus are the way in.
+
+## GithubRepos
+
+A profile with a GitHub account connected shows the account's most starred repositories under its bio, up to five, with their stars and descriptions, and how many public repositories it has. They are asked for from GitHub's API by the GitHub account's ID; nothing of your account is sent. Phoenix waits for the profile while plugins look at it, so the plugin waits for GitHub at most a second and a half: when GitHub is slower, the list shows the next time the profile is opened. Answers are kept for an hour.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

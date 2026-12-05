@@ -364,7 +364,7 @@ Checked offline against `windows-x64` 0.1.0.2498 and the installed 0.1.0.2208, a
 - The body has `user`, `user_profile` (`bio`, `accent_color`, `pronouns`, `profile_effect`, `collectibles`, and `theme_colors` when set), `connected_accounts`, `badges`, `guild_badges`, `mutual_guilds`, `mutual_friends_count`, `premium_type`, `premium_since`, `premium_guild_since`, `profile_themes_experiment_bucket` and `widgets`; `guild_member_profile` when asked for a server.
 - Theme colours are drawn only when the profile's `premium_type` is 2. With 2 and no `theme_colors`, Phoenix themes the profile from its avatar (bucket 4) or in grey (bucket 0). With any other `premium_type` the card is the plain one, with its profile effect.
 - Markdown in the bio is drawn, so `-# text` lines show as small text under it.
-- `PROTONCORD_PROBE_PROFILE` merges a JSON object into every profile but the account's before the hooks see it. The NoProfileThemes and FakeProfileThemes checks use it to give the test profile theme colours, or colours hidden in its bio.
+- `PROTONCORD_PROBE_PROFILE` merges a JSON object into every profile but the account's before the hooks see it. The NoProfileThemes and FakeProfileThemes checks use it to give the test profile theme colours, or colours hidden in its bio; CopyProfileColors, CopyUserMediaUrls and GithubRepos give it colours, a banner or a GitHub account. `get` then gives the profile with the probe merged, as if Discord had sent it.
 - Already in Phoenix's profile, so their plugins are not needed: Friends Since and Connections in the full profile, and the voice card (`nav\profile\voice_card.rs`, `profile-voice-card`, with a join button) for a user in a voice channel.
 
 ## Navigation (implemented: native/host/src/navigation.rs)

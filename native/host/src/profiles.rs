@@ -201,7 +201,7 @@ pub(crate) fn apply(profile: &mut Value, answer: &Answer) {
 
 /// `PROTONCORD_PROBE_PROFILE`: a JSON object merged into every profile but
 /// the account's before the hooks see it, so a check can give a profile what
-/// it lacks, such as theme colours.
+/// it lacks, such as theme colours. `get` gives the merged profile.
 fn probe() -> Option<&'static Value> {
     static PROBE: OnceLock<Option<Value>> = OnceLock::new();
     PROBE
@@ -244,18 +244,23 @@ fn add_lines(part: &mut Map<String, Value>, always: bool, lines: &[String]) {
 fn rewrite(text: &str) -> Option<String> {
     let mut profile: Value = serde_json::from_str(text).ok()?;
     let (user, guild) = about(&profile)?;
-    keep(user, text);
     let probe = probe();
+    let account = crate::session::account().unwrap_or(0);
+    // A probe stands in for what Discord sent, so `get` gives it too.
+    let probed = match probe {
+        Some(probe) if user != account => {
+            merge(&mut profile, probe);
+            serde_json::to_string(&profile).ok()
+        }
+        _ => None,
+    };
+    keep(user, probed.as_deref().unwrap_or(text));
     if !ANY.load(Ordering::Acquire) && probe.is_none() {
         return None;
     }
-    let account = crate::session::account().unwrap_or(0);
     // The account's own profile is what the profile editor starts from.
     if user == account {
         return None;
-    }
-    if let Some(probe) = probe {
-        merge(&mut profile, probe);
     }
     let mut changed_by = Vec::new();
     for (owner, hook) in HOOKS.read().unwrap_or_else(PoisonError::into_inner).iter() {

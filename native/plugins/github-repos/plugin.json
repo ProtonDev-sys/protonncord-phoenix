@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.github-repos",
+  "name": "GithubRepos",
+  "version": "0.1.0",
+  "library": "protonncord_github_repos_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["profiles", "net", "tasks", "settings", "storage"],
+  "permissions": { "account": ["profiles"], "discord": ["interface"], "net": ["api.github.com"] },
+  "description": "Shows the most starred repositories of a profile's GitHub account under its bio.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Appearance"],
+  "settings": {
+    "title": "GithubRepos",
+    "description": "Shows the most starred repositories of a profile's GitHub account under its bio.",
+    "items": [
+      {"kind": "section", "title": "Under the bio", "subtitle": "For profiles with a GitHub account connected"},
+      {"kind": "switch", "id": "descriptions", "title": "Descriptions", "subtitle": "Each repository's description after its name", "checked": true},
+      {"kind": "switch", "id": "count", "title": "Repository count", "subtitle": "How many public repositories the account has", "checked": true}
+    ]
+  }
+}

@@ -534,7 +534,7 @@ For `VOICE_STATE`, `previous` is the ID of the channel the user was in, or `0` f
 
 **Appended in 1.9:** `lookup` and `list` were added to the end of `pc_events_api_v1` after its first 1.9 release, which had 32 bytes and no `READY`, and then `set_notification_rules`, which makes it 56 bytes. Check `struct_size` before calling them; the Rust SDK does, and returns `PC_UNSUPPORTED` on a host without them.
 
-`lookup(kind, id, sink)` writes what the host knows of one user (`PC_NAMED_USER`), conversation (`PC_NAMED_CHANNEL`) or server (`PC_NAMED_GUILD`) as JSON, or returns `PC_NOT_FOUND`. A user has `id`, `name` (your nickname for them, else their display name, else their username), `username`, `bot`, `relationship` (1 friend, 2 blocked, 3 incoming request, 4 outgoing, 0 none) and `nickname`. A conversation has `id`, `name`, `type`, `guild`, `recipients` and `voice`, who is in it now. A server has `id` and `name`. `list(kind, sink)` writes a JSON array of the same: every relationship, every DM and group DM, or every server. Both need `account: conversations`. The host learns names from what Phoenix receives: the lists it reads at `READY`, and servers, channels, members and messages as they arrive.
+`lookup(kind, id, sink)` writes what the host knows of one user (`PC_NAMED_USER`), conversation (`PC_NAMED_CHANNEL`) or server (`PC_NAMED_GUILD`) as JSON, or returns `PC_NOT_FOUND`. A user has `id`, `name` (your nickname for them, else their display name, else their username), `username`, `bot`, `avatar` (the hash of their avatar on Discord's CDN, `null` for Discord's default one), `relationship` (1 friend, 2 blocked, 3 incoming request, 4 outgoing, 0 none) and `nickname`. A conversation has `id`, `name`, `type`, `guild`, `recipients` and `voice`, who is in it now. A server has `id`, `name`, and the hashes of its `icon` and `banner` (`null` where it has none). `avatar`, `icon` and `banner` were added after the first 1.9 release; read a missing one as unknown. `list(kind, sink)` writes a JSON array of the same: every relationship, every DM and group DM, or every server. Both need `account: conversations`. The host learns names from what Phoenix receives: the lists it reads at `READY`, and servers, channels, members and messages as they arrive.
 
 Events arrive in the order Phoenix applied them, one at a time, on a thread of the plugin's own; Phoenix never waits for them. A plugin that falls more than 4096 events behind misses the newest, and the log says so.
 
@@ -589,7 +589,7 @@ Keys the host does not know are ignored. Phoenix themes every Nitro profile, fro
 
 `protoncord.features` reports the site `profiles.received`.
 
-In Rust: `host.profiles()?.set(|profile| ...)` with `Received { account, user, guild, json }`, returning `Option<String>`; `.clear()` and `.get(user)`.
+In Rust: `host.profiles()?.set(|profile| ...)` with `Received { account, user, guild, json }`, returning `Option<String>`; `.clear()` and `.get(user)`. The kit's `cdn` module makes links to images on Discord's CDN from their hashes: `cdn::avatar`, `cdn::banner`, `cdn::guild_icon` and `cdn::guild_banner`, and `cdn::profile_images` reads a profile's avatar and banner.
 
 ### `protoncord.navigation` v1 (`navigation`, since 1.9)
 

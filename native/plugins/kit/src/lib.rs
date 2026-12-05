@@ -2,6 +2,7 @@
 //! its way out, a plugin's composer button, and commands made at run time.
 
 pub use serde_json;
+pub mod cdn;
 pub mod commands;
 pub mod render;
 pub mod header;
