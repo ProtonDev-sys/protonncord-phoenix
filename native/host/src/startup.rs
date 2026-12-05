@@ -270,7 +270,7 @@ impl Plans {
                     &sites.translation_menu,
                     &sites.translation_content,
                     &sites.translation_row,
-                    [&sites.menu_user, &sites.menu_channel, &sites.menu_guild],
+                    [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role],
                 )
             }),
             spotify: spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium),
@@ -410,7 +410,7 @@ fn stale(sites: &Sites, plans: &Plans) -> bool {
             .into_iter()
             .all(found))
         || matches!(&plans.translation, Some(Ok(plan))
-            if plan.others_changed([&sites.menu_user, &sites.menu_channel, &sites.menu_guild]))
+            if plan.others_changed([&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role]))
         || (plans.spotify.is_err() && found(&sites.spotify_pause) && found(&sites.spotify_premium))
         || (plans.blocked_messages.is_err()
             && [
@@ -601,6 +601,7 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
             ("User menu", other_menu(protoncord_phoenix_api::MENU_USER)),
             ("Channel menu", other_menu(protoncord_phoenix_api::MENU_CHANNEL)),
             ("Server menu", other_menu(protoncord_phoenix_api::MENU_GUILD)),
+            ("Role menu", other_menu(protoncord_phoenix_api::MENU_ROLE)),
             ("Image items", other_menu(protoncord_phoenix_api::MENU_MEDIA)),
             ("Link items", other_menu(protoncord_phoenix_api::MENU_LINK)),
             ("Emoji items", other_menu(protoncord_phoenix_api::MENU_EMOJI)),

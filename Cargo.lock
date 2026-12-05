@@ -891,6 +891,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-better-role-context-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-block-keywords-plugin"
 version = "0.3.0"
 dependencies = [
@@ -982,6 +990,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-copy-role-mention-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1246,6 +1262,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-implicit-relationships-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-in-role-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",

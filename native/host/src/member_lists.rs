@@ -53,11 +53,14 @@ pub(crate) fn wants(kind: u32) -> bool {
     watching() && matches!(kind, MEMBER_LIST | MEMBERS_CHUNK | EVENT_MESSAGE_CREATE | EVENT_TYPING_START)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Member {
     pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) bot: bool,
+    /// Their roles in the server, as the dispatch that named them last
+    /// gave them; empty in a DM.
+    pub(crate) roles: Vec<u64>,
 }
 
 struct State {
@@ -114,7 +117,8 @@ fn member(member: &Value, user: &Value) -> Option<Member> {
         .find_map(|name| name.as_str().filter(|name| !name.is_empty()))
         .unwrap_or_default()
         .to_owned();
-    Some(Member { id, name, bot: user["bot"] == Value::Bool(true) })
+    let roles = member["roles"].as_array().into_iter().flatten().map(self::id).filter(|&role| role != 0).collect();
+    Some(Member { id, name, bot: user["bot"] == Value::Bool(true), roles })
 }
 
 /// The server a dispatch is about and the members it names.
@@ -215,10 +219,23 @@ pub(crate) fn of(guild: u64) -> Vec<Member> {
     members.order.iter().filter_map(|id| members.values.get(id)).cloned().collect()
 }
 
+/// Whether a dispatch has named members of `guild`.
+pub(crate) fn knows_guild(guild: u64) -> bool {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner).guilds.as_ref().is_some_and(|guilds| guilds.values.contains_key(&guild))
+}
+
 /// Members as the JSON array the interface answers with.
 pub(crate) fn to_json(members: &[Member]) -> String {
-    Value::Array(members.iter().map(|member| json!({"id": member.id.to_string(), "name": member.name, "bot": member.bot})).collect())
-        .to_string()
+    Value::Array(
+        members
+            .iter()
+            .map(|member| {
+                let roles: Vec<String> = member.roles.iter().map(u64::to_string).collect();
+                json!({"id": member.id.to_string(), "name": member.name, "bot": member.bot, "roles": roles})
+            })
+            .collect(),
+    )
+    .to_string()
 }
 
 #[cfg(test)]
@@ -230,7 +247,7 @@ mod tests {
         let list = json!({"guild_id": "9", "id": "everyone", "ops": [
             {"op": "SYNC", "range": [0, 99], "items": [
                 {"group": {"id": "online", "count": 2}},
-                {"member": {"nick": "Annie", "user": {"id": "1", "username": "ann", "global_name": "Ann"}}},
+                {"member": {"nick": "Annie", "roles": ["11", "12"], "user": {"id": "1", "username": "ann", "global_name": "Ann"}}},
                 {"member": {"user": {"id": "2", "username": "bob", "bot": true}}}
             ]},
             {"op": "INSERT", "index": 3, "item": {"member": {"user": {"id": "3", "username": "cy", "global_name": ""}}}},
@@ -241,9 +258,9 @@ mod tests {
         assert_eq!(
             found,
             [
-                Member { id: 1, name: "Annie".into(), bot: false },
-                Member { id: 2, name: "bob".into(), bot: true },
-                Member { id: 3, name: "cy".into(), bot: false }
+                Member { id: 1, name: "Annie".into(), bot: false, roles: vec![11, 12] },
+                Member { id: 2, name: "bob".into(), bot: true, roles: Vec::new() },
+                Member { id: 3, name: "cy".into(), bot: false, roles: Vec::new() }
             ]
         );
     }
@@ -251,13 +268,13 @@ mod tests {
     #[test]
     fn messages_typing_and_chunks_name_people_too() {
         let message = json!({"guild_id": "9", "channel_id": "5", "author": {"id": "4", "username": "dee"}, "member": {"nick": null}});
-        assert_eq!(named(EVENT_MESSAGE_CREATE, &message), (9, 5, vec![Member { id: 4, name: "dee".into(), bot: false }]));
+        assert_eq!(named(EVENT_MESSAGE_CREATE, &message), (9, 5, vec![Member { id: 4, name: "dee".into(), ..Member::default() }]));
         let webhook = json!({"guild_id": "9", "webhook_id": "7", "author": {"id": "7", "username": "hook"}});
         assert!(named(EVENT_MESSAGE_CREATE, &webhook).2.is_empty());
         let typing = json!({"guild_id": "9", "channel_id": "5", "user_id": "6", "member": {"user": {"id": "6", "username": "eve"}}});
-        assert_eq!(named(EVENT_TYPING_START, &typing).2, [Member { id: 6, name: "eve".into(), bot: false }]);
+        assert_eq!(named(EVENT_TYPING_START, &typing).2, [Member { id: 6, name: "eve".into(), ..Member::default() }]);
         let chunk = json!({"guild_id": "9", "members": [{"user": {"id": "8", "username": "fay"}}]});
-        assert_eq!(named(MEMBERS_CHUNK, &chunk).2, [Member { id: 8, name: "fay".into(), bot: false }]);
+        assert_eq!(named(MEMBERS_CHUNK, &chunk).2, [Member { id: 8, name: "fay".into(), ..Member::default() }]);
         let dm = json!({"channel_id": "5", "author": {"id": "4"}});
         assert_eq!(named(EVENT_MESSAGE_CREATE, &dm).0, 0);
     }
@@ -283,7 +300,7 @@ mod tests {
 
     #[test]
     fn members_become_the_interfaces_json() {
-        let json = to_json(&[Member { id: 1, name: "A \"b\"".into(), bot: true }]);
-        assert_eq!(json, r#"[{"bot":true,"id":"1","name":"A \"b\""}]"#);
+        let json = to_json(&[Member { id: 1, name: "A \"b\"".into(), bot: true, roles: vec![5] }]);
+        assert_eq!(json, r#"[{"bot":true,"id":"1","name":"A \"b\"","roles":["5"]}]"#);
     }
 }

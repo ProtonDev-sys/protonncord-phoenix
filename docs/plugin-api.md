@@ -321,10 +321,13 @@ This Phoenix build has a place for these kinds of menu:
 | `PC_MENU_MEDIA` | a message, opened on an image in it | the message's, with `"media": {"url", "content_type", "attachment_id"}` |
 | `PC_MENU_LINK` | a message, opened on a link in it | the message's, with `"link": {"url"}` |
 | `PC_MENU_EMOJI` | a message, opened on a server emoji in it | the message's, with `"emoji": {"id", "name", "animated"}` |
+| `PC_MENU_ROLE` | a server role: its name in a profile's roles | `{"role": {"id", "guild_id"}}` |
 
 Image and link items go in the message's menu, below its own items, and only when the menu was opened on an image or a link. `content_type` and `attachment_id` are `null` for an embed's image. A file that is not an image gives no image items. `PC_MENU_LINK` (7) is new: a 1.9 host without it returns `PC_INVALID_ARGUMENT` for it.
 
 Emoji items go in the message's menu the same way, only when it was opened on a server emoji. Phoenix's menu knows only the emoji's ID and whether it is animated; `name` is read from the message's text (`<:name:id>`) and is `null` when the text does not write it. A standard emoji and a sticker give no emoji items. Hosts before this one return `PC_UNSUPPORTED` for `PC_MENU_EMOJI`.
+
+`PC_MENU_ROLE` (8) is new too: hosts before it return `PC_INVALID_ARGUMENT` for it. Phoenix's own menu of a role in a profile has only Copy Role ID; the role mention menu also has Open in Server Settings when you can manage roles. `guild_id` is `null` when Phoenix has not loaded the role: a profile's role is clicked without its server, which the host looks up. With `messages: read_selected` a role's object also has `name` and `color` (`#rrggbb`, `null` for none). Both are `null` when Phoenix has not loaded the role.
 
 IDs are strings. `set_items` with a kind whose place this build could not find returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
 
@@ -334,7 +337,7 @@ To fetch an attachment, pass its `id` and `url` to `messaging.download_attachmen
 
 Items and the handler end when the plugin unloads. Needs `discord: interface`.
 
-In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `clicked_attachments(target)`, `clicked_emoji(target)` (with `markdown()` and `image_url()`), `id_field` and `snowflake_millis` for reading the object. Its `zip` module makes an uncompressed ZIP archive (`stored`) and lists the files in one (`list`).
+In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `clicked_attachments(target)`, `clicked_emoji(target)` (with `markdown()` and `image_url()`), `clicked_role(target)` (a `ClickedRole`, whose `mention()` is `<@&id>`), `id_field` and `snowflake_millis` for reading the object. Its `zip` module makes an uncompressed ZIP archive (`stored`) and lists the files in one (`list`).
 
 ### `protoncord.send` v1 (`send`, since 1.8)
 
@@ -420,7 +423,7 @@ Things a plugin does, or looks up, as the signed-in account through Discord's AP
 |---|---|---|
 | `post(channel, text, reply_to, flags, &message)` | `messages: send` | Posts `text` (1 to `PC_MAX_POST_TEXT`, 4000 bytes) in the conversation, as a reply to `reply_to` unless it is 0, and writes the new message's ID. `PC_POST_NO_PINGS` pings no one, the replied-to author included. `PC_DENIED` in a conversation Secure Messaging protects: the text would leave unencrypted. |
 | `pin(channel, message, action, &pinned)` | `messages: manage` | `PC_PIN_ADD`, `PC_PIN_REMOVE` or `PC_PIN_TOGGLE`, then whether the message is pinned now. Phoenix asks first when you pin from its own menu; this does not. |
-| `members(channel, sink)` | `account: conversations` | The people in the conversation other than the account, as a JSON array of `{"id", "name", "bot"}`. A DM or group DM gives its recipients. A server channel gives the members Discord has sent Phoenix for that server: its member list for the channels you open, people who wrote or typed, and members Phoenix asked for. That is what Discord's own client keeps in its member store, so a large server is never complete. |
+| `members(channel, sink)` | `account: conversations` | The people in the conversation other than the account, as a JSON array of `{"id", "name", "bot", "roles"}`. A DM or group DM gives its recipients. A server channel, or the server's own ID, gives the members Discord has sent Phoenix for that server: its member list for the channels you open, people who wrote or typed, and members Phoenix asked for. Members in Phoenix's own member store are added, such as the authors of messages it loaded, with the roles it has for them; `name` is `""` for one the host has not seen named. A large server is never complete. `roles` lists a member's role IDs; it is empty in a DM. Hosts before it was added leave it out. |
 | `friend_invites(action, code, sink)` | `account: friends` | `PC_FRIEND_INVITES_LIST`, `_CREATE` or `_REVOKE` (all of them with `code` empty, else that one), then Discord's answer as JSON. |
 | `now_playing(sink)` | `account: activity` | The track Spotify is playing on the account Discord has linked, as JSON: `name`, `url`, `album` and `artists` (each with `name` and `url`), and `playing`. `PC_NOT_FOUND` when nothing is; `PC_INVALID_STATE` when no Spotify account is linked. |
 

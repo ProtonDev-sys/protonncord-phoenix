@@ -72,6 +72,8 @@ const TRANSLATION: &[&[u8]] = &[
     crate::translation::CHANNEL_MENU_ANCHORS[1],
     crate::translation::GUILD_MENU_ANCHORS[0],
     crate::translation::GUILD_MENU_ANCHORS[1],
+    crate::translation::ROLE_MENU_ANCHOR,
+    crate::translation::COPY_ROLE_ID_ANCHOR,
 ];
 
 /// Every anchor string and every `lea` that loads one, gathered in a single
@@ -1193,10 +1195,10 @@ mod tests {
             &sites.translation_menu,
             &sites.translation_content,
             &sites.translation_row,
-            [&sites.menu_user, &sites.menu_channel, &sites.menu_guild],
+            [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role],
         )
         .unwrap();
-        assert!(!translation.others_changed([&sites.menu_user, &sites.menu_channel, &sites.menu_guild]));
+        assert!(!translation.others_changed([&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role]));
         let projection = crate::projection::plan(
             &image,
             &sites.translation_row,

@@ -44,6 +44,9 @@ pub const MENU_EMOJI: u32 = 6;
 /// it; older 1.9 hosts refuse it). The items go in the message's menu,
 /// shown only when a link was right-clicked.
 pub const MENU_LINK: u32 = 7;
+/// A server role's menu: right-click on a role in a profile (since the
+/// host that added it; older 1.9 hosts refuse it).
+pub const MENU_ROLE: u32 = 8;
 /// The most items one plugin may add.
 pub const MAX_MENU_ITEMS: usize = 32;
 /// Show the item only on messages that have text.

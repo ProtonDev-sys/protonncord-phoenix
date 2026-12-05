@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.in-role",
+  "name": "InRole",
+  "version": "0.1.0",
+  "library": "protonncord_in_role_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "actions", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "account": ["conversations"], "desktop": ["dialogs"] },
+  "description": "See who has a role from its menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Commands", "Roles"],
+  "settings": {
+    "title": "InRole",
+    "description": "See who has a role from its menu.",
+    "items": [
+      {"kind": "text", "title": "View Members in Role", "subtitle": "On a role's menu: the members Phoenix knows of who have it"}
+    ]
+  }
+}

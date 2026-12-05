@@ -1073,6 +1073,24 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(press_keys_for_sounds),
+}, Check {
+    folder: "copy-role-mention",
+    lines: &["[protonncord.copy-role-mention] active", "copied a role mention"],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(copy_a_role_mention),
+}, Check {
+    folder: "better-role-context",
+    lines: &["[protonncord.better-role-context] active", "copied a role's colour"],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(copy_a_role_colour),
+}, Check {
+    folder: "in-role",
+    lines: &["[protonncord.in-role] active", "members in a role"],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(list_a_roles_members),
 }];
 
 /// A game the probe gives Phoenix's presence, as if it were playing one.
@@ -3629,19 +3647,55 @@ fn click_in_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), 
     thread::sleep(Duration::from_secs(2));
     let menu = screen::capture(window)?;
     menu.save(&captures.join(format!("{name}-menu.bmp")));
-    let shown = screen::read_text(&menu)?;
-    if let Some(confirm) = confirm {
-        let confirm = squeezed(confirm);
-        if !shown.iter().any(|line| squeezed(&line.text).contains(&confirm)) {
-            screen::press_escape(window);
-            return Err(format!("the menu opened is not the one that reads \"{confirm}\"; see {name}-menu.bmp"));
+    let mut shown = screen::read_text(&menu)?;
+    let reads = |shown: &[screen::Line], text: &str| shown.iter().any(|line| squeezed(&line.text).contains(&squeezed(text)));
+    // A whole window's reading sometimes misses a short menu's items: the
+    // menu is read again, larger, right of the click and then left of it
+    // (where a menu opens near the window's edge).
+    for area in [(x - 40, y - 220, x + 360, y + 220), (x - 360, y - 220, x + 40, y + 220)] {
+        if !reads(&shown, item) || confirm.is_some_and(|confirm| !reads(&shown, confirm)) {
+            shown.extend(read_enlarged(&menu, area)?);
         }
+    }
+    if let Some(confirm) = confirm
+        && !reads(&shown, confirm)
+    {
+        screen::press_escape(window);
+        return Err(format!("the menu opened is not the one that reads \"{confirm}\"; see {name}-menu.bmp"));
     }
     click_item(window, captures, name, &shown, item)
 }
 
+/// The text of an area of `capture` (left, top, right, bottom), read at
+/// twice its size, in the capture's coordinates.
+fn read_enlarged(capture: &screen::Capture, (left, top, right, bottom): (i32, i32, i32, i32)) -> Result<Vec<screen::Line>> {
+    let left = left.clamp(0, capture.width - 1);
+    let top = top.clamp(0, capture.height - 1);
+    let right = right.clamp(left + 1, capture.width);
+    let bottom = bottom.clamp(top + 1, capture.height);
+    let (width, height) = (right - left, bottom - top);
+    let mut pixels = Vec::with_capacity((width * height * 16) as usize);
+    for y in 0..height * 2 {
+        for x in 0..width * 2 {
+            let at = (((top + y / 2) * capture.width + left + x / 2) * 4) as usize;
+            pixels.extend_from_slice(&capture.pixels[at..at + 4]);
+        }
+    }
+    let enlarged = screen::Capture { width: width * 2, height: height * 2, pixels };
+    Ok(screen::read_text(&enlarged)?
+        .into_iter()
+        .map(|line| screen::Line {
+            x: left + line.x / 2,
+            y: top + line.y / 2,
+            right: left + line.right / 2,
+            bottom: top + line.bottom / 2,
+            ..line
+        })
+        .collect())
+}
+
 /// The line of an open menu, which reads `shown`, that is `item`.
-fn menu_entry<'a>(shown: &'a [screen::Line], item: &str) -> Option<&'a screen::Line> {
+fn menu_entry(shown: &[screen::Line], item: &str) -> Option<screen::Line> {
     // The item's icon is sometimes read as a letter or two before it, and a
     // submenu's arrow as a sign after it.
     let wanted = squeezed(item);
@@ -3653,7 +3707,16 @@ fn menu_entry<'a>(shown: &'a [screen::Line], item: &str) -> Option<&'a screen::L
     // An exact reading first, so "Suppress Embeds" is not taken for
     // "Unsuppress Embeds".
     let exact = shown.iter().find(|shown| squeezed(&shown.text) == wanted);
-    exact.or_else(|| shown.iter().find(|shown| is_item(&shown.text)))
+    // Last, the item read as the end of a line with text left of the menu
+    // ("Message Copy Role Color"): its part of the line is clicked.
+    let suffix = format!(" {}", item.to_lowercase());
+    let joined = || {
+        shown.iter().find(|shown| shown.text.to_lowercase().ends_with(&suffix)).map(|line| {
+            let share = item.len() as i32 * (line.right - line.x) / line.text.len().max(1) as i32;
+            screen::Line { x: line.right - share, ..line.clone() }
+        })
+    };
+    exact.cloned().or_else(|| shown.iter().find(|shown| is_item(&shown.text)).cloned()).or_else(joined)
 }
 
 /// Clicks `item` on the open menu, which reads `shown`, and saves a
@@ -4293,6 +4356,250 @@ fn copy_a_channel_mention(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err("Copy Channel Mention did not copy <#id> for the channel Copy Channel ID gives".into());
     }
     println!("Copy Channel Mention copied <#id> for the channel Copy Channel ID gives.");
+    Ok(())
+}
+
+/// Whether text read off the screen holds a message's time: "Today at",
+/// "Yesterday at" or a date.
+fn holds_time(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("today at")
+        || text.contains("yesterday at")
+        // A date, read with its time as one word at times: "21/08/202617:28".
+        || text.split_whitespace().any(|word| {
+            let parts: Vec<&str> = word.split('/').collect();
+            parts.len() == 3 && parts.iter().all(|part| part.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
+/// The author lines' names in a server channel's chat, as read: where to
+/// click each, top to bottom, at most one per name. The OCR reads a name
+/// and its time as one piece or as two.
+fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(String, (i32, i32))> {
+    let mut names: Vec<(String, (i32, i32))> = Vec::new();
+    let mut times: Vec<&screen::Line> =
+        lines.iter().filter(|line| line.x > capture.width / 5 && line.x < capture.width * 3 / 4 && holds_time(&line.text)).collect();
+    times.sort_by_key(|line| line.y);
+    for time in times {
+        let words: Vec<&str> = time.text.split_whitespace().collect();
+        let at = words
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case("today") || word.eq_ignore_ascii_case("yesterday") || word.starts_with(|c: char| c.is_ascii_digit()))
+            .unwrap_or(0);
+        let (_, y) = time.center();
+        let (name, x) = if at > 0 {
+            (words[..at].join(" "), time.x + 8)
+        } else {
+            // The name is the piece just left of the time, on its row; tags
+            // and emoji drawn between them are not read.
+            let Some(left) = lines.iter().filter(|line| line.right <= time.x + 4 && time.x - line.right < 160 && (line.y - time.y).abs() < 10).max_by_key(|line| line.right)
+            else {
+                continue;
+            };
+            (left.text.clone(), left.x + 8)
+        };
+        if !name.is_empty() && !names.iter().any(|(known, _)| *known == name) {
+            names.push((name, (x, y)));
+        }
+    }
+    names
+}
+
+/// The first role in an open profile, as `(centre, left edge, text)`. The
+/// small "Roles" heading reads unreliably, so the roles are found from the
+/// profile's message box ("Message @name") right below them: the top row of
+/// names just above it with a role's dot drawn left of them.
+fn first_role(capture: &screen::Capture, lines: &[screen::Line]) -> Option<((i32, i32), i32, String)> {
+    let message_box = lines
+        .iter()
+        .filter(|line| line.x > capture.width / 3 && squeezed(&line.text).starts_with("message@"))
+        .max_by_key(|line| line.y)?;
+    let dot = |line: &screen::Line| {
+        let (_, y) = line.center();
+        // The profile's background, left of the role's pill.
+        let back = capture.pixel((line.x - 44).max(0), y);
+        let differs = |pixel: [u8; 3]| pixel.iter().zip(back).map(|(&a, b)| u32::from(a.abs_diff(b))).sum::<u32>() > 120;
+        pixels_where(capture, (line.x - 26, y - 6, line.x - 2, y + 7), differs) >= 10
+    };
+    let pills: Vec<&screen::Line> = lines
+        .iter()
+        .filter(|line| {
+            line.y < message_box.y - 10 && line.y > message_box.y - 130 && line.x > message_box.x - 40 && line.x < message_box.x + 320
+        })
+        .filter(|line| dot(line))
+        .collect();
+    // The roles are the rows right above the message box; a line further
+    // up (View Full Bio, a game collection) is not one.
+    let mut rows: Vec<i32> = pills.iter().map(|line| line.y).collect();
+    rows.sort_unstable_by(|a, b| b.cmp(a));
+    let mut top = *rows.first()?;
+    for &row in &rows[1..] {
+        if top - row > 40 {
+            break;
+        }
+        top = row;
+    }
+    let pill = pills.iter().filter(|line| (line.y - top).abs() < 8).min_by_key(|line| line.x)?;
+    // Near the name's start: OCR reads two pills in a row as one line.
+    let (_, y) = pill.center();
+    Some(((pill.x + 16, y), pill.x, pill.text.clone()))
+}
+
+/// Opens a server channel (read only, see `crate::live::open_server_channel`)
+/// and finds an author there with a role: their profile, opened from their
+/// name, shows one. Returns the window, where the name is and the role as
+/// `first_role` gives it, with the profile left open. Nothing but names is
+/// clicked, and Escape closes each profile that shows no role.
+fn open_a_role(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, (i32, i32), ((i32, i32), i32, String))> {
+    open_an_authors_role(phoenix, captures, name, |_, _| true).map(|(window, at, role, _)| (window, at, role))
+}
+
+/// A role read in a profile: where its name is, where the name starts, and
+/// the name.
+type ShownRole = ((i32, i32), i32, String);
+
+/// As `open_a_role`, with the author's name as read, taking the first role
+/// `wanted` holds for (given the profile's capture).
+fn open_an_authors_role(
+    phoenix: &Phoenix,
+    captures: &Path,
+    name: &str,
+    wanted: impl Fn(&screen::Capture, &ShownRole) -> bool,
+) -> Result<(HWND, (i32, i32), ShownRole, String)> {
+    let (window, _) = crate::live::open_server_channel(phoenix, captures, name)?;
+    thread::sleep(Duration::from_secs(5));
+    let chat = screen::capture(window)?;
+    chat.save(&captures.join(format!("{name}-chat.bmp")));
+    let read = screen::read_text(&chat)?;
+    let timed: Vec<&str> = read.iter().filter(|line| holds_time(&line.text)).map(|line| line.text.as_str()).collect();
+    println!("{name}: lines with a time: {timed:?}");
+    let authors = author_names(&chat, &read);
+    for (index, (author, at)) in authors.iter().take(5).enumerate() {
+        let Some((role, profile)) = role_in_profile(window, captures, &format!("{name}-profile-{index}"), *at)? else {
+            println!("{name}: {author}'s profile shows no role");
+            continue;
+        };
+        println!("{name}: {author}'s profile shows the role \"{}\"", role.2);
+        if !wanted(&profile, &role) {
+            println!("{name}: the role is not one this check takes");
+            screen::press_escape(window);
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        return Ok((window, *at, role, author.clone()));
+    }
+    let read: Vec<&str> = authors.iter().map(|(author, _)| author.as_str()).collect();
+    Err(format!("no author's profile showed a role; the author lines read {read:?}; see {name}-chat.bmp"))
+}
+
+/// Opens the profile of the name at `at` and returns its first role and
+/// the capture, or closes it again and returns `None` when it shows none.
+fn role_in_profile(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32)) -> Result<Option<(ShownRole, screen::Capture)>> {
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(3));
+    let profile = screen::capture(window)?;
+    profile.save(&captures.join(format!("{name}.bmp")));
+    let lines = screen::read_text(&profile)?;
+    let role = first_role(&profile, &lines);
+    if role.is_none() {
+        let near: Vec<(&str, i32, i32)> = lines
+            .iter()
+            .filter(|line| line.text.to_lowercase().contains("role") || line.y > profile.height * 3 / 4)
+            .map(|line| (line.text.as_str(), line.x, line.y))
+            .collect();
+        println!("{name}: no role read; the lines near the profile's end read {near:?}");
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+    }
+    Ok(role.map(|role| (role, profile)))
+}
+
+/// The role menu's own item, which only it has.
+const ROLE_MENU: &str = "Copy Role ID";
+
+/// CopyRoleMention: in a server channel, an author's first role copies
+/// `<@&id>` for the role Phoenix's own Copy Role ID gives.
+fn copy_a_role_mention(phoenix: &Phoenix, captures: &Path) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    let (window, author, (pill, _, _)) = open_a_role(phoenix, captures, "role-mention")?;
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "role-mention-native", pill, Some("Copy Role Mention"), ROLE_MENU)?;
+    let id = copied(&before)?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Copy Role ID copied something that is not an ID".into());
+    }
+    // The profile is opened again, if the click closed it.
+    let after = screen::capture(window)?;
+    let pill = match first_role(&after, &screen::read_text(&after)?) {
+        Some((pill, _, _)) => pill,
+        None => role_in_profile(window, captures, "role-mention-again", author)?.ok_or("the profile shows no role the second time")?.0.0,
+    };
+    click_in_menu(window, captures, "role-mention", pill, Some(ROLE_MENU), "Copy Role Mention")?;
+    let mention = copied(&Some(id.clone()))?;
+    screen::press_escape(window);
+    if mention != format!("<@&{id}>") {
+        return Err("Copy Role Mention did not copy <@&id> for the role Copy Role ID gives".into());
+    }
+    println!("Copy Role Mention copied <@&id> for the role Copy Role ID gives.");
+    Ok(())
+}
+
+/// InRole: in a server channel, View Members in Role on an author's first
+/// role opens a window that counts the members Phoenix knows of with it.
+fn list_a_roles_members(phoenix: &Phoenix, captures: &Path) -> Result {
+    const TITLE: &str = "Members in ";
+    let (window, _, (pill, _, role), author) = open_an_authors_role(phoenix, captures, "in-role", |_, _| true)?;
+    click_in_menu(window, captures, "in-role", pill, Some(ROLE_MENU), "View Members in Role")?;
+    let (dialog, shown) = plugin_window(phoenix, captures, TITLE, "in-role-dialog")?;
+    let read = match screen::dialog_text(dialog) {
+        Some(text) if !text.is_empty() => text,
+        _ => shown.iter().map(|shown| shown.text.as_str()).collect::<Vec<_>>().join("\n"),
+    };
+    press(phoenix, dialog, TITLE, "Close")?;
+    screen::press_escape(window);
+    let count = read.split_whitespace().next().and_then(|count| count.parse::<usize>().ok());
+    let listed = squeezed(&read).contains(&squeezed(&author));
+    println!("InRole: the window for \"{role}\" counts {count:?} members; {author} is {}listed.", if listed { "" } else { "not " });
+    match count {
+        Some(count) if count > 0 => Ok(()),
+        _ => Err(format!("the window lists no one with \"{role}\", which {author} has; it reads {read:?}")),
+    }
+}
+
+/// BetterRoleContext: in a server channel, Copy Role Color on an author's
+/// first role copies `#rrggbb`, and the dot drawn left of the role's name
+/// is that colour. A role without a colour copies nothing, so the profiles
+/// are tried until one's first role has a colour.
+fn copy_a_role_colour(phoenix: &Phoenix, captures: &Path) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    // A role without a colour has a grey or white dot; a profile's own
+    // colours behind it are darker than a dot.
+    let coloured = |profile: &screen::Capture, &((_, y), left, _): &ShownRole| {
+        let saturated = |pixel: [u8; 3]| {
+            let (high, low) = (*pixel.iter().max().unwrap_or(&0), *pixel.iter().min().unwrap_or(&0));
+            high >= 120 && high - low > 24
+        };
+        pixels_where(profile, (left - 28, y - 8, left, y + 8), saturated) >= 6
+    };
+    let (window, _, (pill, left, role), _) = open_an_authors_role(phoenix, captures, "role-colour", coloured)?;
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "role-colour", pill, Some(ROLE_MENU), "Copy Role Color")?;
+    let colour = copied(&before).map_err(|_| format!("Copy Role Color copied nothing for \"{role}\"; it may have no colour"))?;
+    let profile = screen::capture(window)?;
+    screen::press_escape(window);
+    let parsed = colour
+        .strip_prefix('#')
+        .filter(|hex| hex.len() == 6)
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .ok_or_else(|| format!("Copy Role Color copied {colour:?}, not #rrggbb"))?;
+    let wanted = [(parsed >> 16) as u8, (parsed >> 8) as u8, parsed as u8];
+    let (_, y) = pill;
+    let near = |pixel: [u8; 3]| pixel.iter().zip(wanted).all(|(&a, b)| a.abs_diff(b) < 24);
+    let dot = pixels_where(&profile, (left - 28, y - 8, left, y + 8), near);
+    println!("Copy Role Color copied {colour} for \"{role}\"; {dot} pixels of that colour are left of its name.");
+    if dot < 6 {
+        return Err(format!("the role's dot is not {colour}; see role-colour-clicked.bmp"));
+    }
     Ok(())
 }
 

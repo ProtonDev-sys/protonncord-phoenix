@@ -108,8 +108,9 @@ impl Actions {
     }
 
     /// The people in a conversation, as a JSON array of `{"id", "name",
-    /// "bot"}`: a DM's or group DM's recipients, or the members Phoenix has
-    /// been sent of a channel's server.
+    /// "bot", "roles"}`: a DM's or group DM's recipients, or the members
+    /// Phoenix has been sent of a channel's server. A server's own ID gives
+    /// its members too.
     pub fn members(self, channel: u64) -> Result<String, Status> {
         let table = unsafe { &*self.table };
         let mut text = String::new();

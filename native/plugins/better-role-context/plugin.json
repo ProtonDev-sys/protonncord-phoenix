@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.better-role-context",
+  "name": "BetterRoleContext",
+  "version": "0.1.0",
+  "library": "protonncord_better_role_context_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["clipboard"] },
+  "description": "Adds Copy Role Color to a role's menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Roles", "Appearance"],
+  "settings": {
+    "title": "BetterRoleContext",
+    "description": "Adds Copy Role Color to a role's menu.",
+    "items": [
+      {"kind": "text", "title": "Copy Role Color", "subtitle": "On a role's menu: its colour, as #rrggbb"}
+    ]
+  }
+}
