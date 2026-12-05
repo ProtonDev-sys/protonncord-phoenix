@@ -26,7 +26,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | ColorSighted | Remove the colorblind status icons | planned: Phoenix picks the status masks (`mana/status-*.svg`) in more than one place, and builds 2208 and 2498 do it differently; all of them must be mapped first |
 | Title | A name of your own in the window title for Discord | done |
 | UnlimitedAccounts | More than five accounts in the switcher | planned: Phoenix stops at five (`MULTI_ACCOUNT_MAX_ACCOUNTS_ERROR`), and a check would need more than five accounts signed in |
-| LoginWithQR | Scan a QR code to log in another device | planned |
+| LoginWithQR | Scan a QR code to log in another device | planned: it signs the account in on another device, which a check cannot do without a second device and a sign-in it approves |
 | MiddleClickTweaks | Middle-clicking a link or an image does not open it | done |
 
 ## Sending and the composer
@@ -207,7 +207,7 @@ Needs: `events`, which has notifications
 | BypassStatus | Pings through Do Not Disturb | planned: needs Phoenix to notify during Do Not Disturb; the hook Phoenix asks can stop a notification, but it says no for muted and focused conversations too, so saying yes there is not sound |
 | OnePingPerDM | Select the type of DM for the plugin to affect | done |
 | SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | done |
-| NotificationTitle | Makes desktop notifications more informative | planned: the hook Phoenix asks only decides whether a message notifies; where it builds the notification's title and text is not found yet |
+| NotificationTitle | Makes desktop notifications more informative | planned: Phoenix builds the Windows notification from the message's text lines and a header title in one function, now found; a check cannot make a notification arrive, which needs another account to message the test account |
 | NotificationVolume | Plays notification sounds, and their previews in settings, at a volume you set | done |
 | ToastNotifications | Show notifications as toasts inside the client | planned: needs a place to draw toasts over the client, which plugins do not have |
 | ReadAllNotificationsButton | Read all server notifications with a single button click! | planned: needs a button in the server list and a way to mark servers read, which plugins do not have |
@@ -416,10 +416,10 @@ Needs: `protoncord.theme`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| Experiments | Discord's experiments and developer settings | planned |
-| DiscordDevBanner | Discord's developer banner with the build number | planned |
-| IconViewer | Browse Phoenix's icons | planned |
-| StartupTimings | How long each part of startup took | planned |
+| Experiments | Discord's experiments and developer settings | planned: Phoenix has them in a staff-only settings section (Experiments, Developer Options, Build Overrides); what keeps it to staff is not found yet |
+| DiscordDevBanner | Discord's developer banner with the build number | planned: Phoenix already shows its release channel, build and version at the foot of the settings sidebar; its staff banner is not found yet |
+| IconViewer | Browse Phoenix's icons | planned: needs a plugin page that draws images; pages show text rows only |
+| StartupTimings | How long each part of startup took | planned: Phoenix keeps its startup timeline for its staff DevTools; the host's own startup marks are not given to plugins yet |
 
 ## Fun
 Small, but people install them:
