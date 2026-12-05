@@ -25,6 +25,7 @@ pub const FRIEND_INVITES_LIST: u32 = 0;
 pub const FRIEND_INVITES_CREATE: u32 = 1;
 /// `friend_invites`: revoke the friend invite whose code is given, or all
 /// of them when the code is empty.
+/// `NOT_FOUND` when the code is not one of the account's friend invites.
 pub const FRIEND_INVITES_REVOKE: u32 = 2;
 
 /// `(context, channel, text, reply_to, flags, message)`: posts `text` in

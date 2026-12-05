@@ -146,6 +146,11 @@ fn invite_code(code: &str) -> bool {
     (1..=32).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
+/// Whether `code` is one of the friend invites in Discord's list of them.
+fn is_friend_invite(listed: &Value, code: &str) -> bool {
+    listed.as_array().into_iter().flatten().any(|invite| invite["code"] == code)
+}
+
 /// Lists, creates or revokes friend invites; returns Discord's answer.
 pub(crate) fn friend_invites(action: u32, code: &str) -> Result<String, Error> {
     let (method, path, body) = match action {
@@ -156,6 +161,14 @@ pub(crate) fn friend_invites(action: u32, code: &str) -> Result<String, Error> {
         _ => return Err(Error::Invalid),
     };
     session::account().ok_or(Error::Session)?;
+    // `DELETE /invites/{code}` revokes any invite the account may manage,
+    // a server's too; only the account's own friend invites are revoked.
+    if !code.is_empty() {
+        let listed = parse(&session::json("GET", "/users/@me/invites", None)?)?;
+        if !is_friend_invite(&listed, code) {
+            return Err(Error::NotFound);
+        }
+    }
     let answer = session::json(method, &path, body)?;
     let text = String::from_utf8(answer).map_err(|_| Error::Failed("Discord's answer is not UTF-8".into()))?;
     Ok(if text.trim().is_empty() { "null".into() } else { text })
@@ -237,6 +250,8 @@ mod tests {
         assert_eq!(friend_invites(FRIEND_INVITES_REVOKE, "../users"), Err(Error::Invalid));
         assert_eq!(friend_invites(FRIEND_INVITES_LIST, "x"), Err(Error::Invalid));
         assert_eq!(friend_invites(9, ""), Err(Error::Invalid));
+        let listed = json!([{"code": "AbC-12", "type": 2}]);
+        assert!(is_friend_invite(&listed, "AbC-12") && !is_friend_invite(&listed, "other") && !is_friend_invite(&json!({}), "AbC-12"));
     }
 
     #[test]
