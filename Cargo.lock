@@ -1054,6 +1054,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-find-reply-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-font-loader-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1170,6 +1178,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-jump-to-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-keep-current-channel-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1186,6 +1202,14 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-last-active-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

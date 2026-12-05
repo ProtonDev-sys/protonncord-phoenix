@@ -977,11 +977,24 @@ typedef struct pc_presence_api_v1 {
  * PC_NOT_FOUND when Discord knows no such message; PC_ERROR otherwise. */
 #define PC_MAX_CHAT_EDIT 16384u
 #define PC_MESSAGE_FLAG_SUPPRESS_EMBEDS 4u
+#define PC_MAX_CHAT_HISTORY 50u
 typedef struct pc_chat_api_v1 {
     uint32_t struct_size;
     uint32_t version;
     void *context;
     pc_status (PC_CALL *edit_message)(void *context, uint64_t channel, uint64_t message, pc_str edit);
+    /* Appended in 1.9: check struct_size. Moves the main view to message in
+     * channel, opening it first if needed (0: its newest messages; the
+     * channel's own ID: its first ones); needs discord: interface. */
+    pc_status (PC_CALL *jump)(void *context, uint64_t channel, uint64_t message);
+    /* Appended in 1.9. Writes up to PC_MAX_CHAT_HISTORY messages as Discord's
+     * JSON array, newest first; query is a JSON object with at most one of
+     * "before", "after", "around" and a "limit". Needs messages: read. */
+    pc_status (PC_CALL *history)(void *context, uint64_t channel, pc_str query, const pc_text_sink_v1 *sink);
+    /* Appended in 1.9. Discord's search in a channel: query has "author_id",
+     * "mentions", "sort_order" and "offset"; writes {"total_results",
+     * "messages"}. Needs messages: read. */
+    pc_status (PC_CALL *search)(void *context, uint64_t channel, pc_str query, const pc_text_sink_v1 *sink);
 } pc_chat_api_v1;
 
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
@@ -1268,7 +1281,7 @@ static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layou
 static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
-static_assert(sizeof(pc_chat_api_v1) == 24, "unexpected pc_chat_api_v1 layout");
+static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
@@ -1319,7 +1332,7 @@ _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layo
 _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
-_Static_assert(sizeof(pc_chat_api_v1) == 24, "unexpected pc_chat_api_v1 layout");
+_Static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 _Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif

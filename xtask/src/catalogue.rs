@@ -605,6 +605,29 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(suppress_and_unsuppress_embeds),
 }, Check {
+    folder: "jump-to",
+    lines: &[
+        "[protonncord.jump-to] active",
+        "[chat] moved the open channel to a message",
+        "jumped to the first message",
+        "jumped to the last message",
+    ],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(jump_to_first_and_last),
+}, Check {
+    folder: "last-active",
+    lines: &["[protonncord.last-active] active", "jumped to a last message", "[chat] moved the open channel to a message"],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(jump_to_a_last_message),
+}, Check {
+    folder: "find-reply",
+    lines: &["[protonncord.find-reply] active", "jumped to a reply", "[chat] moved the open channel to a message"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(jump_to_a_reply),
+}, Check {
     folder: "image-link",
     lines: &["[protonncord.image-link] active", "a plugin changed how a message is drawn"],
     environment: &[],
@@ -3052,9 +3075,8 @@ fn click_in_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), 
     click_item(window, captures, name, &shown, item)
 }
 
-/// Clicks `item` on the open menu, which reads `shown`, and saves a
-/// capture of what followed.
-fn click_item(window: HWND, captures: &Path, name: &str, shown: &[screen::Line], item: &str) -> Result {
+/// The line of an open menu, which reads `shown`, that is `item`.
+fn menu_entry<'a>(shown: &'a [screen::Line], item: &str) -> Option<&'a screen::Line> {
     // The item's icon is sometimes read as a letter or two before it, and a
     // submenu's arrow as a sign after it.
     let wanted = squeezed(item);
@@ -3066,7 +3088,13 @@ fn click_item(window: HWND, captures: &Path, name: &str, shown: &[screen::Line],
     // An exact reading first, so "Suppress Embeds" is not taken for
     // "Unsuppress Embeds".
     let exact = shown.iter().find(|shown| squeezed(&shown.text) == wanted);
-    let Some(entry) = exact.or_else(|| shown.iter().find(|shown| is_item(&shown.text))) else {
+    exact.or_else(|| shown.iter().find(|shown| is_item(&shown.text)))
+}
+
+/// Clicks `item` on the open menu, which reads `shown`, and saves a
+/// capture of what followed.
+fn click_item(window: HWND, captures: &Path, name: &str, shown: &[screen::Line], item: &str) -> Result {
+    let Some(entry) = menu_entry(shown, item) else {
         let read: Vec<&str> = shown.iter().map(|shown| shown.text.as_str()).collect();
         screen::press_escape(window);
         return Err(format!("the menu has no \"{item}\"; the window reads {read:?}"));
@@ -3229,6 +3257,144 @@ fn menu_reads(
             Ok(())
         }
     }
+}
+
+/// Sends a line, jumps to the DM's first message from its menu and checks
+/// the start of the conversation is shown, then jumps to the last message
+/// from the menu of the first message and checks the line is back. The
+/// start of the conversation is the account's own, so what is shown there
+/// is neither kept nor printed: those steps read the window and save
+/// nothing.
+fn jump_to_first_and_last(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "jump", "jump check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default().to_owned();
+    let (x, y) = lines
+        .iter()
+        .filter(|shown| shown.text.contains(&stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or("the sent line is not shown")?
+        .center();
+    pick_quietly(window, &[(x, y)], "Jump to First Message")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let start = loop {
+        thread::sleep(Duration::from_secs(1));
+        let shown = screen::read_text(&screen::capture(window)?)?;
+        if let Some(start) = shown.iter().find(|shown| squeezed(&shown.text).contains("beginningofyourdirectmessagehistory")) {
+            if shown.iter().any(|shown| shown.text.contains(&stamp)) {
+                return Err("the start of the conversation and the sent line are both shown".into());
+            }
+            let below: Vec<(i32, i32)> =
+                shown.iter().filter(|line| line.y > start.y + 60 && line.x > 420).map(|line| line.center()).collect();
+            break below;
+        }
+        if Instant::now() > deadline {
+            return Err("the start of the conversation is not shown after Jump to First Message".into());
+        }
+    };
+    println!("Jump to First Message showed the start of the conversation.");
+    pick_quietly(window, &start, "Jump to Last Message")?;
+    capture_until(window, captures, "jump-last-shown", |capture| {
+        screen::read_text(capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&stamp)))
+    })
+    .map_err(|_| "the sent line is not shown after Jump to Last Message; see jump-last-shown.bmp".to_owned())?;
+    println!("Jump to Last Message brought the sent line back.");
+    Ok(())
+}
+
+/// Right-clicks the first of `places` whose menu is a message's and clicks
+/// `item` on it, reading the window without saving or printing it.
+fn pick_quietly(window: HWND, places: &[(i32, i32)], item: &str) -> Result {
+    for &(x, y) in places.iter().take(6) {
+        screen::right_click(window, x, y);
+        thread::sleep(Duration::from_secs(2));
+        let shown = screen::read_text(&screen::capture(window)?)?;
+        if !shown.iter().any(|line| squeezed(&line.text).contains("copytext")) {
+            screen::press_escape(window);
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let Some(entry) = menu_entry(&shown, item) else {
+            screen::press_escape(window);
+            return Err(format!("a message's menu has no \"{item}\""));
+        };
+        let (x, y) = entry.center();
+        screen::click(window, x, y);
+        thread::sleep(Duration::from_secs(2));
+        return Ok(());
+    }
+    Err(format!("no message's menu opened to pick \"{item}\" from"))
+}
+
+/// Right-clicks a message's text near the middle of the chat that `lines`
+/// shows and clicks `item` on its menu.
+fn pick_from_a_shown_message(window: HWND, captures: &Path, name: &str, lines: &[screen::Line], item: &str) -> Result {
+    let composer = lines.iter().filter(|shown| squeezed(&shown.text).contains("message@")).map(|shown| shown.y).max().unwrap_or(900);
+    let mut candidates: Vec<&screen::Line> = lines
+        .iter()
+        .filter(|shown| shown.x > 420 && shown.y > 140 && shown.y < composer - 40 && shown.text.chars().filter(|c| c.is_alphabetic()).count() >= 6)
+        .collect();
+    candidates.sort_by_key(|shown| (shown.y - (140 + composer) / 2).abs());
+    let mut picked = Err(format!("no message is shown to open a menu on; see {name}-menu.bmp"));
+    for shown in candidates.into_iter().take(4) {
+        picked = click_in_menu(window, captures, name, shown.center(), Some("Copy Text"), item);
+        if picked.is_ok() {
+            break;
+        }
+    }
+    picked
+}
+
+/// Sends a line, scrolls up, picks Author's Last Message on a message shown
+/// there and checks the chat moved back to the line: every message in the
+/// test DM is the account's.
+fn jump_to_a_last_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, _) = send_a_line(phoenix, captures, "last-active", "last active check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default().to_owned();
+    // Discord's search finds a message some seconds after it is sent.
+    thread::sleep(Duration::from_secs(15));
+    for _ in 0..3 {
+        screen::scroll(window, 700, 600, 10);
+        thread::sleep(Duration::from_millis(400));
+    }
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("last-active-scrolled.bmp"));
+    let scrolled = screen::read_text(&capture)?;
+    if scrolled.iter().any(|shown| shown.text.contains(&stamp)) {
+        return Err("the sent line is still shown after scrolling up; see last-active-scrolled.bmp".into());
+    }
+    pick_from_a_shown_message(window, captures, "last-active", &scrolled, "Author's Last Message")?;
+    capture_until(window, captures, "last-active-moved", |capture| {
+        screen::read_text(capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&stamp)))
+    })
+    .map_err(|_| "the sent line is not shown after Author's Last Message; see last-active-moved.bmp".to_owned())?;
+    println!("Author's Last Message moved the chat back to the line just sent.");
+    Ok(())
+}
+
+/// Sends a line and a reply to it, then picks Jump to Reply on the line and
+/// checks the reply is shown.
+fn jump_to_a_reply(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "find-reply", "find reply check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    pick_from_the_menu(window, captures, "find-reply-reply", &line, &lines, "Reply")?;
+    let (reply, replied) = send_another(window, captures, "find-reply-answer", "find reply answer")?;
+    let reply_stamp = reply.rsplit(' ').next().unwrap_or_default().to_owned();
+    // The highest line reading the stamp: the reply quotes it below.
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let original = replied
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .min_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    pick_from_the_menu_at(window, captures, "find-reply", original.center(), "Jump to Reply")?;
+    capture_until(window, captures, "find-reply-shown", |capture| {
+        screen::read_text(capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&reply_stamp)))
+    })
+    .map_err(|_| "the reply is not shown after Jump to Reply; see find-reply-shown.bmp".to_owned())?;
+    Ok(())
 }
 
 /// Checks a line without a link offers neither item. Then sends a line

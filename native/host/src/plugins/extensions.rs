@@ -961,6 +961,62 @@ pub(super) unsafe extern "C" fn chat_edit_message(context: *mut c_void, channel:
     })
 }
 
+pub(super) unsafe extern "C" fn chat_jump(context: *mut c_void, channel: u64, message: u64) -> Status {
+    catch_host_status(|| {
+        if let Err(status) = permitted(context, "chat", &["discord:interface"]) {
+            return status;
+        }
+        crate::chat::jump(channel, message)
+    })
+}
+
+/// A chat read: the messages `read` gives for the query, to the sink.
+unsafe fn chat_read(
+    context: *mut c_void,
+    query: PcStr,
+    sink: *const TextSinkV1,
+    read: impl FnOnce(&str) -> Result<String, Status>,
+) -> Status {
+    catch_host_status(|| {
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let (_context, _guard) = match permitted(context, "chat", &["messages:read"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(query) = pc_str(query, "chat query") else { return INVALID_ARGUMENT };
+        match read(query) {
+            Ok(found) => {
+                // SAFETY: the plugin keeps the sink alive for the call.
+                unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+                OK
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn chat_history(
+    context: *mut c_void,
+    channel: u64,
+    query: PcStr,
+    sink: *const TextSinkV1,
+) -> Status {
+    // SAFETY: as the plugin called it.
+    unsafe { chat_read(context, query, sink, |query| crate::chat::history(channel, query)) }
+}
+
+pub(super) unsafe extern "C" fn chat_search(
+    context: *mut c_void,
+    channel: u64,
+    query: PcStr,
+    sink: *const TextSinkV1,
+) -> Status {
+    // SAFETY: as the plugin called it.
+    unsafe { chat_read(context, query, sink, |query| crate::chat::search(channel, query)) }
+}
+
 pub(super) unsafe extern "C" fn expressions_set_rules(context: *mut c_void, rules: PcStr) -> Status {
     catch_host_status(|| {
         let (context, _guard) = match permitted(context, "expressions", &["discord:interface"]) {

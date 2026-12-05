@@ -121,7 +121,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ReplyTimestamp | Shows a timestamp on replied-message previews | planned: left to the work on timestamps |
 | ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned: needs the reply line redrawn from a fetched message; no interface draws reply lines |
 | ValidUser | Active Developer | planned: needs unknown mentions filled from a fetched profile; no interface draws mentions |
-| FindReply | Will also search for messages that @ the author directly | planned: needs chat moved to a message; no interface does that yet |
+| FindReply | Jump to the first reply to a message from its menu | done |
 | RevealAllSpoilers | Reveal Spoilers on a message's menu reveals its text spoilers, and Reveal Spoilers in Chat every one in the conversation | done |
 | ContentWarning | Draws messages holding your trigger words as a spoiler, with the words named under them | done |
 | HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds until Show Media. Upstream HideMedia | done |
@@ -146,8 +146,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageClickActions | Double-click to edit or reply | planned: needs double-clicks on messages; no interface reports clicks in chat |
 | ShowAllMessageButtons | Remove requirement to hold shift for deleting a message | planned: needs Phoenix's message hover bar found |
 | QuickMention | Adds a quick mention button to the message actions bar | planned: needs a button on the message hover bar; no interface adds one |
-| JumpTo | Adds context menu options to jump to the start or bottom of a channel/DM | planned: needs chat moved to a message; no interface does that yet |
-| LastActive | A plugin to jump to last active message from yourself or another user in a channel/server | planned: needs chat moved to a message; no interface does that yet |
+| JumpTo | Jump to the start or the end of a conversation from its menu | done |
+| LastActive | Jump to someone's newest message in a conversation | done |
 | AutoJumpToMessage | Only automatically jump to messages when Discord's window is unfocused | planned: needs Phoenix's jump to new messages found |
 | NoUnblockToJump | Allows you to jump to messages of blocked or ignored users and likely spammers without unblocking them | planned: a check needs a message from a blocked user, and tests may not block anyone |
 | ILoveSpam | Show messages from likely spammers | planned: a check needs a message Discord flagged as spam |

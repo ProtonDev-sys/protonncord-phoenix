@@ -1291,6 +1291,28 @@ impl Inner {
                     (table.edit_message)(table.context, channel, message, PcStr::from_borrowed(edit))
                 }));
             }
+            host::CHAT_JUMP => {
+                let (channel, message) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::CHAT, |table: &ChatApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(ChatApiV1, history) {
+                        return UNSUPPORTED;
+                    }
+                    (table.jump)(table.context, channel, message)
+                }));
+            }
+            host::CHAT_HISTORY | host::CHAT_SEARCH => {
+                let (channel, query) = (call.u64()?, call.str()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::CHAT, |table: &ChatApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<ChatApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    let call = if method == host::CHAT_HISTORY { table.history } else { table.search };
+                    call(table.context, channel, PcStr::from_borrowed(query), &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
             host::BLOCKED_MESSAGES_CONFIGURE => {
                 let flags = call.u32()?;
                 let count = call.count(8)?;
