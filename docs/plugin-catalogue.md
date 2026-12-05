@@ -88,11 +88,11 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | ExpressionCloner | Copy emojis and stickers to your own server | planned: needs an emoji and sticker menu, and adding emojis to a server as the user |
 | GuildPickerDumper | Download a server's emojis | planned |
 | MoreStickers | Sticker packs from LINE and elsewhere | planned |
-| StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned: what picking a sticker does is not found yet |
+| StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned: a sticker leaves as a message with `sticker_ids`, and the host can neither stop that send nor put text in the message box yet |
 | SekaiStickers | Make Project Sekai stickers with your own text | planned |
 | GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned |
-| StickerBlocker | Hide chosen stickers | planned |
-| GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned: what picking a GIF does is not found yet |
+| StickerBlocker | Hide chosen stickers | planned: what `protoncord.render` is given about a message does not list its stickers, and the sticker picker's grid is not found yet |
+| GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned: what picking a GIF does is not traced, and the host cannot put text in the message box yet |
 | BetterGifPicker | Open the GIF picker on your favourites | planned |
 | BetterGifAltText | GIF alt text from its tags or file name | planned |
 | TenorGifSearch | Restore Tenor GIF search | planned |
@@ -101,8 +101,8 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | SaveFavoriteGIFs | Save all your favourite GIFs to a folder | planned |
 | GifMaker | Turn an image or video into a GIF | planned |
 | FavouriteAnything | Favourite any image, video or file | planned |
-| MoreQuickReactions | More emojis in the quick reaction bar | planned: the hover bar is given three quick reactions; where Phoenix chooses them is not found yet |
-| BetterPlusReacts | `+:emoji:` reacts | planned: `protoncord.expressions` reacts now; a send hook cannot stop the `+:emoji:` text being sent yet |
+| MoreQuickReactions | More emojis in the quick reaction bar | planned: the hover bar draws every quick reaction it is given; the list of three is made elsewhere and shared between rows, and where is not found yet |
+| BetterPlusReacts | `+:emoji:` reacts | planned: Phoenix itself turns `+:emoji:` into a reaction to the last message; more pluses for older messages need Phoenix's message box submit, which is not found yet |
 | SuperReactionTweaks | Super reactions by default, and no limit on how many play | planned |
 | Husk | Husk in each message's menu reacts with the husk emoji, or the emoji set on its page | done |
 
