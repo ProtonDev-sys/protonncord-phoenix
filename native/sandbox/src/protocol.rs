@@ -187,6 +187,8 @@ pub mod host {
     pub const AUDIO_SET_SOUND: u16 = 710;
     pub const AUDIO_CHOOSE_FILE: u16 = 711;
 
+    pub const ACCOUNT_SESSIONS: u16 = 770;
+
     pub const SOUND_PLAY: u16 = 830;
     pub const SOUND_STOP: u16 = 831;
     pub const SOUND_ADD_KEY_SOUND: u16 = 832;
@@ -232,9 +234,10 @@ pub const INTERFACES: [&str; 38] = [
     // 32 is another interface's place in ABI 1.9.
     "protoncord.reserved-32",
     protoncord_phoenix_api::AUDIO_INTERFACE_NAME,
-    // 34 to 36 are other interfaces' places in ABI 1.9.
+    // 34 is another interface's place in ABI 1.9.
     "protoncord.reserved-34",
-    "protoncord.reserved-35",
+    protoncord_phoenix_api::ACCOUNT_INTERFACE_NAME,
+    // 36 is another interface's place in ABI 1.9.
     "protoncord.reserved-36",
     protoncord_phoenix_api::SOUND_INTERFACE_NAME,
 ];
@@ -270,4 +273,5 @@ pub const NAVIGATION: usize = 28;
 pub const PRESENCE: usize = 30;
 pub const CHANNELS: usize = 31;
 pub const AUDIO: usize = 33;
+pub const ACCOUNT: usize = 35;
 pub const SOUND: usize = 37;

@@ -1115,7 +1115,30 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(open_the_experiments),
+}, Check {
+    // PREPARE leaves it knowing one made-up session, so the devices signed
+    // in now are new to it and each is notified; under a test the host only
+    // logs a notification. Discord is only asked for the list.
+    folder: "better-sessions",
+    lines: &[
+        "[protonncord.better-sessions] active",
+        "[protonncord.better-sessions] knows 1 device;",
+        "[protonncord.better-sessions] notified of",
+        "BetterSessions showed a notification",
+    ],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(show_the_sessions_page),
 }];
+
+/// Opens BetterSessions' page once it has notified; the page says when it
+/// checks, and nothing about the devices.
+fn show_the_sessions_page(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("[protonncord.better-sessions] notified of", 1, Duration::from_secs(120))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Checks", "sessions-page")?;
+    Ok(())
+}
 
 /// Experiments: User Settings lists the three staff pages, and the
 /// Experiments page opens and lists Phoenix's experiments, which are named
@@ -1671,6 +1694,12 @@ const SEEDS: &[(&str, &str, Values)] = &[
 /// under `home`, in the host's storage format.
 fn seed_options(folder: &str, home: &Path) -> Result {
     let Some((_, id, values)) = SEEDS.iter().find(|(name, ..)| *name == folder) else { return Ok(()) };
+    seed_store(home, id, "options", values)
+}
+
+/// Saves `values` in the `namespace` of the storage of the plugin `id`
+/// under `home`, in the host's storage format.
+fn seed_store(home: &Path, id: &str, namespace: &str, values: Values) -> Result {
     let mut values: Vec<_> = values.to_vec();
     values.sort_unstable();
     let mut bytes = Vec::new();
@@ -1688,7 +1717,7 @@ fn seed_options(folder: &str, home: &Path) -> Result {
     bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
     let folder = home.join("data").join(id).join("storage");
     std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
-    let file = folder.join("ns-options.kv");
+    let file = folder.join(format!("ns-{namespace}.kv"));
     std::fs::write(&file, bytes).map_err(|error| format!("{}: {error}", file.display()))
 }
 
@@ -2931,6 +2960,9 @@ const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
         std::fs::write(folder.join("sounds").join("message1.wav"), silent_wav(300)).map_err(|error| error.to_string())?;
         std::fs::write(folder.join("sounds.json"), r#"{"message1":"check-tone.wav"}"#).map_err(|error| error.to_string())
     }),
+    // As if the plugin had checked before and seen one other session only,
+    // so every session signed in now is new to it.
+    ("better-sessions", |home| seed_store(home, "protonncord.better-sessions", "sessions", &[("probe-session", &[1])])),
 ];
 
 /// A WAV file of `millis` of silence: 16-bit mono at 22050 Hz.

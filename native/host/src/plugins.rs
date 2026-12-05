@@ -17,6 +17,7 @@
 //! and marks the plugin `faulted`, while reconciliation continues for all
 //! other plugins.
 
+mod account;
 mod actions;
 mod audio;
 mod check;
@@ -72,6 +73,7 @@ use protoncord_phoenix_api::{
     CHANNELS_INTERFACE_VERSION, ChannelsApiV1,
     ACTIONS_INTERFACE_VERSION, ActionsApiV1,
     AUDIO_INTERFACE_VERSION, AudioApiV1,
+    ACCOUNT_INTERFACE_VERSION, AccountApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -391,6 +393,7 @@ struct PluginContext {
     chat: ChatApiV1,
     actions: ActionsApiV1,
     audio: AudioApiV1,
+    account: AccountApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -727,6 +730,12 @@ impl PluginContext {
                 set_sound: audio::set_sound,
                 choose_file: audio::choose_file,
             },
+            account: AccountApiV1 {
+                struct_size: size_of::<AccountApiV1>() as u32,
+                version: ACCOUNT_INTERFACE_VERSION,
+                context: null_mut(),
+                sessions: account::sessions,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -773,6 +782,7 @@ impl PluginContext {
             (&raw mut (*raw).chat.context).write(pointer);
             (&raw mut (*raw).actions.context).write(pointer);
             (&raw mut (*raw).audio.context).write(pointer);
+            (&raw mut (*raw).account.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3221,6 +3231,7 @@ unsafe extern "C" fn host_get_interface(
                         crate::channels::learn();
                         (&raw const context.channels).cast()
                     }
+                    LiveInterface::Account => (&raw const context.account).cast(),
                     LiveInterface::Actions => {
                         // Members are kept from the first plugin that may ask.
                         crate::member_lists::watch();

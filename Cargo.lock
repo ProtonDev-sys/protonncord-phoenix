@@ -899,6 +899,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-better-sessions-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-block-keywords-plugin"
 version = "0.3.0"
 dependencies = [

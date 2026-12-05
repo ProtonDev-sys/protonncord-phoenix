@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.better-sessions",
+  "name": "BetterSessions",
+  "version": "0.1.0",
+  "library": "protonncord_better_sessions_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["account", "events", "settings", "storage", "tasks"],
+  "permissions": { "account": ["sessions"], "discord": ["notifications"] },
+  "description": "Notifies you when a new device signs in to your account.",
+  "tags": ["Notifications", "Privacy"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "BetterSessions",
+    "description": "Notifies you when a new device signs in to your account.",
+    "items": [
+      {"kind": "text", "title": "Checks", "subtitle": "Every ten minutes while Discord is open. The first check learns the devices signed in now"}
+    ]
+  }
+}

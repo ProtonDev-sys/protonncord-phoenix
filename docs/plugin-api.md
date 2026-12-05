@@ -64,6 +64,7 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `account: friends` | Friends | Make, list and revoke the account's friend invites. |
 | `account: activity` | Activity | Learn what the account is listening to on Spotify. |
 | `account: expressions` | Favourites | See the account's favourite GIFs, emojis and stickers, and a server's own emojis and stickers. |
+| `account: sessions` | Sessions | See the devices signed in to the account: their system, app and rough place. Nothing can sign one out. |
 | `api: quests` | Discord API | Make requests as the user to the quest routes. |
 | `discord: interface` | Interface | Add to Discord's interface or take parts of it away. |
 | `discord: notifications` | Notifications | Show notifications and play sounds. |
@@ -141,7 +142,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio` and `sound`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio`, `account` and `sound`.
 
 ## Host APIs
 
@@ -431,6 +432,18 @@ Things a plugin does, or looks up, as the signed-in account through Discord's AP
 All return `PC_INVALID_STATE` before Phoenix has signed in and `PC_ERROR` when Discord or Spotify refused; the host logs why, without what the request carried.
 
 In Rust: `host.actions()?` with `post(channel, text, reply_to, flags)`, `pin(channel, message, action)`, `members(channel)`, `friend_invites(action, code)` and `now_playing()`.
+
+### `protoncord.account` v1 (`account`, since 1.9)
+
+What a plugin may read about the signed-in account itself, through the session the host borrows from Phoenix; the plugin never sees the token. Nothing in it changes the account or signs a device out. The call waits for Discord's answer, so make it from a task or a timer.
+
+| Function | Needs | Does |
+|---|---|---|
+| `sessions(sink)` | `account: sessions` | The devices signed in to the account, as Discord gives them (`GET /auth/sessions`): `{"user_sessions": [{"id_hash", "approx_last_used_time", "client_info": {"os", "platform", "location"}}]}`. `id_hash` stays the same for a device while it is signed in. |
+
+`PC_INVALID_STATE` before Phoenix has signed in, `PC_ERROR` when Discord refused; the host logs why, without what came back. It is interface 35.
+
+In Rust: `host.account()?.sessions()`.
 
 ### `protoncord.render` v1 (`render`, since 1.9)
 

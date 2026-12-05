@@ -40,6 +40,7 @@ use protoncord_phoenix_api::{
     ACTIONS_INTERFACE_NAME, ACTIONS_INTERFACE_VERSION,
     AUDIO_INTERFACE_NAME, AUDIO_INTERFACE_VERSION,
     CHANNELS_INTERFACE_NAME, CHANNELS_INTERFACE_VERSION,
+    ACCOUNT_INTERFACE_NAME, ACCOUNT_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -77,6 +78,7 @@ pub(crate) enum LiveInterface {
     Actions,
     Audio,
     Channels,
+    Account,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -298,6 +300,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         capability: "capture",
         live: None,
     },
+    InterfaceSpec {
+        name: ACCOUNT_INTERFACE_NAME,
+        capability: "account",
+        live: Some((LiveInterface::Account, ACCOUNT_INTERFACE_VERSION)),
+    },
 ];
 
 /// Result of resolving an interface name against [`INTERFACES`].
@@ -370,7 +377,11 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         | LiveInterface::Expressions
         | LiveInterface::Chat => Ok(()),
         // Actions use the session the send guard recognises.
-        LiveInterface::Messaging | LiveInterface::Requests | LiveInterface::Send | LiveInterface::Actions => {
+        LiveInterface::Messaging
+        | LiveInterface::Requests
+        | LiveInterface::Send
+        | LiveInterface::Actions
+        | LiveInterface::Account => {
             startup::site_status(SiteKind::SendGuard)
         }
         LiveInterface::Theme => crate::startup::palette_status().map_err(str::to_owned),

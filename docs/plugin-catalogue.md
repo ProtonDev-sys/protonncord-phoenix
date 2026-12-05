@@ -203,7 +203,7 @@ Needs: `events`, which has notifications
 | MessageNotifier | Comma separated list of user ids to get message toasts for | done |
 | PingNotifications | Notify when friends send messages in servers | done |
 | RelationshipNotifier | Notifies you when a friend, group chat, or server removes you | done |
-| BetterSessions | New sign-in alerts | planned: needs the account's sign-in sessions, which plugins cannot read; `protoncord.events` does not carry them |
+| BetterSessions | New sign-in alerts | done: a notification for each device that signs in, read every ten minutes; renaming devices is not ported |
 | BypassStatus | Pings through Do Not Disturb | planned: needs Phoenix to notify during Do Not Disturb; the hook Phoenix asks can stop a notification, but it says no for muted and focused conversations too, so saying yes there is not sound |
 | OnePingPerDM | Select the type of DM for the plugin to affect | done |
 | SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | done |

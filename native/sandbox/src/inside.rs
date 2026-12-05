@@ -1221,6 +1221,14 @@ unsafe extern "C" fn audio_choose_file(_: *mut c_void, name: *const TextSinkV1, 
     status
 }
 
+unsafe extern "C" fn account_sessions(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the sink was checked.
+    unsafe { written(ask(host::ACCOUNT_SESSIONS, |_| {}), sink) }
+}
+
 unsafe extern "C" fn commands_set(
     _: *mut c_void,
     commands: *const CommandV1,
@@ -2005,6 +2013,7 @@ struct Tables {
     chat: ChatApiV1,
     actions: ActionsApiV1,
     audio: AudioApiV1,
+    account: AccountApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -2045,6 +2054,7 @@ impl Tables {
             protocol::CHAT => (&raw const self.chat).cast(),
             protocol::ACTIONS => (&raw const self.actions).cast(),
             protocol::AUDIO => (&raw const self.audio).cast(),
+            protocol::ACCOUNT => (&raw const self.account).cast(),
             _ => null(),
         }
     }
@@ -2340,6 +2350,12 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_sound: audio_set_sound,
         choose_file: audio_choose_file,
+    },
+    account: AccountApiV1 {
+        struct_size: size_of::<AccountApiV1>() as u32,
+        version: ACCOUNT_INTERFACE_VERSION,
+        context: null_mut(),
+        sessions: account_sessions,
     },
 };
 
