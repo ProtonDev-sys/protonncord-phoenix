@@ -20,7 +20,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned |
 | NoF1 | F1 no longer opens the help centre | done |
 | NoPendingCount | Hide incoming friend requests count | planned |
-| NoSystemBadge | No unread badge on the taskbar or tray | planned |
+| NoSystemBadge | No unread badge on the taskbar button | done |
 | UnreadBadgeCount | Unread counts on muted channels | planned |
 | StopAutoUnread | Stops Discord from automatically bumping a channels notification setting to "All Messages" | planned |
 | ColorSighted | Remove the colorblind status icons | planned |

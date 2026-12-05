@@ -860,6 +860,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-no-system-badge-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-no-track-plugin"
 version = "0.3.0"
 dependencies = [

@@ -70,6 +70,10 @@ The window title says a name of your own where it says Discord, as in `#general 
 
 Links open without Discord asking whether you want to leave it. Your list of trusted sites is not changed, so switching the plugin off brings the question back.
 
+## NoSystemBadge
+
+Discord's taskbar button shows no unread badge. Switched off, the badge comes back the next time your unread count changes.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
