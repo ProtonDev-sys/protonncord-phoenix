@@ -81,6 +81,8 @@ struct State {
     colors_size: usize,
     arc_inner_size: usize,
     token_offsets: BTreeMap<String, usize>,
+    /// Phoenix's own themes' colours, by theme ID (`dark`, `light`, ...).
+    builtins: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 // SAFETY: immutable after startup install; holds only Phoenix function pointers and static layout metadata.
@@ -203,6 +205,7 @@ pub(crate) struct Plan {
     colors_size: usize,
     arc_inner_size: usize,
     token_offsets: BTreeMap<String, usize>,
+    builtins: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 /// Validates cached sites and resolves every function pointer and token offset
@@ -221,7 +224,7 @@ pub(crate) fn plan(
     if code::loads_text(image, init_fn, BUILTIN_THEME_PARSES).is_none() {
         return Err("built-in theme initializer changed".into());
     }
-    let token_offsets = parse_embedded_tokens(image, init_fn)?;
+    let (token_offsets, builtins) = parse_embedded_tokens(image, init_fn)?;
     let colors_size = (token_offsets.len() + 1)
         .checked_mul(4)
         .ok_or("token table size overflow")?;
@@ -269,10 +272,15 @@ pub(crate) fn plan(
         colors_size,
         arc_inner_size,
         token_offsets,
+        builtins,
     })
 }
 
-fn parse_embedded_tokens(image: &Image, init_fn: usize) -> Result<BTreeMap<String, usize>, String> {
+/// Each token's byte offset in `Colors`, and the colours of each of
+/// Phoenix's own themes, from the themes JSON built into Phoenix.
+type Embedded = (BTreeMap<String, usize>, BTreeMap<String, BTreeMap<String, u32>>);
+
+fn parse_embedded_tokens(image: &Image, init_fn: usize) -> Result<Embedded, String> {
     let body = code::function(image, init_fn).ok_or("built-in theme initializer is unmapped")?;
     let (json_ptr, json_len) = code::calls(&body)
         .into_iter()
@@ -291,10 +299,16 @@ fn parse_embedded_tokens(image: &Image, init_fn: usize) -> Result<BTreeMap<Strin
         .ok_or("embedded themes JSON is unmapped")?;
     let root: serde_json::Value =
         serde_json::from_slice(raw).map_err(|e| format!("cannot parse embedded themes JSON: {e}"))?;
-    let colors = root
+    embedded_tokens(&root)
+}
+
+fn embedded_tokens(root: &serde_json::Value) -> Result<Embedded, String> {
+    let themes = root
         .get("themes")
         .and_then(serde_json::Value::as_array)
-        .and_then(|themes| themes.first())
+        .ok_or("embedded themes JSON has no themes")?;
+    let colors = themes
+        .first()
         .and_then(|theme| theme.get("colors"))
         .and_then(serde_json::Value::as_object)
         .ok_or("embedded themes JSON has no themes[0].colors")?;
@@ -308,7 +322,21 @@ fn parse_embedded_tokens(image: &Image, init_fn: usize) -> Result<BTreeMap<Strin
         .enumerate()
         .map(|(index, name)| (name.to_owned(), index * 4))
         .collect();
-    Ok(map)
+    // Each built-in theme with every token, or it is not offered as a base.
+    let builtins = themes
+        .iter()
+        .filter_map(|theme| {
+            let id = theme.get("id")?.as_str()?;
+            let colors: BTreeMap<String, u32> = theme
+                .get("colors")?
+                .as_object()?
+                .iter()
+                .filter_map(|(token, value)| Some((token.clone(), crate::theme::parse_color(value.as_str()?)?)))
+                .collect();
+            (colors.len() == map.len()).then(|| (id.to_owned(), colors))
+        })
+        .collect();
+    Ok((map, builtins))
 }
 
 fn verify_arc_inner_size(
@@ -385,6 +413,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<usize, String>
             colors_size: plan.colors_size,
             arc_inner_size: plan.arc_inner_size,
             token_offsets: plan.token_offsets,
+            builtins: plan.builtins,
         }
     };
     STATE
@@ -432,6 +461,49 @@ pub(crate) fn set_active_colors(tokens: &BTreeMap<String, u32>) -> usize {
     matched
 }
 
+/// The colours of Phoenix's own theme `id` (`dark`, `darker`, `midnight` or
+/// `light`), once the palette hook is installed.
+pub(crate) fn builtin(id: &str) -> Option<&'static BTreeMap<String, u32>> {
+    STATE.get()?.builtins.get(id)
+}
+
+/// The tokens of `tokens` this Phoenix build does not have; none before the
+/// palette hook is installed.
+pub(crate) fn unknown_tokens<'a>(tokens: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
+    let Some(state) = STATE.get() else { return Vec::new() };
+    tokens
+        .into_iter()
+        .filter(|token| !state.token_offsets.contains_key(token.as_str()))
+        .map(String::as_str)
+        .collect()
+}
+
+/// How saturated a theme has Phoenix's colours, 0 to 1, as `f32` bits, on
+/// top of the account's own Saturation setting.
+static SATURATION: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// Sets the theme's saturation; returns whether it changed.
+pub(crate) fn set_saturation(saturation: f32) -> bool {
+    let saturation = if saturation.is_finite() { saturation.clamp(0.0, 1.0) } else { 1.0 };
+    let bits = saturation.to_bits();
+    SATURATION.swap(bits, Ordering::AcqRel) != bits
+}
+
+fn saturation() -> f32 {
+    f32::from_bits(SATURATION.load(Ordering::Acquire))
+}
+
+/// `rgba` (`0xRRGGBBAA`) with its saturation scaled by `level`, keeping its
+/// lightness and alpha.
+fn desaturate(rgba: u32, level: f32) -> u32 {
+    let [red, green, blue, alpha] = rgba.to_be_bytes();
+    let [hue, saturation, lightness] =
+        crate::backdrop::rgb_to_hsl([red, green, blue].map(|channel| f32::from(channel) / 255.0));
+    let [red, green, blue] = crate::backdrop::hsl_to_rgb([hue, saturation * level, lightness])
+        .map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+    u32::from_be_bytes([red, green, blue, alpha])
+}
+
 /// How opaque Phoenix's main surfaces stay, 0 to 1, as `f32` bits; 1 leaves
 /// them alone. A theme with a background image lowers it so the image shows.
 static SURFACE_OPACITY: AtomicU32 = AtomicU32::new(0x3f80_0000);
@@ -454,6 +526,11 @@ const SURFACES: [&str; 14] = [
     "embed-background",
     "card-background",
 ];
+
+/// Whether `token` colours one of the surfaces a background shows through.
+pub(crate) fn is_surface(token: &str) -> bool {
+    SURFACES.iter().any(|prefix| token.starts_with(prefix))
+}
 
 /// Sets the surface opacity; returns whether it changed.
 pub(crate) fn set_surface_opacity(opacity: f32) -> bool {
@@ -526,7 +603,7 @@ fn surface_offsets(state: &State) -> &'static [usize] {
         state
             .token_offsets
             .iter()
-            .filter(|(name, _)| SURFACES.iter().any(|prefix| name.starts_with(prefix)))
+            .filter(|(name, _)| is_surface(name))
             .map(|(_, &offset)| offset)
             .collect()
     })
@@ -684,6 +761,8 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
     let overrides = current_overrides();
     let opacity = surface_opacity();
     let see_through = opacity < 1.0;
+    let saturation = saturation();
+    let desaturated = saturation < 1.0;
 
     // Check whether either the input `ManaTheme` or the output slot holds an
     // `Arc<Colors>` we previously wrapped (even if Phoenix's LRU cache derived
@@ -702,7 +781,7 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
             };
             // SAFETY: `src` points to a valid `Colors` of `state.colors_size` bytes.
             let base = unsafe { std::slice::from_raw_parts(src, state.colors_size) }.to_vec();
-            if overrides.is_none() && !see_through {
+            if overrides.is_none() && !see_through && !desaturated {
                 // Already a pristine native palette and no custom theme is active.
                 remember_base(&base);
                 return;
@@ -739,7 +818,16 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
                 }
             }
         }
-        let digest = (overrides.is_some() || see_through).then(|| {
+        if desaturated {
+            // Every token, as the account's own Saturation setting does.
+            for offset in state.token_offsets.values() {
+                if offset + 4 <= state.colors_size {
+                    let colour = dst.add(*offset).cast::<u32>();
+                    colour.write_unaligned(desaturate(colour.read_unaligned(), saturation));
+                }
+            }
+        }
+        let digest = (overrides.is_some() || see_through || desaturated).then(|| {
             let written = std::slice::from_raw_parts(dst, state.colors_size);
             Sha256::digest(written).into()
         });
@@ -836,4 +924,39 @@ unsafe extern "C" fn set_global_detour(cx: *mut c_void, theme: *mut c_void) {
     }
     // SAFETY: forwards exact ABI arguments to Phoenix's `App::set_global::<ManaTheme>`.
     unsafe { (state.set_global_orig)(cx, theme) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_tokens_and_each_built_in_themes_colours() {
+        let colours = |base: u8| {
+            (0..120)
+                .map(|index| (format!("token-{index:03}"), serde_json::json!(format!("#{base:02x}{index:02x}00ff"))))
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let mut short = colours(3);
+        short.remove("token-007");
+        let root = serde_json::json!({ "themes": [
+            { "id": "dark", "colors": colours(1) },
+            { "id": "light", "colors": colours(2) },
+            // A theme without every token is not offered as a base.
+            { "id": "partial", "colors": short },
+        ] });
+        let (offsets, builtins) = embedded_tokens(&root).unwrap();
+        assert_eq!(offsets.len(), 120);
+        assert_eq!(offsets["token-002"], 8);
+        assert_eq!(builtins.keys().collect::<Vec<_>>(), ["dark", "light"]);
+        assert_eq!(builtins["light"]["token-010"], 0x020a_00ff);
+    }
+
+    #[test]
+    fn desaturating_keeps_lightness_and_alpha() {
+        assert_eq!(desaturate(0xff00_0080, 0.0), 0x8080_8080);
+        assert_eq!(desaturate(0x5865_f2ff, 1.0), 0x5865_f2ff);
+        let [red, green, blue, _] = desaturate(0x5865_f2ff, 0.0).to_be_bytes();
+        assert!(red == green && green == blue);
+    }
 }

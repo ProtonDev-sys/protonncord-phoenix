@@ -322,6 +322,56 @@ fn stamp(spec: &Spec) -> (u64, Option<SystemTime>) {
         .unwrap_or((0, None))
 }
 
+/// How a theme has the panels of a gradient client theme painted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Recolour {
+    /// One colour (hue, saturation, lightness) for them.
+    pub(crate) panels: Option<[f32; 3]>,
+    /// Whether the theme colours the surfaces under them, which show
+    /// where `panels` gives no colour.
+    pub(crate) surfaces: bool,
+    /// How saturated they are, 0 to 1.
+    pub(crate) saturation: f32,
+}
+
+static RECOLOUR: RwLock<Option<Recolour>> = RwLock::new(None);
+/// Whether `RECOLOUR` holds anything, for the per-frame hooks.
+static RECOLOURING: AtomicBool = AtomicBool::new(false);
+
+/// Has the panels of a gradient client theme painted in a theme's colours,
+/// or as Phoenix paints them. Takes effect with each window's next frame,
+/// and asks for one.
+pub(crate) fn set_recolour(recolour: Option<Recolour>) {
+    {
+        let mut current = RECOLOUR.write().unwrap_or_else(PoisonError::into_inner);
+        if *current == recolour {
+            return;
+        }
+        *current = recolour;
+        RECOLOURING.store(recolour.is_some(), Ordering::Release);
+    }
+    redraw_windows();
+}
+
+/// Whether the per-frame hooks have something to do: a background shows,
+/// or the panels are recoloured.
+fn drawing() -> bool {
+    SHOWING.load(Ordering::Acquire) || RECOLOURING.load(Ordering::Acquire)
+}
+
+/// Images that could not be shown, as they were then, with why.
+type Failure = (PathBuf, (u64, Option<SystemTime>), String);
+static FAILED: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
+
+/// Why the image at `path` could not be shown, while it is the file that
+/// failed: a file changed since is tried again.
+pub(crate) fn failure(path: &std::path::Path) -> Option<String> {
+    let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, stamp, error) = failed.iter().find(|(known, ..)| known == path)?;
+    let now = std::fs::metadata(path).map(|meta| (meta.len(), meta.modified().ok())).unwrap_or((0, None));
+    (*stamp == now).then(|| error.clone())
+}
+
 /// Shows `spec` behind Phoenix, or nothing. Returns at once; decoding runs
 /// on a worker thread and the background changes when it is ready.
 pub(crate) fn set(spec: Option<Spec>) {
@@ -355,9 +405,32 @@ pub(crate) fn set(spec: Option<Spec>) {
                         "WARN",
                         &format!("could not load {}: {error}", spec.path.display()),
                     );
+                    {
+                        let mut current = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *current != wanted {
+                            return;
+                        }
+                        // Nothing of an earlier theme's image stays.
+                        *current = None;
+                    }
+                    let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+                    failed.retain(|(path, ..)| *path != spec.path);
+                    failed.push((spec.path.clone(), stamp, error));
+                    drop(failed);
+                    if ACTIVE.write().unwrap_or_else(PoisonError::into_inner).take().is_some() {
+                        SHOWING.store(false, Ordering::Release);
+                        wake();
+                        redraw_windows();
+                    }
+                    // The theme is shown without it, and says why.
+                    crate::settings::background_failed();
                     return;
                 }
             };
+            FAILED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(path, ..)| *path != spec.path);
             // A newer choice superseded this one while it decoded.
             if *WANTED.lock().unwrap_or_else(PoisonError::into_inner) != wanted {
                 return;
@@ -783,7 +856,7 @@ fn settle(context: *mut c_void) -> bool {
 /// The size of the window back buffer GPUI is drawing to on `context`, when
 /// a background shows behind it.
 fn target_of(context: *mut c_void) -> Option<(f32, f32)> {
-    if !TRACKING.load(Ordering::Acquire) || !SHOWING.load(Ordering::Acquire) || away(context) {
+    if !TRACKING.load(Ordering::Acquire) || !drawing() || away(context) {
         return None;
     }
     FRAMES
@@ -859,18 +932,31 @@ unsafe extern "system" fn unmap_detour(context: *mut c_void, resource: *mut c_vo
             .rposition(|&(known, ..)| known == resource as usize)
             .map(|index| mapped.remove(index))
     };
-    if let Some((_, data, count, (width, height))) = mapped
-        && let Some((surfaces, panels)) = ACTIVE
+    if let Some((_, data, count, (width, height))) = mapped {
+        let active = ACTIVE
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|active| (active.spec.surfaces, active.spec.panels))
-    {
+            .map(|active| (active.spec.surfaces, active.spec.panels));
+        let recolour = *RECOLOUR.read().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the buffer's mapped memory holds `count` quads until unmapped.
         let quads = unsafe {
             std::slice::from_raw_parts_mut(data as *mut u32, count as usize * QUAD_WORDS)
         };
-        fade_panels(quads, width, height, surfaces, crate::palette::surface_alphas(), panels);
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if recolour.is_some() {
+                probe_panels(quads, width, height);
+            }
+            if let Some(recolour) = recolour {
+                // Over a background the panels are faded next, in the
+                // colour `panels` says.
+                let recolour = Recolour { panels: recolour.panels.filter(|_| active.is_none()), ..recolour };
+                recolour_panels(quads, width, height, recolour);
+            }
+            if let Some((surfaces, panels)) = active {
+                fade_panels(quads, width, height, surfaces, crate::palette::surface_alphas(), panels);
+            }
+        }));
     }
     // SAFETY: the slot held this function, and the arguments are the caller's.
     unsafe { std::mem::transmute::<usize, UnmapFn>(originals.unmap)(context, resource, subresource) };
@@ -1195,6 +1281,142 @@ fn fade_panels(
     }
 }
 
+/// The panels of Phoenix's base layer (draw order 1), as stacks of fills of
+/// one size, in the order painted: what each covers, and its fills by
+/// where their quads start, in the order painted.
+fn panel_stacks(quads: &[u32], width: f32, height: f32) -> Vec<([f32; 4], Vec<usize>)> {
+    /// As in `fade_panels`.
+    const SPAN: f32 = 0.4;
+    const THICK: f32 = 24.0;
+    const SHARE: f32 = 0.02;
+    const SAME: f32 = 2.0;
+    let float = |word: u32| f32::from_bits(word);
+    let mut stacks: Vec<([f32; 4], Vec<usize>)> = Vec::new();
+    for (index, quad) in quads.chunks_exact(QUAD_WORDS).enumerate() {
+        if quad[QUAD_ORDER] == QUAD_UNUSED || quad[QUAD_ORDER] > 1 || quad[QUAD_TAG] > 1 {
+            continue;
+        }
+        let [x, y, w, h] = [0, 1, 2, 3].map(|at| float(quad[QUAD_BOUNDS + at]));
+        let [mx, my, mw, mh] = [0, 1, 2, 3].map(|at| float(quad[QUAD_MASK + at]));
+        let covers = [x.max(mx).max(0.0), y.max(my).max(0.0), (x + w).min(mx + mw).min(width), (y + h).min(my + mh).min(height)];
+        let (w, h) = (covers[2] - covers[0], covers[3] - covers[1]);
+        // A NaN fails every comparison.
+        let panel = w >= THICK && h >= THICK && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE);
+        if !panel {
+            continue;
+        }
+        match stacks.iter_mut().find(|(rect, _)| rect.iter().zip(&covers).all(|(a, b)| (a - b).abs() <= SAME)) {
+            Some((_, fills)) => fills.push(index * QUAD_WORDS),
+            None => stacks.push((covers, vec![index * QUAD_WORDS])),
+        }
+    }
+    stacks
+}
+
+/// Paints the panels of a gradient client theme as a theme asks: in one
+/// colour, `panels`, where it gives one; otherwise in the surface colours
+/// the gradient covers, where the theme sets those; and at its saturation.
+///
+/// Phoenix paints such a panel as one or two surfaces in token colours,
+/// then an opaque colour and a gradient from it, sometimes twice: the part
+/// from the opaque fill under the first gradient up is the client theme's.
+/// A panel that is only the client theme's, such as the server list, lies
+/// over one painted before it; without its fills that one shows.
+fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolour) {
+    if !(width >= 1.0 && height >= 1.0) {
+        return;
+    }
+    let alpha = |quad: &[u32], at: usize| f32::from_bits(quad[at + 3]);
+    let stacks = panel_stacks(quads, width, height);
+    // The stacks with surfaces of the theme's, by what they cover.
+    let mut themed: Vec<[f32; 4]> = Vec::new();
+    for (rect, fills) in &stacks {
+        let Some(first) = fills.iter().position(|&start| quads[start + QUAD_TAG] == 1) else {
+            themed.push(*rect);
+            continue;
+        };
+        let under = first.checked_sub(1).filter(|&below| {
+            let quad = &quads[fills[below]..];
+            quad[QUAD_TAG] == 0 && alpha(quad, QUAD_SOLID) >= 0.999
+        });
+        let theirs = under.unwrap_or(first);
+        let mine = fills[..theirs].iter().any(|&start| alpha(&quads[start..], QUAD_SOLID) > 0.0);
+        let over_mine = themed.iter().any(|known| {
+            known[0] <= rect[0] + 1.0 && known[1] <= rect[1] + 1.0 && known[2] >= rect[2] - 1.0 && known[3] >= rect[3] - 1.0
+        });
+        if mine {
+            themed.push(*rect);
+        }
+        for (count, &start) in fills[theirs..].iter().enumerate() {
+            let quad = &mut quads[start..start + QUAD_WORDS];
+            let colours = [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]];
+            match recolour.panels {
+                // The client theme's first fill takes the one colour, solid.
+                Some(colour) if count == 0 => {
+                    for at in colours {
+                        quad[at..at + 3].copy_from_slice(&colour.map(f32::to_bits));
+                        quad[at + 3] = 1.0f32.to_bits();
+                    }
+                }
+                Some(_) => {
+                    for at in colours {
+                        quad[at + 3] = 0;
+                    }
+                }
+                None if recolour.surfaces && (mine || over_mine) => {
+                    for at in colours {
+                        quad[at + 3] = 0;
+                    }
+                }
+                None => {}
+            }
+            if recolour.saturation < 1.0 {
+                for at in colours {
+                    let saturation = f32::from_bits(quad[at + 1]);
+                    if saturation.is_finite() {
+                        quad[at + 1] = (saturation * recolour.saturation).to_bits();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Logs the panels' fills now and then, under `PROTONCORD_PROBE_PANELS`.
+fn probe_panels(quads: &[u32], width: f32, height: f32) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    if !*WANTED.get_or_init(|| std::env::var_os("PROTONCORD_PROBE_PANELS").is_some()) {
+        return;
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let float = |word: u32| f32::from_bits(word);
+    let mut lines = vec![format!("panels in {width}x{height}:")];
+    for (_, fills) in panel_stacks(quads, width, height) {
+        let quad = &quads[fills[0]..];
+        let rect = [0, 1, 2, 3].map(|at| float(quad[QUAD_BOUNDS + at]).round());
+        let described: Vec<String> = fills
+            .iter()
+            .map(|&start| {
+                let quad = &quads[start..];
+                let hsla = |at: usize| format!("{:.2},{:.2},{:.2},{:.2}", float(quad[at]), float(quad[at + 1]), float(quad[at + 2]), float(quad[at + 3]));
+                match quad[QUAD_TAG] {
+                    0 => format!("solid {}", hsla(QUAD_SOLID)),
+                    _ => format!("gradient {} -> {}", hsla(QUAD_STOPS[0]), hsla(QUAD_STOPS[1])),
+                }
+            })
+            .collect();
+        lines.push(format!("  {rect:?}: {}", described.join(" | ")));
+    }
+    crate::log("theme", "INFO", &lines.join("\n"));
+}
+
 /// `rect` without `covers`, as rectangles that do not overlap: the cells of
 /// the grid the covers' edges make, joined along rows and then down.
 fn uncovered(rect: [f32; 4], covers: &[[f32; 4]]) -> Vec<[f32; 4]> {
@@ -1243,7 +1465,7 @@ fn uncovered(rect: [f32; 4], covers: &[[f32; 4]]) -> Vec<[f32; 4]> {
 
 /// GPUI's hue, saturation and lightness, each 0 to 1, as red, green and
 /// blue.
-fn hsl_to_rgb([hue, saturation, lightness]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn hsl_to_rgb([hue, saturation, lightness]: [f32; 3]) -> [f32; 3] {
     let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
     let sector = hue.rem_euclid(1.0) * 6.0;
     let second = chroma * (1.0 - (sector % 2.0 - 1.0).abs());
@@ -1362,7 +1584,7 @@ unsafe extern "system" fn bind_detour(
     // SAFETY: the slot held this function, and the arguments are the caller's.
     unsafe { std::mem::transmute::<usize, BindFn>(originals.bind)(context, count, views, depth) };
     let showing = SHOWING.load(Ordering::Acquire);
-    if !showing && STALE_COUNT.load(Ordering::Acquire) == 0 {
+    if !drawing() && STALE_COUNT.load(Ordering::Acquire) == 0 {
         // Frames in progress go with the background, once every window
         // has been drawn without it.
         if TRACKING.swap(false, Ordering::AcqRel) {
@@ -1512,7 +1734,7 @@ unsafe extern "system" fn scissor_detour(context: *mut c_void, count: u32, rects
     };
     // SAFETY: the slot held this function, and the arguments are the caller's.
     unsafe { std::mem::transmute::<usize, ScissorFn>(originals.scissor)(context, count, rects) };
-    if (!SHOWING.load(Ordering::Acquire) && STALE_COUNT.load(Ordering::Acquire) == 0)
+    if (!drawing() && STALE_COUNT.load(Ordering::Acquire) == 0)
         || context as usize == OUR_CONTEXT.load(Ordering::Acquire)
         || away(context)
     {
@@ -1533,7 +1755,7 @@ unsafe extern "system" fn scissor_detour(context: *mut c_void, count: u32, rects
 /// in a way the swap hook does not see.
 unsafe fn presented(chain: *mut c_void) {
     let stale = STALE_COUNT.load(Ordering::Acquire) != 0;
-    let showing = stale || SHOWING.load(Ordering::Acquire);
+    let showing = stale || drawing();
     let swapped = AWAY.load(Ordering::Acquire) != 0;
     if !showing && !swapped && !TRACKING.load(Ordering::Acquire) {
         return;
@@ -2522,7 +2744,7 @@ fn metadata(reader: &IWICMetadataQueryReader, name: &str) -> Option<u32> {
 fn decode(path: &std::path::Path) -> Result<Frames, String> {
     let size = std::fs::metadata(path).map_err(|error| error.to_string())?.len();
     if size > MAX_FILE {
-        return Err(format!("larger than {} MiB", MAX_FILE >> 20));
+        return Err(format!("the image is over {} MB", MAX_FILE >> 20));
     }
     let fail = |what: &'static str| move |error: windows::core::Error| format!("{what}: {error}");
     // SAFETY: WIC on this worker thread, which joins the multithreaded
@@ -2539,7 +2761,10 @@ fn decode(path: &std::path::Path) -> Result<Frames, String> {
                 GENERIC_READ,
                 WICDecodeMetadataCacheOnDemand,
             )
-            .map_err(fail("unsupported or damaged image"))?;
+            .map_err(|_| {
+                let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+                format!("{name} is damaged or not an image")
+            })?;
         let gif = decoder.GetContainerFormat().map_err(fail("format"))? == GUID_ContainerFormatGif;
         let count = if gif { decoder.GetFrameCount().map_err(fail("frames"))?.max(1) } else { 1 };
         let pixels_of = |source: &IWICBitmapSource| -> Result<(u32, u32, Vec<u8>), String> {
@@ -3020,5 +3245,82 @@ mod tests {
             file.extend_from_slice(&line);
         }
         file
+    }
+
+    /// A gradient client theme's panels: the window (a token surface, the
+    /// client theme's opaque colour and gradient), the server list over it
+    /// (only the client theme's), and the chat with two token surfaces and
+    /// the client theme's fills twice.
+    fn client_theme() -> Vec<u32> {
+        let window = [0.0, 0.0, 1080.0, 1872.0];
+        let rail = [0.0, 32.0, 72.0, 1790.0];
+        let chat = [375.0, 80.0, 705.0, 1792.0];
+        let opaque = |bounds| {
+            let mut quad = quad(1, bounds, 1.0);
+            quad[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&[0.65f32, 0.68, 0.16].map(f32::to_bits));
+            quad
+        };
+        [
+            quad(1, window, 1.0),
+            opaque(window),
+            gradient(window, [0.0, 1.0]),
+            opaque(rail),
+            gradient(rail, [0.0, 1.0]),
+            quad(1, chat, 1.0),
+            quad(1, chat, 1.0),
+            opaque(chat),
+            gradient(chat, [0.0, 1.0]),
+            opaque(chat),
+            gradient(chat, [0.0, 1.0]),
+            // A control over the panels, not part of them.
+            quad(2, [400.0, 140.0, 200.0, 40.0], 1.0),
+        ]
+        .concat()
+    }
+
+    fn alphas(quads: &[u32]) -> Vec<f32> {
+        (0..quads.len() / QUAD_WORDS)
+            .map(|quad| {
+                let at = if quads[quad * QUAD_WORDS + QUAD_TAG] == 1 { QUAD_STOPS[1] } else { QUAD_SOLID };
+                word(quads, quad, at + 3)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_themes_surfaces_show_in_place_of_a_client_theme() {
+        let mut quads = client_theme();
+        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: None, surfaces: true, saturation: 1.0 });
+        // The token surfaces stay; the client theme's fills, the server
+        // list's too as it lies over the window, are gone.
+        assert_eq!(alphas(&quads), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        // A theme that colours no surfaces leaves them.
+        let mut quads = client_theme();
+        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: None, surfaces: false, saturation: 1.0 });
+        assert_eq!(quads, client_theme());
+    }
+
+    #[test]
+    fn one_panels_colour_replaces_a_client_theme() {
+        let mut quads = client_theme();
+        let orange = [0.083, 1.0, 0.35];
+        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: Some(orange), surfaces: false, saturation: 1.0 });
+        assert_eq!(alphas(&quads), [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        for quad in [1, 3, 7] {
+            assert_eq!([0, 1, 2].map(|at| word(&quads, quad, QUAD_SOLID + at)), orange);
+        }
+    }
+
+    #[test]
+    fn saturation_reaches_a_client_themes_panels() {
+        let mut quads = client_theme();
+        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: None, surfaces: false, saturation: 0.0 });
+        assert_eq!(alphas(&quads), alphas(&client_theme()));
+        for quad in [1, 2, 3, 4, 7, 8, 9, 10] {
+            assert_eq!(word(&quads, quad, QUAD_SOLID + 1), 0.0, "{quad}");
+            assert_eq!(word(&quads, quad, QUAD_STOPS[1] + 1), 0.0, "{quad}");
+        }
+        // Token surfaces are the palette's to desaturate.
+        assert_eq!(word(&quads, 0, QUAD_SOLID + 1), 0.5);
     }
 }

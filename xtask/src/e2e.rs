@@ -530,6 +530,7 @@ pub fn run() -> Result {
         "the dropped theme",
         "dropped-theme",
     )?;
+    broken_themes(&ui, &home.join("themes"))?;
     ui.open("Plugins")?;
     ui.expect(
         |text| text == "Dropped Example",
@@ -589,6 +590,46 @@ pub fn run() -> Result {
     Ok(())
 }
 
+/// Theme files that cannot be used, dropped in while the Themes page is
+/// open: each is listed with why, the page and Phoenix carry on, and one
+/// whose image is damaged applies without it and says so once chosen.
+fn broken_themes(ui: &Ui, themes: &std::path::Path) -> Result {
+    let write = |folder: &str, file: &str, bytes: &[u8]| -> Result {
+        let folder = themes.join(folder);
+        fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        fs::write(folder.join(file), bytes).map_err(|error| error.to_string())
+    };
+    write("unclosed", "theme.json", br##"{ "name": "Unclosed", "colors": { "text-default": "#fff" "##)?;
+    write("nameless", "theme.json", br##"{ "colors": { "text-default": "#ffffff" } }"##)?;
+    write("wrong-colour", "theme.json", br##"{ "name": "Wrong Colour", "colors": { "text-default": "white" } }"##)?;
+    write("web-theme", "Web.theme.css", b":root { --background-primary: #000; }")?;
+    write("damaged", "theme.json", br#"{ "name": "Damaged Image", "background": { "image": "sky.png" } }"#)?;
+    write("damaged", "sky.png", b"\x89PNG\r\n\x1a\nthis is not an image")?;
+    for (what, name, test) in [
+        ("JSON that ends too early", "broken-unclosed", (|text: &str| loose(text).contains("endstoo")) as fn(&str) -> bool),
+        ("a theme without a name", "broken-nameless", |text: &str| loose(text).contains("hasnoname")),
+        ("a colour that is not one", "broken-colour", |text: &str| loose(text).contains("isnota")),
+        ("a CSS theme", "broken-css", |text: &str| loose(text).contains("thisisacsstheme")),
+    ] {
+        ui.wait_for(test, what, name)?;
+    }
+    println!("Theme folders that cannot be used are listed with why: bad JSON, no name, a wrong colour, a CSS theme.");
+    ui.toggle("Damaged Image", "broken-damaged")?;
+    ui.wait_for(|text| loose(text).contains("couldn'tshowthebackground"), "the damaged image's error", "broken-damaged-on")?;
+    ui.phoenix.wait_for_log("could not load", 1, Duration::from_secs(10))?;
+    ui.toggle("Damaged Image", "broken-damaged-off")?;
+    println!("A theme whose image is damaged applies without it, and its card says why.");
+    for folder in ["unclosed", "nameless", "wrong-colour", "web-theme", "damaged"] {
+        fs::remove_dir_all(themes.join(folder)).map_err(|error| error.to_string())?;
+    }
+    ui.wait_for(|text| text == "Dropped Theme Example", "the Themes page without them", "broken-gone")?;
+    let (_, lines) = ui.read("broken-gone")?;
+    if lines.iter().any(|line| line.text == "Unclosed" || line.text == "Damaged Image") {
+        return Err(ui.failure("themes taken out of the folder stayed on the page", "broken-gone", &lines));
+    }
+    Ok(())
+}
+
 /// How many plugins the Plugins page counts, from its "2 of 5 on". OCR
 /// reads a one as an l or an I, a zero as an o, and drops the spaces.
 fn on_of(text: &str) -> Option<usize> {
@@ -641,6 +682,8 @@ pub fn shots() -> Result {
             r##"{ "name": "Sunset", "description": "A background image behind the default colours.", "colors": { "background-base-lowest": "#2a1020", "background-base-low": "#3a1830", "background-brand": "#ff7a59", "text-default": "#ffe9df" }, "background": { "image": "missing.png" } }"##,
         ),
         ("plain", r##"{ "name": "No Colours" }"##),
+        ("unclosed", r##"{ "name": "Unclosed", "colors": { "text-default": "#fff" "##),
+        ("typo", r##"{ "name": "Typo", "description": "A colour Phoenix does not have.", "colors": { "text-defualt": "#ffffff" } }"##),
     ] {
         fs::create_dir_all(themes.join(name)).map_err(|error| error.to_string())?;
         fs::write(themes.join(name).join("theme.json"), manifest).map_err(|error| error.to_string())?;

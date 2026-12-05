@@ -5,7 +5,8 @@
 //! traces. Switching the active theme by its `.active` file (as the Themes
 //! page does) must remove and restore the image live, leaving Phoenix's own
 //! window in between, an animated GIF must change colour by itself, and an
-//! image must show although it is ready only after Phoenix has drawn. A
+//! image must show although it is ready only after Phoenix has drawn, and
+//! a theme whose image is damaged must leave no earlier image behind. A
 //! theme that leaves `surfaces` at its default must show the image evenly
 //! through the whole interface, a quarter strong. In a window wide enough
 //! for the Friends page's Active Now cards, a theme with see-through
@@ -39,6 +40,7 @@ pub fn run() -> Result {
     // All magenta, in enough frames to take a while to decode.
     let frames = gif([[0xff, 0x00, 0xff]; 2], 30, SLOW_FRAMES);
     theme(&themes, "slow", "frames.gif", &frames, CLEAR_SURFACES)?;
+    theme(&themes, "damaged", "damaged.png", b"\x89PNG\r\n\x1a\nnot an image", CLEAR_SURFACES)?;
     activate(&themes, Some("still"))?;
     let phoenix = Phoenix::launch(&home, &[])?;
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
@@ -102,6 +104,15 @@ pub fn run() -> Result {
     restored(window, sidebar, &read, &captures)?;
     activate(&themes, Some("still"))?;
     wait("again", "Choosing a background theme again brought the image back live", &|magenta, _| magenta > 0.3)?;
+    // Straight from an image to one that cannot be read: nothing of the
+    // first may stay behind the second theme.
+    activate(&themes, Some("damaged"))?;
+    wait("damaged", "A theme whose image is damaged left no earlier image behind", &|magenta, cyan| {
+        magenta < 0.01 && cyan < 0.01
+    })?;
+    phoenix.wait_for_log("could not load", 1, Duration::from_secs(10))?;
+    activate(&themes, Some("still"))?;
+    wait("after-damaged", "A good image shows again after a damaged one", &|magenta, _| magenta > 0.3)?;
     activate(&themes, None)?;
     wait("off-again", "Clearing the theme removed the image again", &|magenta, cyan| magenta < 0.01 && cyan < 0.01)?;
     rest(window);
@@ -122,7 +133,8 @@ pub fn run() -> Result {
     activate(&themes, Some("veiled"))?;
     cards(window, &plain, &read, &captures)?;
     drop(phoenix);
-    Ok(())
+    // What themes do besides an image, on a Phoenix of its own.
+    crate::looks::run()
 }
 
 /// The first row of the DM sidebar, found by its text: the image must be
