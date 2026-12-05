@@ -1155,6 +1155,11 @@ pub(crate) fn refilter() {
     window::refresh();
 }
 
+/// Whether the timeline filter's hooks are in.
+pub(crate) fn installed() -> bool {
+    HOOKS.get().is_some()
+}
+
 /// `User.bot`'s offset in an `ArcInner<User>`, once the hooks are in.
 pub(crate) fn arc_user_bot_offset() -> Option<usize> {
     HOOKS.get().map(|hooks| hooks.arc_user_bot_offset)
