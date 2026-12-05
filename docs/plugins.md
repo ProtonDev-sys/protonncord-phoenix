@@ -312,6 +312,14 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 **Block Sticker** on a message's menu blocks the message's stickers. Every message with a blocked sticker is then drawn without it, with a small line naming it. **Unblock Sticker** on the menu unblocks a message's stickers, and the plugin's page lists the blocked ones, each with **Unblock**. Block Sticker shows on every message's menu and does nothing on one without a sticker. Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
 
+## NotificationVolume
+
+Discord's notification sounds play at the **Volume** you set, from 0 to 100 percent of their usual volume: those of messages and of the in-game overlay. **Preview Sound** in Discord's Notifications settings plays at that volume too. Calls ringing and voice sounds are left as they are.
+
+## IgnoreCalls
+
+A call in a DM or group DM you list under **Calls from**, or in a DM with someone you list, does not ring: no ringing sound, incoming call window or notification. The others see it ringing as when you do not answer, and you can still join it from the conversation. List user IDs or the channel IDs of DMs and group DMs.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

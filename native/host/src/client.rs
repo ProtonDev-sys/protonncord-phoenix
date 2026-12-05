@@ -15,6 +15,7 @@ mod no_rpc;
 mod platform_spoofer;
 mod no_middle_click_open;
 mod no_system_badge;
+mod notification_volume;
 mod title;
 
 use crate::tweaks::Tweak;
@@ -33,6 +34,7 @@ pub(crate) use no_rpc::TWEAK as NO_RPC_TWEAK;
 pub(crate) use platform_spoofer::TWEAK as PLATFORM_TWEAK;
 pub(crate) use no_middle_click_open::TWEAK as NO_MIDDLE_CLICK_OPEN_TWEAK;
 pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
+pub(crate) use notification_volume::TWEAK as NOTIFICATION_VOLUME_TWEAK;
 pub(crate) use title::TWEAK as TITLE_TWEAK;
 
 pub(crate) struct ClientTweak {
@@ -61,6 +63,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &no_rpc::CLIENT,
     &platform_spoofer::CLIENT,
     &no_middle_click_open::CLIENT,
+    &notification_volume::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.

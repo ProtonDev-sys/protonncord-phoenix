@@ -44,6 +44,51 @@ pub(crate) fn plugin_page(
     Ok(ui.read(name)?.1)
 }
 
+/// Opens one of Phoenix's own pages in User Settings, by the sidebar row
+/// `row` names (left of the page, above the ProtonnCord group), waits for
+/// a line `shown` accepts, and returns the capture and what the page reads.
+/// The capture is saved as `<name>.bmp`.
+pub(crate) fn phoenix_settings_page(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &std::path::Path,
+    row: &str,
+    shown: impl Fn(&str) -> bool,
+    name: &str,
+) -> Result<(Capture, Vec<Line>)> {
+    let ui = Ui { window, captures: captures.to_path_buf(), phoenix };
+    ui.open_settings()?;
+    ui.wait_for(|text| loose(text) == loose("Edit Profiles"), "User Settings", &format!("{name}-settings"))?;
+    let sidebar = format!("{name}-sidebar");
+    let mut target = None;
+    for _ in 0..8 {
+        let (capture, lines) = ui.read(&sidebar)?;
+        target = lines
+            .iter()
+            .filter(|line| line.center().0 < capture.width / 3)
+            .find(|line| {
+                loose(&line.text) == loose(row)
+                    // OCR may read the row's icon as leading characters.
+                    || line.text.to_ascii_lowercase().ends_with(&format!(" {}", row.to_ascii_lowercase()))
+            })
+            .cloned();
+        if target.is_some() {
+            break;
+        }
+        // Below the sidebar's fold: scroll it.
+        screen::scroll(window, capture.width / 8, capture.height / 2, -3);
+        thread::sleep(Duration::from_millis(700));
+    }
+    let target = target.ok_or_else(|| format!("no {row} row in the settings sidebar; see {sidebar}.bmp"))?;
+    if loose(&target.text).contains(&loose("logout")) {
+        return Err("refusing to click Log Out".into());
+    }
+    let (x, y) = target.center();
+    screen::click(window, x, y);
+    ui.wait_for(shown, &format!("the {row} page"), name)?;
+    ui.read(name)
+}
+
 impl Ui<'_> {
     /// Captures the window, saves the capture under `name`, and reads it.
     fn read(&self, name: &str) -> Result<(Capture, Vec<Line>)> {

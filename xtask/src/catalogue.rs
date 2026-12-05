@@ -615,6 +615,27 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(90),
     action: Some(block_a_sticker),
+}, Check {
+    // A notification needs another account; the preview in Discord's
+    // settings goes through the same volume, at 0 so nothing is heard.
+    folder: "notification-volume",
+    lines: &[
+        "[protonncord.notification-volume] active",
+        "notification-volume is on, as a plugin asked",
+        "notification sounds play at 0%",
+        "the notification sound preview plays at 0%",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(preview_a_notification_sound),
+}, Check {
+    // Nobody can be made to call in a check: this proves the host took the
+    // rule, as for SilenceUsers. The account itself is listed.
+    folder: "ignore-calls",
+    lines: &["[protonncord.ignore-calls] active", "calls ignored from 1"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(ignore_your_own_calls),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -633,6 +654,8 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("custom-timestamps", "protonncord.custom-timestamps", &[("format", b"YYYY/MM/DD HH:mm:ss")]),
     ("timezones", "protonncord.timezones", &[("zones", b"Protonn=UTC+5:30")]),
     ("husk", "protonncord.husk", &[("emoji", "💀".as_bytes())]),
+    // Silent, so a check plays nothing out loud.
+    ("notification-volume", "protonncord.notification-volume", &[("volume", b"0")]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -1812,12 +1835,51 @@ fn answer_a_dm(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
+/// Opens Discord's Notifications settings and clicks Preview Sound, which
+/// plays at NotificationVolume's volume.
+fn preview_a_notification_sound(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let is_preview = |text: &str| text.to_ascii_lowercase().contains("preview sound");
+    crate::e2e::phoenix_settings_page(phoenix, window, captures, "Notifications", |text| text == "Notifications", "volume-page")?;
+    let mut preview = None;
+    for attempt in 0..12 {
+        let capture = screen::capture(window)?;
+        let name = format!("volume-page-{attempt}");
+        capture.save(&captures.join(format!("{name}.bmp")));
+        let lines = screen::read_text(&capture)?;
+        if let Some(line) = lines.iter().find(|line| is_preview(&line.text) && line.x > capture.width / 4) {
+            // The link is the line's end: "... Preview Sound".
+            let words = line.text.len().max(1) as i32;
+            let start = line.text.to_ascii_lowercase().find("preview sound").unwrap_or(0) as i32;
+            let x = line.x + (line.right - line.x) * (start + 6) / words;
+            preview = Some((x, line.center().1, name));
+            break;
+        }
+        screen::scroll(window, capture.width * 2 / 3, capture.height / 2, -3);
+        thread::sleep(Duration::from_millis(700));
+    }
+    let (x, y, name) = preview.ok_or("the Notifications page has no Preview Sound; see volume-page-*.bmp")?;
+    println!("Preview Sound in {name}.bmp at {x},{y}");
+    screen::click(window, x, y);
+    phoenix.wait_for_log("the notification sound preview plays at 0%", 1, Duration::from_secs(15))?;
+    screen::press_escape(window);
+    Ok(())
+}
+
 /// Lists the account itself in SilenceUsers, whose own messages never ping
 /// anyway, and waits for the host to take the rule.
 fn silence_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
     let account = account_id(phoenix)?;
     set_text_option(phoenix, captures, "SilenceUsers", "Users", &account, "silence")?;
     phoenix.wait_for_log("a plugin set notification rules: 1 silenced users", 1, Duration::from_secs(15))
+}
+
+/// Lists the account itself in IgnoreCalls, and waits for the host to take
+/// the rule.
+fn ignore_your_own_calls(phoenix: &Phoenix, captures: &Path) -> Result {
+    let account = account_id(phoenix)?;
+    set_text_option(phoenix, captures, "IgnoreCalls", "Calls from", &account, "ignore-calls")?;
+    phoenix.wait_for_log("calls ignored from 1", 1, Duration::from_secs(15))
 }
 
 /// Opens OnePingPerDM's page.
