@@ -6,8 +6,9 @@
 //! own `waveOut` stream on a thread of its own, so clips play over each
 //! other the way the originals' audio elements do.
 //!
-//! Key sounds are kept here and played from Phoenix's window procedure on
-//! each key pressed: the plugin that added them is never told of keys.
+//! Key sounds are kept here and played from a hook on the messages
+//! Phoenix's UI thread takes, on each key pressed: the plugin that added
+//! them is never told of keys.
 //!
 //! Under a test (`PROTONCORD_TEST_INPUT`) every clip is cut to half a
 //! second at 5% at most, and each one played is logged.
@@ -27,7 +28,7 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{LPARAM, LRESULT, WPARAM},
     Media::Audio::{
         ACM_STREAMCONVERTF_BLOCKALIGN, ACM_STREAMCONVERTF_END, ACM_STREAMSIZEF_SOURCE, ACMSTREAMHEADER,
         CALLBACK_NULL, HACMSTREAM, HWAVEOUT, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WAVERR_STILLPLAYING,
@@ -35,7 +36,8 @@ use windows_sys::Win32::{
         acmStreamUnprepareHeader, waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset,
         waveOutUnprepareHeader, waveOutWrite,
     },
-    UI::WindowsAndMessaging::{CallWindowProcW, GWLP_WNDPROC, GetForegroundWindow, SetWindowLongPtrW, WNDPROC},
+    System::Threading::GetCurrentThreadId,
+    UI::WindowsAndMessaging::{CallNextHookEx, GetForegroundWindow, MSG, PM_REMOVE, SetWindowsHookExW, WH_GETMESSAGE},
 };
 
 /// The loudest and longest a clip plays under a test.
@@ -508,8 +510,8 @@ pub(crate) fn stop(owner: u64) {
 type KeySounds = Vec<(u32, Arc<Clip>, u32)>;
 
 static KEY_SOUNDS: Mutex<Option<HashMap<u64, KeySounds>>> = Mutex::new(None);
-/// Phoenix's window procedure, once key sounds are wired in front of it.
-static KEY_PROC: AtomicUsize = AtomicUsize::new(0);
+/// The hook on Phoenix's UI thread's messages, once key sounds have one.
+static KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
 static WIRING: AtomicBool = AtomicBool::new(false);
 static RANDOM: AtomicU64 = AtomicU64::new(0);
 
@@ -628,47 +630,54 @@ fn key_pressed(key: usize) {
     }
 }
 
-/// Puts the key procedure in front of Phoenix's window, from its own
-/// thread, once its window is there.
+/// Hooks the messages Phoenix's UI thread takes from its queue, from that
+/// thread, once its window is there: a key reaches whichever of Phoenix's
+/// windows has the focus, all of them on that thread.
 fn wire_keys() {
-    if KEY_PROC.load(Ordering::Acquire) != 0 || WIRING.swap(true, Ordering::AcqRel) {
+    if KEY_HOOK.load(Ordering::Acquire) != 0 || WIRING.swap(true, Ordering::AcqRel) {
         return;
     }
     let _ = std::thread::Builder::new().name("protoncord-sound-keys".into()).spawn(|| {
         // Phoenix may not have its window yet when plugins start.
         for _ in 0..600 {
-            if KEY_PROC.load(Ordering::Acquire) != 0 {
+            if KEY_HOOK.load(Ordering::Acquire) != 0 {
                 return;
             }
             let _ = crate::ui_thread::post(Box::new(|| {
-                let window = crate::window::handle();
-                if window.is_null() || KEY_PROC.load(Ordering::Acquire) != 0 {
+                if KEY_HOOK.load(Ordering::Acquire) != 0 {
                     return;
                 }
-                // SAFETY: subclasses Phoenix's window on its own thread;
-                // `key_proc` passes every message on to the procedure it
-                // replaced.
-                let previous = unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, key_proc as *const () as isize) };
-                if previous != 0 {
-                    KEY_PROC.store(previous as usize, Ordering::Release);
+                // SAFETY: a hook on this thread's own messages; `key_hook`
+                // passes each one on unchanged.
+                let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(key_hook), std::ptr::null_mut(), GetCurrentThreadId()) };
+                if hook.is_null() {
+                    log("sound", "WARN", "key sounds could not hook Phoenix's UI thread");
+                } else {
+                    KEY_HOOK.store(hook as usize, Ordering::Release);
+                    log("sound", "INFO", "key sounds hear the keys pressed in Phoenix's windows");
                 }
             }));
             std::thread::sleep(Duration::from_millis(500));
         }
-        log("sound", "WARN", "key sounds could not reach Phoenix's window");
+        log("sound", "WARN", "key sounds could not reach Phoenix's UI thread");
         WIRING.store(false, Ordering::Release);
     });
 }
 
-unsafe extern "system" fn key_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     const WM_KEYDOWN: u32 = 0x0100;
-    // A key held down repeats with bit 30 set: it plays once.
-    if message == WM_KEYDOWN && lparam & (1 << 30) == 0 {
-        let _ = std::panic::catch_unwind(|| key_pressed(wparam));
+    // Only a message taken from the queue, not one only looked at.
+    if code >= 0 && wparam == PM_REMOVE as usize && lparam != 0 {
+        // SAFETY: for WH_GETMESSAGE, `lparam` is the message taken.
+        let message = unsafe { &*(lparam as *const MSG) };
+        // A key held down repeats with bit 30 set: it plays once.
+        if message.message == WM_KEYDOWN && message.lParam & (1 << 30) == 0 {
+            let key = message.wParam;
+            let _ = std::panic::catch_unwind(|| key_pressed(key));
+        }
     }
-    let previous = KEY_PROC.load(Ordering::Acquire);
-    // SAFETY: the procedure this one replaced, with the message as received.
-    unsafe { CallWindowProcW(std::mem::transmute::<usize, WNDPROC>(previous), window, message, wparam, lparam) }
+    // SAFETY: passes the message on to any other hook.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 #[cfg(test)]

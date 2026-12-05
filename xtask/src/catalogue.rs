@@ -1041,6 +1041,7 @@ const CHECKS: &[Check] = &[Check {
     lines: &[
         "[protonncord.keyboard-sounds] active",
         "Opera GX key sounds are on at 100%",
+        "key sounds hear the keys pressed in Phoenix's windows",
         "played a key sound for Backspace: ",
         "played a key sound for a key: ",
         "ms of WAV (44100 Hz, 2 channels) at 5%",

@@ -1048,7 +1048,7 @@ typedef struct pc_chat_api_v1 {
  * audio the host cannot read or unknown flags, PC_CONFLICT while PC_MAX_SOUNDS_PLAYING of the plugin's
  * clips play. stop stops them. add_key_sound adds a clip (at most
  * PC_MAX_KEY_SOUND_MS long, PC_MAX_KEY_SOUNDS in all) the host plays each
- * time a key of the kind is pressed in Phoenix's window, one picked at
+ * time a key of the kind is pressed in Phoenix's windows, one picked at
  * random among several; the plugin is never told of keys. Backspace and
  * Enter fall back to PC_SOUND_KEY_OTHER; Caps Lock and the arrows play only
  * their own; modifiers and media keys play none. clear_key_sounds, or

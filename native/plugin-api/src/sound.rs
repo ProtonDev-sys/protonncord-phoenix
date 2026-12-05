@@ -49,7 +49,7 @@ pub struct SoundApiV1 {
     /// Stops this plugin's clips.
     pub stop: SoundStopFn,
     /// Adds a clip the host plays at `volume` percent each time a key of
-    /// the kind (`SOUND_KEY_*`) is pressed in Phoenix's window, one picked
+    /// the kind (`SOUND_KEY_*`) is pressed in Phoenix's windows, one picked
     /// at random when there are several. The plugin is never told of keys.
     pub add_key_sound: SoundAddKeySoundFn,
     /// Removes this plugin's key sounds; unloading removes them too.
@@ -96,7 +96,7 @@ impl Sound {
     }
 
     /// Adds a clip played at `volume` percent when a key of `kind` is
-    /// pressed in Phoenix's window.
+    /// pressed in Phoenix's windows.
     pub fn add_key_sound(self, kind: u32, clip: &[u8], volume: u32) -> Result<(), Status> {
         let table = unsafe { &*self.table };
         // SAFETY: the clip is lent for this call.
