@@ -88,6 +88,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &long_messages::CLIENT,
     &experiments::CLIENT,
     &expand_roles::CLIENT,
+    &crate::hover_bar::SHOW_ALL_CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.

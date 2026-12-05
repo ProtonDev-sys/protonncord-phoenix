@@ -1232,6 +1232,17 @@ const CHECKS: &[Check] = &[Check {
     environment: &[("PROTONCORD_PROBE_MEMBER_ACTIVITIES", PROBE_ACTIVITIES)],
     within: Duration::from_secs(60),
     action: Some(list_the_activities),
+}, Check {
+    folder: "show-all-message-buttons",
+    lines: &[
+        "[protonncord.show-all-message-buttons] active",
+        "show-all-message-buttons is on, as a plugin asked",
+        "the hover bar shows its extra buttons without Shift",
+        "show-all-message-buttons is off",
+    ],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(show_every_message_button),
 }];
 
 /// For ShowSongName's check: every member listens to a song on Spotify.
@@ -1765,6 +1776,51 @@ fn press_keys_for_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
     screen::press_key(window, VK_END, 0x4f | (1 << 8));
     phoenix.wait_for_log("played a key sound for a key: ", 1, Duration::from_secs(15))?;
     screen::capture(window)?.save(&captures.join("keys-pressed.bmp"));
+    Ok(())
+}
+
+/// Sends a line, then hovers it with the plugin on, with it off, and with
+/// it off and Shift held: with the plugin on the bar must be the one Shift
+/// shows, and without either it must be smaller.
+fn show_every_message_button(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, _) = send_a_line(phoenix, captures, "buttons", "hover bar check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let (_, lines) = at_present(window, captures, "buttons-present")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?
+        .clone();
+    let (x, y) = sent.center();
+    let hovered = |name: &str| -> Result<screen::Capture> {
+        // Away first, so the bar is drawn afresh.
+        screen::hover(window, x, 60);
+        thread::sleep(Duration::from_millis(700));
+        screen::hover(window, x, y);
+        thread::sleep(Duration::from_millis(1200));
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("buttons-{name}.bmp")));
+        Ok(capture)
+    };
+    let on = hovered("on")?;
+    switch_off(phoenix, captures, "protonncord.show-all-message-buttons", "show-all-message-buttons is off")?;
+    let off = hovered("off")?;
+    screen::hold_shift(phoenix.pid, window, true)?;
+    let shift = hovered("shift");
+    screen::hold_shift(phoenix.pid, window, false)?;
+    let shift = shift?;
+    // The bar sits over the top right of the hovered row.
+    let bar = (on.width / 3, (y - 70).max(0), on.width - 8, (y + 20).min(on.height));
+    let (on_shift, on_off) = (crate::live::changed(&on, &shift, bar), crate::live::changed(&on, &off, bar));
+    println!("buttons: the bar with the plugin on differs from Shift's by {on_shift:.4}, from without either by {on_off:.4}");
+    if on_off < 0.002 {
+        return Err("the hover bar is the same with the plugin on and off; see buttons-on.bmp and buttons-off.bmp".into());
+    }
+    if on_shift > on_off / 4.0 {
+        return Err("the hover bar with the plugin on is not the one Shift shows; see buttons-on.bmp and buttons-shift.bmp".into());
+    }
     Ok(())
 }
 

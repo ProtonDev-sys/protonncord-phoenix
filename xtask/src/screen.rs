@@ -773,6 +773,40 @@ pub fn press_with_control(pid: u32, window: HWND, vk: usize, scan: isize) -> Res
     Ok(())
 }
 
+/// Holds Shift down, or lets it go, as Phoenix sees it: the host's test
+/// input reads Shift as down while its event is set, and a posted Shift
+/// press or release tells Phoenix the modifiers changed. The real keyboard
+/// is never used.
+pub fn hold_shift(pid: u32, window: HWND, down: bool) -> Result {
+    use windows::{
+        Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SetEvent},
+        },
+        core::HSTRING,
+    };
+    const VK_SHIFT: usize = 0x10;
+    const SCAN: isize = 0x2A;
+    let name = HSTRING::from(format!("Local\\ProtonCordTestShift-{pid}"));
+    // SAFETY: opens a named event of the test Phoenix for setting.
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) }
+        .map_err(|error| format!("the test Phoenix cannot be told Shift is held: {error}"))?;
+    // SAFETY: the event was opened above and is closed below; posted
+    // messages to a live window.
+    unsafe {
+        if down {
+            let _ = SetEvent(event);
+            let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(VK_SHIFT), LPARAM(1 | (SCAN << 16)));
+        } else {
+            let _ = ResetEvent(event);
+            let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_SHIFT), LPARAM(1 | (SCAN << 16) | (1 << 30) | (1 << 31)));
+        }
+        let _ = CloseHandle(event);
+    }
+    thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
 /// The window's title.
 pub fn title(window: HWND) -> String {
     let mut text = [0u16; 512];

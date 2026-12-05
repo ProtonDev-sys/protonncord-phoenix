@@ -617,7 +617,7 @@ fn brightness(capture: &screen::Capture, (left, top, right, bottom): (i32, i32, 
 }
 
 /// The share of an area's pixels that two captures show differently.
-fn changed(a: &screen::Capture, b: &screen::Capture, (left, top, right, bottom): (i32, i32, i32, i32)) -> f64 {
+pub(crate) fn changed(a: &screen::Capture, b: &screen::Capture, (left, top, right, bottom): (i32, i32, i32, i32)) -> f64 {
     let mut differ = 0u32;
     for y in top..bottom {
         for x in left..right {

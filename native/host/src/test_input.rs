@@ -13,7 +13,8 @@
 //! Posted key presses carry no modifiers: Phoenix asks `GetKeyState`
 //! whether Ctrl is down, and the real keyboard says no. While the test
 //! sets the event `Local\ProtonCordTestControl-<pid>`, Ctrl reads as held,
-//! so a posted V pastes and a posted A selects everything.
+//! so a posted V pastes and a posted A selects everything. Likewise Shift
+//! reads as held while `Local\ProtonCordTestShift-<pid>` is set.
 
 use crate::log;
 use std::{
@@ -23,25 +24,33 @@ use std::{
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-/// The event that says Ctrl is held, and `GetKeyState` as Phoenix imported it.
+/// The events that say Ctrl and Shift are held, and `GetKeyState` as
+/// Phoenix imported it.
 static CONTROL: OnceLock<usize> = OnceLock::new();
+static SHIFT: OnceLock<usize> = OnceLock::new();
 static GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 
-/// What the event is called for the Phoenix of `pid`.
-fn control_event_name(pid: u32) -> String {
-    format!("Local\\ProtonCordTestControl-{pid}")
+/// What the event for `key` (`Control` or `Shift`) is called for the
+/// Phoenix of `pid`.
+fn event_name(key: &str, pid: u32) -> String {
+    format!("Local\\ProtonCordTest{key}-{pid}")
 }
 
-/// Ctrl is down while the test says so; everything else as Windows says.
+/// Whether the test holds the key of `event`.
+fn held(event: &OnceLock<usize>) -> bool {
+    // SAFETY: the event handle lives for the process.
+    event.get().is_some_and(|&event| unsafe { WaitForSingleObject(event as _, 0) } == 0)
+}
+
+/// Ctrl and Shift are down while the test says so; everything else as
+/// Windows says.
 unsafe extern "system" fn get_key_state(key: i32) -> i16 {
+    const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
+    const VK_LSHIFT: i32 = 0xa0;
     const VK_LCONTROL: i32 = 0xa2;
     const DOWN: i16 = i16::MIN;
-    if matches!(key, VK_CONTROL | VK_LCONTROL)
-        && let Some(&event) = CONTROL.get()
-        // SAFETY: the event handle lives for the process.
-        && unsafe { WaitForSingleObject(event as _, 0) } == 0
-    {
+    if (matches!(key, VK_CONTROL | VK_LCONTROL) && held(&CONTROL)) || (matches!(key, VK_SHIFT | VK_LSHIFT) && held(&SHIFT)) {
         return DOWN;
     }
     let original = GET_KEY_STATE.load(Ordering::Acquire);
@@ -57,14 +66,16 @@ fn hold_control(image: &protoncord_hook::Image) {
         log("test-input", "ERROR", "Phoenix does not import GetKeyState");
         return;
     };
-    let name: Vec<u16> = control_event_name(std::process::id()).encode_utf16().chain([0]).collect();
-    // SAFETY: a manual-reset event, not signalled, with a valid name.
-    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
-    if event.is_null() {
-        log("test-input", "ERROR", "cannot make the event that holds Ctrl");
-        return;
+    for (key, held) in [("Control", &CONTROL), ("Shift", &SHIFT)] {
+        let name: Vec<u16> = event_name(key, std::process::id()).encode_utf16().chain([0]).collect();
+        // SAFETY: a manual-reset event, not signalled, with a valid name.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if event.is_null() {
+            log("test-input", "ERROR", &format!("cannot make the event that holds {key}"));
+            return;
+        }
+        let _ = held.set(event as usize);
     }
-    let _ = CONTROL.set(event as usize);
     // SAFETY: the import slot is a readable pointer-sized word of the image.
     GET_KEY_STATE.store(unsafe { (slot as *const usize).read_unaligned() }, Ordering::Release);
     // SAFETY: replaces an import slot with a function of the same signature,

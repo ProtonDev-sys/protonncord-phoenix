@@ -64,6 +64,9 @@ pub const TWEAK_EXPERIMENTS: &str = "experiments";
 /// A profile lists all of a member's roles, without the View All Roles
 /// pill. Needs `discord: interface`.
 pub const TWEAK_EXPAND_ROLES: &str = "expand-roles";
+/// A message's hover bar shows the buttons it shows with Shift held, without
+/// Shift. Needs `discord: interface`.
+pub const TWEAK_SHOW_ALL_MESSAGE_BUTTONS: &str = "show-all-message-buttons";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

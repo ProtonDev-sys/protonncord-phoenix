@@ -614,6 +614,10 @@ In a server's member list, the line under the name of someone listening to Spoti
 
 In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Special first** is off, and **No games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
 
+## ShowAllMessageButtons
+
+A message's hover bar shows the buttons it shows while Shift is held, without Shift: Copy Message ID (with developer mode), Copy Link, Mark Unread, Bookmark, Pin, Reply and the others the message allows, next to React, Edit, Forward and Delete. The quick reactions are left out, as with Shift. Turned off, the bar is Phoenix's own again from the next message you hover.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

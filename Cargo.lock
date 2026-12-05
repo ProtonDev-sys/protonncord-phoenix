@@ -1826,6 +1826,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-show-all-message-buttons-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-show-badges-in-chat-plugin"
 version = "0.3.0"
 dependencies = [

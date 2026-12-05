@@ -20,6 +20,7 @@ mod fonts;
 mod events;
 mod gate;
 mod header;
+mod hover_bar;
 mod media;
 mod member_lists;
 mod member_rows;
