@@ -405,13 +405,26 @@ unsafe fn install_subtitle(image: &Image, sites: &[usize]) -> Result<(), String>
 
 /// A description of a line under a name that shows just `text`, as a
 /// custom status without an emoji, made once for each text and never
-/// freed: `None` without a layout for this build.
+/// freed: `None` without a layout for this build, or once `MOST_LINES`
+/// texts have lines, so a long session of changing songs cannot grow
+/// without end; Phoenix's own line then shows.
 fn subtitle_line(text: &str) -> Option<usize> {
     static LINES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
     let layout = *SUBTITLE_LAYOUT.get()?;
     let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
-    Some(*lines.entry(text.to_owned()).or_insert_with(|| made_line(layout, text)))
+    if let Some(&line) = lines.get(text) {
+        return Some(line);
+    }
+    if lines.len() >= MOST_LINES {
+        return None;
+    }
+    let line = made_line(layout, text);
+    lines.insert(text.to_owned(), line);
+    Some(line)
 }
+
+/// The most texts given a line under a name of the host's own.
+const MOST_LINES: usize = 8192;
 
 fn made_line(layout: SubtitleLayout, text: &str) -> usize {
     let (arc, len) = crate::header::intern_name(text);
