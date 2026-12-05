@@ -53,7 +53,8 @@ const MESSAGING: &[&[u8]] = &[
     crate::composer::ATTACH_A11Y,
     crate::reveal::MD_REFUSED,
     crate::projection::MESSAGE_FIELDS_ANCHOR,
-    crate::projection::CONTENT_ID,
+    crate::projection::ROW_ANCHOR,
+    crate::translation::CONTENT_ANCHOR,
     crate::projection::VIEWER_NOT_CACHED,
 ];
 const QUESTS: &[&[u8]] = &[
@@ -64,7 +65,7 @@ const QUESTS: &[&[u8]] = &[
 const TRANSLATION: &[&[u8]] = &[
     crate::translation::MENU_ANCHOR,
     crate::translation::CONTENT_ANCHOR,
-    crate::translation::CONTENT_ID,
+    crate::projection::ROW_ANCHOR,
 ];
 
 /// Every anchor string and every `lea` that loads one, gathered in a single

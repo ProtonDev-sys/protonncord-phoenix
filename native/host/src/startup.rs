@@ -327,6 +327,13 @@ pub(crate) fn plan_results(image: &Image, sites: &Sites, ui: UiFeatures) -> Vec<
         ("projection", plans.projection.as_ref().map(done)),
         ("editing", plans.editing.as_ref().map(done)),
         ("translation", plans.translation.as_ref().map(done)),
+        (
+            "translate",
+            plans
+                .translation
+                .as_ref()
+                .map(|plan| plan.as_ref().map_err(Clone::clone).and_then(|plan| plan.translate())),
+        ),
     ];
     results.extend(optional.into_iter().filter_map(|(name, result)| Some((name.to_owned(), result?))));
     let names = crate::tweaks::report().into_iter().map(|(title, _)| title);

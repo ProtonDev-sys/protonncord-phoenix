@@ -81,7 +81,7 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 18";
+const FORMAT: &str = "protoncord-sites 19";
 const NAMES: [&str; 59] = [
     "gate",
     "label",
@@ -176,9 +176,13 @@ impl Sites {
         } else {
             Err("not selected at startup".into())
         };
-        let proj = ui
-            .messaging
-            .then(|| projection::find(&anchors, row_site.clone()));
+        let proj = ui.messaging.then(|| {
+            let content = match translation {
+                Some(ref tr) => tr.content.clone(),
+                None => projection::find_content(&anchors),
+            };
+            projection::find(&anchors, row_site.clone(), content)
+        });
         let spotify = spotify::find(&anchors);
         let blocked = blocked_messages::find(&anchors);
         let send_rest = send::find_rest(&anchors);
@@ -486,10 +490,10 @@ mod tests {
     /// Runs the whole search against the Phoenix of every target kept on disk
     /// (see `protoncord_hook::builds`), and the installed Phoenix, and prints
     /// which sites each finds and which features' checks pass. The installed
-    /// Phoenix, which is what runs, must find every site and pass every
-    /// check; the offline builds are reported, and docs/platforms.md says
-    /// what each lacks. Reading the newest offline must find what the
-    /// Windows loader's mapping does.
+    /// Phoenix, which is what runs, and the Windows x64 build kept offline
+    /// must find every site and pass every check; the other offline builds
+    /// are reported, and docs/platforms.md says what each lacks. Reading the
+    /// newest offline must find what the Windows loader's mapping does.
     #[test]
     fn locates_every_target_build() {
         let mut builds = protoncord_hook::builds::all();
@@ -516,7 +520,7 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
-            let required = target == "installed";
+            let required = target == "installed" || target == "win-x64";
             for (feature, result) in crate::startup::plan_results(&image, &sites, ui) {
                 if let Err(why) = result {
                     eprintln!("{target}: {feature} check fails: {why}");
@@ -578,6 +582,6 @@ mod tests {
                 );
             }
         }
-        assert!(failures.is_empty(), "the installed Phoenix is not fully supported:\n{}", failures.join("\n"));
+        assert!(failures.is_empty(), "a Windows x64 Phoenix is not fully supported:\n{}", failures.join("\n"));
     }
 }

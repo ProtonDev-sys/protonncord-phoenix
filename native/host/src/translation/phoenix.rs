@@ -10,6 +10,7 @@ use crate::{
     settings::{self, SharedString},
     sites::Site,
 };
+use iced_x86::{Code, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use std::{
     cell::RefCell,
@@ -19,7 +20,6 @@ use std::{
 
 pub(crate) const MENU_ANCHOR: &[u8] = b"MessageContextMenu";
 pub(crate) const CONTENT_ANCHOR: &[u8] = b"useMessageRenderedContent";
-pub(crate) const CONTENT_ID: &[u8] = b"\x10message-content-\xc0\x00";
 
 pub(crate) struct Found {
     pub(crate) menu: Site,
@@ -36,9 +36,6 @@ const MENU_MESSAGE_FIELD: Pattern = Pattern::new("48 8D 4A 70 E8 ?? ?? ?? ?? 90 
 /// (2498).
 const MENU_MESSAGE_IDS: Pattern = Pattern::new("4C 8B B8 D8 01 00 00 4C 8B B0 E0 01 00 00");
 const MENU_MESSAGE_ID_PAIR: Pattern = Pattern::new("0F 10 ?? D8 01 00 00");
-const MESSAGE_ARC: Pattern =
-    Pattern::new("48 8B 85 B0 70 00 00 48 8B 80 C0 07 00 00 48 89 85 08 71 00 00");
-const PARSE_MESSAGE: Pattern = Pattern::new("49 81 C2 C8 01 00 00");
 const ITEM_BASE: Pattern =
     Pattern::new("48 89 C8 B1 FF 88 88 A8 00 00 00 0F 10 02 0F 11 80 90 00 00 00");
 
@@ -53,27 +50,12 @@ fn unique(candidates: impl IntoIterator<Item = usize>, name: &str) -> Site {
 }
 
 pub(crate) fn find(anchors: &settings::Anchors) -> Found {
-    let image = anchors.image;
     let menu = unique(
         anchors.functions_loading(MENU_ANCHOR),
         "message context menu",
     );
-    let content = unique(
-        anchors
-            .functions_loading(CONTENT_ANCHOR)
-            .into_iter()
-            .filter(|&site| code::loads_text(image, site, b"[Original Message Deleted]").is_some()),
-        "message content builder",
-    );
-    let row = unique(
-        anchors
-            .functions_loading(CONTENT_ID)
-            .into_iter()
-            .flat_map(|site| image.call_references(&[site]))
-            .filter_map(|(_, at)| image.function(at).map(|(start, _)| start))
-            .filter(|&site| has(image, site, MESSAGE_ARC)),
-        "message row renderer",
-    );
+    let content = crate::projection::find_content(anchors);
+    let row = crate::projection::find_row(anchors);
     Found { menu, content, row }
 }
 
@@ -105,9 +87,10 @@ pub(crate) struct Plan {
     layout: Layout,
     /// Phoenix's icon for each `MENU_ICON_*` from 1, where this build has it.
     icons: [Option<u16>; ICONS.len()],
-    /// Translate's own half, the Markdown cache, or why this build lacks it.
-    /// The menu works without it: plugins' items need only the half above.
-    parse: Result<usize, String>,
+    /// Translate's own half, the Markdown cache and where the message ID is
+    /// in its key, or why this build lacks it. The menu works without it:
+    /// plugins' items need only the half above.
+    parse: Result<(usize, usize), String>,
 }
 
 /// The item of Phoenix's message menu whose icon each `MENU_ICON_*` is, by
@@ -184,27 +167,15 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Re
 
     let parse = (|| {
         let (content, row) = (content.clone()?, row.clone()?);
-        if !at(image, row, LARGE_ENTRY) || !has(image, row, MESSAGE_ARC) {
-            return Err("message row ABI changed".to_owned());
-        }
-        let content_toggle = code::loads_text(image, content, CONTENT_ANCHOR)
+        crate::projection::row(image, row)?;
+        let toggle = crate::projection::content_toggle(image, content)
             .ok_or("message rendering anchor changed")?;
-        let parser = calls_after(image, content, content_toggle)?
-            .get(2)
+        // The parser is given the toggle's answer, two calls on.
+        let parser = calls_after(image, content, toggle)?
+            .get(1)
             .ok_or("message parser is missing")?
             .target;
-        if !has(image, parser, PARSE_MESSAGE) {
-            return Err("message parser input changed".into());
-        }
-        let parse = chain(parser, 0).ok_or("message Markdown cache is missing")?;
-        if image
-            .function_code(parse)
-            .is_none_or(|bytes| bytes.len() != 0x784)
-            || !has(image, parse, Pattern::new("48 8B 85 C8 01 00 00 4C 8B 20"))
-        {
-            return Err("message Markdown cache ABI changed".into());
-        }
-        Ok(parse)
+        markdown_cache(image, parser)
     })();
 
     Ok(Plan {
@@ -216,6 +187,82 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site) -> Re
         icons,
         parse,
     })
+}
+
+/// The Markdown cache the message parser calls, `cache(out, store, &key,
+/// &text, track)` with the key and text in the parser's frame, and where
+/// the message ID is in the key. The parser fills the key itself (2208), or
+/// has the first function it calls fill one and copies it whole (2498).
+fn markdown_cache(image: &Image, parser: usize) -> Result<(usize, usize), String> {
+    let changed = || "message parser changed".to_owned();
+    let body = code::function(image, parser).ok_or_else(changed)?;
+    let calls = code::calls(&body);
+    let in_frame = |value: code::Value| matches!(value, code::Value::Frame(Register::RSP, _));
+    let caches: Vec<&code::Call> = calls
+        .iter()
+        .filter(|call| in_frame(call.args[0]) && in_frame(call.args[2]) && in_frame(call.args[3]))
+        .collect();
+    let [cache] = caches.as_slice() else {
+        return Err(changed());
+    };
+    let code::Value::Frame(_, key) = cache.args[2] else {
+        return Err(changed());
+    };
+    let (filler, copied) = if message_id_store(&body).is_some() {
+        (body, false)
+    } else {
+        let first = calls.first().filter(|call| call.at < cache.at && in_frame(call.args[0])).ok_or_else(changed)?;
+        (code::function(image, first.target).ok_or_else(changed)?, true)
+    };
+    // The text given is the message's content.
+    if !filler.iter().any(|instruction| {
+        instruction.code() == Code::Add_rm64_imm32 && instruction.immediate(1) == CONTENT as u64
+    }) {
+        return Err("message parser input changed".into());
+    }
+    let (base, displacement) = message_id_store(&filler).ok_or_else(changed)?;
+    let offset = match (copied, base) {
+        (false, Register::RSP) => displacement - key,
+        (true, Register::RCX) => displacement,
+        _ => return Err(changed()),
+    };
+    let offset = usize::try_from(offset).map_err(|_| changed())?;
+    if image.function(cache.target).is_none_or(|(start, _)| start != cache.target) || offset > 0x100 {
+        return Err("message Markdown cache ABI changed".into());
+    }
+    Ok((cache.target, offset))
+}
+
+/// Where `body` stores the message ID it loads: the first store of the
+/// register `mov reg, [message + MESSAGE_ID]` filled, as `(base,
+/// displacement)`. A store through rcx counts only while rcx is still the
+/// first argument.
+fn message_id_store(body: &[iced_x86::Instruction]) -> Option<(Register, i64)> {
+    let loaded = body.iter().position(|instruction| {
+        instruction.code() == Code::Mov_r64_rm64
+            && instruction.op1_kind() == OpKind::Memory
+            && instruction.memory_displacement64() == MESSAGE_ID as u64
+    })?;
+    let register = body[loaded].op0_register();
+    let store = (loaded + 1..body.len()).find(|&at| {
+        let instruction = &body[at];
+        instruction.code() == Code::Mov_rm64_r64
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.op1_register() == register
+    })?;
+    let base = body[store].memory_base();
+    if base == Register::RCX && code::argument_in(body, store, Register::RCX) != Some(Register::RCX) {
+        return None;
+    }
+    Some((base, body[store].memory_displacement64() as i64))
+}
+
+impl Plan {
+    /// Whether Translate's own half was found and checked, or why not.
+    #[cfg(test)]
+    pub(crate) fn translate(&self) -> Result<(), String> {
+        self.parse.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
 }
 
 /// Where this build keeps what the host sets in a native menu item.
@@ -264,6 +311,8 @@ static APPEND: OnceLock<AppendFn> = OnceLock::new();
 static BASE: OnceLock<BaseFn> = OnceLock::new();
 static ID: OnceLock<IdFn> = OnceLock::new();
 static PARSE: OnceLock<ParseFn> = OnceLock::new();
+/// Where the message ID is in the Markdown cache's key.
+static KEY_ID: OnceLock<usize> = OnceLock::new();
 
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     // SAFETY: all targets were checked by `plan`. Phoenix has not started.
@@ -277,8 +326,9 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         let orig = protoncord_hook::hook(image, plan.append, append as *const () as usize)?;
         let _ = APPEND.set(std::mem::transmute::<usize, AppendFn>(orig));
         let translate = match plan.parse {
-            Ok(target) => protoncord_hook::hook(image, target, parse as *const () as usize)
+            Ok((target, id)) => protoncord_hook::hook(image, target, parse as *const () as usize)
                 .map(|orig| {
+                    let _ = KEY_ID.set(id);
                     let _ = PARSE.set(std::mem::transmute::<usize, ParseFn>(orig));
                 }),
             Err(why) => Err(why),
@@ -579,9 +629,10 @@ unsafe extern "C" fn parse(
 ) -> Ptr {
     let orig = *PARSE.get().expect("Markdown cache original");
     let translated = std::panic::catch_unwind(|| {
-        // SAFETY: the first key field is the message ID. Input is either a
-        // borrowed string pair or a null tag followed by an Arc string pair.
-        let id = unsafe { key.read() };
+        // SAFETY: the plan found the message ID's place in the key. Input is
+        // either a borrowed string pair or a null tag followed by an Arc
+        // string pair.
+        let id = unsafe { key.cast::<u8>().add(*KEY_ID.get()?).cast::<u64>().read() };
         if !rebuild(id) {
             return None;
         }
@@ -627,9 +678,9 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
 mod tests {
     use super::*;
 
-    /// The message menu plans, with Phoenix's icon for every `MENU_ICON_*`,
-    /// on each Windows x64 Phoenix kept for the tests (docs/platforms.md).
-    /// Translate's own half may be missing on a build; the menu may not.
+    /// The message menu plans, with Phoenix's icon for every `MENU_ICON_*`
+    /// and Translate's own half, on each Windows x64 Phoenix kept for the
+    /// tests (docs/platforms.md).
     #[test]
     fn the_message_menu_plans_on_every_windows_build() {
         for (target, path) in protoncord_hook::builds::all() {
@@ -646,8 +697,9 @@ mod tests {
                 path.display(),
                 plan.layout,
                 plan.icons,
-                plan.parse.as_ref().map(|_| ())
+                plan.parse.as_ref().map(|&(_, id)| id)
             );
+            plan.translate().unwrap_or_else(|error| panic!("{}: Translate: {error}", path.display()));
             // An action item's base is 0x20 in; the icon and the disabled
             // flag lie inside the item.
             assert!(plan.layout.icon > 0x20 && plan.layout.disabled < plan.layout.size);
