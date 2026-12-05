@@ -63,6 +63,8 @@ mod sound;
 pub use sound::*;
 mod channels;
 pub use channels::*;
+mod lists;
+pub use lists::*;
 
 pub const ABI_MINOR: u16 = 9;
 pub const ABI_VERSION: u32 = ((ABI_MAJOR as u32) << 16) | ABI_MINOR as u32;

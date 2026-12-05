@@ -924,6 +924,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-clean-channel-name-plugin"
+version = "0.3.0"
+dependencies = [
+ "icu_normalizer",
+ "icu_properties",
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-clear-urls-plugin"
 version = "0.3.0"
 dependencies = [

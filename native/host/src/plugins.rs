@@ -75,6 +75,7 @@ use protoncord_phoenix_api::{
     AUDIO_INTERFACE_VERSION, AudioApiV1,
     ACCOUNT_INTERFACE_VERSION, AccountApiV1,
     MEMBER_LIST_INTERFACE_VERSION, MemberListApiV1,
+    LISTS_INTERFACE_VERSION, ListsApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -396,6 +397,7 @@ struct PluginContext {
     audio: AudioApiV1,
     account: AccountApiV1,
     member_list: MemberListApiV1,
+    lists: ListsApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -745,6 +747,13 @@ impl PluginContext {
                 set_decorator: extensions::set_member_decorator,
                 refresh: extensions::refresh_member_list,
             },
+            lists: ListsApiV1 {
+                struct_size: size_of::<ListsApiV1>() as u32,
+                version: LISTS_INTERFACE_VERSION,
+                context: null_mut(),
+                set_channel_namer: extensions::set_channel_namer,
+                refresh: extensions::refresh_lists,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -793,6 +802,7 @@ impl PluginContext {
             (&raw mut (*raw).audio.context).write(pointer);
             (&raw mut (*raw).account.context).write(pointer);
             (&raw mut (*raw).member_list.context).write(pointer);
+            (&raw mut (*raw).lists.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3242,6 +3252,7 @@ unsafe extern "C" fn host_get_interface(
                         (&raw const context.channels).cast()
                     }
                     LiveInterface::Account => (&raw const context.account).cast(),
+                    LiveInterface::Lists => (&raw const context.lists).cast(),
                     LiveInterface::Actions => {
                         // Members are kept from the first plugin that may ask.
                         crate::member_lists::watch();
