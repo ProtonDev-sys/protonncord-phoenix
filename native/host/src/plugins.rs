@@ -74,6 +74,7 @@ use protoncord_phoenix_api::{
     ACTIONS_INTERFACE_VERSION, ActionsApiV1,
     AUDIO_INTERFACE_VERSION, AudioApiV1,
     ACCOUNT_INTERFACE_VERSION, AccountApiV1,
+    MEMBER_LIST_INTERFACE_VERSION, MemberListApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -394,6 +395,7 @@ struct PluginContext {
     actions: ActionsApiV1,
     audio: AudioApiV1,
     account: AccountApiV1,
+    member_list: MemberListApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -736,6 +738,13 @@ impl PluginContext {
                 context: null_mut(),
                 sessions: account::sessions,
             },
+            member_list: MemberListApiV1 {
+                struct_size: size_of::<MemberListApiV1>() as u32,
+                version: MEMBER_LIST_INTERFACE_VERSION,
+                context: null_mut(),
+                set_decorator: extensions::set_member_decorator,
+                refresh: extensions::refresh_member_list,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -783,6 +792,7 @@ impl PluginContext {
             (&raw mut (*raw).actions.context).write(pointer);
             (&raw mut (*raw).audio.context).write(pointer);
             (&raw mut (*raw).account.context).write(pointer);
+            (&raw mut (*raw).member_list.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3238,6 +3248,7 @@ unsafe extern "C" fn host_get_interface(
                         (&raw const context.actions).cast()
                     }
                     LiveInterface::Audio => (&raw const context.audio).cast(),
+                    LiveInterface::MemberList => (&raw const context.member_list).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

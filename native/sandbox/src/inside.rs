@@ -1287,6 +1287,14 @@ unsafe extern "C" fn header_refresh(_: *mut c_void) -> Status {
     status(host::HEADER_REFRESH, |_| {})
 }
 
+unsafe extern "C" fn member_list_set_decorator(_: *mut c_void, decorator: Option<MemberListFn>, user: *mut c_void) -> Status {
+    register(host::MEMBER_LIST_SET_DECORATOR, decorator.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn member_list_refresh(_: *mut c_void) -> Status {
+    status(host::MEMBER_LIST_REFRESH, |_| {})
+}
+
 unsafe extern "C" fn navigation_current(_: *mut c_void, channel: *mut u64) -> Status {
     if channel.is_null() || !channel.is_aligned() {
         return INVALID_ARGUMENT;
@@ -2014,6 +2022,7 @@ struct Tables {
     actions: ActionsApiV1,
     audio: AudioApiV1,
     account: AccountApiV1,
+    member_list: MemberListApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -2055,6 +2064,7 @@ impl Tables {
             protocol::ACTIONS => (&raw const self.actions).cast(),
             protocol::AUDIO => (&raw const self.audio).cast(),
             protocol::ACCOUNT => (&raw const self.account).cast(),
+            protocol::MEMBER_LIST => (&raw const self.member_list).cast(),
             _ => null(),
         }
     }
@@ -2343,6 +2353,13 @@ static TABLES: Tables = Tables {
         members: actions_members,
         friend_invites: actions_friend_invites,
         now_playing: actions_now_playing,
+    },
+    member_list: MemberListApiV1 {
+        struct_size: size_of::<MemberListApiV1>() as u32,
+        version: MEMBER_LIST_INTERFACE_VERSION,
+        context: null_mut(),
+        set_decorator: member_list_set_decorator,
+        refresh: member_list_refresh,
     },
     audio: AudioApiV1 {
         struct_size: size_of::<AudioApiV1>() as u32,

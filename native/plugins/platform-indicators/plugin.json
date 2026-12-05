@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.platform-indicators",
+  "name": "PlatformIndicators",
+  "version": "0.1.0",
+  "library": "protonncord_platform_indicators_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["member_list", "settings", "storage"],
+  "permissions": { "account": ["conversations"], "discord": ["interface"] },
+  "description": "Shows which devices people are on in the member list.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Appearance", "Activity"],
+  "settings": {
+    "title": "PlatformIndicators",
+    "description": "Shows which devices people are on in the member list.",
+    "items": [
+      {"kind": "switch", "id": "words", "title": "Words", "subtitle": "Desktop, Mobile, Web or Console in place of 🖥️ 📱 🌐 🎮", "checked": false},
+      {"kind": "switch", "id": "bots", "title": "Bots", "subtitle": "Show bots' devices too", "checked": false}
+    ]
+  }
+}

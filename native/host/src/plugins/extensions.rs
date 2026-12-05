@@ -21,6 +21,7 @@ pub(super) fn revoke(owner: u64) {
     crate::send::set_send_hook(owner, None);
     crate::render::revoke(owner);
     crate::header::revoke(owner);
+    crate::member_rows::revoke(owner);
     crate::metrics::revoke(owner);
     crate::net::revoke(owner);
     crate::devices::revoke(owner);
@@ -418,6 +419,71 @@ pub(super) unsafe extern "C" fn navigation_set_start_channel(context: *mut c_voi
         let Ok(home) = crate::home_directory() else { return ERROR };
         crate::navigation::set_start_channel(&home.join("data"), &context.id, channel)
     })
+}
+
+pub(super) unsafe extern "C" fn set_member_decorator(
+    context: *mut c_void,
+    decorator: Option<protoncord_phoenix_api::MemberListFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "member_list", &["account:conversations", "discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(decorator) = decorator else {
+            crate::member_rows::set_decorator(owner, None);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let call: crate::member_rows::Decorator = Box::new(move |guild, member, channel, json| {
+            // A draining or faulted plugin changes nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_member_row };
+            // SAFETY: the plugin registered `decorator` with `user`; the
+            // text and sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(decorator(user as *mut c_void, guild, member, channel, PcStr::from_borrowed(json), &sink))
+            });
+            (answer == i32::from(protoncord_phoenix_api::MEMBER_LIST_CHANGE)).then_some(output)
+        });
+        crate::member_rows::set_decorator(owner, Some(call));
+        if !context.generation.is_active() {
+            crate::member_rows::set_decorator(owner, None);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn refresh_member_list(context: *mut c_void) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "member_list", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::member_rows::refresh(context.generation.id());
+        OK
+    })
+}
+
+/// Collects a member row decorator's answer, refusing one longer than a
+/// decorator may write.
+unsafe extern "C" fn write_member_row(context: *mut c_void, part: PcStr) {
+    // SAFETY: the sink's context is the `String` the host lent with it;
+    // the part is lent for the call.
+    let (output, part) = unsafe { (&mut *context.cast::<String>(), part.as_str()) };
+    if let Ok(part) = part {
+        if output.len() + part.len() <= protoncord_phoenix_api::MAX_MEMBER_LIST_OUTPUT {
+            output.push_str(part);
+        } else {
+            output.clear();
+            output.push('!');
+        }
+    }
 }
 
 /// Collects a decorator's answer into the `String` at `context`, refusing

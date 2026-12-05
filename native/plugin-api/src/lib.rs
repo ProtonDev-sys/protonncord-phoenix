@@ -47,6 +47,8 @@ mod render;
 pub use render::*;
 mod header;
 pub use header::*;
+mod member_list;
+pub use member_list::*;
 mod navigation;
 pub use navigation::*;
 mod system;

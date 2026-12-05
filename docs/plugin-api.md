@@ -142,7 +142,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio`, `account` and `sound`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio`, `account`, `sound` and `member_list`.
 
 ## Host APIs
 
@@ -720,6 +720,42 @@ Servers, their roles, and the roles of their members, as Phoenix holds them. Not
 It is a new table, not added to an older one, at interface index 31.
 
 In Rust: `host.channels()?` with `guild(id)`, `member(guild, user)`, `guilds()` and `channel(id)`, each a `Result<String, Status>`. The kit's `servers` module parses them (`servers::guild`, `servers::member`, `servers::channel_guild`) and names the permission bits in Discord's order (`servers::permission_names`).
+
+### `protoncord.member_list` v1 (`member_list`, since 1.9)
+
+Changes the member rows of a server's member list: the name, its colour and short tags after it. Nothing is sent or saved; only this window draws them differently.
+
+`set_decorator(decorator, user)` sets, or with `NULL` removes, the plugin's decorator. It is called with each member whose row the list is about to draw: the server, the member's user ID, the channel whose list it is, and a JSON object:
+
+```json
+{"guild_id": "1300000000000000000", "channel_id": "1300000000000000001",
+ "id": "1300000000000000002", "name": "Some One", "color": "#e91e63",
+ "status": "idle", "bot": false, "owner": false, "permissions": "8192",
+ "roles": [{"id": "1300000000000000003", "name": "Mods", "color": "#e91e63",
+            "position": 4, "permissions": "8192", "hoist": true,
+            "managed": false, "mentionable": true}],
+ "presence": {"status": "idle", "client_status": {"mobile": "idle"},
+              "activities": [{"type": 2, "name": "Spotify", "details": "Song", "state": "Artist"}]},
+ "communication_disabled_until": null}
+```
+
+- `name` and `color`: what the row shows, as decorators before this one left them. `color` is `null` when the name has none.
+- `status`: the status the row shows, `online`, `idle`, `dnd` or `offline`.
+- `owner`, `roles` and `permissions`: as `protoncord.header` gives them for an author.
+- `presence`: the last presence Discord sent for them since a member list decorator was set (in the member list, member chunks and `PRESENCE_UPDATE`), or `null` before one came. `client_status` has their status on each kind of device they are on: `desktop`, `mobile`, `web` or `embedded` (a console). Each activity keeps `type`, `name`, `details`, `state`, `application_id`, `sync_id`, `party`, `timestamps` and `assets` where Discord sent them.
+- `communication_disabled_until`: when their timeout ends, as Discord writes it (`2030-01-01T00:00:00+00:00`), or `null`. Discord leaves it after the timeout has ended, so compare it with the time now.
+
+It returns `PC_MEMBER_LIST_PASS`, or `PC_MEMBER_LIST_CHANGE` having written a JSON object, at most `PC_MAX_MEMBER_LIST_OUTPUT` (16 KiB), with any of:
+
+- `name`: text to show in place of the name (one line, at most 128 bytes);
+- `color`: `"#rrggbb"` for the name;
+- `tags`: short texts shown after the name, each after a ` · ` (at most 4, each at most 32 bytes).
+
+Decorators from several plugins run in the order they were set, each given the name the one before it left; a later colour wins, and tags are drawn in order. Tags are part of the name: they take its colour and its display name font, and a row too narrow for both cuts them off with an ellipsis, as Phoenix cuts long names. A name Phoenix draws with a role's gradient keeps the gradient whatever colour is answered.
+
+The list never waits for a decorator. It is asked on the host's own threads once for each revision of a member (the name, colour, status, roles, presence, timeout and channel), and the row is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every row: call it when the plugin's options change, or as a time it shows moves on. A plugin that keeps a decorator waiting more than three seconds is ended. The headings of the list (a role's, **Online**, **Offline**) are not decorated. The decorator ends when the plugin unloads. Needs `account: conversations` and `discord: interface`; `refresh` needs `discord: interface`. Without the member list in this Phoenix build the interface is not offered (**ProtonnCord → Developer** says why).
+
+In Rust: `host.member_list()?.set(|row| ...)` with `Listed { guild, member, channel, json }`, returning `Option<String>`, and `host.member_list()?.refresh()`. The `member_list` module of `protonncord-plugin-kit` reads the JSON into a `Listed` (with `Presence` and `Role`s) and `iso_millis` reads a time such as `communication_disabled_until`; answers are written with the `header` module's `Decoration`, whose `time` is ignored here.
 
 ## Options in Rust
 

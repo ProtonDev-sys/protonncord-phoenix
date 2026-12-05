@@ -185,7 +185,7 @@ Needs: author-line decorations from `header` (live), and `profiles`
 | UserMessagesPronouns | Shows the author's pronouns after their name on the author line | done: from the profile once Phoenix has loaded it, which it does when the profile is opened |
 | ShowBadgesInChat | Shows the message author's badges beside their name in chat | done: as short text names, at most three, not icons; from the profile once Phoenix has loaded it |
 | ShowRolesInChat | Show people's highest role in chat | done: the role is a plain text tag, without Equicord's icon or colour, and roles are hidden from a setting rather than a role's menu |
-| MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | done for author lines: server-wide permissions, without channel overwrites; the member list and profiles are not tagged |
+| MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | done for author lines and the member list: server-wide permissions, without channel overwrites; profiles are not tagged |
 | FriendshipRanks | Shows the rank of a friendship, by how long it has lasted, on a friend's profile | done: a line under the bio rather than a badge |
 | FriendTags | Tag friends and filter the friends list by tag | planned: needs the friends list's rows and search, which plugins cannot change |
 | Timezones | Shows what time it was for a message's author on its author line | done |
@@ -260,7 +260,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | PauseInvitesForever | Brings back the option to pause invites indefinitely that Discord removed | planned: pausing invites changes a server's settings, which tests may not do |
 | BetterInvites | See invites expiration date, view inviter profile and preview servers before joining by clicking the name | planned: Phoenix's invite embeds are not mapped yet, and previewing a server needs Discord's invite request from a plugin |
 | BetterBanReasons | Your own ban reasons to pick from | planned: a check would open the ban dialog on a member of a server the test account moderates; tests do not ban |
-| ShowTimeoutDuration | Show how long a timeout lasts | planned: a member's timeout is in Phoenix's member entry (`communication_disabled_until`), but a live check needs a timed-out member and the test account must not time anyone out |
+| ShowTimeoutDuration | Show how long a timeout lasts | done for the member list: the time left after the name; messages do not show it, as Phoenix tells plugins of timeouts only there |
 | KeepCurrentChannel | Attempt to navigate to the channel you were in before switching accounts or loading Discord | done |
 | FrequentQuickSwitcher | Rewrites and filters the quick switcher results to be your most frequent channels | planned: Phoenix keeps its own history (`quick_switcher.channel_history`); the switcher's results are not mapped yet |
 | RecentDMSwitcher | Switch between recent DMs with a shortcut | planned: `chat.jump` can open a DM, but plugins cannot take a keyboard shortcut yet (keybinds are next for `protoncord.commands` on the roadmap) |
@@ -276,7 +276,7 @@ Needs: `protoncord.users` and `protoncord.profiles`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| PlatformIndicators | Show indicators in the member list | planned: needs a place to draw icons beside names in the member and DM lists, not found yet |
+| PlatformIndicators | Show indicators in the member list | done for the member list: symbols or words after the name, not coloured by status; the DM list and profiles are not covered |
 | ShowConnections | Show someone's connected accounts in their profile | left out: Phoenix's popout and full profile already show connected accounts (seen live) |
 | UserVoiceShow | Show a user's Voice Channel indicator in their profile next to the name | planned: Phoenix's profile already has a voice card with a join button (`nav/profile/voice_card.rs`), not seen live because tests may not join voice; the member list and message indicators need places in those lists, not found yet |
 | BetterActivities | Shows activity icons in the member list and allows showing all activities | planned: needs a place to draw icons in the member list, not found yet |

@@ -82,7 +82,7 @@ pub(crate) fn role(value: &Value) -> Role {
     }
 }
 
-fn id(value: &Value) -> u64 {
+pub(crate) fn id(value: &Value) -> u64 {
     match value {
         Value::String(text) => text.parse().unwrap_or(0),
         Value::Number(number) => number.as_u64().unwrap_or(0),

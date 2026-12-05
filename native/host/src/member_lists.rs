@@ -11,8 +11,13 @@
 //! This keeps who they name, per server, as Discord's own client does in
 //! its member store. Nothing is kept until a plugin asks for the actions
 //! interface, and a server keeps at most `MOST_MEMBERS` people.
+//!
+//! While a plugin decorates the member list (`member_rows.rs`), the same
+//! dispatches and `PRESENCE_UPDATE` also give each person's presence (their
+//! status on each kind of device and their activities) and when a timeout
+//! ends, which Phoenix shows in its own way or not at all.
 
-use protoncord_phoenix_api::{EVENT_MESSAGE_CREATE, EVENT_TYPING_START};
+use protoncord_phoenix_api::{EVENT_MESSAGE_CREATE, EVENT_PRESENCE_UPDATE, EVENT_TYPING_START};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,8 +36,14 @@ const MOST_GUILDS: usize = 200;
 const MOST_MEMBERS: usize = 5000;
 const MOST_CHANNELS: usize = 20_000;
 
+const MOST_PRESENCES: usize = 20_000;
+const MOST_TIMEOUTS: usize = 5000;
+
 static WATCHING: AtomicBool = AtomicBool::new(false);
+/// Presences and timeouts are kept too.
+static PRESENCES: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State { guilds: None, channels: None, counts: None });
+static SEEN: Mutex<Seen> = Mutex::new(Seen { presences: None, timeouts: None });
 
 /// Starts keeping members; called when a plugin is given the actions
 /// interface.
@@ -47,10 +58,19 @@ pub(crate) fn watching() -> bool {
     WATCHING.load(Ordering::Acquire)
 }
 
+/// Starts keeping presences and timeouts as well; called when a plugin
+/// decorates the member list.
+pub(crate) fn watch_presences() {
+    PRESENCES.store(true, Ordering::Release);
+    watch();
+}
+
 /// Whether the events hook should copy a dispatch of `kind` for this
 /// module.
 pub(crate) fn wants(kind: u32) -> bool {
-    watching() && matches!(kind, MEMBER_LIST | MEMBERS_CHUNK | EVENT_MESSAGE_CREATE | EVENT_TYPING_START)
+    watching()
+        && (matches!(kind, MEMBER_LIST | MEMBERS_CHUNK | EVENT_MESSAGE_CREATE | EVENT_TYPING_START)
+            || (kind == EVENT_PRESENCE_UPDATE && PRESENCES.load(Ordering::Acquire)))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -173,6 +193,13 @@ pub(crate) fn name_of(guild: u64, user: u64) -> Option<String> {
 /// Reads one dispatch the events hook copied.
 pub(crate) fn learn(kind: u32, data: &[u8]) {
     let Ok(value) = serde_json::from_slice::<Value>(data) else { return };
+    if PRESENCES.load(Ordering::Acquire) {
+        let seen = seen(kind, &value);
+        if !seen.is_empty() {
+            let changed = remember(seen);
+            crate::member_rows::changed(&changed);
+        }
+    }
     let (guild, channel, found) = named(kind, &value);
     if guild == 0 {
         return;
@@ -238,9 +265,186 @@ pub(crate) fn to_json(members: &[Member]) -> String {
     .to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Presences and timeouts
+
+/// What a dispatch says of one person.
+#[derive(Clone, Debug, PartialEq)]
+enum Fact {
+    /// `{status, client_status, activities}`.
+    Presence(u64, Value),
+    /// When the person's timeout in a server ends, or `None` for none.
+    Timeout(u64, u64, Option<String>),
+}
+
+struct Seen {
+    presences: Option<Bounded<u64, Value>>,
+    timeouts: Option<Bounded<(u64, u64), String>>,
+}
+
+/// A presence object as kept: only what the member list needs.
+fn presence_of(presence: &Value) -> Value {
+    let activities: Vec<Value> = presence["activities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|activity| {
+            let mut kept = serde_json::Map::new();
+            for key in ["type", "name", "details", "state", "application_id", "sync_id", "party", "timestamps", "assets"] {
+                if let Some(value) = activity.get(key).filter(|value| !value.is_null()) {
+                    kept.insert(key.into(), value.clone());
+                }
+            }
+            Value::Object(kept)
+        })
+        .collect();
+    json!({
+        "status": presence["status"].as_str().unwrap_or("offline"),
+        "client_status": presence["client_status"].as_object().cloned().unwrap_or_default(),
+        "activities": activities,
+    })
+}
+
+/// A member object's timeout, if it says.
+fn timeout_of(guild: u64, member: &Value, user: u64) -> Option<Fact> {
+    if guild == 0 || user == 0 || !member.is_object() {
+        return None;
+    }
+    let until = member.get("communication_disabled_until")?;
+    Some(Fact::Timeout(guild, user, until.as_str().map(str::to_owned)))
+}
+
+/// The presences and timeouts a dispatch tells of.
+fn seen(kind: u32, value: &Value) -> Vec<Fact> {
+    let guild = id(&value["guild_id"]);
+    let mut facts = Vec::new();
+    match kind {
+        MEMBER_LIST => {
+            for op in value["ops"].as_array().into_iter().flatten() {
+                let items = op["items"].as_array().map_or_else(|| vec![&op["item"]], |items| items.iter().collect());
+                for item in items {
+                    let member = &item["member"];
+                    let user = id(&member["user"]["id"]);
+                    if user == 0 {
+                        continue;
+                    }
+                    if member["presence"].is_object() {
+                        facts.push(Fact::Presence(user, presence_of(&member["presence"])));
+                    }
+                    facts.extend(timeout_of(guild, member, user));
+                }
+            }
+        }
+        MEMBERS_CHUNK => {
+            for member in value["members"].as_array().into_iter().flatten() {
+                facts.extend(timeout_of(guild, member, id(&member["user"]["id"])));
+            }
+            for presence in value["presences"].as_array().into_iter().flatten() {
+                let user = id(&presence["user"]["id"]);
+                if user != 0 {
+                    facts.push(Fact::Presence(user, presence_of(presence)));
+                }
+            }
+        }
+        EVENT_PRESENCE_UPDATE => {
+            let user = id(&value["user"]["id"]);
+            if user != 0 {
+                facts.push(Fact::Presence(user, presence_of(value)));
+            }
+        }
+        EVENT_MESSAGE_CREATE => facts.extend(timeout_of(guild, &value["member"], id(&value["author"]["id"]))),
+        _ => {}
+    }
+    facts
+}
+
+/// Keeps `facts`; returns the people whose presence or timeout changed.
+fn remember(facts: Vec<Fact>) -> Vec<u64> {
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut changed = Vec::new();
+    for fact in facts {
+        match fact {
+            Fact::Presence(user, presence) => {
+                let presences = seen.presences.get_or_insert_with(|| Bounded::new(MOST_PRESENCES));
+                if presences.values.get(&user) != Some(&presence) {
+                    match presences.values.get_mut(&user) {
+                        Some(known) => *known = presence,
+                        None => presences.insert(user, presence),
+                    }
+                    changed.push(user);
+                }
+            }
+            Fact::Timeout(guild, user, until) => {
+                let timeouts = seen.timeouts.get_or_insert_with(|| Bounded::new(MOST_TIMEOUTS));
+                if timeouts.values.get(&(guild, user)) != until.as_ref() {
+                    match until {
+                        Some(until) => match timeouts.values.get_mut(&(guild, user)) {
+                            Some(known) => *known = until,
+                            None => timeouts.insert((guild, user), until),
+                        },
+                        None => {
+                            timeouts.values.remove(&(guild, user));
+                        }
+                    }
+                    changed.push(user);
+                }
+            }
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    changed
+}
+
+/// The last presence a dispatch gave for `user`.
+pub(crate) fn presence(user: u64) -> Option<Value> {
+    SEEN.lock().unwrap_or_else(PoisonError::into_inner).presences.as_ref()?.values.get(&user).cloned()
+}
+
+/// When `user`'s timeout in `guild` ends, as Discord wrote it, if a
+/// dispatch said they have one.
+pub(crate) fn timeout(guild: u64, user: u64) -> Option<String> {
+    SEEN.lock().unwrap_or_else(PoisonError::into_inner).timeouts.as_ref()?.values.get(&(guild, user)).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presences_and_timeouts_are_read_from_the_member_list() {
+        let list = json!({"guild_id": "9", "ops": [{"op": "SYNC", "range": [0, 99], "items": [
+            {"group": {"id": "online", "count": 1}},
+            {"member": {"user": {"id": "1"}, "communication_disabled_until": "2030-01-01T00:00:00+00:00",
+                "presence": {"user": {"id": "1"}, "status": "idle", "client_status": {"mobile": "idle"},
+                    "activities": [{"type": 2, "name": "Spotify", "details": "Song", "state": "Artist", "created_at": 5}]}}}
+        ]}]});
+        let facts = seen(MEMBER_LIST, &list);
+        assert_eq!(
+            facts,
+            [
+                Fact::Presence(1, json!({"status": "idle", "client_status": {"mobile": "idle"},
+                    "activities": [{"type": 2, "name": "Spotify", "details": "Song", "state": "Artist"}]})),
+                Fact::Timeout(9, 1, Some("2030-01-01T00:00:00+00:00".into())),
+            ]
+        );
+        let update = json!({"guild_id": "9", "user": {"id": "2"}, "status": "online", "client_status": {"desktop": "online"}, "activities": []});
+        assert_eq!(seen(EVENT_PRESENCE_UPDATE, &update), [Fact::Presence(2, json!({"status": "online", "client_status": {"desktop": "online"}, "activities": []}))]);
+        let message = json!({"guild_id": "9", "author": {"id": "3"}, "member": {"communication_disabled_until": null}});
+        assert_eq!(seen(EVENT_MESSAGE_CREATE, &message), [Fact::Timeout(9, 3, None)]);
+    }
+
+    #[test]
+    fn only_changes_are_reported() {
+        let first = remember(vec![Fact::Presence(77, json!({"status": "online"}))]);
+        assert_eq!(first, [77]);
+        assert!(remember(vec![Fact::Presence(77, json!({"status": "online"}))]).is_empty());
+        assert_eq!(remember(vec![Fact::Timeout(5, 77, Some("x".into()))]), [77]);
+        assert_eq!(timeout(5, 77).as_deref(), Some("x"));
+        assert_eq!(remember(vec![Fact::Timeout(5, 77, None)]), [77]);
+        assert_eq!(timeout(5, 77), None);
+        assert_eq!(presence(77), Some(json!({"status": "online"})));
+    }
 
     #[test]
     fn a_member_list_names_its_members() {

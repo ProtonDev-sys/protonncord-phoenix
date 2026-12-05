@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.show-timeout-duration",
+  "name": "ShowTimeoutDuration",
+  "version": "0.1.0",
+  "library": "protonncord_show_timeout_duration_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["member_list", "settings", "tasks"],
+  "permissions": { "account": ["conversations"], "discord": ["interface"] },
+  "description": "Shows how long a timeout has left in the member list.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility", "Servers"],
+  "settings": {
+    "title": "ShowTimeoutDuration",
+    "description": "Shows how long a timeout has left in the member list.",
+    "items": [
+      {"kind": "text", "title": "Member list", "subtitle": "The time left goes after a timed-out member's name"}
+    ]
+  }
+}

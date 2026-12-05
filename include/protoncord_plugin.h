@@ -945,6 +945,39 @@ typedef struct pc_header_api_v1 {
     /* The decorator's answers changed: every author line shown is asked again. */
     pc_status (PC_CALL *refresh)(void *context);
 } pc_header_api_v1;
+
+/* Lookup "protoncord.member_list" (since 1.9) with the "member_list"
+ * capability: the rows of Phoenix's member list. The decorator is called on
+ * a host worker thread with each member whose row is about to be drawn: the
+ * server, the member's user ID, the channel whose list it is, and a JSON
+ * object describing the row (name, color, status, bot, owner, roles,
+ * permissions, presence and communication_disabled_until). It returns
+ * PC_MEMBER_LIST_PASS, or PC_MEMBER_LIST_CHANGE having written a JSON object
+ * (at most PC_MAX_MEMBER_LIST_OUTPUT bytes): "name" to show instead, "color"
+ * ("#rrggbb") for the name and "tags" (short texts after the name). The
+ * answer is kept until what the row is told changes or refresh is called.
+ * set_decorator needs the account: conversations and discord: interface
+ * permissions. */
+#define PC_MEMBER_LIST_PASS 0u
+#define PC_MEMBER_LIST_CHANGE 1u
+#define PC_MAX_MEMBER_LIST_OUTPUT (16u << 10)
+typedef uint8_t (PC_CALL *pc_member_list_fn)(
+    void *user,
+    uint64_t guild,
+    uint64_t member,
+    uint64_t channel,
+    pc_str json,
+    const pc_text_sink_v1 *sink
+);
+typedef struct pc_member_list_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Sets, or with NULL removes, this plugin's decorator. */
+    pc_status (PC_CALL *set_decorator)(void *context, pc_member_list_fn decorator, void *user);
+    /* The decorator's answers changed: every row shown is asked again. */
+    pc_status (PC_CALL *refresh)(void *context);
+} pc_member_list_api_v1;
 /* Lookup "protoncord.navigation" (since 1.9) with the "navigation"
  * capability: the channel open in Phoenix's main view, and the channel
  * Phoenix opens when it starts. current writes the channel open now, or
@@ -1399,6 +1432,7 @@ static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 static_assert(sizeof(pc_expressions_api_v1) == 48, "unexpected pc_expressions_api_v1 layout");
 static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
+static_assert(sizeof(pc_member_list_api_v1) == 32, "unexpected pc_member_list_api_v1 layout");
 static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
@@ -1454,6 +1488,7 @@ _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 _Static_assert(sizeof(pc_expressions_api_v1) == 48, "unexpected pc_expressions_api_v1 layout");
 _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
+_Static_assert(sizeof(pc_member_list_api_v1) == 32, "unexpected pc_member_list_api_v1 layout");
 _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");

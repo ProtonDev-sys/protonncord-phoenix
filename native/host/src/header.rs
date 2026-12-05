@@ -652,7 +652,7 @@ fn hsla(rgb: u32) -> [f32; 4] {
 
 /// An `Arc<str>` of `text` that is never freed: Phoenix keeps clones of a
 /// name it is given, so each name is made once and kept.
-fn intern_name(text: &str) -> (usize, usize) {
+pub(crate) fn intern_name(text: &str) -> (usize, usize) {
     static NAMES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
     let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
     let arc = *names.entry(text.to_owned()).or_insert_with(|| {

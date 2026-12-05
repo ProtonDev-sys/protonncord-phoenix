@@ -1343,6 +1343,18 @@ impl Inner {
             host::HEADER_REFRESH => {
                 reply.i32(self.with(protocol::HEADER, |table: &HeaderApiV1| unsafe { (table.refresh)(table.context) }));
             }
+            host::MEMBER_LIST_SET_DECORATOR => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::MEMBER_LIST, |table: &MemberListApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    // A decorator is called as a renderer is: one signature.
+                    (table.set_decorator)(table.context, set.then_some(remote_render as MemberListFn), user)
+                }));
+            }
+            host::MEMBER_LIST_REFRESH => {
+                reply.i32(self.with(protocol::MEMBER_LIST, |table: &MemberListApiV1| unsafe { (table.refresh)(table.context) }));
+            }
             host::NAVIGATION_CURRENT => {
                 let mut channel = 0u64;
                 reply.i32(self.with(protocol::NAVIGATION, |table: &NavigationApiV1| unsafe {

@@ -1596,6 +1596,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-platform-indicators-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-platform-spoofer-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1782,6 +1791,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-show-timeout-duration-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]
