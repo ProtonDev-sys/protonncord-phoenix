@@ -240,22 +240,44 @@ pub(crate) fn plan(
         .iter()
         .position(|call| call.target == sync_fn)
         .ok_or("update_saturation_inner no longer calls WindowThemes::sync_with_global")?;
-    if sync_idx < 6 {
-        return Err("update_saturation_inner call layout changed".into());
-    }
-    let try_global = calls[2].target;
-    let resolve_palettes = calls[sync_idx - 6].target;
-    let drop_slot = calls[sync_idx - 5].target;
-    let set_global = calls[sync_idx - 3].target;
+    // Found by what each call is given rather than by index: 2208 makes a
+    // call before the first and another just before the sync that 2498
+    // does not. The first call with an output in the frame reads the
+    // global's slot; `try_global` follows it.
+    let layout = || "update_saturation_inner call layout changed".to_owned();
+    let first_out = calls
+        .iter()
+        .position(|call| matches!(call.args[0], Value::Frame(..)))
+        .ok_or_else(layout)?;
+    let try_global = calls.get(first_out + 1).ok_or_else(layout)?.target;
+    // The new `ManaTheme` (0xC0 bytes) is copied into the frame last of all
+    // before `set_global` takes it.
+    let copy = calls[..sync_idx]
+        .iter()
+        .rposition(|call| call.args[2] == Value::Immediate(0xC0))
+        .ok_or_else(layout)?;
+    let set_global = calls.get(copy + 1).filter(|_| copy + 1 < sync_idx).ok_or_else(layout)?.target;
+    // `resolve_palettes` writes the copied value's palettes, then the old
+    // slot is dropped.
+    let resolve = calls[..copy]
+        .iter()
+        .rposition(|call| matches!(call.args[0], Value::Frame(..)) && call.args[1] == calls[copy].args[1])
+        .ok_or_else(layout)?;
+    let resolve_palettes = calls[resolve].target;
+    let drop_slot = calls.get(resolve + 1).ok_or_else(layout)?.target;
 
     // 3. Locate `__rust_alloc` inside `App::set_global::<ManaTheme>` via `(0xC0, 8)`.
     let set_global_body = code::function(image, set_global).ok_or("set_global is unmapped")?;
+    // 2208 calls it directly; 2498 calls an `alloc(align, size)` helper.
     let rust_alloc = code::calls(&set_global_body)
         .into_iter()
-        .find(|call| {
-            call.args[0] == Value::Immediate(0xC0) && call.args[1] == Value::Immediate(8)
+        .find_map(|call| match call.args {
+            [Value::Immediate(0xC0), Value::Immediate(8), ..] => Some(call.target),
+            [Value::Immediate(8), Value::Immediate(0xC0), ..] => {
+                crate::settings::rust_alloc_in(image, call.target)
+            }
+            _ => None,
         })
-        .map(|call| call.target)
         .ok_or("cannot locate Phoenix __rust_alloc in set_global::<ManaTheme>")?;
 
     // 4. Cross-check `ArcInner<Colors>` deallocation size inside `drop_resolved_slot`

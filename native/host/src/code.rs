@@ -176,6 +176,55 @@ pub(crate) fn names_source(image: &Image, function: usize, suffix: &[u8]) -> boo
     })
 }
 
+/// Which of the function's incoming argument registers (rcx, rdx, r8, r9)
+/// `register` still holds a copy of just before `body[index]`, following
+/// `mov reg, reg` copies in a straight walk from the entry. Any other write
+/// to a register, and any call for the volatile ones, ends what it holds.
+pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register) -> Option<Register> {
+    let mut info = InstructionInfoFactory::new();
+    // What each full 64-bit register holds: the argument it was copied from.
+    let mut holds: Vec<(Register, Register)> = ARGS.iter().map(|&arg| (arg, arg)).collect();
+    for instruction in body.get(..index)? {
+        if instruction.mnemonic() == Mnemonic::Call {
+            holds.retain(|&(held, _)| {
+                !matches!(
+                    held,
+                    Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
+                )
+            });
+            continue;
+        }
+        let copied = (instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op0_register().is_gpr64()
+            && instruction.op1_register().is_gpr64())
+        .then(|| {
+            holds
+                .iter()
+                .find(|&&(held, _)| held == instruction.op1_register())
+                .map(|&(_, argument)| argument)
+        })
+        .flatten();
+        for used in info.info(instruction).used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+            ) {
+                let written = used.register().full_register();
+                holds.retain(|&(held, _)| held != written);
+            }
+        }
+        if let Some(argument) = copied {
+            holds.push((instruction.op0_register(), argument));
+        }
+    }
+    holds
+        .iter()
+        .find(|&&(held, _)| held == register.full_register())
+        .map(|&(_, argument)| argument)
+}
+
 /// The displacement of a memory operand, if it is `[base + disp]`.
 pub(crate) fn displacement(instruction: &Instruction, base: Register) -> Option<usize> {
     (instruction.memory_base() == base && instruction.memory_index() == Register::None)

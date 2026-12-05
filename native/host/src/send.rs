@@ -26,25 +26,39 @@
 //! docs/phoenix-internals.md.
 
 use crate::{code, log, policy, settings, sites::Site};
+use iced_x86::{Code, Register};
 use protoncord_hook::{Image, memory};
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     collections::VecDeque,
-    sync::{Mutex, OnceLock, PoisonError, RwLock, atomic::Ordering},
+    sync::{Mutex, OnceLock, PoisonError, RwLock, atomic::{AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
-/// Loaded only by `CreateMessage`'s body construction: its field names.
-pub(crate) const BODY_ANCHOR: &[u8] = b"CreateMessagemobile_network_type";
-/// Loaded only by the REST request builder: the header names it adds.
-pub(crate) const REST_ANCHOR: &[u8] = b"x-discord-mfa-authorizationX-Fingerprint";
+/// Loaded only by `CreateMessage`'s serializer: the first of its field
+/// names. 2208 inlines the serializer into the body construction; 2498
+/// keeps it apart, called only by the body construction.
+pub(crate) const BODY_ANCHOR: &[u8] = b"mobile_network_typecontentnonce";
+/// The field whose offset the serializer passes along with this name.
+const CONTENT_FIELD: &[u8] = b"contentnonce";
+/// Loaded together only by the REST request builder: header names it adds.
+/// 2208 stores them as one literal, 2498 apart.
+pub(crate) const REST_ANCHOR: &[u8] = b"x-discord-mfa-authorization";
+pub(crate) const REST_SECOND_ANCHOR: &[u8] = b"X-Fingerprint";
 /// Loaded only by the request body serializer: its error for a request
 /// whose own content type is not a header value.
 pub(crate) const SERIALIZER_ANCHOR: &[u8] = b"invalid Content-Type";
 
-/// `CreateMessage` fields.
-const CONTENT: usize = 0xE0;
+/// `CreateMessage.content`, as the serializer reads it (`+0xE0` in 2208 and
+/// 2498); set when the gates are installed.
+static CONTENT: AtomicUsize = AtomicUsize::new(0);
+
+fn content() -> usize {
+    CONTENT.load(Ordering::Acquire)
+}
+/// The fields that are not serialized. The serialized ones, and the
+/// struct's size (0x2A0), are the same in 2208 and 2498, so these are too.
 const CHANNEL: usize = 0x228;
 const ACCOUNT: usize = 0x230;
 /// `CreateMessage.attachments`: a `Vec` of uploaded attachments. A message
@@ -135,16 +149,94 @@ pub(crate) fn find_executor(image: &Image, rest: &Site) -> Site {
     }
 }
 
+/// The body construction, `fn(out, &CreateMessage)`: the serializer if it
+/// takes the message second, or else the serializer's only caller.
 pub(crate) fn find_body(anchors: &settings::Anchors) -> Site {
-    unique(
+    let serializer = unique(
         anchors.functions_loading(BODY_ANCHOR),
         "message body construction",
-    )
+    )?;
+    let site = match message_fields(anchors.image, serializer) {
+        Some((Register::RDX, _)) => serializer,
+        Some((Register::RCX, _)) => match callers(anchors.image, serializer)[..] {
+            [one] => one,
+            ref several => return Err(format!("the message serializer has {} callers", several.len())),
+        },
+        _ => return Err("the message serializer does not read a message argument".into()),
+    };
+    body_content(anchors.image, site).map(|_| site)
 }
 
+/// Which argument register the function at `function` reads
+/// `CreateMessage` from as it serializes it, and the content's offset in
+/// it: the field names are loaded each just after `lea r9, [message +
+/// field]`.
+fn message_fields(image: &Image, function: usize) -> Option<(Register, usize)> {
+    let body = code::function(image, function)?;
+    let loads = |text: &[u8]| {
+        body.iter().position(|instruction| {
+            instruction.code() == Code::Lea_r64_m
+                && instruction.is_ip_rel_memory_operand()
+                && image.read(instruction.ip_rel_memory_address() as usize, text.len()) == Some(text)
+        })
+    };
+    // The field's address, set up just before its name.
+    let field = |name: usize| {
+        body[name.saturating_sub(3)..name]
+            .iter()
+            .rposition(|instruction| {
+                instruction.code() == Code::Lea_r64_m && instruction.op0_register() == Register::R9
+            })
+            .map(|at| name.saturating_sub(3) + at)
+    };
+    let first = field(loads(BODY_ANCHOR)?)?;
+    let content = field(loads(CONTENT_FIELD)?)?;
+    let base = body[first].memory_base();
+    let argument = code::argument_in(&body, first, base)?;
+    let offset = code::displacement(&body[content], base)?;
+    (body[content].memory_base() == base).then_some((argument, offset))
+}
+
+/// Checks that the function at `site` builds a message body, `fn(out,
+/// &CreateMessage)`, and returns where the message's content is. Either it
+/// serializes the message itself, or it calls the one function that does
+/// with the message it was given.
+fn body_content(image: &Image, site: usize) -> Result<usize, String> {
+    if image.function(site).map(|(start, _)| start) != Some(site) {
+        return Err("the message body construction changed".into());
+    }
+    if let Some((Register::RDX, content)) = message_fields(image, site) {
+        return Ok(content);
+    }
+    let body = code::function(image, site).ok_or("the message body construction is unreadable")?;
+    let mut found: Vec<usize> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| {
+            instruction.mnemonic() == iced_x86::Mnemonic::Call && instruction.op0_kind() == iced_x86::OpKind::NearBranch64
+        })
+        .filter(|&(index, _)| code::argument_in(&body, index, Register::RCX) == Some(Register::RDX))
+        .filter_map(|(_, call)| match message_fields(image, call.near_branch64() as usize) {
+            Some((Register::RCX, content)) => Some(content),
+            _ => None,
+        })
+        .collect();
+    found.dedup();
+    match found[..] {
+        [content] => Ok(content),
+        _ => Err("the message body construction changed".into()),
+    }
+}
+
+/// The function loading both header names.
 pub(crate) fn find_rest(anchors: &settings::Anchors) -> Site {
+    let second = anchors.functions_loading(REST_SECOND_ANCHOR);
     unique(
-        anchors.functions_loading(REST_ANCHOR),
+        anchors
+            .functions_loading(REST_ANCHOR)
+            .into_iter()
+            .filter(|function| second.contains(function))
+            .collect(),
         "REST request builder",
     )
 }
@@ -160,6 +252,8 @@ fn unique(mut found: Vec<usize>, what: &str) -> Site {
 
 pub(crate) struct Plan {
     body: usize,
+    /// `CreateMessage.content`, read from the body construction's code.
+    content: usize,
     rest: usize,
     /// The REST executor: the builder's only caller.
     executor: usize,
@@ -222,17 +316,16 @@ pub(crate) fn plan(
     serializer: &Site,
 ) -> Result<Plan, String> {
     let rest = check(image, rest.clone()?, REST_ANCHOR, "REST request builder")?;
+    check(image, rest, REST_SECOND_ANCHOR, "REST request builder")?;
     let executor = executor.clone()?;
     if !calls(image, executor, rest) {
         return Err("the REST executor changed".into());
     }
+    let body = body.clone()?;
+    let content = body_content(image, body)?;
     Ok(Plan {
-        body: check(
-            image,
-            body.clone()?,
-            BODY_ANCHOR,
-            "message body construction",
-        )?,
+        body,
+        content,
         rest,
         executor,
         serializer: serializer.clone().and_then(|site| {
@@ -253,6 +346,7 @@ pub(crate) fn plan(
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     // SAFETY: forwarded from the caller; each detour has its target's
     // four-register ABI.
+    CONTENT.store(plan.content, Ordering::Release);
     unsafe {
         let body = protoncord_hook::hook(image, plan.body, body_gate as *const () as usize)?;
         let rest = protoncord_hook::hook(image, plan.rest, transport_gate as *const () as usize)?;
@@ -538,9 +632,9 @@ fn guard_body(message: usize) {
     };
     let (channel, account) = (channel as u64, account as u64);
     let protected = policy::is_protected(account, channel);
-    let Some(text) = text_at(message + CONTENT) else {
+    let Some(text) = text_at(message + content()) else {
         if protected {
-            clear(message + CONTENT);
+            clear(message + content());
             log(
                 "send",
                 "ERROR",
@@ -554,7 +648,7 @@ fn guard_body(message: usize) {
     }
     match prepare(account, channel, &text) {
         Some((generation, ciphertext))
-            if looks_encrypted(&ciphertext) && replace(message + CONTENT, &ciphertext) =>
+            if looks_encrypted(&ciphertext) && replace(message + content(), &ciphertext) =>
         {
             let current = PREPARER.read().unwrap_or_else(PoisonError::into_inner);
             if current.as_ref().is_some_and(|p| p.generation == generation) {
@@ -569,7 +663,7 @@ fn guard_body(message: usize) {
             }
         }
         _ => {
-            clear(message + CONTENT);
+            clear(message + content());
             log(
                 "send",
                 "WARN",
@@ -608,7 +702,7 @@ fn guard_files(message: usize, list: usize, count: usize) {
             &format!("encrypted a message with {count} attachment(s) to a protected conversation ({size} bytes uploaded)"),
         ),
         Err(error) => {
-            clear(message + CONTENT);
+            clear(message + content());
             log("send", "WARN", &format!("refused a message with attachments to a protected conversation: {error}"));
         }
     }
@@ -654,7 +748,7 @@ fn encrypt_files(
     if !policy::is_protected(account, channel) {
         return Err("the files were added in a protected conversation that no longer is".into());
     }
-    let text = text_at(message + CONTENT).ok_or("cannot read the message text")?;
+    let text = text_at(message + content()).ok_or("cannot read the message text")?;
     let data = files
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -701,7 +795,7 @@ fn encrypt_files(
     {
         return Err("the encrypting plugin changed during the send".into());
     }
-    if !replace(message + CONTENT, &sealed.envelope) {
+    if !replace(message + content(), &sealed.envelope) {
         return Err("cannot write the encrypted text".into());
     }
     let mut files = Vec::with_capacity(entries.len());

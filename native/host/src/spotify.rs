@@ -7,6 +7,8 @@
 
 use crate::settings;
 use crate::sites::Site;
+use crate::code::Value;
+use iced_x86::{Code, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use protoncord_phoenix_api::{SPOTIFY_NO_AUTO_PAUSE, SPOTIFY_PREMIUM};
 use std::{
@@ -24,22 +26,33 @@ use std::{
 pub(crate) const AUTO_PAUSE_ANCHOR: &[u8] = b"spotify: playback auto paused";
 /// The Spotify `Account` serializer's name followed by its field names.
 pub(crate) const ACCOUNT_ANCHOR: &[u8] = b"Accountconnecteddevicesplayershow_activity";
-/// The `premium` field name, followed by the next struct's.
-pub(crate) const PREMIUM_ANCHOR: &[u8] = b"premiumDeviceis_activeis_private_session";
-
-/// `lea r9, [r14 + disp32]`: the serializer passing a field's address.
-const FIELD_ADDRESS: Pattern = Pattern::new("4D 8D 8E ?? ?? ?? ??");
-/// `mov cl, [r15]; mov [rax + disp32], cl`: storing the account's
-/// `premium: Option<bool>` from the value the closure was handed.
-const PREMIUM_STORE: Pattern = Pattern::new("41 8A 0F 88 88 ?? ?? 00 00");
+/// The `premium` field's name.
+const PREMIUM_FIELD: &[u8] = b"premium";
+/// `mov r8, [reg]; mov [reg + disp32], r8`: storing the account's
+/// `premium: Option<bool>` from the value the update was handed. The bytes
+/// only narrow the search; each match is decoded and checked.
+const PREMIUM_STORE: Pattern = Pattern::new("8A ?? 88 ?? ?? ?? 00 00");
 
 type AutoPauseFn = unsafe extern "C" fn(*mut c_void);
-/// `(state, args, extra)` where `args` holds the account key, a pointer to
-/// the new `premium` value, and the device list.
-type PremiumFn = unsafe extern "C" fn(*mut c_void, *const [usize; 5], usize);
+/// 2208: `(state, args, extra)` where `args` holds the account key, a
+/// pointer to the new `premium` value, and the device list.
+type BlockFn = unsafe extern "C" fn(*mut c_void, *const [usize; 5], usize);
+/// 2498: `(state, devices, device_count, args, extra)` where `args` holds
+/// the account key and a pointer to the new `premium` value.
+type SplitFn = unsafe extern "C" fn(*mut c_void, usize, usize, *const [usize; 3], usize);
+
+/// Which argument the premium update takes its argument block in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// The second; the block ends with the devices.
+    Block,
+    /// The fourth; the devices come before it.
+    Split,
+}
 
 static AUTO_PAUSE: OnceLock<AutoPauseFn> = OnceLock::new();
-static PREMIUM: OnceLock<PremiumFn> = OnceLock::new();
+static BLOCK: OnceLock<BlockFn> = OnceLock::new();
+static SPLIT: OnceLock<SplitFn> = OnceLock::new();
 /// The union of every plugin's flags.
 static FLAGS: AtomicU32 = AtomicU32::new(0);
 static OWNERS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
@@ -59,29 +72,34 @@ fn premium_offset(anchors: &settings::Anchors) -> Result<u32, String> {
     let [serializer] = anchors.functions_loading(ACCOUNT_ANCHOR)[..] else {
         return Err("Spotify account serializer was not found uniquely".into());
     };
-    let (start, end) = image
-        .function(serializer)
-        .ok_or("Spotify account serializer is missing")?;
-    let field = anchors
-        .load_site(serializer, PREMIUM_ANCHOR)
-        .filter(|site| (start..end).contains(site))
-        .ok_or("Spotify account serializer does not write premium")?;
-    // The field's address is passed just before its name.
-    let window = field
-        .checked_sub(0x20)
-        .ok_or("premium field is out of range")?;
-    let code = image
-        .read(window, field - window)
-        .ok_or("premium field is unreadable")?;
-    let at = FIELD_ADDRESS
-        .find_in(code)
-        .last()
-        .copied()
-        .ok_or("premium field address was not found")?;
-    let offset = u32::from_le_bytes(code[at + 3..at + 7].try_into().unwrap());
-    (0x10..0x1000)
-        .contains(&offset)
-        .then_some(offset)
+    let body = crate::code::function(image, serializer).ok_or("Spotify account serializer is missing")?;
+    // Each field is written as `lea r9, [account + offset]`, `lea rdx,
+    // [name]`, the name's length in r8, then a call. The name is stored with
+    // the next one after it ("premiumDevice…" in 2208, "premiumexpires_at…"
+    // in 2498), so its length tells it apart.
+    let offsets: Vec<u64> = crate::code::calls(&body)
+        .into_iter()
+        .filter(|call| {
+            call.args[2] == Value::Immediate(PREMIUM_FIELD.len() as u64)
+                && matches!(call.args[1], Value::Static(name)
+                    if image.read(name, PREMIUM_FIELD.len()) == Some(PREMIUM_FIELD))
+        })
+        .filter_map(|call| {
+            let index = body.iter().position(|i| i.ip() as usize == call.at)?;
+            body[index.saturating_sub(6)..index]
+                .iter()
+                .rev()
+                .find(|i| i.code() == Code::Lea_r64_m && i.op0_register() == Register::R9)
+                .filter(|i| !i.is_ip_rel_memory_operand() && i.memory_index() == Register::None)
+                .map(|i| i.memory_displacement64())
+        })
+        .collect();
+    let [offset] = offsets[..] else {
+        return Err("Spotify account serializer does not write premium".into());
+    };
+    u32::try_from(offset)
+        .ok()
+        .filter(|offset| (0x10..0x1000).contains(offset))
         .ok_or_else(|| format!("premium field offset {offset:#x} is implausible"))
 }
 
@@ -97,10 +115,11 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
             .into_iter()
             .filter(|&site| {
                 image
-                    .read(site + 5, 4)
+                    .read(site + 4, 4)
                     .is_some_and(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) == offset)
             })
             .filter_map(|site| image.function(site).map(|(start, _)| start))
+            .filter(|&start| premium_store(image, start).is_some_and(|(_, stored)| stored == offset))
             .collect();
         functions.sort_unstable();
         functions.dedup();
@@ -119,6 +138,50 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
 pub(crate) struct Plan {
     auto_pause: usize,
     premium: usize,
+    shape: Shape,
+}
+
+/// The function's one store of a byte read through a pointer, `mov r8,
+/// [pointer]; mov [account + offset], r8`, where the pointer is the third
+/// word of an argument block passed as the second or fourth argument.
+/// Returns that shape and the offset stored to.
+fn premium_store(image: &Image, function: usize) -> Option<(Shape, u32)> {
+    let body = crate::code::function(image, function)?;
+    let mut stores = body.windows(2).enumerate().filter_map(|(index, pair)| {
+        let [load, store] = pair else { return None };
+        if load.code() != Code::Mov_r8_rm8
+            || load.memory_index() != Register::None
+            || load.memory_displacement64() != 0
+            || store.code() != Code::Mov_rm8_r8
+            || store.op1_register() != load.op0_register()
+            || store.memory_index() != Register::None
+            || matches!(store.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+        {
+            return None;
+        }
+        let offset = u32::try_from(store.memory_displacement64()).ok()?;
+        // The last write to the pointer is `mov pointer, [block + 0x10]`.
+        let pointer = load.memory_base();
+        let (at, fetch) = body[..index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, i)| i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register() == pointer)?;
+        if fetch.code() != Code::Mov_r64_rm64
+            || fetch.memory_index() != Register::None
+            || fetch.memory_displacement64() != 0x10
+        {
+            return None;
+        }
+        let shape = match crate::code::argument_in(&body, at, fetch.memory_base())? {
+            Register::RDX => Shape::Block,
+            Register::R9 => Shape::Split,
+            _ => return None,
+        };
+        Some((shape, offset))
+    });
+    let store = stores.next()?;
+    stores.next().is_none().then_some(store)
 }
 
 pub(crate) fn plan(image: &Image, auto_pause: &Site, premium: &Site) -> Result<Plan, String> {
@@ -129,18 +192,15 @@ pub(crate) fn plan(image: &Image, auto_pause: &Site, premium: &Site) -> Result<P
     {
         return Err("Spotify auto-pause changed".into());
     }
-    let (start, end) = image
-        .function(premium)
-        .ok_or("Spotify premium update is missing")?;
-    let body = image
-        .read(start, end - start)
-        .ok_or("Spotify premium update is unreadable")?;
-    if start != premium || PREMIUM_STORE.find_in(body).len() != 1 {
+    let Some((shape, _)) = premium_store(image, premium)
+        .filter(|_| image.function(premium).map(|(start, _)| start) == Some(premium))
+    else {
         return Err("Spotify premium update changed".into());
-    }
+    };
     Ok(Plan {
         auto_pause,
         premium,
+        shape,
     })
 }
 
@@ -156,9 +216,18 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             auto_pause_detour as *const () as usize,
         )?;
         let _ = AUTO_PAUSE.set(std::mem::transmute::<usize, AutoPauseFn>(original));
-        let original =
-            protoncord_hook::hook(image, plan.premium, premium_detour as *const () as usize)?;
-        let _ = PREMIUM.set(std::mem::transmute::<usize, PremiumFn>(original));
+        match plan.shape {
+            Shape::Block => {
+                let original =
+                    protoncord_hook::hook(image, plan.premium, block_detour as *const () as usize)?;
+                let _ = BLOCK.set(std::mem::transmute::<usize, BlockFn>(original));
+            }
+            Shape::Split => {
+                let original =
+                    protoncord_hook::hook(image, plan.premium, split_detour as *const () as usize)?;
+                let _ = SPLIT.set(std::mem::transmute::<usize, SplitFn>(original));
+            }
+        }
     }
     Ok(())
 }
@@ -193,47 +262,69 @@ unsafe extern "C" fn auto_pause_detour(this: *mut c_void) {
     unsafe { AUTO_PAUSE.get().expect("Spotify auto-pause original")(this) }
 }
 
-unsafe extern "C" fn premium_detour(state: *mut c_void, args: *const [usize; 5], extra: usize) {
-    let original = *PREMIUM.get().expect("Spotify premium original");
-    if !args.is_null() {
-        // SAFETY: `args[2]` points at the `Option<bool>` Phoenix is storing.
-        let stored = unsafe { (*args)[2] as *const u8 }.cast::<u8>();
-        let value = if stored.is_null() {
-            2
-        } else {
-            unsafe { stored.read() }
-        };
-        // Once per change: Phoenix refreshes on every Spotify device event.
-        let seen = value | u8::from(enabled(SPOTIFY_PREMIUM)) << 4;
-        if LAST_SEEN.swap(seen, Ordering::Relaxed) != seen {
-            crate::log(
-                "spotify",
-                "INFO",
-                &format!(
-                    "Spotify account refreshed (premium {}{})",
-                    match value {
-                        0 => "no",
-                        1 => "yes",
-                        _ => "unknown",
-                    },
-                    if enabled(SPOTIFY_PREMIUM) {
-                        ", stored as yes"
-                    } else {
-                        ""
-                    }
-                ),
-            );
-        }
+/// Logs the value Phoenix is storing, once per change, and says whether to
+/// store Premium instead.
+fn store_premium(stored: *const u8) -> bool {
+    let value = if stored.is_null() {
+        2
+    } else {
+        // SAFETY: Phoenix's pointer to the `Option<bool>` it is storing.
+        unsafe { stored.read() }
+    };
+    // Once per change: Phoenix refreshes on every Spotify device event.
+    let seen = value | u8::from(enabled(SPOTIFY_PREMIUM)) << 4;
+    if LAST_SEEN.swap(seen, Ordering::Relaxed) != seen {
+        crate::log(
+            "spotify",
+            "INFO",
+            &format!(
+                "Spotify account refreshed (premium {}{})",
+                match value {
+                    0 => "no",
+                    1 => "yes",
+                    _ => "unknown",
+                },
+                if enabled(SPOTIFY_PREMIUM) {
+                    ", stored as yes"
+                } else {
+                    ""
+                }
+            ),
+        );
     }
-    if !enabled(SPOTIFY_PREMIUM) || args.is_null() {
-        // SAFETY: forwards Phoenix's own call.
+    enabled(SPOTIFY_PREMIUM)
+}
+
+// The update only reads its argument block, so a copy whose premium value
+// points at `Some(true)` stores Premium and leaves the rest unchanged.
+
+unsafe extern "C" fn block_detour(state: *mut c_void, args: *const [usize; 5], extra: usize) {
+    let original = *BLOCK.get().expect("Spotify premium original");
+    // SAFETY: `args` is Phoenix's argument block for this call and `args[2]`
+    // points at the value being stored.
+    if args.is_null() || !store_premium(unsafe { (*args)[2] } as *const u8) {
         return unsafe { original(state, args, extra) };
     }
-    // The update only reads its arguments, so a copy with the premium value
-    // pointing at `Some(true)` stores Premium and leaves the rest unchanged.
-    // SAFETY: `args` is Phoenix's argument block for this call.
     let mut copy = unsafe { args.read() };
     copy[2] = (&raw const PREMIUM_TRUE) as usize;
     // SAFETY: as above, with the same layout and lifetimes.
     unsafe { original(state, &raw const copy, extra) }
+}
+
+unsafe extern "C" fn split_detour(
+    state: *mut c_void,
+    devices: usize,
+    count: usize,
+    args: *const [usize; 3],
+    extra: usize,
+) {
+    let original = *SPLIT.get().expect("Spotify premium original");
+    // SAFETY: as in `block_detour`.
+    if args.is_null() || !store_premium(unsafe { (*args)[2] } as *const u8) {
+        return unsafe { original(state, devices, count, args, extra) };
+    }
+    let mut copy = unsafe { args.read() };
+    copy[2] = (&raw const PREMIUM_TRUE) as usize;
+    // SAFETY: as above.
+    unsafe { original(state, devices, count, &raw const copy, extra) }
 }

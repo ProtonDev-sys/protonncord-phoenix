@@ -133,7 +133,7 @@ type IntoAny = unsafe extern "C" fn(*mut RawAnyElement, *mut Div) -> *mut RawAny
 type TextBlock = unsafe extern "C" fn(*mut Div, *mut SharedString, *mut SharedString) -> *mut Div;
 type ButtonNew =
     unsafe extern "C" fn(*mut Button, *const u8, usize, *mut SharedString) -> *mut Button;
-type Alloc = unsafe extern "C" fn(usize) -> *mut u8;
+type Alloc = unsafe extern "C" fn(usize, usize) -> *mut u8;
 type SwitchNew = unsafe extern "C" fn(*mut Switch, *const u8, usize, bool) -> *mut Switch;
 type SwitchRow = unsafe extern "C" fn(*mut Div, *mut Switch) -> *mut Div;
 type HeadingNew = unsafe extern "C" fn(*mut Heading, *mut SharedString) -> *mut Heading;
@@ -262,8 +262,13 @@ pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
 impl Builders {
     /// `size` bytes, 8-byte aligned, on Phoenix's heap.
     fn alloc(&self, size: usize) -> *mut u8 {
-        // SAFETY: Phoenix's allocator aborts rather than return null.
-        unsafe { (self.alloc)(size) }
+        // SAFETY: Phoenix's `__rust_alloc(size, align)`.
+        let block = unsafe { (self.alloc)(size, 8) };
+        if block.is_null() {
+            // What Phoenix's own allocation helper does when out of memory.
+            std::process::abort();
+        }
+        block
     }
 
     fn div(&self) -> Div {

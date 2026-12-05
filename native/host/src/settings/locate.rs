@@ -32,6 +32,7 @@ const COMMON: &[&[u8]] = &[
     b"SizeRefinement",
     crate::send::BODY_ANCHOR,
     crate::send::REST_ANCHOR,
+    crate::send::REST_SECOND_ANCHOR,
     crate::send::SERIALIZER_ANCHOR,
 ];
 const THEME: &[&[u8]] = &[
@@ -71,8 +72,8 @@ const TRANSLATION: &[&[u8]] = &[
 pub(crate) struct Anchors<'a> {
     pub(crate) image: &'a Image,
     strings: Vec<(&'static [u8], Vec<usize>)>,
-    /// The page's name and its localization ID, `Phoenix` and
-    /// `DESKTOP_PHOENIX`, stored as one literal `PhoenixDESKTOP_PHOENIX`.
+    /// The page's name and its localization ID, stored as one literal:
+    /// `Phoenix` followed by one of [`LABEL_IDS`].
     labels: Vec<(usize, usize)>,
     /// `(target, lea address)`, sorted.
     references: Vec<(usize, usize)>,
@@ -82,7 +83,6 @@ pub(crate) struct Anchors<'a> {
 const SPOTIFY: &[&[u8]] = &[
     crate::spotify::AUTO_PAUSE_ANCHOR,
     crate::spotify::ACCOUNT_ANCHOR,
-    crate::spotify::PREMIUM_ANCHOR,
 ];
 
 /// Phoenix's chat timeline and notification hooks, adjusted by `protoncord.blocked_messages`.
@@ -110,19 +110,25 @@ fn anchor_strings(ui: crate::startup::UiFeatures) -> impl Iterator<Item = &'stat
         .chain(ui.translation.then_some(TRANSLATION).into_iter().flatten())
 }
 
+/// The localization IDs the Phoenix settings page's title has had:
+/// `DESKTOP_PHOENIX` (2208), then `PHOENIX` (2498).
+const LABEL_IDS: [&[u8]; 2] = [b"DESKTOP_PHOENIX", b"PHOENIX"];
+
+/// Whether one of [`LABEL_IDS`] is stored at `id`.
+pub(crate) fn is_label_id(image: &Image, id: usize) -> bool {
+    LABEL_IDS.iter().any(|known| image.read(id, known.len()) == Some(known))
+}
+
 impl<'a> Anchors<'a> {
     pub(crate) fn new(image: &'a Image, ui: crate::startup::UiFeatures) -> Self {
         let mut needles: Vec<&[u8]> = anchor_strings(ui).copied().collect();
-        needles.push(b"DESKTOP_PHOENIX");
+        needles.push(b"Phoenix");
         let mut found = image.find_data_all(&needles);
-        let ids = found.pop().unwrap_or_default();
+        let names = found.pop().unwrap_or_default();
         let strings: Vec<_> = needles.iter().copied().zip(found).collect();
-        let labels: Vec<_> = ids
+        let labels: Vec<_> = names
             .into_iter()
-            .filter_map(|id| {
-                let name = id.checked_sub(7)?;
-                (image.read(name, 7)? == b"Phoenix").then_some((name, id))
-            })
+            .filter_map(|name| is_label_id(image, name + 7).then_some((name, name + 7)))
             .collect();
         let targets: Vec<usize> = strings
             .iter()
@@ -245,16 +251,20 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
         })
         .map(|(index, instruction)| (index, instruction.op0_register()))
         .ok_or("settings page renderer does not keep its state")?;
+    // 2208 loads it (`mov bl, [state+off]`), 2498 compares it with a page
+    // (`cmp byte [state+off], 0x19`).
     let page_offset = body[copy + 1..]
         .iter()
         .take(64)
         .find_map(|instruction| {
-            (instruction.op_count() == 2
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.op1_kind() == OpKind::Memory
-                && instruction.memory_size().size() == 1)
-                .then(|| code::displacement(instruction, state))
-                .flatten()
+            let byte_read = instruction.op_count() == 2
+                && instruction.memory_size().size() == 1
+                && match (instruction.op0_kind(), instruction.op1_kind()) {
+                    (OpKind::Register, OpKind::Memory) => true,
+                    (OpKind::Memory, OpKind::Immediate8) => instruction.mnemonic() == Mnemonic::Cmp,
+                    _ => false,
+                };
+            byte_read.then(|| code::displacement(instruction, state)).flatten()
         })
         .filter(|offset| (0x100..0x2000).contains(offset))
         .ok_or("settings page renderer does not read the active page")?;
@@ -337,7 +347,8 @@ pub(crate) struct Gpui {
     pub(crate) text_block: usize,
     pub(crate) button_new: usize,
     pub(crate) child_button: usize,
-    /// `alloc(size)` with 8-byte alignment, on Phoenix's heap.
+    /// `__rust_alloc(size, align)`, Phoenix's global allocator; it returns
+    /// null when out of memory.
     pub(crate) alloc: usize,
     pub(crate) div_size: usize,
     /// `style = *(*(div + interactivity) + base_style)`.
@@ -517,16 +528,25 @@ pub(crate) fn rc_setter(image: &Image, function: usize) -> Option<RcSetter> {
     Some(RcSetter { alloc, field, size })
 }
 
-/// Phoenix's `alloc(size)`: fixed 8-byte alignment, then the global
-/// allocator, then the out-of-memory handler.
-pub(crate) fn is_alloc8(image: &Image, function: usize) -> bool {
-    code::function(image, function).is_some_and(|body| {
-        body.iter().any(|instruction| {
-            instruction.code() == Code::Mov_r32_imm32
-                && instruction.op0_register() == Register::EDX
-                && instruction.immediate(1) == 8
-        })
-    })
+/// Phoenix's `__rust_alloc(size, align)`, called by the allocation helper
+/// at `helper`: the one call whose result is tested for null, before the
+/// out-of-memory handler. 2208's helper is `alloc(size)` and passes the
+/// alignment, 8, itself; 2498's is `alloc(align, size)`.
+pub(crate) fn rust_alloc_in(image: &Image, helper: usize) -> Option<usize> {
+    let body = code::function(image, helper)?;
+    let mut found = body.windows(2).filter_map(|pair| {
+        (pair[0].mnemonic() == Mnemonic::Call
+            && pair[0].op0_kind() == OpKind::NearBranch64
+            && pair[1].code() == Code::Test_rm64_r64
+            && pair[1].op0_register() == Register::RAX
+            && pair[1].op1_register() == Register::RAX)
+            .then(|| pair[0].near_branch64() as usize)
+    });
+    let alloc = found.next()?;
+    let shape = code::calls(&body).iter().any(|call| call.target == alloc && call.args[1] == Value::Immediate(8))
+        || code::argument_in(&body, body.iter().position(|i| i.near_branch64() as usize == alloc)?, Register::RCX)
+            == Some(Register::RDX);
+    (found.next().is_none() && shape && image.function(alloc).map(|(start, _)| start) == Some(alloc)).then_some(alloc)
 }
 
 /// Whether the function at `function` copies a value of `size` bytes out.
@@ -755,7 +775,9 @@ pub(crate) fn gpui_at(
     let section_calls = &section.calls;
     let click = after(button_call.at)
         .find_map(|call| {
-            rc_setter(image, call.target).filter(|setter| is_alloc8(image, setter.alloc))
+            rc_setter(image, call.target).and_then(|setter| {
+                Some(RcSetter { alloc: rust_alloc_in(image, setter.alloc)?, ..setter })
+            })
         })
         .ok_or("debug log button has no on_click")?;
 
@@ -1063,7 +1085,7 @@ mod tests {
             theme: true,
         })
         .copied()
-        .chain([b"DESKTOP_PHOENIX".as_slice()])
+        .chain([b"Phoenix".as_slice()])
         .collect();
         let each: Vec<Vec<usize>> = needles.iter().map(|needle| image.find_data(needle)).collect();
         let all = image.find_data_all(&needles);

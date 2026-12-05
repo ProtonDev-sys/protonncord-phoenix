@@ -17,7 +17,7 @@ mod sidebar;
 use crate::plugins::{self, PluginReport};
 pub(crate) use locate::{
     Anchors, StyleFields, find_section, find_style_debug, find_switch_row, find_upload_row,
-    find_visibility, rc_setter, style_fields,
+    find_visibility, rc_setter, rust_alloc_in, style_fields,
 };
 pub(crate) use sidebar::find_call as find_sidebar_call;
 
@@ -665,7 +665,7 @@ fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
     if image.read(site, 3) != Some(&[0x48, 0x8d, 0x05])
         || image.read(site + 7, ORIGINAL_TAIL.len()) != Some(ORIGINAL_TAIL)
         || name.and_then(|name| image.read(name, 7)) != Some(b"Phoenix")
-        || id.and_then(|id| image.read(id, 15)) != Some(b"DESKTOP_PHOENIX")
+        || !id.is_some_and(|id| locate::is_label_id(image, id))
     {
         return Err("Phoenix settings label loader changed".to_owned());
     }

@@ -13,6 +13,7 @@
 
 use crate::{code, composer, log, send, settings::Anchors, sites::Site, window};
 use aho_corasick::AhoCorasick;
+use iced_x86::{Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
 use sha2::{Digest, Sha256};
 use std::{
@@ -147,33 +148,31 @@ pub(crate) fn find_markdown(anchors: &Anchors) -> (Site, Site) {
         anchors.functions_loading(MD_REFUSED),
         "message markdown parser",
     );
-    let old_md = parse_md.as_ref().map_err(Clone::clone).and_then(|&parse| {
-        let parse_callees: BTreeSet<usize> = code::call_targets(anchors.image, parse)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let refs = anchors.image.call_references(&[parse]);
-        let mut candidates = Vec::new();
-        for &(_, site) in &refs {
-            let Some((start, end)) = anchors.image.function(site) else {
-                continue;
-            };
-            // The tiny dispatcher (`0xb07b670`, ~80 bytes) chooses between
-            // `parse_md` and `old_md` with identical arguments.
-            if end - start > 160 {
-                continue;
-            }
-            if let Some(targets) = code::call_targets(anchors.image, start) {
-                for target in targets {
-                    if target != parse && parse_callees.contains(&target) {
-                        candidates.push(target);
-                    }
-                }
-            }
-        }
-        unique(candidates, "fallback message markdown parser")
-    });
+    let old_md = parse_md
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|&parse| unique(fallbacks(anchors.image, parse), "fallback message markdown parser"));
     (parse_md, old_md)
+}
+
+/// The calls in `parse` that hand all four of its own arguments on
+/// unchanged: falling back to the `rules` parser when `discord-markdown`
+/// is off or refuses the content.
+fn fallbacks(image: &Image, parse: usize) -> Vec<usize> {
+    let Some(body) = code::function(image, parse) else {
+        return Vec::new();
+    };
+    const ARGS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+    body.iter()
+        .enumerate()
+        .filter(|(_, ins)| ins.mnemonic() == Mnemonic::Call && ins.op0_kind() == OpKind::NearBranch64)
+        .filter(|&(index, _)| {
+            ARGS.iter()
+                .all(|&arg| code::argument_in(&body, index, arg) == Some(arg))
+        })
+        .map(|(_, ins)| ins.near_branch64() as usize)
+        .filter(|&target| target != parse && image.function(target).map(|(start, _)| start) == Some(target))
+        .collect()
 }
 
 pub(crate) fn plan(image: &Image, parse_md: &Site, old_md: &Site) -> Result<Plan, String> {
@@ -185,7 +184,7 @@ pub(crate) fn plan(image: &Image, parse_md: &Site, old_md: &Site) -> Result<Plan
         return Err("message markdown parser changed".into());
     }
     if image.function(old_md).map(|(s, _)| s) != Some(old_md)
-        || !code::call_targets(image, parse_md).is_some_and(|targets| targets.contains(&old_md))
+        || fallbacks(image, parse_md) != [old_md]
     {
         return Err("fallback message markdown parser changed".into());
     }

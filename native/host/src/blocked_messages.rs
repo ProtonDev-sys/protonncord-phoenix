@@ -32,8 +32,7 @@ pub(crate) const SPAM_REDACTION_ANCHOR: &[u8] = b"2021-12_inferno_spam_redaction
 /// spam-redaction check, distinct from `build_timeline_items`).
 pub(crate) const NOT_LOADED_ANCHOR: &[u8] = b"Message could not be loaded";
 /// Anchor inside `receiveMessage` (`MESSAGE_CREATE` handler).
-pub(crate) const RECEIVE_MESSAGE_ANCHOR: &[u8] =
-    b"receiveMessage2026-09-server-tooltip-notification";
+pub(crate) const RECEIVE_MESSAGE_ANCHOR: &[u8] = b"receiveMessage";
 /// Distinguishes push-replay from `receiveMessage`.
 pub(crate) const RELATIONSHIP_ADD_ANCHOR: &[u8] = b"RELATIONSHIP_ADD";
 /// Anchor inside the user popout builder, which calls `relationship_type` and
@@ -43,8 +42,9 @@ pub(crate) const USER_POPOUT_ANCHOR: &[u8] = b"ProfilePROFILEMessageUSER_POPOUT_
 pub(crate) const USER_SERIALIZE_ANCHOR: &[u8] = b"Useridusernamediscriminator";
 /// Field name run starting at `bot` inside `User`'s serializer.
 pub(crate) const USER_BOT_ANCHOR: &[u8] = b"botsystempublic_flags";
-/// Anchor inside the notification sound dispatcher (`message1` / `message3`).
-pub(crate) const SOUND_MESSAGE_ANCHOR: &[u8] = b"message1connection_open";
+/// A sound name the notification sound dispatcher loads (the sound
+/// settings page loads it too).
+pub(crate) const SOUND_MESSAGE_ANCHOR: &[u8] = b"message3";
 /// The reply header above a chat message loads both of these; the other
 /// reply previews (channel list, notifications) load only the first.
 pub(crate) const REPLY_BLOCKED_ANCHOR: &[u8] = b"REPLY_QUOTE_MESSAGE_BLOCKED";
@@ -283,6 +283,74 @@ fn checks_byte_imm(body: &[Instruction], signed_disp: i64, imm: u64) -> bool {
             )
             && ins.immediate(1) == imm
     })
+}
+
+/// Whether `body`, given a pointer just past a relationship entry, tests
+/// "ignored and not blocked": the flag at -6 set and the type at -5 not 2.
+/// 2208 does it inline; 2498 calls a small predicate on the entry's start,
+/// `cmp byte [rcx + type], 2; setne al; and al, [rcx + type - 1]`.
+fn checks_ignored(image: &Image, body: &[Instruction]) -> bool {
+    if checks_byte_imm(body, -6, 0) && checks_byte_imm(body, -5, u64::from(RELATIONSHIP_BLOCKED)) {
+        return true;
+    }
+    body.windows(3).any(|window| {
+        let [step, copy, call] = window else { return false };
+        // `add reg, -size; mov rcx, reg; call predicate`
+        if step.mnemonic() != Mnemonic::Add
+            || step.op0_kind() != OpKind::Register
+            || !matches!(step.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+            || copy.mnemonic() != Mnemonic::Mov
+            || copy.op0_register() != Register::RCX
+            || copy.op1_kind() != OpKind::Register
+            || copy.op1_register() != step.op0_register()
+            || call.mnemonic() != Mnemonic::Call
+            || call.op0_kind() != OpKind::NearBranch64
+        {
+            return false;
+        }
+        let size = (step.immediate(1) as i64).wrapping_neg();
+        // A leaf without unwind data: decode up to its `ret`.
+        let target = call.near_branch_target() as usize;
+        let Some(bytes) = image.read(target, 0x20) else {
+            return false;
+        };
+        let mut predicate: Vec<Instruction> = Vec::new();
+        for ins in code::instructions(bytes, target) {
+            predicate.push(ins);
+            if ins.mnemonic() == Mnemonic::Ret {
+                break;
+            }
+        }
+        if predicate.last().is_none_or(|ins| ins.mnemonic() != Mnemonic::Ret) {
+            return false;
+        }
+        let predicate = &predicate[..];
+        let reads = |disp: i64| {
+            predicate.iter().any(|ins| {
+                (0..ins.op_count()).any(|op| {
+                    ins.op_kind(op) == OpKind::Memory
+                        && ins.memory_base() == Register::RCX
+                        && ins.memory_size().size() == 1
+                        && ins.memory_displacement64() as i64 == disp
+                })
+            })
+        };
+        checks_byte_imm(predicate, size - 5, u64::from(RELATIONSHIP_BLOCKED))
+            && predicate.iter().any(|ins| ins.mnemonic() == Mnemonic::Setne)
+            && reads(size - 6)
+    })
+}
+
+/// `VecDeque::as_slices` in `build`: a small function it calls both before
+/// and after the spam-redaction check.
+fn as_slices_in(image: &Image, build: usize, spam: usize) -> Option<usize> {
+    let targets = code::call_targets(image, build)?;
+    let spam_pos = targets.iter().position(|&t| t == spam)?;
+    let earlier: HashSet<usize> = targets[..spam_pos].iter().copied().collect();
+    targets[spam_pos + 1..]
+        .iter()
+        .copied()
+        .find(|t| earlier.contains(t) && fn_size(image, *t).is_some_and(|sz| sz < 300))
 }
 
 /// Extracts `is_message_blocked` and `is_message_ignored` from `prepare_row`
@@ -547,18 +615,21 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         .into_iter()
         .collect();
 
+    // The check's callers are `prepare_timeline_row` (the one loading the
+    // placeholder), `build_timeline_items` and, from 2498, the channel
+    // prefetcher.
     let spam_pair = unique(
         anchors
             .functions_loading(SPAM_REDACTION_ANCHOR)
             .into_iter()
             .filter(|&f| {
                 let callers = caller_functions(image, f);
-                callers.len() == 2 && callers.iter().filter(|c| not_loaded.contains(c)).count() == 1
+                callers.len() >= 2 && callers.iter().filter(|c| not_loaded.contains(c)).count() == 1
             }),
         "spam redaction check",
     );
 
-    let (build_timeline, prepare_row) = match &spam_pair {
+    let (build_timeline, prepare_row, as_slices) = match &spam_pair {
         Ok(spam_fn) => {
             let spam_fn = *spam_fn;
             let callers = caller_functions(image, spam_fn);
@@ -567,33 +638,27 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                 .copied()
                 .find(|c| not_loaded.contains(c))
                 .ok_or_else(|| "prepare_timeline_row was not found".to_owned());
-            let build = callers
+            // `build_timeline_items` walks the message deque as slices
+            // before and after the check, and has a single caller.
+            let builds: Vec<(usize, usize)> = callers
                 .iter()
                 .copied()
-                .find(|c| !not_loaded.contains(c))
-                .ok_or_else(|| "build_timeline_items was not found".to_owned());
-            (build, prep)
+                .filter(|c| !not_loaded.contains(c) && caller_functions(image, *c).len() == 1)
+                .filter_map(|c| as_slices_in(image, c, spam_fn).map(|slices| (c, slices)))
+                .collect();
+            match builds[..] {
+                [(build, slices)] => (Ok(build), prep, Ok(slices)),
+                [] => {
+                    let error = "build_timeline_items was not found".to_owned();
+                    (Err(error.clone()), prep, Err(error))
+                }
+                _ => {
+                    let error = "build_timeline_items had several candidates".to_owned();
+                    (Err(error.clone()), prep, Err(error))
+                }
+            }
         }
-        Err(error) => (Err(error.clone()), Err(error.clone())),
-    };
-
-    let as_slices = match (&spam_pair, &build_timeline) {
-        (Ok(spam_fn), Ok(build_fn)) => (|| {
-            let (spam_fn, build_fn) = (*spam_fn, *build_fn);
-            let targets = code::call_targets(image, build_fn)
-                .ok_or_else(|| "build_timeline_items is unmapped".to_owned())?;
-            let spam_pos = targets
-                .iter()
-                .position(|&t| t == spam_fn)
-                .ok_or_else(|| "build_timeline_items does not call spam_redaction".to_owned())?;
-            let earlier: HashSet<usize> = targets[..spam_pos].iter().copied().collect();
-            targets[spam_pos + 1..]
-                .iter()
-                .copied()
-                .find(|t| earlier.contains(t) && fn_size(image, *t).is_some_and(|sz| sz < 300))
-                .ok_or_else(|| "VecDeque::as_slices was not found in build_timeline_items".to_owned())
-        })(),
-        (Err(e), _) | (_, Err(e)) => Err(e.clone()),
+        Err(error) => (Err(error.clone()), Err(error.clone()), Err(error.clone())),
     };
 
     let timeline_tick = build_timeline.clone().and_then(|build_fn| {
@@ -642,8 +707,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                         };
                         if uses_disp(&ba, rel_len_off)
                             && uses_disp(&bb, rel_len_off)
-                            && checks_byte_imm(&bb, -6, 0)
-                            && checks_byte_imm(&bb, -5, u64::from(RELATIONSHIP_BLOCKED))
+                            && checks_ignored(image, &bb)
                         {
                             pairs.push((a, b));
                         }
@@ -719,11 +783,28 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                         mention_fns.insert(t);
                     }
                 }
-                let notify_cands: Vec<usize> = targets
-                    .iter()
-                    .copied()
-                    .filter(|&t| calls_both(t) && !mention_fns.contains(&t))
-                    .collect();
+                // 2208 calls `should_desktop_notify` itself; 2498 calls it
+                // from a helper that takes the message on.
+                let is_notify = |t: usize| {
+                    calls_both(t)
+                        && !mention_fns.contains(&t)
+                        && !code::call_targets(image, t)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|&sub| sub != t && calls_both(sub))
+                };
+                let mut notify_cands: Vec<usize> =
+                    targets.iter().copied().filter(|&t| is_notify(t)).collect();
+                if notify_cands.is_empty() {
+                    notify_cands = targets
+                        .iter()
+                        .copied()
+                        .filter(|&t| !calls_both(t))
+                        .filter_map(|t| code::call_targets(image, t))
+                        .flatten()
+                        .filter(|&t| is_notify(t))
+                        .collect();
+                }
                 (
                     unique(read_cands, "update_read_state"),
                     unique(last_cands, "update_last_msg"),
@@ -742,15 +823,15 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
     let should_sound = match &msg_rel {
         Ok((is_msg_blocked, is_msg_ignored)) => {
             let (is_msg_blocked, is_msg_ignored) = (*is_msg_blocked, *is_msg_ignored);
+            // The sound settings page loads the name too, but calls no
+            // message check.
             unique(
-                anchors.functions_loading(SOUND_MESSAGE_ANCHOR),
-                "notification sound dispatcher",
-            )
-            .and_then(|dispatcher| {
-                let targets = code::call_targets(image, dispatcher)
-                    .ok_or_else(|| "notification sound dispatcher is unmapped".to_owned())?;
-                unique(
-                    targets.into_iter().filter(|&t| {
+                anchors
+                    .functions_loading(SOUND_MESSAGE_ANCHOR)
+                    .into_iter()
+                    .filter_map(|dispatcher| code::call_targets(image, dispatcher))
+                    .flatten()
+                    .filter(|&t| {
                         fn_size(image, t).is_some_and(|sz| (120..350).contains(&sz))
                             && code::call_targets(image, t).is_some_and(|ts| {
                                 ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored)
@@ -763,9 +844,8 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                                 )
                             })
                     }),
-                    "should_play_sound",
-                )
-            })
+                "should_play_sound",
+            )
         }
         Err(e) => Err(e.clone()),
     };
@@ -968,8 +1048,7 @@ pub(crate) fn plan(
     let ig_body = code::function(image, is_user_ignored).ok_or("is_user_ignored missing")?;
     if !uses_disp(&rt_body, rel_len_off)
         || !uses_disp(&ig_body, rel_len_off)
-        || !checks_byte_imm(&ig_body, -6, 0)
-        || !checks_byte_imm(&ig_body, -5, u64::from(RELATIONSHIP_BLOCKED))
+        || !checks_ignored(image, &ig_body)
     {
         return Err("relationship helpers changed".into());
     }

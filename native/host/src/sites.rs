@@ -484,20 +484,26 @@ mod tests {
     use protoncord_hook::Image;
 
     /// Runs the whole search against the Phoenix of every target kept on disk
-    /// (see `protoncord_hook::builds`) and prints which sites each finds.
-    /// The Windows x64 build must find every one, which checks the offline
-    /// loader against what the Windows loader maps; the others are reported.
+    /// (see `protoncord_hook::builds`), and the installed Phoenix, and prints
+    /// which sites each finds and which features' checks pass. The installed
+    /// Phoenix, which is what runs, must find every site and pass every
+    /// check; the offline builds are reported, and docs/platforms.md says
+    /// what each lacks. Reading the newest offline must find what the
+    /// Windows loader's mapping does.
     #[test]
     fn locates_every_target_build() {
-        let builds = protoncord_hook::builds::all();
+        let mut builds = protoncord_hook::builds::all();
+        let installed = std::env::var_os("LOCALAPPDATA")
+            .map(|local| std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"))
+            .filter(|path| path.is_file());
+        builds.extend(installed.map(|path| ("installed".to_owned(), path)));
+        let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
         let mut rows: Vec<(String, Vec<Result<usize, String>>)> = Vec::new();
+        let mut failures = Vec::new();
         for (target, path) in &builds {
             let image = Image::open(path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let start = std::time::Instant::now();
-            let sites = Sites::find(
-                &image,
-                crate::startup::UiFeatures { messaging: true, translation: true, theme: true },
-            );
+            let sites = Sites::find(&image, ui);
             let found: Vec<_> = sites
                 .fields()
                 .into_iter()
@@ -510,14 +516,31 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
-            rows.push((target.clone(), found));
+            let required = target == "installed";
+            for (feature, result) in crate::startup::plan_results(&image, &sites, ui) {
+                if let Err(why) = result {
+                    eprintln!("{target}: {feature} check fails: {why}");
+                    if required {
+                        failures.push(format!("{target}: {feature}: {why}"));
+                    }
+                }
+            }
+            if required {
+                let names = NAMES.iter().copied().chain(crate::tweaks::names());
+                failures.extend(
+                    names
+                        .zip(&found)
+                        .filter_map(|(name, site)| Some(format!("{target}: {name}: {}", site.as_ref().err()?))),
+                );
+            }
+            rows.push((target.clone(), found.into_iter().map(|site| site.map(|address| address.wrapping_sub(image.base()))).collect()));
         }
         let names: Vec<&str> = NAMES.iter().copied().chain(crate::tweaks::names()).collect();
         for (index, name) in names.iter().enumerate() {
             let cells: Vec<String> = rows
                 .iter()
                 .map(|(target, sites)| match sites.get(index) {
-                    Some(Ok(_)) => format!("{target}:ok"),
+                    Some(Ok(rva)) => format!("{target}:ok {rva:x}"),
                     Some(Err(why)) => format!("{target}:MISSING ({})", why.chars().take(70).collect::<String>()),
                     None => format!("{target}:-"),
                 })
@@ -536,7 +559,6 @@ mod tests {
             // SAFETY: the module stays mapped for the rest of the test.
             let mapped = unsafe { Image::at(base as usize) }.unwrap();
             let opened = Image::open(path, None).unwrap();
-            let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
             let rvas = |image: &Image| -> Vec<Result<usize, String>> {
                 let sites = Sites::find(image, ui);
                 sites
@@ -556,5 +578,6 @@ mod tests {
                 );
             }
         }
+        assert!(failures.is_empty(), "the installed Phoenix is not fully supported:\n{}", failures.join("\n"));
     }
 }

@@ -296,6 +296,44 @@ impl Plans {
     }
 }
 
+/// Each feature's plan for `sites`: what startup checks before installing,
+/// for the tests that read every target's Phoenix.
+#[cfg(test)]
+pub(crate) fn plan_results(image: &Image, sites: &Sites, ui: UiFeatures) -> Vec<(String, Result<(), String>)> {
+    fn done<T>(result: &Result<T, String>) -> Result<(), String> {
+        result.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+    let plans = Plans::new(image, sites, ui);
+    let mut results = vec![
+        ("gate".to_owned(), done(&plans.gate)),
+        ("settings".to_owned(), done(&plans.settings)),
+        ("redraw".to_owned(), done(&plans.redraw)),
+        ("send".to_owned(), done(&plans.send)),
+        (
+            "send serializer".to_owned(),
+            match &plans.send {
+                Ok(plan) => done(plan.serializer()),
+                Err(error) => Err(error.clone()),
+            },
+        ),
+        ("quests".to_owned(), done(&plans.quests)),
+        ("spotify".to_owned(), done(&plans.spotify)),
+        ("blocked messages".to_owned(), done(&plans.blocked_messages)),
+    ];
+    let optional = [
+        ("palette", plans.palette.as_ref().map(done)),
+        ("composer", plans.composer.as_ref().map(done)),
+        ("reveal", plans.reveal.as_ref().map(done)),
+        ("projection", plans.projection.as_ref().map(done)),
+        ("editing", plans.editing.as_ref().map(done)),
+        ("translation", plans.translation.as_ref().map(done)),
+    ];
+    results.extend(optional.into_iter().filter_map(|(name, result)| Some((name.to_owned(), result?))));
+    let names = crate::tweaks::report().into_iter().map(|(title, _)| title);
+    results.extend(names.zip(&plans.tweaks).map(|(name, result)| (name.to_owned(), done(result))));
+    results
+}
+
 /// Whether a plan failed although every site it needs was found: the code
 /// at a cached site no longer matches, so the cache is stale.
 fn stale(sites: &Sites, plans: &Plans) -> bool {

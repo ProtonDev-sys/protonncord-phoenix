@@ -17,9 +17,16 @@ use std::{
 pub(crate) const ANCHOR: &[u8] = b"useNoFillAd";
 pub(crate) const BOUNTY_ANCHOR: &[u8] = b"quest-bar-bounty-visibility";
 pub(crate) const HOME_ANCHOR: &[u8] = b"QUESTS_ALL_QUESTS_HEADING";
-const PROLOGUE: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 68 2C 00 00");
+/// Loaded by Quest Home's renderer and not by the quest list it also
+/// draws, which loads the heading too.
+const HOME_TABS: &[u8] = b"quest-home-tabs";
+/// Eight pushes, then a frame large enough for `__chkstk`. Its size changes
+/// between builds (Quest Home 0x1618 bytes in 2208, 0x18A8 in 2498; the bar
+/// 0x2C68 and 0x2948).
+const PROLOGUE: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
+/// Eight pushes and a smaller frame (0x7D8 bytes in 2208, 0x7E8 in 2498).
 const BOUNTY_PROLOGUE: Pattern =
-    Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC D8 07 00 00");
+    Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00");
 
 type Render = unsafe extern "C" fn(
     *mut settings::RawAnyElement,
@@ -66,10 +73,7 @@ pub(crate) fn plan(image: &Image, site: &Site, bounty: &Site, home: &Site) -> Re
     {
         return Err("bounty quest bar renderer changed".into());
     }
-    if !image.read(home, 17).is_some_and(|bytes| {
-        Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 18 16 00 00").matches(bytes)
-    }) || code::loads_text(image, home, HOME_ANCHOR).is_none()
-    {
+    if !is_home(image, home) {
         return Err("Quest Home renderer changed".into());
     }
     Ok(Plan {
@@ -79,16 +83,24 @@ pub(crate) fn plan(image: &Image, site: &Site, bounty: &Site, home: &Site) -> Re
     })
 }
 
+fn is_home(image: &Image, site: usize) -> bool {
+    image
+        .read(site, PROLOGUE.span())
+        .is_some_and(|bytes| PROLOGUE.matches(bytes))
+        && code::loads_text(image, site, HOME_ANCHOR).is_some()
+        && code::loads_text(image, site, HOME_TABS).is_some()
+}
+
 pub(crate) fn find_home(anchors: &settings::Anchors) -> Site {
-    anchors
+    let found: Vec<usize> = anchors
         .functions_loading(HOME_ANCHOR)
         .into_iter()
-        .find(|&site| {
-            anchors.image.read(site, 17).is_some_and(|bytes| {
-                Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 18 16 00 00").matches(bytes)
-            })
-        })
-        .ok_or_else(|| "Quest Home renderer is unavailable".into())
+        .filter(|&site| is_home(anchors.image, site))
+        .collect();
+    match found[..] {
+        [site] => Ok(site),
+        _ => Err("Quest Home renderer is unavailable".into()),
+    }
 }
 
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
