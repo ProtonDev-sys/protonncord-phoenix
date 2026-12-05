@@ -1109,7 +1109,6 @@ mod tests {
         };
         assert!(scanned.len() > 3, "the sample of functions has few callers");
         assert_eq!(scanned, indexed);
-        let start = std::time::Instant::now();
         let section = section_at(&image, sites.section.clone().unwrap()).unwrap();
         let visibility = visibility_at(&image, sites.visibility.clone().unwrap()).unwrap();
         let gpui = gpui_at(
