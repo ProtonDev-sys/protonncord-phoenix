@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events` and `commands`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands` and `expressions`.
 
 ## Host APIs
 
@@ -433,6 +433,20 @@ Events arrive in the order Phoenix applied them, one at a time, on a thread of t
 `PC_UNSUPPORTED` when this Phoenix build has no place to read events from: **ProtonnCord → Developer** says why.
 
 In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, and `.notify(title, body, sound, volume)`.
+
+### `protoncord.expressions` v1 (`expressions`, since 1.9)
+
+How Phoenix offers emojis, stickers and GIFs, changed by rules. The host applies them in Phoenix's own code, so nothing waits on the plugin while the user types or picks.
+
+`set_rules(json)` replaces the plugin's rules with a JSON object, at most `PC_MAX_EXPRESSION_RULES` (64 KiB). Empty text removes them, and so does unloading. Version 1 knows one place:
+
+| Key | Value | What it does |
+|---|---|---|
+| `emoji_autocomplete` | `{"servers": "none"}` | Typing `:name` in the message box offers only standard emojis. The list is as long as before. `"all"` is Phoenix's own way. |
+
+When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for text that is not such an object, such as an unknown key; `PC_UNSUPPORTED` when this Phoenix build has no place for a rule (**ProtonnCord → Developer** says why, and `protoncord.features` reports the site `expressions.emoji_autocomplete`). Needs `discord: interface`.
+
+In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "none"}}"#)?` and `.clear()?`.
 
 ## Options in Rust
 

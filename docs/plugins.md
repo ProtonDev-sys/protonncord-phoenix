@@ -186,6 +186,10 @@ Other programs on this computer cannot talk to Discord through its local RPC, so
 
 Others see you on the platform you choose: `android`, `ios`, `web`, `xbox`, `playstation` or `vr`, set on its settings page. It shows from Discord's next connection.
 
+## NoServerEmojis
+
+Typing `:name` in the message box offers only standard emojis, as many as before. Server emojis stay in the emoji picker. Vencord's choice of the current server's emojis is not there yet: Phoenix's results name a server only by its name.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

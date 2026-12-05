@@ -996,6 +996,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-no-server-emojis-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-no-system-badge-plugin"
 version = "0.3.0"
 dependencies = [

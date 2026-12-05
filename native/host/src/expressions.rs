@@ -1,0 +1,612 @@
+//! `protoncord.expressions`: how Phoenix offers emojis, stickers and GIFs,
+//! changed by rules plugins give. Version 1 has one place, the emoji
+//! autocomplete in the message box (typing `:smi`).
+//!
+//! Phoenix searches emojis for the autocomplete in one function of
+//! `markup/src\emoji\search.rs`'s caller chain: of the functions that load
+//! a panic location in that file, one is called by a single function, and
+//! of that one's callers the search is the one that calls it twice (once
+//! for unicode emojis, once for server emojis). It fills a `Vec` of results
+//! (`fn(out, ...) -> out`), each a fixed-size record whose size the search
+//! passes to its final collect (`push 8; pop rdx; mov r8d, size`).
+//!
+//! Before mapping its matches to results the search sorts them and cuts
+//! them to the number the list shows, through a small function
+//! (`fn(&mut Vec<Match>, limit)`, sort then `truncate`). While a rule
+//! removes results, the host lets that cut keep more, removes results from
+//! the full list and cuts it to the old number itself, so the list is as
+//! long as before.
+//!
+//! A removed result is dropped with Phoenix's own `drop_in_place` for the
+//! record, found where Phoenix consumes the results: a caller further up
+//! the search's chain collects them in place (`imul r8, [len], size`, then
+//! a call), and that collect's leftover-drop loop steps by the record size
+//! (`lea rdi, [rsi + size]`) around a call to it.
+//!
+//! A record starts with its kind (0 unicode, 1 a server's), the name as a
+//! `String` at 0x10, and the text the message gets as a `String` at 0x28:
+//! the emoji itself, or `<:name:id>` (`<a:name:id>` when animated) for a
+//! server's. Records that do not read that way are left as they are.
+
+use crate::{code, sites::Site, tweaks::Tweak};
+use iced_x86::{Code, Mnemonic, OpKind, Register};
+use protoncord_hook::Image;
+use protoncord_phoenix_api::{INVALID_ARGUMENT, OK, Status, UNSUPPORTED};
+use serde::Deserialize;
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Where Phoenix's emoji search lives.
+const SOURCE: &[u8] = b"markup/src\\emoji\\search.rs";
+/// Where a path in a panic location starts.
+const PATH_START: &[u8] = b"external/";
+/// How much longer than the list the search's cut may run while results
+/// are removed.
+const LIMIT_FACTOR: usize = 8;
+/// The most results the host reads in one search.
+const MOST_RESULTS: usize = 100_000;
+
+pub(crate) const EMOJI_AUTOCOMPLETE_TWEAK: Tweak = Tweak {
+    title: "Emoji autocomplete",
+    sites: &["emoji_autocomplete", "emoji_autocomplete_limit", "emoji_result_drop"],
+    find,
+    check,
+    install,
+};
+
+/// Whether server emojis are left out of the autocomplete: 1 while any
+/// plugin's rules say so.
+static NO_SERVERS: AtomicU8 = AtomicU8::new(0);
+static SEARCH: AtomicUsize = AtomicUsize::new(0);
+static LIMIT: AtomicUsize = AtomicUsize::new(0);
+static DROP: AtomicUsize = AtomicUsize::new(0);
+/// The size of one result record.
+static STRIDE: AtomicUsize = AtomicUsize::new(0);
+/// When the host last logged what it removed, in seconds.
+static LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Whether the host has said it could not read a result.
+static UNREADABLE: AtomicU8 = AtomicU8::new(0);
+/// Each plugin generation's rules.
+static RULES: Mutex<BTreeMap<u64, Rules>> = Mutex::new(BTreeMap::new());
+
+thread_local! {
+    /// Inside a search the host changes: the list's own length, once the
+    /// cut has run (`usize::MAX` for no cut).
+    static CUT: Cell<Option<Option<usize>>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Rules {
+    /// No server emojis in the autocomplete.
+    no_server_emojis: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RulesText {
+    #[serde(default)]
+    emoji_autocomplete: Option<EmojiAutocompleteText>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmojiAutocompleteText {
+    #[serde(default)]
+    servers: Servers,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Servers {
+    #[default]
+    All,
+    None,
+}
+
+/// Reads a plugin's rules; `None` for none.
+fn parse(text: &str) -> Result<Option<Rules>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    if !text.trim_start().starts_with('{') {
+        return Err("rules are a JSON object".into());
+    }
+    let rules: RulesText = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let no_server_emojis = rules.emoji_autocomplete.is_some_and(|emoji| emoji.servers == Servers::None);
+    Ok(Some(Rules { no_server_emojis }))
+}
+
+/// Whether this Phoenix build has each place, by feature name.
+pub(crate) fn features() -> Vec<(&'static str, Result<(), String>)> {
+    vec![("expressions.emoji_autocomplete", crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title))]
+}
+
+/// Replaces `owner`'s rules with `text`; empty removes them.
+pub(crate) fn set(owner: u64, text: &str) -> Status {
+    let rules = match parse(text) {
+        Ok(rules) => rules,
+        Err(why) => {
+            crate::log("expressions", "WARN", &format!("rules a plugin gave cannot be read: {why}"));
+            return INVALID_ARGUMENT;
+        }
+    };
+    if rules.is_some_and(|rules| rules.no_server_emojis) && crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_err() {
+        return UNSUPPORTED;
+    }
+    change(|all| match rules {
+        Some(rules) => {
+            all.insert(owner, rules);
+        }
+        None => {
+            all.remove(&owner);
+        }
+    });
+    OK
+}
+
+/// Removes every rule `owner` gave.
+pub(crate) fn revoke(owner: u64) {
+    change(|all| {
+        all.remove(&owner);
+    });
+}
+
+fn change(edit: impl FnOnce(&mut BTreeMap<u64, Rules>)) {
+    let mut all = RULES.lock().unwrap_or_else(PoisonError::into_inner);
+    edit(&mut all);
+    let now = u8::from(all.values().any(|rules| rules.no_server_emojis));
+    if NO_SERVERS.swap(now, Ordering::AcqRel) != now {
+        let what = if now == 1 { "leaves server emojis out, as a plugin asked" } else { "shows server emojis again" };
+        crate::log("expressions", "INFO", &format!("emoji autocomplete {what}"));
+    }
+}
+
+/// The functions that load a panic location in [`SOURCE`].
+fn source_functions(image: &Image) -> BTreeSet<usize> {
+    // Paths are stored one after another, so a path starts at the last
+    // `external/` before the file's name.
+    let mut starts = BTreeMap::new();
+    for hit in image.find_data(SOURCE) {
+        let window = hit.saturating_sub(512);
+        let Some(before) = image.read(window, hit - window) else { continue };
+        if let Some(at) = before.windows(PATH_START.len()).rposition(|bytes| bytes == PATH_START) {
+            let start = window + at;
+            starts.insert(start, hit + SOURCE.len() - start);
+        }
+    }
+    let needles: Vec<[u8; 8]> = starts.keys().map(|start| start.to_le_bytes()).collect();
+    let needles: Vec<&[u8]> = needles.iter().map(|bytes| &bytes[..]).collect();
+    // A location is the path's pointer, then its length.
+    let locations: Vec<usize> = image
+        .find_data_all(&needles)
+        .into_iter()
+        .zip(starts.values())
+        .flat_map(|(found, &length)| found.into_iter().filter(move |&at| image.read_usize(at + 8) == Some(length)))
+        .collect();
+    starts_of(image, image.lea_references(&locations).into_iter().map(|(_, site)| site))
+}
+
+fn starts_of(image: &Image, sites: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+    sites.into_iter().filter_map(|site| image.function(site)).map(|(start, _)| start).collect()
+}
+
+fn callers(image: &Image, targets: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let targets: Vec<usize> = targets.iter().copied().collect();
+    starts_of(image, image.call_references(&targets).into_iter().map(|(_, site)| site))
+}
+
+/// The search: the caller of the search helper that calls it twice.
+fn find_search(image: &Image) -> Result<usize, String> {
+    let helpers = callers(image, &source_functions(image));
+    if helpers.is_empty() {
+        return Err("found no caller of Phoenix's emoji search".into());
+    }
+    let targets: Vec<usize> = helpers.iter().copied().collect();
+    let mut counts = BTreeMap::<usize, usize>::new();
+    for (_, site) in image.call_references(&targets) {
+        if let Some((start, _)) = image.function(site) {
+            *counts.entry(start).or_default() += 1;
+        }
+    }
+    let twice: Vec<usize> = counts.into_iter().filter(|&(_, count)| count == 2).map(|(start, _)| start).collect();
+    match twice[..] {
+        [search] => Ok(search),
+        _ => Err(format!("found {} emoji searches, not 1", twice.len())),
+    }
+}
+
+/// The result record's size: what the search's final collect is given.
+fn find_stride(image: &Image, search: usize) -> Result<usize, String> {
+    let targets: BTreeSet<usize> = code::call_targets(image, search).ok_or("the emoji search is unreadable")?.into_iter().collect();
+    let mut strides = BTreeSet::new();
+    for target in targets {
+        let Some(head) = image.read(target, 0x60) else { continue };
+        let body: Vec<_> = code::instructions(head, target).collect();
+        for call in code::calls(&body) {
+            if let [_, code::Value::Immediate(8), code::Value::Immediate(size), _] = call.args {
+                if (0x80..=0x400).contains(&size) && size % 8 == 0 {
+                    strides.insert(size as usize);
+                }
+            }
+        }
+    }
+    match strides.into_iter().collect::<Vec<_>>()[..] {
+        [stride] => Ok(stride),
+        ref found => Err(format!("found {} result sizes in the emoji search, not 1", found.len())),
+    }
+}
+
+/// Whether the function at `start` is the sort-then-cut: small, two calls,
+/// a comparator loaded into `r9`, and a test of the limit.
+fn is_cut(image: &Image, start: usize) -> bool {
+    let Some((begin, end)) = image.function(start) else { return false };
+    if begin != start || end - begin > 0x80 {
+        return false;
+    }
+    let Some(body) = code::function(image, start) else { return false };
+    let calls = body.iter().filter(|instruction| instruction.mnemonic() == Mnemonic::Call).count();
+    let comparator = body.iter().any(|instruction| {
+        instruction.code() == Code::Lea_r64_m && instruction.is_ip_rel_memory_operand() && instruction.op0_register() == Register::R9
+    });
+    let tests = body.iter().any(|instruction| instruction.mnemonic() == Mnemonic::Test);
+    calls == 2 && comparator && tests
+}
+
+fn find_cut(image: &Image, search: usize) -> Result<usize, String> {
+    let targets: BTreeSet<usize> = code::call_targets(image, search).ok_or("the emoji search is unreadable")?.into_iter().collect();
+    let cuts: Vec<usize> = targets.into_iter().filter(|&target| is_cut(image, target)).collect();
+    match cuts[..] {
+        [cut] => Ok(cut),
+        _ => Err(format!("found {} cuts in the emoji search, not 1", cuts.len())),
+    }
+}
+
+/// Whether `instruction` is `lea reg, [reg + stride]`.
+fn steps_by(instruction: &iced_x86::Instruction, stride: usize) -> bool {
+    instruction.code() == Code::Lea_r64_m
+        && !instruction.is_ip_rel_memory_operand()
+        && instruction.memory_index() == Register::None
+        && instruction.memory_displacement64() == stride as u64
+}
+
+/// Whether the function at `start` reads as the record's drop: it drops
+/// the name first (`add rcx, 0x10`, call), then the text at 0x28 and the
+/// server's name at 0x40 among the rest.
+fn is_drop(image: &Image, start: usize) -> bool {
+    if image.function(start).map(|(begin, _)| begin) != Some(start) {
+        return false;
+    }
+    let Some(body) = code::function(image, start) else { return false };
+    let name_first = body.iter().take(12).position(|instruction| {
+        instruction.code() == Code::Add_rm64_imm8 && instruction.op0_register() == Register::RCX && instruction.immediate(1) == 0x10
+    });
+    let fields = |offset: u64| {
+        body.iter().any(|instruction| {
+            instruction.code() == Code::Lea_r64_m
+                && instruction.op0_register() == Register::RCX
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == offset
+        })
+    };
+    name_first.is_some_and(|at| body.get(at + 1).is_some_and(|next| next.mnemonic() == Mnemonic::Call))
+        && fields(0x28)
+        && fields(0x40)
+}
+
+/// The record's drop, from where the results are consumed.
+fn find_drop(image: &Image, search: usize, stride: usize) -> Result<usize, String> {
+    let wrappers = callers(image, &BTreeSet::from([search]));
+    let users = callers(image, &wrappers);
+    let takers = callers(image, &users);
+    let takers: Vec<usize> = takers.into_iter().collect();
+    let mut drops = BTreeSet::new();
+    for (_, site) in image.call_references(&takers) {
+        let Some(after) = image.read(site + 5, 0x100) else { continue };
+        let mut sized = false;
+        let mut collect = None;
+        for instruction in code::instructions(after, site + 5).take(40) {
+            if instruction.mnemonic() == Mnemonic::Imul
+                && instruction.op_count() == 3
+                && matches!(instruction.op2_kind(), OpKind::Immediate32to64 | OpKind::Immediate8to64)
+                && instruction.immediate(2) == stride as u64
+            {
+                sized = true;
+            } else if sized && instruction.mnemonic() == Mnemonic::Call {
+                if instruction.op0_kind() == OpKind::NearBranch64 {
+                    collect = Some(instruction.near_branch64() as usize);
+                }
+                break;
+            }
+        }
+        let Some(collect) = collect else { continue };
+        for leftover in code::call_targets(image, collect).unwrap_or_default() {
+            let Some(body) = code::function(image, leftover) else { continue };
+            for (at, instruction) in body.iter().enumerate() {
+                if !steps_by(instruction, stride) {
+                    continue;
+                }
+                if let Some(call) = body[at..].iter().take(8).find(|next| next.mnemonic() == Mnemonic::Call)
+                    && call.op0_kind() == OpKind::NearBranch64
+                    && is_drop(image, call.near_branch64() as usize)
+                {
+                    drops.insert(call.near_branch64() as usize);
+                }
+            }
+        }
+    }
+    // Phoenix may carry copies of the same drop; any of them does.
+    drops.first().copied().ok_or_else(|| "found no drop for emoji results".into())
+}
+
+fn find(image: &Image) -> Vec<Site> {
+    let search = match find_search(image) {
+        Ok(search) => search,
+        Err(why) => return vec![Err(why.clone()), Err(why.clone()), Err(why)],
+    };
+    let stride = find_stride(image, search);
+    let drop = stride.clone().and_then(|stride| find_drop(image, search, stride));
+    vec![Ok(search), find_cut(image, search), drop]
+}
+
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let [search, cut, drop] = sites[..] else { return Err("the emoji autocomplete has 3 sites".into()) };
+    if image.function(search).map(|(start, _)| start) != Some(search)
+        || !code::call_targets(image, search).is_some_and(|targets| targets.contains(&cut))
+    {
+        return Err("the emoji search changed".into());
+    }
+    if !is_cut(image, cut) {
+        return Err("the emoji search's cut changed".into());
+    }
+    if !is_drop(image, drop) {
+        return Err("the emoji result drop changed".into());
+    }
+    find_stride(image, search).map(|_| ())
+}
+
+unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    STRIDE.store(find_stride(image, sites[0])?, Ordering::Release);
+    DROP.store(sites[2], Ordering::Release);
+    // SAFETY: the caller guarantees no thread runs either function; each
+    // detour has the function's signature and passes every argument on.
+    unsafe {
+        let original = protoncord_hook::hook(image, sites[1], cut_detour as *const () as usize)?;
+        LIMIT.store(original, Ordering::Release);
+        let original = protoncord_hook::hook(image, sites[0], search_detour as *const () as usize)?;
+        SEARCH.store(original, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// The search takes the result `Vec` and up to eight more arguments on
+/// the stack after the four in registers, all integers or pointers; the
+/// detour passes on as many as the newest build takes, and the extra ones
+/// are slots of the caller's frame the search does not read.
+type Search = unsafe extern "C" fn(
+    usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize,
+) -> usize;
+type Cut = unsafe extern "C" fn(usize, usize);
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn search_detour(
+    out: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
+    a11: usize,
+    a12: usize,
+) -> usize {
+    // SAFETY: installed only once SEARCH holds the original.
+    let original: Search = unsafe { std::mem::transmute(SEARCH.load(Ordering::Acquire)) };
+    if NO_SERVERS.load(Ordering::Relaxed) == 0 {
+        // SAFETY: Phoenix's own call.
+        return unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) };
+    }
+    CUT.with(|cut| cut.set(Some(None)));
+    // SAFETY: Phoenix's own call.
+    let returned = unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) };
+    let cut = CUT.with(|cut| cut.take()).flatten();
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the search filled `out` with its results.
+        unsafe { leave_out(out, cut) }
+    });
+    returned
+}
+
+unsafe extern "C" fn cut_detour(matches: usize, limit: usize) {
+    // SAFETY: installed only once LIMIT holds the original.
+    let original: Cut = unsafe { std::mem::transmute(LIMIT.load(Ordering::Acquire)) };
+    let limit = CUT.with(|cut| match cut.get() {
+        Some(None) => {
+            cut.set(Some(Some(if limit == 0 { usize::MAX } else { limit })));
+            limit.saturating_mul(LIMIT_FACTOR)
+        }
+        _ => limit,
+    });
+    // SAFETY: Phoenix's own call, with a later cut.
+    unsafe { original(matches, limit) }
+}
+
+/// A Rust `String`'s bytes at `at`, if it reads as one.
+///
+/// # Safety
+/// `at` must point to a result record's field.
+unsafe fn string_at(at: usize) -> Option<&'static [u8]> {
+    // SAFETY: the caller's record is readable.
+    let [capacity, pointer, length] = unsafe { std::ptr::read(at as *const [usize; 3]) };
+    if pointer == 0 || length > capacity || length > 4096 {
+        return None;
+    }
+    // SAFETY: a String's pointer and length describe its bytes.
+    Some(unsafe { std::slice::from_raw_parts(pointer as *const u8, length) })
+}
+
+/// Whether the record at `at` is a server's emoji, if it reads as a result.
+///
+/// # Safety
+/// `at` must point to a result record.
+unsafe fn is_server_emoji(at: usize) -> Option<bool> {
+    // SAFETY: the record is readable.
+    let kind = unsafe { std::ptr::read(at as *const u64) };
+    // SAFETY: fields of the record.
+    let (name, text) = unsafe { (string_at(at + 0x10)?, string_at(at + 0x28)?) };
+    std::str::from_utf8(name).ok()?;
+    let text = std::str::from_utf8(text).ok()?;
+    let server = (text.starts_with("<:") || text.starts_with("<a:")) && text.ends_with('>');
+    match (kind, server) {
+        (0, false) => Some(false),
+        (1, true) => Some(true),
+        _ => None,
+    }
+}
+
+/// Removes server emojis from the results in the `Vec` at `out`, then cuts
+/// them to `length`, the list's own length.
+///
+/// # Safety
+/// `out` must be the search's filled result `Vec`.
+unsafe fn leave_out(out: usize, length: Option<usize>) {
+    let stride = STRIDE.load(Ordering::Acquire);
+    let drop = DROP.load(Ordering::Acquire);
+    if stride == 0 || drop == 0 {
+        return;
+    }
+    // SAFETY: a Vec is its capacity, pointer and length.
+    let [capacity, pointer, count] = unsafe { std::ptr::read(out as *const [usize; 3]) };
+    if pointer == 0 || count > capacity || count > MOST_RESULTS {
+        return;
+    }
+    let length = length.unwrap_or(usize::MAX);
+    // SAFETY: the records are the Vec's first `count` elements.
+    let kinds: Option<Vec<bool>> = (0..count).map(|index| unsafe { is_server_emoji(pointer + index * stride) }).collect();
+    let kinds = kinds.unwrap_or_else(|| {
+        if UNREADABLE.swap(1, Ordering::Relaxed) == 0 {
+            crate::log("expressions", "WARN", "an emoji autocomplete result does not read as one; leaving them all in");
+        }
+        vec![false; count]
+    });
+    // SAFETY: the drop takes a record by pointer, as Phoenix calls it.
+    let drop: unsafe extern "C" fn(usize) = unsafe { std::mem::transmute(drop) };
+    let (kept, removed) = compact(&kinds, length, |from, to| {
+        // SAFETY: moving a record down into a slot already emptied.
+        unsafe { std::ptr::copy((pointer + from * stride) as *const u8, (pointer + to * stride) as *mut u8, stride) }
+    }, |index| {
+        // SAFETY: each record is dropped once, then forgotten.
+        unsafe { drop(pointer + index * stride) }
+    });
+    // SAFETY: the first `kept` records are live; the rest are moved or dropped.
+    unsafe { std::ptr::write((out + 16) as *mut usize, kept) };
+    if removed > 0 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs()).unwrap_or_default();
+        if LOGGED.swap(now, Ordering::Relaxed) != now {
+            crate::log("expressions", "INFO", &format!("left {removed} server emojis out of emoji autocomplete"));
+        }
+    }
+}
+
+/// Keeps the records that are not server emojis, in order, at most
+/// `length` of them: `moved(from, to)` for each kept one that moves down,
+/// `dropped(index)` for the rest. Returns how many were kept and how many
+/// server emojis went.
+fn compact(servers: &[bool], length: usize, mut moved: impl FnMut(usize, usize), mut dropped: impl FnMut(usize)) -> (usize, usize) {
+    let mut kept = 0;
+    let mut removed = 0;
+    for (index, &server) in servers.iter().enumerate() {
+        if server {
+            removed += 1;
+            dropped(index);
+        } else if kept < length {
+            if index != kept {
+                moved(index, kept);
+            }
+            kept += 1;
+        } else {
+            dropped(index);
+        }
+    }
+    (kept, removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_rules() {
+        assert_eq!(parse(""), Ok(None));
+        assert_eq!(parse("  "), Ok(None));
+        assert_eq!(parse("{}"), Ok(Some(Rules::default())));
+        assert_eq!(parse(r#"{"emoji_autocomplete": {"servers": "none"}}"#), Ok(Some(Rules { no_server_emojis: true })));
+        assert_eq!(parse(r#"{"emoji_autocomplete": {"servers": "all"}}"#), Ok(Some(Rules::default())));
+        assert_eq!(parse(r#"{"emoji_autocomplete": {}}"#), Ok(Some(Rules::default())));
+        assert!(parse(r#"{"emoji_autocomplete": {"servers": "some"}}"#).is_err());
+        assert!(parse(r#"{"sticker_picker": {}}"#).is_err());
+        assert!(parse("[]").is_err());
+    }
+
+    #[test]
+    fn keeps_order_and_the_list_length() {
+        let mut moves = Vec::new();
+        let mut drops = Vec::new();
+        let servers = [true, false, true, false, false, false];
+        let result = compact(&servers, 2, |from, to| moves.push((from, to)), |index| drops.push(index));
+        assert_eq!(result, (2, 2));
+        assert_eq!(moves, [(1, 0), (3, 1)]);
+        assert_eq!(drops, [0, 2, 4, 5]);
+    }
+
+    #[test]
+    fn leaves_unicode_results_in_place() {
+        let mut moves = 0;
+        let mut drops = 0;
+        let result = compact(&[false; 5], usize::MAX, |_, _| moves += 1, |_| drops += 1);
+        assert_eq!(result, (5, 0));
+        assert_eq!((moves, drops), (0, 0));
+    }
+
+    #[test]
+    fn rules_combine_and_go_with_their_plugin() {
+        assert_eq!(set(901, r#"{"emoji_autocomplete": {"servers": "none"}}"#) == OK, crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_ok());
+        assert_eq!(set(902, "{bad"), INVALID_ARGUMENT);
+        set(903, "{}");
+        revoke(901);
+        revoke(903);
+        assert_eq!(NO_SERVERS.load(Ordering::Relaxed), 0);
+    }
+
+    /// Finds the sites in the installed Phoenix and in every kept build.
+    #[test]
+    fn finds_the_emoji_search_in_every_build() {
+        let mut paths: Vec<std::path::PathBuf> =
+            protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(std::path::Path::new(&local).join("DiscordPhoenix").join("app").join("Discord.exe"));
+        }
+        for path in paths.into_iter().filter(|path| path.exists()) {
+            let image = Image::open(&path, None).unwrap();
+            let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            check(&image, &sites).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            let stride = find_stride(&image, sites[0]).unwrap();
+            eprintln!(
+                "{}: search {:#x} cut {:#x} drop {:#x} size {stride:#x}",
+                path.display(),
+                sites[0] - image.base(),
+                sites[1] - image.base(),
+                sites[2] - image.base()
+            );
+        }
+    }
+}

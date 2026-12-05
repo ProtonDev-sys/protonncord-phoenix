@@ -1038,6 +1038,12 @@ impl Inner {
                     )
                 }));
             }
+            host::EXPRESSIONS_SET_RULES => {
+                let rules = call.str()?;
+                reply.i32(self.with(protocol::EXPRESSIONS, |table: &ExpressionsApiV1| unsafe {
+                    (table.set_rules)(table.context, PcStr::from_borrowed(rules))
+                }));
+            }
             host::SEND_SET_HOOK => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {

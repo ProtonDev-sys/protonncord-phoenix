@@ -37,6 +37,8 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::DISABLE_CALL_IDLE_TWEAK,
     &crate::client::NO_RPC_TWEAK,
     &crate::client::PLATFORM_TWEAK,
+
+    &crate::expressions::EMOJI_AUTOCOMPLETE_TWEAK,
 ];
 
 /// What became of each tweak at startup.

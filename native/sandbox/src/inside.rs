@@ -967,6 +967,14 @@ unsafe extern "C" fn client_clear(_: *mut c_void, tweak: PcStr) -> Status {
     })
 }
 
+unsafe extern "C" fn expressions_set_rules(_: *mut c_void, rules: PcStr) -> Status {
+    // SAFETY: the plugin lends the rules for this call.
+    let rules = check!(unsafe { text(rules) });
+    status(host::EXPRESSIONS_SET_RULES, |request| {
+        request.str(rules);
+    })
+}
+
 unsafe extern "C" fn send_set_hook(_: *mut c_void, hook: Option<SendHookFn>, user: *mut c_void) -> Status {
     register(host::SEND_SET_HOOK, hook.map(|call| call as usize), user)
 }
@@ -1563,6 +1571,7 @@ struct Tables {
     requests: RequestsApiV1,
     send: SendApiV1,
     client: ClientApiV1,
+    expressions: ExpressionsApiV1,
     render: RenderApiV1,
     theme: ThemeApiV1,
     menus: MenusApiV1,
@@ -1593,6 +1602,7 @@ impl Tables {
             protocol::REQUESTS => (&raw const self.requests).cast(),
             protocol::SEND => (&raw const self.send).cast(),
             protocol::CLIENT => (&raw const self.client).cast(),
+            protocol::EXPRESSIONS => (&raw const self.expressions).cast(),
             protocol::RENDER => (&raw const self.render).cast(),
             protocol::THEME => (&raw const self.theme).cast(),
             protocol::MENUS => (&raw const self.menus).cast(),
@@ -1775,6 +1785,12 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_items: menus_set_items,
         set_handler: menus_set_handler,
+    },
+    expressions: ExpressionsApiV1 {
+        struct_size: size_of::<ExpressionsApiV1>() as u32,
+        version: EXPRESSIONS_INTERFACE_VERSION,
+        context: null_mut(),
+        set_rules: expressions_set_rules,
     },
     render: RenderApiV1 {
         struct_size: size_of::<RenderApiV1>() as u32,
