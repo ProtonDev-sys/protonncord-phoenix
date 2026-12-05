@@ -141,7 +141,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat` and `audio`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `audio` and `sound`.
 
 ## Host APIs
 
@@ -630,6 +630,22 @@ Setting or removing a hook sends the presence again, so the change shows within 
 Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. `PC_UNSUPPORTED` when this Phoenix build has no gateway presence (**ProtonnCord → Developer** says why). `protoncord.features` reports the site `presence.gateway`.
 
 In Rust: `host.presence()?.set(|presence| ...)` with `Presence { account, json }`, returning `Option<String>`; `.clear()`, `.refresh()` and `.get()`. The kit's `presence` module edits the list (`presence::edit(json, |activities| ...)`), names the types, leaves activities out (`presence::without(json, is_spotify)`), and has `Toggle`, a plugin whose composer button hides some activities, which GameActivityToggle and SpotifyActivityToggle are.
+
+### `protoncord.sound` v1 (`sound`, since 1.9)
+
+Short sounds played through Phoenix when the plugin asks. Every function needs `discord: notifications`. To play a file in place of one of Phoenix's own sounds, use [`protoncord.audio`](#protoncordaudio-v1-audio-since-19).
+
+`play(clip, volume, flags)` plays a WAV or MP3 clip at `volume` percent (0 to 100, more is 100), alongside whatever else is playing, and returns once the clip is decoded. WAV may be 8, 16, 24 or 32-bit PCM or 32 or 64-bit float, at 8 to 192 kHz; more than two channels keep the first two. MP3 (MPEG-1 or 2 layer III, after any ID3 tag) is decoded by Windows' own MP3 decoder, given only the frames the host found and checked. A clip is at most `PC_MAX_SOUND_BYTES` (8 MiB) and `PC_MAX_SOUND_SECONDS` (30) long. With `PC_SOUND_FOCUSED_ONLY` in `flags`, it plays only while Phoenix's window is in front.
+
+- `PC_INVALID_ARGUMENT` for audio the host cannot read, a clip too big or too long, or flags it does not know; the log says why.
+- `PC_CONFLICT` while `PC_MAX_SOUNDS_PLAYING` (16) of the plugin's clips play.
+- `stop()` stops the plugin's clips; unloading stops them too.
+
+`add_key_sound(kind, clip, volume)` gives the host a clip, at most `PC_MAX_KEY_SOUND_MS` (2000) long, to play at `volume` percent each time a key of `kind` is pressed in Phoenix's window. The plugin is never told of keys: the host keeps the clips and plays them from Phoenix's window procedure, once a key however long it is held. With several clips for a kind, one is picked at random. The kinds are `PC_SOUND_KEY_OTHER`, `PC_SOUND_KEY_BACKSPACE`, `PC_SOUND_KEY_ENTER`, `PC_SOUND_KEY_CAPS_LOCK` and `PC_SOUND_KEY_ARROW`. Backspace and Enter play the other keys' clips when the plugin gave none of their own; Caps Lock and the arrows play only their own; Shift, Ctrl, Alt, the Windows keys and the volume and media keys play none. At most `PC_MAX_KEY_SOUNDS` (32) a plugin, then `PC_CONFLICT`. `clear_key_sounds()`, or unloading, removes them.
+
+Under a test (`PROTONCORD_TEST_INPUT`), every clip plays for half a second at most, at 5% at most, and the host logs each one played: what it was, how long it played of how long, its format and its volume. Outside a test only the first is logged.
+
+In Rust: `host.sound()?` with `play(&bytes, volume, flags)`, `stop()`, `add_key_sound(kind, &bytes, volume)` and `clear_key_sounds()`. The kit's `sounds` module fetches Equicord's clips from its Equibored repository once (`Clips::get("moyai/moyai.mp3")`, which needs `net: raw.githubusercontent.com`), reads and writes small WAV files, and turns a setting's text into a volume (`percent`) or a number (`number`).
 
 ### `protoncord.chat` v1 (`chat`, since 1.9)
 

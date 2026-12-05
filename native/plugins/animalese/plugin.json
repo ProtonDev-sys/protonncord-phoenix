@@ -1,0 +1,34 @@
+{
+  "id": "protonncord.animalese",
+  "name": "Animalese",
+  "version": "0.1.0",
+  "library": "protonncord_animalese_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"],
+  "permissions": {
+    "messages": ["read"],
+    "account": ["conversations"],
+    "discord": ["notifications"],
+    "net": ["raw.githubusercontent.com"],
+    "desktop": ["dialogs"]
+  },
+  "description": "Reads short messages out in Animal Crossing voices.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Customisation", "Fun"],
+  "settings": {
+    "title": "Animalese",
+    "description": "Reads short messages out in Animal Crossing voices.",
+    "items": [
+      {"kind": "section", "title": "Voice"},
+      {"kind": "button", "id": "volume.change", "title": "Volume", "subtitle": "From 0 to 100", "label": "Change"},
+      {"kind": "button", "id": "speed.change", "title": "Speed", "subtitle": "From 0.5 to 1.5", "label": "Change"},
+      {"kind": "button", "id": "pitch.change", "title": "Pitch", "subtitle": "From 0.75 to 1.5", "label": "Change"},
+      {"kind": "button", "id": "voice.change", "title": "Voice", "subtitle": "high, med, low or lowest", "label": "Change"},
+      {"kind": "section", "title": "Messages"},
+      {"kind": "button", "id": "length.change", "title": "Longest message", "subtitle": "In characters", "label": "Change"},
+      {"kind": "switch", "id": "own", "title": "Your own messages", "checked": true}
+    ]
+  }
+}

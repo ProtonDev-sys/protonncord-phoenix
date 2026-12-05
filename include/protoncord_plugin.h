@@ -1039,6 +1039,41 @@ typedef struct pc_chat_api_v1 {
     pc_status (PC_CALL *search)(void *context, uint64_t channel, pc_str query, const pc_text_sink_v1 *sink);
 } pc_chat_api_v1;
 
+/* Lookup "protoncord.sound" (since 1.9) with the "sound" capability: short
+ * sounds played through Phoenix. play decodes a WAV (PCM or float) or MP3
+ * clip of at most PC_MAX_SOUND_BYTES bytes and PC_MAX_SOUND_SECONDS seconds
+ * and plays it at volume percent (0 to 100), alongside whatever else plays;
+ * it returns once the clip is decoded. With PC_SOUND_FOCUSED_ONLY in flags
+ * it plays only while Phoenix's window is in front. PC_INVALID_ARGUMENT for
+ * audio the host cannot read or unknown flags, PC_CONFLICT while PC_MAX_SOUNDS_PLAYING of the plugin's
+ * clips play. stop stops them. add_key_sound adds a clip (at most
+ * PC_MAX_KEY_SOUND_MS long, PC_MAX_KEY_SOUNDS in all) the host plays each
+ * time a key of the kind is pressed in Phoenix's window, one picked at
+ * random among several; the plugin is never told of keys. Backspace and
+ * Enter fall back to PC_SOUND_KEY_OTHER; Caps Lock and the arrows play only
+ * their own; modifiers and media keys play none. clear_key_sounds, or
+ * unloading, removes them. Every function needs discord: notifications.
+ * PC_MAX_SOUND_BYTES is protoncord.audio's, the same for both. */
+#define PC_MAX_SOUND_SECONDS 30u
+#define PC_MAX_SOUNDS_PLAYING 16u
+#define PC_MAX_KEY_SOUNDS 32u
+#define PC_MAX_KEY_SOUND_MS 2000u
+#define PC_SOUND_FOCUSED_ONLY 1u
+#define PC_SOUND_KEY_OTHER 0u
+#define PC_SOUND_KEY_BACKSPACE 1u
+#define PC_SOUND_KEY_ENTER 2u
+#define PC_SOUND_KEY_CAPS_LOCK 3u
+#define PC_SOUND_KEY_ARROW 4u
+typedef struct pc_sound_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *play)(void *context, pc_bytes clip, uint32_t volume, uint32_t flags);
+    pc_status (PC_CALL *stop)(void *context);
+    pc_status (PC_CALL *add_key_sound)(void *context, uint32_t kind, pc_bytes clip, uint32_t volume);
+    pc_status (PC_CALL *clear_key_sounds)(void *context);
+} pc_sound_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -1326,6 +1361,7 @@ static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 l
 static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
+static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1378,6 +1414,7 @@ _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 
 _Static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 _Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 _Static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
+_Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

@@ -1096,6 +1096,26 @@ impl Inner {
                     self.with(protocol::PRESENCE, |table: &PresenceApiV1| unsafe { (table.get)(table.context, &sink) });
                 reply.i32(status).str(&output.0);
             }
+            host::SOUND_PLAY => {
+                let (volume, flags, clip) = (call.u32()?, call.u32()?, call.bytes()?);
+                reply.i32(self.with(protocol::SOUND, |table: &SoundApiV1| unsafe {
+                    (table.play)(table.context, PcBytes::from_borrowed(clip), volume, flags)
+                }));
+            }
+            host::SOUND_STOP => {
+                reply.i32(self.with(protocol::SOUND, |table: &SoundApiV1| unsafe { (table.stop)(table.context) }));
+            }
+            host::SOUND_ADD_KEY_SOUND => {
+                let (kind, volume, clip) = (call.u32()?, call.u32()?, call.bytes()?);
+                reply.i32(self.with(protocol::SOUND, |table: &SoundApiV1| unsafe {
+                    (table.add_key_sound)(table.context, kind, PcBytes::from_borrowed(clip), volume)
+                }));
+            }
+            host::SOUND_CLEAR_KEY_SOUNDS => {
+                reply.i32(self.with(protocol::SOUND, |table: &SoundApiV1| unsafe {
+                    (table.clear_key_sounds)(table.context)
+                }));
+            }
             host::EVENTS_LOOKUP => {
                 let (kind, id) = (call.u32()?, call.u64()?);
                 let mut output = Gathered(String::new());

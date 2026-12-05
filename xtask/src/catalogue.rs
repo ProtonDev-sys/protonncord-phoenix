@@ -1011,6 +1011,43 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(120),
     action: Some(send_a_hidden_message),
+}, Check {
+    // A test cuts each clip to half a second at 5% at most, and the host
+    // logs each one played. The boom is the MP3, so Windows' decoder ran.
+    folder: "moyai",
+    lines: &[
+        "[protonncord.moyai] active",
+        "boomed 2 times",
+        "played a clip: 500 ms of ",
+        "ms of MP3 (44100 Hz, 2 channels) at 5%",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_two_moyai),
+}, Check {
+    folder: "animalese",
+    lines: &[
+        "[protonncord.animalese] active",
+        "read out 14 letters",
+        "ms of WAV (44100 Hz, 1 channel) at 5%",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_for_animalese),
+}, Check {
+    // Opera GX's clips are 24-bit stereo WAV. Backspace in the empty
+    // message box changes nothing, and End only moves the caret.
+    folder: "keyboard-sounds",
+    lines: &[
+        "[protonncord.keyboard-sounds] active",
+        "Opera GX key sounds are on at 100%",
+        "played a key sound for Backspace: ",
+        "played a key sound for a key: ",
+        "ms of WAV (44100 Hz, 2 channels) at 5%",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(press_keys_for_sounds),
 }];
 
 /// A game the probe gives Phoenix's presence, as if it were playing one.
@@ -1395,6 +1432,35 @@ fn send_a_hidden_message(phoenix: &Phoenix, captures: &Path) -> Result {
         let read: Vec<&str> = under.iter().take(3).map(|line| line.text.as_str()).collect();
         return Err(format!("the secret is not drawn under the cover: below it reads {read:?}"));
     }
+    Ok(())
+}
+
+/// Moyai: a line with two 🗿 sent in the @Protonn DM booms twice.
+fn send_two_moyai(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "moyai", "moyai check 🗿🗿")?;
+    stamped_line(&lines, &line)?;
+    phoenix.wait_for_log("boomed 2 times", 1, Duration::from_secs(30))
+}
+
+/// Animalese: a short line sent in the @Protonn DM is read out, a clip a
+/// letter: "animalese check" has 14 sounds, its repeated letters once.
+fn send_for_animalese(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "animalese", "animalese check")?;
+    stamped_line(&lines, &line)?;
+    phoenix.wait_for_log("read out 14 letters", 1, Duration::from_secs(30))
+}
+
+/// KeyboardSounds: Backspace and End pressed in the @Protonn DM's empty
+/// message box each play a key sound.
+fn press_keys_for_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
+    const VK_END: usize = 0x23;
+    let window = open_the_test_dm(phoenix, captures, "keys")?;
+    phoenix.wait_for_log("key sounds are on", 1, Duration::from_secs(30))?;
+    screen::press_backspace(window, 1);
+    thread::sleep(Duration::from_millis(800));
+    screen::press_key(window, VK_END, 0x4f | (1 << 8));
+    phoenix.wait_for_log("played a key sound for a key: ", 1, Duration::from_secs(15))?;
+    screen::capture(window)?.save(&captures.join("keys-pressed.bmp"));
     Ok(())
 }
 

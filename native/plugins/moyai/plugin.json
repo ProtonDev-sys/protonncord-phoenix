@@ -1,0 +1,33 @@
+{
+  "id": "protonncord.moyai",
+  "name": "Moyai",
+  "version": "0.1.0",
+  "library": "protonncord_moyai_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"],
+  "permissions": {
+    "messages": ["read"],
+    "account": ["conversations"],
+    "discord": ["notifications"],
+    "net": ["raw.githubusercontent.com"],
+    "desktop": ["dialogs"]
+  },
+  "description": "Plays a 🗿 boom for each 🗿 sent in the conversation you have open.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Fun"],
+  "settings": {
+    "title": "Moyai",
+    "description": "Plays a 🗿 boom for each 🗿 sent in the conversation you have open.",
+    "items": [
+      {"kind": "section", "title": "Boom"},
+      {"kind": "button", "id": "volume.change", "title": "Volume", "subtitle": "From 0 to 100", "label": "Change"},
+      {"kind": "switch", "id": "hd", "title": "HD", "subtitle": "The boom as WAV, a bigger download", "checked": false},
+      {"kind": "switch", "id": "unfocused", "title": "While Phoenix is behind", "subtitle": "Boom even when another window is in front", "checked": true},
+      {"kind": "section", "title": "Leave out"},
+      {"kind": "switch", "id": "bots", "title": "Bots", "checked": true},
+      {"kind": "switch", "id": "blocked", "title": "Blocked users", "checked": true}
+    ]
+  }
+}

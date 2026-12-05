@@ -1317,6 +1317,36 @@ unsafe extern "C" fn presence_get(_: *mut c_void, sink: *const TextSinkV1) -> St
     unsafe { written(ask(host::PRESENCE_GET, |_| {}), sink) }
 }
 
+unsafe extern "C" fn sound_play(_: *mut c_void, clip: PcBytes, volume: u32, flags: u32) -> Status {
+    // SAFETY: the plugin lends the clip for this call.
+    let clip = check!(unsafe { bytes(clip) });
+    if clip.len() > MAX_SOUND_BYTES {
+        return INVALID_ARGUMENT;
+    }
+    status(host::SOUND_PLAY, |request| {
+        request.u32(volume).u32(flags).bytes(clip);
+    })
+}
+
+unsafe extern "C" fn sound_stop(_: *mut c_void) -> Status {
+    status(host::SOUND_STOP, |_| {})
+}
+
+unsafe extern "C" fn sound_add_key_sound(_: *mut c_void, kind: u32, clip: PcBytes, volume: u32) -> Status {
+    // SAFETY: the plugin lends the clip for this call.
+    let clip = check!(unsafe { bytes(clip) });
+    if clip.len() > MAX_SOUND_BYTES {
+        return INVALID_ARGUMENT;
+    }
+    status(host::SOUND_ADD_KEY_SOUND, |request| {
+        request.u32(kind).u32(volume).bytes(clip);
+    })
+}
+
+unsafe extern "C" fn sound_clear_key_sounds(_: *mut c_void) -> Status {
+    status(host::SOUND_CLEAR_KEY_SOUNDS, |_| {})
+}
+
 unsafe extern "C" fn chat_edit_message(_: *mut c_void, channel: u64, message: u64, edit: PcStr) -> Status {
     // SAFETY: the plugin lends the edit for this call.
     let edit = check!(unsafe { text(edit) });
@@ -1917,6 +1947,7 @@ struct Tables {
     profiles: ProfilesApiV1,
     navigation: NavigationApiV1,
     presence: PresenceApiV1,
+    sound: SoundApiV1,
     chat: ChatApiV1,
     actions: ActionsApiV1,
     audio: AudioApiV1,
@@ -1955,6 +1986,7 @@ impl Tables {
             protocol::PROFILES => (&raw const self.profiles).cast(),
             protocol::NAVIGATION => (&raw const self.navigation).cast(),
             protocol::PRESENCE => (&raw const self.presence).cast(),
+            protocol::SOUND => (&raw const self.sound).cast(),
             protocol::CHAT => (&raw const self.chat).cast(),
             protocol::ACTIONS => (&raw const self.actions).cast(),
             protocol::AUDIO => (&raw const self.audio).cast(),
@@ -2209,6 +2241,15 @@ static TABLES: Tables = Tables {
         set_hook: presence_set_hook,
         refresh: presence_refresh,
         get: presence_get,
+    },
+    sound: SoundApiV1 {
+        struct_size: size_of::<SoundApiV1>() as u32,
+        version: SOUND_INTERFACE_VERSION,
+        context: null_mut(),
+        play: sound_play,
+        stop: sound_stop,
+        add_key_sound: sound_add_key_sound,
+        clear_key_sounds: sound_clear_key_sounds,
     },
     chat: ChatApiV1 {
         struct_size: size_of::<ChatApiV1>() as u32,

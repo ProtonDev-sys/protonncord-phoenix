@@ -1,0 +1,27 @@
+{
+  "id": "protonncord.keyboard-sounds",
+  "name": "KeyboardSounds",
+  "version": "0.1.0",
+  "library": "protonncord_keyboard_sounds_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["sound", "net", "tasks", "settings", "storage", "desktop"],
+  "permissions": {
+    "discord": ["notifications"],
+    "net": ["raw.githubusercontent.com"],
+    "desktop": ["dialogs"]
+  },
+  "description": "Plays Opera GX or osu! sounds as you type.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Fun"],
+  "settings": {
+    "title": "KeyboardSounds",
+    "description": "Plays Opera GX or osu! sounds as you type.",
+    "items": [
+      {"kind": "section", "title": "Sounds"},
+      {"kind": "button", "id": "volume.change", "title": "Volume", "subtitle": "From 0 to 100", "label": "Change"},
+      {"kind": "switch", "id": "osu", "title": "osu! sounds", "subtitle": "In place of Opera GX's", "checked": false}
+    ]
+  }
+}

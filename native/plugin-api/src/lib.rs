@@ -55,6 +55,8 @@ mod profiles;
 pub use profiles::*;
 mod presence;
 pub use presence::*;
+mod sound;
+pub use sound::*;
 
 pub const ABI_MINOR: u16 = 9;
 pub const ABI_VERSION: u32 = ((ABI_MAJOR as u32) << 16) | ABI_MINOR as u32;
