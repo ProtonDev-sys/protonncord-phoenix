@@ -359,19 +359,19 @@ Needs: media viewers and audio from `media`, plus `messaging` downloads
 |---|---|---|
 | VoiceMessages | Record and send voice messages | left out: Phoenix records and sends voice messages itself, from **Record Voice Message** in the attach menu (seen live) |
 | VoiceDownload | Download voice messages | left out: Phoenix's message menu has **Save File** for a voice message (`save-voice-message-audio`; found in the binary, not seen live, since the test conversation has no voice message) |
-| VoiceMessageTranscriber | Automatically transcribe voice messages when they appear in chat | planned: needs speech to text on the user's PC and a voice message in the test conversation, which tests may not send |
+| VoiceMessageTranscriber | Automatically transcribe voice messages when they appear in chat | planned: needs speech to text running on the user's PC, since the audio may not be uploaded anywhere, which ProtonnCord does not have; a check needs a voice message in the test conversation, which tests may not send |
 | MediaPlaybackSpeed | Playback speed for voice messages, audio and video | planned: voice messages have a speed setting already; videos have Phoenix's speed control behind an experiment, but what makes the player build it is not mapped (see Phoenix internals, Video playback speed) |
 | PersistentAudioPlayback | Keep voice messages playing after leaving their channel | planned: where Phoenix stops a voice message on leaving its channel is not mapped, and the test conversation has no voice message |
-| BetterAudioPlayer | A waveform and better controls for audio files | planned: Phoenix draws its own audio player; a waveform needs a new drawing interface and an audio file in the test conversation |
+| BetterAudioPlayer | A waveform and better controls for audio files | planned: Phoenix draws its own audio player; a waveform needs a new drawing interface |
 | PictureInPicture | Watch videos in a picture-in-picture window | planned: Phoenix's picture-in-picture is for calls and activities; a pop-out window for a chat video is not mapped |
-| NoMosaic | Images in a message one under another instead of a grid | planned: a check needs a message with several images in the test conversation, and tests do not attach files yet |
-| ImageZoom | A lens to zoom into images | planned: needs a lens drawn over Phoenix's image viewer, which no interface draws yet, and an image in the test conversation |
+| NoMosaic | Images in a message one under another instead of a grid | planned: Phoenix lays out a message's attachments in `chat/mosaic.rs`, whose layout is not mapped yet |
+| ImageZoom | A lens to zoom into images | planned: needs a lens drawn over Phoenix's image viewer, which no interface draws yet |
 | FixImagesQuality | Images in chat load at full resolution, or attachments as their original file | done |
-| ImageFilename | Show an image's file name on hover | planned: needs a hover tooltip on an image, which no interface draws yet, and an image in the test conversation |
+| ImageFilename | Show an image's file name on hover | planned: needs a hover tooltip on an image, which no interface draws yet |
 | BlurNsfw | Blur images and videos in age-restricted channels | planned: needs an age-restricted channel to check in, and tests may only use the test DM |
-| FileUpload | Upload files to your own Zipline, S3 or WebDAV | planned: the file comes from the system file dialog, which tests do not drive yet; uploading to Zipline, S3 or WebDAV can go through `net`, and `insert_text` puts the link in the message box |
+| FileUpload | Upload files to your own Zipline, S3 or WebDAV | planned: `net` takes the exact hosts a plugin declares, so the user's own server cannot be one, and tests have no such server to upload to |
 | ClipUpload | Adds a button to upload a local video file as a Discord clip | planned: Phoenix has clips (**Share a Clip** in the attach menu); its clip upload is not mapped, and a check would send a file for a plugin that is not about sending |
-| ClipsEnhancements | More clip lengths and frame rates, and tag clips with your activity | planned: Phoenix records clips itself; its lengths and frame rates are not mapped |
+| ClipsEnhancements | More clip lengths and frame rates, and tag clips with your activity | planned: Phoenix records clips itself, with **Clip Length** and **Clip Frame Rate** settings (`clips_length`, `CLIPS_SETTINGS_FRAMERATE`); more choices need their lists and the recorder's limits mapped, and a check would record a clip, which needs a game or screen being captured |
 | YoutubeAdblock | YouTube embeds play without ads | done |
 | Dearrow | Better titles and thumbnails for YouTube embeds, from DeArrow | planned: Phoenix draws a YouTube embed's title and thumbnail in its own card, before the player starts; changing them needs the message's embed changed before it is drawn, which no interface does yet |
 | FixYoutubeEmbeds | YouTube embeds that play | planned: the host can script YouTube's player in Phoenix (see YoutubeAdblock), so a blocked player could be reloaded, but no video that fails to play there has been found to check it on |
