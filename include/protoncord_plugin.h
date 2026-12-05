@@ -752,6 +752,38 @@ typedef struct pc_expressions_api_v1 {
     void *context;
     pc_status (PC_CALL *set_rules)(void *context, pc_str rules);
 } pc_expressions_api_v1;
+/* Lookup "protoncord.header" (since 1.9) with the "header" capability: the
+ * author line above messages in Phoenix's chat. The decorator is called on
+ * a host worker thread with each message whose author line is about to be
+ * drawn: its channel, ID and server (0 outside one), and a JSON object
+ * describing it (what the renderer is given, and name, time, pinned, nonce,
+ * webhook_id, utc_offset and color). It returns PC_HEADER_PASS, or
+ * PC_HEADER_CHANGE having written a JSON object (at most
+ * PC_MAX_HEADER_OUTPUT bytes): "name" to show instead of the author's,
+ * "color" ("#rrggbb") for the name, "tags" (short texts after the name)
+ * and "time" to show instead of the time. The answer is kept until the
+ * message changes or refresh is called. set_decorator needs the messages:
+ * read and display permissions. */
+#define PC_HEADER_PASS 0u
+#define PC_HEADER_CHANGE 1u
+#define PC_MAX_HEADER_OUTPUT (16u << 10)
+typedef uint8_t (PC_CALL *pc_header_fn)(
+    void *user,
+    uint64_t channel,
+    uint64_t message,
+    uint64_t guild,
+    pc_str json,
+    const pc_text_sink_v1 *sink
+);
+typedef struct pc_header_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Sets, or with NULL removes, this plugin's decorator. */
+    pc_status (PC_CALL *set_decorator)(void *context, pc_header_fn decorator, void *user);
+    /* The decorator's answers changed: every author line shown is asked again. */
+    pc_status (PC_CALL *refresh)(void *context);
+} pc_header_api_v1;
 
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
@@ -1026,6 +1058,7 @@ static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_
 static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
+static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1071,6 +1104,7 @@ _Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option
 _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 _Static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
+_Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

@@ -1998,7 +1998,8 @@ unsafe extern "C" fn row_detour(
     let hooks = HOOKS.get().expect("row hooks installed");
     let trans_force = crate::translation::should_force_row(this)
         || crate::blocked_messages::should_force_row(this)
-        || crate::render::should_force_row(this);
+        || crate::render::should_force_row(this)
+        || crate::header::should_force_row(this);
     let (guard, proj_force) = if PROJECTION_ACTIVE.load(Ordering::Acquire) {
         if let Some(ops) = hooks.ops {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -2022,6 +2023,7 @@ unsafe extern "C" fn row_detour(
         (guard, _) => guard,
     };
     let force = trans_force || proj_force;
+    let _row = crate::header::RowGuard::enter(this);
     let result = FORCE_ROW.with(|slot| {
         let prev = slot.replace(force);
         let res = unsafe { (hooks.row_orig)(out, this, a, b, c, d, e, f, g, h, i) };

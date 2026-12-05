@@ -20,6 +20,7 @@ pub(super) fn revoke(owner: u64) {
     super::theme::revoke(owner);
     crate::send::set_send_hook(owner, None);
     crate::render::revoke(owner);
+    crate::header::revoke(owner);
     crate::metrics::revoke(owner);
     crate::net::revoke(owner);
     crate::devices::revoke(owner);
@@ -268,6 +269,71 @@ pub(super) unsafe extern "C" fn refresh_render(context: *mut c_void) -> Status {
         crate::render::refresh(context.generation.id());
         OK
     })
+}
+
+pub(super) unsafe extern "C" fn set_decorator(
+    context: *mut c_void,
+    decorator: Option<protoncord_phoenix_api::HeaderFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "header", &["messages:read", "messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(decorator) = decorator else {
+            crate::header::set_decorator(owner, None);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let call: crate::header::Decorator = Box::new(move |channel, message, guild, json| {
+            // A draining or faulted plugin changes nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_header };
+            // SAFETY: the plugin registered `decorator` with `user`; the
+            // text and sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(decorator(user as *mut c_void, channel, message, guild, PcStr::from_borrowed(json), &sink))
+            });
+            (answer == i32::from(protoncord_phoenix_api::HEADER_CHANGE)).then_some(output)
+        });
+        crate::header::set_decorator(owner, Some(call));
+        if !context.generation.is_active() {
+            crate::header::set_decorator(owner, None);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn refresh_header(context: *mut c_void) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "header", &["messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::header::refresh(context.generation.id());
+        OK
+    })
+}
+
+/// Collects a decorator's answer into the `String` at `context`, refusing
+/// one longer than a decorator may write.
+unsafe extern "C" fn write_header(context: *mut c_void, part: PcStr) {
+    // SAFETY: the sink's context is the `String` the host lent with it;
+    // the part is lent for the call.
+    let (output, part) = unsafe { (&mut *context.cast::<String>(), part.as_str()) };
+    if let Ok(part) = part {
+        if output.len() + part.len() <= protoncord_phoenix_api::MAX_HEADER_OUTPUT {
+            output.push_str(part);
+        } else {
+            output.clear();
+            output.push('!');
+        }
+    }
 }
 
 /// Collects a renderer's answer into the `String` at `context`. An answer

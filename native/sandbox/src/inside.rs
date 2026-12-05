@@ -1078,6 +1078,14 @@ unsafe extern "C" fn commands_set(
     })
 }
 
+unsafe extern "C" fn header_set_decorator(_: *mut c_void, decorator: Option<HeaderFn>, user: *mut c_void) -> Status {
+    register(host::HEADER_SET_DECORATOR, decorator.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn header_refresh(_: *mut c_void) -> Status {
+    status(host::HEADER_REFRESH, |_| {})
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1607,6 +1615,7 @@ struct Tables {
     menus: MenusApiV1,
     events: EventsApiV1,
     commands: CommandsApiV1,
+    header: HeaderApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1638,6 +1647,7 @@ impl Tables {
             protocol::MENUS => (&raw const self.menus).cast(),
             protocol::EVENTS => (&raw const self.events).cast(),
             protocol::COMMANDS => (&raw const self.commands).cast(),
+            protocol::HEADER => (&raw const self.header).cast(),
             _ => null(),
         }
     }
@@ -1852,6 +1862,13 @@ static TABLES: Tables = Tables {
         version: COMMANDS_INTERFACE_VERSION,
         context: null_mut(),
         set: commands_set,
+    },
+    header: HeaderApiV1 {
+        struct_size: size_of::<HeaderApiV1>() as u32,
+        version: HEADER_INTERFACE_VERSION,
+        context: null_mut(),
+        set_decorator: header_set_decorator,
+        refresh: header_refresh,
     },
 };
 

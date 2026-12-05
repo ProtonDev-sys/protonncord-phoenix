@@ -37,6 +37,8 @@ pub use extensions::*;
 pub mod options;
 mod render;
 pub use render::*;
+mod header;
+pub use header::*;
 mod system;
 pub use system::*;
 mod theme;
