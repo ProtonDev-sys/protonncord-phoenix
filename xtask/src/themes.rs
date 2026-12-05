@@ -120,7 +120,7 @@ fn tour(ui: &Ui, theme: &str) {
     screen::press_escape(window);
     thread::sleep(Duration::from_millis(800));
     // The @Protonn DM.
-    let Some(row) = lines.iter().find(|line| line.text == crate::live::CONVERSATION && line.x < home.width / 3) else {
+    let Some(row) = lines.iter().find(|line| crate::live::names_the_conversation(&line.text) && line.x < home.width / 3) else {
         skip("dm", "no Protonn row in the DM list");
         return settings(ui, theme);
     };
