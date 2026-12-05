@@ -10,7 +10,7 @@
 use protoncord_phoenix_api::{
     MENU_CHANNEL, MENU_EMOJI, MENU_GUILD, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_EMBEDS, MENU_ITEM_NEEDS_MANAGE,
     MENU_ITEM_NEEDS_STICKER, MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS, MENU_ITEM_NEEDS_TEXT, MENU_LINK, MENU_MEDIA,
-    MENU_MESSAGE, MENU_USER,
+    MENU_MESSAGE, MENU_ROLE, MENU_USER,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -74,7 +74,7 @@ impl Item {
         let label_ok = (1..=MAX_LABEL).contains(&label.chars().count()) && !label.chars().any(char::is_control);
         // Only a message has text, stickers, attachments or embeds to need.
         let flags_ok = flags & !ITEM_FLAGS == 0 && (menu == MENU_MESSAGE || flags == 0);
-        if !id_ok || !label_ok || !(MENU_MESSAGE..=MENU_LINK).contains(&menu) || !flags_ok {
+        if !id_ok || !label_ok || !(MENU_MESSAGE..=MENU_ROLE).contains(&menu) || !flags_ok {
             return Err(false);
         }
         if !supported(menu) {
@@ -221,6 +221,8 @@ pub(crate) struct Target {
     /// The server emoji a message's menu was opened on, where the message
     /// is the plugin's to read.
     pub(crate) emoji: Option<EmojiTarget>,
+    /// The server role a role menu was opened on.
+    pub(crate) role: Option<RoleTarget>,
 }
 
 /// A server emoji in a message.
@@ -243,6 +245,18 @@ pub(crate) fn emoji_name(content: &str, id: u64) -> Option<String> {
         let valid = (2..=32).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
         valid.then(|| name.to_owned())
     })
+}
+
+/// A server role, as its menu knows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RoleTarget {
+    pub(crate) id: u64,
+    /// Its server, `None` where the client state has not loaded the role.
+    pub(crate) guild_id: Option<u64>,
+    /// Its name and colour (`0xRRGGBB`, 0 for none), where Phoenix's client
+    /// state has the role.
+    pub(crate) name: Option<String>,
+    pub(crate) color: Option<u32>,
 }
 
 /// An image or attachment in a message.
@@ -311,6 +325,19 @@ impl Target {
                     json!({ "id": emoji.id.to_string(), "name": emoji.name, "animated": emoji.animated }),
                 );
             }
+        }
+        if let Some(role) = &self.role {
+            let mut fields = Map::new();
+            fields.insert("id".into(), role.id.to_string().into());
+            fields.insert("guild_id".into(), role.guild_id.map(|guild| guild.to_string()).into());
+            // Its name and colour, as the user sees them, with what the user
+            // selected.
+            if read_selected {
+                fields.insert("name".into(), role.name.clone().into());
+                let color = role.color.filter(|&color| color != 0).map(|color| format!("#{color:06x}"));
+                fields.insert("color".into(), color.into());
+            }
+            object.insert("role".into(), Value::Object(fields));
         }
         Value::Object(object).to_string()
     }
@@ -596,6 +623,7 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
             media: None,
             link: None,
             emoji: None,
+            role: None,
             message: Some(MessageTarget {
                 id,
                 channel_id,
@@ -641,7 +669,7 @@ mod tests {
         assert_eq!(Item::new(MENU_MESSAGE, 64, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(99, 0, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(protoncord_phoenix_api::MENU_EMOJI, 0, "copy", "Copy"), Err(true));
-        assert_eq!(Item::new(MENU_LINK + 1, 0, "copy", "Copy"), Err(false));
+        assert_eq!(Item::new(MENU_ROLE + 1, 0, "copy", "Copy"), Err(false));
         // Only a message has text to need.
         support(MENU_USER);
         assert!(Item::new(MENU_USER, 0, "copy", "Copy").is_ok());
@@ -659,6 +687,26 @@ mod tests {
             assert_eq!(target.has(), 0);
         }
         assert_eq!(Target::on(MENU_MESSAGE, 1), Target::default());
+    }
+
+    #[test]
+    fn a_role_gives_its_name_and_colour_only_with_read_selected() {
+        let role = RoleTarget { id: 2, guild_id: Some(1), name: Some("Mods".into()), color: Some(0xe9_1e63) };
+        let target = Target { role: Some(role.clone()), ..Target::default() };
+        let bare: Value = serde_json::from_str(&target.json(false)).unwrap();
+        assert_eq!(bare, json!({"role": {"id": "2", "guild_id": "1"}}));
+        let full: Value = serde_json::from_str(&target.json(true)).unwrap();
+        assert_eq!(full, json!({"role": {"id": "2", "guild_id": "1", "name": "Mods", "color": "#e91e63"}}));
+        // A role without a colour, or one the client state does not have.
+        let plain = Target { role: Some(RoleTarget { color: Some(0), ..role }), ..Target::default() };
+        assert_eq!(serde_json::from_str::<Value>(&plain.json(true)).unwrap()["role"]["color"], Value::Null);
+        let unknown = Target { role: Some(RoleTarget { id: 2, guild_id: None, name: None, color: None }), ..Target::default() };
+        let unknown: Value = serde_json::from_str(&unknown.json(true)).unwrap();
+        assert_eq!(unknown, json!({"role": {"id": "2", "guild_id": null, "name": null, "color": null}}));
+        // Role items are not about a message.
+        support(MENU_ROLE);
+        assert!(Item::new(MENU_ROLE, 0, "copy", "Copy").is_ok());
+        assert_eq!(Item::new(MENU_ROLE, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), Err(false));
     }
 
     #[test]

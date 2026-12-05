@@ -509,6 +509,17 @@ A message longer than Discord allows is sent compressed, so it fits, and message
 ## InvisibleChat
 
 The button beside the message box asks for a hidden message and the message everyone sees (two words or more), and puts the second into the message box with the first hidden inside it, encrypted with your first password. Send it as usual. Messages with something hidden in them are shown with it opened underneath when one of your **Passwords** opens it, and with a lock line when none does; **Open Hidden Message** in a message's menu tries another password. It is the same scheme as Vencord's InvisibleChat (StegCloak, zero-width characters, AES-256-CTR with a key from the password), so each reads the other's messages; its default passwords are the same too.
+## CopyRoleMention
+
+**Copy Role Mention** on a role's menu copies `<@&…>`, which mentions the role when pasted into a message. Right-click a role in someone's profile for the menu.
+
+## BetterRoleContext
+
+**Copy Role Color** on a role's menu copies the role's colour as `#rrggbb`. A role without a colour copies nothing. Phoenix's own menu already has Copy Role ID with Developer Mode on. Viewing the role's icon is not done yet.
+
+## InRole
+
+**View Members in Role** on a role's menu opens a window that lists the members who have the role, by name, or by ID where ProtonnCord has not seen the name. Phoenix only knows the members it has loaded: the member list of the channels you open, and people who wrote or typed. So a large server's list is not complete. Equicord's `/inrole` command is not done yet.
 
 ## Moyai
 

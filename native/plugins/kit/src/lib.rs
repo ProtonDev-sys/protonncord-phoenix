@@ -179,6 +179,40 @@ pub fn clicked_emoji(target: &str) -> Option<ClickedEmoji> {
     })
 }
 
+/// The server role a role menu was opened on, from the click's target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClickedRole {
+    pub id: u64,
+    /// Its server, `None` where Phoenix has not loaded the role (a role in a
+    /// profile is clicked without its server).
+    pub guild_id: Option<u64>,
+    /// Its name, given only to a plugin with `messages: read_selected`, and
+    /// only where Phoenix has the role.
+    pub name: Option<String>,
+    /// Its colour as `#rrggbb`, `None` for none (or not given, as `name`).
+    pub color: Option<String>,
+}
+
+impl ClickedRole {
+    /// The text that mentions the role in a message: `<@&id>`.
+    pub fn mention(&self) -> String {
+        format!("<@&{}>", self.id)
+    }
+}
+
+/// The role a role menu was opened on, from the click's target.
+pub fn clicked_role(target: &str) -> Option<ClickedRole> {
+    let target: Value = serde_json::from_str(target).ok()?;
+    let Value::Object(role) = target.get("role")? else { return None };
+    let text = |key: &str| role.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some(ClickedRole {
+        id: id_field(role, "id").filter(|&id| id != 0)?,
+        guild_id: id_field(role, "guild_id").filter(|&id| id != 0),
+        name: text("name"),
+        color: text("color"),
+    })
+}
+
 /// A snowflake given as a string in a JSON object, such as a message's `id`.
 pub fn id_field(object: &Map<String, Value>, key: &str) -> Option<u64> {
     object.get(key)?.as_str()?.parse().ok()
@@ -383,6 +417,19 @@ mod tests {
         assert_eq!(clicked_id(r#"{"user":{"id":"42"}}"#, "channel"), None);
         assert_eq!(clicked_id(r#"{"channel":{"id":42}}"#, "channel"), None);
         assert_eq!(clicked_id("not json", "user"), None);
+    }
+
+    #[test]
+    fn a_clicked_role_gives_its_mention() {
+        let full = clicked_role(r##"{"role":{"id":"2","guild_id":"1","name":"Mods","color":"#e91e63"}}"##).unwrap();
+        assert_eq!(full, ClickedRole { id: 2, guild_id: Some(1), name: Some("Mods".into()), color: Some("#e91e63".into()) });
+        assert_eq!(full.mention(), "<@&2>");
+        let bare = clicked_role(r#"{"role":{"id":"2","guild_id":"1"}}"#).unwrap();
+        assert_eq!((bare.name, bare.color), (None, None));
+        let profile = clicked_role(r#"{"role":{"id":"2","guild_id":null}}"#).unwrap();
+        assert_eq!((profile.id, profile.guild_id), (2, None));
+        assert_eq!(clicked_role(r#"{"role":{"guild_id":"1"}}"#), None);
+        assert_eq!(clicked_role(r#"{"user":{"id":"2"}}"#), None);
     }
 
     #[test]

@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.copy-role-mention",
+  "name": "CopyRoleMention",
+  "version": "0.1.0",
+  "library": "protonncord_copy_role_mention_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
+  "description": "Adds Copy Role Mention to a role's menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Roles", "Utility"],
+  "settings": {
+    "title": "CopyRoleMention",
+    "description": "Adds Copy Role Mention to a role's menu.",
+    "items": [
+      {"kind": "text", "title": "Copy Role Mention", "subtitle": "On a role's menu: <@&id>, which mentions the role"}
+    ]
+  }
+}

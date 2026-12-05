@@ -1014,6 +1014,13 @@ pub(crate) fn channel_kind(id: u64) -> Option<i64> {
     DIRECTORY.read().unwrap_or_else(PoisonError::into_inner).channels.get(&id).map(|channel| channel.kind)
 }
 
+/// A user's name and whether they are a bot, if the host has seen them.
+pub(crate) fn user(id: u64) -> Option<(String, bool)> {
+    let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
+    let bot = directory.users.get(&id)?.bot;
+    Some((directory.user_name(id), bot))
+}
+
 pub(crate) fn lookup(kind: u32, id: u64) -> Option<String> {
     let directory = DIRECTORY.read().unwrap_or_else(PoisonError::into_inner);
     directory.describe(kind, id).map(|found| found.to_string())

@@ -504,8 +504,11 @@ typedef struct pc_requests_api_v1 {
  * then also has "media":{"url","content_type","attachment_id"},
  * "link":{"url"} or "emoji":{"id","name","animated"} (the name from the
  * message's text, or null), given only with messages:read_selected and
- * never in a conversation Secure Messaging protects. A click lets the plugin use the clipboard for a few
- * seconds. */
+ * never in a conversation Secure Messaging protects. PC_MENU_ROLE gives
+ * {"role":{"id","guild_id"}} (guild_id null when Phoenix has not loaded
+ * the role), with "name" and "color" ("#rrggbb" or null) given only with
+ * messages:read_selected. A click lets the plugin use the clipboard for a
+ * few seconds. */
 #define PC_MENU_MESSAGE 1u
 #define PC_MENU_USER 2u
 #define PC_MENU_CHANNEL 3u
@@ -513,6 +516,7 @@ typedef struct pc_requests_api_v1 {
 #define PC_MENU_MEDIA 5u
 #define PC_MENU_EMOJI 6u
 #define PC_MENU_LINK 7u
+#define PC_MENU_ROLE 8u
 #define PC_MAX_MENU_ITEMS 32u
 #define PC_MENU_ITEM_NEEDS_TEXT 1u /* Only on messages that have text. */
 #define PC_MENU_ITEM_NEEDS_STICKER 2u /* Only on messages that have a sticker. */
@@ -743,8 +747,10 @@ typedef struct pc_commands_api_v1 {
  * pin (messages: manage) pins, unpins or toggles a message (PC_PIN_*) and
  * writes whether it is pinned now.
  * members (account: conversations) writes the people in a conversation as
- * a JSON array of {"id", "name", "bot"}: a DM's or group DM's recipients,
- * or the members Phoenix has been sent of a channel's server.
+ * a JSON array of {"id", "name", "bot", "roles"}: a DM's or group DM's
+ * recipients, or the members Phoenix has loaded of a channel's server
+ * (a server's own ID works too), with their role IDs; "name" is "" for
+ * one ProtonnCord has not seen named.
  * friend_invites (account: friends) lists, creates or revokes friend
  * invites (PC_FRIEND_INVITES_*; revoke takes a code, or "" for all) and
  * writes Discord's answer.

@@ -113,18 +113,22 @@ fn recipients(channel: &Value) -> Vec<members::Member> {
                 .into_iter()
                 .find_map(|name| name.as_str().filter(|name| !name.is_empty()))
                 .unwrap_or_default();
-            (id != 0).then(|| members::Member { id, name: name.to_owned(), bot: user["bot"] == Value::Bool(true) })
+            (id != 0).then(|| members::Member { id, name: name.to_owned(), bot: user["bot"] == Value::Bool(true), roles: Vec::new() })
         })
         .collect()
 }
 
-/// The people in a conversation other than the account, as JSON.
+/// The people in a conversation other than the account, as JSON. A
+/// server's ID gives the server's members.
 pub(crate) fn members(channel: u64) -> Result<String, Error> {
     if channel == 0 {
         return Err(Error::Invalid);
     }
     let account = session::account().ok_or(Error::Session)?;
+    let server = members::knows_guild(channel)
+        || crate::events::store().is_some_and(|store| crate::members::is_server(store, channel));
     let guild = match members::guild_of(channel) {
+        _ if server => channel,
         Some(guild) => guild,
         None => {
             let found = parse(&session::json("GET", &format!("/channels/{channel}"), None)?)?;
@@ -137,8 +141,32 @@ pub(crate) fn members(channel: u64) -> Result<String, Error> {
         }
     };
     let mut found = members::of(guild);
+    // Phoenix's own member store has members no dispatch the host read
+    // named, such as the authors of messages it loaded, and their roles as
+    // they are now.
+    let loaded = crate::events::store().and_then(|store| crate::members::loaded_members(store, guild));
+    merge_loaded(&mut found, loaded.unwrap_or_default(), crate::events::user);
     found.retain(|member| member.id != account);
     Ok(members::to_json(&found))
+}
+
+/// Adds the members Phoenix has loaded to those dispatches named, with
+/// the roles Phoenix has for them; `user` names those no dispatch did.
+fn merge_loaded(found: &mut Vec<members::Member>, loaded: Vec<(u64, Vec<u64>)>, user: impl Fn(u64) -> Option<(String, bool)>) {
+    let mut at: std::collections::HashMap<u64, usize> = found.iter().enumerate().map(|(index, member)| (member.id, index)).collect();
+    for (id, roles) in loaded {
+        if id == 0 {
+            continue;
+        }
+        match at.get(&id) {
+            Some(&index) => found[index].roles = roles,
+            None => {
+                let (name, bot) = user(id).unwrap_or_default();
+                at.insert(id, found.len());
+                found.push(members::Member { id, name, bot, roles });
+            }
+        }
+    }
 }
 
 /// Whether `code` can be a Discord invite code.
@@ -240,7 +268,26 @@ mod tests {
         let dm = json!({"type": 3, "recipients": [{"id": "1", "username": "ann", "global_name": "Ann"}, {"id": "2", "username": "bo", "bot": true}]});
         assert_eq!(
             recipients(&dm),
-            [members::Member { id: 1, name: "Ann".into(), bot: false }, members::Member { id: 2, name: "bo".into(), bot: true }]
+            [
+                members::Member { id: 1, name: "Ann".into(), ..members::Member::default() },
+                members::Member { id: 2, name: "bo".into(), bot: true, ..members::Member::default() }
+            ]
+        );
+    }
+
+    #[test]
+    fn members_phoenix_loaded_join_those_dispatches_named() {
+        let named = |id: u64, name: &str, roles: Vec<u64>| members::Member { id, name: name.into(), roles, ..members::Member::default() };
+        let mut found = vec![named(1, "Ann", vec![5])];
+        let loaded = vec![(1, vec![5, 6]), (2, vec![6]), (3, Vec::new()), (0, vec![6])];
+        merge_loaded(&mut found, loaded, |id| (id == 2).then(|| ("Bot".to_owned(), true)));
+        assert_eq!(
+            found,
+            [
+                named(1, "Ann", vec![5, 6]),
+                members::Member { id: 2, name: "Bot".into(), bot: true, roles: vec![6] },
+                named(3, "", Vec::new()),
+            ]
         );
     }
 

@@ -662,9 +662,90 @@ pub(crate) fn author(store: usize, guild: u64, user: u64) -> Option<Author> {
     author
 }
 
-fn read_author(layout: &Layout, store: usize, guild: u64, user: u64) -> Option<Author> {
+/// The role `role` of server `guild`, as the client state at `store` has
+/// it: for a role's menu, which knows only its ID.
+pub(crate) fn role(store: usize, guild: u64, role: u64) -> Option<Role> {
+    let layout = LAYOUT.get()?;
     let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
-    // The server.
+    let (_, end) = guild_bucket(layout, store, guild, multiplier)?;
+    read_roles(layout, end)?.into_iter().find(|found| found.id == role)
+}
+
+/// The server role `role` and its server, from whichever server in the
+/// client state at `store` has it: for a role's menu in a profile, which
+/// knows only the role's ID.
+pub(crate) fn role_anywhere(store: usize, role: u64) -> Option<(u64, Role)> {
+    let layout = LAYOUT.get()?;
+    let table = memory::read(store + layout.guilds, 0x20)?;
+    let (ctrl, mask) = (word(&table, 0)? as usize, word(&table, 8)? as usize);
+    if ctrl < 0x10000 || mask >= 1 << 16 || (mask + 1) & mask != 0 {
+        return None;
+    }
+    let control = memory::read(ctrl, mask + 1)?;
+    control.iter().enumerate().filter(|(_, byte)| *byte & 0x80 == 0).find_map(|(index, _)| {
+        let bucket = ctrl.wrapping_sub((index + 1) * layout.guild_bucket);
+        let guild = memory::read_usize(bucket)? as u64;
+        // A server's properties name it: a check that this is a server.
+        if memory::read_usize(bucket + 8 + layout.guild_id)? as u64 != guild {
+            return None;
+        }
+        let found = read_roles(layout, bucket + layout.guild_bucket)?.into_iter().find(|found| found.id == role)?;
+        Some((guild, found))
+    })
+}
+
+/// The most members of one server read from the client state.
+const MOST_LOADED: usize = 20_000;
+
+/// The members of server `guild` that the client state at `store` has
+/// loaded, each as its user ID and role IDs, in the order Phoenix added
+/// them (the first `MOST_LOADED`).
+pub(crate) fn loaded_members(store: usize, guild: u64) -> Option<Vec<(u64, Vec<u64>)>> {
+    let layout = LAYOUT.get()?;
+    let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
+    let (_, end) = guild_bucket(layout, store, guild, multiplier)?;
+    // The members' index map: entries pointer +8, length +0x10.
+    let map = memory::read(end - layout.members, 0x18)?;
+    let (entries, len) = (word(&map, 8)? as usize, word(&map, 0x10)? as usize);
+    if len > 10_000_000 {
+        return None;
+    }
+    let len = len.min(MOST_LOADED);
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let bytes = memory::read(entries, len * layout.member_entry)?;
+    bytes
+        .chunks_exact(layout.member_entry)
+        .map(|entry| {
+            let user = word(entry, layout.member_key)?;
+            let (pointer, count) = (word(entry, layout.member_roles)? as usize, word(entry, layout.member_roles + 8)? as usize);
+            if count > 250 {
+                return None;
+            }
+            let roles = if count == 0 {
+                Vec::new()
+            } else {
+                memory::read(pointer, count * 8)?.as_chunks::<8>().0.iter().map(|chunk| u64::from_le_bytes(*chunk)).collect()
+            };
+            Some((user, roles))
+        })
+        .collect()
+}
+
+/// Whether `id` is a server's, as the client state at `store` has its
+/// servers.
+pub(crate) fn is_server(store: usize, id: u64) -> bool {
+    LAYOUT.get().is_some_and(|layout| {
+        memory::read_usize(layout.multiplier)
+            .and_then(memory::read_usize)
+            .is_some_and(|multiplier| guild_bucket(layout, store, id, multiplier as u64).is_some())
+    })
+}
+
+/// Where server `guild`'s value starts in the client state's map of
+/// servers, and where its bucket ends.
+fn guild_bucket(layout: &Layout, store: usize, guild: u64, multiplier: u64) -> Option<(usize, usize)> {
     let table = memory::read(store + layout.guilds, 0x28)?;
     let (ctrl, mask, seed) = (word(&table, 0)? as usize, word(&table, 8)? as usize, word(&table, 0x20)?);
     let bucket_of = |index: usize| ctrl.wrapping_sub((index + 1) * layout.guild_bucket);
@@ -672,12 +753,17 @@ fn read_author(layout: &Layout, store: usize, guild: u64, user: u64) -> Option<A
         memory::read_usize(bucket_of(index)) == Some(guild as usize)
     })?;
     let bucket = bucket_of(index);
-    let end = bucket + layout.guild_bucket;
     let value = bucket + 8;
     // A server's properties name it: a check that this is a server.
     if memory::read_usize(value + layout.guild_id)? as u64 != guild {
         return None;
     }
+    Some((value, bucket + layout.guild_bucket))
+}
+
+fn read_author(layout: &Layout, store: usize, guild: u64, user: u64) -> Option<Author> {
+    let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
+    let (value, end) = guild_bucket(layout, store, guild, multiplier)?;
     let owner = memory::read_usize(value + layout.owner)? as u64 == user;
     let member = read_member(layout, end, guild, user, multiplier);
     Some(Author { owner, member })

@@ -229,9 +229,9 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | PermissionsViewer | See which roles grant someone each permission | done: **Server Permissions** on a server's menu lists each role and what it allows; **Permissions** on someone's menu lists, for the server open, the roles that give them each permission (channel overwrites not counted) |
 | AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned: Phoenix's role editor is not mapped yet, and a check needs a server where the test account manages roles |
 | PermissionFreeWill | Change permissions that lock you out, without the warning | planned: a check would change a server's permissions, which tests may not do |
-| BetterRoleContext | Copy a role's colour, icon or ID from its menu | planned: waits for a role menu in `protoncord.menus` |
+| BetterRoleContext | Copy a role's colour, icon or ID from its menu | done: Copy Role Color on a role's menu, and Phoenix's own menu has Copy Role ID; viewing the role's icon is not done, as the host does not read it yet |
 | ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned: `protoncord.profiles` can add lines to a profile but not catch a click on Phoenix's role pills, and the member list's rows are not mapped yet |
-| InRole | See who has a role from its menu | planned: waits for a role menu in `protoncord.menus` |
+| InRole | See who has a role from its menu | done: View Members in Role lists the members Phoenix knows of; the `/inrole` command is not done, as command options cannot be a role yet |
 | AlwaysExpandRoles | Show all of someone's roles in their profile | planned: `protoncord.profiles` can add lines to a profile but not change Phoenix's own role list, and no collapsed role list was found in Phoenix yet |
 | NoRoleHeaders | Member list without role headings | planned: needs Phoenix's member list (`state-core\member_list.rs`), which groups rows by role, found on both builds |
 | ServerInfo | A server's details from its menu | done: **Server Info** on a server's menu shows its ID, age, owner, members, roles, boosts, verification and invite link, with **Copy** |
@@ -252,7 +252,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | CleanerChannelGroups | Hides all channels in collapsed categories, even if they have unread messages | planned: needs Phoenix's channel list builder (`ui\sidebar\channels.rs`, `ChannelListModel`) found on both builds |
 | ChannelBadges | Adds badges to channels based on their type | planned: needs Phoenix's channel row (`ui\sidebar\channel_row_view.rs`) found on both builds |
 | CopyChannelMention | Adds a context menu item to copy a channel or thread mention | done |
-| CopyRoleMention | Adds context menu items to copy role mentions | planned: waits for a role menu in `protoncord.menus` |
+| CopyRoleMention | Adds context menu items to copy role mentions | done |
 | FastDeleteChannels | Delete channels and categories without confirming | planned: a check would delete channels, which tests may not do |
 | NewGuildSettings | Settings applied to servers you join: mute, hide events and more | planned: it acts on servers you join, and a check would join one, which tests may not do |
 | OverrideForumDefaults | Your own default layout and sort for forums | planned: Phoenix's forum view (`nav::ForumLoading`) is not mapped yet |

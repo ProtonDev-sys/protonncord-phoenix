@@ -27,13 +27,19 @@ pub(crate) const USER_MENU_ANCHOR: &[u8] = b"guild channel user menu";
 pub(crate) const CHANNEL_MENU_ANCHORS: [&[u8]; 2] = [b"Copy Category ID", b"Copy Channel ID"];
 /// Only the server menu's builder loads both.
 pub(crate) const GUILD_MENU_ANCHORS: [&[u8]; 2] = [b"Hide Muted Channels", b"Move to..."];
+/// Only the role menu's builder loads its Open in Server Settings item's ID.
+pub(crate) const ROLE_MENU_ANCHOR: &[u8] = b"ROLE_MENTION_OPEN_IN_SERVER_SETTINGS";
+/// The Copy Role ID item's builders load its label; the menu of a role in a
+/// profile calls one.
+pub(crate) const COPY_ROLE_ID_ANCHOR: &[u8] = b"Copy Role ID";
 
 pub(crate) struct Found {
     pub(crate) menu: Site,
     pub(crate) content: Site,
     pub(crate) row: Site,
-    /// The builders of the user, channel and server menus, in that order.
-    pub(crate) others: [Site; 3],
+    /// The builders of the user, channel, server and role menus, and of a
+    /// role's menu in a profile, in that order.
+    pub(crate) others: [Site; 5],
 }
 
 const LARGE_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
@@ -56,6 +62,21 @@ const CHANNEL_MENU_ID: Pattern = Pattern::new("4D 89 ?? 4C 89 C6 49 89 D6 48 89 
 /// the window in its frame.
 const GUILD_MENU_ID: Pattern =
     Pattern::new("45 89 ?? 49 89 D6 48 89 8D ?? ?? 00 00 4C 89 8D ?? ?? 00 00 4C 89 C9");
+/// The role menu's builder is `fn(out, server: Option<GuildId>, role, ...)`,
+/// the server as a tag (`rdx`, 1 for one) and an ID (`r8`): it keeps them,
+/// the role (`r9`) and `out` (`mov r14, r9; mov r15, r8; mov rsi, rdx; mov
+/// rbx, rcx`), builds only for a role of a server (`cmp rsi, 1`), and
+/// returns an `Option<Vec<Item>>`, `None` as a capacity of -1 (`or qword
+/// [rbx], -1`).
+const ROLE_MENU_ARGS: Pattern = Pattern::new("4D 89 CE 4D 89 C7 48 89 D6 48 89 CB");
+const ROLE_MENU_IN_SERVER: Pattern = Pattern::new("48 83 FE 01");
+const ROLE_MENU_NONE: Pattern = Pattern::new("48 83 0B FF");
+/// The menu of a role in a profile is `fn(out, &RoleId) -> out`, a function
+/// of under 256 bytes: it keeps its arguments (`mov rsi, rdx; mov rbx,
+/// rcx`) and builds its one item, Copy Role ID, with the role's ID (`mov
+/// rdx, [rsi]; lea rcx, [rbp - 0x60]; call`).
+const PROFILE_ROLE_ARGS: Pattern = Pattern::new("48 89 D6 48 89 CB");
+const PROFILE_ROLE_ITEM: Pattern = Pattern::new("48 8B 16 48 8D 4D A0 E8");
 /// The message menu's builder adds Copy Link and Open Link when the
 /// options' link (a `String` at 0x30, absent as a capacity of -1) is there,
 /// copying its text (0x38) and its kind (0x48). 2208 loads a byte from its
@@ -115,7 +136,25 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Found {
         "channel menu",
     );
     let guild = unique(loading_all(GUILD_MENU_ANCHORS), "server menu");
-    Found { menu, content, row, others: [user, channel, guild] }
+    let role = unique(anchors.functions_loading(ROLE_MENU_ANCHOR), "role menu");
+    let copy_role_id = anchors.functions_loading(COPY_ROLE_ID_ANCHOR);
+    let profile_role = unique(
+        image
+            .call_references(&copy_role_id)
+            .into_iter()
+            .filter_map(|(_, call)| image.function(call).map(|(start, _)| start))
+            .filter(|&function| is_profile_role_menu(image, function)),
+        "profile role menu",
+    );
+    Found { menu, content, row, others: [user, channel, guild, role, profile_role] }
+}
+
+/// Whether `function` is shaped as the menu of a role in a profile (see
+/// `PROFILE_ROLE_ARGS`).
+fn is_profile_role_menu(image: &Image, function: usize) -> bool {
+    image.function(function).is_some_and(|(start, end)| start == function && end - start < 0x100)
+        && in_prologue(image, function, PROFILE_ROLE_ARGS)
+        && has(image, function, PROFILE_ROLE_ITEM)
 }
 
 fn at(image: &Image, address: usize, pattern: Pattern) -> bool {
@@ -144,9 +183,9 @@ pub(crate) struct Plan {
     item_base: usize,
     item_id: usize,
     layout: Layout,
-    /// The user, channel and server menus' builders, or why each is not
-    /// the code its hook expects.
-    others: [Result<usize, String>; 3],
+    /// The user, channel, server and role menus' builders, and the profile's
+    /// role menu's, or why each is not the code its hook expects.
+    others: [Result<usize, String>; 5],
     /// Whether the message menu's options hold the image and the link it
     /// was opened on where the host reads them, or why not.
     media: Result<(), String>,
@@ -178,12 +217,18 @@ fn icon_of(image: &Image, menu: usize, icon: usize, id: &[u8]) -> Option<u16> {
 }
 
 /// The kinds of menu the other builders make, in the order of `Found::others`.
-pub(crate) const OTHER_MENUS: [u32; 3] = [
+pub(crate) const OTHER_MENUS: [u32; 5] = [
     protoncord_phoenix_api::MENU_USER,
     protoncord_phoenix_api::MENU_CHANNEL,
     protoncord_phoenix_api::MENU_GUILD,
+    protoncord_phoenix_api::MENU_ROLE,
+    protoncord_phoenix_api::MENU_ROLE,
 ];
-const OTHER_NAMES: [&str; 3] = ["user menu", "channel menu", "server menu"];
+const OTHER_NAMES: [&str; 5] = ["user menu", "channel menu", "server menu", "role menu", "profile role menu"];
+/// Where the role menus are in `OTHER_MENUS`: a role mention's, and a
+/// role's in a profile.
+const ROLE: usize = 3;
+const PROFILE_ROLE: usize = 4;
 
 /// Whether `pattern` matches in the first bytes of the function.
 fn in_prologue(image: &Image, function: usize, pattern: Pattern) -> bool {
@@ -192,7 +237,8 @@ fn in_prologue(image: &Image, function: usize, pattern: Pattern) -> bool {
 
 /// The builder of the other menu `index` (user, channel, server), if it is
 /// `fn(out, id, ...) -> out` as on the checked builds: its list of items
-/// out first, the ID of what it was opened on second.
+/// out first, the ID of what it was opened on second. The role menu's is
+/// `fn(out, server, role, ...)` (see `ROLE_MENU_ARGS`).
 fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String> {
     let function = site.clone()?;
     let loads = |texts: &[&[u8]]| texts.iter().all(|text| code::loads_text(image, function, text).is_some());
@@ -203,7 +249,20 @@ fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String>
                 && in_prologue(image, function, CHANNEL_MENU_ID)
                 && loads(&CHANNEL_MENU_ANCHORS)
         }
-        _ => at(image, function, SMALL_ENTRY) && in_prologue(image, function, GUILD_MENU_ID) && loads(&GUILD_MENU_ANCHORS),
+        2 => at(image, function, SMALL_ENTRY) && in_prologue(image, function, GUILD_MENU_ID) && loads(&GUILD_MENU_ANCHORS),
+        4 => {
+            is_profile_role_menu(image, function)
+                && code::call_targets(image, function).is_some_and(|targets| {
+                    targets.iter().any(|&target| code::loads_text(image, target, COPY_ROLE_ID_ANCHOR).is_some())
+                })
+        }
+        _ => {
+            at(image, function, SMALL_ENTRY)
+                && in_prologue(image, function, ROLE_MENU_ARGS)
+                && has(image, function, ROLE_MENU_IN_SERVER)
+                && has(image, function, ROLE_MENU_NONE)
+                && loads(&[ROLE_MENU_ANCHOR])
+        }
     };
     if checked { Ok(function) } else { Err(format!("{} ABI changed", OTHER_NAMES[index])) }
 }
@@ -211,15 +270,15 @@ fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String>
 impl Plan {
     /// Whether one of the other menus was found but is not the code its hook
     /// expects: the cached site is stale.
-    pub(crate) fn others_changed(&self, sites: [&Site; 3]) -> bool {
+    pub(crate) fn others_changed(&self, sites: [&Site; 5]) -> bool {
         self.others.iter().zip(sites).any(|(plan, site)| plan.is_err() && site.is_ok())
     }
 }
 
 /// The plan for the message menu, with Translate's half if this build's
-/// content and row sites are found and checked, and the user, channel and
-/// server menus where theirs are.
-pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, others: [&Site; 3]) -> Result<Plan, String> {
+/// content and row sites are found and checked, and the user, channel,
+/// server and role menus where theirs are.
+pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, others: [&Site; 5]) -> Result<Plan, String> {
     let menu = menu.clone()?;
     if !at(image, menu, LARGE_ENTRY)
         || !has(image, menu, MENU_OPTIONS)
@@ -271,7 +330,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         .filter(|&target| at(image, target, ITEM_BASE))
         .ok_or("menu item builder ABI changed")?;
     let icons = ICONS.map(|id| icon_of(image, menu, icon.target, id));
-    let others = [0, 1, 2].map(|index| plan_other(image, index, others[index]));
+    let others = [0, 1, 2, 3, 4].map(|index| plan_other(image, index, others[index]));
     let link = if MENU_LINK_OPTION.iter().any(|&pattern| has(image, menu, pattern)) {
         Ok(())
     } else {
@@ -418,7 +477,7 @@ fn first_match(image: &Image, function: usize, pattern: Pattern) -> Option<usize
 }
 
 /// Whether each other menu's hook was installed, or why not.
-static OTHER_STATUS: OnceLock<[Result<(), String>; 3]> = OnceLock::new();
+static OTHER_STATUS: OnceLock<[Result<(), String>; 5]> = OnceLock::new();
 /// Whether the message menu tells plugins the image or link it was opened
 /// on, or why not.
 static MEDIA_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
@@ -426,8 +485,8 @@ static LINK_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
 static EMOJI_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// Whether plugins' items go into the menu of this `MENU_*` kind (user,
-/// channel or server, or an image's or link's in the message menu), or why
-/// not.
+/// channel, server or role, or an image's or link's in the message menu),
+/// or why not.
 pub(crate) fn menu_status(kind: u32) -> Result<(), String> {
     let in_message_menu = match kind {
         protoncord_phoenix_api::MENU_MEDIA => Some(&MEDIA_STATUS),
@@ -438,10 +497,11 @@ pub(crate) fn menu_status(kind: u32) -> Result<(), String> {
     if let Some(status) = in_message_menu {
         return status.get().cloned().unwrap_or_else(|| Err("menus were not installed".into()));
     }
-    let index = OTHER_MENUS.iter().position(|&other| other == kind).ok_or("not a menu with a hook of its own")?;
-    OTHER_STATUS
-        .get()
-        .map_or_else(|| Err("menus were not installed".into()), |status| status[index].clone())
+    let status = OTHER_STATUS.get().ok_or("menus were not installed")?;
+    // Role items go in either role menu: one found is enough.
+    let mut hooks = OTHER_MENUS.iter().zip(status).filter(|(other, _)| **other == kind).map(|(_, status)| status);
+    let first = hooks.next().ok_or("not a menu with a hook of its own")?;
+    if first.is_ok() { Ok(()) } else { hooks.find(|status| status.is_ok()).unwrap_or(first).clone() }
 }
 
 /// Whether Translate's half of the plan was installed, or why not.
@@ -473,7 +533,7 @@ static KEY_ID: OnceLock<usize> = OnceLock::new();
 /// largest takes (the user menu's seven) and room to spare. Extra ones are
 /// the caller's stack, passed on unread.
 type OtherFn = unsafe extern "C" fn(Ptr, u64, usize, usize, usize, usize, usize, usize, usize, usize) -> Ptr;
-static OTHER: [OnceLock<OtherFn>; 3] = [const { OnceLock::new() }; 3];
+static OTHER: [OnceLock<OtherFn>; 5] = [const { OnceLock::new() }; 5];
 
 macro_rules! other_menu {
     ($name:ident, $index:expr) => {
@@ -503,7 +563,85 @@ macro_rules! other_menu {
 other_menu!(user_menu, 0);
 other_menu!(channel_menu, 1);
 other_menu!(guild_menu, 2);
-const OTHER_DETOURS: [OtherFn; 3] = [user_menu, channel_menu, guild_menu];
+
+/// The role menu's builder: `fn(out, server tag, server, role, ...)`.
+unsafe extern "C" fn role_menu(
+    out: Ptr,
+    in_server: u64,
+    guild: usize,
+    role: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+    g: usize,
+    h: usize,
+) -> Ptr {
+    // SAFETY: the original builder, called as Phoenix called it.
+    let result = unsafe { OTHER[ROLE].get().expect("menu original")(out, in_server, guild, role, c, d, e, f, g, h) };
+    let kind = OTHER_MENUS[ROLE];
+    // SAFETY: the checked builder wrote its `Option<Vec<Item>>` to `out`.
+    let built = unsafe { out.cast::<isize>().read() } != -1;
+    if built && in_server == 1 && guild != 0 && role != 0 && menus::wanted(kind) {
+        let (guild, role) = (guild as u64, role as u64);
+        let _ = std::panic::catch_unwind(|| {
+            // Its name and colour, where the client state has the role.
+            let known = crate::events::store().and_then(|store| crate::members::role(store, guild, role));
+            let target = menus::Target {
+                role: Some(menus::RoleTarget {
+                    id: role,
+                    guild_id: Some(guild),
+                    name: known.as_ref().map(|known| known.name.clone()),
+                    color: known.map(|known| known.color),
+                }),
+                ..menus::Target::default()
+            };
+            // SAFETY: as in `other_menu!`; `out` holds a list of items.
+            unsafe { add_plugin_items(out, &[kind], target) }
+        });
+    }
+    result
+}
+
+/// The menu of a role in a profile: `fn(out, &RoleId)`. It knows no
+/// server, so the role's is found in the client state.
+unsafe extern "C" fn profile_role_menu(
+    out: Ptr,
+    role: u64,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+    g: usize,
+    h: usize,
+) -> Ptr {
+    let kind = OTHER_MENUS[PROFILE_ROLE];
+    // The role's ID, read while Phoenix lends it.
+    let id = if menus::wanted(kind) { protoncord_hook::memory::read_usize(role as usize).unwrap_or(0) as u64 } else { 0 };
+    // SAFETY: the original builder, called as Phoenix called it.
+    let result = unsafe { OTHER[PROFILE_ROLE].get().expect("menu original")(out, role, a, b, c, d, e, f, g, h) };
+    if id != 0 {
+        let _ = std::panic::catch_unwind(|| {
+            let found = crate::events::store().and_then(|store| crate::members::role_anywhere(store, id));
+            let target = menus::Target {
+                role: Some(menus::RoleTarget {
+                    id,
+                    guild_id: found.as_ref().map(|(guild, _)| *guild),
+                    name: found.as_ref().map(|(_, known)| known.name.clone()),
+                    color: found.map(|(_, known)| known.color),
+                }),
+                ..menus::Target::default()
+            };
+            // SAFETY: the checked builder returned its items in `out`.
+            unsafe { add_plugin_items(out, &[kind], target) }
+        });
+    }
+    result
+}
+
+const OTHER_DETOURS: [OtherFn; 5] = [user_menu, channel_menu, guild_menu, role_menu, profile_role_menu];
 
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     // SAFETY: all targets were checked by `plan`. Phoenix has not started.
@@ -531,7 +669,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             menus::support(OTHER_MENUS[index]);
             Ok(())
         });
-        let _ = OTHER_STATUS.set(others.collect::<Vec<_>>().try_into().expect("three menus"));
+        let _ = OTHER_STATUS.set(others.collect::<Vec<_>>().try_into().expect("five menus"));
         for (status, plan, kind) in [
             (&MEDIA_STATUS, plan.media, protoncord_phoenix_api::MENU_MEDIA),
             (&LINK_STATUS, plan.link, protoncord_phoenix_api::MENU_LINK),
@@ -1025,11 +1163,11 @@ mod tests {
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
             let sites = crate::sites::Sites::find(&image, ui);
-            let others = [&sites.menu_user, &sites.menu_channel, &sites.menu_guild];
+            let others = [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role];
             let plan = plan(&image, &sites.translation_menu, &sites.translation_content, &sites.translation_row, others)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            // The user, channel and server menus each plan too, on builders
-            // of their own.
+            // The user, channel, server and both role menus each plan too,
+            // on builders of their own.
             let builders: Vec<usize> = plan
                 .others
                 .iter()
@@ -1042,7 +1180,10 @@ mod tests {
             plan.link.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             plan.emoji.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(!image.scan(MEDIA_URL_READ).is_empty(), "{}: a media item's link moved", path.display());
-            assert!(builders[0] != builders[1] && builders[1] != builders[2] && builders[0] != builders[2]);
+            let mut distinct = builders.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            assert_eq!(distinct.len(), builders.len(), "{}: two menus share a builder", path.display());
             eprintln!(
                 "{}: other menus at {:x?}",
                 path.display(),

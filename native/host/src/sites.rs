@@ -50,10 +50,13 @@ pub(crate) struct Sites {
     pub(crate) translation_menu: Site,
     pub(crate) translation_content: Site,
     pub(crate) translation_row: Site,
-    /// The user, channel and server menus' builders, for plugins' items.
+    /// The user, channel, server and role menus' builders, for plugins'
+    /// items.
     pub(crate) menu_user: Site,
     pub(crate) menu_channel: Site,
     pub(crate) menu_guild: Site,
+    pub(crate) menu_role: Site,
+    pub(crate) menu_profile_role: Site,
     pub(crate) message_parse: Site,
     pub(crate) message_drop: Site,
     pub(crate) message_clone: Site,
@@ -90,8 +93,8 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 23";
-const NAMES: [&str; 64] = [
+const FORMAT: &str = "protoncord-sites 24";
+const NAMES: [&str; 66] = [
     "gate",
     "label",
     "visibility",
@@ -127,6 +130,8 @@ const NAMES: [&str; 64] = [
     "menu_user",
     "menu_channel",
     "menu_guild",
+    "menu_role",
+    "menu_profile_role",
     "message_parse",
     "message_drop",
     "message_clone",
@@ -240,6 +245,8 @@ impl Sites {
             menu_user: selected_site(translation.as_ref(), |sites| &sites.others[0]),
             menu_channel: selected_site(translation.as_ref(), |sites| &sites.others[1]),
             menu_guild: selected_site(translation.as_ref(), |sites| &sites.others[2]),
+            menu_role: selected_site(translation.as_ref(), |sites| &sites.others[3]),
+            menu_profile_role: selected_site(translation.as_ref(), |sites| &sites.others[4]),
             message_parse: selected_site(proj.as_ref(), |sites| &sites.parse_message),
             message_drop: selected_site(proj.as_ref(), |sites| &sites.drop_message),
             message_clone: selected_site(proj.as_ref(), |sites| &sites.clone_message),
@@ -326,6 +333,8 @@ impl Sites {
             &self.menu_user,
             &self.menu_channel,
             &self.menu_guild,
+            &self.menu_role,
+            &self.menu_profile_role,
             &self.message_parse,
             &self.message_drop,
             &self.message_clone,
@@ -396,6 +405,8 @@ impl Sites {
             menu_user: next()?,
             menu_channel: next()?,
             menu_guild: next()?,
+            menu_role: next()?,
+            menu_profile_role: next()?,
             message_parse: next()?,
             message_drop: next()?,
             message_clone: next()?,
