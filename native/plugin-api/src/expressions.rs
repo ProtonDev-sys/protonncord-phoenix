@@ -10,6 +10,10 @@ pub const EXPRESSIONS_INTERFACE_VERSION: u32 = 1;
 pub const MAX_EXPRESSION_RULES: usize = 64 * 1024;
 
 pub type ExpressionsSetRulesFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
+pub type ExpressionsReactFn = unsafe extern "C" fn(*mut c_void, u64, u64, PcStr, u32) -> Status;
+
+/// `react` takes the account's reaction off instead of adding it.
+pub const REACT_REMOVE: u32 = 1;
 
 #[repr(C)]
 pub struct ExpressionsApiV1 {
@@ -21,6 +25,15 @@ pub struct ExpressionsApiV1 {
     /// `UNSUPPORTED` when this Phoenix build has no place for one of them,
     /// `DENIED` without `discord: interface`.
     pub set_rules: ExpressionsSetRulesFn,
+    /// Since ABI 1.9, appended: check `struct_size` first. Reacts to a
+    /// message as the account, through Phoenix's own action: `emoji` is a
+    /// standard emoji (`💀`) or a server's (`name:id`, `<:name:id>`,
+    /// `<a:name:id>`); `REACT_REMOVE` in `flags` takes the reaction off.
+    /// `OK` once it is queued on Phoenix's UI thread; `INVALID_ARGUMENT`
+    /// for an emoji or IDs it cannot use, `INVALID_STATE` while Phoenix
+    /// cannot take it, `UNSUPPORTED` when this build has no place to react,
+    /// `DENIED` without `messages: send`.
+    pub react: ExpressionsReactFn,
 }
 
 impl Host {
@@ -28,7 +41,7 @@ impl Host {
         let table = self.lookup::<ExpressionsApiV1>(EXPRESSIONS_INTERFACE_NAME, EXPRESSIONS_INTERFACE_VERSION)?;
         // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
         let valid = unsafe {
-            (*table).struct_size as usize >= size_of::<ExpressionsApiV1>()
+            (*table).struct_size as usize >= std::mem::offset_of!(ExpressionsApiV1, react)
                 && (*table).version >= EXPRESSIONS_INTERFACE_VERSION
                 && (&raw const (*table).set_rules).cast::<Option<ExpressionsSetRulesFn>>().read().is_some()
         };
@@ -57,5 +70,26 @@ impl Expressions {
     /// Removes this plugin's rules.
     pub fn clear(self) -> Result<(), Status> {
         self.set_rules("")
+    }
+
+    /// Adds the account's reaction `emoji` to a message: a standard emoji
+    /// such as `💀`, or a server's as `name:id`.
+    pub fn react(self, channel: u64, message: u64, emoji: &str) -> Result<(), Status> {
+        self.react_with(channel, message, emoji, 0)
+    }
+
+    /// Takes the account's reaction `emoji` off a message.
+    pub fn unreact(self, channel: u64, message: u64, emoji: &str) -> Result<(), Status> {
+        self.react_with(channel, message, emoji, REACT_REMOVE)
+    }
+
+    fn react_with(self, channel: u64, message: u64, emoji: &str, flags: u32) -> Result<(), Status> {
+        let table = unsafe { &*self.table };
+        // A host that ends the table before `react` cannot react.
+        if (table.struct_size as usize) < size_of::<ExpressionsApiV1>() {
+            return Err(UNSUPPORTED);
+        }
+        // SAFETY: the text lives for this call, and the size covers `react`.
+        status_result(unsafe { (table.react)(table.context, channel, message, PcStr::from_borrowed(emoji), flags) })
     }
 }

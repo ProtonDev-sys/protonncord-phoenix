@@ -1068,6 +1068,12 @@ impl Inner {
                 });
                 reply.i32(status).str(&output.0);
             }
+            host::EXPRESSIONS_REACT => {
+                let (channel, message, emoji, flags) = (call.u64()?, call.u64()?, call.str()?, call.u32()?);
+                reply.i32(self.with(protocol::EXPRESSIONS, |table: &ExpressionsApiV1| unsafe {
+                    (table.react)(table.context, channel, message, PcStr::from_borrowed(emoji), flags)
+                }));
+            }
             host::SEND_SET_HOOK => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {

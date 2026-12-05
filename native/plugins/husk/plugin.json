@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.husk",
+  "name": "Husk",
+  "version": "0.1.0",
+  "library": "protonncord_husk_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "expressions", "desktop", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["send"], "desktop": ["dialogs"] },
+  "description": "Adds Husk to each message's menu, which reacts with the husk emoji.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Emotes", "Fun"],
+  "settings": {
+    "title": "Husk",
+    "description": "Adds Husk to each message's menu, which reacts with the husk emoji.",
+    "items": [
+      {"kind": "section", "title": "Reaction"},
+      {"kind": "button", "id": "emoji.change", "title": "Emoji", "subtitle": "A standard emoji, or a server's as name:id", "label": "Change"}
+    ]
+  }
+}

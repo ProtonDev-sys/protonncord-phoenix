@@ -750,13 +750,23 @@ typedef struct pc_theme_api_v1 {
  * PC_MAX_EXPRESSION_RULES bytes; empty text, or unloading, removes them.
  * PC_INVALID_ARGUMENT for rules the host cannot read, PC_UNSUPPORTED when
  * this Phoenix build has no place for one of them, PC_DENIED without
- * discord: interface. */
+ * discord: interface.
+ *
+ * react (appended in 1.9: check struct_size first) reacts to a message as
+ * the account, through Phoenix's own action. emoji is a standard emoji, or a
+ * server's as name:id, <:name:id> or <a:name:id>; PC_REACT_REMOVE in flags
+ * takes the reaction off. PC_OK once it is queued on Phoenix's UI thread,
+ * PC_INVALID_ARGUMENT for an emoji or IDs it cannot use, PC_INVALID_STATE
+ * while Phoenix cannot take it, PC_UNSUPPORTED when this build has no place
+ * to react, PC_DENIED without messages: send. */
 #define PC_MAX_EXPRESSION_RULES 65536u
+#define PC_REACT_REMOVE 1u
 typedef struct pc_expressions_api_v1 {
     uint32_t struct_size;
     uint32_t version;
     void *context;
     pc_status (PC_CALL *set_rules)(void *context, pc_str rules);
+    pc_status (PC_CALL *react)(void *context, uint64_t channel, uint64_t message, pc_str emoji, uint32_t flags);
 } pc_expressions_api_v1;
 /* Lookup "protoncord.header" (since 1.9) with the "header" capability: the
  * author line above messages in Phoenix's chat. The decorator is called on
@@ -1063,7 +1073,7 @@ static_assert(sizeof(pc_events_api_v1) == 56, "unexpected pc_events_api_v1 layou
 static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
-static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
+static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
 static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
@@ -1109,7 +1119,7 @@ _Static_assert(sizeof(pc_events_api_v1) == 56, "unexpected pc_events_api_v1 layo
 _Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
-_Static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
+_Static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
 _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif

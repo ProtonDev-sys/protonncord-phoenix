@@ -529,6 +529,18 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(pin_nothing_unpinned),
+}, Check {
+    // Seeded with a standard emoji: the test account may not use the husk.
+    folder: "husk",
+    lines: &[
+        "[protonncord.husk] active",
+        "[tweaks] Reactions: installed",
+        "reacted with 💀",
+        "asked Phoenix to add a reaction",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(react_from_the_menu),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -546,6 +558,7 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("custom-user-colors", "protonncord.custom-user-colors", &[("colors", b"Protonn=#ff0000")]),
     ("custom-timestamps", "protonncord.custom-timestamps", &[("format", b"YYYY/MM/DD HH:mm:ss")]),
     ("timezones", "protonncord.timezones", &[("zones", b"Protonn=UTC+5:30")]),
+    ("husk", "protonncord.husk", &[("emoji", "💀".as_bytes())]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -2284,6 +2297,61 @@ fn copy_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err(format!("copied {text} for a line sent at {sent}"));
     }
     println!("Copied {text} for a line sent at {sent}.");
+    Ok(())
+}
+
+/// The colour of the border Phoenix draws around a reaction the account
+/// made (`reaction-border-reacted-default`).
+const REACTED: [u8; 3] = [0x58, 0x65, 0xf2];
+
+/// Where the pill of a reaction the account made is, under the shown line
+/// that holds `stamp`: the middle of the pixels in its border colour.
+fn own_reaction(capture: &screen::Capture, stamp: &str) -> Result<Option<(i32, i32)>> {
+    let lines = screen::read_text(capture)?;
+    let line = lines
+        .iter()
+        .filter(|line| line.text.contains(stamp))
+        .max_by_key(|line| line.y)
+        .ok_or_else(|| format!("the line with {stamp} is not shown"))?;
+    let near = |pixel: [u8; 3]| pixel.iter().zip(REACTED).all(|(&have, want)| have.abs_diff(want) <= 24);
+    let mut found = Vec::new();
+    for y in line.bottom..(line.bottom + 60).min(capture.height) {
+        for x in (line.x - 20).max(0)..(line.x + 200).min(capture.width) {
+            if near(capture.pixel(x, y)) {
+                found.push((x, y));
+            }
+        }
+    }
+    if found.len() < 20 {
+        return Ok(None);
+    }
+    let (sum_x, sum_y) = found.iter().fold((0i64, 0i64), |(a, b), &(x, y)| (a + i64::from(x), b + i64::from(y)));
+    let count = found.len() as i64;
+    Ok(Some(((sum_x / count) as i32, (sum_y / count) as i32)))
+}
+
+/// Reacts to a sent line with Husk from its menu, checks the reaction is
+/// shown as the account's, then takes it off again by clicking it.
+fn react_from_the_menu(phoenix: &Phoenix, captures: &Path) -> Result {
+    let line = pick_from_a_message_menu(phoenix, captures, "husk", "husk check", "Husk")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default().to_owned();
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    // Away from the line, so the hover bar does not cover the pill.
+    screen::hover(window, 20, 300);
+    thread::sleep(Duration::from_secs(4));
+    let reacted = screen::capture(window)?;
+    reacted.save(&captures.join("husk-reacted.bmp"));
+    let (x, y) = own_reaction(&reacted, &stamp)?.ok_or("no reaction of the account's is shown under the line; see husk-reacted.bmp")?;
+    println!("The account's reaction is shown under the line at {x},{y}.");
+    screen::click(window, x, y);
+    screen::hover(window, 20, 300);
+    thread::sleep(Duration::from_secs(4));
+    let removed = screen::capture(window)?;
+    removed.save(&captures.join("husk-removed.bmp"));
+    if own_reaction(&removed, &stamp)?.is_some() {
+        return Err("the reaction is still shown after clicking it; see husk-removed.bmp".into());
+    }
+    println!("Clicking the reaction took it off again.");
     Ok(())
 }
 

@@ -989,6 +989,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-husk-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-i-remember-you-plugin"
 version = "0.3.0"
 dependencies = [

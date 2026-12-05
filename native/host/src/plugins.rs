@@ -591,6 +591,7 @@ impl PluginContext {
                 version: EXPRESSIONS_INTERFACE_VERSION,
                 context: null_mut(),
                 set_rules: extensions::expressions_set_rules,
+                react: extensions::expressions_react,
             },
             render: RenderApiV1 {
                 struct_size: size_of::<RenderApiV1>() as u32,
@@ -4510,6 +4511,15 @@ mod tests {
         assert!(validate_manifest(&manifest).is_err());
         manifest.library = "test.dll".into();
         assert!(validate_manifest(&manifest).is_ok());
+        manifest.tags = vec!["Reactions".into(), "Fun".into()];
+        assert!(validate_manifest(&manifest).is_ok());
+        manifest.tags.push("Fun".into());
+        assert!(validate_manifest(&manifest).is_err(), "a tag twice");
+        manifest.tags = vec!["Reactions".into(), "Games".into()];
+        assert!(validate_manifest(&manifest).is_err(), "not a plugin tag");
+        manifest.tags = vec!["Chat".into(), "Fun".into(), "Media".into(), "Utility".into()];
+        assert!(validate_manifest(&manifest).is_err(), "four tags");
+        manifest.tags.clear();
         manifest.capabilities.push("unknown".into());
         assert!(validate_manifest(&manifest).is_err());
         manifest.capabilities.pop();

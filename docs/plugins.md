@@ -274,6 +274,10 @@ A DM or group DM notifies you for its first message, then stays quiet until you 
 
 Logs who joins, leaves and moves between voice channels you can see, keeping the latest 1000 changes in each of the 100 most recently active channels while Discord is open. Its settings page lists the newest. A leave is logged only for someone the plugin saw in voice.
 
+## Husk
+
+Each message's menu gets **Husk**, which reacts to the message as you with the husk emoji from the Vencord server. Its page takes another emoji: a standard one, or a server's as `name:id`. Discord takes a server's emoji only from an account that may use it there, as with the picker. Vencord's choice of a same-named emoji from the current server is not there: the plugin API cannot list a server's emojis yet.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
