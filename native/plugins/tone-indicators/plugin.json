@@ -1,0 +1,17 @@
+{
+  "id": "protonncord.tone-indicators",
+  "name": "ToneIndicators",
+  "version": "0.1.0",
+  "library": "protonncord_tone_indicators_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "description": "Spells out tone indicators such as /j under the message.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ToneIndicators",
+    "description": "Spells out tone indicators such as /j under the message."
+  }
+}

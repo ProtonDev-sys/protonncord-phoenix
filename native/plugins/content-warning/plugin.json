@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.content-warning",
+  "name": "ContentWarning",
+  "version": "0.1.0",
+  "library": "protonncord_content_warning_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "description": "Hides messages holding your trigger words behind a spoiler.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ContentWarning",
+    "description": "Hides messages holding your trigger words behind a spoiler.",
+    "items": [
+      {"kind": "section", "title": "Warnings"},
+      {"kind": "switch", "id": "name", "title": "Name the words", "subtitle": "Say under the message which words it holds", "checked": true}
+    ]
+  }
+}
