@@ -492,9 +492,12 @@ typedef struct pc_requests_api_v1 {
  * on a host worker thread with the item's ID and target, a JSON object
  * describing what the menu was opened on: for a message
  * {"message":{"id","channel_id","author":{"id","username","global_name"},
- * "content","timestamp","type","flags"}}, IDs as strings. Without the
- * messages:read_selected permission a message is only its id and
- * channel_id. For a user, channel or server it is {"user":{"id"}},
+ * "content","timestamp","type","flags","stickers":[{"id","name"}],
+ * "attachments":[{"id","filename","url","content_type","size"}]}}, IDs as
+ * strings; attachments are never given in a conversation Secure Messaging
+ * protects. Without the messages:read_selected permission a message is
+ * only its id and channel_id. The NEEDS_ flags are for message items only;
+ * a host older than a flag refuses it with PC_INVALID_ARGUMENT. For a user, channel or server it is {"user":{"id"}},
  * {"channel":{"id"}} or {"guild":{"id"}}. PC_MENU_MEDIA and PC_MENU_LINK
  * items go in a message's menu when it was opened on an image or
  * attachment, or on a link; the message's target then also has
@@ -511,6 +514,8 @@ typedef struct pc_requests_api_v1 {
 #define PC_MENU_LINK 7u
 #define PC_MAX_MENU_ITEMS 32u
 #define PC_MENU_ITEM_NEEDS_TEXT 1u /* Only on messages that have text. */
+#define PC_MENU_ITEM_NEEDS_STICKER 2u /* Only on messages that have a sticker. */
+#define PC_MENU_ITEM_NEEDS_ATTACHMENT 4u /* Only on messages with an attachment. */
 #define PC_MENU_ICON_NONE 0u
 #define PC_MENU_ICON_COPY 1u    /* As on Copy Text. */
 #define PC_MENU_ICON_LINK 2u    /* As on Copy Message Link. */

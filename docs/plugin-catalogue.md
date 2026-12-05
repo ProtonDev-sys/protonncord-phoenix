@@ -91,7 +91,7 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned: a sticker leaves as a message with `sticker_ids`, and the host can neither stop that send nor put text in the message box yet |
 | SekaiStickers | Make Project Sekai stickers with your own text | planned |
 | GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned |
-| StickerBlocker | Block Sticker on a message's menu; messages are drawn without a blocked sticker, with a line naming it | done |
+| StickerBlocker | Block Sticker on the menu of a message with a sticker; messages are drawn without a blocked sticker, with a line naming it | done |
 | GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned: what picking a GIF does is not traced, and the host cannot put text in the message box yet |
 | BetterGifPicker | Open the GIF picker on your favourites | planned |
 | BetterGifAltText | GIF alt text from its tags or file name | planned |
@@ -134,8 +134,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
 | AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
 | Code highlighting | Replaces ShikiCodeblocks | planned: Phoenix highlights code blocks with a language itself; colours of its own need its highlighter found |
-| CopyFileContents | Adds a button to text file attachments to copy their contents | planned: a file's menu says nothing of the file; needs a message's attachments in its menu target |
-| ZipPreview | Previews ZIP contents inside file attachments | planned: needs a message's attachments in its menu; left to the media menu work |
+| CopyFileContents | Copy File Contents on a message's menu copies its first text file, up to 1 MB. Upstream puts a button on the file | done |
+| ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archive and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
 | RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers give markdown only |
 | UrlHighlighter | URL patterns to highlight using glob patterns | planned: needs coloured text; renderers give markdown only |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
@@ -165,8 +165,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageImage | Copy a message as a PNG | planned: needs a message drawn to a picture; no interface draws off screen |
 | Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned: needs a message drawn to a picture; no interface draws off screen |
 | CopyMessageTimestamp | Items on a message's menu copy when it was sent as Discord timestamp markdown | done |
-| CopyAttachmentLinks | Adds message context menu items to copy attachment URLs or Markdown links | planned: needs a message's attachments in its menu target; an image's menu gives only the one image, and a file's gives nothing |
-| DownloadAllAttachments | Adds a popover button to download all attachments in a message at once | planned: needs a message's attachments in its menu target |
+| CopyAttachmentLinks | Copy Attachment Links and Copy as Markdown Links on the menu of a message with files | done |
+| DownloadAllAttachments | Download All Attachments on a message's menu saves its one file, or all of them in a ZIP archive, up to 256 MB. Upstream uses a button on the message | done |
 | ReverseImageSearch | Adds ImageSearch to image context menus | done |
 | ReplaceGoogleSearch | Name of the custom search engine | planned: `desktop: links` opens the search now; needs the selected text in a message menu's target |
 

@@ -310,7 +310,23 @@ Discord opens the channel or DM you last had open when it starts, instead of Fri
 
 ## StickerBlocker
 
-**Block Sticker** on a message's menu blocks the message's stickers. Every message with a blocked sticker is then drawn without it, with a small line naming it. **Unblock Sticker** on the menu unblocks a message's stickers, and the plugin's page lists the blocked ones, each with **Unblock**. Block Sticker shows on every message's menu and does nothing on one without a sticker. Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
+**Block Sticker** on a message's menu blocks the message's stickers. Every message with a blocked sticker is then drawn without it, with a small line naming it. **Unblock Sticker** on the menu unblocks a message's stickers, and the plugin's page lists the blocked ones, each with **Unblock**. Both items show only on messages with a sticker (on every message in an older ProtonnCord). Equicord's cat picture and its button in place of the sticker are left out, and stickers still show in the sticker picker.
+
+## CopyAttachmentLinks
+
+**Copy Attachment Links** on the menu of a message with files copies their links, one per line. **Copy as Markdown Links** copies them as `[name](link)`.
+
+## CopyFileContents
+
+**Copy File Contents** on the menu of a message with files copies what its first text file says, up to 1 MB. It shows on any message with files, and does nothing when none is text.
+
+## DownloadAllAttachments
+
+**Download All Attachments** on the menu of a message with files downloads them and asks where to save them. One file is saved as it is; several go in one ZIP archive. Up to 256 MB in all.
+
+## ZipPreview
+
+**Show ZIP Contents** on the menu of a message with files lists what its first ZIP archive holds, with sizes, without saving it. Archives up to 64 MB. It shows on any message with files, and does nothing when none is a ZIP archive.
 
 ## CustomRPC
 

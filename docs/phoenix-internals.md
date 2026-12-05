@@ -233,7 +233,25 @@ A composer menu is a dialog: drawn over the whole window, the mouse kept from wh
 - Icon numbers also change between builds. The host reads each from the builder: the `mov r8w, icon` before the icon setter call that follows the item's ID. Copy Text (`copy-text`) is 0x99, Copy Message Link 0x177, Copy Message ID 0x15b, Search with Google 0x184 and message details 0x7b in both builds. Opening a link outside Phoenix is 0x2b3 in 2208 and 0x46 in 2498. An item without an icon shows its label where the icon would be.
 - 2498 reads the message's ID and channel together (`movups xmm, [reg + 0x1d8]`) where 2208 reads them one by one, and its builder frame offsets moved; the host accepts both. Translate's content and row sites are not found in 2498, so Translate is off there, but plugin menu items work.
 - The click is an `Rc<dyn Fn>`: `{strong, weak, closure}` with the vtable `{drop, size, align, call ×3}`. It runs on the UI thread, so the host only queues the plugin's handler there.
-- A message: attachments `Vec` at +0x90, embeds at +0xa8, author `Arc<User>` at +0x1c0, content `Arc<str>` at +0x1c8, ID at +0x1d8, channel at +0x1e0, flags `u32` at +0x200, kind `u8` at +0x29d.
+- A message: attachments `Vec` at +0x90, embeds at +0xa8, stickers at +0xd8, author `Arc<User>` at +0x1c0, content `Arc<str>` at +0x1c8, ID at +0x1d8, channel at +0x1e0, flags `u32` at +0x200, kind `u8` at +0x29d.
+- **Attachments.** An `Attachment` is 0x230 bytes in 2208 and 2498. The stride is the `imul reg, reg, 0x230` that walks the `Vec` (2208 `0x7f4d810`, 2498 `0xc9df200`). Its serializer (2208 `0x7fb2790`, 2498 `0xc9e1e60`) loads the field names that start `"Attachment" "description" "title"` and gives:
+
+  | Field | Offset |
+  |---|---|
+  | `content_type` (`Option<String>`, absent as capacity `1 << 63`) | +0x88 |
+  | `original_content_type` | +0xa0 |
+  | `width`, `height` | +0x1b0, +0x1b8 |
+  | `filename` (`Arc<str>`, data at pointer + 0x10) | +0x1d0 |
+  | `url` (`Arc<str>`) | +0x1e0 |
+  | `id` | +0x1f0 |
+  | `flags` | +0x1f8 |
+  | `description` | +0x200 |
+  | `size` (`u64`) | +0x210 |
+  | `proxy_url` | +0x218 |
+  | `ephemeral` | +0x228 |
+
+  The `Arc<str>` reading is from 2208's `add rdx, 0x10` before the file name is copied (`0x7f4b8f0`). The host lists at most 10, each with an ID and an `https://` link, and none in a protected conversation. Checked live on 2208 with `cargo xtask plugin-check copy-attachment-links`.
+- The `NEEDS_` flags are checked against the message: text from `content`, a sticker from the stickers `Vec`, an attachment from the list above.
 - A user (from its serializer): username `Arc<str>` at +0x30, ID at +0x40, global name `Option<Arc<str>>` at +0x48, avatar at +0x58, bot and system bytes at +0x8a and +0x8b. Inside the `Arc` each is 0x10 further on.
 - The user, channel and server menus have builders of their own, each `fn(out, id, ...) -> out`. `out` is the same `Vec<Item>` as the message menu's, with the same item size, so plugin items go in the same way. The second argument is the ID of what the menu was opened on, as a number. The host hooks each with a detour that takes ten arguments and passes them all on.
   - **User menu.** The only function that loads `"guild channel user menu"`. It takes seven arguments: `out`, the user's ID, two more, and an options pointer and two more on the stack. It shows on a user's row in the DM list (2208 `0x4a16cc9`, 2498 `0x24a2b70`). Check: the large-frame entry, and `rdx` kept in its frame (`mov [rbp + disp], rdx`) in its first bytes.

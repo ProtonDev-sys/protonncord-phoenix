@@ -527,7 +527,15 @@ pub fn type_in_dialog(dialog: HWND, text: &str) -> bool {
     true
 }
 
-/// The file name box of a Save As dialog.
+/// The text of the first text box of a dialog a plugin showed, such as its
+/// body. `None` if it has none.
+pub fn dialog_text(dialog: HWND) -> Option<String> {
+    // SAFETY: a read-only query for a child of a live window.
+    let entry = unsafe { FindWindowExW(Some(dialog), None, w!("Edit"), None) }.ok()?;
+    Some(text_of(entry))
+}
+
+/// The file name box of a Save As or Open dialog.
 pub fn file_name_box(dialog: HWND) -> Option<HWND> {
     fn class_of(window: HWND) -> String {
         let mut buffer = [0u16; 64];
@@ -535,17 +543,18 @@ pub fn file_name_box(dialog: HWND) -> Option<HWND> {
         let length = unsafe { GetClassNameW(window, &mut buffer) };
         String::from_utf16_lossy(&buffer[..length.max(0) as usize])
     }
-    // The box is the edit (1001) of a plain combo box; the address bar's
-    // edit has the same ID, in a ComboBoxEx32.
+    // In Save As the box is the edit (1001) of a plain combo box; the
+    // address bar's edit has the same ID, in a ComboBoxEx32. In Open it is
+    // the edit of the combo box in the ComboBoxEx32 with ID 1148.
     unsafe extern "system" fn visit(child: HWND, state: LPARAM) -> BOOL {
         // SAFETY: state points at the Option below for this call; the
         // queries are read-only.
         let found = unsafe { &mut *(state.0 as *mut Option<HWND>) };
         let parent = unsafe { GetParent(child) }.ok();
-        if unsafe { GetDlgCtrlID(child) } == 1001
-            && class_of(child) == "Edit"
-            && parent.is_some_and(|parent| class_of(parent) == "ComboBox")
-        {
+        let grandparent = parent.and_then(|parent| unsafe { GetParent(parent) }.ok());
+        let save_as = unsafe { GetDlgCtrlID(child) } == 1001 && parent.is_some_and(|parent| class_of(parent) == "ComboBox");
+        let open = grandparent.is_some_and(|grandparent| unsafe { GetDlgCtrlID(grandparent) } == 1148 && class_of(grandparent) == "ComboBoxEx32");
+        if class_of(child) == "Edit" && (save_as || open) {
             *found = Some(child);
             return BOOL(0);
         }

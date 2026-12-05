@@ -3,7 +3,8 @@
 //! line saying which. The plugin's page lists them, each with Unblock.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, PcStr, Plugin, Status, export_plugin,
+    Host, INVALID_ARGUMENT, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_STICKER, MENU_MESSAGE, MenuClick, MenuItem, PcStr,
+    Plugin, Status, export_plugin,
     options::{Opt, Options, Row},
 };
 use protonncord_plugin_kit::{
@@ -164,11 +165,14 @@ impl Shared {
     /// row for each blocked sticker.
     fn show(&self) {
         let blocked = self.blocked.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let mut items = vec![MenuItem { menu: MENU_MESSAGE, id: BLOCK, label: "Block Sticker", flags: 0, icon: MENU_ICON_NONE }];
-        if !blocked.is_empty() {
-            items.push(MenuItem { menu: MENU_MESSAGE, id: UNBLOCK, label: "Unblock Sticker", flags: 0, icon: MENU_ICON_NONE });
-        }
-        if let Err(status) = self.host.menus().and_then(|menus| menus.set_items(&items)) {
+        let set = |flags| self.host.menus().and_then(|menus| menus.set_items(&items(!blocked.is_empty(), flags)));
+        // A host older than the sticker flag refuses it; there the items
+        // show on every message.
+        let set = match set(MENU_ITEM_NEEDS_STICKER) {
+            Err(INVALID_ARGUMENT) => set(0),
+            set => set,
+        };
+        if let Err(status) = set {
             self.host.log(LogLevel::WARN, &format!("could not set the menu items: {status}"));
         }
         let rows = if blocked.is_empty() {
@@ -195,6 +199,17 @@ impl Shared {
             }
         }
     }
+}
+
+/// Block Sticker, and Unblock Sticker while some are blocked, each only on
+/// messages with a sticker where the host can tell.
+fn items(any_blocked: bool, flags: u32) -> Vec<MenuItem<'static>> {
+    let item = |id, label| MenuItem { menu: MENU_MESSAGE, id, label, flags, icon: MENU_ICON_NONE };
+    let mut items = vec![item(BLOCK, "Block Sticker")];
+    if any_blocked {
+        items.push(item(UNBLOCK, "Unblock Sticker"));
+    }
+    items
 }
 
 fn clicked(shared: &Shared, click: &MenuClick<'_>) {
@@ -286,6 +301,13 @@ mod tests {
         );
         assert_eq!(answer(&blocked, &[sticker(9, "Hi")]), None);
         assert_eq!(answer(&blocked, &[]), None);
+    }
+
+    #[test]
+    fn the_items_need_a_sticker_and_unblock_needs_a_blocked_one() {
+        let ids = |items: Vec<MenuItem<'static>>| items.into_iter().map(|item| (item.id, item.flags)).collect::<Vec<_>>();
+        assert_eq!(ids(items(false, MENU_ITEM_NEEDS_STICKER)), [(BLOCK, MENU_ITEM_NEEDS_STICKER)]);
+        assert_eq!(ids(items(true, 0)), [(BLOCK, 0), (UNBLOCK, 0)]);
     }
 
     #[test]

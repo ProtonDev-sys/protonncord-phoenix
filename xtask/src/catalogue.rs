@@ -692,6 +692,30 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(ignore_your_own_calls),
+}, Check {
+    folder: "copy-attachment-links",
+    lines: &["[protonncord.copy-attachment-links] active", "copied an attachment's link"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(copy_attachment_links),
+}, Check {
+    folder: "copy-file-contents",
+    lines: &["[protonncord.copy-file-contents] active", "copied the contents of a file"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(copy_file_contents),
+}, Check {
+    folder: "download-all-attachments",
+    lines: &["[protonncord.download-all-attachments] active", "saved 1 of a message's attachments"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(download_all_attachments),
+}, Check {
+    folder: "zip-preview",
+    lines: &["[protonncord.zip-preview] active", "listed a ZIP archive of 2 entries"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(show_zip_contents),
 }];
 
 /// What the host logs when Discord says which activities everyone sees.
@@ -3026,6 +3050,241 @@ fn search_for_an_image(phoenix: &Phoenix, captures: &Path) -> Result {
     click_in_menu(window, captures, "image-search", at, CONFIRM, "Search Image")
 }
 
+/// Sends `file`, made in the captures, with a stamped line in the @Protonn
+/// DM: Upload a File from the message box's + opens Windows' Open dialog,
+/// where its path is typed. Returns the line and what the window shows
+/// once it is sent.
+fn send_a_file(phoenix: &Phoenix, captures: &Path, name: &str, file: &str, contents: &[u8], text: &str) -> Result<(String, Vec<screen::Line>)> {
+    let path = captures.join(file);
+    std::fs::write(&path, contents).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let window = open_the_test_dm(phoenix, captures, name)?;
+    // The + is left of the placeholder, in the message box.
+    let capture = screen::capture(window)?;
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let shown = screen::read_text(&capture)?;
+    let message_box = shown
+        .iter()
+        .find(|line| squeezed(&line.text).contains(&placeholder))
+        .ok_or("the message box's placeholder is not shown")?;
+    let (_, y) = message_box.center();
+    screen::click(window, message_box.x - 36, y);
+    thread::sleep(Duration::from_secs(2));
+    let menu = screen::capture(window)?;
+    menu.save(&captures.join(format!("{name}-plus.bmp")));
+    let shown = screen::read_text(&menu)?;
+    click_item(window, captures, &format!("{name}-plus"), &shown, "Upload a File")?;
+    // Windows' Open dialog can take a while on a busy machine.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let dialog = loop {
+        if let Some(dialog) = screen::find_titled(phoenix.pid, "Open") {
+            break dialog;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("no Open dialog came after Upload a File; see {name}-plus-clicked.bmp"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    thread::sleep(Duration::from_secs(1));
+    screen::capture(dialog)?.save(&captures.join(format!("{name}-open.bmp")));
+    let Some(name_box) = screen::file_name_box(dialog) else {
+        screen::press_button(dialog, "Cancel");
+        return Err(format!("the Open dialog has no file name box; see {name}-open.bmp"));
+    };
+    let typed = path.display().to_string();
+    screen::clear_text(name_box);
+    screen::type_text(name_box, &typed);
+    thread::sleep(Duration::from_secs(1));
+    if screen::text_of(name_box) != typed {
+        screen::press_button(dialog, "Cancel");
+        return Err("the file's path did not take in the Open dialog; cancelled".into());
+    }
+    screen::press_enter(name_box);
+    thread::sleep(Duration::from_secs(3));
+    if let Some(dialog) = screen::find_titled(phoenix.pid, "Open") {
+        screen::press_button(dialog, "Cancel");
+        return Err("the Open dialog stayed open; cancelled".into());
+    }
+    let attached = screen::capture(window)?;
+    attached.save(&captures.join(format!("{name}-attached.bmp")));
+    let read = screen::read_text(&attached)?;
+    if !read.iter().any(|line| shows_file(&line.text, file)) {
+        let read: Vec<&str> = read.iter().map(|line| line.text.as_str()).collect();
+        return Err(format!("{file} is not shown in the message box, which reads {read:?}; see {name}-attached.bmp"));
+    }
+    send_another(window, captures, name, text)
+}
+
+/// Sends a line, whose menu must not have the items, then a text file
+/// with a line. Copies the file message's attachment links and Markdown
+/// links from its menu and checks they name the file.
+fn copy_attachment_links(phoenix: &Phoenix, captures: &Path) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    let (plain, lines) = send_a_line(phoenix, captures, "links-plain", "attachment links plain check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = plain.rsplit(' ').next().unwrap_or_default();
+    let sent = lines.iter().filter(|shown| shown.text.contains(stamp)).max_by_key(|shown| shown.y).ok_or("the plain line is not shown")?;
+    menu_lacks(window, captures, "links-plain", sent.center(), "Copy Attachment Links")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let file = format!("links-{stamp}.txt");
+    let (line, lines) = send_a_file(phoenix, captures, "links", &file, b"attachment links check\n", "attachment links check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let at = file_under(&lines, &line, &file)?;
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "links", at, None, "Copy Attachment Links")?;
+    let links = copied(&before)?;
+    if !links.starts_with("https://cdn.discordapp.com/attachments/") || !links.contains(&file) || links.contains('\n') {
+        return Err(format!("Copy Attachment Links copied {links:?}, not the one file's link"));
+    }
+    click_in_menu(window, captures, "links-markdown", at, None, "Copy as Markdown Links")?;
+    let markdown = copied(&Some(links.clone()))?;
+    if markdown != format!("[{file}]({links})") {
+        return Err(format!("Copy as Markdown Links copied {markdown:?}"));
+    }
+    println!("The file's link was copied, plain and as [{file}](...).");
+    Ok(())
+}
+
+/// Sends a text file with a line and copies its contents from the
+/// message's menu.
+fn copy_file_contents(phoenix: &Phoenix, captures: &Path) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let file = format!("contents-{stamp}.txt");
+    let contents = format!("file contents check {stamp}\nsecond line\n");
+    let (line, lines) = send_a_file(phoenix, captures, "contents", &file, contents.as_bytes(), "file contents check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let at = file_under(&lines, &line, &file)?;
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "contents", at, None, "Copy File Contents")?;
+    let copied = copied(&before)?;
+    if copied.replace("\r\n", "\n") != contents {
+        return Err(format!("Copy File Contents copied {copied:?}, not the file's text"));
+    }
+    println!("The file's two lines were copied.");
+    Ok(())
+}
+
+/// Sends a text file with a line, clicks Download All Attachments on its
+/// menu, saves into the captures from the Save As dialog, and checks the
+/// saved file is the one sent.
+fn download_all_attachments(phoenix: &Phoenix, captures: &Path) -> Result {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let file = format!("download-{stamp}.txt");
+    let contents = format!("download check {stamp}\n");
+    let (line, lines) = send_a_file(phoenix, captures, "download", &file, contents.as_bytes(), "download check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    click_in_menu(window, captures, "download", file_under(&lines, &line, &file)?, None, "Download All Attachments")?;
+    let (dialog, _) = plugin_window(phoenix, captures, "Save As", "download-dialog")?;
+    let Some(name_box) = screen::file_name_box(dialog) else {
+        screen::press_button(dialog, "Cancel");
+        return Err("the Save As dialog has no file name box; see download-dialog.bmp".into());
+    };
+    let suggested = screen::text_of(name_box);
+    if !suggested.starts_with("download-") {
+        screen::press_button(dialog, "Cancel");
+        return Err(format!("the dialog suggests {suggested:?}, not the file's name"));
+    }
+    // Typed, as in the export check, so nothing lands in a folder of the
+    // user's.
+    let path = captures.join(format!("saved-{file}"));
+    let typed = path.display().to_string();
+    screen::clear_text(name_box);
+    screen::type_text(name_box, &typed);
+    thread::sleep(Duration::from_secs(1));
+    if screen::text_of(name_box) != typed {
+        screen::press_button(dialog, "Cancel");
+        return Err("the file name did not take; cancelled".into());
+    }
+    screen::press_enter(name_box);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let saved = loop {
+        match std::fs::read(&path) {
+            Ok(bytes) => break bytes,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
+            Err(error) => {
+                if let Some(dialog) = screen::find_titled(phoenix.pid, "Save As") {
+                    screen::press_button(dialog, "Cancel");
+                }
+                return Err(format!("nothing was saved at {}: {error}", path.display()));
+            }
+        }
+    };
+    if saved != contents.as_bytes() {
+        return Err(format!("the saved file holds {:?}, not the file sent", String::from_utf8_lossy(&saved)));
+    }
+    println!("The sent file was downloaded and saved as it was sent.");
+    Ok(())
+}
+
+/// Sends a ZIP archive of two files with a line, clicks Show ZIP Contents
+/// on its menu and checks the dialog lists both.
+fn show_zip_contents(phoenix: &Phoenix, captures: &Path) -> Result {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let file = format!("archive-{stamp}.zip");
+    let files = vec![("readme.txt".to_owned(), b"zip preview check\n".to_vec()), ("data/numbers.csv".to_owned(), b"1,2,3\n".to_vec())];
+    let archive = protonncord_plugin_kit::zip::stored(&files).ok_or("cannot make the archive")?;
+    let (line, lines) = send_a_file(phoenix, captures, "zip", &file, &archive, "zip preview check")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    click_in_menu(window, captures, "zip", file_under(&lines, &line, &file)?, None, "Show ZIP Contents")?;
+    let (dialog, shown) = plugin_window(phoenix, captures, &file, "zip-dialog")?;
+    // The list's own text box, as OCR misreads its selected text.
+    let read = match screen::dialog_text(dialog) {
+        Some(text) if !text.is_empty() => squeezed(&text),
+        _ => shown.iter().map(|shown| squeezed(&shown.text)).collect(),
+    };
+    press(phoenix, dialog, &file, "Close")?;
+    for wanted in ["readme.txt", "data/numbers.csv", "2files"] {
+        if !read.contains(wanted) {
+            return Err(format!("the dialog does not read {wanted:?}; see zip-dialog.bmp"));
+        }
+    }
+    println!("The dialog lists the archive's two files.");
+    Ok(())
+}
+
+/// Opens the menu of the message drawn at `at`, a message's with text,
+/// and checks it has no `item`.
+fn menu_lacks(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), item: &str) -> Result {
+    screen::right_click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let menu = screen::capture(window)?;
+    menu.save(&captures.join(format!("{name}-menu.bmp")));
+    let shown: Vec<String> = screen::read_text(&menu)?.iter().map(|shown| squeezed(&shown.text)).collect();
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
+    if !shown.iter().any(|text| text.contains("copytext")) {
+        return Err(format!("the message's menu did not open; see {name}-menu.bmp"));
+    }
+    if shown.iter().any(|text| text.contains(&squeezed(item))) {
+        return Err(format!("{item} shows on a message it is not for; see {name}-menu.bmp"));
+    }
+    Ok(())
+}
+
+/// Where the sent `file`'s card is drawn under the sent `line`, which is
+/// its message's text.
+fn file_under(lines: &[screen::Line], line: &str, file: &str) -> Result<(i32, i32)> {
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    let card = lines
+        .iter()
+        .filter(|shown| shown.y > sent.y && shows_file(&shown.text, file))
+        .min_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("{file} is not shown under the line"))?;
+    Ok(card.center())
+}
+
+/// Whether text read off the screen shows `file`, named `{kind}-{stamp}.{ext}`.
+/// The small type of file names reads unreliably, so only the stamp counts.
+fn shows_file(text: &str, file: &str) -> bool {
+    let stamp: String = file.chars().filter(char::is_ascii_digit).collect();
+    !stamp.is_empty() && text.chars().filter(char::is_ascii_digit).collect::<String>().contains(&stamp)
+}
+
 /// Waits for the clipboard to hold text other than `before`.
 fn copied(before: &Option<String>) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3166,9 +3425,10 @@ fn colour_under(capture: &screen::Capture, lines: &[screen::Line], stamp: &str) 
     Ok(f64::from(colour) / f64::from(all.max(1)))
 }
 
-/// Sends a stamped line, then the standard sticker Wave under it, blocks
-/// the sticker from its menu and checks it is gone with a line naming it,
-/// then unblocks it and checks it is back.
+/// Sends a stamped line, then the standard sticker Wave under it. Checks
+/// the line's own menu has no Block Sticker, blocks the sticker from its
+/// menu and checks it is gone with a line naming it, then unblocks it and
+/// checks it is back.
 fn block_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "sticker")?;
     let (line, _) = send_another(window, captures, "sticker", "sticker check")?;
@@ -3195,6 +3455,9 @@ fn block_a_sticker(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err(format!("no sticker is shown under the line ({:.1}%); see sticker-shown.bmp", before * 100.0));
     }
     let sent = lines.iter().filter(|shown| shown.text.contains(&stamp)).max_by_key(|shown| shown.y).ok_or("the line is gone")?;
+    // The line is a message of its own, without a sticker: its menu has no
+    // Block Sticker.
+    menu_lacks(window, captures, "sticker-text", sent.center(), "Block Sticker")?;
     pick_from_the_menu_at(window, captures, "sticker-block", (sent.x + 80, sent.bottom + 80), "Block Sticker")?;
     thread::sleep(Duration::from_secs(3));
     let (capture, lines) = at_present(window, captures, "sticker-blocked")?;

@@ -48,6 +48,13 @@ pub const MENU_LINK: u32 = 7;
 pub const MAX_MENU_ITEMS: usize = 32;
 /// Show the item only on messages that have text.
 pub const MENU_ITEM_NEEDS_TEXT: u32 = 1;
+/// Show the item only on messages that have a sticker (since the host that
+/// added it; older 1.9 hosts refuse it).
+pub const MENU_ITEM_NEEDS_STICKER: u32 = 2;
+/// Show the item only on messages that have an attachment, outside
+/// conversations Secure Messaging protects (since the host that added it;
+/// older 1.9 hosts refuse it).
+pub const MENU_ITEM_NEEDS_ATTACHMENT: u32 = 4;
 /// No icon beside the item.
 pub const MENU_ICON_NONE: u32 = 0;
 /// Phoenix's Copy icon, as on Copy Text.

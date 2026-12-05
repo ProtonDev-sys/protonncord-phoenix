@@ -8,7 +8,8 @@
 //! first set them, below a separator of their own.
 
 use protoncord_phoenix_api::{
-    MENU_CHANNEL, MENU_GUILD, MENU_ITEM_NEEDS_TEXT, MENU_LINK, MENU_MEDIA, MENU_MESSAGE, MENU_USER,
+    MENU_CHANNEL, MENU_GUILD, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_STICKER, MENU_ITEM_NEEDS_TEXT, MENU_LINK,
+    MENU_MEDIA, MENU_MESSAGE, MENU_USER,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -19,6 +20,9 @@ use std::{
     },
 };
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+
+/// The flags an item may have, all about the message it is on.
+const ITEM_FLAGS: u32 = MENU_ITEM_NEEDS_TEXT | MENU_ITEM_NEEDS_STICKER | MENU_ITEM_NEEDS_ATTACHMENT;
 
 /// A bit for each kind of menu this build can add to: the message menu, and
 /// the others whose hooks were installed (see `support`).
@@ -60,8 +64,8 @@ impl Item {
         let id_ok = (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic());
         let label = label.trim();
         let label_ok = (1..=MAX_LABEL).contains(&label.chars().count()) && !label.chars().any(char::is_control);
-        // Only a message has text to need.
-        let flags_ok = flags & !MENU_ITEM_NEEDS_TEXT == 0 && (menu == MENU_MESSAGE || flags == 0);
+        // Only a message has text, stickers or attachments to need.
+        let flags_ok = flags & !ITEM_FLAGS == 0 && (menu == MENU_MESSAGE || flags == 0);
         if !id_ok || !label_ok || !(MENU_MESSAGE..=MENU_LINK).contains(&menu) || !flags_ok {
             return Err(false);
         }
@@ -143,9 +147,11 @@ pub(crate) struct Shown {
 }
 
 /// The items to add to a menu opened on `target` that takes items of these
-/// kinds, in order. Image and link items need an image or a link.
+/// kinds, in order. Image and link items need an image or a link, and an
+/// item may need the message's text, a sticker or an attachment.
 pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
-    let has_text = target.has_text();
+    let has = target.has();
+    let needs_met = move |flags: u32| flags & ITEM_FLAGS & !has == 0;
     let shows = |menu: u32| {
         kinds.contains(&menu)
             && match menu {
@@ -160,7 +166,7 @@ pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
             registration
                 .items
                 .iter()
-                .filter(move |item| shows(item.menu) && (has_text || item.flags & MENU_ITEM_NEEDS_TEXT == 0))
+                .filter(move |item| shows(item.menu) && needs_met(item.flags))
                 .map(|item| Shown {
                     menu: item.menu,
                     owner: registration.owner,
@@ -224,8 +230,13 @@ impl Target {
         }
     }
 
-    fn has_text(&self) -> bool {
-        self.message.as_ref().is_some_and(|message| message.content.as_deref().is_some_and(|text| !text.is_empty()))
+    /// The `MENU_ITEM_NEEDS_*` flags the message meets.
+    fn has(&self) -> u32 {
+        let Some(message) = &self.message else { return 0 };
+        let flag = |met: bool, flag: u32| if met { flag } else { 0 };
+        flag(message.content.as_deref().is_some_and(|text| !text.is_empty()), MENU_ITEM_NEEDS_TEXT)
+            | flag(!message.stickers.is_empty(), MENU_ITEM_NEEDS_STICKER)
+            | flag(!message.attachments.is_empty(), MENU_ITEM_NEEDS_ATTACHMENT)
     }
 
     /// The JSON object a plugin is given. Without `read_selected` a
@@ -274,6 +285,20 @@ pub(crate) struct MessageTarget {
     pub(crate) content: Option<String>,
     pub(crate) kind: u8,
     pub(crate) flags: u32,
+    /// Its stickers, by ID and name.
+    pub(crate) stickers: Vec<(u64, String)>,
+    /// Its attachments, empty where its text is not the plugin's to read.
+    pub(crate) attachments: Vec<AttachmentTarget>,
+}
+
+/// One of a message's attachments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentTarget {
+    pub(crate) id: u64,
+    pub(crate) filename: String,
+    pub(crate) url: String,
+    pub(crate) content_type: Option<String>,
+    pub(crate) size: u64,
 }
 
 impl MessageTarget {
@@ -298,6 +323,23 @@ impl MessageTarget {
             object.insert("timestamp".into(), timestamp(self.id).into());
             object.insert("type".into(), self.kind.into());
             object.insert("flags".into(), self.flags.into());
+            let stickers: Vec<Value> =
+                self.stickers.iter().map(|(id, name)| json!({ "id": id.to_string(), "name": name })).collect();
+            object.insert("stickers".into(), stickers.into());
+            let attachments: Vec<Value> = self
+                .attachments
+                .iter()
+                .map(|attachment| {
+                    json!({
+                        "id": attachment.id.to_string(),
+                        "filename": attachment.filename,
+                        "url": attachment.url,
+                        "content_type": attachment.content_type,
+                        "size": attachment.size,
+                    })
+                })
+                .collect();
+            object.insert("attachments".into(), attachments.into());
         }
         Value::Object(object)
     }
@@ -371,6 +413,19 @@ const MESSAGE_ID: usize = 0x1d8;
 const MESSAGE_CHANNEL: usize = 0x1e0;
 const MESSAGE_FLAGS: usize = 0x200;
 const MESSAGE_KIND: usize = 0x29d;
+const MESSAGE_ATTACHMENTS: usize = 0x90;
+// `Attachment`, from its serializer in 2208 and 2498 (`"Attachment"`
+// followed by its field names), and the 0x230 bytes a `Vec<Attachment>`
+// steps by. `filename` and `url` are `Arc<str>`, `content_type` an
+// `Option<String>`.
+const ATTACHMENT_SIZE: usize = 0x230;
+const ATTACHMENT_CONTENT_TYPE: usize = 0x88;
+const ATTACHMENT_FILENAME: usize = 0x1d0;
+const ATTACHMENT_URL: usize = 0x1e0;
+const ATTACHMENT_ID: usize = 0x1f0;
+const ATTACHMENT_SIZE_FIELD: usize = 0x210;
+/// Discord allows ten attachments on a message.
+const MAX_ATTACHMENTS: usize = 10;
 // `User`, after `ArcInner`'s two counts: from its serializer.
 const USER_ID: usize = 0x10 + 0x40;
 const USER_USERNAME: usize = 0x10 + 0x30;
@@ -383,20 +438,51 @@ pub(crate) fn protected(account: u64, channel_id: u64) -> bool {
 }
 
 /// Text of a `String` kept as capacity, pointer and length, if it is
-/// readable UTF-8 of 1 to `max` bytes. `None` is a capacity of -1, as
-/// Phoenix's menu options keep an absent one.
+/// readable UTF-8 of 1 to `max` bytes. An absent `Option<String>` has a
+/// capacity no `String` can have: -1 in Phoenix's menu options, the top
+/// bit alone in an `Attachment`.
 ///
 /// # Safety
 /// `string` must be readable for 24 bytes.
 pub(crate) unsafe fn plain_str(string: *const [usize; 3], max: usize) -> Option<String> {
     // SAFETY: guaranteed by the caller.
     let [capacity, pointer, length] = unsafe { string.read() };
-    if capacity == usize::MAX || length == 0 || length > max || length > capacity || !readable(pointer, length) {
+    if capacity > isize::MAX as usize || length == 0 || length > max || length > capacity || !readable(pointer, length) {
         return None;
     }
     // SAFETY: the range was checked to be committed memory.
     let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
     std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+/// The attachments of the message at `message`, as far as they read
+/// soundly.
+///
+/// # Safety
+/// `message` must be readable for a whole `Message`.
+pub(crate) unsafe fn attachments(message: *const u8) -> Vec<AttachmentTarget> {
+    // SAFETY: guaranteed by the caller.
+    let [capacity, pointer, length] = unsafe { message.add(MESSAGE_ATTACHMENTS).cast::<[usize; 3]>().read() };
+    if length == 0 || length > MAX_ATTACHMENTS || length > capacity || !readable(pointer, length * ATTACHMENT_SIZE) {
+        return Vec::new();
+    }
+    (0..length)
+        .filter_map(|index| {
+            let item = (pointer + index * ATTACHMENT_SIZE) as *const u8;
+            // SAFETY: the element was checked readable above.
+            unsafe {
+                let id = item.add(ATTACHMENT_ID).cast::<u64>().read();
+                let url = arc_str(item.add(ATTACHMENT_URL).cast(), 4096)?;
+                (id != 0 && url.starts_with("https://")).then(|| AttachmentTarget {
+                    id,
+                    filename: arc_str(item.add(ATTACHMENT_FILENAME).cast(), 1024).unwrap_or_default(),
+                    url,
+                    content_type: plain_str(item.add(ATTACHMENT_CONTENT_TYPE).cast(), 256),
+                    size: item.add(ATTACHMENT_SIZE_FIELD).cast::<u64>().read(),
+                })
+            }
+        })
+        .collect()
 }
 
 /// What a message's menu tells a plugin about the message.
@@ -444,6 +530,12 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
                 content,
                 kind: message.add(MESSAGE_KIND).read(),
                 flags: message.add(MESSAGE_FLAGS).cast::<u32>().read(),
+                stickers: crate::render::stickers(message)
+                    .into_iter()
+                    .map(|sticker| (sticker.id, sticker.name))
+                    .collect(),
+                // A protected conversation's attachments are sealed.
+                attachments: if protected { Vec::new() } else { attachments(message) },
             }),
         })
     }
@@ -485,7 +577,7 @@ mod tests {
                 let object: Value = serde_json::from_str(&target.json(read_selected)).unwrap();
                 assert_eq!(object, json!({ name: { "id": "175928847299117063" } }));
             }
-            assert!(!target.has_text());
+            assert_eq!(target.has(), 0);
         }
         assert_eq!(Target::on(MENU_MESSAGE, 1), Target::default());
     }
@@ -502,6 +594,8 @@ mod tests {
                 content: Some("hello".into()),
                 kind: 0,
                 flags: 4,
+                stickers: Vec::new(),
+                attachments: Vec::new(),
             }),
             ..Target::default()
         };
@@ -534,6 +628,93 @@ mod tests {
         assert!(items(&[MENU_MESSAGE], &without).iter().all(|shown| shown.id != "b"));
         revoke(owners[0]);
         revoke(owners[1]);
+    }
+
+    #[test]
+    fn sticker_items_show_only_on_a_message_with_a_sticker() {
+        let owner = 0xfeed_0005;
+        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_STICKER, "block", "Block"), Err(false));
+        set_items(owner, vec![Item::new(MENU_MESSAGE, MENU_ITEM_NEEDS_STICKER, "block", "Block").unwrap()]);
+        let shown = |message: MessageTarget| {
+            items(&[MENU_MESSAGE], &Target { message: Some(message), ..Target::default() })
+                .iter()
+                .any(|shown| shown.owner == owner)
+        };
+        let plain = MessageTarget { id: 1, channel_id: 1, content: Some("x".into()), ..Default::default() };
+        assert!(!shown(plain.clone()));
+        let sticker = MessageTarget { stickers: vec![(7, "Wave".into())], ..plain };
+        assert!(shown(sticker.clone()));
+        // Given with read_selected, as the text is.
+        let target = Target { message: Some(sticker), ..Target::default() };
+        let json: Value = serde_json::from_str(&target.json(true)).unwrap();
+        assert_eq!(json["message"]["stickers"], json!([{"id": "7", "name": "Wave"}]));
+        let json: Value = serde_json::from_str(&target.json(false)).unwrap();
+        assert!(json["message"].get("stickers").is_none());
+        revoke(owner);
+    }
+
+    /// An `ArcInner<str>`'s bytes: two counts, then the text.
+    fn arc_inner(text: &str) -> Vec<u8> {
+        let mut inner = vec![1u8; 16];
+        inner.extend_from_slice(text.as_bytes());
+        inner
+    }
+
+    #[test]
+    fn attachments_are_read_from_the_message() {
+        let (name, url, kind) = (arc_inner("notes.txt"), arc_inner("https://cdn.discordapp.com/attachments/1/2/notes.txt"), "text/plain");
+        let mut item = vec![0u8; ATTACHMENT_SIZE];
+        let put = |item: &mut Vec<u8>, at: usize, words: &[usize]| {
+            for (index, word) in words.iter().enumerate() {
+                item[at + index * 8..at + index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        put(&mut item, ATTACHMENT_FILENAME, &[name.as_ptr() as usize, 9]);
+        put(&mut item, ATTACHMENT_URL, &[url.as_ptr() as usize, url.len() - 16]);
+        put(&mut item, ATTACHMENT_CONTENT_TYPE, &[kind.len(), kind.as_ptr() as usize, kind.len()]);
+        put(&mut item, ATTACHMENT_ID, &[42]);
+        put(&mut item, ATTACHMENT_SIZE_FIELD, &[1234]);
+        let mut message = vec![0u8; 0x2a0];
+        put(&mut message, MESSAGE_ATTACHMENTS, &[1, item.as_ptr() as usize, 1]);
+        let read = unsafe { attachments(message.as_ptr()) };
+        assert_eq!(
+            read,
+            [AttachmentTarget {
+                id: 42,
+                filename: "notes.txt".into(),
+                url: "https://cdn.discordapp.com/attachments/1/2/notes.txt".into(),
+                content_type: Some("text/plain".into()),
+                size: 1234,
+            }]
+        );
+        // No content type: the top bit alone as the capacity.
+        put(&mut item, ATTACHMENT_CONTENT_TYPE, &[1 << 63, 0, 0]);
+        assert_eq!(unsafe { attachments(message.as_ptr()) }[0].content_type, None);
+        // More than a message can have: nothing.
+        put(&mut message, MESSAGE_ATTACHMENTS, &[20, item.as_ptr() as usize, 20]);
+        assert!(unsafe { attachments(message.as_ptr()) }.is_empty());
+    }
+
+    #[test]
+    fn attachment_items_show_only_on_a_message_with_one() {
+        let owner = 0xfeed_0006;
+        set_items(owner, vec![Item::new(MENU_MESSAGE, MENU_ITEM_NEEDS_ATTACHMENT, "copy", "Copy").unwrap()]);
+        let shown = |message: MessageTarget| {
+            items(&[MENU_MESSAGE], &Target { message: Some(message), ..Target::default() })
+                .iter()
+                .any(|shown| shown.owner == owner)
+        };
+        let plain = MessageTarget { id: 1, channel_id: 1, ..Default::default() };
+        assert!(!shown(plain.clone()));
+        let attachment = AttachmentTarget { id: 5, filename: "a.txt".into(), url: "https://x/a.txt".into(), ..Default::default() };
+        let with = MessageTarget { attachments: vec![attachment], ..plain };
+        assert!(shown(with.clone()));
+        let json: Value = serde_json::from_str(&Target { message: Some(with), ..Target::default() }.json(true)).unwrap();
+        assert_eq!(
+            json["message"]["attachments"],
+            json!([{"id": "5", "filename": "a.txt", "url": "https://x/a.txt", "content_type": null, "size": 0}])
+        );
+        revoke(owner);
     }
 
     #[test]
@@ -587,6 +768,7 @@ mod tests {
             assert_eq!(plain_str(&string, 100).as_deref(), Some("https://example.com/"));
             assert_eq!(plain_str(&string, 5), None);
             assert_eq!(plain_str(&[usize::MAX, text.as_ptr() as usize, text.len()], 100), None);
+            assert_eq!(plain_str(&[1 << 63, text.as_ptr() as usize, text.len()], 100), None);
             assert_eq!(plain_str(&[0, 0, 0], 100), None);
         }
     }

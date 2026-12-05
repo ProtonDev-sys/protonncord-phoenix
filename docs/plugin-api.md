@@ -297,6 +297,8 @@ Adds items to Phoenix's menus, and tells the plugin which was clicked on what.
 
 - `set_items(items, count)` replaces the plugin's items, at most `PC_MAX_MENU_ITEMS` (32); none removes them. An item (`pc_menu_item_v1`) names the kind of menu (`PC_MENU_*`), an ID of 1 to 64 printable ASCII characters that comes back on a click, a label of 1 to 64 characters, and an icon. Items go at the end of the menu, below a line, in the order plugins set them.
 - `PC_MENU_ITEM_NEEDS_TEXT` shows the item only on messages that have text.
+- `PC_MENU_ITEM_NEEDS_STICKER` (2) shows it only on messages that have a sticker.
+- `PC_MENU_ITEM_NEEDS_ATTACHMENT` (4) shows it only on messages that have an attachment, and never in a conversation Secure Messaging protects. The two are new: a 1.9 host without them returns `PC_INVALID_ARGUMENT`, so set the items again without the flag.
 - The icon is one of Phoenix's own, as on its items: `PC_MENU_ICON_COPY` (Copy Text), `_LINK` (Copy Message Link), `_ID` (Copy Message ID), `_SEARCH` (Search with Google), `_OPEN` (an arrow out of a box, as on opening a link outside Phoenix) and `_DETAILS` (an i in a circle). `PC_MENU_ICON_NONE` leaves the label where an icon would be. An icon this host does not know shows none.
 - `set_handler(handler, user)` sets the function told about clicks: the kind of menu, the item's ID and a JSON object for what the menu was opened on. It runs on a host worker thread, so it may block, show a window or copy. A click starts the five seconds in which the plugin may use the clipboard.
 
@@ -313,13 +315,15 @@ This Phoenix build has a place for these kinds of menu:
 
 Image and link items go in the message's menu, below its own items, and only when the menu was opened on an image or a link. `content_type` and `attachment_id` are `null` for an embed's image. A file that is not an image gives no image items. `PC_MENU_LINK` (7) is new: a 1.9 host without it returns `PC_INVALID_ARGUMENT` for it.
 
-IDs are strings. `set_items` with another kind (`EMOJI`), or with one whose place this build could not find, returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. `PC_MENU_ITEM_NEEDS_TEXT` is for a message's items only; on another kind it is `PC_INVALID_ARGUMENT`.
+IDs are strings. `set_items` with another kind (`EMOJI`), or with one whose place this build could not find, returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
 
-With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type` and `flags`, and the image or link is given. Without it there is no `media` or `link`. Conversations Secure Messaging protects never give their `content`, image or link.
+With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type`, `flags`, `stickers` and `attachments`, and the image or link is given. A sticker is `{"id", "name"}`. An attachment is `{"id", "filename", "url", "content_type", "size"}`; `content_type` is `null` when Discord gave none, and at most 10 are listed. Without the permission there is no `media`, `link`, `stickers` or `attachments`. Conversations Secure Messaging protects never give their `content`, attachments, image or link.
+
+To fetch an attachment, pass its `id` and `url` to `messaging.download_attachment` (needs `messages: read` and `files`).
 
 Items and the handler end when the plugin unloads. Needs `discord: interface`.
 
-In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `id_field` and `snowflake_millis` for reading the object.
+In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `clicked_attachments(target)`, `id_field` and `snowflake_millis` for reading the object. Its `zip` module makes an uncompressed ZIP archive (`stored`) and lists the files in one (`list`).
 
 ### `protoncord.send` v1 (`send`, since 1.8)
 

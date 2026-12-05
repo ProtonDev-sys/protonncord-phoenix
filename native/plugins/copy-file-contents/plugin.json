@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.copy-file-contents",
+  "name": "CopyFileContents",
+  "version": "0.1.0",
+  "library": "protonncord_copy_file_contents_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "messaging", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "messages": ["read", "read_selected", "files"], "desktop": ["clipboard"] },
+  "description": "Copy the text of a file sent in a message.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
+  "settings": {
+    "title": "CopyFileContents",
+    "description": "Copy the text of a file sent in a message.",
+    "items": [
+      {"kind": "text", "title": "Copy File Contents", "subtitle": "On a message with a text file up to 1 MB: copies its text"}
+    ]
+  }
+}
