@@ -12,6 +12,11 @@
   "authors": ["ProtonnCord"],
   "settings": {
     "title": "ToneIndicators",
-    "description": "Spells out tone indicators such as /j under the message."
+    "description": "Spells out tone indicators such as /j under the message.",
+    "items": [
+      {"kind": "section", "title": "Tone indicators"},
+      {"kind": "button", "id": "prefix.change", "title": "Prefix", "subtitle": "What starts an indicator · “/”", "label": "Change"},
+      {"kind": "button", "id": "custom.change", "title": "Your own", "subtitle": "Such as jk=Joking; srs=Serious · Not set", "label": "Change"}
+    ]
   }
 }
