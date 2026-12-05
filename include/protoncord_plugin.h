@@ -725,6 +725,22 @@ typedef struct pc_theme_api_v1 {
     pc_status (PC_CALL *set_layer)(void *context, pc_str layer);
 } pc_theme_api_v1;
 
+/* Lookup "protoncord.expressions" (since 1.9) with the "expressions"
+ * capability: how Phoenix offers emojis, stickers and GIFs. set_rules
+ * replaces this plugin's rules with a JSON object, such as
+ * {"emoji_autocomplete": {"servers": "none"}}, at most
+ * PC_MAX_EXPRESSION_RULES bytes; empty text, or unloading, removes them.
+ * PC_INVALID_ARGUMENT for rules the host cannot read, PC_UNSUPPORTED when
+ * this Phoenix build has no place for one of them, PC_DENIED without
+ * discord: interface. */
+#define PC_MAX_EXPRESSION_RULES 65536u
+typedef struct pc_expressions_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_rules)(void *context, pc_str rules);
+} pc_expressions_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -997,6 +1013,7 @@ static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layou
 static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
+static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1041,6 +1058,7 @@ _Static_assert(sizeof(pc_events_api_v1) == 32, "unexpected pc_events_api_v1 layo
 _Static_assert(sizeof(pc_command_option_v1) == 40, "unexpected pc_command_option_v1 layout");
 _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
+_Static_assert(sizeof(pc_expressions_api_v1) == 24, "unexpected pc_expressions_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

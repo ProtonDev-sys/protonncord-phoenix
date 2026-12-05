@@ -10,6 +10,7 @@ mod desktop;
 mod devices;
 mod drafts;
 mod editing;
+mod expressions;
 mod fonts;
 mod events;
 mod gate;

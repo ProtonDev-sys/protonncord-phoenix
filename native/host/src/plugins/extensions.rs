@@ -27,6 +27,7 @@ pub(super) fn revoke(owner: u64) {
     crate::menus::revoke(owner);
     crate::events::revoke(owner);
     crate::commands::revoke(owner);
+    crate::expressions::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -733,5 +734,25 @@ pub(super) unsafe extern "C" fn hide_quest_bar(context: *mut c_void, hidden: u8)
             return INVALID_STATE;
         }
         OK
+    })
+}
+
+pub(super) unsafe extern "C" fn expressions_set_rules(context: *mut c_void, rules: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "expressions", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(text) = pc_str(rules, "expression rules") else { return INVALID_ARGUMENT };
+        if text.len() > protoncord_phoenix_api::MAX_EXPRESSION_RULES {
+            return INVALID_ARGUMENT;
+        }
+        let owner = context.generation.id();
+        let status = crate::expressions::set(owner, text);
+        if status == OK && !context.generation.is_active() {
+            crate::expressions::revoke(owner);
+            return INVALID_STATE;
+        }
+        status
     })
 }

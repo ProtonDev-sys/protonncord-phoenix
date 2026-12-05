@@ -76,13 +76,13 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 
 ## Emojis, stickers and GIFs
 
-Needs: picker and composer sites
+Needs: picker and composer sites (`protoncord.expressions` has the emoji autocomplete)
 
 | Plugin | What it does | Status |
 |---|---|---|
 | FavEmojiFirst | Favourite emojis first in autocomplete | planned |
 | DragFavoriteEmotes | Reorder your favourite emojis by dragging | planned |
-| NoServerEmojis | Leave server emojis out of emoji autocomplete | planned |
+| NoServerEmojis | Typing `:name` in the message box offers only standard emojis; server emojis stay in the picker | done |
 | WhitelistedEmojis | Only show emojis you allowed in the picker | planned |
 | CopyEmojiMarkdown | Copy an emoji's markdown from its menu | planned |
 | ExpressionCloner | Copy emojis and stickers to your own server | planned |

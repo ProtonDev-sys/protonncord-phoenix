@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.no-server-emojis",
+  "name": "NoServerEmojis",
+  "version": "0.1.0",
+  "library": "protonncord_no_server_emojis_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["expressions", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Only standard emojis when you type :name in the message box.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "NoServerEmojis",
+    "description": "Only standard emojis when you type :name in the message box.",
+    "items": [
+      {"kind": "text", "title": "Autocomplete", "subtitle": "Server emojis stay in the emoji picker"}
+    ]
+  }
+}

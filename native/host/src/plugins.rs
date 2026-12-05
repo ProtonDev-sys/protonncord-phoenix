@@ -54,6 +54,7 @@ use protoncord_phoenix_api::{
     DESKTOP_INTERFACE_VERSION, DEVICES_INTERFACE_VERSION, DesktopApiV1, DevicesApiV1,
     NET_INTERFACE_VERSION, NetApiV1, REQUESTS_INTERFACE_VERSION, RequestsApiV1, SEND_INTERFACE_VERSION, SendApiV1,
     CLIENT_INTERFACE_VERSION, ClientApiV1,
+    EXPRESSIONS_INTERFACE_VERSION, ExpressionsApiV1,
     RENDER_INTERFACE_VERSION, RenderApiV1,
     THEME_INTERFACE_VERSION, ThemeApiV1,
     MENUS_INTERFACE_VERSION, MenusApiV1,
@@ -328,6 +329,7 @@ struct PluginContext {
     requests: RequestsApiV1,
     send: SendApiV1,
     client: ClientApiV1,
+    expressions: ExpressionsApiV1,
     render: RenderApiV1,
     theme: ThemeApiV1,
     menus: MenusApiV1,
@@ -551,6 +553,12 @@ impl PluginContext {
                 set_items: extensions::set_menu_items,
                 set_handler: extensions::set_menu_handler,
             },
+            expressions: ExpressionsApiV1 {
+                struct_size: size_of::<ExpressionsApiV1>() as u32,
+                version: EXPRESSIONS_INTERFACE_VERSION,
+                context: null_mut(),
+                set_rules: extensions::expressions_set_rules,
+            },
             render: RenderApiV1 {
                 struct_size: size_of::<RenderApiV1>() as u32,
                 version: RENDER_INTERFACE_VERSION,
@@ -611,6 +619,7 @@ impl PluginContext {
             (&raw mut (*raw).requests.context).write(pointer);
             (&raw mut (*raw).send.context).write(pointer);
             (&raw mut (*raw).client.context).write(pointer);
+            (&raw mut (*raw).expressions.context).write(pointer);
             (&raw mut (*raw).render.context).write(pointer);
             (&raw mut (*raw).theme.context).write(pointer);
             (&raw mut (*raw).menus.context).write(pointer);
@@ -3015,6 +3024,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Requests => (&raw const context.requests).cast(),
                     LiveInterface::Send => (&raw const context.send).cast(),
                     LiveInterface::Client => (&raw const context.client).cast(),
+                    LiveInterface::Expressions => (&raw const context.expressions).cast(),
                     LiveInterface::Render => (&raw const context.render).cast(),
                     LiveInterface::Theme => (&raw const context.theme).cast(),
                     LiveInterface::Menus => (&raw const context.menus).cast(),

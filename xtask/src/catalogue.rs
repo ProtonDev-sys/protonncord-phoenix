@@ -372,6 +372,19 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(send_a_trigger_word),
+}, Check {
+    // The test account is in servers with emojis named like "smile".
+    folder: "no-server-emojis",
+    lines: &[
+        "[protonncord.no-server-emojis] active",
+        "[tweaks] Emoji autocomplete: installed",
+        "emoji autocomplete leaves server emojis out, as a plugin asked",
+        "server emojis out of emoji autocomplete",
+        "emoji autocomplete shows server emojis again",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(type_an_emoji_name),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -1524,6 +1537,50 @@ fn decode_a_message(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     println!("Decode Base64 showed and copied {DECODED:?}.");
     Ok(())
+}
+
+/// Types `:smi` in the @Protonn DM with NoServerEmojis on, then again with
+/// it off: on, the list offers standard emojis only; off, it offers more.
+fn type_an_emoji_name(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "emoji")?;
+    let on = emoji_list(window, captures, "emoji-on")?;
+    if !message_box_empty(window, captures, "emoji-on-cleared")? {
+        return Err("the message box did not clear".into());
+    }
+    switch_off(phoenix, captures, "protonncord.no-server-emojis", "emoji autocomplete shows server emojis again")?;
+    let off = emoji_list(window, captures, "emoji-off")?;
+    if !message_box_empty(window, captures, "emoji-off-cleared")? {
+        return Err("the message box did not clear".into());
+    }
+    println!("emoji list with the plugin: {on:?}");
+    println!("emoji list without it: {off:?}");
+    if !on.iter().any(|line| line.to_lowercase().contains("smile")) {
+        return Err("with the plugin on, the list offers no standard smile".into());
+    }
+    if !off.iter().any(|line| !on.contains(line)) {
+        return Err("without the plugin, the list offers nothing it left out".into());
+    }
+    Ok(())
+}
+
+/// Types `:smi` and reads the emoji list that opens above the message box.
+fn emoji_list(window: HWND, captures: &Path, name: &str) -> Result<Vec<String>> {
+    screen::type_text(window, ":smi");
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    let lines = screen::read_text(&capture)?;
+    let heading = lines
+        .iter()
+        .find(|line| line.text.to_lowercase().contains("matching"))
+        .ok_or_else(|| format!("{name}: no emoji list opened"))?;
+    let box_top = capture.height - 120;
+    Ok(lines
+        .iter()
+        .filter(|line| line.y > heading.bottom && line.y < box_top && line.x >= heading.x - 20)
+        .map(|line| line.text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect())
 }
 
 /// Opens the @Protonn DM and types in its message box without sending,

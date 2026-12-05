@@ -30,6 +30,8 @@ mod events;
 pub use events::*;
 mod commands;
 pub use commands::*;
+mod expressions;
+pub use expressions::*;
 mod extensions;
 pub use extensions::*;
 pub mod options;
@@ -2665,6 +2667,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ThemeApiV1, read), 16);
         assert_eq!(std::mem::offset_of!(ThemeApiV1, set_layer), 40);
         assert_eq!(size_of::<ThemeApiV1>(), 48);
+        assert_eq!(std::mem::offset_of!(ExpressionsApiV1, set_rules), 16);
+        assert_eq!(size_of::<ExpressionsApiV1>(), 24);
         assert_eq!(size_of::<PluginDescriptorV1>(), 104);
     }
 

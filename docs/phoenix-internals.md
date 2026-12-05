@@ -229,6 +229,15 @@ Checked offline against `windows-x64` 0.1.0.2498 and the installed 0.1.0.2208. W
 - **Unchanged and checked:** `Message` offsets (author, content, ID, flags, kind, references, interactions), the `ManaTheme` saturation `+0xA8` and size 0xC0, and the GPUI `Quad` layout (160 bytes, read from the shaders' reflection data).
 - **Not ported: the row projection.** The message row (`row_body.rs`) no longer calls the content builder or `prepare_message`: the content builder is reached through a function table, and the row takes its `PreparedMessage` (now 0x870 bytes, media `Vec` at `+0x120`) from a cache through a trait object. Secure Messaging's row projection and Translate's parse half need that path before they can run on 2498.
 
+## Emojis, stickers and GIFs (implemented: native/host/src/expressions.rs)
+
+- The emoji autocomplete in the message box (typing `:smi`) searches through one function, `fn(out: &mut Vec<Result>, ...) -> out`, with the four register arguments and five (build 2208) or eight (2498) more on the stack, all integers or pointers. It is found from `markup/src\emoji\search.rs`: one function loads a panic location there, a single function calls it, and of that one's callers the search is the one that calls it twice. The emoji picker's own search does not go through it.
+- A result is 0x110 bytes (2208) or 0x130 (2498): the kind at +0x00 (0 unicode, 1 a server's), the emoji's ID at +0x08, the name `String` at +0x10, the text the message gets at +0x28 (the emoji itself, or `<:name:id>` and `<a:name:id>`), then `Option<String>`s from +0x40, the first the server's name the list shows on the right. The size is what the search passes its final collect (`push 8; pop rdx; mov r8d, size`).
+- Before mapping matches to results the search sorts them and cuts them to the list's length (50) through `fn(&mut Vec<Match>, limit)`: a comparator in `r9`, a sort, then `truncate` when `limit` is not 0. Matches are 0x50 bytes. After the cut, a `retain` drops some when the query has a `-`.
+- `drop_in_place` for a result is found where Phoenix consumes them: three callers up from the search, a collect in place (`imul r8, [len], size`, then a call) whose leftover-drop loop steps by the size (`lea rdi, [rsi + size]`) around a call to it. 2498 has two copies of it; either does.
+- The hover bar on a message (`hover-bar`, `MESSAGE_UTILITIES_A11Y_LABEL`) gets its quick reactions as the first field of its props, a `Vec` of three, copied from the caller's state. Where they are chosen and cut to three is still to find.
+- The GIF picker searches Klipy and has a Favourites tile; `SEARCH_FAVORITE_GIFS` ("Search Favorites") is in the binary. `SUPER_REACTION_TOGGLE_ENABLED` and `quick_reactions` are too, not yet traced.
+
 ## Still to find
 
 - Where the message-create body ends up in the request description the executor sends (offset and type, e.g. `Bytes` or a multipart form). The transport gate works without it by finding the body by content near the builder's output, so this would only remove that search.
