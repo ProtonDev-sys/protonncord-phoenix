@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.sticker-blocker",
+  "name": "StickerBlocker",
+  "version": "0.1.0",
+  "library": "protonncord_sticker_blocker_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"], "discord": ["interface"] },
+  "description": "Block stickers you do not want to see.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Emotes", "Utility"],
+  "settings": {
+    "title": "StickerBlocker",
+    "description": "Block stickers you do not want to see.",
+    "items": [
+      {"kind": "section", "title": "Blocked stickers", "subtitle": "Block Sticker on a message's menu draws messages without that sticker"}
+    ]
+  }
+}

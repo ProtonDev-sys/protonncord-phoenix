@@ -1377,6 +1377,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-sticker-blocker-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-talk-in-reverse-plugin"
 version = "0.3.0"
 dependencies = [

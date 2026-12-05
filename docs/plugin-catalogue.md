@@ -91,7 +91,7 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned: a sticker leaves as a message with `sticker_ids`, and the host can neither stop that send nor put text in the message box yet |
 | SekaiStickers | Make Project Sekai stickers with your own text | planned |
 | GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned |
-| StickerBlocker | Hide chosen stickers | planned: what `protoncord.render` is given about a message does not list its stickers, and the sticker picker's grid is not found yet |
+| StickerBlocker | Block Sticker on a message's menu; messages are drawn without a blocked sticker, with a line naming it | done |
 | GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned: what picking a GIF does is not traced, and the host cannot put text in the message box yet |
 | BetterGifPicker | Open the GIF picker on your favourites | planned |
 | BetterGifAltText | GIF alt text from its tags or file name | planned |

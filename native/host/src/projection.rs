@@ -1036,6 +1036,7 @@ struct ReadyPayload {
     json_no_embeds: String,
     replace_attachments: bool,
     replace_embeds: bool,
+    replace_stickers: bool,
     flags: u32,
 }
 
@@ -1277,6 +1278,7 @@ fn publish_ready(
             json_no_embeds,
             replace_attachments,
             replace_embeds,
+            replace_stickers: false,
             flags,
         }),
     );
@@ -1651,6 +1653,14 @@ unsafe fn materialize(
                 24,
             );
         }
+        // Swap `sticker_items: Vec<StickerItem>` (24 bytes at +0xd8).
+        if payload.replace_stickers {
+            std::ptr::swap_nonoverlapping(
+                cloned.0.as_mut_ptr().add(crate::render::OFF_STICKERS),
+                dummy.0.as_mut_ptr().add(crate::render::OFF_STICKERS),
+                24,
+            );
+        }
         if payload.flags != 0 {
             let flags_ptr = cloned.0.as_mut_ptr().add(OFF_FLAGS).cast::<u32>();
             flags_ptr.write(flags_ptr.read() | payload.flags);
@@ -1752,10 +1762,19 @@ impl SwapGuard {
     }
 }
 
+/// What [`rebuild_with_text`] leaves out of a message.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Leave {
+    /// Its attachments and embeds.
+    pub(crate) media: bool,
+    /// Its stickers.
+    pub(crate) stickers: bool,
+}
+
 /// The message at `src_msg` with `text` in place of its own, and its
-/// attachments and embeds kept or, with `drop_media`, left out, as a new
-/// `Arc<Message>` and its `Arc<PreparedMessage>`, both kept for the life of
-/// Phoenix.
+/// attachments, embeds and stickers kept or, as `leave` says, left out, as
+/// a new `Arc<Message>` and its `Arc<PreparedMessage>`, both kept for the
+/// life of Phoenix.
 ///
 /// # Safety
 /// As `materialize`, on Phoenix's UI thread inside the row renderer.
@@ -1769,7 +1788,7 @@ pub(crate) unsafe fn rebuild_with_text(
     message: u64,
     author: u64,
     text: &str,
-    drop_media: bool,
+    leave: Leave,
 ) -> Option<(usize, usize)> {
     let payload = ReadyPayload {
         generation: 0,
@@ -1777,8 +1796,9 @@ pub(crate) unsafe fn rebuild_with_text(
         json_no_embeds: String::new(),
         // The synthetic message has none: swapping its lists in leaves the
         // row without any.
-        replace_attachments: drop_media,
-        replace_embeds: drop_media,
+        replace_attachments: leave.media,
+        replace_embeds: leave.media,
+        replace_stickers: leave.stickers,
         flags: 0,
     };
     unsafe { materialize(ops, src_msg, row_ctx, app_cx, &payload) }

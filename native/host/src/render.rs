@@ -11,7 +11,7 @@
 //! hidden messages are left out where the timeline is built, beside the
 //! blocked-user filter (blocked_messages.rs).
 
-use crate::{blocked_messages, log, projection, window};
+use crate::{blocked_messages, log, menus, projection, window};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -58,6 +58,14 @@ const WORKERS: usize = 4;
 // and `global_name` from `User + 0x48`, an `Option<Arc<str>>`).
 const OFF_ATTACHMENTS_LEN: usize = 0x90 + 0x10;
 const OFF_EMBEDS_LEN: usize = 0xa8 + 0x10;
+// `sticker_items: Vec<StickerItem>`, as `Message`'s serializer writes it
+// in 2208 and 2498. A `StickerItem` is 0x28 bytes: the name `String` at
+// +0x00, the ID at +0x18 and the format at +0x20.
+pub(crate) const OFF_STICKERS: usize = 0xd8;
+const STICKER_SIZE: usize = 0x28;
+const STICKER_ID: usize = 0x18;
+/// Discord allows three stickers on a message.
+const MAX_STICKERS: usize = 3;
 const OFF_AUTHOR: usize = 0x1c0;
 const OFF_CONTENT: usize = projection::OFF_CONTENT;
 pub(crate) const OFF_MESSAGE_ID: usize = 0x1d8;
@@ -162,6 +170,14 @@ pub(crate) struct Snapshot {
     flags: u32,
     attachments: usize,
     embeds: usize,
+    stickers: Vec<Sticker>,
+}
+
+/// One of a message's stickers: its ID and name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Sticker {
+    id: u64,
+    name: String,
 }
 
 impl Snapshot {
@@ -180,6 +196,7 @@ impl Snapshot {
             flags: 0,
             attachments: 0,
             embeds: 0,
+            stickers: Vec::new(),
         }
     }
 
@@ -202,6 +219,11 @@ impl Snapshot {
             "timestamp": (self.id >> 22) + DISCORD_EPOCH,
             "attachments": self.attachments,
             "embeds": self.embeds,
+            "stickers": self
+                .stickers
+                .iter()
+                .map(|sticker| serde_json::json!({ "id": sticker.id.to_string(), "name": sticker.name }))
+                .collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -214,6 +236,7 @@ struct Output {
     accessories: Vec<String>,
     hide: bool,
     hide_media: bool,
+    hide_stickers: bool,
 }
 
 /// A renderer's answer, if it is one the host draws.
@@ -229,6 +252,8 @@ struct Answer {
     hide: bool,
     /// Draw the message without its attachments and embeds.
     hide_media: bool,
+    /// Draw the message without its stickers.
+    hide_stickers: bool,
 }
 
 /// An accessory as one line of Discord's small text.
@@ -254,6 +279,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
     let mut changed = false;
     let mut hide = false;
     let mut hide_media = false;
+    let mut hide_stickers = false;
     let mut accessories = Vec::new();
     for (may_hide, render) in renderers {
         let json = snapshot.describe(&content);
@@ -268,6 +294,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
         }
         hide |= *may_hide && output.hide;
         hide_media |= output.hide_media;
+        hide_stickers |= output.hide_stickers && !snapshot.stickers.is_empty();
         for accessory in output.accessories {
             if accessories.len() < MAX_ACCESSORIES
                 && let Some(line) = accessory_line(&accessory)
@@ -276,7 +303,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
             }
         }
     }
-    let text = (changed || !accessories.is_empty() || hide_media).then(|| {
+    let text = (changed || !accessories.is_empty() || hide_media || hide_stickers).then(|| {
         let mut text = content;
         for line in accessories {
             if !text.is_empty() {
@@ -286,7 +313,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
         }
         text
     });
-    Answer { text, hide, hide_media }
+    Answer { text, hide, hide_media, hide_stickers }
 }
 
 // ---------------------------------------------------------------------------
@@ -394,7 +421,9 @@ fn answer(job: Job) {
     }
     entry.pending = false;
     let before = entry.answer.as_deref().cloned().unwrap_or_default();
-    let redraw = before.text != answer.text || before.hide_media != answer.hide_media;
+    let redraw = before.text != answer.text
+        || before.hide_media != answer.hide_media
+        || before.hide_stickers != answer.hide_stickers;
     let refilter = before.hide != answer.hide;
     entry.answer = Some(Arc::new(answer.clone()));
     if redraw {
@@ -459,6 +488,7 @@ pub(crate) unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
         u64::from(unsafe { msg.add(OFF_KIND).read() }),
         unsafe { msg.add(OFF_ATTACHMENTS_LEN).cast::<u64>().read() },
         unsafe { msg.add(OFF_EMBEDS_LEN).cast::<u64>().read() },
+        unsafe { msg.add(OFF_STICKERS + 0x10).cast::<u64>().read() },
         author as u64,
     ] {
         revision = fnv(revision, &word.to_le_bytes());
@@ -493,7 +523,34 @@ pub(crate) unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
         flags: unsafe { msg.add(OFF_FLAGS).cast::<u32>().read() },
         attachments: count(OFF_ATTACHMENTS_LEN)?,
         embeds: count(OFF_EMBEDS_LEN)?,
+        stickers: unsafe { stickers(msg) },
     })
+}
+
+/// The stickers of the message at `msg`, as far as they read soundly.
+///
+/// # Safety
+/// As [`identify`].
+unsafe fn stickers(msg: *const u8) -> Vec<Sticker> {
+    let [capacity, pointer, length] = unsafe { msg.add(OFF_STICKERS).cast::<[usize; 3]>().read() };
+    if length == 0 || length > MAX_STICKERS || length > capacity || !menus::readable(pointer, length * STICKER_SIZE) {
+        return Vec::new();
+    }
+    (0..length)
+        .filter_map(|index| {
+            let item = (pointer + index * STICKER_SIZE) as *const u8;
+            // SAFETY: the element was checked readable above.
+            let id = unsafe { item.add(STICKER_ID).cast::<u64>().read() };
+            let [capacity, text, length] = unsafe { item.cast::<[usize; 3]>().read() };
+            let name = if length <= capacity && length <= 64 && menus::readable(text, length) {
+                // SAFETY: a String's pointer and length, checked readable.
+                String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(text as *const u8, length) }).into_owned()
+            } else {
+                String::new()
+            };
+            (id != 0).then_some(Sticker { id, name })
+        })
+        .collect()
 }
 
 /// The answer for the message at `msg`, asking for one when there is none
@@ -616,7 +673,17 @@ pub(crate) unsafe fn prepare_row(
                 msg.add(OFF_AUTHOR).cast::<*const u8>().read().add(OFF_USER_ID).cast::<u64>().read()
             };
             let built = unsafe {
-                projection::rebuild_with_text(ops, msg, row_ctx, app_cx, channel, id, author, text, answer.hide_media)?
+                projection::rebuild_with_text(
+                    ops,
+                    msg,
+                    row_ctx,
+                    app_cx,
+                    channel,
+                    id,
+                    author,
+                    text,
+                    projection::Leave { media: answer.hide_media, stickers: answer.hide_stickers },
+                )?
             };
             let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = cache.entries.get_mut(&id) {
@@ -646,6 +713,7 @@ mod tests {
             flags: 0,
             attachments: 0,
             embeds: 1,
+            stickers: Vec::new(),
         }
     }
 
@@ -690,6 +758,38 @@ mod tests {
         let answer = combine(&snapshot("x"), &[(false, hide_media)]);
         assert!(answer.hide_media && !answer.hide);
         assert_eq!(answer.text.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_renderer_is_told_the_stickers_and_may_leave_them_out() {
+        let mut message = snapshot("");
+        message.stickers = vec![Sticker { id: 7, name: "Wave".into() }];
+        let json: serde_json::Value = serde_json::from_str(&message.describe("")).unwrap();
+        assert_eq!(json["stickers"], serde_json::json!([{"id": "7", "name": "Wave"}]));
+        let leave = || renderer(|_| Some(r#"{"hide_stickers":true,"accessories":["Blocked sticker"]}"#.into()));
+        let answer = combine(&message, &[(false, leave())]);
+        assert!(answer.hide_stickers && !answer.hide_media && !answer.hide);
+        assert_eq!(answer.text.as_deref(), Some("-# Blocked sticker"));
+        // A message without stickers has nothing to leave out.
+        assert!(!combine(&snapshot("x"), &[(false, leave())]).hide_stickers);
+    }
+
+    #[test]
+    fn stickers_are_read_from_the_message() {
+        let name = String::from("Wave");
+        let mut item = [0u8; STICKER_SIZE];
+        item[..24].copy_from_slice(
+            &[name.capacity(), name.as_ptr() as usize, name.len()].map(usize::to_le_bytes).concat(),
+        );
+        item[STICKER_ID..STICKER_ID + 8].copy_from_slice(&749_054_660_769_218_631u64.to_le_bytes());
+        let mut message = vec![0u8; 0x2a0];
+        message[OFF_STICKERS..OFF_STICKERS + 24]
+            .copy_from_slice(&[1usize, item.as_ptr() as usize, 1].map(usize::to_le_bytes).concat());
+        let read = unsafe { stickers(message.as_ptr()) };
+        assert_eq!(read, vec![Sticker { id: 749_054_660_769_218_631, name: "Wave".into() }]);
+        // Too many to be a message's stickers: nothing.
+        message[OFF_STICKERS + 16..OFF_STICKERS + 24].copy_from_slice(&9usize.to_le_bytes());
+        assert!(unsafe { stickers(message.as_ptr()) }.is_empty());
     }
 
     #[test]
