@@ -148,6 +148,7 @@ pub mod host {
     pub const EXPRESSIONS_SET_RULES: u16 = 410;
     pub const HEADER_SET_DECORATOR: u16 = 380;
     pub const HEADER_REFRESH: u16 = 381;
+    pub const EXPRESSIONS_REACT: u16 = 411;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.

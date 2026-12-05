@@ -102,9 +102,9 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | GifMaker | Turn an image or video into a GIF | planned |
 | FavouriteAnything | Favourite any image, video or file | planned |
 | MoreQuickReactions | More emojis in the quick reaction bar | planned: the hover bar is given three quick reactions; where Phoenix chooses them is not found yet |
-| BetterPlusReacts | `+:emoji:` reacts | planned: needs a way to react as the user |
+| BetterPlusReacts | `+:emoji:` reacts | planned: `protoncord.expressions` reacts now; a send hook cannot stop the `+:emoji:` text being sent yet |
 | SuperReactionTweaks | Super reactions by default, and no limit on how many play | planned |
-| Husk | React with the husk emoji from the message menu | planned: needs a way to react as the user |
+| Husk | Husk in each message's menu reacts with the husk emoji, or the emoji set on its page | done |
 
 ## Messages in chat
 

@@ -125,7 +125,10 @@ fn parse(text: &str) -> Result<Option<Rules>, String> {
 
 /// Whether this Phoenix build has each place, by feature name.
 pub(crate) fn features() -> Vec<(&'static str, Result<(), String>)> {
-    vec![("expressions.emoji_autocomplete", crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title))]
+    vec![
+        ("expressions.emoji_autocomplete", crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title)),
+        ("expressions.react", crate::reactions::available()),
+    ]
 }
 
 /// Replaces `owner`'s rules with `text`; empty removes them.

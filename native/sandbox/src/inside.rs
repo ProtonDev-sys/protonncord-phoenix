@@ -975,6 +975,14 @@ unsafe extern "C" fn expressions_set_rules(_: *mut c_void, rules: PcStr) -> Stat
     })
 }
 
+unsafe extern "C" fn expressions_react(_: *mut c_void, channel: u64, message: u64, emoji: PcStr, flags: u32) -> Status {
+    // SAFETY: the plugin lends the emoji for this call.
+    let emoji = check!(unsafe { text(emoji) });
+    status(host::EXPRESSIONS_REACT, |request| {
+        request.u64(channel).u64(message).str(emoji).u32(flags);
+    })
+}
+
 unsafe extern "C" fn send_set_hook(_: *mut c_void, hook: Option<SendHookFn>, user: *mut c_void) -> Status {
     register(host::SEND_SET_HOOK, hook.map(|call| call as usize), user)
 }
@@ -1839,6 +1847,7 @@ static TABLES: Tables = Tables {
         version: EXPRESSIONS_INTERFACE_VERSION,
         context: null_mut(),
         set_rules: expressions_set_rules,
+        react: expressions_react,
     },
     render: RenderApiV1 {
         struct_size: size_of::<RenderApiV1>() as u32,

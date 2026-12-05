@@ -490,6 +490,16 @@ When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for t
 
 In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "none"}}"#)?` and `.clear()?`.
 
+`react(channel, message, emoji, flags)` adds a reaction to a message as the user, or takes the user's reaction off with `PC_REACT_REMOVE`. Phoenix does it with its own reaction action, the one its hover bar and picker use, so the reaction shows at once and Phoenix sends it. The emoji is a standard emoji as text (`💀`), or a server emoji as `name:id`, `a:name:id` for an animated one, or its markdown `<:name:id>`. The call returns when Phoenix has been asked; Phoenix reacts on its own thread a moment later and logs it.
+
+- Needs `discord: interface` and `messages: send`.
+- `PC_INVALID_ARGUMENT` for an emoji that is none of those, a zero ID or unknown flags.
+- `PC_CONFLICT` after five reactions in five seconds.
+- `PC_UNSUPPORTED` when this Phoenix build has no reaction action that was found (`protoncord.features` reports `expressions.react`).
+- Nothing happens, with a warning in the log, before Phoenix has shown a conversation.
+
+`react` was appended to the v1 table in ABI 1.9 (method 411); a plugin checks `struct_size` before calling it, which the Rust wrapper does. In Rust: `host.expressions()?.react(channel, message, "💀")?` and `.unreact(...)`.
+
 ## Options in Rust
 
 Most plugins' settings are a few switches and lines of text. `protoncord_phoenix_api::options` keeps them in the plugin's storage and shows them on its page, so a plugin declares them once:

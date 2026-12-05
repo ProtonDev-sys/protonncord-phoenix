@@ -39,6 +39,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::PLATFORM_TWEAK,
 
     &crate::expressions::EMOJI_AUTOCOMPLETE_TWEAK,
+    &crate::reactions::TWEAK,
     &crate::spotify_sync::TWEAK,
     &crate::header::TWEAK,
 ];

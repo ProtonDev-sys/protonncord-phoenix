@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{blocked_messages, quests, requests, spotify, translation};
 use protoncord_phoenix_api::{
-    BLOCKED_KNOWN_FLAGS, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, OK, PcId, PcOp, PcStr,
+    BLOCKED_KNOWN_FLAGS, CONFLICT, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, OK, PcId, PcOp, PcStr,
     Status, TextSinkV1, TranslateFn, RequestRuleV1, MAX_REQUEST_RULES, NOT_FOUND, UNSUPPORTED,
 };
 use std::{ffi::c_void, slice, sync::Arc};
@@ -30,6 +30,7 @@ pub(super) fn revoke(owner: u64) {
     crate::notifications::revoke(owner);
     crate::commands::revoke(owner);
     crate::expressions::revoke(owner);
+    crate::reactions::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -870,5 +871,28 @@ pub(super) unsafe extern "C" fn expressions_set_rules(context: *mut c_void, rule
             return INVALID_STATE;
         }
         status
+    })
+}
+
+pub(super) unsafe extern "C" fn expressions_react(
+    context: *mut c_void,
+    channel: u64,
+    message: u64,
+    emoji: PcStr,
+    flags: u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "expressions", &["messages:send"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(emoji) = pc_str(emoji, "reaction emoji") else { return INVALID_ARGUMENT };
+        if flags & !protoncord_phoenix_api::REACT_REMOVE != 0 {
+            return INVALID_ARGUMENT;
+        }
+        if !crate::reactions::allow(context.generation.id()) {
+            return CONFLICT;
+        }
+        crate::reactions::react(channel, message, emoji, flags & protoncord_phoenix_api::REACT_REMOVE == 0)
     })
 }
