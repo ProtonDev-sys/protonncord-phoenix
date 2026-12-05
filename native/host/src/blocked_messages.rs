@@ -1148,6 +1148,24 @@ pub(crate) fn revoke(owner: u64) {
     configure(owner, 0, &[]);
 }
 
+/// Builds open timelines again, for a filter whose answers changed while
+/// its configuration did not (renderers that hide messages).
+pub(crate) fn refilter() {
+    CONFIG_EPOCH.fetch_add(1, Ordering::AcqRel);
+    window::refresh();
+}
+
+/// `User.bot`'s offset in an `ArcInner<User>`, once the hooks are in.
+pub(crate) fn arc_user_bot_offset() -> Option<usize> {
+    HOOKS.get().map(|hooks| hooks.arc_user_bot_offset)
+}
+
+/// Whether the timeline is filtered at all: by this filter or by a
+/// renderer that may hide messages.
+fn filtering() -> bool {
+    ACTIVE.load(Ordering::Acquire) || crate::render::hiding()
+}
+
 fn active_config() -> Option<Arc<Config>> {
     if !ACTIVE.load(Ordering::Acquire) {
         return None;
@@ -1408,7 +1426,7 @@ unsafe extern "C" fn build_timeline_detour(
     dirty: *const c_void,
 ) -> *mut c_void {
     let original = HOOKS.get().expect("build_timeline original").build_timeline;
-    if !ACTIVE.load(Ordering::Acquire) || store.is_null() {
+    if !filtering() || store.is_null() {
         return unsafe { original(out, state, store, tz, prev_ptr, prev_len, dirty) };
     }
     let previous = TIMELINE_CTX
@@ -1426,7 +1444,7 @@ unsafe extern "C" fn build_timeline_detour(
 }
 
 unsafe extern "C" fn spam_redaction_detour(store: *const c_void, channel_id: u64) -> u8 {
-    if ACTIVE.load(Ordering::Acquire) {
+    if filtering() {
         let _ = TIMELINE_CTX.try_with(|cell| {
             if let Some(ctx) = cell.borrow_mut().as_mut()
                 && ctx.store == store
@@ -1445,7 +1463,7 @@ unsafe extern "C" fn as_slices_detour(
 ) -> *mut MessageSlices {
     let hooks = HOOKS.get().expect("as_slices original");
     let ret = unsafe { (hooks.as_slices)(out, deque) };
-    if !ACTIVE.load(Ordering::Acquire) || out.is_null() {
+    if !filtering() || out.is_null() {
         return ret;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1459,9 +1477,11 @@ unsafe extern "C" fn as_slices_detour(
             }
             // Disarm before evaluating so nested `get_message` lookups never re-enter.
             ctx.armed = false;
-            let Some(cfg) = active_config() else {
+            let cfg = active_config();
+            let render_hides = crate::render::hiding();
+            if cfg.is_none() && !render_hides {
                 return;
-            };
+            }
             let slices = unsafe { *out };
             let first = unsafe { slice_from_ptrs(slices.first_start, slices.first_end) };
             let second = unsafe { slice_from_ptrs(slices.second_start, slices.second_end) };
@@ -1478,7 +1498,8 @@ unsafe extern "C" fn as_slices_detour(
                     true
                 } else {
                     let msg = unsafe { arc_msg.add(ARC_INNER_HEADER) };
-                    unsafe { evaluate_message(hooks, ctx.store, &cfg, msg) }.0
+                    cfg.as_ref().is_none_or(|cfg| unsafe { evaluate_message(hooks, ctx.store, cfg, msg) }.0)
+                        && !(render_hides && unsafe { crate::render::hidden(msg) })
                 };
                 if keep {
                     ctx.filtered.push(entry);

@@ -116,6 +116,7 @@ pub(crate) enum SiteKind {
     Translation,
     Spotify,
     BlockedMessages,
+    Render,
 }
 
 /// Reports whether a Phoenix startup site was installed, or why not.
@@ -129,6 +130,12 @@ pub(crate) fn site_status(site: SiteKind) -> Result<(), String> {
             SiteKind::QuestBar => report.quests.clone().and(report.settings.clone()),
             SiteKind::Spotify => report.spotify.clone(),
             SiteKind::BlockedMessages => report.blocked_messages.clone(),
+            // Changed text is drawn by the row projection; hiding also
+            // needs the timeline filter, which renderers check for.
+            SiteKind::Render => report
+                .projection
+                .clone()
+                .unwrap_or_else(|| Err("message rows are not hooked".into())),
             SiteKind::Translation => report
                 .translation
                 .clone()

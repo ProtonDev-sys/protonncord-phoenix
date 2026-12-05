@@ -146,7 +146,7 @@ pub(crate) fn viewer_status() -> Option<Result<(), String>> {
 }
 
 #[derive(Clone, Copy)]
-struct MessageOps {
+pub(crate) struct MessageOps {
     parse: ParseMessageFn,
     clone: CloneMessageFn,
     drop: DropMessageFn,
@@ -1187,7 +1187,7 @@ unsafe fn materialize(
     }
 }
 
-fn looks_like_pcem(bytes: &[u8]) -> bool {
+pub(crate) fn looks_like_pcem(bytes: &[u8]) -> bool {
     matches!(bytes.get(..6), Some(b"PCEM3:" | b"PCEM2:" | b"PCEM1:"))
 }
 
@@ -1196,11 +1196,63 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-struct SwapGuard {
+pub(crate) struct SwapGuard {
     msg_slot: *mut usize,
     msg_orig: usize,
     prep_slot: *mut usize,
     prep_orig: usize,
+}
+
+impl SwapGuard {
+    /// Gives the row of `this` the `Arc<Message>` and `Arc<PreparedMessage>`
+    /// given, until the guard is dropped.
+    ///
+    /// # Safety
+    /// `this` and `prepared` are the row renderer's own arguments, both
+    /// holding live arcs, and the arcs given outlive the draw.
+    pub(crate) unsafe fn swap(this: Ptr, prepared: Ptr, message: usize, prepared_message: usize) -> Self {
+        let msg_slot = unsafe { this.cast::<u8>().add(OFF_ROW_ARC).cast::<usize>() };
+        let prep_slot = prepared.cast::<usize>();
+        let guard = Self {
+            msg_slot,
+            msg_orig: unsafe { msg_slot.read() },
+            prep_slot,
+            prep_orig: unsafe { prep_slot.read() },
+        };
+        unsafe {
+            msg_slot.write(message);
+            prep_slot.write(prepared_message);
+        }
+        guard
+    }
+}
+
+/// The message at `src_msg` with `text` in place of its own, its
+/// attachments and embeds kept, as a new `Arc<Message>` and its
+/// `Arc<PreparedMessage>`, both kept for the life of Phoenix.
+///
+/// # Safety
+/// As `materialize`, on Phoenix's UI thread inside the row renderer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn rebuild_with_text(
+    ops: MessageOps,
+    src_msg: *const u8,
+    row_ctx: Ptr,
+    app_cx: usize,
+    channel: u64,
+    message: u64,
+    author: u64,
+    text: &str,
+) -> Option<(usize, usize)> {
+    let payload = ReadyPayload {
+        generation: 0,
+        json_full: build_synthetic_message_json(channel, message, author, text, &[], &[]),
+        json_no_embeds: String::new(),
+        replace_attachments: false,
+        replace_embeds: false,
+        flags: 0,
+    };
+    unsafe { materialize(ops, src_msg, row_ctx, app_cx, &payload) }
 }
 
 impl Drop for SwapGuard {
@@ -1416,7 +1468,8 @@ unsafe extern "C" fn row_detour(
 ) -> Ptr {
     let hooks = HOOKS.get().expect("row hooks installed");
     let trans_force = crate::translation::should_force_row(this)
-        || crate::blocked_messages::should_force_row(this);
+        || crate::blocked_messages::should_force_row(this)
+        || crate::render::should_force_row(this);
     let (guard, proj_force) = if PROJECTION_ACTIVE.load(Ordering::Acquire) {
         if let Some(ops) = hooks.ops {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -1428,6 +1481,16 @@ unsafe extern "C" fn row_detour(
         }
     } else {
         (None, false)
+    };
+    // A row Secure Messaging does not project may be drawn as renderers
+    // have it.
+    let guard = match (guard, hooks.ops) {
+        (None, Some(ops)) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            crate::render::prepare_row(this, a, c, f, ops)
+        }))
+        .ok()
+        .flatten(),
+        (guard, _) => guard,
     };
     let force = trans_force || proj_force;
     let result = FORCE_ROW.with(|slot| {

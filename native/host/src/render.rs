@@ -1,0 +1,679 @@
+//! `protoncord.render`: plugins change how messages are drawn in chat.
+//!
+//! Each message a chat row or the timeline is about to show is described to
+//! every renderer once per revision, on worker threads of the host's, and
+//! their answers are kept by message ID and revision. Rows never wait for a
+//! plugin: a message is drawn as it is until its answer arrives, and then
+//! drawn again.
+//!
+//! Changed text is drawn by giving the row a `Message` and `PreparedMessage`
+//! rebuilt with that text, as projection.rs does for Secure Messaging, and
+//! hidden messages are left out where the timeline is built, beside the
+//! blocked-user filter (blocked_messages.rs).
+
+use crate::{blocked_messages, log, projection, window};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::c_void,
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+};
+
+/// Given `(channel, message, guild, json)`, a plugin's answer, if it has one.
+pub(crate) type Renderer = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync>;
+
+struct Registered {
+    owner: u64,
+    may_hide: bool,
+    render: Arc<Renderer>,
+}
+
+static RENDERERS: RwLock<Vec<Registered>> = RwLock::new(Vec::new());
+/// Some renderer is set: the row and timeline hooks look at messages.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Some renderer may hide messages: the timeline filter runs.
+static HIDING: AtomicBool = AtomicBool::new(false);
+/// Raised whenever what a renderer answers may have changed; an answer
+/// from an older epoch is shown until the new one arrives.
+static EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Some row is waiting to draw again.
+static REBUILDS: AtomicBool = AtomicBool::new(false);
+
+/// The longest message text described to renderers and the longest text
+/// one may have drawn instead.
+const MAX_TEXT: usize = 16 << 10;
+/// Lines of small text under a message, and the length of each.
+const MAX_ACCESSORIES: usize = 8;
+const MAX_ACCESSORY: usize = 300;
+/// Answers kept; the least recently drawn quarter goes when full.
+const MAX_ENTRIES: usize = 4096;
+const WORKERS: usize = 4;
+
+// Offsets in Phoenix's `Message` (see projection.rs) and `ArcInner<User>`
+// (`User::serialize` writes `username` from `User + 0x30`, an `Arc<str>`,
+// and `global_name` from `User + 0x48`, an `Option<Arc<str>>`).
+const OFF_ATTACHMENTS_LEN: usize = 0x90 + 0x10;
+const OFF_EMBEDS_LEN: usize = 0xa8 + 0x10;
+const OFF_AUTHOR: usize = 0x1c0;
+const OFF_CONTENT: usize = projection::OFF_CONTENT;
+const OFF_MESSAGE_ID: usize = 0x1d8;
+const OFF_CHANNEL_ID: usize = 0x1e0;
+const OFF_FLAGS: usize = projection::OFF_FLAGS;
+const OFF_KIND: usize = 0x29d;
+const OFF_ROW_MESSAGE: usize = 0x7c0;
+const OFF_USER_ID: usize = 0x50;
+const OFF_USER_NAME: usize = 0x40;
+const OFF_USER_GLOBAL_NAME: usize = 0x58;
+/// Discord's epoch, in milliseconds since 1970.
+const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+
+pub(crate) fn set_renderer(owner: u64, may_hide: bool, render: Option<Renderer>) {
+    let mut renderers = RENDERERS.write().unwrap_or_else(PoisonError::into_inner);
+    let had = renderers.iter().any(|entry| entry.owner == owner);
+    renderers.retain(|entry| entry.owner != owner);
+    let set = render.is_some();
+    if let Some(render) = render {
+        renderers.push(Registered { owner, may_hide, render: Arc::new(render) });
+    }
+    ACTIVE.store(!renderers.is_empty(), Ordering::Release);
+    HIDING.store(renderers.iter().any(|entry| entry.may_hide), Ordering::Release);
+    drop(renderers);
+    if had && !set {
+        forget_all();
+    } else {
+        EPOCH.fetch_add(1, Ordering::AcqRel);
+        window::refresh();
+    }
+    if set {
+        log("render", "INFO", &format!("a plugin draws messages{}", if may_hide { " and may hide them" } else { "" }));
+    }
+}
+
+pub(crate) fn revoke(owner: u64) {
+    let had = RENDERERS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|entry| entry.owner == owner);
+    if had {
+        set_renderer(owner, false, None);
+    }
+}
+
+/// `owner`'s answers changed: every message shown is asked about again,
+/// keeping what it shows until the new answer arrives.
+pub(crate) fn refresh(owner: u64) {
+    let set = RENDERERS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|entry| entry.owner == owner);
+    if set {
+        EPOCH.fetch_add(1, Ordering::AcqRel);
+        window::refresh();
+        blocked_messages::refilter();
+    }
+}
+
+/// Drops every answer, so messages are drawn as they are until asked
+/// about again: used when a renderer goes, whose answers must go with it.
+fn forget_all() {
+    EPOCH.fetch_add(1, Ordering::AcqRel);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Cache { entries, rebuild, .. } = &mut *cache;
+    for (id, entry) in entries.iter() {
+        if entry.drawn.is_some() || entry.answer.as_ref().is_some_and(|answer| answer.hide) {
+            rebuild.insert(*id);
+            REBUILDS.store(true, Ordering::Release);
+        }
+    }
+    entries.clear();
+    drop(cache);
+    window::refresh();
+    blocked_messages::refilter();
+}
+
+pub(crate) fn hiding() -> bool {
+    HIDING.load(Ordering::Acquire)
+}
+
+// ---------------------------------------------------------------------------
+// What a renderer is told and answers
+
+/// A message as read from Phoenix's memory, owned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    id: u64,
+    channel: u64,
+    guild: u64,
+    author: u64,
+    username: String,
+    global_name: Option<String>,
+    bot: bool,
+    content: String,
+    kind: u8,
+    flags: u32,
+    attachments: usize,
+    embeds: usize,
+}
+
+impl Snapshot {
+    /// The JSON a renderer is given, with `content` as the renderers
+    /// before it left the text.
+    fn describe(&self, content: &str) -> String {
+        serde_json::json!({
+            "id": self.id.to_string(),
+            "channel_id": self.channel.to_string(),
+            "guild_id": (self.guild != 0).then(|| self.guild.to_string()),
+            "author": {
+                "id": self.author.to_string(),
+                "username": self.username,
+                "global_name": self.global_name,
+                "bot": self.bot,
+            },
+            "content": content,
+            "type": self.kind,
+            "flags": self.flags,
+            "timestamp": (self.id >> 22) + DISCORD_EPOCH,
+            "attachments": self.attachments,
+            "embeds": self.embeds,
+        })
+        .to_string()
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Output {
+    content: Option<String>,
+    accessories: Vec<String>,
+    hide: bool,
+}
+
+/// A renderer's answer, if it is one the host draws.
+fn parse_output(raw: &str) -> Option<Output> {
+    serde_json::from_str::<Output>(raw).ok()
+}
+
+/// What every renderer together made of a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Answer {
+    /// The text to draw instead, with any accessories under it.
+    text: Option<String>,
+    hide: bool,
+}
+
+/// An accessory as one line of Discord's small text.
+fn accessory_line(text: &str) -> Option<String> {
+    let line: String = text
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut end = line.len().min(MAX_ACCESSORY);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("-# {}", &line[..end]))
+}
+
+/// Asks each renderer in turn, each given the text the one before it left.
+fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
+    let mut content = snapshot.content.clone();
+    let mut changed = false;
+    let mut hide = false;
+    let mut accessories = Vec::new();
+    for (may_hide, render) in renderers {
+        let json = snapshot.describe(&content);
+        let Some(raw) = render(snapshot.channel, snapshot.id, snapshot.guild, &json) else { continue };
+        let Some(output) = parse_output(&raw) else { continue };
+        if let Some(text) = output.content
+            && text != content
+            && text.len() <= MAX_TEXT
+        {
+            content = text;
+            changed = true;
+        }
+        hide |= *may_hide && output.hide;
+        for accessory in output.accessories {
+            if accessories.len() < MAX_ACCESSORIES
+                && let Some(line) = accessory_line(&accessory)
+            {
+                accessories.push(line);
+            }
+        }
+    }
+    let text = (changed || !accessories.is_empty()).then(|| {
+        let mut text = content;
+        for line in accessories {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&line);
+        }
+        text
+    });
+    Answer { text, hide }
+}
+
+// ---------------------------------------------------------------------------
+// Answers by message
+
+struct Entry {
+    revision: u64,
+    /// The epoch of the answer held, or of the question asked since.
+    asked: u64,
+    pending: bool,
+    answer: Option<Arc<Answer>>,
+    /// The rebuilt `Arc<Message>` and `Arc<PreparedMessage>` drawing
+    /// `answer`'s text, kept for the life of Phoenix (see projection.rs).
+    drawn: Option<(Arc<Answer>, usize, usize)>,
+    used: u64,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<u64, Entry>,
+    /// Messages whose rows must draw again, though Phoenix's message is
+    /// unchanged.
+    rebuild: HashSet<u64>,
+    clock: u64,
+}
+
+impl Cache {
+    fn make_room(&mut self) {
+        if self.entries.len() < MAX_ENTRIES {
+            return;
+        }
+        let mut finished: Vec<(u64, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.pending)
+            .map(|(id, entry)| (entry.used, *id))
+            .collect();
+        finished.sort_unstable();
+        for (_, id) in finished.into_iter().take(MAX_ENTRIES / 4) {
+            self.entries.remove(&id);
+        }
+    }
+}
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
+
+struct Job {
+    snapshot: Snapshot,
+    revision: u64,
+    epoch: u64,
+}
+
+static QUEUE: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+
+fn enqueue(job: Job) {
+    let sender = QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<Job>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..WORKERS {
+            let receiver = Arc::clone(&receiver);
+            let _ = std::thread::Builder::new()
+                .name(format!("protoncord-render-{index}"))
+                .spawn(move || work(&receiver));
+        }
+        Mutex::new(sender)
+    });
+    let _ = sender.lock().unwrap_or_else(PoisonError::into_inner).send(job);
+}
+
+fn work(receiver: &Mutex<mpsc::Receiver<Job>>) {
+    loop {
+        let job = match receiver.lock().unwrap_or_else(PoisonError::into_inner).recv() {
+            Ok(job) => job,
+            Err(_) => return,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(job)));
+    }
+}
+
+static CHANGED: AtomicUsize = AtomicUsize::new(0);
+static HIDDEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A line for the first few changes and every hundredth after, so a
+/// renderer that changes every message does not flood the log.
+fn note(counter: &AtomicUsize, what: &str) {
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 3 || count.is_multiple_of(100) {
+        log("render", "INFO", &format!("{what} ({count} so far)"));
+    }
+}
+
+fn answer(job: Job) {
+    let renderers: Vec<(bool, Arc<Renderer>)> = RENDERERS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|entry| (entry.may_hide, Arc::clone(&entry.render)))
+        .collect();
+    let answer = combine(&job.snapshot, &renderers);
+    let id = job.snapshot.id;
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(entry) = cache.entries.get_mut(&id) else { return };
+    if entry.revision != job.revision || entry.asked != job.epoch {
+        return; // a newer question is out
+    }
+    entry.pending = false;
+    let before = entry.answer.as_deref().cloned().unwrap_or_default();
+    let redraw = before.text != answer.text;
+    let refilter = before.hide != answer.hide;
+    entry.answer = Some(Arc::new(answer.clone()));
+    if redraw {
+        cache.rebuild.insert(id);
+        REBUILDS.store(true, Ordering::Release);
+    }
+    drop(cache);
+    if redraw {
+        if answer.text.is_some() {
+            note(&CHANGED, "a plugin changed how a message is drawn");
+        }
+        window::refresh();
+    }
+    if refilter {
+        if answer.hide {
+            note(&HIDDEN, "a plugin hid a message");
+        }
+        blocked_messages::refilter();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading Phoenix's messages
+
+fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// `(ptr, len)` of an `Arc<str>` stored at `at`, as a slice, if it looks sound.
+///
+/// # Safety
+/// `at` must be readable for 16 bytes and, when the pointer is not null,
+/// point at a live `Arc<str>`.
+unsafe fn arc_str<'a>(at: *const u8, limit: usize) -> Option<&'a [u8]> {
+    let [arc, len] = unsafe { at.cast::<[usize; 2]>().read() };
+    if arc < 0x10000 || len > limit {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts((arc + 16) as *const u8, len) })
+}
+
+/// The ID and revision of the message at `msg`: what makes an answer
+/// stale. Cheap enough for every draw.
+///
+/// # Safety
+/// `msg` must point at a live Phoenix `Message`.
+unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
+    let id = unsafe { msg.add(OFF_MESSAGE_ID).cast::<u64>().read() };
+    let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
+    let author = unsafe { msg.add(OFF_AUTHOR).cast::<usize>().read() };
+    if id == 0 || channel == 0 || author < 0x10000 {
+        return None;
+    }
+    let content = unsafe { arc_str(msg.add(OFF_CONTENT), MAX_TEXT) }.unwrap_or_default();
+    // Secure Messaging draws its envelopes; renderers are never given them.
+    if projection::looks_like_pcem(content) {
+        return None;
+    }
+    let mut revision = fnv(0xcbf2_9ce4_8422_2325, content);
+    for word in [
+        u64::from(unsafe { msg.add(OFF_FLAGS).cast::<u32>().read() }),
+        u64::from(unsafe { msg.add(OFF_KIND).read() }),
+        unsafe { msg.add(OFF_ATTACHMENTS_LEN).cast::<u64>().read() },
+        unsafe { msg.add(OFF_EMBEDS_LEN).cast::<u64>().read() },
+        author as u64,
+    ] {
+        revision = fnv(revision, &word.to_le_bytes());
+    }
+    Some((id, revision))
+}
+
+/// # Safety
+/// As [`identify`].
+unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
+    let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
+    let user = unsafe { msg.add(OFF_AUTHOR).cast::<*const u8>().read() };
+    let text = |bytes: Option<&[u8]>| bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let content = text(unsafe { arc_str(msg.add(OFF_CONTENT), MAX_TEXT) }).unwrap_or_default();
+    let username = text(unsafe { arc_str(user.add(OFF_USER_NAME), 256) }).unwrap_or_default();
+    let global_name = text(unsafe { arc_str(user.add(OFF_USER_GLOBAL_NAME), 256) });
+    let bot = blocked_messages::arc_user_bot_offset().is_some_and(|offset| unsafe { user.add(offset).read() } != 0);
+    let count = |offset: usize| {
+        let count = unsafe { msg.add(offset).cast::<usize>().read() };
+        (count < 1000).then_some(count)
+    };
+    Some(Snapshot {
+        id,
+        channel,
+        guild: 0,
+        author: unsafe { user.add(OFF_USER_ID).cast::<u64>().read() },
+        username,
+        global_name,
+        bot,
+        content,
+        kind: unsafe { msg.add(OFF_KIND).read() },
+        flags: unsafe { msg.add(OFF_FLAGS).cast::<u32>().read() },
+        attachments: count(OFF_ATTACHMENTS_LEN)?,
+        embeds: count(OFF_EMBEDS_LEN)?,
+    })
+}
+
+/// The answer for the message at `msg`, asking for one when there is none
+/// for its revision and epoch. Called on Phoenix's UI thread.
+///
+/// # Safety
+/// As [`identify`].
+unsafe fn observe(msg: *const u8) -> Option<(u64, Option<Arc<Answer>>)> {
+    let (id, revision) = unsafe { identify(msg)? };
+    let epoch = EPOCH.load(Ordering::Acquire);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.clock += 1;
+    let clock = cache.clock;
+    let (ask, answer) = match cache.entries.get_mut(&id) {
+        Some(entry) if entry.revision == revision => {
+            entry.used = clock;
+            let ask = entry.asked != epoch && !entry.pending;
+            if ask {
+                entry.asked = epoch;
+                entry.pending = true;
+            }
+            (ask, entry.answer.clone())
+        }
+        _ => {
+            cache.make_room();
+            let drawn_before = cache.entries.get(&id).is_some_and(|entry| entry.drawn.is_some());
+            cache.entries.insert(
+                id,
+                Entry { revision, asked: epoch, pending: true, answer: None, drawn: None, used: clock },
+            );
+            if drawn_before {
+                cache.rebuild.insert(id);
+                REBUILDS.store(true, Ordering::Release);
+            }
+            (true, None)
+        }
+    };
+    drop(cache);
+    if ask && let Some(snapshot) = unsafe { snapshot(msg, id) } {
+        enqueue(Job { snapshot, revision, epoch });
+    }
+    Some((id, answer))
+}
+
+/// Whether a renderer hid the message at `msg`. Called while the timeline
+/// is built, for every message in it.
+///
+/// # Safety
+/// `msg` must point at a live Phoenix `Message`.
+pub(crate) unsafe fn hidden(msg: *const u8) -> bool {
+    if !HIDING.load(Ordering::Acquire) || (msg as usize) < 0x10000 {
+        return false;
+    }
+    std::panic::catch_unwind(|| unsafe { observe(msg) })
+        .ok()
+        .flatten()
+        .and_then(|(_, answer)| answer)
+        .is_some_and(|answer| answer.hide)
+}
+
+/// Whether the row of `this` must draw again though its message is
+/// unchanged.
+pub(crate) fn should_force_row(this: *const c_void) -> bool {
+    if !REBUILDS.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(id) = row_message(this).map(|msg| unsafe { msg.add(OFF_MESSAGE_ID).cast::<u64>().read() }) else {
+        return false;
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let removed = cache.rebuild.remove(&id);
+    if cache.rebuild.is_empty() {
+        REBUILDS.store(false, Ordering::Release);
+    }
+    removed
+}
+
+fn row_message(this: *const c_void) -> Option<*const u8> {
+    if (this as usize) < 0x10000 {
+        return None;
+    }
+    let arc = unsafe { this.cast::<u8>().add(OFF_ROW_MESSAGE).cast::<usize>().read() };
+    (arc >= 0x10000).then_some((arc + 16) as *const u8)
+}
+
+/// Gives the row of `this` the message as renderers would have it drawn,
+/// for the length of this draw. Returns the guard that puts Phoenix's own
+/// back, if it swapped anything.
+///
+/// # Safety
+/// The arguments are the row renderer's own, on Phoenix's UI thread.
+pub(crate) unsafe fn prepare_row(
+    this: *mut c_void,
+    prepared: *mut c_void,
+    row_ctx: *mut c_void,
+    app_cx: usize,
+    ops: projection::MessageOps,
+) -> Option<projection::SwapGuard> {
+    if !ACTIVE.load(Ordering::Acquire) || (prepared as usize) < 0x10000 {
+        return None;
+    }
+    let msg = row_message(this)?;
+    let (id, answer) = unsafe { observe(msg)? };
+    let answer = answer?;
+    let text = answer.text.as_deref()?;
+    let drawn = {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.drawn.as_ref())
+            .filter(|(shown, _, _)| Arc::ptr_eq(shown, &answer))
+            .map(|&(_, message, prepared)| (message, prepared))
+    };
+    let (message, prepared_message) = match drawn {
+        Some(drawn) => drawn,
+        None => {
+            let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
+            let author = unsafe {
+                msg.add(OFF_AUTHOR).cast::<*const u8>().read().add(OFF_USER_ID).cast::<u64>().read()
+            };
+            let built = unsafe { projection::rebuild_with_text(ops, msg, row_ctx, app_cx, channel, id, author, text)? };
+            let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = cache.entries.get_mut(&id) {
+                entry.drawn = Some((Arc::clone(&answer), built.0, built.1));
+            }
+            built
+        }
+    };
+    Some(unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(content: &str) -> Snapshot {
+        Snapshot {
+            id: 1_300_000_000_000_000_000,
+            channel: 2,
+            guild: 0,
+            author: 3,
+            username: "someone".into(),
+            global_name: Some("Someone".into()),
+            bot: false,
+            content: content.into(),
+            kind: 0,
+            flags: 0,
+            attachments: 0,
+            embeds: 1,
+        }
+    }
+
+    fn renderer(answer: impl Fn(&serde_json::Value) -> Option<String> + Send + Sync + 'static) -> Arc<Renderer> {
+        Arc::new(Box::new(move |_, _, _, json: &str| answer(&serde_json::from_str(json).unwrap())))
+    }
+
+    #[test]
+    fn a_renderer_is_told_the_message() {
+        let json: serde_json::Value = serde_json::from_str(&snapshot("hi").describe("hi")).unwrap();
+        assert_eq!(json["id"], "1300000000000000000");
+        assert_eq!(json["author"]["global_name"], "Someone");
+        assert_eq!(json["guild_id"], serde_json::Value::Null);
+        assert_eq!(json["embeds"], 1);
+        assert_eq!(json["timestamp"], (1_300_000_000_000_000_000u64 >> 22) + DISCORD_EPOCH);
+    }
+
+    #[test]
+    fn renderers_run_in_turn_and_accessories_go_under_the_text() {
+        let upper = renderer(|json| {
+            Some(serde_json::json!({ "content": json["content"].as_str()?.to_uppercase() }).to_string())
+        });
+        let note = renderer(|json| {
+            Some(serde_json::json!({ "accessories": [format!("was {}", json["content"].as_str()?)] }).to_string())
+        });
+        let answer = combine(&snapshot("hi"), &[(false, upper), (false, note)]);
+        assert_eq!(answer.text.as_deref(), Some("HI\n-# was HI"));
+        assert!(!answer.hide);
+    }
+
+    #[test]
+    fn only_a_renderer_allowed_to_hide_hides() {
+        let hide = || renderer(|_| Some(r#"{"hide":true}"#.into()));
+        assert!(!combine(&snapshot("x"), &[(false, hide())]).hide);
+        let answer = combine(&snapshot("x"), &[(true, hide())]);
+        assert!(answer.hide && answer.text.is_none());
+    }
+
+    #[test]
+    fn a_pass_or_a_malformed_answer_changes_nothing() {
+        let none = renderer(|_| None);
+        let junk = renderer(|_| Some("not json".into()));
+        let same = renderer(|json| Some(serde_json::json!({ "content": json["content"] }).to_string()));
+        assert_eq!(combine(&snapshot("x"), &[(true, none), (true, junk), (true, same)]), Answer::default());
+    }
+
+    #[test]
+    fn accessories_are_single_short_lines() {
+        assert_eq!(accessory_line(" a\nb ").as_deref(), Some("-# a b"));
+        assert_eq!(accessory_line("\n"), None);
+        assert_eq!(accessory_line(&"é".repeat(400)).unwrap().len(), 3 + MAX_ACCESSORY);
+    }
+
+    #[test]
+    fn the_revision_follows_the_text() {
+        assert_ne!(fnv(1, b"a"), fnv(1, b"b"));
+        assert_eq!(fnv(1, b"a"), fnv(1, b"a"));
+    }
+}

@@ -971,6 +971,14 @@ unsafe extern "C" fn send_set_hook(_: *mut c_void, hook: Option<SendHookFn>, use
     register(host::SEND_SET_HOOK, hook.map(|call| call as usize), user)
 }
 
+unsafe extern "C" fn render_set_renderer(_: *mut c_void, renderer: Option<RenderFn>, user: *mut c_void) -> Status {
+    register(host::RENDER_SET_RENDERER, renderer.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn render_refresh(_: *mut c_void) -> Status {
+    status(host::RENDER_REFRESH, |_| {})
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1412,6 +1420,7 @@ struct Tables {
     requests: RequestsApiV1,
     send: SendApiV1,
     client: ClientApiV1,
+    render: RenderApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1437,6 +1446,7 @@ impl Tables {
             protocol::REQUESTS => (&raw const self.requests).cast(),
             protocol::SEND => (&raw const self.send).cast(),
             protocol::CLIENT => (&raw const self.client).cast(),
+            protocol::RENDER => (&raw const self.render).cast(),
             _ => null(),
         }
     }
@@ -1606,6 +1616,13 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set: client_set,
         clear: client_clear,
+    },
+    render: RenderApiV1 {
+        struct_size: size_of::<RenderApiV1>() as u32,
+        version: RENDER_INTERFACE_VERSION,
+        context: null_mut(),
+        set_renderer: render_set_renderer,
+        refresh: render_refresh,
     },
 };
 
@@ -1869,7 +1886,7 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
             let mut written = Written::default();
             let sink = written.text_sink();
             // SAFETY: as for a task; the text and sink live for the call.
-            // `EditFn` and `ProjectFn` are one signature.
+            // `EditFn`, `ProjectFn` and `RenderFn` are one signature.
             let done = unsafe {
                 transmute::<usize, EditFn>(rewrite as usize)(
                     user as *mut c_void,

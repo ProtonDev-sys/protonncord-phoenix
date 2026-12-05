@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client` and `render`.
 
 ## Host APIs
 
@@ -318,6 +318,31 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `always-trust` | none | `discord: interface` | Links to websites and applications open without the "Leaving Discord" dialog. The list of trusted sites is not changed. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
+
+### `protoncord.render` v1 (`render`, since 1.9)
+
+Changes how messages are drawn in chat: their text, a small line under them, or whether they are shown at all. Nothing is sent or saved; only this window draws them differently.
+
+`set_renderer(renderer, user)` sets, or with `NULL` removes, the plugin's renderer. It is called with each message chat is about to draw: the channel, the message's ID, the server (0 when unknown) and a JSON object describing it:
+
+```json
+{"id": "...", "channel_id": "...", "guild_id": null,
+ "author": {"id": "...", "username": "...", "global_name": null, "bot": false},
+ "content": "...", "type": 0, "flags": 0, "timestamp": 1700000000000,
+ "attachments": 0, "embeds": 0}
+```
+
+`timestamp` is when it was sent, in milliseconds since 1970; `attachments` and `embeds` are how many it has. It returns `PC_RENDER_PASS`, or `PC_RENDER_CHANGE` having written a JSON object, at most `PC_MAX_RENDER_OUTPUT` (64 KiB), with any of:
+
+- `content`: markdown to draw in place of the message's text (at most 16 KiB);
+- `accessories`: lines of small text drawn under the message (at most 8, each at most 300 characters);
+- `hide`: `true` to take the message out of chat. Needs `messages: hide` as well; without it the rest of the answer still counts.
+
+Keys the host does not know are ignored. Renderers from several plugins run in the order they were set, each given the text the one before it drew, and their small lines are drawn in that order.
+
+Chat never waits for a renderer. It is asked on the host's own threads once for each revision of a message (its text, flags, attachments and embeds), and the message is drawn as it is until the answer arrives, then drawn again. Answers are kept, so a renderer is not asked again when the user scrolls back. `refresh()` asks again about every message on screen: call it when the plugin's options change. A plugin that keeps a renderer waiting more than three seconds is ended. Conversations Secure Messaging protects are drawn by it and not given to renderers. The renderer ends when the plugin unloads, and chat is drawn as it was. Needs `messages: read` and `messages: display`; `refresh` needs `messages: display`.
+
+In Rust: `host.render()?.set(|shown| ...)` with `Shown { channel, message, guild, json }`, returning `Option<String>`, and `host.render()?.refresh()`. The `render` module of `protonncord-plugin-kit` reads the JSON into a `Message` and writes answers with `Change`; `change_content(json, |message| ...)` covers a renderer that only changes the text.
 
 ## Options in Rust
 

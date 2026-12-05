@@ -519,6 +519,38 @@ typedef struct pc_client_api_v1 {
     pc_status (PC_CALL *clear)(void *context, pc_str tweak);
 } pc_client_api_v1;
 
+/* Lookup "protoncord.render" (since 1.9) with the "render" capability:
+ * how messages are drawn in Phoenix's chat. The renderer is called on a
+ * host worker thread with each message about to be drawn: its channel, ID
+ * and server (0 outside one), and a JSON object describing it (id,
+ * channel_id, guild_id, author, content, type, flags, timestamp,
+ * attachments, embeds). It returns PC_RENDER_PASS, or PC_RENDER_CHANGE
+ * having written a JSON object (at most PC_MAX_RENDER_OUTPUT bytes):
+ * "content" to draw instead, "accessories" (lines of small text under it)
+ * and "hide" (take it out of chat; needs messages: hide). The answer is
+ * kept until the message changes or refresh is called. set_renderer needs
+ * the messages: read and display permissions. */
+#define PC_RENDER_PASS 0u
+#define PC_RENDER_CHANGE 1u
+#define PC_MAX_RENDER_OUTPUT (64u << 10)
+typedef uint8_t (PC_CALL *pc_render_fn)(
+    void *user,
+    uint64_t channel,
+    uint64_t message,
+    uint64_t guild,
+    pc_str json,
+    const pc_text_sink_v1 *sink
+);
+typedef struct pc_render_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Sets, or with NULL removes, this plugin's renderer. */
+    pc_status (PC_CALL *set_renderer)(void *context, pc_render_fn renderer, void *user);
+    /* The renderer's answers changed: every message shown is asked again. */
+    pc_status (PC_CALL *refresh)(void *context);
+} pc_render_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -776,6 +808,7 @@ static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 l
 static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
 static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
 static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
+static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -811,6 +844,7 @@ _Static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 
 _Static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
 _Static_assert(sizeof(pc_send_api_v1) == 24, "unexpected pc_send_api_v1 layout");
 _Static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
+_Static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

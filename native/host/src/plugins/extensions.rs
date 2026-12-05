@@ -18,6 +18,7 @@ pub(super) fn revoke(owner: u64) {
     blocked_messages::revoke(owner);
     requests::revoke(owner);
     crate::send::set_send_hook(owner, None);
+    crate::render::revoke(owner);
     crate::metrics::revoke(owner);
     crate::net::revoke(owner);
     crate::devices::revoke(owner);
@@ -131,6 +132,73 @@ pub(super) unsafe extern "C" fn set_send_hook(
         }
         OK
     })
+}
+
+pub(super) unsafe extern "C" fn set_renderer(
+    context: *mut c_void,
+    renderer: Option<protoncord_phoenix_api::RenderFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "render", &["messages:read", "messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(renderer) = renderer else {
+            crate::render::set_renderer(owner, false, None);
+            return OK;
+        };
+        let may_hide = context.granted().scopes.holds("messages:hide");
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let call: crate::render::Renderer = Box::new(move |channel, message, guild, json| {
+            // A draining or faulted plugin changes nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_render };
+            // SAFETY: the plugin registered `renderer` with `user`; the text
+            // and sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(renderer(user as *mut c_void, channel, message, guild, PcStr::from_borrowed(json), &sink))
+            });
+            (answer == i32::from(protoncord_phoenix_api::RENDER_CHANGE)).then_some(output)
+        });
+        crate::render::set_renderer(owner, may_hide, Some(call));
+        if !context.generation.is_active() {
+            crate::render::set_renderer(owner, false, None);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn refresh_render(context: *mut c_void) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "render", &["messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::render::refresh(context.generation.id());
+        OK
+    })
+}
+
+/// Collects a renderer's answer into the `String` at `context`. An answer
+/// longer than a renderer may write is refused whole.
+unsafe extern "C" fn write_render(context: *mut c_void, part: PcStr) {
+    // SAFETY: the sink's context is the `String` the host lent with it;
+    // the part is lent for the call.
+    let (output, part) = unsafe { (&mut *context.cast::<String>(), part.as_str()) };
+    if let Ok(part) = part {
+        if output.len() + part.len() <= protoncord_phoenix_api::MAX_RENDER_OUTPUT {
+            output.push_str(part);
+        } else {
+            // Not JSON once cut, so it is never drawn.
+            output.clear();
+            output.push('!');
+        }
+    }
 }
 
 /// Collects what a plugin writes to a text sink into the `String` at

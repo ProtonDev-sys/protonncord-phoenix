@@ -25,6 +25,7 @@ use protoncord_phoenix_api::{
     DEVICES_INTERFACE_VERSION, NET_INTERFACE_NAME, NET_INTERFACE_VERSION,
     REQUESTS_INTERFACE_NAME, REQUESTS_INTERFACE_VERSION, SEND_INTERFACE_NAME, SEND_INTERFACE_VERSION,
     CLIENT_INTERFACE_NAME, CLIENT_INTERFACE_VERSION,
+    RENDER_INTERFACE_NAME, RENDER_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -47,6 +48,7 @@ pub(crate) enum LiveInterface {
     Requests,
     Send,
     Client,
+    Render,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,9 +176,9 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: None,
     },
     InterfaceSpec {
-        name: "protoncord.render",
+        name: RENDER_INTERFACE_NAME,
         capability: "render",
-        live: None,
+        live: Some((LiveInterface::Render, RENDER_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: "protoncord.ui",
@@ -314,6 +316,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Quests => startup::site_status(SiteKind::QuestBar),
         LiveInterface::Spotify => startup::site_status(SiteKind::Spotify),
         LiveInterface::BlockedMessages => startup::site_status(SiteKind::BlockedMessages),
+        LiveInterface::Render => startup::site_status(SiteKind::Render),
     }
 }
 

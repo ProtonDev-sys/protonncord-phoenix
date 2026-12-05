@@ -53,6 +53,7 @@ use protoncord_phoenix_api::{
     DESKTOP_INTERFACE_VERSION, DEVICES_INTERFACE_VERSION, DesktopApiV1, DevicesApiV1,
     NET_INTERFACE_VERSION, NetApiV1, REQUESTS_INTERFACE_VERSION, RequestsApiV1, SEND_INTERFACE_VERSION, SendApiV1,
     CLIENT_INTERFACE_VERSION, ClientApiV1,
+    RENDER_INTERFACE_VERSION, RenderApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -322,6 +323,7 @@ struct PluginContext {
     requests: RequestsApiV1,
     send: SendApiV1,
     client: ClientApiV1,
+    render: RenderApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -532,6 +534,13 @@ impl PluginContext {
                 set: extensions::client_set,
                 clear: extensions::client_clear,
             },
+            render: RenderApiV1 {
+                struct_size: size_of::<RenderApiV1>() as u32,
+                version: RENDER_INTERFACE_VERSION,
+                context: null_mut(),
+                set_renderer: extensions::set_renderer,
+                refresh: extensions::refresh_render,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -563,6 +572,7 @@ impl PluginContext {
             (&raw mut (*raw).requests.context).write(pointer);
             (&raw mut (*raw).send.context).write(pointer);
             (&raw mut (*raw).client.context).write(pointer);
+            (&raw mut (*raw).render.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -2962,6 +2972,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Requests => (&raw const context.requests).cast(),
                     LiveInterface::Send => (&raw const context.send).cast(),
                     LiveInterface::Client => (&raw const context.client).cast(),
+                    LiveInterface::Render => (&raw const context.render).cast(),
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };
