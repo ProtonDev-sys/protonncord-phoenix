@@ -30,6 +30,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::TITLE_TWEAK,
     &crate::client::ALWAYS_TRUST_TWEAK,
     &crate::client::NO_SYSTEM_BADGE_TWEAK,
+    &crate::events::TWEAK,
 ];
 
 /// What became of each tweak at startup.

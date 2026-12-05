@@ -162,7 +162,7 @@ pub(crate) fn notify(title: &str, body: &str, sound: &str, volume: u32) -> Resul
 /// The sound called `name` among the ones Windows comes with. A plugin
 /// names the sound and nothing else: a path of its choosing would have the
 /// host open any file on the PC, or one on a server of the plugin's.
-fn sound_file(name: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn sound_file(name: &str) -> Option<std::path::PathBuf> {
     let plain = !name.is_empty()
         && name.len() <= 64
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))

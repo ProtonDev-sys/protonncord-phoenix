@@ -25,6 +25,7 @@ pub(super) fn revoke(owner: u64) {
     crate::devices::revoke(owner);
     crate::client::revoke(owner);
     crate::menus::revoke(owner);
+    crate::events::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -429,6 +430,66 @@ pub(super) unsafe extern "C" fn notify_quests(context: *mut c_void, title: PcStr
         let (_context, _guard) = match permitted(context, "quests", &["discord:notifications"]) { Ok(values) => values, Err(status) => return status };
         let (Ok(title), Ok(body), Ok(sound)) = (pc_str(title, "title"), pc_str(body, "notification"), pc_str(sound, "sound")) else { return INVALID_ARGUMENT; };
         quests::notify(title, body, sound, volume).map_or(ERROR, |()| OK)
+    })
+}
+
+pub(super) unsafe extern "C" fn subscribe_events(
+    context: *mut c_void,
+    kinds: u64,
+    handler: Option<protoncord_phoenix_api::EventFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "events") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(handler) = handler.filter(|_| kinds != 0) else {
+            crate::events::revoke(owner);
+            return OK;
+        };
+        if kinds & !protoncord_phoenix_api::EVENTS_ALL != 0 {
+            return INVALID_ARGUMENT;
+        }
+        // Each kind needs the general permission that covers what it tells.
+        let scopes = &context.granted().scopes;
+        if !crate::events::kinds(kinds).all(|kind| scopes.holds(crate::events::permission(kind))) {
+            return DENIED;
+        }
+        if !crate::events::installed() {
+            return UNSUPPORTED;
+        }
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let deliver: crate::events::Deliver = Box::new(move |event| {
+            // A draining or faulted plugin takes no more events.
+            let _guard = generation.try_enter()?;
+            // SAFETY: the plugin registered `handler` with `user`; the event
+            // and its strings outlive the call.
+            catch_plugin_status(|| unsafe { handler(user as *mut c_void, event) });
+            Some(())
+        });
+        crate::events::subscribe(owner, kinds, deliver);
+        if !context.generation.is_active() {
+            crate::events::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn notify(context: *mut c_void, title: PcStr, body: PcStr, sound: PcStr, volume: u32) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "events", &["discord:notifications"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let (Ok(title), Ok(body), Ok(sound)) = (pc_str(title, "title"), pc_str(body, "notification"), pc_str(sound, "sound")) else {
+            return INVALID_ARGUMENT;
+        };
+        let plugin = context.granted().name.clone();
+        crate::events::notify(context.generation.id(), &plugin, title, body, sound, volume).map_or_else(|status| status, |()| OK)
     })
 }
 

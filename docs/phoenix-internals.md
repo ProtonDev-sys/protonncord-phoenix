@@ -183,6 +183,15 @@ A composer menu is a dialog: drawn over the whole window, the mouse kept from wh
 - Other menus, for later: the user menu builder loads `"guild channel user menu"` and `"devmode-copy-id-{}"`; a guild channel's has Copy Channel ID and Mark As Read; an image's loads `"image-context"`; a DM's, the media viewer's and the expression picker's are separate builders.
 - The test `the_message_menu_plans_on_every_windows_build` reads the layout and icons from every Windows x64 build kept on disk. Checked live with `cargo xtask plugin-check copy-message-timestamp`, `view-raw` and `base-decoder` on 2208: a right-click posted to a sent line in the test DM opens its menu, the plugin's item is clicked from OCR, and the clipboard and the plugin's window are read back.
 
+## Gateway events (implemented: native/host/src/events.rs)
+
+- Phoenix applies gateway dispatches through a registry in read-only data: 24-byte entries `(name pointer, name length, handler)`, one per event name, kept twice. Some names also appear once in other tables (an actions table has its own `MESSAGE_DELETE`), so the locator takes, per name, the handler with the most entries.
+- A handler is `fn(out, store, &Dispatch, effects)`. `Dispatch` is `{name, name length, data, data length}`, and `data` is the event's `d` as raw JSON text. `store` is the client state `MessageStore::get_message(store, channel, id)` takes, so the hook reads what a message said before the handler applies an edit or a delete.
+- `MESSAGE_DELETE` and `MESSAGE_DELETE_BULK` share a handler, and so do `CALL_CREATE` and `CALL_UPDATE`. Handlers run on several pump threads, one dispatch at a time.
+- A message the account deletes leaves the store when Discord answers the request, before the gateway's `MESSAGE_DELETE` for it, so the store no longer has its text then. The host also remembers the newest messages it saw arrive for that case.
+- `READY` is not applied through the registry: the batch applier (the function loading `"dispatch didn't apply"`) handles it itself, so there is no `READY` event yet.
+- A `Message` in the store has the author `Arc<User>` at `+0x1c0` (user ID at `+0x50` in the Arc), the content `Arc<str>` at `+0x1c8` (pointer, length; text at `+0x10`), the ID at `+0x1d8` and the channel at `+0x1e0`.
+
 ## Still to find
 
 - Where the message-create body ends up in the request description the executor sends (offset and type, e.g. `Bytes` or a multipart form). The transport gate works without it by finding the body by content near the builder's output, so this would only remove that search.

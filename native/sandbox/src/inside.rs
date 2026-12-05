@@ -1026,6 +1026,20 @@ unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     })
 }
 
+unsafe extern "C" fn events_subscribe(_: *mut c_void, kinds: u64, handler: Option<EventFn>, user: *mut c_void) -> Status {
+    status(host::EVENTS_SUBSCRIBE, |request| {
+        request.u64(kinds).u64(handler.map_or(0, |call| call as usize as u64)).u64(user as u64);
+    })
+}
+
+unsafe extern "C" fn events_notify(_: *mut c_void, title: PcStr, body: PcStr, sound: PcStr, volume: u32) -> Status {
+    // SAFETY: the plugin lends the texts for this call.
+    let (title, body, sound) = (check!(unsafe { text(title) }), check!(unsafe { text(body) }), check!(unsafe { text(sound) }));
+    status(host::EVENTS_NOTIFY, |request| {
+        request.str(title).str(body).str(sound).u32(volume);
+    })
+}
+
 unsafe extern "C" fn blocked_messages_configure(_: *mut c_void, flags: u32, users: *const PcId, count: usize) -> Status {
     if (users.is_null() && count != 0) || count > u16::MAX as usize {
         return INVALID_ARGUMENT;
@@ -1502,6 +1516,7 @@ struct Tables {
     render: RenderApiV1,
     theme: ThemeApiV1,
     menus: MenusApiV1,
+    events: EventsApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1530,6 +1545,7 @@ impl Tables {
             protocol::RENDER => (&raw const self.render).cast(),
             protocol::THEME => (&raw const self.theme).cast(),
             protocol::MENUS => (&raw const self.menus).cast(),
+            protocol::EVENTS => (&raw const self.events).cast(),
             _ => null(),
         }
     }
@@ -1723,6 +1739,13 @@ static TABLES: Tables = Tables {
         select: theme_select,
         color: theme_color,
         set_layer: theme_set_layer,
+    },
+    events: EventsApiV1 {
+        struct_size: size_of::<EventsApiV1>() as u32,
+        version: EVENTS_INTERFACE_VERSION,
+        context: null_mut(),
+        subscribe: events_subscribe,
+        notify: events_notify,
     },
 };
 
@@ -1957,6 +1980,29 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
                     PcStr::from_borrowed(target),
                 )
             };
+        }
+        plugin::EVENT => {
+            let (handler, user) = (call.u64()?, call.u64()?);
+            let (kind, account, channel, guild) = (call.u32()?, call.u64()?, call.u64()?, call.u64()?);
+            let (author, message, flags) = (call.u64()?, call.u64()?, call.u32()?);
+            let (text, previous, json) = (call.str()?, call.str()?, call.str()?);
+            let event = EventV1 {
+                struct_size: size_of::<EventV1>() as u32,
+                kind,
+                account,
+                channel,
+                guild,
+                user: author,
+                message,
+                flags,
+                reserved: 0,
+                text: PcStr::from_borrowed(text),
+                previous: PcStr::from_borrowed(previous),
+                json: PcStr::from_borrowed(json),
+            };
+            // SAFETY: as for a task; the event and its texts live for the call.
+            let status = unsafe { transmute::<usize, EventFn>(handler as usize)(user as *mut c_void, &event) };
+            reply.i32(status);
         }
         plugin::ENCRYPT => {
             let (encrypt, user) = (call.u64()?, call.u64()?);

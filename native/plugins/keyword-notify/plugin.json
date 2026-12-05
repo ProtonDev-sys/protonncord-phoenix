@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.keyword-notify",
+  "name": "KeywordNotify",
+  "version": "0.1.0",
+  "library": "protonncord_keyword_notify_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "storage", "desktop", "tasks"],
+  "permissions": { "messages": ["read"], "discord": ["notifications"], "desktop": ["edit"] },
+  "description": "Notifies you of messages that match your keywords.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "KeywordNotify",
+    "description": "Notifies you of messages that match your keywords.",
+    "items": [
+      {"kind": "section", "title": "Keywords"},
+      {"kind": "switch", "id": "notify", "title": "Notifications", "subtitle": "One for each message that matches", "checked": true},
+      {"kind": "switch", "id": "sound", "title": "Sound", "subtitle": "With each notification", "checked": true},
+      {"kind": "button", "id": "edit", "title": "keywords.json", "label": "Edit keywords"}
+    ]
+  }
+}

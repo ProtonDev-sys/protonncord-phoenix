@@ -207,6 +207,20 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(decode_a_message),
 }, Check {
+    folder: "message-logger",
+    lines: &["[protonncord.message-logger] active", "logged an edited message", "logged a deleted message"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(edit_and_delete_a_line),
+}, Check {
+    // Only the account's own messages can be sent in a check: they are
+    // matched, and never notified.
+    folder: "keyword-notify",
+    lines: &["[protonncord.keyword-notify] active", "a keyword matched one of your own messages"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_keyword),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -759,6 +773,26 @@ fn send_with_a_rule(phoenix: &Phoenix, captures: &Path) -> Result {
     if shown.contains("be right back check") { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", not replaced")) }
 }
 
+/// Gives KeywordNotify a keyword and sends a line that has it.
+fn send_a_keyword(phoenix: &Phoenix, captures: &Path) -> Result {
+    let home = captures.parent().ok_or("the captures have no home")?;
+    let keywords = home.join("data").join("protonncord.keyword-notify").join("keywords.json");
+    let text = r#"{"keywords":[{"regex":"keyword ?check","ignore_case":true}]}"#;
+    std::fs::write(&keywords, text).map_err(|error| format!("{}: {error}", keywords.display()))?;
+    // The plugin looks at the file every two seconds.
+    thread::sleep(Duration::from_secs(5));
+    let (line, lines) = send_a_line(phoenix, captures, "keyword", "Keyword check")?;
+    stamped_line(&lines, &line)?;
+    phoenix.wait_for_log("a keyword matched one of your own messages", 1, Duration::from_secs(30))?;
+    // The page counts the keyword; the account's own message is not kept.
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "KeywordNotify", |text| text == "Inbox", "keyword-page")?;
+    if !lines.iter().any(|shown| shown.text.contains("1 active")) || !lines.iter().any(|shown| shown.text.contains("No matches yet")) {
+        return Err("the page does not show one keyword and an empty inbox; see keyword-page.bmp".into());
+    }
+    Ok(())
+}
+
 /// Sends a time in backticks and checks it went as a timestamp, which
 /// Discord shows in the viewer's own clock rather than as written.
 fn send_a_time(phoenix: &Phoenix, captures: &Path) -> Result {
@@ -772,6 +806,87 @@ fn send_a_time(phoenix: &Phoenix, captures: &Path) -> Result {
     } else {
         Err(format!("the sent line reads \"{shown}\", without the time"))
     }
+}
+
+/// Opens the editor of the account's last message in the @Protonn DM with
+/// the Up arrow, and checks that it holds `stamp`: other checks may send in
+/// the same DM, and their messages are never changed.
+fn open_the_last_message(phoenix: &Phoenix, captures: &Path, name: &str, stamp: &str) -> Result<HWND> {
+    let window = open_the_test_dm(phoenix, captures, name)?;
+    // With the conversation already open, its row keeps the focus: the Up
+    // arrow would move along the DM list.
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let opened = screen::capture(window)?;
+    let field = screen::read_text(&opened)?
+        .into_iter()
+        .find(|line| line.text.to_lowercase().split_whitespace().collect::<String>().contains(&placeholder))
+        .ok_or("the message box is not shown")?;
+    let (x, y) = field.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_up(window);
+    thread::sleep(Duration::from_secs(2));
+    let editing = screen::capture(window)?;
+    editing.save(&captures.join(format!("{name}-editing.bmp")));
+    // "escape to cancel • enter to save", under the editor.
+    let lines = screen::read_text(&editing)?;
+    let Some(hint) = lines.iter().find(|line| line.text.contains("to cancel") || line.text.contains("to save")) else {
+        return Err(format!("the last message's editor did not open; see {name}-editing.bmp"));
+    };
+    let editor = lines.iter().filter(|line| line.y < hint.y).max_by_key(|line| line.y);
+    if !editor.is_some_and(|line| line.text.contains(stamp)) {
+        screen::press_escape(window);
+        return Err(format!("the last message is not this check's: another was sent since; see {name}-editing.bmp"));
+    }
+    Ok(window)
+}
+
+/// Sends a line in the @Protonn DM, edits it, then deletes it, and checks
+/// that MessageLogger kept what it said each time.
+fn edit_and_delete_a_line(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "logger", "logger check")?;
+    stamped_line(&lines, &line)?;
+    let length = line.chars().count();
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+
+    let window = open_the_last_message(phoenix, captures, "logger-edit", stamp)?;
+    screen::type_text(window, " edited");
+    thread::sleep(Duration::from_millis(800));
+    screen::press_enter(window);
+    let edited = format!("logged an edited message ({length} characters before)");
+    phoenix.wait_for_log(&edited, 1, Duration::from_secs(30))?;
+    screen::capture(window)?.save(&captures.join("logger-edited.bmp"));
+
+    // An editor emptied and saved asks whether to delete the message.
+    let window = open_the_last_message(phoenix, captures, "logger-delete", stamp)?;
+    screen::press_backspace(window, length + 20);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(2));
+    let asking = screen::capture(window)?;
+    asking.save(&captures.join("logger-asking.bmp"));
+    // Its Delete button, under the message it shows.
+    let lines = screen::read_text(&asking)?;
+    let button = lines.iter().filter(|shown| shown.text.trim() == "Delete").max_by_key(|shown| shown.y);
+    let (x, y) = button.ok_or("Phoenix did not ask whether to delete the message; see logger-asking.bmp")?.center();
+    screen::click(window, x, y);
+    let deleted = format!("logged a deleted message ({} characters)", length + " edited".len());
+    let waited = phoenix.wait_for_log(&deleted, 1, Duration::from_secs(30));
+    screen::capture(window)?.save(&captures.join("logger-deleted.bmp"));
+    waited?;
+
+    // Both are listed on the plugin's page, newest first.
+    let shown = |text: &str| text.starts_with("Deleted");
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "MessageLogger", shown, "logger-page")?;
+    let row = |what: &str| lines.iter().position(|shown| shown.text.starts_with(what));
+    match (row("Deleted"), row("Edited")) {
+        (Some(deleted), Some(edited)) if deleted < edited => {}
+        _ => return Err("the page does not list the deleted message above the edited one; see logger-page.bmp".into()),
+    }
+    if lines.iter().filter(|shown| shown.text.contains(stamp)).count() < 2 {
+        return Err("the page does not show what the line said twice; see logger-page.bmp".into());
+    }
+    Ok(())
 }
 
 /// The share of the area around a composer button drawn in its active

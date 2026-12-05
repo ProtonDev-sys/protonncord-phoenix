@@ -18,13 +18,33 @@ use windows::Win32::Foundation::HWND;
 const GEAR: &[u8] = include_bytes!("settings-gear.bgra");
 const GEAR_SIZE: i32 = 22;
 
-struct Ui {
+struct Ui<'a> {
     window: HWND,
     captures: PathBuf,
-    phoenix: Phoenix,
+    phoenix: &'a Phoenix,
 }
 
-impl Ui {
+/// Opens the settings page of the plugin titled `title` in a check's
+/// Phoenix, waits for a line `shown` accepts, and returns what the page
+/// reads. The capture is saved as `<name>.bmp`.
+pub(crate) fn plugin_page(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &std::path::Path,
+    title: &str,
+    shown: impl Fn(&str) -> bool,
+    name: &str,
+) -> Result<Vec<Line>> {
+    let ui = Ui { window, captures: captures.to_path_buf(), phoenix };
+    ui.open_settings()?;
+    ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", &format!("{name}-settings"))?;
+    ui.open("Plugins")?;
+    ui.plugin_settings(title, &format!("{name}-plugins"))?;
+    ui.wait_for(shown, &format!("{title}'s page"), name)?;
+    Ok(ui.read(name)?.1)
+}
+
+impl Ui<'_> {
     /// Captures the window, saves the capture under `name`, and reads it.
     fn read(&self, name: &str) -> Result<(Capture, Vec<Line>)> {
         let capture = screen::capture(self.window)?;
@@ -352,7 +372,7 @@ pub fn run() -> Result {
     let ui = Ui {
         window,
         captures: home.join("captures"),
-        phoenix,
+        phoenix: &phoenix,
     };
 
     ui.open_settings()?;
@@ -697,7 +717,7 @@ pub fn shots() -> Result {
     let ui = Ui {
         window,
         captures: home.join("captures"),
-        phoenix,
+        phoenix: &phoenix,
     };
     fs::create_dir_all(&ui.captures).map_err(|error| error.to_string())?;
     ui.open_settings()?;
@@ -799,7 +819,7 @@ pub fn update() -> Result {
     let phoenix = Phoenix::launch(&home, &[("PROTONCORD_UPDATE_FROM", &from), ("PROTONCORD_UPDATE_KEY", &key)])?;
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
     screen::send_to_back(window);
-    let ui = Ui { window, captures: home.join("captures"), phoenix };
+    let ui = Ui { window, captures: home.join("captures"), phoenix: &phoenix };
 
     ui.phoenix.wait_for_log("ProtonnCord 99.0.0 is ready", 1, Duration::from_secs(60))?;
     let updates = home.join("updates");

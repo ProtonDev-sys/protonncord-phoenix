@@ -902,6 +902,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-keyword-notify-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-message-logger-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-no-blocked-messages-plugin"
 version = "0.3.0"
 dependencies = [
@@ -963,6 +983,7 @@ name = "protonncord-plugin-kit"
 version = "0.3.0"
 dependencies = [
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

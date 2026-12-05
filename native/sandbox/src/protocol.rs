@@ -24,6 +24,8 @@ pub mod plugin {
     pub const TRANSLATE: u16 = 17;
     /// Whether the thread that is waiting on a dialog still wants it.
     pub const ACTIVE: u16 = 18;
+    /// A gateway event for the plugin's subscription.
+    pub const EVENT: u16 = 230;
     /// A click on one of the plugin's menu items.
     pub const MENU_CLICK: u16 = 260;
 }
@@ -122,6 +124,9 @@ pub mod host {
     pub const RENDER_SET_RENDERER: u16 = 200;
     pub const RENDER_REFRESH: u16 = 201;
 
+    pub const EVENTS_SUBSCRIBE: u16 = 231;
+    pub const EVENTS_NOTIFY: u16 = 232;
+
     pub const THEME_READ: u16 = 290;
     pub const THEME_SELECT: u16 = 291;
     pub const THEME_COLOR: u16 = 292;
@@ -154,9 +159,7 @@ pub const INTERFACES: [&str; 21] = [
     protoncord_phoenix_api::REQUESTS_INTERFACE_NAME,
     protoncord_phoenix_api::SEND_INTERFACE_NAME,
     protoncord_phoenix_api::RENDER_INTERFACE_NAME,
-    // 17 is another interface's place in ABI 1.9; until it is merged
-    // here, a name no plugin can ask for holds it.
-    "protoncord.reserved-17",
+    protoncord_phoenix_api::EVENTS_INTERFACE_NAME,
     protoncord_phoenix_api::MENUS_INTERFACE_NAME,
     protoncord_phoenix_api::THEME_INTERFACE_NAME,
     protoncord_phoenix_api::CLIENT_INTERFACE_NAME,
@@ -179,6 +182,7 @@ pub const DEVICES: usize = 13;
 pub const REQUESTS: usize = 14;
 pub const SEND: usize = 15;
 pub const RENDER: usize = 16;
+pub const EVENTS: usize = 17;
 pub const MENUS: usize = 18;
 pub const THEME: usize = 19;
 pub const CLIENT: usize = 20;

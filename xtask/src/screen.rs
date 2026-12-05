@@ -532,6 +532,19 @@ pub fn press_enter(window: HWND) {
     }
 }
 
+/// Posts an Escape press and release: it closes a message's editor
+/// without saving.
+pub fn press_escape(window: HWND) {
+    const VK_ESCAPE: usize = 0x1B;
+    let down = LPARAM(1 | (0x01 << 16));
+    let up = LPARAM(1 | (0x01 << 16) | (1 << 30) | (1 << 31));
+    // SAFETY: posted messages to a live window.
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_KEYDOWN, WPARAM(VK_ESCAPE), down);
+        let _ = PostMessageW(Some(window), WM_KEYUP, WPARAM(VK_ESCAPE), up);
+    }
+}
+
 /// Posts an Up arrow press and release: in an empty message box it starts
 /// editing the account's last message.
 pub fn press_up(window: HWND) {
