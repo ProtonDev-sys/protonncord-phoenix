@@ -761,6 +761,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protoncord-link-menu-check"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protoncord-menu-check"
 version = "0.3.0"
 dependencies = [
@@ -1276,6 +1284,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-reveal-all-spoilers-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-reverse-image-search-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",

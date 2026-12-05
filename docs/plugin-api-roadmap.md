@@ -45,11 +45,11 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.ui` | Native widget builder, settings pages, message accessories, composer and header buttons, dialogs, toasts. | P0 |
 | `protoncord.events` | Typed subscriptions: messages, typing, presence, relationships, group DM members, voice, calls, read state; `READY`; names of users, conversations and servers; notifications; rules that silence users or ping once per DM in Phoenix's own notifications (live, v1). Next: reactions, server members, and the title, text and volume of Phoenix's own notifications. | P1 |
 | `protoncord.users` | Users, profiles, relationships, presence, notes. | P1 |
-| `protoncord.menus` | Items on the menus of messages, users, channels and servers, with Phoenix's icons, told what they were clicked on (live, v1). Next: the menus of images and links, and emoji. | P1 |
+| `protoncord.menus` | Items on the menus of messages, users, channels and servers, and for the image or link a message's menu was opened on, with Phoenix's icons, told what they were clicked on (live, v1). Next: emoji, and a message's file attachments. | P1 |
 | `protoncord.commands` | Local slash commands in Phoenix's slash-command list, with string and integer options; a command sends text as the user, shows a notice or does nothing (live, v1). Next: the conversation it was sent in, choices and autocomplete for options, more option types, keybinds. | P1 |
 | `protoncord.settings` (v2) | Typed settings schemas, validation, migration, change notification. | P1 |
 | `protoncord.net` | Outgoing HTTPS to the hosts a plugin was approved for (live, v1). Next: WebSockets, streaming answers, quotas. | P1 |
-| `protoncord.desktop` | Clipboard text, dialogs, Save, approved file reads (live, v1). Next: file pickers, opening links, notifications, window state. | P1 |
+| `protoncord.desktop` | Clipboard text, dialogs, Save, approved file reads, opening web links (live, v1). Next: file pickers, notifications, window state. | P1 |
 | `protoncord.devices` | Security keys (WebAuthn assertions) and approved WinUSB devices (live, v1). | P1 |
 | `protoncord.requests` | Empty or stop requests Phoenix sends to Discord's API by route; stop performance metrics (live, v1). Next: header and query changes. | P1 |
 | `protoncord.client` | Named client tweaks a plugin switches on, such as F1 not opening help and the window title (live, v1). | P1 |

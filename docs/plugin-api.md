@@ -69,6 +69,7 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `desktop: clipboard` | Clipboard | Read the clipboard's text or put text on it, within five seconds of a click on something of the plugin's. |
 | `desktop: dialogs` | Windows | Show its own windows. |
 | `desktop: save` | Save files | Save a file where the user chooses. |
+| `desktop: links` | Open links | Open a web link (`http` or `https`) in the browser, within five seconds of a click on something of the plugin's. |
 | `desktop: protected` | Windows encryption | Have Windows encrypt data for the user's account, and decrypt what it encrypted for that account, whichever program asked. |
 | `desktop: edit` | not shown | Open one of the plugin's own files in Notepad. Always allowed. |
 | `read` | Files | Read these files, or files in these folders. A whole path on a drive, or one starting with `%VARIABLE%`; an entry whose variable is not set allows nothing. |
@@ -271,6 +272,7 @@ What a sandboxed plugin can no longer do for itself, done by the host as far as 
 
 - `clipboard_text(sink)` (`clipboard`) writes the clipboard's text, or returns `PC_NOT_FOUND` if it holds none. It works only within five seconds of the user clicking something of the plugin's: one of its settings buttons or switches, one of its menu items, or a button of one of its windows. So a plugin cannot watch the clipboard.
 - `set_clipboard_text(text)` (`clipboard`, since 1.9) puts text on the clipboard, at most `PC_MAX_CLIPBOARD_TEXT` (1 MiB). The same five seconds apply, so a plugin copies only when the user asked it to. It is at the end of the table: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on older hosts).
+- `open_link(url)` (`links`) opens a web link in the user's browser: `http` or `https` with a host, at most `PC_MAX_LINK` (4096) bytes, no spaces, quotes or control characters; anything else is `PC_INVALID_ARGUMENT`. The same five seconds apply. It was appended to the 1.9 table after `set_clipboard_text`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without it).
 - `edit_file(name)` (`edit`) opens a file from the plugin's own data folder in Windows' Notepad, by its name there. The same five seconds apply.
 - `show(dialog, &outcome)` (`dialogs`) shows a read-only window of text with up to five buttons and waits for it to close: `PC_DIALOG_CLOSED`, `PC_DIALOG_INVALIDATED` or `PC_DIALOG_BUTTON + n`. With `PC_DIALOG_MARKDOWN` the body's bold, italic, strikethrough and code markdown is shown as formatting; nothing in the text can become a link or a control. An optional PNG or JPEG is shown under the text: at most 4 MiB, 4096 pixels a side and four million pixels, stripped to its picture data before it is decoded; `PC_UNSUPPORTED` if it cannot be shown. The optional `active` callback is asked about twice a second, on the thread that called `show`, whether the dialog is still wanted; 0 closes it.
 - `ask(title, accept, active, user, sink)` (`dialogs`) asks for one line of text; `PC_CANCELLED` if the user closed it instead.
@@ -280,7 +282,7 @@ What a sandboxed plugin can no longer do for itself, done by the host as far as 
 
 Every window says whose it is: the host adds the plugin's name to the title. A plugin can have two open at once (`PC_CONFLICT` beyond that), and they close when it unloads. `show`, `ask` and `save_file` block until the user answers: call them from a task.
 
-In Rust: `host.desktop()?`, then `.clipboard_text()?`, `.set_clipboard_text(text)?`, `.edit_file("settings.json")?`, `.show(&Dialog { .. })?`, `.ask(title, accept, None)?`, `.save_file(name, &bytes)?`, `.read_file(path, max)?`, `.protect(&bytes, entropy)?` and `.unprotect(&sealed, entropy)?`.
+In Rust: `host.desktop()?`, then `.clipboard_text()?`, `.set_clipboard_text(text)?`, `.open_link(url)?`, `.edit_file("settings.json")?`, `.show(&Dialog { .. })?`, `.ask(title, accept, None)?`, `.save_file(name, &bytes)?`, `.read_file(path, max)?`, `.protect(&bytes, entropy)?` and `.unprotect(&sealed, entropy)?`.
 
 ### `protoncord.devices` v1 (`devices`)
 
@@ -306,14 +308,18 @@ This Phoenix build has a place for these kinds of menu:
 | `PC_MENU_USER` | a user: their name, avatar or row in the DM list | `{"user": {"id"}}` |
 | `PC_MENU_CHANNEL` | a channel or category in a server's list | `{"channel": {"id"}}` |
 | `PC_MENU_GUILD` | a server: its icon, or its name above its channels | `{"guild": {"id"}}` |
+| `PC_MENU_MEDIA` | a message, opened on an image in it | the message's, with `"media": {"url", "content_type", "attachment_id"}` |
+| `PC_MENU_LINK` | a message, opened on a link in it | the message's, with `"link": {"url"}` |
 
-IDs are strings. `set_items` with another kind (`MEDIA`, `EMOJI`), or with one whose place this build could not find, returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. `PC_MENU_ITEM_NEEDS_TEXT` is for a message's items only; on another kind it is `PC_INVALID_ARGUMENT`.
+Image and link items go in the message's menu, below its own items, and only when the menu was opened on an image or a link. `content_type` and `attachment_id` are `null` for an embed's image. A file that is not an image gives no image items. `PC_MENU_LINK` (7) is new: a 1.9 host without it returns `PC_INVALID_ARGUMENT` for it.
 
-With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type` and `flags`. Conversations Secure Messaging protects never give their `content`.
+IDs are strings. `set_items` with another kind (`EMOJI`), or with one whose place this build could not find, returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. `PC_MENU_ITEM_NEEDS_TEXT` is for a message's items only; on another kind it is `PC_INVALID_ARGUMENT`.
+
+With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type` and `flags`, and the image or link is given. Without it there is no `media` or `link`. Conversations Secure Messaging protects never give their `content`, image or link.
 
 Items and the handler end when the plugin unloads. Needs `discord: interface`.
 
-In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `id_field` and `snowflake_millis` for reading the object.
+In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `id_field` and `snowflake_millis` for reading the object.
 
 ### `protoncord.send` v1 (`send`, since 1.8)
 

@@ -7,7 +7,9 @@
 //! Every plugin's items come after Phoenix's own, in the order the plugins
 //! first set them, below a separator of their own.
 
-use protoncord_phoenix_api::{MENU_CHANNEL, MENU_GUILD, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MENU_USER};
+use protoncord_phoenix_api::{
+    MENU_CHANNEL, MENU_GUILD, MENU_ITEM_NEEDS_TEXT, MENU_LINK, MENU_MEDIA, MENU_MESSAGE, MENU_USER,
+};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::c_void,
@@ -60,7 +62,7 @@ impl Item {
         let label_ok = (1..=MAX_LABEL).contains(&label.chars().count()) && !label.chars().any(char::is_control);
         // Only a message has text to need.
         let flags_ok = flags & !MENU_ITEM_NEEDS_TEXT == 0 && (menu == MENU_MESSAGE || flags == 0);
-        if !id_ok || !label_ok || !(MENU_MESSAGE..=protoncord_phoenix_api::MENU_EMOJI).contains(&menu) || !flags_ok {
+        if !id_ok || !label_ok || !(MENU_MESSAGE..=MENU_LINK).contains(&menu) || !flags_ok {
             return Err(false);
         }
         if !supported(menu) {
@@ -132,23 +134,35 @@ pub(crate) fn wanted(menu: u32) -> bool {
 
 /// One item to add to a menu being built.
 pub(crate) struct Shown {
+    /// The kind of menu the plugin set it for.
+    pub(crate) menu: u32,
     pub(crate) owner: u64,
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) icon: u32,
 }
 
-/// The items to add to a menu of this kind opened on `target`, in order.
-pub(crate) fn items(menu: u32, target: &Target) -> Vec<Shown> {
+/// The items to add to a menu opened on `target` that takes items of these
+/// kinds, in order. Image and link items need an image or a link.
+pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
     let has_text = target.has_text();
+    let shows = |menu: u32| {
+        kinds.contains(&menu)
+            && match menu {
+                MENU_MEDIA => target.media.is_some(),
+                MENU_LINK => target.link.is_some(),
+                _ => true,
+            }
+    };
     registrations()
         .iter()
         .flat_map(|registration| {
             registration
                 .items
                 .iter()
-                .filter(move |item| item.menu == menu && (has_text || item.flags & MENU_ITEM_NEEDS_TEXT == 0))
+                .filter(move |item| shows(item.menu) && (has_text || item.flags & MENU_ITEM_NEEDS_TEXT == 0))
                 .map(|item| Shown {
+                    menu: item.menu,
                     owner: registration.owner,
                     id: item.id.clone(),
                     label: item.label.clone(),
@@ -182,6 +196,21 @@ pub(crate) struct Target {
     pub(crate) channel: Option<u64>,
     /// The server a server menu was opened on.
     pub(crate) guild: Option<u64>,
+    /// The image or attachment a message's menu was opened on, where the
+    /// message is the plugin's to read.
+    pub(crate) media: Option<MediaTarget>,
+    /// The link a message's menu was opened on, where the message is the
+    /// plugin's to read.
+    pub(crate) link: Option<String>,
+}
+
+/// An image or attachment in a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MediaTarget {
+    pub(crate) url: String,
+    pub(crate) content_type: Option<String>,
+    /// The attachment's ID, if it is one (not an embed's image).
+    pub(crate) attachment_id: Option<u64>,
 }
 
 impl Target {
@@ -209,6 +238,23 @@ impl Target {
         for (name, id) in [("user", self.user), ("channel", self.channel), ("guild", self.guild)] {
             if let Some(id) = id {
                 object.insert(name.into(), json!({ "id": id.to_string() }));
+            }
+        }
+        // What the message holds is the plugin's to read only with
+        // `read_selected`, as its text is.
+        if read_selected {
+            if let Some(media) = &self.media {
+                object.insert(
+                    "media".into(),
+                    json!({
+                        "url": media.url,
+                        "content_type": media.content_type,
+                        "attachment_id": media.attachment_id.map(|id| id.to_string()),
+                    }),
+                );
+            }
+            if let Some(link) = &self.link {
+                object.insert("link".into(), json!({ "url": link }));
             }
         }
         Value::Object(object).to_string()
@@ -330,6 +376,29 @@ const USER_ID: usize = 0x10 + 0x40;
 const USER_USERNAME: usize = 0x10 + 0x30;
 const USER_GLOBAL_NAME: usize = 0x10 + 0x48;
 
+/// Whether a conversation's messages are not a plugin's to read: Secure
+/// Messaging protects it, or that is not known.
+pub(crate) fn protected(account: u64, channel_id: u64) -> bool {
+    account == 0 || crate::policy::try_is_protected(account, channel_id) != Some(false)
+}
+
+/// Text of a `String` kept as capacity, pointer and length, if it is
+/// readable UTF-8 of 1 to `max` bytes. `None` is a capacity of -1, as
+/// Phoenix's menu options keep an absent one.
+///
+/// # Safety
+/// `string` must be readable for 24 bytes.
+pub(crate) unsafe fn plain_str(string: *const [usize; 3], max: usize) -> Option<String> {
+    // SAFETY: guaranteed by the caller.
+    let [capacity, pointer, length] = unsafe { string.read() };
+    if capacity == usize::MAX || length == 0 || length > max || length > capacity || !readable(pointer, length) {
+        return None;
+    }
+    // SAFETY: the range was checked to be committed memory.
+    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
 /// What a message's menu tells a plugin about the message.
 ///
 /// # Safety
@@ -347,7 +416,7 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
         }
         // A conversation Secure Messaging protects holds envelopes, not
         // what was written; its text is not the plugin's to read.
-        let protected = account == 0 || crate::policy::try_is_protected(account, channel_id) != Some(false);
+        let protected = protected(account, channel_id);
         let content = if protected { None } else { arc_str(message.add(MESSAGE_CONTENT).cast(), MAX_CONTENT) };
         let author = message.add(MESSAGE_AUTHOR).cast::<usize>().read();
         let (author_id, username, global_name) = if readable(author, USER_GLOBAL_NAME + 16) {
@@ -364,6 +433,8 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
             user: None,
             channel: None,
             guild: None,
+            media: None,
+            link: None,
             message: Some(MessageTarget {
                 id,
                 channel_id,
@@ -399,6 +470,7 @@ mod tests {
         assert_eq!(Item::new(MENU_MESSAGE, 8, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(99, 0, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(protoncord_phoenix_api::MENU_EMOJI, 0, "copy", "Copy"), Err(true));
+        assert_eq!(Item::new(MENU_LINK + 1, 0, "copy", "Copy"), Err(false));
         // Only a message has text to need.
         support(MENU_USER);
         assert!(Item::new(MENU_USER, 0, "copy", "Copy").is_ok());
@@ -452,15 +524,70 @@ mod tests {
             message: Some(MessageTarget { id: 1, channel_id: 1, content: Some("x".into()), ..Default::default() }),
             ..Target::default()
         };
-        let ids: Vec<String> = items(MENU_MESSAGE, &with_text)
+        let ids: Vec<String> = items(&[MENU_MESSAGE], &with_text)
             .into_iter()
             .filter(|shown| owners.contains(&shown.owner))
             .map(|shown| shown.id)
             .collect();
         assert_eq!(ids, ["b", "a"]);
         let without = Target { message: Some(MessageTarget { id: 1, channel_id: 1, ..Default::default() }), ..Target::default() };
-        assert!(items(MENU_MESSAGE, &without).iter().all(|shown| shown.id != "b"));
+        assert!(items(&[MENU_MESSAGE], &without).iter().all(|shown| shown.id != "b"));
         revoke(owners[0]);
         revoke(owners[1]);
+    }
+
+    #[test]
+    fn image_and_link_items_show_only_on_an_image_or_a_link() {
+        support(MENU_MEDIA);
+        support(MENU_LINK);
+        let owner = 0xfeed_0003;
+        set_items(
+            owner,
+            vec![
+                Item::new(MENU_MESSAGE, 0, "m", "M").unwrap(),
+                Item::new(MENU_MEDIA, 0, "i", "I").unwrap(),
+                Item::new(MENU_LINK, 0, "l", "L").unwrap(),
+            ],
+        );
+        let kinds = [MENU_MESSAGE, MENU_MEDIA, MENU_LINK];
+        let shown = |target: &Target| -> Vec<(u32, String)> {
+            items(&kinds, target).into_iter().filter(|shown| shown.owner == owner).map(|shown| (shown.menu, shown.id)).collect()
+        };
+        let message = Some(MessageTarget { id: 1, channel_id: 2, ..Default::default() });
+        let plain = Target { message: message.clone(), ..Target::default() };
+        assert_eq!(shown(&plain), [(MENU_MESSAGE, "m".to_owned())]);
+        let image = Target {
+            message: message.clone(),
+            media: Some(MediaTarget { url: "https://cdn.example/a.png".into(), content_type: Some("image/png".into()), attachment_id: Some(5) }),
+            ..Target::default()
+        };
+        assert_eq!(shown(&image), [(MENU_MESSAGE, "m".to_owned()), (MENU_MEDIA, "i".to_owned())]);
+        let link = Target { message, link: Some("https://example.com/".into()), ..Target::default() };
+        assert_eq!(shown(&link), [(MENU_MESSAGE, "m".to_owned()), (MENU_LINK, "l".to_owned())]);
+        // A user's menu takes none of them.
+        assert!(items(&[MENU_USER], &link).iter().all(|shown| shown.owner != owner));
+        revoke(owner);
+
+        // What the message holds needs `read_selected`, as its text does.
+        let bare: Value = serde_json::from_str(&image.json(false)).unwrap();
+        assert!(bare.get("media").is_none());
+        let full: Value = serde_json::from_str(&image.json(true)).unwrap();
+        assert_eq!(full["media"], json!({"url": "https://cdn.example/a.png", "content_type": "image/png", "attachment_id": "5"}));
+        let full: Value = serde_json::from_str(&link.json(true)).unwrap();
+        assert_eq!(full["link"], json!({"url": "https://example.com/"}));
+        assert!(serde_json::from_str::<Value>(&link.json(false)).unwrap().get("link").is_none());
+    }
+
+    #[test]
+    fn plain_strings_are_read_and_absent_ones_are_none() {
+        let text = String::from("https://example.com/");
+        let string = [text.capacity(), text.as_ptr() as usize, text.len()];
+        // SAFETY: a live String's parts.
+        unsafe {
+            assert_eq!(plain_str(&string, 100).as_deref(), Some("https://example.com/"));
+            assert_eq!(plain_str(&string, 5), None);
+            assert_eq!(plain_str(&[usize::MAX, text.as_ptr() as usize, text.len()], 100), None);
+            assert_eq!(plain_str(&[0, 0, 0], 100), None);
+        }
     }
 }

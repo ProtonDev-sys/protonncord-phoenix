@@ -601,6 +601,8 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
             ("User menu", other_menu(protoncord_phoenix_api::MENU_USER)),
             ("Channel menu", other_menu(protoncord_phoenix_api::MENU_CHANNEL)),
             ("Server menu", other_menu(protoncord_phoenix_api::MENU_GUILD)),
+            ("Image items", other_menu(protoncord_phoenix_api::MENU_MEDIA)),
+            ("Link items", other_menu(protoncord_phoenix_api::MENU_LINK)),
             ("Quests", always(&report.quests)),
             ("Spotify", always(&report.spotify)),
             ("Blocked messages", always(&report.blocked_messages)),

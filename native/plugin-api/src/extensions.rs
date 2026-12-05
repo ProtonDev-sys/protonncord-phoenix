@@ -35,10 +35,15 @@ pub const MENU_USER: u32 = 2;
 pub const MENU_CHANNEL: u32 = 3;
 /// A server's menu: right-click on a server's icon.
 pub const MENU_GUILD: u32 = 4;
-/// The menu of an image, attachment or link.
+/// A message's menu opened on an image or attachment in it. The items go
+/// in the message's menu, shown only when one was right-clicked.
 pub const MENU_MEDIA: u32 = 5;
 /// An emoji's menu.
 pub const MENU_EMOJI: u32 = 6;
+/// A message's menu opened on a link in it (since the host that added
+/// it; older 1.9 hosts refuse it). The items go in the message's menu,
+/// shown only when a link was right-clicked.
+pub const MENU_LINK: u32 = 7;
 /// The most items one plugin may add.
 pub const MAX_MENU_ITEMS: usize = 32;
 /// Show the item only on messages that have text.

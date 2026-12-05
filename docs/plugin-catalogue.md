@@ -134,7 +134,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
 | AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
 | Code highlighting | Replaces ShikiCodeblocks | planned: Phoenix highlights code blocks with a language itself; colours of its own need its highlighter found |
-| CopyFileContents | Adds a button to text file attachments to copy their contents | planned: needs a message's attachments in its menu; left to the media menu work |
+| CopyFileContents | Adds a button to text file attachments to copy their contents | planned: a file's menu says nothing of the file; needs a message's attachments in its menu target |
 | ZipPreview | Previews ZIP contents inside file attachments | planned: needs a message's attachments in its menu; left to the media menu work |
 | RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers give markdown only |
 | UrlHighlighter | URL patterns to highlight using glob patterns | planned: needs coloured text; renderers give markdown only |
@@ -165,10 +165,10 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageImage | Copy a message as a PNG | planned: needs a message drawn to a picture; no interface draws off screen |
 | Quoter | Font for quote text (author/username always use M PLUS Rounded 1c) | planned: needs a message drawn to a picture; no interface draws off screen |
 | CopyMessageTimestamp | Items on a message's menu copy when it was sent as Discord timestamp markdown | done |
-| CopyAttachmentLinks | Adds message context menu items to copy attachment URLs or Markdown links | planned: needs a message's attachments in its menu; left to the media menu work |
-| DownloadAllAttachments | Adds a popover button to download all attachments in a message at once | planned: needs a message's attachments in its menu; left to the media menu work |
-| ReverseImageSearch | Adds ImageSearch to image context menus | planned: an image's menu; left to the media menu work |
-| ReplaceGoogleSearch | Name of the custom search engine | planned: needs plugins to open web pages; no interface opens one |
+| CopyAttachmentLinks | Adds message context menu items to copy attachment URLs or Markdown links | planned: needs a message's attachments in its menu target; an image's menu gives only the one image, and a file's gives nothing |
+| DownloadAllAttachments | Adds a popover button to download all attachments in a message at once | planned: needs a message's attachments in its menu target |
+| ReverseImageSearch | Adds ImageSearch to image context menus | done |
+| ReplaceGoogleSearch | Name of the custom search engine | planned: `desktop: links` opens the search now; needs the selected text in a message menu's target |
 
 ## Names, roles and tags in chat
 

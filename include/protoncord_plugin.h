@@ -495,14 +495,20 @@ typedef struct pc_requests_api_v1 {
  * "content","timestamp","type","flags"}}, IDs as strings. Without the
  * messages:read_selected permission a message is only its id and
  * channel_id. For a user, channel or server it is {"user":{"id"}},
- * {"channel":{"id"}} or {"guild":{"id"}}. A click lets the plugin use the
- * clipboard for a few seconds. */
+ * {"channel":{"id"}} or {"guild":{"id"}}. PC_MENU_MEDIA and PC_MENU_LINK
+ * items go in a message's menu when it was opened on an image or
+ * attachment, or on a link; the message's target then also has
+ * "media":{"url","content_type","attachment_id"} or "link":{"url"}, given
+ * only with messages:read_selected and never in a conversation Secure
+ * Messaging protects. A click lets the plugin use the clipboard for a few
+ * seconds. */
 #define PC_MENU_MESSAGE 1u
 #define PC_MENU_USER 2u
 #define PC_MENU_CHANNEL 3u
 #define PC_MENU_GUILD 4u
 #define PC_MENU_MEDIA 5u
 #define PC_MENU_EMOJI 6u
+#define PC_MENU_LINK 7u
 #define PC_MAX_MENU_ITEMS 32u
 #define PC_MENU_ITEM_NEEDS_TEXT 1u /* Only on messages that have text. */
 #define PC_MENU_ICON_NONE 0u
@@ -927,7 +933,8 @@ typedef struct pc_net_api_v1 {
 
 /* Lookup "protoncord.desktop" with the "desktop" capability. Each function
  * also needs its entry under permissions.desktop ("clipboard", "edit",
- * "dialogs", "save") or permissions.read, and returns PC_DENIED without. */
+ * "dialogs", "save", "protected", "links") or permissions.read, and returns
+ * PC_DENIED without. */
 #define PC_DIALOG_MARKDOWN 1u    /* Show the body's markdown as formatting. */
 #define PC_DIALOG_CLOSED 0u      /* Closed with Close, Escape or the title bar. */
 #define PC_DIALOG_INVALIDATED 1u /* Closed because active returned 0. */
@@ -991,6 +998,12 @@ typedef struct pc_desktop_api_v1 {
      * permissions.desktop and works only within a few seconds of the user
      * clicking something of the plugin's, such as its menu item. */
     pc_status (PC_CALL *set_clipboard_text)(void *context, pc_str text);
+    /* Appended to the 1.9 table, so check struct_size: opens a web link
+     * (http or https, at most PC_MAX_LINK bytes) in the user's browser.
+     * Needs "links" under permissions.desktop and works only within a few
+     * seconds of the user clicking something of the plugin's.
+     * PC_INVALID_ARGUMENT for anything but a web link. */
+    pc_status (PC_CALL *open_link)(void *context, pc_str url);
 } pc_desktop_api_v1;
 #define PC_MAX_CLIPBOARD_TEXT (1u << 20)
 
@@ -1127,7 +1140,7 @@ static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 lay
 static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-static_assert(sizeof(pc_desktop_api_v1) == 88, "unexpected pc_desktop_api_v1 layout");
+static_assert(sizeof(pc_desktop_api_v1) == 96, "unexpected pc_desktop_api_v1 layout");
 static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
@@ -1175,7 +1188,7 @@ _Static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 la
 _Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 _Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 _Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-_Static_assert(sizeof(pc_desktop_api_v1) == 88, "unexpected pc_desktop_api_v1 layout");
+_Static_assert(sizeof(pc_desktop_api_v1) == 96, "unexpected pc_desktop_api_v1 layout");
 _Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 _Static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");

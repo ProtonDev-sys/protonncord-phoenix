@@ -276,6 +276,23 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(copy_from_the_server_menu),
 }, Check {
+    folder: "link-menu-check",
+    lines: &["[protoncord.link-menu-check] active", "copied the link"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(copy_from_a_links_menu),
+}, Check {
+    folder: "reverse-image-search",
+    lines: &[
+        "[protonncord.reverse-image-search] active",
+        "searched for an image on google",
+        "shell open refused: \"open\" https://lens.google.com (1 path segments, last \"uploadbyurl\")",
+    ],
+    // The search is reported, never opened.
+    environment: &[("PROTONCORD_PROBE_OPEN", "1")],
+    within: Duration::from_secs(60),
+    action: Some(search_for_an_image),
+}, Check {
     folder: "message-logger",
     lines: &["[protonncord.message-logger] active", "logged an edited message", "logged a deleted message"],
     environment: &[],
@@ -2535,6 +2552,57 @@ fn copy_from_the_server_menu(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     println!("The server menu's item was told the ID Copy Server ID gives.");
     Ok(())
+}
+
+/// Sends a link in the @Protonn DM, copies it with Phoenix's own Copy Link
+/// and then with the fixture's item on the same menu, and checks the item
+/// was told the same link.
+fn copy_from_a_links_menu(phoenix: &Phoenix, captures: &Path) -> Result {
+    // Only a link's menu has Copy Link (a message's has Copy Message Link).
+    const CONFIRM: Option<&str> = Some("Open Link");
+    let _saved = crate::clipboard::Saved::take();
+    let (line, lines) = send_a_line(phoenix, captures, "link", "https://example.com/linkcheck")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp) && shown.text.contains("example.com"))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    // On the link, at the start of the line.
+    let at = (sent.x + 40, (sent.y + sent.bottom) / 2);
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "link-native", at, CONFIRM, "Copy Link")?;
+    let link = copied(&before)?;
+    if !link.starts_with("https://example.com/linkcheck") {
+        return Err("Copy Link did not copy the link that was sent".into());
+    }
+    click_in_menu(window, captures, "link", at, CONFIRM, "Link Menu Check")?;
+    if copied(&Some(link.clone()))? != format!("link {link}") {
+        return Err("the link's item was told of a link other than the one Copy Link gives".into());
+    }
+    println!("The link's item was told the link Copy Link gives.");
+    Ok(())
+}
+
+/// Sends an image's link with text in the @Protonn DM, so Phoenix shows
+/// the image below the line, and clicks Search Image on the image's menu.
+/// The open probe reports the search Phoenix's shell would have opened.
+fn search_for_an_image(phoenix: &Phoenix, captures: &Path) -> Result {
+    // Only an image's menu has Copy Image.
+    const CONFIRM: Option<&str> = Some("Copy Image");
+    let (line, lines) =
+        send_a_line(phoenix, captures, "image-search", "image search check https://cdn.discordapp.com/embed/avatars/2.png")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    // The image is shown below the line, as wide as it is tall.
+    let at = (sent.x + 60, sent.bottom + 70);
+    click_in_menu(window, captures, "image-search", at, CONFIRM, "Search Image")
 }
 
 /// Waits for the clipboard to hold text other than `before`.

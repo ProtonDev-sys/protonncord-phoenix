@@ -1270,6 +1270,12 @@ impl Inner {
                     (table.set_clipboard_text)(table.context, PcStr::from_borrowed(text))
                 }));
             }
+            host::DESKTOP_OPEN_LINK => {
+                let url = call.str()?;
+                reply.i32(self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    (table.open_link)(table.context, PcStr::from_borrowed(url))
+                }));
+            }
             host::MENUS_SET_ITEMS => {
                 // Three numbers and two lengths at the least.
                 let count = call.count(20)?;

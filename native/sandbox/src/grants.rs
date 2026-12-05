@@ -35,7 +35,7 @@ pub const API: [&str; 1] = ["quests"];
 pub const DISCORD: [&str; 4] = ["interface", "notifications", "connections", "requests"];
 /// What a plugin may do with the desktop, each named under `desktop`.
 /// `edit` opens only the plugin's own files and is not the user's to decide.
-pub const DESKTOP: [&str; 5] = ["clipboard", "edit", "dialogs", "save", "protected"];
+pub const DESKTOP: [&str; 6] = ["clipboard", "edit", "dialogs", "save", "protected", "links"];
 
 /// The `permissions` of a manifest.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -356,6 +356,7 @@ pub const KINDS: [Kind; 24] = [
     kind("desktop:clipboard", "This PC", "Clipboard", "Read and copy to the clipboard when you click its items or buttons"),
     kind("desktop:dialogs", "This PC", "Windows", "Show its own windows"),
     kind("desktop:save", "This PC", "Save files", "Save files where you choose"),
+    kind("desktop:links", "This PC", "Open links", "Open web links in your browser when you click its items or buttons"),
     kind("read", "This PC", "Files", "Read these files"),
     kind("desktop:protected", "This PC", "Windows encryption", "Lock and unlock data with your Windows sign-in"),
     kind("environment", "This PC", "Environment", "Read these environment variables"),

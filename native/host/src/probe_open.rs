@@ -39,7 +39,8 @@ fn describe(target: &str) -> String {
     )
 }
 
-fn report(verb: &str, target: &str) {
+/// Logs an open that was refused, by its shape only.
+pub(crate) fn report(verb: &str, target: &str) {
     log(
         "probe",
         "INFO",
