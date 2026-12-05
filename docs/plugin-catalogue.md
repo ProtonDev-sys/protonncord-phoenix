@@ -127,7 +127,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds until Show Media. Upstream HideMedia | done |
 | HideMessages | Hide Message on a message's menu takes it out of chat until Phoenix restarts, or for good. Hiding DMs from the list is not done yet | done |
 | ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned: needs Discord asked to embed a link; no interface asks for embeds |
-| UnsuppressEmbeds | Allows you to unsuppress embeds in messages | planned: needs a message's flags edited; plugins cannot edit messages |
+| UnsuppressEmbeds | Allows you to unsuppress embeds in messages | done |
 | ImageLink | A message that is only an image link shows the link as well as the image | done |
 | MessageColors | Show hex codes as colour swatches | planned: needs colour swatches drawn in text; renderers give markdown only |
 | MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned: needs Phoenix's table drawing found; renderers give markdown only |
@@ -159,7 +159,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | NoTypingAnimation | Disables the CPU-intensive typing dots animation | planned: a check needs someone else typing in the test conversation; the test account never sees its own typing |
 | Declutter | Remove avatar decorations. This is/will be disabled if Decor is enabled | planned: needs avatar decorations found in Phoenix |
 | BlockKeywords | Hides messages holding words or patterns you block | done |
-| MessageBurst | Merge quick follow-up messages into the one before | planned: needs a send turned into an edit of the last message; plugins cannot edit messages |
+| MessageBurst | Merge quick follow-up messages into the one before | planned: plugins can edit the last message now (`protoncord.chat`), but the follow-up must then not be sent, and the send path can only empty a message, which Phoenix shows as failed; it needs Phoenix's pending message dropped without a trace |
 | Streaks | Shows a streak next to a user when you exchange DMs with them on consecutive days | planned: needs a mark beside names; left to the author-line work |
 | ExportMessages | Export Message on a message's menu saves it as a line of text, or as JSON, where you choose | done |
 | MessageImage | Copy a message as a PNG | planned: needs a message drawn to a picture; no interface draws off screen |

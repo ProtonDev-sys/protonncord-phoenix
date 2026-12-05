@@ -1242,6 +1242,13 @@ impl Inner {
                     (table.set_start_channel)(table.context, channel)
                 }));
             }
+
+            host::CHAT_EDIT_MESSAGE => {
+                let (channel, message, edit) = (call.u64()?, call.u64()?, call.str()?);
+                reply.i32(self.with(protocol::CHAT, |table: &ChatApiV1| unsafe {
+                    (table.edit_message)(table.context, channel, message, PcStr::from_borrowed(edit))
+                }));
+            }
             host::BLOCKED_MESSAGES_CONFIGURE => {
                 let flags = call.u32()?;
                 let count = call.count(8)?;

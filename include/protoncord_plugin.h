@@ -913,6 +913,24 @@ typedef struct pc_presence_api_v1 {
      * before Phoenix has sent one. */
     pc_status (PC_CALL *get)(void *context, const pc_text_sink_v1 *sink);
 } pc_presence_api_v1;
+/* Lookup "protoncord.chat" (since 1.9) with the "chat" capability: acting
+ * on the messages in Phoenix's chat as the user. edit_message edits a
+ * message as the account: edit is a JSON object with "content" (the new
+ * text) and/or "flags" (the message's flags, such as with or without
+ * PC_MESSAGE_FLAG_SUPPRESS_EMBEDS), at most PC_MAX_CHAT_EDIT bytes. Discord
+ * decides what may change: the text only of the account's own messages. It
+ * blocks until Discord answers. PC_INVALID_ARGUMENT for an edit the host
+ * cannot read; PC_DENIED without messages: send, for new text in a
+ * conversation Secure Messaging protects, or when Discord refuses;
+ * PC_NOT_FOUND when Discord knows no such message; PC_ERROR otherwise. */
+#define PC_MAX_CHAT_EDIT 16384u
+#define PC_MESSAGE_FLAG_SUPPRESS_EMBEDS 4u
+typedef struct pc_chat_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *edit_message)(void *context, uint64_t channel, uint64_t message, pc_str edit);
+} pc_chat_api_v1;
 
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
@@ -1198,6 +1216,7 @@ static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layou
 static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
+static_assert(sizeof(pc_chat_api_v1) == 24, "unexpected pc_chat_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1247,6 +1266,7 @@ _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layo
 _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
+_Static_assert(sizeof(pc_chat_api_v1) == 24, "unexpected pc_chat_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

@@ -26,6 +26,7 @@ use protoncord_phoenix_api::{
     REQUESTS_INTERFACE_NAME, REQUESTS_INTERFACE_VERSION, SEND_INTERFACE_NAME, SEND_INTERFACE_VERSION,
     CLIENT_INTERFACE_NAME, CLIENT_INTERFACE_VERSION,
     EXPRESSIONS_INTERFACE_NAME, EXPRESSIONS_INTERFACE_VERSION,
+    CHAT_INTERFACE_NAME, CHAT_INTERFACE_VERSION,
     RENDER_INTERFACE_NAME, RENDER_INTERFACE_VERSION,
     THEME_INTERFACE_NAME, THEME_INTERFACE_VERSION,
     MENUS_INTERFACE_NAME, MENUS_INTERFACE_VERSION,
@@ -67,6 +68,7 @@ pub(crate) enum LiveInterface {
     Profiles,
     Navigation,
     Presence,
+    Chat,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,6 +168,11 @@ const INTERFACES: &[InterfaceSpec] = &[
         name: EXPRESSIONS_INTERFACE_NAME,
         capability: "expressions",
         live: Some((LiveInterface::Expressions, EXPRESSIONS_INTERFACE_VERSION)),
+    },
+    InterfaceSpec {
+        name: CHAT_INTERFACE_NAME,
+        capability: "chat",
+        live: Some((LiveInterface::Chat, CHAT_INTERFACE_VERSION)),
     },
     // Planned roadmap interfaces (see docs/plugin-api-roadmap.md).
     InterfaceSpec {
@@ -337,7 +344,8 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         | LiveInterface::Devices
         // Each tweak says for itself whether this build has its sites.
         | LiveInterface::Client
-        | LiveInterface::Expressions => Ok(()),
+        | LiveInterface::Expressions
+        | LiveInterface::Chat => Ok(()),
         LiveInterface::Messaging | LiveInterface::Requests | LiveInterface::Send => {
             startup::site_status(SiteKind::SendGuard)
         }

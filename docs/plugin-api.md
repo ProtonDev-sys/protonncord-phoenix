@@ -137,7 +137,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation` and `presence`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence` and `chat`.
 
 ## Host APIs
 
@@ -569,6 +569,27 @@ Setting or removing a hook sends the presence again, so the change shows within 
 Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. `PC_UNSUPPORTED` when this Phoenix build has no gateway presence (**ProtonnCord → Developer** says why). `protoncord.features` reports the site `presence.gateway`.
 
 In Rust: `host.presence()?.set(|presence| ...)` with `Presence { account, json }`, returning `Option<String>`; `.clear()`, `.refresh()` and `.get()`. The kit's `presence` module edits the list (`presence::edit(json, |activities| ...)`) and names the types.
+
+### `protoncord.chat` v1 (`chat`, since 1.9)
+
+Acting on the messages in chat as the user.
+
+`edit_message(channel, message, edit)` edits a message through Discord's API as the signed-in account, the way Phoenix's own requests go. `edit` is a JSON object, at most `PC_MAX_CHAT_EDIT` (16 KiB), with one or both of:
+
+| Key | Value |
+|---|---|
+| `content` | The message's new text, at most 4000 characters. Only the user's own messages. |
+| `flags` | The message's flags as a number. Discord lets the author, and those who may manage messages, change `PC_MESSAGE_FLAG_SUPPRESS_EMBEDS` (4); the other flags stay as they were. |
+
+Phoenix shows the edit when Discord tells it, as it does an edit made on another device.
+
+- Needs `messages: send`.
+- `PC_INVALID_ARGUMENT` for a zero ID or an object with anything else in it, and when Discord refuses the edit as malformed.
+- `PC_DENIED` for new text in a conversation **Secure Messaging** protects (it would leave unencrypted), and when Discord says the account may not edit the message.
+- `PC_NOT_FOUND` when Discord has no such message; `PC_INVALID_STATE` before Phoenix has signed in.
+- The call waits for Discord's answer, so a plugin calls it from a menu click or a task, not while it must answer quickly.
+
+In Rust: `host.chat()?.set_flags(channel, message, flags)?`, `.edit_content(channel, message, "text")?` and `.edit_message(channel, message, json)?`.
 
 ## Options in Rust
 

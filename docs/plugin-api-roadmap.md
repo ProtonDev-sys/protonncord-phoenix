@@ -54,6 +54,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.requests` | Empty or stop requests Phoenix sends to Discord's API by route; stop performance metrics (live, v1). Next: header and query changes. | P1 |
 | `protoncord.client` | Named client tweaks a plugin switches on, such as F1 not opening help and the window title (live, v1). | P1 |
 | `protoncord.expressions` | Rules for how Phoenix offers emojis, stickers and GIFs: server emojis left out of the emoji autocomplete, and reacting to a message as the user (live, v1). Next: favourites first, the emoji picker's search, sticker and GIF picks, quick reactions. | P2 |
+| `protoncord.chat` | Acting on the messages in chat as the user: editing a message's text or its embed flag (live, v1). Next: moving chat to a message or to either end of a channel. | P2 |
 | `protoncord.services` | Versioned services and topics between plugins. | P1 |
 | `protoncord.theme` | Read the themes, choose one by name, and lay colours, saturation, panels and fonts over the active theme (live, v1). Next: surface styles and assets. | P2 |
 | `protoncord.navigation` | The channel open in the main view and each change, and the channel Phoenix starts in (live, v1). Next: opening a channel in the running window; server, channel, DM and member list decorations, ordering and badges. | P2 |
