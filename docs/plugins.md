@@ -340,6 +340,18 @@ Picking a sticker, in the sticker picker or from the suggestions while you type,
 
 Right-click a server emoji in a message: **Copy Emoji Markdown** copies `<:name:id>`, or `<a:name:id>` for an animated one. Standard emojis have no markdown of their own and get no item. Right-clicking an emoji in the emoji picker is not done yet.
 
+## FavEmojiFirst
+
+Typing `:name` in the message box lists your favourite emojis that match first; the others follow in Phoenix's order, and the list is as long as before. A favourite Phoenix would have cut from the list comes into it. A new favourite shows within about 30 seconds.
+
+## SaveFavoriteGIFs
+
+**Save All** on its settings page downloads every favourite GIF of yours and asks where to save them, in one ZIP archive, numbered latest first. `favorites.txt` in the archive lists every favourite's link, so one it could not download (gone from its host, or on a host it may not reach) is still there. Up to 184 MB in all.
+
+## GuildPickerDumper
+
+**Download Emojis and Stickers** on a server's menu downloads the server's own emojis and stickers and asks where to save them, in one ZIP archive with an `emojis` and a `stickers` folder, each file named after the emoji or sticker. Animated ones are saved as GIFs.
+
 ## CustomRPC
 
 Adds an activity of your own to what your profile shows, such as Playing Something: a name, a type (Playing, Listening, Watching, Competing or Streaming), details, a state, the time since it started, and with an application of your own its images and up to two buttons. Changes go to Discord within a few seconds, and switching the plugin off takes the activity away. Others see it only while **Activity Privacy → Share my activity** is on; otherwise Discord keeps it hidden.

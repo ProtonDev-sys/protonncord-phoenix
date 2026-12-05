@@ -379,6 +379,11 @@ pub(super) unsafe extern "C" fn desktop_ask(
     })
 }
 
+/// The most bytes `save_file` writes: more than other calls carry, as an
+/// archive of downloads can be large, yet within the sandbox's 256 MiB
+/// frames.
+const MAX_SAVE: usize = 192 << 20;
+
 pub(super) unsafe extern "C" fn desktop_save_file(context: *mut c_void, name: PcStr, bytes: PcBytes) -> Status {
     catch_host_status(|| {
         let (context, _guard) = match enter(context, "desktop") {
@@ -388,7 +393,9 @@ pub(super) unsafe extern "C" fn desktop_save_file(context: *mut c_void, name: Pc
         if !context.granted().scopes.allows_desktop("save") {
             return DENIED;
         }
-        let (Ok(name), Ok(bytes)) = (pc_str(name, "file name"), pc_bytes(bytes)) else {
+        // SAFETY: the plugin lends the bytes for this call.
+        let bytes = if bytes.length <= MAX_SAVE { unsafe { bytes.as_slice() }.ok() } else { None };
+        let (Ok(name), Some(bytes)) = (pc_str(name, "file name"), bytes) else {
             return INVALID_ARGUMENT;
         };
         let Some((name, extension)) = desktop::file_name(name) else {

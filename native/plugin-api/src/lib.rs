@@ -2743,7 +2743,9 @@ mod tests {
         assert_eq!(size_of::<ThemeApiV1>(), 48);
         assert_eq!(std::mem::offset_of!(ExpressionsApiV1, set_rules), 16);
         assert_eq!(std::mem::offset_of!(ExpressionsApiV1, react), 24);
-        assert_eq!(size_of::<ExpressionsApiV1>(), 32);
+        assert_eq!(std::mem::offset_of!(ExpressionsApiV1, favorites), 32);
+        assert_eq!(std::mem::offset_of!(ExpressionsApiV1, server), 40);
+        assert_eq!(size_of::<ExpressionsApiV1>(), 48);
         assert_eq!(size_of::<PluginDescriptorV1>(), 104);
     }
 

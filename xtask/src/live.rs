@@ -621,7 +621,7 @@ pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str
 /// `top` to `bottom`: one to three rows that are each one even colour
 /// across the middle of the column, unlike the even background just above
 /// and below.
-fn rail_separator(capture: &screen::Capture, rail: i32, top: i32, bottom: i32) -> Option<i32> {
+pub(crate) fn rail_separator(capture: &screen::Capture, rail: i32, top: i32, bottom: i32) -> Option<i32> {
     let row = |y: i32| -> Option<[i32; 3]> {
         if y < 0 || y >= capture.height {
             return None;

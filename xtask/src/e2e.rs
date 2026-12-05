@@ -346,7 +346,8 @@ impl Ui<'_> {
     /// Clicks Settings on the plugin titled `title`: the button on its
     /// row, right of its name and the line about it.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
-        let title = self.wait_for(|text| text.eq_ignore_ascii_case(title), &format!("{title} on the Plugins page"), name)?;
+        // OCR reads a capital I as l now and then, as in "SaveFavoriteGlFs".
+        let title = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
         let (_, lines) = self.read(name)?;
         let (x, y) = lines
             .iter()

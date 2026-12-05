@@ -1,0 +1,25 @@
+{
+  "id": "protonncord.save-favorite-gifs",
+  "name": "SaveFavoriteGIFs",
+  "version": "0.1.0",
+  "library": "protonncord_save_favorite_gifs_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["expressions", "net", "desktop", "settings"],
+  "permissions": {
+    "account": ["expressions"],
+    "desktop": ["save"],
+    "net": ["media.tenor.com", "c.tenor.com", "media.giphy.com", "i.giphy.com", "media0.giphy.com", "media1.giphy.com", "media2.giphy.com", "media3.giphy.com", "media4.giphy.com", "static.klipy.com", "media.discordapp.net", "cdn.discordapp.com", "images-ext-1.discordapp.net", "images-ext-2.discordapp.net", "i.imgur.com"]
+  },
+  "description": "Save all your favourite GIFs at once, in one ZIP archive.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Emotes", "Utility"],
+  "settings": {
+    "title": "SaveFavoriteGIFs",
+    "description": "Save all your favourite GIFs at once, in one ZIP archive.",
+    "items": [
+      {"kind": "button", "id": "save", "title": "Favourite GIFs", "subtitle": "Downloads them and asks where to save the archive", "label": "Save All"}
+    ]
+  }
+}

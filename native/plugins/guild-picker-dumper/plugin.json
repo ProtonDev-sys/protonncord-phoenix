@@ -1,0 +1,26 @@
+{
+  "id": "protonncord.guild-picker-dumper",
+  "name": "GuildPickerDumper",
+  "version": "0.1.0",
+  "library": "protonncord_guild_picker_dumper_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "expressions", "net", "desktop", "settings"],
+  "permissions": {
+    "discord": ["interface"],
+    "account": ["expressions"],
+    "desktop": ["save"],
+    "net": ["cdn.discordapp.com", "media.discordapp.net"]
+  },
+  "description": "Save a server's own emojis and stickers, from its menu, in one ZIP archive.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Emotes", "Servers", "Utility"],
+  "settings": {
+    "title": "GuildPickerDumper",
+    "description": "Save a server's own emojis and stickers, from its menu, in one ZIP archive.",
+    "items": [
+      {"kind": "text", "title": "Download Emojis and Stickers", "subtitle": "On a server's menu: emojis and stickers go in folders of their own"}
+    ]
+  }
+}

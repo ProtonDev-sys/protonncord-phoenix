@@ -614,6 +614,8 @@ impl PluginContext {
                 context: null_mut(),
                 set_rules: extensions::expressions_set_rules,
                 react: extensions::expressions_react,
+                favorites: extensions::expressions_favorites,
+                server: extensions::expressions_server,
             },
             chat: ChatApiV1 {
                 struct_size: size_of::<ChatApiV1>() as u32,

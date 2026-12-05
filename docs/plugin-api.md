@@ -63,6 +63,7 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `account: profiles` | Profiles | See the profiles you open. |
 | `account: friends` | Friends | Make, list and revoke the account's friend invites. |
 | `account: activity` | Activity | Learn what the account is listening to on Spotify. |
+| `account: expressions` | Favourites | See the account's favourite GIFs, emojis and stickers, and a server's own emojis and stickers. |
 | `api: quests` | Discord API | Make requests as the user to the quest routes. |
 | `discord: interface` | Interface | Add to Discord's interface or take parts of it away. |
 | `discord: notifications` | Notifications | Show notifications and play sounds. |
@@ -279,7 +280,7 @@ What a sandboxed plugin can no longer do for itself, done by the host as far as 
 - `edit_file(name)` (`edit`) opens a file from the plugin's own data folder in Windows' Notepad, by its name there. The same five seconds apply.
 - `show(dialog, &outcome)` (`dialogs`) shows a read-only window of text with up to five buttons and waits for it to close: `PC_DIALOG_CLOSED`, `PC_DIALOG_INVALIDATED` or `PC_DIALOG_BUTTON + n`. With `PC_DIALOG_MARKDOWN` the body's bold, italic, strikethrough and code markdown is shown as formatting; nothing in the text can become a link or a control. An optional PNG or JPEG is shown under the text: at most 4 MiB, 4096 pixels a side and four million pixels, stripped to its picture data before it is decoded; `PC_UNSUPPORTED` if it cannot be shown. The optional `active` callback is asked about twice a second, on the thread that called `show`, whether the dialog is still wanted; 0 closes it.
 - `ask(title, accept, active, user, sink)` (`dialogs`) asks for one line of text; `PC_CANCELLED` if the user closed it instead.
-- `save_file(name, bytes)` (`save`) opens Windows' Save dialog starting from the suggested name and writes the bytes where the user chooses. The file keeps the suggested name's extension, is marked as coming from the internet, and cannot be something Windows runs (`.exe`, `.bat`, `.lnk`, `.js` and the like are `PC_INVALID_ARGUMENT`). `PC_CANCELLED` if the user chose nowhere.
+- `save_file(name, bytes)` (`save`) opens Windows' Save dialog starting from the suggested name and writes the bytes, at most 192 MiB (`PC_INVALID_ARGUMENT` beyond), where the user chooses. The file keeps the suggested name's extension, is marked as coming from the internet, and cannot be something Windows runs (`.exe`, `.bat`, `.lnk`, `.js` and the like are `PC_INVALID_ARGUMENT`). `PC_CANCELLED` if the user chose nowhere.
 - `read_file(path, max, sink)` reads a file listed under `permissions.read`, or in a folder listed there. The path may start with a `%VARIABLE%` that one of the plugin's own `read` entries starts with: the host fills it in from Phoenix's environment, so the plugin needs neither the variable nor the `environment` permission to read there. `PC_NOT_FOUND` when there is no such file or the variable is not set, `PC_BUFFER_TOO_SMALL` when it is larger than `max`. Paths that pass through a link or junction are refused.
 - `protect(data, entropy, sink)` and `unprotect(data, entropy, sink)` (`protected`, since 1.7) have Windows encrypt bytes for the user's account on this PC, and decrypt what it encrypted for that account: `CryptProtectData` and `CryptUnprotectData` without any window, with `entropy` mixed in when it is not empty. `unprotect` opens what any program sealed for the account, which is what the permission says; `PC_ERROR` when Windows will not. For a plugin's own secrets `protoncord.secrets` needs no permission and binds them to the plugin.
 
@@ -557,6 +558,7 @@ How Phoenix offers emojis, stickers and GIFs, changed by rules. The host applies
 | Key | Value | What it does |
 |---|---|---|
 | `emoji_autocomplete` | `{"servers": "none"}` | Typing `:name` in the message box offers only standard emojis. The list is as long as before. `"all"` is Phoenix's own way. |
+| `emoji_autocomplete` | `{"favorites": "first"}` | The account's favourite emojis that match come first, each group in Phoenix's order, and the list is as long as before. A favourite Phoenix would have cut from the list can come into it. The host reads the favourites from the account's settings when the rule is set and again, at most every 30 seconds, while the list is shown, so a new favourite shows a little later. `"mixed"` is Phoenix's own way. Both keys can be given in one object. |
 | `gif_picker` | `{"pick": "insert"}` | Picking a GIF puts its link in the message box at the cursor, and nothing is sent. Phoenix puts it in itself. `"send"` is Phoenix's own way. |
 | `sticker_picker` | `{"pick": "insert"}` | Picking a sticker, in the picker or from the suggestions while typing, closes the picker, sends nothing and types the sticker's link (`https://media.discordapp.net/stickers/<id>.<png, gif or json>`) into the message box a moment later. The pick is the user's click: the plugin needs neither `messages: rewrite` nor a click of its own, as `insert_text` does. `"send"` is Phoenix's own way. |
 
@@ -573,6 +575,16 @@ In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "n
 - Nothing happens, with a warning in the log, before Phoenix has shown a conversation.
 
 `react` was appended to the v1 table in ABI 1.9 (method 411); a plugin checks `struct_size` before calling it, which the Rust wrapper does. In Rust: `host.expressions()?.react(channel, message, "💀")?` and `.unreact(...)`.
+
+`favorites(kind, sink)` writes the account's favourites of one kind as JSON, read from its settings on Discord (at most 30 seconds old):
+
+- `PC_FAVORITE_GIFS`: an array of `{"url", "src", "format", "width", "height"}`, the latest first. `url` is the link Discord shows, `src` the media file (format 1 an image, 2 a video).
+- `PC_FAVORITE_EMOJIS`: an array of strings, each a standard emoji's name or a server emoji's ID.
+- `PC_FAVORITE_STICKERS`: an array of sticker IDs as strings.
+
+`server(guild, sink)` writes a server's own emojis and stickers, as Discord gives them to its members: `{"emojis": [{"id", "name", "animated"}], "stickers": [{"id", "name", "format_type"}]}`. `PC_NOT_FOUND` for a server the account is not in.
+
+Both run on Phoenix's signed-in session (the host never exposes it), so they block: call them from a task or a handler. `PC_INVALID_STATE` before Phoenix has made a signed-in request or when Discord does not answer; `PC_INVALID_ARGUMENT` for an unknown kind or a zero ID. Both need `account: expressions`. They were appended to the v1 table in ABI 1.9 (methods 412 and 413) after `react`; the Rust wrapper checks `struct_size`. In Rust: `host.expressions()?.favorites(FAVORITE_GIFS)?` and `.server(guild)?`, which return the JSON as a `String`.
 
 ### `protoncord.profiles` v1 (`profiles`, since 1.9)
 
