@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.spotify-share-commands",
+  "name": "SpotifyShareCommands",
+  "version": "0.1.0",
+  "library": "protonncord_spotify_share_commands_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["commands", "actions", "desktop", "tasks", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["send"], "account": ["activity"], "desktop": ["dialogs"] },
+  "description": "Sends links to what you are listening to on Spotify.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Media", "Commands"],
+  "settings": {
+    "title": "SpotifyShareCommands",
+    "description": "Sends links to what you are listening to on Spotify.",
+    "items": [
+      {"kind": "section", "title": "Commands"},
+      {"kind": "text", "title": "/track", "subtitle": "Sends the Spotify link of the song you are listening to"},
+      {"kind": "text", "title": "/album", "subtitle": "Sends the Spotify link of its album"},
+      {"kind": "text", "title": "/artist", "subtitle": "Sends the Spotify link of its artist"}
+    ]
+  }
+}

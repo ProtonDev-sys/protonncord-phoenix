@@ -408,6 +408,42 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_reply),
 }, Check {
+    folder: "repeat-messages",
+    lines: &["[protonncord.repeat-messages] active", "repeated a message"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(repeat_a_line),
+}, Check {
+    folder: "bypass-pin-prompt",
+    lines: &["[protonncord.bypass-pin-prompt] active", "pinned a message", "unpinned a message"],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(pin_and_unpin),
+}, Check {
+    folder: "at-someone",
+    lines: &["[protonncord.at-someone] active", "mentioned someone at random"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(mention_someone),
+}, Check {
+    folder: "scheduled-messages",
+    lines: &["[protonncord.scheduled-messages] active", "scheduled a message", "sent a scheduled message"],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(schedule_a_line),
+}, Check {
+    folder: "friend-invites",
+    lines: &["[protonncord.friend-invites] active", "listed your friend invites", "created a friend invite", "revoked friend invites"],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(make_and_revoke_a_friend_invite),
+}, Check {
+    folder: "spotify-share-commands",
+    lines: &["[protonncord.spotify-share-commands] active", "ran /track"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(share_a_track),
+}, Check {
     // Phoenix asks every ten seconds whether there was input.
     folder: "custom-idle",
     lines: &[
@@ -1537,6 +1573,152 @@ fn send_a_reply(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
+/// Repeats a sent line from its menu and checks it shows twice.
+fn repeat_a_line(phoenix: &Phoenix, captures: &Path) -> Result {
+    let line = pick_from_a_message_menu(phoenix, captures, "repeat", "repeat target", "Repeat")?;
+    phoenix.wait_for_log("repeated a message", 1, Duration::from_secs(15))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let lines = shown(window, captures, "repeat-shown")?;
+    match lines.iter().filter(|shown| shown.text.contains(stamp)).count() {
+        2.. => Ok(()),
+        count => Err(format!("\"{line}\" shows {count} times, not twice")),
+    }
+}
+
+/// Pins a sent line from its menu, then unpins it the same way, so the
+/// conversation's pins are as they were.
+fn pin_and_unpin(phoenix: &Phoenix, captures: &Path) -> Result {
+    let line = pick_from_a_message_menu(phoenix, captures, "pin", "pin target", "Pin or Unpin")?;
+    phoenix.wait_for_log("pinned a message", 1, Duration::from_secs(15))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    thread::sleep(Duration::from_secs(3));
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    pick_on_a_shown_line(window, captures, "unpin", stamp, "Pin or Unpin")?;
+    phoenix.wait_for_log("unpinned a message", 1, Duration::from_secs(15))
+}
+
+/// Sends a line with `@someone` in it and checks it went out as a mention.
+fn mention_someone(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "someone", "someone check @someone")?;
+    phoenix.wait_for_log("mentioned someone at random", 1, Duration::from_secs(15))?;
+    let shown = stamped_line(&lines, &line)?;
+    if shown.contains("@someone") {
+        return Err(format!("the sent line still reads {shown:?}"));
+    }
+    println!("Sent as {shown:?}.");
+    Ok(())
+}
+
+/// Schedules a line for a few seconds on, checks the notice says when, and
+/// waits for it to be sent.
+fn schedule_a_line(phoenix: &Phoenix, captures: &Path) -> Result {
+    const VK_TAB: usize = 0x09;
+    const SCAN_TAB: isize = 0x0F;
+    let window = open_the_test_dm(phoenix, captures, "schedule")?;
+    let message = format!("scheduled check {}", stamp());
+    screen::type_text(window, "/send-lat");
+    let lines = shown(window, captures, "schedule-listed")?;
+    if !lines.iter().any(|line| line.text.contains("send-later message")) {
+        return Err("Phoenix does not list /send-later while typing it".into());
+    }
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(1));
+    screen::type_text(window, &format!("message:{message}"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_key(window, VK_TAB, SCAN_TAB);
+    thread::sleep(Duration::from_secs(1));
+    screen::type_text(window, " in:10s");
+    shown(window, captures, "schedule-typed")?;
+    screen::press_enter(window);
+    let notice = read_notice(phoenix, captures, "/send-later", "schedule-notice")?;
+    // OCR sometimes splits the notice's first word.
+    if !notice.join("").contains("eduled for") {
+        return Err(format!("the notice reads {notice:?}, not when the message is sent"));
+    }
+    phoenix.wait_for_log("sent a scheduled message", 1, Duration::from_secs(40))?;
+    thread::sleep(Duration::from_secs(3));
+    let lines = shown(window, captures, "schedule-sent")?;
+    if !lines.iter().any(|shown| shown.text.contains(&message)) {
+        return Err(format!("\"{message}\" is not shown as sent"));
+    }
+    Ok(())
+}
+
+/// Runs a command with no options and returns the text of the window it
+/// opens, which it closes.
+fn command_window(phoenix: &Phoenix, window: HWND, captures: &Path, typed: &str, title: &str, name: &str) -> Result<String> {
+    screen::type_text(window, typed);
+    shown(window, captures, &format!("{name}-listed"))?;
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    let (opened, lines) = plugin_window(phoenix, captures, title, name)?;
+    screen::close(opened);
+    thread::sleep(Duration::from_secs(1));
+    Ok(lines.iter().map(|shown| shown.text.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// Lists the account's friend invites. With none, makes one and revokes
+/// them all again; invites the account has of its own are left alone. The
+/// plugin's log says what each window showed: OCR misreads the selected
+/// text in them.
+fn make_and_revoke_a_friend_invite(phoenix: &Phoenix, captures: &Path) -> Result {
+    const TITLE: &str = "Friend invites";
+    const NONE: &str = "listed your friend invites: 0";
+    let window = open_the_test_dm(phoenix, captures, "invites")?;
+    command_window(phoenix, window, captures, "/view-friend-inv", TITLE, "invites-before")?;
+    phoenix.wait_for_log("listed your friend invites", 1, Duration::from_secs(5))?;
+    if !phoenix.log().contains(NONE) {
+        println!("The account has friend invites of its own, so none was made or revoked.");
+        return Ok(());
+    }
+    command_window(phoenix, window, captures, "/create-friend-inv", TITLE, "invites-made")?;
+    phoenix.wait_for_log("created a friend invite", 1, Duration::from_secs(5))?;
+    command_window(phoenix, window, captures, "/revoke-friend-inv", TITLE, "invites-revoked")?;
+    phoenix.wait_for_log("revoked friend invites", 1, Duration::from_secs(5))?;
+    command_window(phoenix, window, captures, "/view-friend-inv", TITLE, "invites-after")?;
+    phoenix.wait_for_log(NONE, 2, Duration::from_secs(5))
+}
+
+/// Runs `/track` in the @Protonn DM. With something playing on Spotify its
+/// link is sent; otherwise a window says why, which is closed.
+fn share_a_track(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "track")?;
+    screen::type_text(window, "/trac");
+    let lines = shown(window, captures, "track-listed")?;
+    if !lines.iter().any(|line| line.text.contains("track")) {
+        return Err("Phoenix does not list /track while typing it".into());
+    }
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = phoenix.log();
+        if log.contains("sent the track's link") {
+            thread::sleep(Duration::from_secs(5));
+            let lines = shown(window, captures, "track-sent")?;
+            return if lines.iter().any(|line| line.text.contains("open.spotify.com/track")) {
+                Ok(())
+            } else {
+                Err("the track's link is not shown as sent".into())
+            };
+        }
+        if log.contains("nothing is playing on Spotify") || log.contains("no Spotify account is linked") {
+            let (opened, lines) = plugin_window(phoenix, captures, "Spotify", "track-window")?;
+            screen::close(opened);
+            let read: Vec<&str> = lines.iter().map(|shown| shown.text.as_str()).collect();
+            println!("Nothing to share; the window read {read:?}.");
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err("/track neither sent a link nor said why".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// Writes a command to CustomCommands' file, waits for Phoenix to list it,
 /// and sends it in the @Protonn DM with its option filled in.
 fn send_a_custom_command(phoenix: &Phoenix, captures: &Path) -> Result {
@@ -2621,6 +2803,13 @@ fn click_item(window: HWND, captures: &Path, name: &str, shown: &[screen::Line],
     thread::sleep(Duration::from_secs(2));
     screen::capture(window)?.save(&captures.join(format!("{name}-clicked.bmp")));
     Ok(())
+}
+
+/// Right-clicks the lowest shown line holding `stamp` and picks `item` from
+/// its menu.
+fn pick_on_a_shown_line(window: HWND, captures: &Path, name: &str, stamp: &str, item: &str) -> Result {
+    let lines = screen::read_text(&screen::capture(window)?)?;
+    pick_from_the_menu(window, captures, name, stamp, &lines, item)
 }
 
 /// Hides a sent line from its menu and checks it is gone while the chat is

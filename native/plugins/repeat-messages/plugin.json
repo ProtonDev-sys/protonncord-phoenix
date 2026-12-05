@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.repeat-messages",
+  "name": "RepeatMessages",
+  "version": "0.1.0",
+  "library": "protonncord_repeat_messages_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "actions", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["read_selected", "send"] },
+  "description": "Sends a message again from its menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat"],
+  "settings": {
+    "title": "RepeatMessages",
+    "description": "Sends a message again from its menu.",
+    "items": [
+      {"kind": "section", "title": "Message menu"},
+      {"kind": "text", "title": "Repeat", "subtitle": "Sends the message's text again"},
+      {"kind": "text", "title": "Repeat and Reply", "subtitle": "Sends it again as a reply to it"}
+    ]
+  }
+}

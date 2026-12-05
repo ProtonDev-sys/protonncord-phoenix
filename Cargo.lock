@@ -857,6 +857,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-at-someone-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-auto-codeblock-language-plugin"
 version = "0.3.0"
 dependencies = [
@@ -880,6 +888,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "regex",
+]
+
+[[package]]
+name = "protonncord-bypass-pin-prompt-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1031,6 +1047,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-font-loader-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-friend-invites-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1362,6 +1386,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-repeat-messages-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-reply-ping-control-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1388,6 +1420,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-role-color-everywhere-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-scheduled-messages-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1480,6 +1520,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-spotify-share-commands-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

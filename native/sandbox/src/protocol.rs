@@ -158,6 +158,11 @@ pub mod host {
     pub const HEADER_REFRESH: u16 = 381;
     pub const EXPRESSIONS_REACT: u16 = 411;
     pub const CHAT_EDIT_MESSAGE: u16 = 440;
+    pub const ACTIONS_POST: u16 = 470;
+    pub const ACTIONS_PIN: u16 = 471;
+    pub const ACTIONS_MEMBERS: u16 = 472;
+    pub const ACTIONS_FRIEND_INVITES: u16 = 473;
+    pub const ACTIONS_NOW_PLAYING: u16 = 474;
 
     pub const PROFILES_SET_HOOK: u16 = 530;
     pub const PROFILES_GET: u16 = 531;
@@ -197,8 +202,8 @@ pub const INTERFACES: [&str; 31] = [
     protoncord_phoenix_api::HEADER_INTERFACE_NAME,
     protoncord_phoenix_api::EXPRESSIONS_INTERFACE_NAME,
     protoncord_phoenix_api::CHAT_INTERFACE_NAME,
-    // 25 and 26 are other interfaces' places in ABI 1.9.
-    "protoncord.reserved-25",
+    protoncord_phoenix_api::ACTIONS_INTERFACE_NAME,
+    // 26 is another interface's place in ABI 1.9.
     "protoncord.reserved-26",
     protoncord_phoenix_api::PROFILES_INTERFACE_NAME,
     protoncord_phoenix_api::NAVIGATION_INTERFACE_NAME,
@@ -232,6 +237,7 @@ pub const COMMANDS: usize = 21;
 pub const HEADER: usize = 22;
 pub const EXPRESSIONS: usize = 23;
 pub const CHAT: usize = 24;
+pub const ACTIONS: usize = 25;
 pub const PROFILES: usize = 27;
 pub const NAVIGATION: usize = 28;
 pub const PRESENCE: usize = 30;

@@ -1,0 +1,13 @@
+[package]
+name = "protonncord-repeat-messages-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+protoncord-phoenix-api.workspace = true
+protonncord-plugin-kit.workspace = true

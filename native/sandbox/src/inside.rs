@@ -1083,6 +1083,83 @@ unsafe extern "C" fn theme_set_layer(_: *mut c_void, layer: PcStr) -> Status {
     })
 }
 
+unsafe extern "C" fn actions_post(
+    _: *mut c_void,
+    channel: PcId,
+    text: PcStr,
+    reply_to: PcId,
+    flags: u32,
+    message: *mut PcId,
+) -> Status {
+    if message.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the text for this call; `message` was checked.
+    let text = check!(unsafe { self::text(text) });
+    unsafe {
+        numbered(
+            ask(host::ACTIONS_POST, |request| {
+                request.u64(channel).str(text).u64(reply_to).u32(flags);
+            }),
+            message,
+        )
+    }
+}
+
+unsafe extern "C" fn actions_pin(_: *mut c_void, channel: PcId, message: PcId, action: u32, pinned: *mut u8) -> Status {
+    if pinned.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `pinned` was checked.
+    unsafe {
+        numbered(
+            ask(host::ACTIONS_PIN, |request| {
+                request.u64(channel).u64(message).u32(action);
+            }),
+            pinned,
+        )
+    }
+}
+
+unsafe extern "C" fn actions_members(_: *mut c_void, channel: PcId, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the sink was checked.
+    unsafe {
+        written(
+            ask(host::ACTIONS_MEMBERS, |request| {
+                request.u64(channel);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn actions_friend_invites(_: *mut c_void, action: u32, code: PcStr, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the code for this call; the sink was checked.
+    let code = check!(unsafe { text(code) });
+    unsafe {
+        written(
+            ask(host::ACTIONS_FRIEND_INVITES, |request| {
+                request.u32(action).str(code);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn actions_now_playing(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the sink was checked.
+    unsafe { written(ask(host::ACTIONS_NOW_PLAYING, |_| {}), sink) }
+}
+
 unsafe extern "C" fn commands_set(
     _: *mut c_void,
     commands: *const CommandV1,
@@ -1740,6 +1817,7 @@ struct Tables {
     navigation: NavigationApiV1,
     presence: PresenceApiV1,
     chat: ChatApiV1,
+    actions: ActionsApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1776,6 +1854,7 @@ impl Tables {
             protocol::NAVIGATION => (&raw const self.navigation).cast(),
             protocol::PRESENCE => (&raw const self.presence).cast(),
             protocol::CHAT => (&raw const self.chat).cast(),
+            protocol::ACTIONS => (&raw const self.actions).cast(),
             _ => null(),
         }
     }
@@ -2031,6 +2110,16 @@ static TABLES: Tables = Tables {
         version: CHAT_INTERFACE_VERSION,
         context: null_mut(),
         edit_message: chat_edit_message,
+    },
+    actions: ActionsApiV1 {
+        struct_size: size_of::<ActionsApiV1>() as u32,
+        version: ACTIONS_INTERFACE_VERSION,
+        context: null_mut(),
+        post: actions_post,
+        pin: actions_pin,
+        members: actions_members,
+        friend_invites: actions_friend_invites,
+        now_playing: actions_now_playing,
     },
 };
 
