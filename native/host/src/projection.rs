@@ -1227,9 +1227,10 @@ impl SwapGuard {
     }
 }
 
-/// The message at `src_msg` with `text` in place of its own, its
-/// attachments and embeds kept, as a new `Arc<Message>` and its
-/// `Arc<PreparedMessage>`, both kept for the life of Phoenix.
+/// The message at `src_msg` with `text` in place of its own, and its
+/// attachments and embeds kept or, with `drop_media`, left out, as a new
+/// `Arc<Message>` and its `Arc<PreparedMessage>`, both kept for the life of
+/// Phoenix.
 ///
 /// # Safety
 /// As `materialize`, on Phoenix's UI thread inside the row renderer.
@@ -1243,13 +1244,16 @@ pub(crate) unsafe fn rebuild_with_text(
     message: u64,
     author: u64,
     text: &str,
+    drop_media: bool,
 ) -> Option<(usize, usize)> {
     let payload = ReadyPayload {
         generation: 0,
         json_full: build_synthetic_message_json(channel, message, author, text, &[], &[]),
         json_no_embeds: String::new(),
-        replace_attachments: false,
-        replace_embeds: false,
+        // The synthetic message has none: swapping its lists in leaves the
+        // row without any.
+        replace_attachments: drop_media,
+        replace_embeds: drop_media,
         flags: 0,
     };
     unsafe { materialize(ops, src_msg, row_ctx, app_cx, &payload) }

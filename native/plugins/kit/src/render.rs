@@ -73,6 +73,8 @@ pub struct Change {
     pub accessories: Vec<String>,
     /// Take the message out of chat (needs `messages: hide`).
     pub hide: bool,
+    /// Draw the message without its attachments and embeds.
+    pub hide_media: bool,
 }
 
 impl Change {
@@ -88,8 +90,12 @@ impl Change {
         Self { accessories: vec![text.into()], ..Self::default() }
     }
 
+    pub fn hide_media() -> Self {
+        Self { hide_media: true, ..Self::default() }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.content.is_none() && self.accessories.is_empty() && !self.hide
+        self.content.is_none() && self.accessories.is_empty() && !self.hide && !self.hide_media
     }
 
     /// The renderer's answer, or `None` when it changes nothing.
@@ -106,6 +112,9 @@ impl Change {
         }
         if self.hide {
             answer["hide"] = json!(true);
+        }
+        if self.hide_media {
+            answer["hide_media"] = json!(true);
         }
         Some(answer.to_string())
     }
@@ -138,6 +147,7 @@ mod tests {
     fn an_answer_holds_only_what_changes() {
         assert_eq!(Change::default().answer(), None);
         assert_eq!(Change::hide().answer().as_deref(), Some(r#"{"hide":true}"#));
+        assert_eq!(Change::hide_media().answer().as_deref(), Some(r#"{"hide_media":true}"#));
         assert_eq!(change_content(SHOWN, |_| Some("hi".into())), None);
         assert_eq!(change_content(SHOWN, |_| Some("ho".into())).as_deref(), Some(r#"{"content":"ho"}"#));
     }

@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.hide-messages",
+  "name": "HideMessages",
+  "version": "0.1.0",
+  "library": "protonncord_hide_messages_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display", "hide"], "discord": ["interface"] },
+  "description": "Hide messages from chat.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "HideMessages",
+    "description": "Hide messages from chat.",
+    "items": [
+      {"kind": "section", "title": "Hidden messages", "subtitle": "Hide Message on a message's menu takes it out of chat"},
+      {"kind": "switch", "id": "keep", "title": "Keep hidden", "subtitle": "Still hidden after Phoenix restarts", "checked": false}
+    ]
+  }
+}

@@ -195,6 +195,7 @@ struct Output {
     content: Option<String>,
     accessories: Vec<String>,
     hide: bool,
+    hide_media: bool,
 }
 
 /// A renderer's answer, if it is one the host draws.
@@ -208,6 +209,8 @@ struct Answer {
     /// The text to draw instead, with any accessories under it.
     text: Option<String>,
     hide: bool,
+    /// Draw the message without its attachments and embeds.
+    hide_media: bool,
 }
 
 /// An accessory as one line of Discord's small text.
@@ -232,6 +235,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
     let mut content = snapshot.content.clone();
     let mut changed = false;
     let mut hide = false;
+    let mut hide_media = false;
     let mut accessories = Vec::new();
     for (may_hide, render) in renderers {
         let json = snapshot.describe(&content);
@@ -245,6 +249,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
             changed = true;
         }
         hide |= *may_hide && output.hide;
+        hide_media |= output.hide_media;
         for accessory in output.accessories {
             if accessories.len() < MAX_ACCESSORIES
                 && let Some(line) = accessory_line(&accessory)
@@ -253,7 +258,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
             }
         }
     }
-    let text = (changed || !accessories.is_empty()).then(|| {
+    let text = (changed || !accessories.is_empty() || hide_media).then(|| {
         let mut text = content;
         for line in accessories {
             if !text.is_empty() {
@@ -263,7 +268,7 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
         }
         text
     });
-    Answer { text, hide }
+    Answer { text, hide, hide_media }
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +376,7 @@ fn answer(job: Job) {
     }
     entry.pending = false;
     let before = entry.answer.as_deref().cloned().unwrap_or_default();
-    let redraw = before.text != answer.text;
+    let redraw = before.text != answer.text || before.hide_media != answer.hide_media;
     let refilter = before.hide != answer.hide;
     entry.answer = Some(Arc::new(answer.clone()));
     if redraw {
@@ -592,7 +597,9 @@ pub(crate) unsafe fn prepare_row(
             let author = unsafe {
                 msg.add(OFF_AUTHOR).cast::<*const u8>().read().add(OFF_USER_ID).cast::<u64>().read()
             };
-            let built = unsafe { projection::rebuild_with_text(ops, msg, row_ctx, app_cx, channel, id, author, text)? };
+            let built = unsafe {
+                projection::rebuild_with_text(ops, msg, row_ctx, app_cx, channel, id, author, text, answer.hide_media)?
+            };
             let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = cache.entries.get_mut(&id) {
                 entry.drawn = Some((Arc::clone(&answer), built.0, built.1));
@@ -657,6 +664,14 @@ mod tests {
         assert!(!combine(&snapshot("x"), &[(false, hide())]).hide);
         let answer = combine(&snapshot("x"), &[(true, hide())]);
         assert!(answer.hide && answer.text.is_none());
+    }
+
+    #[test]
+    fn hiding_media_draws_the_text_without_it() {
+        let hide_media = renderer(|_| Some(r#"{"hide_media":true}"#.into()));
+        let answer = combine(&snapshot("x"), &[(false, hide_media)]);
+        assert!(answer.hide_media && !answer.hide);
+        assert_eq!(answer.text.as_deref(), Some("x"));
     }
 
     #[test]

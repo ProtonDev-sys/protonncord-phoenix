@@ -435,6 +435,30 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(type_an_emoji_name),
+}, Check {
+    folder: "hide-messages",
+    lines: &["[protonncord.hide-messages] active", "hid a message", "a plugin hid a message"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(hide_a_message),
+}, Check {
+    folder: "reveal-all-spoilers",
+    lines: &["[protonncord.reveal-all-spoilers] active", "revealed spoilers", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(reveal_a_spoiler),
+}, Check {
+    folder: "hide-attachments",
+    lines: &["[protonncord.hide-attachments] active", "hid a message's media", "showed a message's media"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(hide_and_show_media),
+}, Check {
+    folder: "image-link",
+    lines: &["[protonncord.image-link] active", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_an_image_link),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -1564,6 +1588,13 @@ fn squeezed(text: &str) -> String {
 fn pick_from_a_message_menu(phoenix: &Phoenix, captures: &Path, name: &str, text: &str, item: &str) -> Result<String> {
     let (line, lines) = send_a_line(phoenix, captures, name, text)?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    pick_from_the_menu(window, captures, name, &line, &lines, item)?;
+    Ok(line)
+}
+
+/// Opens the menu of the sent `line`, shown in `lines`, with a right-click
+/// and clicks `item` on it.
+fn pick_from_the_menu(window: HWND, captures: &Path, name: &str, line: &str, lines: &[screen::Line], item: &str) -> Result {
     let stamp = line.rsplit(' ').next().unwrap_or_default();
     let sent = lines
         .iter()
@@ -1590,7 +1621,150 @@ fn pick_from_a_message_menu(phoenix: &Phoenix, captures: &Path, name: &str, text
     screen::click(window, x, y);
     thread::sleep(Duration::from_secs(2));
     screen::capture(window)?.save(&captures.join(format!("{name}-clicked.bmp")));
-    Ok(line)
+    Ok(())
+}
+
+/// Hides a sent line from its menu and checks it is gone while the chat is
+/// still shown.
+fn hide_a_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    let line = pick_from_a_message_menu(phoenix, captures, "hide", "hide message check", "Hide Message")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("hide-after.bmp"));
+    let lines = screen::read_text(&capture)?;
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    if !lines.iter().any(|shown| squeezed(&shown.text).contains(&placeholder)) {
+        return Err("the conversation is no longer shown; see hide-after.bmp".into());
+    }
+    match stamped_line(&lines, &line) {
+        Ok(shown) => Err(format!("the hidden line is still shown: \"{shown}\"")),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Sends a line with a spoiler, reveals it from its menu and checks its
+/// text can be read.
+fn reveal_a_spoiler(phoenix: &Phoenix, captures: &Path) -> Result {
+    const SECRET: &str = "spoilersecret";
+    let (line, lines) = send_a_line(phoenix, captures, "spoiler", &format!("spoiler check ||{SECRET}||"))?;
+    if lines.iter().any(|shown| shown.text.contains(SECRET)) {
+        return Err("the spoiler can be read before it is revealed; see spoiler-sent.bmp".into());
+    }
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    pick_from_the_menu(window, captures, "spoiler", &line, &lines, "Reveal Spoilers")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let revealed = format!("spoiler check {SECRET} {stamp}");
+    capture_until(window, captures, "spoiler-revealed", |capture| {
+        screen::read_text(capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&revealed)))
+    })?;
+    Ok(())
+}
+
+/// The share of the band of `height` pixels under `top` drawn in the
+/// blurple of Discord's first default avatar.
+fn blurple_under(capture: &screen::Capture, top: i32, height: i32) -> f64 {
+    let mut blurple = 0u32;
+    let mut all = 0u32;
+    for y in (top..(top + height).min(capture.height)).step_by(2) {
+        for x in (0..capture.width).step_by(2) {
+            let [r, g, b] = capture.pixel(x, y);
+            all += 1;
+            blurple += u32::from(r.abs_diff(88) < 30 && g.abs_diff(101) < 30 && b > 200);
+        }
+    }
+    f64::from(blurple) / f64::from(all.max(1))
+}
+
+/// A capture of the window saved as `name`, and what it reads, with the
+/// chat at its newest messages: an image loading under the last one can
+/// leave Phoenix showing older ones.
+fn at_present(window: HWND, captures: &Path, name: &str) -> Result<(screen::Capture, Vec<screen::Line>)> {
+    let capture = screen::capture(window)?;
+    let lines = screen::read_text(&capture)?;
+    // The bar reads "You're Viewing Older Messages", with the Jump to Present
+    // button to its right, which OCR may read with it, alone, or not at all.
+    let button = lines.iter().find_map(|shown| {
+        let text = squeezed(&shown.text);
+        let (_, y) = shown.center();
+        if text.ends_with("jumptopresent") {
+            Some((shown.right - 60, y))
+        } else if text.contains("oldermessages") {
+            Some((shown.right + 70, y))
+        } else {
+            None
+        }
+    });
+    let Some((x, y)) = button else {
+        capture.save(&captures.join(format!("{name}.bmp")));
+        return Ok((capture, lines));
+    };
+    capture.save(&captures.join(format!("{name}-older.bmp")));
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(3));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    let lines = screen::read_text(&capture)?;
+    Ok((capture, lines))
+}
+
+/// The blurple under the sent line that reads `stamp`, in a new capture
+/// saved as `name`.
+fn media_under(window: HWND, captures: &Path, name: &str, stamp: &str) -> Result<(Vec<screen::Line>, f64)> {
+    let (capture, lines) = at_present(window, captures, name)?;
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("the sent line is not shown; see {name}.bmp"))?;
+    let share = blurple_under(&capture, sent.bottom, 260);
+    Ok((lines, share))
+}
+
+/// Sends a line with an image link, hides its media from its menu, checks
+/// the image is gone, then shows it again and checks it is back.
+fn hide_and_show_media(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "media")?;
+    let (line, _) = send_another(window, captures, "media", "hide media check https://cdn.discordapp.com/embed/avatars/0.png")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let (lines, before) = media_under(window, captures, "media-shown", stamp)?;
+    if before < 0.02 {
+        return Err(format!("no image is shown under the sent line ({:.1}%); see media-shown.bmp", before * 100.0));
+    }
+    pick_from_the_menu(window, captures, "media-hide", &line, &lines, "Hide Media")?;
+    thread::sleep(Duration::from_secs(2));
+    let (lines, hidden) = media_under(window, captures, "media-hidden", stamp)?;
+    if hidden > before / 4.0 {
+        return Err(format!("the image is still shown ({:.1}%, was {:.1}%); see media-hidden.bmp", hidden * 100.0, before * 100.0));
+    }
+    match below(&lines, stamp)?.first() {
+        Some(next) if next.text.contains("Media hidden") => {}
+        next => return Err(format!("the line under the sent one reads {:?}, not \"Media hidden\"", next.map(|line| &line.text))),
+    }
+    pick_from_the_menu(window, captures, "media-show", &line, &lines, "Show Media")?;
+    thread::sleep(Duration::from_secs(2));
+    let (_, shown) = media_under(window, captures, "media-back", stamp)?;
+    if shown < before / 2.0 {
+        return Err(format!("the image did not come back ({:.1}%, was {:.1}%); see media-back.bmp", shown * 100.0, before * 100.0));
+    }
+    println!("The image under the line: {:.1}%, hidden {:.1}%, back {:.1}%.", before * 100.0, hidden * 100.0, shown * 100.0);
+    Ok(())
+}
+
+/// Sends a message that is only a link to an image and checks the link is
+/// shown with the image.
+fn send_an_image_link(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "image")?;
+    let stamp = stamp();
+    screen::type_text(window, &format!("https://cdn.discordapp.com/embed/avatars/1.png?imagelink={stamp}"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    let (_, lines) = at_present(window, captures, "image-sent")?;
+    if !lines.iter().any(|shown| shown.text.contains(&stamp.to_string())) {
+        return Err("the image's link is not shown; see image-sent.bmp".into());
+    }
+    Ok(())
 }
 
 /// Waits for the clipboard to hold text other than `before`.

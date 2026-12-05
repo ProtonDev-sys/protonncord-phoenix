@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.reveal-all-spoilers",
+  "name": "RevealAllSpoilers",
+  "version": "0.1.0",
+  "library": "protonncord_reveal_all_spoilers_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"], "discord": ["interface"] },
+  "description": "Reveal every spoiler in a message, or in the whole chat.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "RevealAllSpoilers",
+    "description": "Reveal every spoiler in a message, or in the whole chat.",
+    "items": [
+      {"kind": "section", "title": "Menu items", "subtitle": "On each message's menu"},
+      {"kind": "switch", "id": "message", "title": "In the message", "subtitle": "Reveal Spoilers", "checked": true},
+      {"kind": "switch", "id": "chat", "title": "In the whole chat", "subtitle": "Reveal Spoilers in Chat: every message sent until then", "checked": true}
+    ]
+  }
+}

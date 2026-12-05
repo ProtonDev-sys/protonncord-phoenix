@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.image-link",
+  "name": "ImageLink",
+  "version": "0.1.0",
+  "library": "protonncord_image_link_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "A message that is only a link to an image shows the link as well as the image.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ImageLink",
+    "description": "A message that is only a link to an image shows the link as well as the image.",
+    "items": [
+      {"kind": "text", "title": "Image links", "subtitle": "Shown above the image, in messages that are only the link"}
+    ]
+  }
+}

@@ -122,13 +122,13 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned |
 | ValidUser | Active Developer | planned |
 | FindReply | Will also search for messages that @ the author directly | planned |
-| RevealAllSpoilers | Reveal all spoilers in a message by Ctrl-clicking a spoiler, or in the chat with Ctrl+Shift-click | planned |
+| RevealAllSpoilers | Reveal Spoilers on a message's menu reveals its text spoilers, and Reveal Spoilers in Chat every one in the conversation | done |
 | ContentWarning | Draws messages holding your trigger words as a spoiler, with the words named under them | done |
-| HideAttachments | Hide a message's attachments and embeds | planned |
-| HideMessages | Hide the hide button in the message popover | planned |
+| HideAttachments | Hide Media on a message's menu draws it without its attachments and embeds until Show Media. Upstream HideMedia | done |
+| HideMessages | Hide Message on a message's menu takes it out of chat until Phoenix restarts, or for good. Hiding DMs from the list is not done yet | done |
 | ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned |
 | UnsuppressEmbeds | Allows you to unsuppress embeds in messages | planned |
-| ImageLink | Never hide image links in messages, even if it's the only content | planned |
+| ImageLink | A message that is only an image link shows the link as well as the image | done |
 | MessageColors | Show hex codes as colour swatches | planned |
 | MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned |
 | Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
