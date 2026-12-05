@@ -270,6 +270,7 @@ impl Plans {
                     &sites.translation_menu,
                     &sites.translation_content,
                     &sites.translation_row,
+                    [&sites.menu_user, &sites.menu_channel, &sites.menu_guild],
                 )
             }),
             spotify: spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium),
@@ -408,6 +409,8 @@ fn stale(sites: &Sites, plans: &Plans) -> bool {
             ]
             .into_iter()
             .all(found))
+        || matches!(&plans.translation, Some(Ok(plan))
+            if plan.others_changed([&sites.menu_user, &sites.menu_channel, &sites.menu_guild]))
         || (plans.spotify.is_err() && found(&sites.spotify_pause) && found(&sites.spotify_premium))
         || (plans.blocked_messages.is_err()
             && [
@@ -573,6 +576,10 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
     };
     let always = |result: &Result<(), String>| Some(result.clone());
     let viewer = projection::viewer_status().and_then(Result::err);
+    // The other menus are hooked with the message menu, whose item builders
+    // they use.
+    let other_menu =
+        |kind| report.translation.clone().map(|menu| menu.and_then(|()| translation::menu_status(kind)));
     Ok(Hooks {
         elapsed: report.elapsed,
         cached: report.cached,
@@ -591,6 +598,9 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
             ("Message editor", report.editing.clone()),
             ("Translation", report.translation.clone().map(|menu| menu.and_then(|()| translation::translate_status()))),
             ("Message menu", report.translation.clone()),
+            ("User menu", other_menu(protoncord_phoenix_api::MENU_USER)),
+            ("Channel menu", other_menu(protoncord_phoenix_api::MENU_CHANNEL)),
+            ("Server menu", other_menu(protoncord_phoenix_api::MENU_GUILD)),
             ("Quests", always(&report.quests)),
             ("Spotify", always(&report.spotify)),
             ("Blocked messages", always(&report.blocked_messages)),

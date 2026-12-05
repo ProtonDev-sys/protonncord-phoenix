@@ -234,13 +234,13 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | InRole | See who has a role from its menu | planned: waits for a role menu in `protoncord.menus` |
 | AlwaysExpandRoles | Show all of someone's roles in their profile | planned: waits for profile popouts (Users and profiles) |
 | NoRoleHeaders | Member list without role headings | planned: needs Phoenix's member list (`state-core\member_list.rs`), which groups rows by role, found on both builds |
-| ServerInfo | A server's details from its menu | planned: waits for a server menu in `protoncord.menus`; Phoenix's server header already copies a server's details (`copy_server_info.rs`) |
+| ServerInfo | A server's details from its menu | planned: the server menu is in `protoncord.menus`, but no plugin interface gives a server's name, owner or counts yet; Phoenix's server header already copies a server's details (`copy_server_info.rs`) |
 | MemberCount | Show member count on the server tooltip | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and member counts, which no interface gives plugins yet |
 | BetterFolders | Display servers from folder on dedicated sidebar | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds |
 | PlainFolderIcon | Dont show the small guild icons in folders | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds; folders are laid out in `state-core\folders.rs` |
 | CustomFolderIcons | Customize folder icons with any png | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds |
-| ClientsideGuildIcons | Change server icons locally from the server right-click menu | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and waits for a server menu in `protoncord.menus` |
-| HideServers | Allows you to hide servers from the guild list and quick switcher by right clicking them | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds; hiding by right click waits for a server menu in `protoncord.menus` |
+| ClientsideGuildIcons | Change server icons locally from the server right-click menu | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds; its item can go on the server menu in `protoncord.menus` |
+| HideServers | Allows you to hide servers from the guild list and quick switcher by right clicking them | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds; hiding by right click can use the server menu in `protoncord.menus` |
 | ServerReview | Review unused servers, keep favourites, and group servers you use for emojis, stickers, or sounds | planned: needs each server's last use, which no interface gives plugins yet, and Phoenix's server list builder (`ui\rail*.rs`) found on both builds |
 | ServerSearch | Navigate your servers better with a quick search button | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds for the button; Phoenix's quick switcher (Ctrl+K) already finds servers |
 | ServerListIndicators | Online friends and server counts above the server list | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and friends' presence, which no interface gives plugins yet |
@@ -251,7 +251,7 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | CleanChannelName | Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel | planned: needs Phoenix's channel row (`ui\sidebar\channel_row_view.rs`) found on both builds |
 | CleanerChannelGroups | Hides all channels in collapsed categories, even if they have unread messages | planned: needs Phoenix's channel list builder (`ui\sidebar\channels.rs`, `ChannelListModel`) found on both builds |
 | ChannelBadges | Adds badges to channels based on their type | planned: needs Phoenix's channel row (`ui\sidebar\channel_row_view.rs`) found on both builds |
-| CopyChannelMention | Adds a context menu item to copy a channel or thread mention | planned: waits for a channel menu in `protoncord.menus` |
+| CopyChannelMention | Adds a context menu item to copy a channel or thread mention | done |
 | CopyRoleMention | Adds context menu items to copy role mentions | planned: waits for a role menu in `protoncord.menus` |
 | FastDeleteChannels | Delete channels and categories without confirming | planned: a check would delete channels, which tests may not do |
 | NewGuildSettings | Settings applied to servers you join: mute, hide events and more | planned: it acts on servers you join, and a check would join one, which tests may not do |
@@ -282,17 +282,17 @@ Needs: `protoncord.users` and `protoncord.profiles`
 | BetterActivities | Shows activity icons in the member list and allows showing all activities | planned: needs a place to draw icons in the member list, not found yet |
 | IgnoreActivities | Hide chosen games and activities from your status | planned: where Phoenix builds the activities it reports is not found yet |
 | ShowSongName | Shows song name instead of artist for Spotify activity | planned: where Phoenix draws a Spotify activity's title in the member list and profile is not found yet |
-| ViewIcons | Open avatars, banners and icons full size | planned: waits for the user menu (`api/menus-2`) and a viewer for an image by its address |
+| ViewIcons | Open avatars, banners and icons full size | planned: the user menu is in `protoncord.menus`; it waits for a viewer for an image by its address |
 | UnlockedAvatarZoom | Zoom avatars further | planned: the zoom limit of Phoenix's avatar crop is not found yet, and a check would open the account's profile editor |
 | AlwaysExpandProfiles | Always expands profile popouts to the full modal | planned: where a click on a name chooses the popout (`ui/view_tree/user_popout.rs`) over the full profile is not found yet |
 | BannersEverywhere | Profile banners in the member list | planned: needs a place to draw banners in the member list, not found yet |
 | FakeProfileThemes | Profile theme colours without Nitro, hidden in your bio | done |
 | NoProfileThemes | Completely removes Nitro profile themes from everyone but yourself | done |
-| CopyUserURLs | Adds a 'Copy User URL' option to the user context menu | planned: waits for the user menu (`api/menus-2`) |
-| CopyUserMention | Adds a button to copy user's mention on the user context menu, works best with ValidUser | planned: waits for the user menu (`api/menus-2`) |
-| CopyUserMediaUrls | Adds user context menu items to copy avatar and profile banner URLs | planned: waits for the user menu (`api/menus-2`) |
-| CopyProfileColors | A plugin to copy people's profile gradient colors to clipboard | planned: waits for the user menu (`api/menus-2`); the colours come from `protoncord.profiles` |
-| CopyStatusUrls | Copy the users status url when you right-click it | planned: waits for the user menu (`api/menus-2`) |
+| CopyUserURLs | Adds a 'Copy User URL' option to the user context menu | done |
+| CopyUserMention | Adds a button to copy user's mention on the user context menu, works best with ValidUser | done |
+| CopyUserMediaUrls | Adds user context menu items to copy avatar and profile banner URLs | planned: the user menu is in `protoncord.menus`, but its target gives only the user's ID, not their avatar or banner |
+| CopyProfileColors | A plugin to copy people's profile gradient colors to clipboard | planned: the user menu is in `protoncord.menus`; the colours come from `protoncord.profiles` |
+| CopyStatusUrls | Copy the users status url when you right-click it | planned: the user menu is in `protoncord.menus`, but its target gives only the user's ID, not their status |
 | FriendsSince | Shows when you became friends with someone in the user popout | left out: Phoenix's full profile already shows Friends Since (seen live) |
 | FriendCodes | Generate FriendCodes to easily add friends | planned: a friend code is a lasting invite on the account; a check would make one and revoke it, through Discord's API, which no interface offers yet |
 | SortFriendRequests | Sort friend requests by date | planned: the Pending tab of Phoenix's Friends page is not mapped yet |

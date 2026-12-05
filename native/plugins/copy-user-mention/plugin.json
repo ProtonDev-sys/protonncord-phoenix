@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.copy-user-mention",
+  "name": "CopyUserMention",
+  "version": "0.1.0",
+  "library": "protonncord_copy_user_mention_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
+  "description": "Adds Copy User Mention to a user's menu.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "CopyUserMention",
+    "description": "Adds Copy User Mention to a user's menu.",
+    "items": [
+      {"kind": "text", "title": "Copy User Mention", "subtitle": "On a user's menu: <@id>, which mentions them"}
+    ]
+  }
+}

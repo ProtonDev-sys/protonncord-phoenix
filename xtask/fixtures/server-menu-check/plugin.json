@@ -1,0 +1,13 @@
+{
+  "id": "protoncord.server-menu-check",
+  "name": "Server menu check",
+  "version": "0.1.0",
+  "library": "protoncord_server_menu_check.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "desktop"],
+  "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
+  "description": "Test only: an item on a server's menu that copies the server's ID.",
+  "authors": ["ProtonnCord"]
+}

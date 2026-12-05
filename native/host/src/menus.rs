@@ -1,12 +1,13 @@
 //! `protoncord.menus`: items plugins add to Phoenix's menus, and what each
-//! click was on. The menu hooks (for a message's menu, the one Translate
-//! uses in `translation::phoenix`) ask here which items to add when a menu is
-//! built, and pass a click back with what the menu was opened on.
+//! click was on. The menu hooks in `translation::phoenix` (the message menu
+//! Translate uses, and the user, channel and server menus) ask here which
+//! items to add when a menu is built, and pass a click back with what the
+//! menu was opened on.
 //!
 //! Every plugin's items come after Phoenix's own, in the order the plugins
 //! first set them, below a separator of their own.
 
-use protoncord_phoenix_api::{MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE};
+use protoncord_phoenix_api::{MENU_CHANNEL, MENU_GUILD, MENU_ITEM_NEEDS_TEXT, MENU_MESSAGE, MENU_USER};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::c_void,
@@ -17,8 +18,18 @@ use std::{
 };
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
 
-/// The kinds of menu this build can add to.
-pub(crate) const SUPPORTED: &[u32] = &[MENU_MESSAGE];
+/// A bit for each kind of menu this build can add to: the message menu, and
+/// the others whose hooks were installed (see `support`).
+static SUPPORTED: AtomicU32 = AtomicU32::new(1 << MENU_MESSAGE);
+
+/// Lets plugins add to menus of this kind: its hook was installed.
+pub(crate) fn support(menu: u32) {
+    SUPPORTED.fetch_or(1 << menu, Ordering::AcqRel);
+}
+
+fn supported(menu: u32) -> bool {
+    SUPPORTED.load(Ordering::Acquire) & 1 << menu != 0
+}
 /// The most characters of an item's label.
 pub(crate) const MAX_LABEL: usize = 64;
 /// The most bytes of a message's text given to a plugin.
@@ -47,10 +58,12 @@ impl Item {
         let id_ok = (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic());
         let label = label.trim();
         let label_ok = (1..=MAX_LABEL).contains(&label.chars().count()) && !label.chars().any(char::is_control);
-        if !id_ok || !label_ok || !(MENU_MESSAGE..=protoncord_phoenix_api::MENU_EMOJI).contains(&menu) || flags & !MENU_ITEM_NEEDS_TEXT != 0 {
+        // Only a message has text to need.
+        let flags_ok = flags & !MENU_ITEM_NEEDS_TEXT == 0 && (menu == MENU_MESSAGE || flags == 0);
+        if !id_ok || !label_ok || !(MENU_MESSAGE..=protoncord_phoenix_api::MENU_EMOJI).contains(&menu) || !flags_ok {
             return Err(false);
         }
-        if !SUPPORTED.contains(&menu) {
+        if !supported(menu) {
             // A kind of menu this build has no place for.
             return Err(true);
         }
@@ -163,9 +176,25 @@ pub(crate) fn click(owner: u64, menu: u32, id: &str, target: &Arc<Target>) {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) message: Option<MessageTarget>,
+    /// The user a user menu was opened on.
+    pub(crate) user: Option<u64>,
+    /// The channel or category a channel menu was opened on.
+    pub(crate) channel: Option<u64>,
+    /// The server a server menu was opened on.
+    pub(crate) guild: Option<u64>,
 }
 
 impl Target {
+    /// What a user, channel or server menu was opened on: its ID.
+    pub(crate) fn on(menu: u32, id: u64) -> Self {
+        match menu {
+            MENU_USER => Self { user: Some(id), ..Self::default() },
+            MENU_CHANNEL => Self { channel: Some(id), ..Self::default() },
+            MENU_GUILD => Self { guild: Some(id), ..Self::default() },
+            _ => Self::default(),
+        }
+    }
+
     fn has_text(&self) -> bool {
         self.message.as_ref().is_some_and(|message| message.content.as_deref().is_some_and(|text| !text.is_empty()))
     }
@@ -176,6 +205,11 @@ impl Target {
         let mut object = Map::new();
         if let Some(message) = &self.message {
             object.insert("message".into(), message.json(read_selected));
+        }
+        for (name, id) in [("user", self.user), ("channel", self.channel), ("guild", self.guild)] {
+            if let Some(id) = id {
+                object.insert(name.into(), json!({ "id": id.to_string() }));
+            }
         }
         Value::Object(object).to_string()
     }
@@ -327,6 +361,9 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
             (0, None, None)
         };
         Some(Target {
+            user: None,
+            channel: None,
+            guild: None,
             message: Some(MessageTarget {
                 id,
                 channel_id,
@@ -362,6 +399,23 @@ mod tests {
         assert_eq!(Item::new(MENU_MESSAGE, 8, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(99, 0, "copy", "Copy"), Err(false));
         assert_eq!(Item::new(protoncord_phoenix_api::MENU_EMOJI, 0, "copy", "Copy"), Err(true));
+        // Only a message has text to need.
+        support(MENU_USER);
+        assert!(Item::new(MENU_USER, 0, "copy", "Copy").is_ok());
+        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), Err(false));
+    }
+
+    #[test]
+    fn user_channel_and_server_menus_give_their_id() {
+        for (menu, name) in [(MENU_USER, "user"), (MENU_CHANNEL, "channel"), (MENU_GUILD, "guild")] {
+            let target = Target::on(menu, 175_928_847_299_117_063);
+            for read_selected in [false, true] {
+                let object: Value = serde_json::from_str(&target.json(read_selected)).unwrap();
+                assert_eq!(object, json!({ name: { "id": "175928847299117063" } }));
+            }
+            assert!(!target.has_text());
+        }
+        assert_eq!(Target::on(MENU_MESSAGE, 1), Target::default());
     }
 
     #[test]
@@ -377,6 +431,7 @@ mod tests {
                 kind: 0,
                 flags: 4,
             }),
+            ..Target::default()
         };
         let bare: Value = serde_json::from_str(&target.json(false)).unwrap();
         assert_eq!(bare, json!({"message": {"id": "175928847299117063", "channel_id": "2"}}));
@@ -395,6 +450,7 @@ mod tests {
         assert!(wanted(MENU_MESSAGE));
         let with_text = Target {
             message: Some(MessageTarget { id: 1, channel_id: 1, content: Some("x".into()), ..Default::default() }),
+            ..Target::default()
         };
         let ids: Vec<String> = items(MENU_MESSAGE, &with_text)
             .into_iter()
@@ -402,7 +458,7 @@ mod tests {
             .map(|shown| shown.id)
             .collect();
         assert_eq!(ids, ["b", "a"]);
-        let without = Target { message: Some(MessageTarget { id: 1, channel_id: 1, ..Default::default() }) };
+        let without = Target { message: Some(MessageTarget { id: 1, channel_id: 1, ..Default::default() }), ..Target::default() };
         assert!(items(MENU_MESSAGE, &without).iter().all(|shown| shown.id != "b"));
         revoke(owners[0]);
         revoke(owners[1]);

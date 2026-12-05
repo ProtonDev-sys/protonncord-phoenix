@@ -28,9 +28,10 @@ pub const MENUS_INTERFACE_NAME: &str = "protoncord.menus";
 pub const MENUS_INTERFACE_VERSION: u32 = 1;
 /// A message's menu: right-click on a message.
 pub const MENU_MESSAGE: u32 = 1;
-/// A user's menu: right-click on a name or an avatar.
+/// A user's menu: right-click on a name or an avatar, or a DM in the list.
 pub const MENU_USER: u32 = 2;
-/// A channel's menu: right-click on a channel or a DM in the list.
+/// A channel's menu: right-click on a channel or category in a server's
+/// list.
 pub const MENU_CHANNEL: u32 = 3;
 /// A server's menu: right-click on a server's icon.
 pub const MENU_GUILD: u32 = 4;

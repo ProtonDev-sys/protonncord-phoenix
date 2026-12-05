@@ -3,7 +3,8 @@
 
 mod phoenix;
 pub(crate) use phoenix::{
-    CONTENT_ANCHOR, MENU_ANCHOR, Plan, find, install, plan, should_force_row, translate_status,
+    CHANNEL_MENU_ANCHORS, CONTENT_ANCHOR, GUILD_MENU_ANCHORS, MENU_ANCHOR, Plan, USER_MENU_ANCHOR, find, install,
+    menu_status, plan, should_force_row, translate_status,
 };
 
 use crate::{policy, send, window};

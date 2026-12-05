@@ -52,6 +52,16 @@ pub fn clicked_message(target: &str) -> Option<Map<String, Value>> {
     }
 }
 
+/// The ID of what a user, channel or server menu was opened on, from the
+/// click's target: `kind` is `"user"`, `"channel"` or `"guild"`.
+pub fn clicked_id(target: &str, kind: &str) -> Option<u64> {
+    let Value::Object(target) = serde_json::from_str(target).ok()? else { return None };
+    match target.get(kind)? {
+        Value::Object(object) => id_field(object, "id"),
+        _ => None,
+    }
+}
+
 /// A snowflake given as a string in a JSON object, such as a message's `id`.
 pub fn id_field(object: &Map<String, Value>, key: &str) -> Option<u64> {
     object.get(key)?.as_str()?.parse().ok()
@@ -225,6 +235,15 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].kind, list[0].recipients.as_slice(), list[0].shown("Group").as_str()), (3, &[40, 41][..], "Group 20"));
         assert!(Named::parse("not json").is_none());
+    }
+
+    #[test]
+    fn clicked_users_channels_and_servers_give_their_id() {
+        assert_eq!(clicked_id(r#"{"user":{"id":"42"}}"#, "user"), Some(42));
+        assert_eq!(clicked_id(r#"{"guild":{"id":"7"}}"#, "guild"), Some(7));
+        assert_eq!(clicked_id(r#"{"user":{"id":"42"}}"#, "channel"), None);
+        assert_eq!(clicked_id(r#"{"channel":{"id":42}}"#, "channel"), None);
+        assert_eq!(clicked_id("not json", "user"), None);
     }
 
     #[test]
