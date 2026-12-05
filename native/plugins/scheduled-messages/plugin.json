@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.scheduled-messages",
+  "name": "ScheduledMessages",
+  "version": "0.1.0",
+  "library": "protonncord_scheduled_messages_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["commands", "actions", "tasks", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["send"] },
+  "description": "Sends a message later, after a while or at a time.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "ScheduledMessages",
+    "description": "Sends a message later, after a while or at a time.",
+    "items": [
+      {"kind": "section", "title": "Waiting", "subtitle": "Nothing yet. Use /send-later in a conversation."}
+    ]
+  }
+}

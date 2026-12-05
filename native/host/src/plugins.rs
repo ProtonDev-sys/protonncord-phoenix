@@ -17,6 +17,7 @@
 //! and marks the plugin `faulted`, while reconciliation continues for all
 //! other plugins.
 
+mod actions;
 mod check;
 mod extensions;
 mod features;
@@ -66,6 +67,7 @@ use protoncord_phoenix_api::{
     PROFILES_INTERFACE_VERSION, ProfilesApiV1,
     NAVIGATION_INTERFACE_VERSION, NavigationApiV1,
     PRESENCE_INTERFACE_VERSION, PresenceApiV1,
+    ACTIONS_INTERFACE_VERSION, ActionsApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -381,6 +383,7 @@ struct PluginContext {
     navigation: NavigationApiV1,
     presence: PresenceApiV1,
     chat: ChatApiV1,
+    actions: ActionsApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -677,6 +680,16 @@ impl PluginContext {
                 refresh: extensions::refresh_presence,
                 get: extensions::get_presence,
             },
+            actions: ActionsApiV1 {
+                struct_size: size_of::<ActionsApiV1>() as u32,
+                version: ACTIONS_INTERFACE_VERSION,
+                context: null_mut(),
+                post: actions::post,
+                pin: actions::pin,
+                members: actions::members,
+                friend_invites: actions::friend_invites,
+                now_playing: actions::now_playing,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -719,6 +732,7 @@ impl PluginContext {
             (&raw mut (*raw).navigation.context).write(pointer);
             (&raw mut (*raw).presence.context).write(pointer);
             (&raw mut (*raw).chat.context).write(pointer);
+            (&raw mut (*raw).actions.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3160,6 +3174,11 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Profiles => (&raw const context.profiles).cast(),
                     LiveInterface::Navigation => (&raw const context.navigation).cast(),
                     LiveInterface::Presence => (&raw const context.presence).cast(),
+                    LiveInterface::Actions => {
+                        // Members are kept from the first plugin that may ask.
+                        crate::member_lists::watch();
+                        (&raw const context.actions).cast()
+                    }
                 };
                 // SAFETY: the table is embedded in the context, which outlives the plugin.
                 unsafe { *output = table };

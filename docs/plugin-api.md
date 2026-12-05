@@ -57,9 +57,12 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `messages: display` | Message display | Change how messages are shown to the user. |
 | `messages: hide` | Hide messages | Take messages out of chat. |
 | `messages: files` | Attachments | Read and send attachments, with the permission for the message they belong to. |
+| `messages: manage` | Manage messages | Pin and unpin messages as the user. |
 | `account: identity` | Identity | Learn which account is signed in. |
 | `account: conversations` | Conversations | Learn who is in a conversation. |
 | `account: profiles` | Profiles | See the profiles you open. |
+| `account: friends` | Friends | Make, list and revoke the account's friend invites. |
+| `account: activity` | Activity | Learn what the account is listening to on Spotify. |
 | `api: quests` | Discord API | Make requests as the user to the quest routes. |
 | `discord: interface` | Interface | Add to Discord's interface or take parts of it away. |
 | `discord: notifications` | Notifications | Show notifications and play sounds. |
@@ -396,6 +399,22 @@ Either way the message box is cleared, as for a command that was sent. Phoenix l
 The text is at most `PC_MAX_COMMAND_REPLY` (4000 bytes). Phoenix waits for `run`, so it must be quick: a plugin that keeps it waiting more than three seconds is ended. Commands end when the plugin unloads. Needs `discord: interface`.
 
 In Rust: `host.commands()?.set(&[Command { name, description, options: &[CommandOption::text(..)] }], |invocation| CommandReply::Send(..))`, where `invocation.text("name")` and `.integer("name")` read the options.
+
+### `protoncord.actions` v1 (`actions`, since 1.9)
+
+Things a plugin does, or looks up, as the signed-in account through Discord's API. The host makes each request with the session it borrows from Phoenix; the plugin never sees the account's token. Each call waits for Discord's answer, so make it from a task, a menu click or a timer, never from a command's `run` or a send hook without a time limit.
+
+| Function | Needs | Does |
+|---|---|---|
+| `post(channel, text, reply_to, flags, &message)` | `messages: send` | Posts `text` (1 to `PC_MAX_POST_TEXT`, 4000 bytes) in the conversation, as a reply to `reply_to` unless it is 0, and writes the new message's ID. `PC_POST_NO_PINGS` pings no one, the replied-to author included. `PC_DENIED` in a conversation Secure Messaging protects: the text would leave unencrypted. |
+| `pin(channel, message, action, &pinned)` | `messages: manage` | `PC_PIN_ADD`, `PC_PIN_REMOVE` or `PC_PIN_TOGGLE`, then whether the message is pinned now. Phoenix asks first when you pin from its own menu; this does not. |
+| `members(channel, sink)` | `account: conversations` | The people in the conversation other than the account, as a JSON array of `{"id", "name", "bot"}`. A DM or group DM gives its recipients. A server channel gives the members Discord has sent Phoenix for that server: its member list for the channels you open, people who wrote or typed, and members Phoenix asked for. That is what Discord's own client keeps in its member store, so a large server is never complete. |
+| `friend_invites(action, code, sink)` | `account: friends` | `PC_FRIEND_INVITES_LIST`, `_CREATE` or `_REVOKE` (all of them with `code` empty, else that one), then Discord's answer as JSON. |
+| `now_playing(sink)` | `account: activity` | The track Spotify is playing on the account Discord has linked, as JSON: `name`, `url`, `album` and `artists` (each with `name` and `url`), and `playing`. `PC_NOT_FOUND` when nothing is; `PC_INVALID_STATE` when no Spotify account is linked. |
+
+All return `PC_INVALID_STATE` before Phoenix has signed in and `PC_ERROR` when Discord or Spotify refused; the host logs why, without what the request carried.
+
+In Rust: `host.actions()?` with `post(channel, text, reply_to, flags)`, `pin(channel, message, action)`, `members(channel)`, `friend_invites(action, code)` and `now_playing()`.
 
 ### `protoncord.render` v1 (`render`, since 1.9)
 

@@ -20,6 +20,12 @@ use std::{
 use windows::Win32::Foundation::HWND;
 
 pub(crate) const CONVERSATION: &str = "Protonn";
+
+/// Whether OCR read `text` as the conversation's name. It sometimes reads
+/// a space into a name, as "Proton n".
+pub(crate) fn names_the_conversation(text: &str) -> bool {
+    text.chars().filter(|c| !c.is_whitespace()).eq(CONVERSATION.chars())
+}
 const TAG: &str = "[protoncord.messaging-check] ";
 
 /// The test DM's ID, which is the tester's own and so not in the source:
@@ -97,7 +103,7 @@ pub fn run() -> Result {
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3)
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     screen::click(window, x, y);
@@ -174,7 +180,7 @@ pub fn image() -> Result {
     home_view.save(&captures.join("image-home.bmp"));
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3)
         .ok_or_else(|| {
             format!(
                 "no \"{CONVERSATION}\" row in the DM list; see {}",
@@ -313,7 +319,7 @@ pub fn edit() -> Result {
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| line.text == CONVERSATION && line.x < home_view.width / 3)
+        .find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3)
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     // Opening a conversation focuses its message box.
@@ -500,9 +506,7 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     let home_view = screen::capture(window)?;
     home_view.save(&captures.join(format!("{name}-home.bmp")));
     let lines = screen::read_text(&home_view)?;
-    // OCR sometimes splits the name on the highlighted row ("Proton n").
-    let is_row = |line: &screen::Line| line.text.replace(' ', "") == CONVERSATION && line.x < home_view.width / 3;
-    let row = lines.iter().find(|line| is_row(line)).ok_or_else(|| {
+    let row = lines.iter().find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3).ok_or_else(|| {
         let list: Vec<&str> =
             lines.iter().filter(|line| line.x < home_view.width / 3).map(|line| line.text.as_str()).take(30).collect();
         format!("no \"{CONVERSATION}\" row in the DM list, which reads {list:?}")

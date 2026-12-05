@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.at-someone",
+  "name": "AtSomeone",
+  "version": "0.1.0",
+  "library": "protonncord_at_someone_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["send", "actions", "tasks", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"], "account": ["conversations"] },
+  "description": "Mentions someone in the conversation at random.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Fun"],
+  "settings": {
+    "title": "AtSomeone",
+    "description": "Mentions someone in the conversation at random.",
+    "items": [
+      {"kind": "section", "title": "Mentions"},
+      {"kind": "text", "title": "@someone", "subtitle": "Mentions someone in the conversation, picked at random"}
+    ]
+  }
+}

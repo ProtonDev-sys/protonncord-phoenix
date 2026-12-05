@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.friend-invites",
+  "name": "FriendInvites",
+  "version": "0.1.0",
+  "library": "protonncord_friend_invites_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["commands", "actions", "desktop", "tasks", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "account": ["friends"], "desktop": ["dialogs", "clipboard"] },
+  "description": "Makes, lists and revokes friend invite links with slash commands.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Friends", "Commands"],
+  "settings": {
+    "title": "FriendInvites",
+    "description": "Makes, lists and revokes friend invite links with slash commands.",
+    "items": [
+      {"kind": "section", "title": "Commands"},
+      {"kind": "text", "title": "/create-friend-invite", "subtitle": "Makes a friend invite link"},
+      {"kind": "text", "title": "/view-friend-invites", "subtitle": "Lists your friend invite links"},
+      {"kind": "text", "title": "/revoke-friend-invites", "subtitle": "Revokes your friend invite links"}
+    ]
+  }
+}

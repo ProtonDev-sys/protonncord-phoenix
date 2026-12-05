@@ -53,14 +53,14 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | AutoZipper | Comma-separated list of file extensions to auto-zip (e.g., .psd,.blend,.exe,.dmg) | planned |
 | FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned |
 | NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | planned |
-| ScheduledMessages | Max scheduled messages per channel that can fire in the same minute | planned |
+| ScheduledMessages | Send a message later, after a while or at a time | done |
 | MessageTags | Saved snippets | done |
 | CustomCommands | Your own slash commands that send saved text | done |
 | MoreCommands | Adds various fun and useful commands | done |
 | BetterCommands | Fills in optional arguments too | planned |
-| SpotifyShareCommands | `/track`, `/album`, `/artist` | planned: needs what Spotify is playing, which no interface gives plugins yet |
-| FriendInvites | Create and manage friend invite links via slash commands (/create friend invite, /view friend invites, /revoke friend invites) | planned: needs a way for plugins to ask Discord for friend invites, which no interface gives yet |
-| AtSomeone | Mention someone randomly | planned: needs the members of the conversation; where Phoenix keeps them is not found yet |
+| SpotifyShareCommands | `/track`, `/album`, `/artist` | done |
+| FriendInvites | Create and manage friend invite links via slash commands (/create friend invite, /view friend invites, /revoke friend invites) | done |
+| AtSomeone | Mention someone randomly | done |
 | UniversalMention | Mention users from any server | planned |
 | FullUserInChatbox | Makes the user mention in the chatbox have more functionalities, like left/right clicking | planned |
 | FakeNitro | Emojis and stickers as links, and stream quality | planned |
@@ -69,8 +69,8 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | ForwardAnywhere | What should forwarded from be prefaced with | planned |
 | SelfForward | Adds the current channel to the forward list popup | planned |
 | BetterForwards | Retry failed forwards | planned |
-| BypassPinPrompt | Bypass the pin prompt when using the pin functions | planned: Phoenix opens `PinMessageDialog` from a registered handler that copies the message into it; skipping it needs the pin request its confirm button makes, not found yet |
-| RepeatMessages | Allows you to repeat messages quickly. If you hold shift while clicking the Repeat option, it will reply to the message | planned |
+| BypassPinPrompt | Pin and unpin from a message's menu without being asked | done |
+| RepeatMessages | Repeat a message, or repeat it as a reply, from its menu | done |
 | BetterUploadButton | Upload with a single click, open menu with right click | planned |
 | Dragify | Drag users and channels into the composer | planned |
 

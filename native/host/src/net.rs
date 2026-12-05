@@ -290,6 +290,13 @@ pub(crate) fn discord_api(
     request_host(API_HOST, method, path, body, &header_text, agent, MAX_API_RESPONSE, 20_000)
 }
 
+/// A GET of Spotify's Web API with a token Discord gave for the linked
+/// account; every copy of the header holding it is erased after the call.
+pub(crate) fn spotify_get(path: &str, token: &str) -> Result<(u32, Vec<u8>), String> {
+    let header_text = Zeroizing::new(format!("Authorization: Bearer {token}\r\n"));
+    request_host("api.spotify.com", "GET", path, None, &header_text, AGENT, MAX_RESPONSE, 10_000)
+}
+
 /// One credential-free PUT of an encrypted upload to the slot Discord
 /// reserved. Only Discord's upload bucket is reachable; redirects fail.
 pub(crate) fn upload_put(url: &str, bytes: &[u8]) -> Result<u32, String> {
