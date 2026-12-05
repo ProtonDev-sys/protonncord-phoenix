@@ -814,6 +814,39 @@ typedef struct pc_header_api_v1 {
     pc_status (PC_CALL *refresh)(void *context);
 } pc_header_api_v1;
 
+/* Lookup "protoncord.profiles" (since 1.9) with the "profiles" capability:
+ * the profiles Phoenix receives, and how they are shown. The hook is called
+ * with each profile Phoenix receives, before Phoenix reads it: the account,
+ * whose profile it is, the server it was asked for (0 outside one) and the
+ * profile as JSON, as Discord sent it with what earlier hooks changed. It
+ * returns PC_PROFILE_PASS, or PC_PROFILE_CHANGE having written a JSON object
+ * (at most PC_MAX_PROFILE_OUTPUT bytes): "lines" (small text under the bio)
+ * and "theme" ([primary, accent] as 0xRRGGBB, or null for none). Phoenix
+ * waits for it. The account's own profile is never given to hooks.
+ * set_hook needs account: profiles and discord: interface; get needs
+ * account: profiles. */
+#define PC_PROFILE_PASS 0u
+#define PC_PROFILE_CHANGE 1u
+#define PC_MAX_PROFILE_OUTPUT (64u << 10)
+typedef uint8_t (PC_CALL *pc_profile_hook_fn)(
+    void *user,
+    uint64_t account,
+    uint64_t profile_user,
+    uint64_t guild,
+    pc_str json,
+    const pc_text_sink_v1 *sink
+);
+typedef struct pc_profiles_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    /* Sets, or with NULL removes, this plugin's hook. */
+    pc_status (PC_CALL *set_hook)(void *context, pc_profile_hook_fn hook, void *user);
+    /* Writes the last profile Phoenix received for a user, as Discord sent
+     * it; PC_NOT_FOUND when it received none since it started. */
+    pc_status (PC_CALL *get)(void *context, pc_id user, const pc_text_sink_v1 *sink);
+} pc_profiles_api_v1;
+
 /* Lookup "protoncord.blocked_messages" with the "blocked_messages" capability.
  * configure replaces this plugin's blocked-message filter; flags == 0 or
  * unloading the plugin restores stock Phoenix behavior. */
@@ -1088,6 +1121,7 @@ static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
 static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
+static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1134,6 +1168,7 @@ _Static_assert(sizeof(pc_command_v1) == 56, "unexpected pc_command_v1 layout");
 _Static_assert(sizeof(pc_commands_api_v1) == 24, "unexpected pc_commands_api_v1 layout");
 _Static_assert(sizeof(pc_expressions_api_v1) == 32, "unexpected pc_expressions_api_v1 layout");
 _Static_assert(sizeof(pc_header_api_v1) == 32, "unexpected pc_header_api_v1 layout");
+_Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

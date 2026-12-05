@@ -25,6 +25,7 @@ mod plugins;
 mod policy;
 mod probe;
 mod probe_open;
+mod profiles;
 mod projection;
 mod quests;
 mod reactions;

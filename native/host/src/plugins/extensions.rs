@@ -31,6 +31,7 @@ pub(super) fn revoke(owner: u64) {
     crate::commands::revoke(owner);
     crate::expressions::revoke(owner);
     crate::reactions::revoke(owner);
+    crate::profiles::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(
@@ -894,5 +895,60 @@ pub(super) unsafe extern "C" fn expressions_react(
             return CONFLICT;
         }
         crate::reactions::react(channel, message, emoji, flags & protoncord_phoenix_api::REACT_REMOVE == 0)
+    })
+}
+
+pub(super) unsafe extern "C" fn set_profile_hook(
+    context: *mut c_void,
+    hook: Option<protoncord_phoenix_api::ProfileHookFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "profiles", &["account:profiles", "discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(hook) = hook else {
+            crate::profiles::set_hook(owner, None);
+            return OK;
+        };
+        let generation = context.generation.clone();
+        let user = user as usize;
+        let call: crate::profiles::ProfileHook = Box::new(move |account, profile_user, guild, json| {
+            // A draining or faulted plugin changes nothing.
+            let _guard = generation.try_enter()?;
+            let mut output = String::new();
+            // Answers have the same limit as a renderer's.
+            let sink = TextSinkV1 { context: (&raw mut output).cast(), write: write_render };
+            // SAFETY: the plugin registered `hook` with `user`; the text and
+            // sink outlive the call.
+            let answer = catch_plugin_status(|| unsafe {
+                i32::from(hook(user as *mut c_void, account, profile_user, guild, PcStr::from_borrowed(json), &sink))
+            });
+            (answer == i32::from(protoncord_phoenix_api::PROFILE_CHANGE)).then_some(output)
+        });
+        crate::profiles::set_hook(owner, Some(call));
+        if !context.generation.is_active() {
+            crate::profiles::set_hook(owner, None);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn get_profile(context: *mut c_void, user: u64, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "profiles", &["account:profiles"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let Some(found) = crate::profiles::get(user) else { return NOT_FOUND };
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
+        OK
     })
 }

@@ -32,6 +32,7 @@ use protoncord_phoenix_api::{
     EVENTS_INTERFACE_NAME, EVENTS_INTERFACE_VERSION,
     COMMANDS_INTERFACE_NAME, COMMANDS_INTERFACE_VERSION,
     HEADER_INTERFACE_NAME, HEADER_INTERFACE_VERSION,
+    PROFILES_INTERFACE_NAME, PROFILES_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -61,6 +62,7 @@ pub(crate) enum LiveInterface {
     Events,
     Commands,
     Header,
+    Profiles,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,9 +245,9 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: None,
     },
     InterfaceSpec {
-        name: "protoncord.profiles",
+        name: PROFILES_INTERFACE_NAME,
         capability: "profiles",
-        live: None,
+        live: Some((LiveInterface::Profiles, PROFILES_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: "protoncord.media",
@@ -345,6 +347,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Events => crate::tweaks::status(crate::events::TWEAK.title),
         LiveInterface::Commands => crate::commands::available_here(),
         LiveInterface::Header => crate::tweaks::status(crate::header::TWEAK.title),
+        LiveInterface::Profiles => crate::profiles::available(),
     }
 }
 
@@ -439,6 +442,9 @@ fn snapshot(has_window: bool) -> Vec<FeatureRecord> {
         records.push(FeatureRecord::site(tweak.feature, crate::client::status(tweak)));
     }
     for (feature, status) in crate::expressions::features() {
+        records.push(FeatureRecord::site(feature, status));
+    }
+    for (feature, status) in crate::profiles::features() {
         records.push(FeatureRecord::site(feature, status));
     }
     records

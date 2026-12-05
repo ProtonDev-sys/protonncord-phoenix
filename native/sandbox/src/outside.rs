@@ -1061,6 +1061,23 @@ impl Inner {
                     (table.set_notification_rules)(table.context, PcStr::from_borrowed(rules))
                 }));
             }
+            host::PROFILES_SET_HOOK => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::PROFILES, |table: &ProfilesApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set_hook)(table.context, set.then_some(remote_profile_hook as ProfileHookFn), user)
+                }));
+            }
+            host::PROFILES_GET => {
+                let user = call.u64()?;
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::PROFILES, |table: &ProfilesApiV1| unsafe {
+                    (table.get)(table.context, user, &sink)
+                });
+                reply.i32(status).str(&output.0);
+            }
             host::EVENTS_LOOKUP => {
                 let (kind, id) = (call.u32()?, call.u64()?);
                 let mut output = Gathered(String::new());
@@ -1733,6 +1750,35 @@ unsafe extern "C" fn remote_render(
                 .ask(plugin::REWRITE, Some(UI_LIMIT), |request| {
                     request.u64(remote.functions[0]).u64(remote.user);
                     request.u64(channel).u64(message).u64(guild).str(json);
+                })
+                .ok();
+            pass_text(reply, sink)
+        }
+    })
+}
+
+/// A profile hook. Phoenix waits for it before it reads the profile, so
+/// one that takes longer than a plugin may keep the UI thread waiting is
+/// ended, and the profile is shown as it is.
+unsafe extern "C" fn remote_profile_hook(
+    user: *mut c_void,
+    account: u64,
+    profile_user: u64,
+    guild: u64,
+    json: PcStr,
+    sink: *const TextSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_encrypt`.
+        unsafe {
+            let (Some(remote), Ok(json)) = (remote(user), json.as_str()) else {
+                return 0;
+            };
+            let Some(sandbox) = remote.sandbox.upgrade() else { return 0 };
+            let reply = sandbox
+                .ask(plugin::REWRITE, Some(UI_LIMIT), |request| {
+                    request.u64(remote.functions[0]).u64(remote.user);
+                    request.u64(account).u64(profile_user).u64(guild).str(json);
                 })
                 .ok();
             pass_text(reply, sink)

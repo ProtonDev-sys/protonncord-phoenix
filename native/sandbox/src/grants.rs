@@ -27,7 +27,7 @@ pub const HOST_FOLDER: &str = "protoncord-host";
 /// `read_selected` only the ones they use the plugin on.
 pub const MESSAGES: [&str; 7] = ["read", "read_selected", "send", "rewrite", "display", "hide", "files"];
 /// What a plugin may learn of the account, each named under `account`.
-pub const ACCOUNT: [&str; 2] = ["identity", "conversations"];
+pub const ACCOUNT: [&str; 3] = ["identity", "conversations", "profiles"];
 /// The parts of Discord's API a plugin may use as the user, each named
 /// under `api`.
 pub const API: [&str; 1] = ["quests"];
@@ -336,7 +336,7 @@ const fn kind(key: &'static str, group: &'static str, title: &'static str, detai
 /// Every permission there is, in the order they are shown. What is not
 /// here every plugin may do: keep settings and data of its own, run in the
 /// background, colour the window's border, open its own files in Notepad.
-pub const KINDS: [Kind; 23] = [
+pub const KINDS: [Kind; 24] = [
     kind("messages:read", "Messages", "Read messages", "Read messages in the conversations you open"),
     kind("messages:read_selected", "Messages", "Read picked messages", "Read a message when you use it on one"),
     kind("messages:send", "Messages", "Send messages", "Send messages as you"),
@@ -346,6 +346,7 @@ pub const KINDS: [Kind; 23] = [
     kind("messages:files", "Messages", "Attachments", "Read and send attachments"),
     kind("account:identity", "Account", "Identity", "See which account is signed in"),
     kind("account:conversations", "Account", "Conversations", "See who is in your conversations"),
+    kind("account:profiles", "Account", "Profiles", "See the profiles you open"),
     kind("api", "Account", "Discord API", "Make requests as you"),
     kind("discord:interface", "Discord", "Interface", "Add to Discord's interface"),
     kind("discord:notifications", "Discord", "Notifications", "Show notifications and play sounds"),
