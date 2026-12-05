@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.implicit-relationships",
+  "name": "ImplicitRelationships",
+  "version": "0.1.0",
+  "library": "protonncord_implicit_relationships_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "settings", "tasks"],
+  "permissions": { "account": ["conversations"] },
+  "description": "Lists the people you have a DM with who are not your friends.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Friends"],
+  "settings": {
+    "title": "ImplicitRelationships",
+    "description": "Lists the people you have a DM with who are not your friends.",
+    "items": [
+      {"kind": "text", "title": "Waiting for Discord to connect"}
+    ]
+  }
+}

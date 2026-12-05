@@ -9,6 +9,7 @@ pub mod header;
 pub mod lzutf8;
 pub mod presence;
 pub mod sounds;
+pub mod servers;
 pub mod zip;
 use serde_json::{Map, Value};
 

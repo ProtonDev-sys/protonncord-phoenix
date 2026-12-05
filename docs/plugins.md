@@ -522,6 +522,22 @@ Reads each short message sent to the conversation you have open out loud in an A
 
 Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu! sounds** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
 
+## ServerInfo
+
+A server's menu gets **Server Info**, a window with its name, ID, when it was made, its owner, members, roles, boosts, verification level, invite link and description. **Copy** copies the text. The member and online counts come from the server's member list, so they show once you have seen it; before that the window counts the members Discord has sent so far, as "at least". The owner is named when Discord has sent their name, otherwise shown by ID.
+
+## PermissionsViewer
+
+A server's menu gets **Server Permissions**, which lists every role, highest first, with what it allows. Someone's menu gets **Permissions**, which says what they may do in the server whose channel is open: their roles, and for each permission the roles that give it. Channel overwrites are not counted. Their roles show once Discord has sent the member, as it does for the member list and the people writing in chat.
+
+## ImplicitRelationships
+
+Its page lists the people you have a DM with who are not your friends, by name and username, so they are easy to find again. People with a friend request, blocked people and bots are left out. The list follows your friends and DMs while Discord runs. The original shows Discord's suggested friends on the Friends page; Phoenix's Friends page has no place for plugins yet.
+
+## MutualGroupDMs
+
+A profile you open shows, under the bio, the group DMs you share with that person, up to five by name and how many more.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

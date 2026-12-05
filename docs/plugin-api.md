@@ -141,7 +141,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `audio` and `sound`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio` and `sound`.
 
 ## Host APIs
 
@@ -688,6 +688,21 @@ Phoenix's sounds: notifications, ringing, voice and the rest.
 The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). `PC_UNSUPPORTED` when this Phoenix build's sound loader was not found (**ProtonnCord → Developer** says why).
 
 In Rust: `host.audio()?` with `set_sound(name, bytes)` and `choose_file()` (`Option<ChosenFile>`); `sound_kind(bytes)` names a file's kind.
+
+### `protoncord.channels` v1 (`channels`, since 1.9)
+
+Servers, their roles, and the roles of their members, as Phoenix holds them. Nothing is asked of Discord: a plugin learns only what Discord already sent Phoenix, so a member Phoenix has not loaded is `PC_NOT_FOUND`. Each call writes JSON to the sink; IDs are strings.
+
+- `guild(guild, sink)`: `id`, `name`, `owner_id`, `owner_name`, `icon`, `description`, `vanity_url_code`, `premium_tier`, `premium_subscription_count`, `verification_level`, `roles`, `members_loaded`, `member_count` and `online_count`. `roles` is highest first, each with `id`, `name`, `color` (`#rrggbb` or `null`), `position`, `permissions` (a string of bits), `hoist`, `managed` and `mentionable`; `@everyone` has the server's ID. The counts are `null` until Phoenix has shown the server's member list, which carries them. Names are `null` when the host has not seen them.
+- `member(guild, user, sink)`: `owner`, `roles` (IDs) and `permissions`, the server-wide permissions their roles give (channel overwrites are not counted). `PC_NOT_FOUND` until Phoenix has loaded the member, as it does for the member list and the authors in chat.
+- `guilds(sink)`: every server Phoenix holds, `[{"id", "name"}]` by name.
+- `channel(channel, sink)`: `id`, `guild_id` (`null` for a DM), `name` and `type`, Discord's channel type. `PC_NOT_FOUND` for a channel the host has not seen.
+
+`PC_UNSUPPORTED` when this Phoenix build's client state cannot be read (**ProtonnCord → Developer** says why). Needs `account: conversations`.
+
+It is a new table, not added to an older one, at interface index 31.
+
+In Rust: `host.channels()?` with `guild(id)`, `member(guild, user)`, `guilds()` and `channel(id)`, each a `Result<String, Status>`. The kit's `servers` module parses them (`servers::guild`, `servers::member`, `servers::channel_guild`) and names the permission bits in Discord's order (`servers::permission_names`).
 
 ## Options in Rust
 

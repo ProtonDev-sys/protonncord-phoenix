@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.permissions-viewer",
+  "name": "PermissionsViewer",
+  "version": "0.1.0",
+  "library": "protonncord_permissions_viewer_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "channels", "navigation", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "account": ["conversations"], "desktop": ["dialogs"] },
+  "description": "Shows what roles allow, and which roles give someone each permission.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Roles", "Servers"],
+  "settings": {
+    "title": "PermissionsViewer",
+    "description": "Shows what roles allow, and which roles give someone each permission.",
+    "items": [
+      {"kind": "text", "title": "Server Permissions", "subtitle": "On a server's menu: every role and what it allows"},
+      {"kind": "text", "title": "Permissions", "subtitle": "On someone's menu: what they may do in the server open now"}
+    ]
+  }
+}

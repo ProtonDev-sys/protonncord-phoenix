@@ -942,6 +942,27 @@ typedef struct pc_navigation_api_v1 {
     pc_status (PC_CALL *set_start_channel)(void *context, uint64_t channel);
 } pc_navigation_api_v1;
 
+/* Lookup "protoncord.channels" (since 1.9) with the "channels" capability:
+ * servers, their roles and members' roles, as Phoenix's client state holds
+ * them. Nothing is asked of Discord. Each call writes JSON to the sink and
+ * needs the account:conversations permission. guild writes a server (id,
+ * name, owner_id, owner_name, icon, description, vanity_url_code,
+ * premium_tier, premium_subscription_count, verification_level, roles with
+ * @everyone, highest first, members_loaded, member_count, online_count), or
+ * returns PC_NOT_FOUND. member writes a member's owner flag, role IDs and
+ * permissions, or PC_NOT_FOUND while Phoenix has not loaded the member.
+ * guilds writes every server as [{"id", "name"}]. channel writes a
+ * channel's id, guild_id, name and type, or PC_NOT_FOUND. */
+typedef struct pc_channels_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *guild)(void *context, pc_id guild, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *member)(void *context, pc_id guild, pc_id user, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *guilds)(void *context, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *channel)(void *context, pc_id channel, const pc_text_sink_v1 *sink);
+} pc_channels_api_v1;
+
 /* Lookup "protoncord.profiles" (since 1.9) with the "profiles" capability:
  * the profiles Phoenix receives, and how they are shown. The hook is called
  * with each profile Phoenix receives, before Phoenix reads it: the account,
@@ -1362,6 +1383,7 @@ static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
 static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
+static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1415,6 +1437,7 @@ _Static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout")
 _Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
 _Static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
 _Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
+_Static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

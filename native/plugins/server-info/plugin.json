@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.server-info",
+  "name": "ServerInfo",
+  "version": "0.1.0",
+  "library": "protonncord_server_info_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["menus", "channels", "desktop", "settings"],
+  "permissions": { "discord": ["interface"], "account": ["conversations"], "desktop": ["dialogs", "clipboard"] },
+  "description": "Adds Server Info to a server's menu.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Servers", "Utility"],
+  "settings": {
+    "title": "ServerInfo",
+    "description": "Adds Server Info to a server's menu.",
+    "items": [
+      {"kind": "text", "title": "Server Info", "subtitle": "On a server's menu: when it was made, its owner, members, roles and boosts"}
+    ]
+  }
+}

@@ -179,6 +179,11 @@ pub mod host {
     pub const PRESENCE_REFRESH: u16 = 621;
     pub const PRESENCE_GET: u16 = 622;
 
+    pub const CHANNELS_GUILD: u16 = 650;
+    pub const CHANNELS_MEMBER: u16 = 651;
+    pub const CHANNELS_GUILDS: u16 = 652;
+    pub const CHANNELS_CHANNEL: u16 = 653;
+
     pub const AUDIO_SET_SOUND: u16 = 710;
     pub const AUDIO_CHOOSE_FILE: u16 = 711;
 
@@ -223,8 +228,8 @@ pub const INTERFACES: [&str; 38] = [
     // 29 is another interface's place in ABI 1.9.
     "protoncord.reserved-29",
     protoncord_phoenix_api::PRESENCE_INTERFACE_NAME,
-    // 31 and 32 are other interfaces' places in ABI 1.9.
-    "protoncord.reserved-31",
+    protoncord_phoenix_api::CHANNELS_INTERFACE_NAME,
+    // 32 is another interface's place in ABI 1.9.
     "protoncord.reserved-32",
     protoncord_phoenix_api::AUDIO_INTERFACE_NAME,
     // 34 to 36 are other interfaces' places in ABI 1.9.
@@ -263,5 +268,6 @@ pub const ACTIONS: usize = 25;
 pub const PROFILES: usize = 27;
 pub const NAVIGATION: usize = 28;
 pub const PRESENCE: usize = 30;
+pub const CHANNELS: usize = 31;
 pub const AUDIO: usize = 33;
 pub const SOUND: usize = 37;

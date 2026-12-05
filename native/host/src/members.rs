@@ -78,11 +78,53 @@ pub(crate) struct Layout {
     /// In the `Guild`: its ID and owner.
     guild_id: usize,
     owner: usize,
+    /// In the `Guild`: what `protoncord.channels` tells of a server.
+    properties: Properties,
     /// The global holding the address of the hash's multiplier.
     multiplier: usize,
     /// The client state's map of channel to server.
     channels: usize,
 }
+
+/// Where a server's properties are, in its `Guild`, from the serializer of
+/// `GuildProperties`: the name is an `Arc<str>`, the texts `Option<String>`
+/// (`-1` for none), the tier and verification level bytes, and the boost
+/// count an `Option<u32>`. All but the name may be missing from a build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Properties {
+    name: usize,
+    icon: Option<usize>,
+    description: Option<usize>,
+    vanity_url_code: Option<usize>,
+    premium_tier: Option<usize>,
+    premium_subscription_count: Option<usize>,
+    verification_level: Option<usize>,
+}
+
+impl Properties {
+    fn read(fields: &HashMap<String, usize>) -> Result<Self, String> {
+        let get = |name: &str| fields.get(name).copied();
+        Ok(Self {
+            name: get("name").ok_or("the server's properties have no name")?,
+            icon: get("icon"),
+            description: get("description"),
+            vanity_url_code: get("vanity_url_code"),
+            premium_tier: get("premium_tier"),
+            premium_subscription_count: get("premium_subscription_count"),
+            verification_level: get("verification_level"),
+        })
+    }
+}
+
+const NO_PROPERTIES: Properties = Properties {
+    name: 0,
+    icon: None,
+    description: None,
+    vanity_url_code: None,
+    premium_tier: None,
+    premium_subscription_count: None,
+    verification_level: None,
+};
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
 
@@ -112,9 +154,10 @@ fn layout(image: &Image, sites: &[usize]) -> Result<Layout, String> {
     let guild = serialized_fields(image, sites[2]);
     let (&guild_id, &owner) =
         guild.get("id").zip(guild.get("owner_id")).ok_or("the server's properties have no ID or owner")?;
+    let properties = Properties::read(&guild)?;
     let multiplier = hash_multiplier(image, sites[3]).ok_or("the ID hash changed")?;
     let channels = channel_servers(image, sites[4], sites[3]).ok_or("the channel server map changed")?;
-    Ok(Layout { role, guild_id, owner, multiplier, channels, ..member })
+    Ok(Layout { role, guild_id, owner, properties, multiplier, channels, ..member })
 }
 
 /// The member update: among the `GUILD_MEMBER_UPDATE` handler and the
@@ -176,7 +219,8 @@ fn find_serializers(image: &Image) -> (Site, Site) {
         .into_iter()
         .filter_map(|function| {
             let fields = serialized_fields(image, function);
-            fields.contains_key("vanity_url_code").then_some(())?;
+            // One of 0.1.0.2208's leaves the name out.
+            (fields.contains_key("vanity_url_code") && fields.contains_key("name")).then_some(())?;
             Some((function, (*fields.get("id")?, *fields.get("owner_id")?)))
         })
         .collect();
@@ -484,6 +528,7 @@ pub(crate) fn member_layout(image: &Image, function: usize) -> Result<Layout, St
         role,
         guild_id: 0,
         owner: 0,
+        properties: NO_PROPERTIES,
         multiplier: 0,
         channels: 0,
     })
@@ -724,6 +769,117 @@ fn read_roles(layout: &Layout, end: usize) -> Option<Vec<Role>> {
     Some(roles)
 }
 
+// ---------------------------------------------------------------------------
+// Servers, for `protoncord.channels`
+
+/// A server as Phoenix's client state holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Guild {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) owner: u64,
+    pub(crate) icon: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) vanity_url_code: Option<String>,
+    pub(crate) premium_tier: Option<u8>,
+    pub(crate) premium_subscription_count: Option<u32>,
+    pub(crate) verification_level: Option<u8>,
+    /// Every role, `@everyone` included, highest first.
+    pub(crate) roles: Vec<Role>,
+    /// How many members Phoenix has loaded.
+    pub(crate) members_loaded: usize,
+}
+
+/// The servers' table: its control bytes, mask, seed and the multiplier.
+fn guild_table(layout: &Layout, store: usize) -> Option<(usize, usize, u64, u64)> {
+    let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
+    let table = memory::read(store + layout.guilds, 0x28)?;
+    Some((word(&table, 0)? as usize, word(&table, 8)? as usize, word(&table, 0x20)?, multiplier))
+}
+
+/// Where server `guild`'s bucket ends, checked by the ID in its properties.
+fn guild_end(layout: &Layout, store: usize, guild: u64) -> Option<usize> {
+    let (ctrl, mask, seed, multiplier) = guild_table(layout, store)?;
+    let bucket_of = |index: usize| ctrl.wrapping_sub((index + 1) * layout.guild_bucket);
+    let index = probe(ctrl, mask, hash(guild, seed, multiplier), |index| {
+        memory::read_usize(bucket_of(index)) == Some(guild as usize)
+    })?;
+    let bucket = bucket_of(index);
+    (memory::read_usize(bucket + 8 + layout.guild_id)? as u64 == guild).then_some(bucket + layout.guild_bucket)
+}
+
+/// An `Option<String>` as the server's properties keep one: capacity (`-1`
+/// for none), pointer, length.
+fn optional_text(at: usize) -> Option<String> {
+    let parts = memory::read(at, 24)?;
+    let (capacity, pointer, length) = (word(&parts, 0)?, word(&parts, 8)? as usize, word(&parts, 16)? as usize);
+    if capacity >= 1 << 63 || pointer < 0x10000 || length > 4096 {
+        return None;
+    }
+    String::from_utf8(memory::read(pointer, length)?).ok()
+}
+
+/// What the client state at `store` holds of server `guild`.
+pub(crate) fn guild(store: usize, guild: u64) -> Option<Guild> {
+    let layout = LAYOUT.get()?;
+    let end = guild_end(layout, store, guild)?;
+    let value = end - layout.guild_bucket + 8;
+    let fields = &layout.properties;
+    let name = memory::read(value + fields.name, 16)?;
+    let name = arc_text(word(&name, 0)?, word(&name, 8)?).unwrap_or_default();
+    let byte = |offset: Option<usize>| offset.and_then(|offset| memory::read(value + offset, 1)).map(|byte| byte[0]);
+    let premium_subscription_count = fields.premium_subscription_count.and_then(|offset| {
+        let option = memory::read(value + offset, 8)?;
+        (dword(&option, 0)? == 1).then(|| dword(&option, 4)).flatten()
+    });
+    let mut roles = read_roles(layout, end).unwrap_or_default();
+    roles.sort_by(|a, b| b.position.cmp(&a.position).then(a.id.cmp(&b.id)));
+    let members_loaded = memory::read(end - layout.members, 0x18)
+        .and_then(|map| word(&map, 0x10))
+        .filter(|&count| count < 10_000_000)
+        .unwrap_or(0) as usize;
+    Some(Guild {
+        id: guild,
+        name,
+        owner: memory::read_usize(value + layout.owner)? as u64,
+        icon: fields.icon.and_then(|offset| optional_text(value + offset)),
+        description: fields.description.and_then(|offset| optional_text(value + offset)),
+        vanity_url_code: fields.vanity_url_code.and_then(|offset| optional_text(value + offset)),
+        premium_tier: byte(fields.premium_tier),
+        premium_subscription_count,
+        verification_level: byte(fields.verification_level),
+        roles,
+        members_loaded,
+    })
+}
+
+/// Every server in the client state at `store`: its ID and name.
+pub(crate) fn guilds(store: usize) -> Vec<(u64, String)> {
+    let Some(layout) = LAYOUT.get() else { return Vec::new() };
+    let Some((ctrl, mask, _, _)) = guild_table(layout, store) else { return Vec::new() };
+    if ctrl < 0x10000 || mask >= 1 << 14 || (mask + 1) & mask != 0 {
+        return Vec::new();
+    }
+    let Some(control) = memory::read(ctrl, mask + 1) else { return Vec::new() };
+    let mut found = Vec::new();
+    for (index, &byte) in control.iter().enumerate() {
+        if byte & 0x80 != 0 {
+            continue;
+        }
+        let bucket = ctrl.wrapping_sub((index + 1) * layout.guild_bucket);
+        let Some(id) = memory::read_usize(bucket).map(|id| id as u64) else { continue };
+        if memory::read_usize(bucket + 8 + layout.guild_id) != Some(id as usize) {
+            continue;
+        }
+        let name = memory::read(bucket + 8 + layout.properties.name, 16)
+            .and_then(|name| arc_text(word(&name, 0)?, word(&name, 8)?))
+            .unwrap_or_default();
+        found.push((id, name));
+    }
+    found.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,6 +915,10 @@ mod tests {
             assert_eq!((layout.role_bucket, layout.role.id, layout.role.name, layout.role.position), (0xa0, 0x38, 0x28, 0x90));
             assert_eq!((layout.role.color, layout.role.permissions, layout.guild_id, layout.owner), (0x8c, 0x40, 0x290, 0x298));
             assert!([0x5fc8, 0x6340].contains(&layout.channels), "{:#x}", layout.channels);
+            let properties = layout.properties;
+            assert_eq!((properties.name, properties.icon, properties.description), (0x280, Some(0xc8), Some(0x140)));
+            assert_eq!((properties.premium_tier, properties.verification_level), (Some(0x2b3), Some(0x2b7)));
+            assert_eq!(properties.premium_subscription_count, Some(0x270));
         }
     }
 }

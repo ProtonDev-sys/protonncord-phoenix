@@ -35,7 +35,7 @@ Priority **P0** is what Secure Messaging needs; **P1** covers the most-used plug
 | `protoncord.storage` | Atomic, namespaced key-value transactions per account; plugin files. | P0 |
 | `protoncord.secrets` | DPAPI, FIDO2 and OneKey custody operations, with cancellable prompts. | P0 |
 | `protoncord.session` | Current account, readiness, account switch and logout, selected channel per window. | P0 |
-| `protoncord.channels` | Channels, DM and group DM participants with revisions, guilds, roles, permissions. | P0 |
+| `protoncord.channels` | Servers with their roles, owner, counts and details, every server held, a member's roles and permissions, and which server a channel is in, from what Discord already sent (live, v1). Next: a server's channels and their overwrites, revisions. | P0 |
 | `protoncord.messages` | Message lookup, history pages, ordered intake with checkpoints and acknowledgement. | P0 |
 | `protoncord.send` | Send and edit hooks that pass or replace the JSON body (live, v1). Next: cancel, defer, messages with files, and programmatic send, edit, reply and delete with receipts. | P0 |
 | `protoncord.policy` | Host-held protection policies enforced at the request serializer and the HTTP transport, independently. | P0 |
