@@ -103,11 +103,12 @@ Every registration a plugin makes (tasks, timers, open transactions, settings pa
   "capabilities": ["window", "settings", "features", "tasks", "storage", "secrets"],
   "permissions": {},
   "description": "One sentence about what the plugin does.",
-  "authors": ["Your Name"]
+  "authors": ["Your Name"],
+  "tags": ["Chat", "Utility"]
 }
 ```
 
-`description`, `authors` and `permissions` are optional (see [Sandbox and permissions](#sandbox-and-permissions) for the last): the description is shown on the plugin's row in **ProtonnCord → Plugins**, and the version and authors on its settings page. A plugin can live in a folder of any name under `plugins`; if two folders declare the same `id`, only the first, by folder name, loads. IDs use lowercase ASCII letters, digits, dots, and hyphens. The compiled descriptor must exactly match the manifest identity and capability list.
+`description`, `authors`, `tags` and `permissions` are optional (see [Sandbox and permissions](#sandbox-and-permissions) for the last): the description is shown on the plugin's row in **ProtonnCord → Plugins**, and the version and authors on its settings page. `tags` are one to three of Equicord's plugin tags, for a port the ones its original declares: `Accessibility`, `Activity`, `Appearance`, `Chat`, `Commands`, `Console`, `Customisation`, `Developers`, `Emotes`, `Friends`, `Fun`, `Media`, `Notifications`, `Organisation`, `Privacy`, `Reactions`, `Roles`, `Servers`, `Shortcuts`, `Utility` and `Voice`; a manifest with any other is refused. A plugin can live in a folder of any name under `plugins`; if two folders declare the same `id`, only the first, by folder name, loads. IDs use lowercase ASCII letters, digits, dots, and hyphens. The compiled descriptor must exactly match the manifest identity and capability list.
 
 ### Declared settings
 

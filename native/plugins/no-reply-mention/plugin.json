@@ -10,6 +10,7 @@
   "permissions": { "messages": ["rewrite"] },
   "description": "Replies you send do not ping the person you reply to.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Notifications"],
   "settings": {
     "title": "NoReplyMention",
     "description": "Replies you send do not ping the person you reply to.",

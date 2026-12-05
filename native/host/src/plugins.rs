@@ -162,6 +162,9 @@ struct Manifest {
     description: String,
     #[serde(default)]
     authors: Vec<String>,
+    /// One to three of `PLUGIN_TAGS`, the ones its original declares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     /// What it asks to be allowed, from the one list every plugin draws
     /// from, with the hosts, files and devices it names.
     #[serde(default, skip_serializing_if = "Scopes::is_empty")]
@@ -183,6 +186,31 @@ impl Manifest {
 fn enabled_by_default() -> bool {
     true
 }
+
+/// Equicord's plugin tags, the only ones a manifest may give.
+const PLUGIN_TAGS: [&str; 21] = [
+    "Accessibility",
+    "Activity",
+    "Appearance",
+    "Chat",
+    "Commands",
+    "Console",
+    "Customisation",
+    "Developers",
+    "Emotes",
+    "Friends",
+    "Fun",
+    "Media",
+    "Notifications",
+    "Organisation",
+    "Privacy",
+    "Reactions",
+    "Roles",
+    "Servers",
+    "Shortcuts",
+    "Utility",
+    "Voice",
+];
 
 /// Where plugins live, keep their data, and are loaded from.
 #[derive(Clone)]
@@ -2744,6 +2772,12 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.capabilities.iter().collect::<BTreeSet<_>>().len() != manifest.capabilities.len() {
         return Err("manifest capabilities must be unique".into());
     }
+    if manifest.tags.len() > 3
+        || manifest.tags.iter().any(|tag| !PLUGIN_TAGS.contains(&tag.as_str()))
+        || manifest.tags.iter().collect::<BTreeSet<_>>().len() != manifest.tags.len()
+    {
+        return Err("tags must be at most three different plugin tags".into());
+    }
     if let Some(page) = &manifest.settings {
         declared_page(page).map_err(|error| format!("settings: {error}"))?;
     }
@@ -4435,12 +4469,22 @@ mod tests {
             ],
             description: String::new(),
             authors: vec![],
+            tags: vec![],
             permissions: Scopes::default(),
             settings: None,
         };
         assert!(validate_manifest(&manifest).is_err());
         manifest.library = "test.dll".into();
         assert!(validate_manifest(&manifest).is_ok());
+        manifest.tags = vec!["Chat".into(), "Utility".into()];
+        assert!(validate_manifest(&manifest).is_ok());
+        manifest.tags = vec!["Chat".into(), "chat".into()];
+        assert!(validate_manifest(&manifest).is_err());
+        manifest.tags = vec!["Chat".into(), "Chat".into()];
+        assert!(validate_manifest(&manifest).is_err());
+        manifest.tags = vec!["Chat".into(), "Fun".into(), "Media".into(), "Voice".into()];
+        assert!(validate_manifest(&manifest).is_err());
+        manifest.tags.clear();
         manifest.capabilities.push("unknown".into());
         assert!(validate_manifest(&manifest).is_err());
     }
@@ -4714,6 +4758,7 @@ mod tests {
             capabilities: vec![],
             description: String::new(),
             authors: vec![],
+            tags: vec![],
             permissions: Scopes::default(),
             settings: None,
         };

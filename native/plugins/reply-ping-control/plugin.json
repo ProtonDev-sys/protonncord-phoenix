@@ -10,6 +10,7 @@
   "permissions": { "messages": ["read"], "discord": ["notifications"], "desktop": ["dialogs"] },
   "description": "Notifies you of replies to your messages that were sent without a ping.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Notifications"],
   "settings": {
     "title": "ReplyPingControl",
     "description": "Notifies you of replies to your messages that were sent without a ping.",
