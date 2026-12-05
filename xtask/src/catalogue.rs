@@ -775,7 +775,43 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(90),
     action: Some(no_counts_beside_friends),
+}, Check {
+    folder: "game-activity-toggle",
+    lines: &["[protonncord.game-activity-toggle] active", "a plugin changed the activities the account shows"],
+    environment: &[("PROTONCORD_PROBE_PRESENCE", PROBE_GAME)],
+    within: Duration::from_secs(60),
+    action: Some(toggle_the_game),
+}, Check {
+    folder: "spotify-activity-toggle",
+    lines: &["[protonncord.spotify-activity-toggle] active", "a plugin changed the activities the account shows"],
+    environment: &[("PROTONCORD_PROBE_PRESENCE", PROBE_SPOTIFY)],
+    within: Duration::from_secs(60),
+    action: Some(toggle_spotify),
+}, Check {
+    folder: "rpc-editor",
+    lines: &["[protonncord.rpc-editor] active", "a plugin changed the activities the account shows"],
+    environment: &[("PROTONCORD_PROBE_PRESENCE", PROBE_GAME)],
+    within: Duration::from_secs(60),
+    action: Some(edit_the_game),
+}, Check {
+    folder: "rpc-stats",
+    lines: &["[protonncord.rpc-stats] active", "a plugin changed the activities the account shows"],
+    environment: &[("PROTONCORD_PROBE_PRESENCE", "[]")],
+    within: Duration::from_secs(60),
+    action: Some(count_a_sent_message),
+}, Check {
+    folder: "ingtoninator",
+    lines: &["[protonncord.ingtoninator] active", "a plugin changed a message before it was sent"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_with_ington),
 }];
+
+/// A game the probe gives Phoenix's presence, as if it were playing one.
+const PROBE_GAME: &str = r#"[{"name":"Probe Game","type":0}]"#;
+/// A Spotify activity the probe gives Phoenix's presence, as Discord's
+/// clients send one.
+const PROBE_SPOTIFY: &str = r#"[{"name":"Spotify","type":2,"flags":48,"details":"Probe Song","state":"Probe Artist","party":{"id":"spotify:probe"},"sync_id":"4uLU6hMCjMI75M1A2tKUQC"}]"#;
 
 /// What the host logs when Discord says which activities everyone sees.
 const EVERYONE_SEES: &str = "Discord shows everyone the activities ";
@@ -803,6 +839,47 @@ fn seen_count(phoenix: &Phoenix) -> usize {
     phoenix.log().matches(EVERYONE_SEES).count()
 }
 
+/// What the host logs of each presence it sends while the probe is on.
+const SENT: &str = "the presence sent shows ";
+
+/// Waits for a presence sent with activities that pass `test`, from the
+/// `after`th sent on, and returns them. Discord's `all` session also holds
+/// the sessions of test Phoenixes ended a little before, so what a check's
+/// own Phoenix stopped sending is read here, not from what Discord shows.
+fn presence_sent(phoenix: &Phoenix, after: usize, test: impl Fn(&str) -> bool, what: &str) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let log = phoenix.log();
+        let sent: Vec<&str> = log.lines().filter_map(|line| line.split_once(SENT).map(|(_, shown)| shown)).skip(after).collect();
+        if let Some(shown) = sent.iter().find(|shown| test(shown)) {
+            return Ok((*shown).to_owned());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("Phoenix never sent {what}; it sent {sent:?}"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn sent_count(phoenix: &Phoenix) -> usize {
+    phoenix.log().matches(SENT).count()
+}
+
+/// Ends the probe's activities and switches the plugin off, so the last
+/// presence the check's Phoenix sends, which Discord keeps for a while
+/// after it is ended, has nothing of the check's: the account is left as it
+/// was.
+fn end_the_probe(phoenix: &Phoenix, captures: &Path, plugin: &str, added: &str) -> Result {
+    let home = captures.parent().ok_or("the captures have no home")?;
+    let file = home.join("probe-presence.json");
+    std::fs::write(&file, "[]").map_err(|error| format!("{}: {error}", file.display()))?;
+    let after = sent_count(phoenix);
+    set_enabled(&installed_plugin(captures, plugin)?, false)?;
+    let shown = presence_sent(phoenix, after, |shown| !shown.contains(added), "a presence without the check's activities")?;
+    println!("Probe ended, plugin off: Phoenix sent {shown}");
+    Ok(())
+}
+
 /// CustomRPC: Discord shows everyone the activity the plugin adds, then the
 /// name typed on the plugin's page, and nothing of it once the plugin is off.
 /// The test account does not share its activity, so Discord keeps the
@@ -825,6 +902,163 @@ fn show_a_custom_activity(phoenix: &Phoenix, captures: &Path) -> Result {
     set_enabled(&installed_plugin(captures, "protonncord.custom-rpc")?, false)?;
     let shown = everyone_sees(phoenix, after, |shown| !shown.contains("Presence"), "the activity gone")?;
     println!("CustomRPC off: Discord shows everyone {shown}");
+    Ok(())
+}
+
+/// The share of red around a point: a composer button in its danger state.
+fn red_around(capture: &screen::Capture, x: i32, y: i32) -> f64 {
+    let mut red = 0;
+    let mut all = 0;
+    for py in y - 10..=y + 10 {
+        for px in x - 10..=x + 10 {
+            let [r, g, b] = capture.pixel(px, py);
+            all += 1;
+            red += i32::from(r > g.saturating_add(60) && r > b.saturating_add(40));
+        }
+    }
+    f64::from(red) / f64::from(all)
+}
+
+/// Clicks the plugin's composer button, the last in the @Protonn
+/// conversation's row, and returns the capture after it and the button's
+/// middle.
+fn click_the_composer_button(window: HWND, captures: &Path, name: &str) -> Result<(screen::Capture, (i32, i32))> {
+    let before = screen::capture(window)?;
+    let (field, x) = crate::live::lock(&before)?;
+    let y = field.center().1;
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let after = screen::capture(window)?;
+    after.save(&captures.join(format!("{name}.bmp")));
+    Ok((after, (x, y)))
+}
+
+/// A toggle plugin: Discord shows the probe's `activity`; Phoenix stops
+/// sending it once the composer button is clicked, when the button is red,
+/// and sends it again once it is clicked again. The account is left
+/// showing what it did.
+fn toggle_an_activity(phoenix: &Phoenix, captures: &Path, name: &str, plugin: &str, activity: &str) -> Result {
+    let window = open_the_test_dm(phoenix, captures, name)?;
+    let shown = everyone_sees(phoenix, 0, |shown| shown.contains(activity), "the probe's activity")?;
+    println!("{name}: Discord shows everyone {shown}");
+    let after = sent_count(phoenix);
+    let (off, (x, y)) = click_the_composer_button(window, captures, &format!("{name}-off"))?;
+    if red_around(&off, x, y) < 0.05 {
+        return Err(format!("the button is not red once sharing is off; see {name}-off.bmp"));
+    }
+    let shown = presence_sent(phoenix, after, |shown| !shown.contains(activity), "the activity hidden")?;
+    println!("{name} off: Phoenix sent {shown}");
+    let after = sent_count(phoenix);
+    let (on, _) = click_the_composer_button(window, captures, &format!("{name}-on"))?;
+    if red_around(&on, x, y) > 0.05 {
+        return Err(format!("the button stays red once sharing is on; see {name}-on.bmp"));
+    }
+    let shown = presence_sent(phoenix, after, |shown| shown.contains(activity), "the activity back")?;
+    println!("{name} on again: Phoenix sent {shown}");
+    end_the_probe(phoenix, captures, plugin, activity)
+}
+
+/// GameActivityToggle hides the probe's game and shows it again.
+fn toggle_the_game(phoenix: &Phoenix, captures: &Path) -> Result {
+    toggle_an_activity(phoenix, captures, "game", "protonncord.game-activity-toggle", "0:Probe Game")
+}
+
+/// SpotifyActivityToggle hides the probe's Spotify activity and shows it
+/// again.
+fn toggle_spotify(phoenix: &Phoenix, captures: &Path) -> Result {
+    toggle_an_activity(phoenix, captures, "spotify", "protonncord.spotify-activity-toggle", "2:Spotify")
+}
+
+/// RpcEditor's edits file for the check: the probe's game shown as
+/// Listening, under another name.
+fn rpc_edits(name: &str) -> String {
+    format!(r#"{{"apps":[{{"app":"Probe Game","type":"Listening","name":"{name}","details":"Edited :name:"}}]}}"#)
+}
+
+fn rpc_edits_file(home: &Path) -> std::path::PathBuf {
+    home.join("data").join("protonncord.rpc-editor").join("edits.json")
+}
+
+/// RpcEditor: Discord shows the probe's game as the edit says, then as the
+/// file says once it is saved again; with the edit switched off in the
+/// file, Phoenix sends the game as it was.
+fn edit_the_game(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
+    screen::send_to_back(window);
+    let shown = everyone_sees(phoenix, 0, |shown| shown.contains("2:Edited Game (Edited Probe Game)"), "the edited game")?;
+    println!("RpcEditor: Discord shows everyone {shown}");
+    // A saved change applies without anything pressed.
+    let (seen, sent) = (seen_count(phoenix), sent_count(phoenix));
+    let home = captures.parent().ok_or("the captures have no home")?;
+    let file = rpc_edits_file(home);
+    let save = |text: String| std::fs::write(&file, text).map_err(|error| format!("{}: {error}", file.display()));
+    save(rpc_edits("Edited Again"))?;
+    let shown = presence_sent(
+        phoenix,
+        sent,
+        |shown| shown.contains("2:Edited Again") && !shown.contains("0:Probe Game") && !shown.contains("Edited Game"),
+        "the edit saved again, alone",
+    )?;
+    println!("RpcEditor, edits saved again: Phoenix sent {shown}");
+    let shown = everyone_sees(phoenix, seen, |shown| shown.contains("2:Edited Again"), "the edit saved again")?;
+    println!("RpcEditor, edits saved again: Discord shows everyone {shown}");
+    // The page lists the activity as Phoenix gives it, before the edits.
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "RpcEditor", |shown| shown == "Probe Game", "rpc-editor-page")?;
+    if !lines.iter().any(|line| line.text.contains("Playing, no application ID")) {
+        return Err("the page does not list the game as Playing; see rpc-editor-page.bmp".into());
+    }
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(2));
+    let sent = sent_count(phoenix);
+    save(rpc_edits("Edited Again").replace(r#""app":"#, r#""enabled":false,"app":"#))?;
+    let shown =
+        presence_sent(phoenix, sent, |shown| shown.contains("0:Probe Game") && !shown.contains("Edited"), "the game unedited")?;
+    println!("RpcEditor, edit switched off: Phoenix sent {shown}");
+    end_the_probe(phoenix, captures, "protonncord.rpc-editor", "Probe Game")
+}
+
+/// RpcStats: Discord shows the activity counting today's messages, and
+/// counts one more once a line is sent in the @Protonn DM.
+fn count_a_sent_message(phoenix: &Phoenix, captures: &Path) -> Result {
+    const COUNT: &str = "0:RPCStats (Messages sent today: ";
+    let count = |shown: &str| -> Option<u64> {
+        shown.split_once(COUNT)?.1.split(')').next()?.parse().ok()
+    };
+    screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
+    let shown = everyone_sees(phoenix, 0, |shown| count(shown).is_some(), "the count")?;
+    let before = count(&shown).unwrap_or_default();
+    println!("RpcStats: Discord shows everyone {shown}");
+    let after = seen_count(phoenix);
+    let (line, lines) = send_a_line(phoenix, captures, "rpc-stats", "rpc stats check")?;
+    stamped_line(&lines, &line)?;
+    let shown = everyone_sees(phoenix, after, |shown| count(shown).is_some_and(|now| now > before), "a higher count")?;
+    println!("RpcStats, a line sent: Discord shows everyone {shown}");
+    // Off, Phoenix sends the presence without it.
+    end_the_probe(phoenix, captures, "protonncord.rpc-stats", "RPCStats")
+}
+
+/// Ingtoninator: a sent word gets "ington", and once the composer button
+/// turns it off, the next line goes as typed.
+fn send_with_ington(phoenix: &Phoenix, captures: &Path) -> Result {
+    // The only word that may take it: the stamp after it is not a word.
+    let (line, lines) = send_a_line(phoenix, captures, "ington", "plumcheck")?;
+    let shown = stamped_line(&lines, &line)?;
+    if !shown.contains("plumcheckington") {
+        return Err(format!("the sent line reads \"{shown}\", without -ington"));
+    }
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let before = screen::capture(window)?;
+    let (field, _) = crate::live::lock(&before)?;
+    click_the_composer_button(window, captures, "ington-off")?;
+    // The click moved the focus to the button.
+    screen::click(window, field.center().0, field.center().1);
+    thread::sleep(Duration::from_secs(1));
+    let (line, lines) = send_another(window, captures, "ington-off", "plumcheck")?;
+    let shown = stamped_line(&lines, &line)?;
+    if shown.contains("ington") {
+        return Err(format!("the line sent with the button off reads \"{shown}\""));
+    }
     Ok(())
 }
 
@@ -2024,6 +2258,11 @@ fn send_a_song_link(phoenix: &Phoenix, captures: &Path) -> Result {
 /// What a plugin's check sets up in its home before Phoenix starts, beside
 /// the options `SEEDS` saves: themes to choose from.
 const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
+    ("rpc-editor", |home| {
+        let file = rpc_edits_file(home);
+        std::fs::create_dir_all(file.parent().ok_or("no folder")?).map_err(|error| error.to_string())?;
+        std::fs::write(&file, rpc_edits("Edited Game")).map_err(|error| error.to_string())
+    }),
     ("quick-theme-switcher", |home| {
         let folder = home.join("themes").join("check-green");
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;

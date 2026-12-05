@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.rpc-stats",
+  "name": "RpcStats",
+  "version": "0.1.0",
+  "library": "protonncord_rpc_stats_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["presence", "events", "settings", "storage", "tasks", "desktop"],
+  "permissions": { "discord": ["requests"], "messages": ["read"], "desktop": ["dialogs"] },
+  "description": "Adds an activity to your profile counting the messages you send.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
+  "settings": {
+    "title": "RpcStats",
+    "description": "Adds an activity to your profile counting the messages you send.",
+    "items": [
+      {"kind": "section", "title": "Stats"},
+      {"kind": "switch", "id": "on", "title": "Show the activity", "subtitle": "Others see it while Activity Privacy shares your activity", "checked": true},
+      {"kind": "button", "id": "title.change", "title": "Title", "subtitle": "The activity's name", "label": "Change"},
+      {"kind": "switch", "id": "all_time", "title": "All time", "subtitle": "Count every message sent since the plugin started, not only today's", "checked": false}
+    ]
+  }
+}

@@ -261,12 +261,10 @@ pub(crate) fn rewrite(text: &str) -> Option<String> {
         last.phoenix = Some(presence.clone());
     }
     drop(last);
-    let probed = probe().is_some_and(|added| {
-        if let Some(Value::Array(activities)) = presence.get_mut("activities") {
-            activities.extend(added.iter().cloned());
-        }
-        true
-    });
+    let probed = probe_variable().is_some();
+    if let (Some(added), Some(Value::Array(activities))) = (probe(), presence.get_mut("activities")) {
+        activities.extend(added);
+    }
     let changed = run_hooks(presence);
     let sent = serde_json::to_string(&*presence).ok();
     if probed {
@@ -283,19 +281,32 @@ pub(crate) fn rewrite(text: &str) -> Option<String> {
 /// presence Phoenix sends, before the hooks see it, so a check can give
 /// Phoenix activities it does not have, such as Spotify's. With it, each
 /// presence sent is logged by its activities' types and names.
-fn probe() -> Option<&'static Vec<Value>> {
-    static PROBE: std::sync::OnceLock<Option<Vec<Value>>> = std::sync::OnceLock::new();
-    PROBE
-        .get_or_init(|| {
-            let text = std::env::var("PROTONCORD_PROBE_PRESENCE").ok()?;
-            match serde_json::from_str::<Value>(&text).ok()? {
-                Value::Array(activities) if activities.iter().all(|activity| check_activity(activity).is_ok()) => {
-                    Some(activities)
-                }
-                _ => None,
-            }
-        })
-        .as_ref()
+///
+/// While `probe-presence.json` is in ProtonnCord's home, its list is added
+/// instead. A check writes `[]` there before its last presence, so the
+/// session it leaves behind, which Discord keeps for a while after the test
+/// Phoenix is ended, shows nothing of the probe's.
+fn probe() -> Option<Vec<Value>> {
+    let variable = probe_variable()?;
+    let file = crate::home_directory().ok().and_then(|home| std::fs::read_to_string(home.join(PROBE_FILE)).ok());
+    probe_list(file.as_deref().unwrap_or(variable))
+}
+
+/// The probe's file in ProtonnCord's home.
+const PROBE_FILE: &str = "probe-presence.json";
+
+fn probe_variable() -> Option<&'static str> {
+    static VARIABLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VARIABLE.get_or_init(|| std::env::var("PROTONCORD_PROBE_PRESENCE").ok()).as_deref()
+}
+
+/// The probe's activities, when the text is a list of activities that can
+/// be sent.
+fn probe_list(text: &str) -> Option<Vec<Value>> {
+    match serde_json::from_str::<Value>(text).ok()? {
+        Value::Array(activities) if activities.iter().all(|activity| check_activity(activity).is_ok()) => Some(activities),
+        _ => None,
+    }
 }
 
 /// A presence's activities as `type:name`, for the log.
@@ -303,8 +314,14 @@ fn shown(presence: &Map<String, Value>) -> String {
     listed(presence, "activities")
 }
 
-/// The activities under `key` as `type:name`, for the log.
+/// The activities under `key` as `type:name`, for the log; with the probe
+/// on, as `type:name (details)` for those with details, so a check can
+/// read them back.
 fn listed(presence: &Map<String, Value>, key: &str) -> String {
+    listed_with(presence, key, probe_variable().is_some())
+}
+
+fn listed_with(presence: &Map<String, Value>, key: &str, details: bool) -> String {
     let activities: Vec<String> = presence
         .get(key)
         .and_then(Value::as_array)
@@ -314,7 +331,10 @@ fn listed(presence: &Map<String, Value>, key: &str) -> String {
                 .map(|activity| {
                     let kind = activity.get("type").and_then(Value::as_u64).unwrap_or(0);
                     let name = activity.get("name").and_then(Value::as_str).unwrap_or_default();
-                    format!("{kind}:{name}")
+                    match activity.get("details").and_then(Value::as_str).filter(|_| details) {
+                        Some(details) => format!("{kind}:{name} ({details})"),
+                        None => format!("{kind}:{name}"),
+                    }
                 })
                 .collect()
         })
@@ -356,7 +376,7 @@ fn everyone_sees(data: &[u8]) -> Option<String> {
 /// Logs what Discord says everyone sees, when it changed, while a plugin
 /// has a hook or the probe is on.
 fn sessions_replaced(data: &[u8]) {
-    if HOOKS.read().unwrap_or_else(PoisonError::into_inner).is_empty() && probe().is_none() {
+    if HOOKS.read().unwrap_or_else(PoisonError::into_inner).is_empty() && probe_variable().is_none() {
         return;
     }
     let Some(now) = everyone_sees(data) else { return };
@@ -790,6 +810,26 @@ mod tests {
         assert_eq!(everyone_sees(one).as_deref(), Some("no activities"));
         assert_eq!(everyone_sees(br#"[{"session_id":"a1"},{"session_id":"b2"}]"#), None);
         assert_eq!(everyone_sees(b"{}"), None);
+    }
+
+    #[test]
+    fn the_probe_takes_only_activities_that_can_be_sent() {
+        assert_eq!(probe_list("[]"), Some(Vec::new()));
+        assert_eq!(probe_list(r#"[{"name":"Probe Game","type":0}]"#).map(|list| list.len()), Some(1));
+        assert_eq!(probe_list(r#"[{"name":"","type":0}]"#), None);
+        assert_eq!(probe_list("not json"), None);
+    }
+
+    #[test]
+    fn details_are_listed_only_for_the_probe() {
+        let Value::Object(presence) = serde_json::json!({"activities": [
+            {"name": "Custom Status", "type": 4, "state": "hi"},
+            {"name": "Stats", "type": 0, "details": "Messages sent today: 1"}
+        ]}) else {
+            unreachable!()
+        };
+        assert_eq!(listed_with(&presence, "activities", false), "4:Custom Status, 0:Stats");
+        assert_eq!(listed_with(&presence, "activities", true), "4:Custom Status, 0:Stats (Messages sent today: 1)");
     }
 
     #[test]
