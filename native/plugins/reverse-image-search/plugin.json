@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "messages": ["read_selected"], "desktop": ["links"] },
   "description": "Search for an image from its menu.",
   "authors": ["ProtonnCord"],
+  "tags": ["Media", "Utility"],
   "settings": {
     "title": "ReverseImageSearch",
     "description": "Search for an image from its menu.",
