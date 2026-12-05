@@ -33,6 +33,7 @@ use protoncord_phoenix_api::{
     COMMANDS_INTERFACE_NAME, COMMANDS_INTERFACE_VERSION,
     HEADER_INTERFACE_NAME, HEADER_INTERFACE_VERSION,
     PROFILES_INTERFACE_NAME, PROFILES_INTERFACE_VERSION,
+    NAVIGATION_INTERFACE_NAME, NAVIGATION_INTERFACE_VERSION,
 };
 use std::{ffi::c_void, mem::size_of};
 
@@ -63,6 +64,7 @@ pub(crate) enum LiveInterface {
     Commands,
     Header,
     Profiles,
+    Navigation,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,9 +242,9 @@ const INTERFACES: &[InterfaceSpec] = &[
         live: Some((LiveInterface::Theme, THEME_INTERFACE_VERSION)),
     },
     InterfaceSpec {
-        name: "protoncord.navigation",
+        name: NAVIGATION_INTERFACE_NAME,
         capability: "navigation",
-        live: None,
+        live: Some((LiveInterface::Navigation, NAVIGATION_INTERFACE_VERSION)),
     },
     InterfaceSpec {
         name: PROFILES_INTERFACE_NAME,
@@ -348,6 +350,7 @@ fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), S
         LiveInterface::Commands => crate::commands::available_here(),
         LiveInterface::Header => crate::tweaks::status(crate::header::TWEAK.title),
         LiveInterface::Profiles => crate::profiles::available(),
+        LiveInterface::Navigation => crate::tweaks::status(crate::navigation::TWEAK.title),
     }
 }
 

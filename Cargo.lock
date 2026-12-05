@@ -1030,6 +1030,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-keep-current-channel-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-keyword-notify-plugin"
 version = "0.3.0"
 dependencies = [

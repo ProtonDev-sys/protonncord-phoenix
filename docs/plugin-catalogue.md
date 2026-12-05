@@ -223,52 +223,52 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| ShowHiddenChannels | List channels you cannot view | planned |
-| ShowHiddenThings | Displays various hidden & moderator-only things regardless of permissions | planned |
-| ShowResourceChannels | Shows the channels hidden behind the server resources in the channel list | planned |
-| PermissionsViewer | See which roles grant someone each permission | planned |
-| AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned |
-| PermissionFreeWill | Change permissions that lock you out, without the warning | planned |
-| BetterRoleContext | Copy a role's colour, icon or ID from its menu | planned |
-| ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned |
-| InRole | See who has a role from its menu | planned |
-| AlwaysExpandRoles | Show all of someone's roles in their profile | planned |
-| NoRoleHeaders | Member list without role headings | planned |
-| ServerInfo | A server's details from its menu | planned |
-| MemberCount | Show member count on the server tooltip | planned |
-| BetterFolders | Display servers from folder on dedicated sidebar | planned |
-| PlainFolderIcon | Dont show the small guild icons in folders | planned |
-| CustomFolderIcons | Customize folder icons with any png | planned |
-| ClientsideGuildIcons | Change server icons locally from the server right-click menu | planned |
-| HideServers | Allows you to hide servers from the guild list and quick switcher by right clicking them | planned |
-| ServerReview | Review unused servers, keep favourites, and group servers you use for emojis, stickers, or sounds | planned |
-| ServerSearch | Navigate your servers better with a quick search button | planned |
-| ServerListIndicators | Online friends and server counts above the server list | planned |
-| PinDMs | Pin DMs to the top of the list, in categories | planned |
-| ChannelTabs | Group your commonly visited channels in tabs, like a browser | planned |
-| SidebarChat | Open a second conversation beside the current one | planned |
-| CollapsibleUi | Native collapsible channel, member, chat button, and user area surfaces | planned |
-| CleanChannelName | Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel | planned |
-| CleanerChannelGroups | Hides all channels in collapsed categories, even if they have unread messages | planned |
-| ChannelBadges | Adds badges to channels based on their type | planned |
-| CopyChannelMention | Adds a context menu item to copy a channel or thread mention | planned |
-| CopyRoleMention | Adds context menu items to copy role mentions | planned |
-| FastDeleteChannels | Delete channels and categories without confirming | planned |
-| NewGuildSettings | Settings applied to servers you join: mute, hide events and more | planned |
-| OverrideForumDefaults | Your own default layout and sort for forums | planned |
-| InviteDefaults | Your own defaults for new invites | planned |
-| PauseInvitesForever | Brings back the option to pause invites indefinitely that Discord removed | planned |
-| BetterInvites | See invites expiration date, view inviter profile and preview servers before joining by clicking the name | planned |
-| BetterBanReasons | Your own ban reasons to pick from | planned |
-| ShowTimeoutDuration | Show how long a timeout lasts | planned |
-| KeepCurrentChannel | Attempt to navigate to the channel you were in before switching accounts or loading Discord | planned |
-| FrequentQuickSwitcher | Rewrites and filters the quick switcher results to be your most frequent channels | planned |
-| RecentDMSwitcher | Switch between recent DMs with a shortcut | planned |
-| CommandPalette | Raycast style command palette for running actions anywhere in Discord | planned |
-| KeyboardNavigation | A command palette for moving around by keyboard | planned |
-| MutualGroupDMs | Shows mutual group dms in profiles | planned |
-| ImplicitRelationships | List people you talk to who are not friends | planned |
-| AccountPanelServerProfile | Prioritize Server Profile when left clicking your account panel | planned |
+| ShowHiddenChannels | List channels you cannot view | planned: needs Phoenix's channel list builder (`ui\sidebar\channels.rs`, `ChannelListModel`) found on both builds; Phoenix leaves out channels without View Channel |
+| ShowHiddenThings | Displays various hidden & moderator-only things regardless of permissions | planned: each moderator-only view is its own place in Phoenix, and none is mapped yet |
+| ShowResourceChannels | Shows the channels hidden behind the server resources in the channel list | planned: needs Phoenix's channel list builder (`ui\sidebar\channels.rs`, `ChannelListModel`) found on both builds |
+| PermissionsViewer | See which roles grant someone each permission | planned: needs roles and permissions, which no interface gives plugins yet (`protoncord.channels`) |
+| AdvancedPermissions | Every permission on a role's card, not Discord's simplified view | planned: Phoenix's role editor is not mapped yet, and a check needs a server where the test account manages roles |
+| PermissionFreeWill | Change permissions that lock you out, without the warning | planned: a check would change a server's permissions, which tests may not do |
+| BetterRoleContext | Copy a role's colour, icon or ID from its menu | planned: waits for a role menu in `protoncord.menus` |
+| ClickableRoles | Click on roles in user profiles and the member list to see which members have them | planned: waits for roles in profile popouts (Users and profiles) and for the member list's rows |
+| InRole | See who has a role from its menu | planned: waits for a role menu in `protoncord.menus` |
+| AlwaysExpandRoles | Show all of someone's roles in their profile | planned: waits for profile popouts (Users and profiles) |
+| NoRoleHeaders | Member list without role headings | planned: needs Phoenix's member list (`state-core\member_list.rs`), which groups rows by role, found on both builds |
+| ServerInfo | A server's details from its menu | planned: waits for a server menu in `protoncord.menus`; Phoenix's server header already copies a server's details (`copy_server_info.rs`) |
+| MemberCount | Show member count on the server tooltip | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and member counts, which no interface gives plugins yet |
+| BetterFolders | Display servers from folder on dedicated sidebar | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds |
+| PlainFolderIcon | Dont show the small guild icons in folders | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds; folders are laid out in `state-core\folders.rs` |
+| CustomFolderIcons | Customize folder icons with any png | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds |
+| ClientsideGuildIcons | Change server icons locally from the server right-click menu | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and waits for a server menu in `protoncord.menus` |
+| HideServers | Allows you to hide servers from the guild list and quick switcher by right clicking them | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds; hiding by right click waits for a server menu in `protoncord.menus` |
+| ServerReview | Review unused servers, keep favourites, and group servers you use for emojis, stickers, or sounds | planned: needs each server's last use, which no interface gives plugins yet, and Phoenix's server list builder (`ui\rail*.rs`) found on both builds |
+| ServerSearch | Navigate your servers better with a quick search button | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds for the button; Phoenix's quick switcher (Ctrl+K) already finds servers |
+| ServerListIndicators | Online friends and server counts above the server list | planned: needs Phoenix's server list builder (`ui\rail*.rs`, `RailModel`) found on both builds, and friends' presence, which no interface gives plugins yet |
+| PinDMs | Pin DMs to the top of the list, in categories | left out: Phoenix pins DMs itself, from a DM's menu (`nav::menus::pin_dm_item`), above the others |
+| ChannelTabs | Group your commonly visited channels in tabs, like a browser | planned: Phoenix has channel tabs of its own (`nav\channel_tabs.rs`, `ui\channel_tab_bar.rs`); how they are switched on is not found yet |
+| SidebarChat | Open a second conversation beside the current one | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation) |
+| CollapsibleUi | Native collapsible channel, member, chat button, and user area surfaces | planned: the layout of the channel list, member list and account panel is not mapped yet |
+| CleanChannelName | Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel | planned: needs Phoenix's channel row (`ui\sidebar\channel_row_view.rs`) found on both builds |
+| CleanerChannelGroups | Hides all channels in collapsed categories, even if they have unread messages | planned: needs Phoenix's channel list builder (`ui\sidebar\channels.rs`, `ChannelListModel`) found on both builds |
+| ChannelBadges | Adds badges to channels based on their type | planned: needs Phoenix's channel row (`ui\sidebar\channel_row_view.rs`) found on both builds |
+| CopyChannelMention | Adds a context menu item to copy a channel or thread mention | planned: waits for a channel menu in `protoncord.menus` |
+| CopyRoleMention | Adds context menu items to copy role mentions | planned: waits for a role menu in `protoncord.menus` |
+| FastDeleteChannels | Delete channels and categories without confirming | planned: a check would delete channels, which tests may not do |
+| NewGuildSettings | Settings applied to servers you join: mute, hide events and more | planned: it acts on servers you join, and a check would join one, which tests may not do |
+| OverrideForumDefaults | Your own default layout and sort for forums | planned: Phoenix's forum view (`nav::ForumLoading`) is not mapped yet |
+| InviteDefaults | Your own defaults for new invites | planned: Phoenix's invite dialog is not mapped yet, and a check would create an invite on a server |
+| PauseInvitesForever | Brings back the option to pause invites indefinitely that Discord removed | planned: pausing invites changes a server's settings, which tests may not do |
+| BetterInvites | See invites expiration date, view inviter profile and preview servers before joining by clicking the name | planned: Phoenix's invite embeds are not mapped yet, and previewing a server needs Discord's invite request from a plugin |
+| BetterBanReasons | Your own ban reasons to pick from | planned: a check would open the ban dialog on a member of a server the test account moderates; tests do not ban |
+| ShowTimeoutDuration | Show how long a timeout lasts | planned: waits for profile popouts and the member list (Users and profiles) |
+| KeepCurrentChannel | Attempt to navigate to the channel you were in before switching accounts or loading Discord | done |
+| FrequentQuickSwitcher | Rewrites and filters the quick switcher results to be your most frequent channels | planned: Phoenix keeps its own history (`quick_switcher.channel_history`); the switcher's results are not mapped yet |
+| RecentDMSwitcher | Switch between recent DMs with a shortcut | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation) |
+| CommandPalette | Raycast style command palette for running actions anywhere in Discord | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation), and to run Phoenix's actions |
+| KeyboardNavigation | A command palette for moving around by keyboard | planned: needs a plugin to open a channel in the running window, which Phoenix does only inside its own interface code (phoenix-internals.md, Navigation) |
+| MutualGroupDMs | Shows mutual group dms in profiles | planned: waits for profile popouts (Users and profiles) |
+| ImplicitRelationships | List people you talk to who are not friends | planned: needs the people you talk to, which no interface gives plugins yet (`protoncord.channels`) |
+| AccountPanelServerProfile | Prioritize Server Profile when left clicking your account panel | planned: the account panel's click is not mapped yet |
 
 ## Users and profiles
 

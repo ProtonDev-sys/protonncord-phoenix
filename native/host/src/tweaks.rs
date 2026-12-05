@@ -43,6 +43,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::spotify_sync::TWEAK,
     &crate::header::TWEAK,
     &crate::profiles::TWEAK,
+    &crate::navigation::TWEAK,
 ];
 
 /// What became of each tweak at startup.

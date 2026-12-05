@@ -18,6 +18,7 @@ mod header;
 mod media;
 mod menus;
 mod metrics;
+mod navigation;
 mod net;
 mod notifications;
 mod palette;
