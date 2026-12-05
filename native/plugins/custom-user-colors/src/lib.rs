@@ -70,7 +70,7 @@ export_plugin! {
     id: "protonncord.custom-user-colors",
     name: "CustomUserColors",
     version: "0.1.0",
-    capabilities: ["header", "settings", "storage"]
+    capabilities: ["header", "settings", "storage", "desktop"]
 }
 
 #[cfg(test)]
