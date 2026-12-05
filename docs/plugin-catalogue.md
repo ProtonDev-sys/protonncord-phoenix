@@ -80,19 +80,19 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 
 | Plugin | What it does | Status |
 |---|---|---|
-| FavEmojiFirst | Favourite emojis first in autocomplete | planned |
+| FavEmojiFirst | Favourite emojis first in autocomplete | planned: Phoenix's autocomplete results do not mark favourites, and its favourites are not found yet |
 | DragFavoriteEmotes | Reorder your favourite emojis by dragging | planned |
 | NoServerEmojis | Typing `:name` in the message box offers only standard emojis; server emojis stay in the picker | done |
-| WhitelistedEmojis | Only show emojis you allowed in the picker | planned |
-| CopyEmojiMarkdown | Copy an emoji's markdown from its menu | planned |
-| ExpressionCloner | Copy emojis and stickers to your own server | planned |
+| WhitelistedEmojis | Only show emojis you allowed in the picker | planned: the emoji picker's grid and search do not go through the autocomplete's search and are not found yet |
+| CopyEmojiMarkdown | Copy an emoji's markdown from its menu | planned: waits for an emoji menu in `protoncord.menus` |
+| ExpressionCloner | Copy emojis and stickers to your own server | planned: needs an emoji and sticker menu, and adding emojis to a server as the user |
 | GuildPickerDumper | Download a server's emojis | planned |
 | MoreStickers | Sticker packs from LINE and elsewhere | planned |
-| StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned |
+| StickerPaste | Picking a sticker puts it in the message box instead of sending it | planned: what picking a sticker does is not found yet |
 | SekaiStickers | Make Project Sekai stickers with your own text | planned |
 | GreetStickerPicker | Choose the sticker sent when you wave at a new member | planned |
 | StickerBlocker | Hide chosen stickers | planned |
-| GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned |
+| GifPaste | Picking a GIF puts its link in the message box instead of sending it | planned: what picking a GIF does is not found yet |
 | BetterGifPicker | Open the GIF picker on your favourites | planned |
 | BetterGifAltText | GIF alt text from its tags or file name | planned |
 | TenorGifSearch | Restore Tenor GIF search | planned |
@@ -101,10 +101,10 @@ Needs: picker and composer sites (`protoncord.expressions` has the emoji autocom
 | SaveFavoriteGIFs | Save all your favourite GIFs to a folder | planned |
 | GifMaker | Turn an image or video into a GIF | planned |
 | FavouriteAnything | Favourite any image, video or file | planned |
-| MoreQuickReactions | More emojis in the quick reaction bar | planned |
-| BetterPlusReacts | `+:emoji:` reacts | planned |
+| MoreQuickReactions | More emojis in the quick reaction bar | planned: the hover bar is given three quick reactions; where Phoenix chooses them is not found yet |
+| BetterPlusReacts | `+:emoji:` reacts | planned: needs a way to react as the user |
 | SuperReactionTweaks | Super reactions by default, and no limit on how many play | planned |
-| Husk | React with the husk emoji from the message menu | planned |
+| Husk | React with the husk emoji from the message menu | planned: needs a way to react as the user |
 
 ## Messages in chat
 
