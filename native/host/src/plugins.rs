@@ -1917,11 +1917,16 @@ impl Manager {
         allowed: &Scopes,
         stamp: u64,
     ) -> Result<Loaded, LoadError> {
+        // A folder of its own for every load: a generation just stopped
+        // may still hold the last copy open while its sandbox exits, and the
+        // same files loaded again would otherwise be copied over it.
+        static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let load = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let copy = self
             .paths
             .shadow
             .join(std::process::id().to_string())
-            .join(format!("{}-{stamp:016x}", manifest.id));
+            .join(format!("{}-{stamp:016x}-{load}", manifest.id));
         copy_libraries(directory, &copy).map_err(|error| {
             LoadError::Failed(format!("cannot copy the plugin's DLLs: {error}"))
         })?;
@@ -4210,7 +4215,8 @@ mod tests {
         set_enabled(&folder, false).unwrap();
         assert_eq!(manager.reconcile()[0].state, "disabled");
         set_enabled(&folder, true).unwrap();
-        assert_eq!(manager.reconcile()[0].state, "active");
+        let again = manager.reconcile().remove(0);
+        assert_eq!(again.state, "active", "{:?}", again.error);
 
         // What was approved is the host's to keep: forgotten, it is gone.
         grants::forget(&paths.data, "protoncord.test.escape").unwrap();
