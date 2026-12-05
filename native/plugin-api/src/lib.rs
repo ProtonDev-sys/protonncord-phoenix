@@ -28,6 +28,8 @@ mod chat;
 pub use chat::*;
 mod actions;
 pub use actions::*;
+mod audio;
+pub use audio::*;
 mod client;
 pub use client::*;
 mod events;

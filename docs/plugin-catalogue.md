@@ -317,39 +317,39 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 
 | Plugin | What it does | Status |
 |---|---|---|
-| VolumeBooster | Turn users up past 200% | planned |
+| VolumeBooster | Turn users up past 200% | planned: Phoenix's User Volume slider is found (`voice/user_volume.rs`, see phoenix-internals.md) but not its range, and a user's volume only plays in a call: needs a call to prove, and checks may not join voice |
 | VcNarrator | Read out who joins, leaves, mutes and deafens in your voice channel | planned: the events are there, but plugins have no speech output |
 | CallTimer | How long you have been in a call | planned: the events are there, but plugins cannot draw in the call panel |
-| FollowVoiceUser | Only follow the user when you are in a voice channel | planned |
+| FollowVoiceUser | Only follow the user when you are in a voice channel | planned: joins voice by design, which checks may not do |
 | VoiceChannelLog | Logs voice channel activity, retaining the latest 1,000 events in each of the 100 most recently active channels | done |
-| VoiceButtons | Quickly DM, mute, or deafen any user right from the voice-call panel | planned |
-| VoiceChatUtils | Mute, move or disconnect everyone at once | planned |
-| VoiceRejoin | Rejoin voice after a disconnect | planned |
-| WaitForSlot | Join the channel immediately instead of showing a notice | planned |
-| VcDoubleClick | Join voice channels with a double click | planned |
+| VoiceButtons | Quickly DM, mute, or deafen any user right from the voice-call panel | planned: the buttons are on the voice call panel: needs a call to prove, and checks may not join voice |
+| VoiceChatUtils | Mute, move or disconnect everyone at once | planned: mutes, moves or disconnects others in voice: needs a call to prove, and checks may not join voice |
+| VoiceRejoin | Rejoin voice after a disconnect | planned: joins voice by design, which checks may not do |
+| WaitForSlot | Join the channel immediately instead of showing a notice | planned: joins voice by design, which checks may not do |
+| VcDoubleClick | Join voice channels with a double click | planned: a double click on a voice channel joins it, so a check that went wrong would join voice |
 | DisableCallIdle | Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel | done |
-| DisableCameras | Disables cameras in a call by default | planned |
-| ToggleVideoBind | A keybind that turns your camera on and off | planned |
-| InstantScreenshare | Instantly screenshare when joining a voice channel with support for desktop sources, windows, and video input devices (cameras, capture cards) | planned |
-| LimitlessScreenshare | Adds a slider for screenshare resolution and fps | planned |
-| StreamingCodecDisabler | Make Discord not consider using AV1 for streaming | planned |
-| PrimaryStreamAudio | Only plays audio from the currently focused/big screenshare stream | planned |
-| WhosWatching | Show spectators under screenshare panel | planned |
-| NeverPausePreviews | Prevents in-call/PiP previews (screenshare, streams, etc) from pausing even if the client loses focus | planned |
-| BiggerStreamPreview | This plugin allows you to enlarge stream previews | planned |
-| FullVcPfp | Makes avatars take up the entire vc tile | planned |
-| AltKrispSwitch | Makes the Noise Suppression Popout switch between None and Krisp instead of Krisp and Standard | planned |
-| BlockKrisp | Prevent Krisp from loading | planned |
-| NoPushToTalk | Bypasses the push-to-talk requirement for voice activity in channels that enforce it | planned |
-| MicLoopbackTester | Adds mic loopback test icon to the user panel | planned |
-| RandomVoice | Join a random voice channel | planned |
-| StreamerModeOnStream | Streamer mode while you stream | planned |
-| AutoDndWhilePlaying | Do Not Disturb while you play a game | planned |
-| StatusWhileActive | Change your status while you are in voice | planned |
+| DisableCameras | Disables cameras in a call by default | planned: needs a call to prove, and checks may not join voice |
+| ToggleVideoBind | A keybind that turns your camera on and off | planned: turns the camera on, which checks may not do |
+| InstantScreenshare | Instantly screenshare when joining a voice channel with support for desktop sources, windows, and video input devices (cameras, capture cards) | planned: goes live, which checks may not do |
+| LimitlessScreenshare | Adds a slider for screenshare resolution and fps | planned: only shows while going live, which checks may not do |
+| StreamingCodecDisabler | Make Discord not consider using AV1 for streaming | planned: the codecs are offered on the voice connection when going live, which checks may not do |
+| PrimaryStreamAudio | Only plays audio from the currently focused/big screenshare stream | planned: needs someone's stream in a call to prove, and checks may not join voice |
+| WhosWatching | Show spectators under screenshare panel | planned: only shows while going live, which checks may not do |
+| NeverPausePreviews | Prevents in-call/PiP previews (screenshare, streams, etc) from pausing even if the client loses focus | planned: needs a stream in a call to prove, and checks may not join voice |
+| BiggerStreamPreview | This plugin allows you to enlarge stream previews | planned: needs a stream in a call to prove, and checks may not join voice |
+| FullVcPfp | Makes avatars take up the entire vc tile | planned: the tiles are in the call view: needs a call to prove, and checks may not join voice |
+| AltKrispSwitch | Makes the Noise Suppression Popout switch between None and Krisp instead of Krisp and Standard | planned: Krisp runs on the microphone, and its switches are on Voice & Video settings, whose input meter opens the microphone, which checks may not do |
+| BlockKrisp | Prevent Krisp from loading | planned: Krisp loads with the microphone, which checks may not turn on |
+| NoPushToTalk | Bypasses the push-to-talk requirement for voice activity in channels that enforce it | planned: needs a call to prove, and checks may not join voice |
+| MicLoopbackTester | Adds mic loopback test icon to the user panel | planned: turns on the microphone by design, which checks may not do |
+| RandomVoice | Join a random voice channel | planned: joins voice by design, which checks may not do |
+| StreamerModeOnStream | Streamer mode while you stream | planned: needs going live to prove, which checks may not do |
+| AutoDndWhilePlaying | Do Not Disturb while you play a game | planned: `protoncord.presence` leaves the status Phoenix's, and a check would change the status others see |
+| StatusWhileActive | Change your status while you are in voice | planned: needs a call to prove, and checks may not join voice |
 | CustomIdle | Choose when Discord marks you idle (10 minutes or more), or never | done |
-| ExitSounds | Play a soundboard sound when you leave voice | planned |
-| CustomSounds | Replace Discord's sounds with your own | planned |
-| ScreenRecorder | Adds an option to record your screen and upload the recording to the channel | planned |
+| ExitSounds | Play a soundboard sound when you leave voice | planned: plays when you leave voice: needs a call to prove, and checks may not join voice. Its sound choice is ready in `protoncord.audio` (`disconnect`) |
+| CustomSounds | Replace Discord's sounds with your own | done |
+| ScreenRecorder | Adds an option to record your screen and upload the recording to the channel | planned: records the screen and attaches the recording; plugins cannot capture the screen yet (`protoncord.capture`) |
 
 ## Media
 

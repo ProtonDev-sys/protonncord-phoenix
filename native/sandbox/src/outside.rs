@@ -1190,6 +1190,21 @@ impl Inner {
                 });
                 reply.i32(status).str(&output.0);
             }
+            host::AUDIO_SET_SOUND => {
+                let (name, contents) = (call.str()?, call.bytes()?);
+                reply.i32(self.with(protocol::AUDIO, |table: &AudioApiV1| unsafe {
+                    (table.set_sound)(table.context, PcStr::from_borrowed(name), PcBytes::from_borrowed(contents))
+                }));
+            }
+            host::AUDIO_CHOOSE_FILE => {
+                let mut name = Gathered(String::new());
+                let mut contents = Gathered(Vec::new());
+                let (name_sink, contents_sink) = (name.sink(), contents.sink());
+                let status = self.with(protocol::AUDIO, |table: &AudioApiV1| unsafe {
+                    (table.choose_file)(table.context, &name_sink, &contents_sink)
+                });
+                reply.i32(status).str(&name.0).bytes(&contents.0);
+            }
             host::COMMANDS_SET => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 let count = call.count(12)?;

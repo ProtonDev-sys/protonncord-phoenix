@@ -768,6 +768,29 @@ typedef struct pc_actions_api_v1 {
     pc_status (PC_CALL *now_playing)(void *context, const pc_text_sink_v1 *sink);
 } pc_actions_api_v1;
 
+/* Lookup "protoncord.audio" (since 1.9) with the "audio" capability:
+ * Phoenix's own sounds.
+ *
+ * set_sound (discord: notifications) has Phoenix play bytes, an MP3, WAV,
+ * Ogg Vorbis, FLAC or MP4 audio file of at most PC_MAX_SOUND_BYTES,
+ * wherever it would play its sound name (lowercase letters, digits and
+ * underscores, such as message1 or call_ringing). Empty bytes give the
+ * sound back to Phoenix, and so does unloading. PC_INVALID_ARGUMENT for a
+ * file of another kind. A sound already playing finishes as it was.
+ * choose_file (discord: notifications, desktop: dialogs) opens Windows' Open dialog for a
+ * sound file and writes the chosen file's name and contents;
+ * PC_CANCELLED when the user chose none. It waits for the user: call it
+ * from a task or a handler of the plugin's own. */
+#define PC_MAX_SOUND_BYTES (8u * 1024u * 1024u)
+#define PC_MAX_SOUND_NAME 64u
+typedef struct pc_audio_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set_sound)(void *context, pc_str name, pc_bytes bytes);
+    pc_status (PC_CALL *choose_file)(void *context, const pc_text_sink_v1 *name, const pc_bytes_sink_v1 *bytes);
+} pc_audio_api_v1;
+
 /* Lookup "protoncord.render" (since 1.9) with the "render" capability:
  * how messages are drawn in Phoenix's chat. The renderer is called on a
  * host worker thread with each message about to be drawn: its channel, ID
@@ -1285,6 +1308,7 @@ static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_
 static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
+static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #elif defined(_WIN64)
 _Static_assert(sizeof(pc_str) == 16, "unexpected pc_str layout");
@@ -1336,6 +1360,7 @@ _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api
 _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 _Static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
 _Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
+_Static_assert(sizeof(pc_audio_api_v1) == 32, "unexpected pc_audio_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
 #endif
 

@@ -1160,6 +1160,37 @@ unsafe extern "C" fn actions_now_playing(_: *mut c_void, sink: *const TextSinkV1
     unsafe { written(ask(host::ACTIONS_NOW_PLAYING, |_| {}), sink) }
 }
 
+unsafe extern "C" fn audio_set_sound(_: *mut c_void, name: PcStr, contents: PcBytes) -> Status {
+    // SAFETY: the plugin lends both for this call.
+    let (name, contents) = unsafe { (check!(text(name)), check!(bytes(contents))) };
+    if contents.len() > MAX_SOUND_BYTES {
+        return INVALID_ARGUMENT;
+    }
+    status(host::AUDIO_SET_SOUND, |request| {
+        request.str(name).bytes(contents);
+    })
+}
+
+unsafe extern "C" fn audio_choose_file(_: *mut c_void, name: *const TextSinkV1, contents: *const BytesSinkV1) -> Status {
+    if name.is_null() || contents.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    let Ok(reply) = ask(host::AUDIO_CHOOSE_FILE, |_| {}) else { return ERROR };
+    let mut reply = Reader::new(&reply);
+    let (Ok(status), Ok(chosen), Ok(file)) = (reply.i32(), reply.str(), reply.bytes()) else {
+        return ERROR;
+    };
+    if status == OK {
+        // SAFETY: both sinks were checked; the plugin keeps them alive for
+        // this call.
+        unsafe {
+            ((*name).write)((*name).context, PcStr::from_borrowed(chosen));
+            ((*contents).write)((*contents).context, PcBytes::from_borrowed(file));
+        }
+    }
+    status
+}
+
 unsafe extern "C" fn commands_set(
     _: *mut c_void,
     commands: *const CommandV1,
@@ -1858,6 +1889,7 @@ struct Tables {
     presence: PresenceApiV1,
     chat: ChatApiV1,
     actions: ActionsApiV1,
+    audio: AudioApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1895,6 +1927,7 @@ impl Tables {
             protocol::PRESENCE => (&raw const self.presence).cast(),
             protocol::CHAT => (&raw const self.chat).cast(),
             protocol::ACTIONS => (&raw const self.actions).cast(),
+            protocol::AUDIO => (&raw const self.audio).cast(),
             _ => null(),
         }
     }
@@ -2163,6 +2196,13 @@ static TABLES: Tables = Tables {
         members: actions_members,
         friend_invites: actions_friend_invites,
         now_playing: actions_now_playing,
+    },
+    audio: AudioApiV1 {
+        struct_size: size_of::<AudioApiV1>() as u32,
+        version: AUDIO_INTERFACE_VERSION,
+        context: null_mut(),
+        set_sound: audio_set_sound,
+        choose_file: audio_choose_file,
     },
 };
 

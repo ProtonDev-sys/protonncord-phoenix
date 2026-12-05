@@ -1025,6 +1025,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-custom-sounds-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-custom-timestamps-plugin"
 version = "0.3.0"
 dependencies = [
