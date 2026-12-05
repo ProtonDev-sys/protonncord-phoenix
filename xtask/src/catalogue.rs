@@ -3294,10 +3294,20 @@ fn jump_to_first_and_last(phoenix: &Phoenix, captures: &Path) -> Result {
     };
     println!("Jump to First Message showed the start of the conversation.");
     pick_quietly(window, &start, "Jump to Last Message")?;
-    capture_until(window, captures, "jump-last-shown", |capture| {
-        screen::read_text(capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&stamp)))
-    })
-    .map_err(|_| "the sent line is not shown after Jump to Last Message; see jump-last-shown.bmp".to_owned())?;
+    // Until the jump lands the window may still show the start, so only
+    // the window showing the sent line again is saved.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let capture = screen::capture(window)?;
+        if screen::read_text(&capture).is_ok_and(|lines| lines.iter().any(|shown| shown.text.contains(&stamp))) {
+            capture.save(&captures.join("jump-last-shown.bmp"));
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the sent line is not shown after Jump to Last Message".into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
     println!("Jump to Last Message brought the sent line back.");
     Ok(())
 }
