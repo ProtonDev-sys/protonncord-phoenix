@@ -949,6 +949,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-fake-profile-themes-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-font-loader-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1086,6 +1094,14 @@ name = "protonncord-no-f1-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-no-profile-themes-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "serde_json",
 ]
 
 [[package]]

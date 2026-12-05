@@ -541,6 +541,18 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(react_from_the_menu),
+}, Check {
+    folder: "no-profile-themes",
+    lines: &["[protonncord.no-profile-themes] active", "a plugin changed how a profile is shown"],
+    environment: &[("PROTONCORD_PROBE_PROFILE", RED_THEME)],
+    within: Duration::from_secs(60),
+    action: Some(open_the_profile),
+}, Check {
+    folder: "fake-profile-themes",
+    lines: &["[protonncord.fake-profile-themes] active", "a plugin changed how a profile is shown", "copied the 3y3 text"],
+    environment: &[("PROTONCORD_PROBE_PROFILE", HIDDEN_RED_THEME)],
+    within: Duration::from_secs(60),
+    action: Some(open_a_hidden_theme),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -2553,4 +2565,134 @@ pub fn plugin_check(folder: &str) -> Result {
 
 fn names() -> String {
     CHECKS.iter().map(|check| check.folder).collect::<Vec<_>>().join(", ")
+}
+
+/// Theme colours for @Protonn's profile, which has none, given to it with
+/// `PROTONCORD_PROBE_PROFILE`: red over blue. Phoenix draws them only on a
+/// Nitro profile.
+const RED_THEME: &str = r#"{"premium_type":2,"user_profile":{"theme_colors":[12591136,2113728]}}"#;
+
+/// A bio for @Protonn's profile with `RED_THEME`'s colours hidden in it as
+/// 3y3 text, given to it with `PROTONCORD_PROBE_PROFILE`.
+const HIDDEN_RED_THEME: &str =
+    "{\"user_profile\":{\"bio\":\"FakeProfileThemes check \u{E005B}\u{E0023}\u{E0063}\u{E0030}\u{E0032}\u{E0030}\u{E0032}\u{E0030}\u{E002C}\u{E0023}\u{E0032}\u{E0030}\u{E0034}\u{E0030}\u{E0063}\u{E0030}\u{E005D}\"}}";
+
+/// Opens @Protonn's full profile from the name at the top of the test DM,
+/// saves it as `name` and closes it again. Returns the capture and the
+/// "Member Since" heading in its card.
+fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen::Capture, screen::Line)> {
+    let lines = shown(window, captures, &format!("{name}-dm"))?;
+    // The name in the conversation's header bar, left of its buttons.
+    let header = lines
+        .iter()
+        .filter(|line| line.text.starts_with(crate::live::CONVERSATION) && line.x > 150 && line.y < 160)
+        .min_by_key(|line| line.y)
+        .ok_or("the conversation's name is not at the top of the window")?;
+    let (x, y) = header.center();
+    // A click while Phoenix is still settling may only show the name's
+    // tooltip.
+    let mut read = Vec::new();
+    for _ in 0..3 {
+        screen::click(window, x, y);
+        thread::sleep(Duration::from_secs(4));
+        // Away from the header, whose name shows a tooltip while the
+        // pointer is on it.
+        screen::hover(window, 20, 20);
+        thread::sleep(Duration::from_secs(1));
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("{name}.bmp")));
+        let lines = screen::read_text(&capture)?;
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        // The heading alone, which OCR may misread on a theme's colours
+        // ("Memtkr Since"); a connection reads "Member since" and a date,
+        // and "Friends Since" comes after it.
+        let heading = |line: &&screen::Line| {
+            let text = squeezed(&line.text);
+            text.starts_with('m') && text.ends_with("since") && text.len() <= 12
+        };
+        if let Some(since) = lines.iter().filter(heading).min_by_key(|line| line.y) {
+            return Ok((capture, since.clone()));
+        }
+        read = lines.into_iter().map(|line| line.text).collect();
+    }
+    Err(format!("@{}'s profile did not open; the window reads {read:?}", crate::live::CONVERSATION))
+}
+
+/// The share of the profile card above `since` (its "Member Since"
+/// heading) whose colour passes `test`.
+fn card_share(capture: &screen::Capture, since: &screen::Line, test: impl Fn([u8; 3]) -> bool) -> f64 {
+    let (mut passed, mut all) = (0u32, 0u32);
+    for y in (since.y - 450).max(0)..since.y.min(capture.height) {
+        for x in (since.x - 20).max(0)..(since.x + 340).min(capture.width) {
+            if (x + y) % 3 != 0 {
+                continue;
+            }
+            all += 1;
+            passed += u32::from(test(capture.pixel(x, y)));
+        }
+    }
+    f64::from(passed) / f64::from(all.max(1))
+}
+
+/// The red of `RED_THEME`.
+fn theme_red([r, g, b]: [u8; 3]) -> bool {
+    r > 150 && g < 80 && b < 90
+}
+
+/// The light card Phoenix draws for a Nitro profile without colours.
+fn light([r, g, b]: [u8; 3]) -> bool {
+    r > 150 && g > 150 && b > 150
+}
+
+/// NoProfileThemes: @Protonn's profile, given red theme colours by the
+/// probe, is opened and shown without them.
+fn open_the_profile(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "no-profile-themes")?;
+    let (capture, since) = show_the_profile(window, captures, "no-profile-themes-profile")?;
+    let red = card_share(&capture, &since, theme_red);
+    let light = card_share(&capture, &since, light);
+    println!("NoProfileThemes: the profile card is {:.1}% the theme's red and {:.1}% light.", red * 100.0, light * 100.0);
+    // A card drawn with the theme is about 15% red; one drawn with the theme
+    // Phoenix makes from the avatar is mostly light.
+    if red > 0.03 || light > 0.3 {
+        return Err("the profile is still themed".into());
+    }
+    Ok(())
+}
+
+/// FakeProfileThemes: @Protonn's profile, whose bio the probe gives hidden
+/// red and blue colours, is opened and shown with them as its theme.
+fn open_a_hidden_theme(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "fake-profile-themes")?;
+    let (capture, since) = show_the_profile(window, captures, "fake-profile-themes-profile")?;
+    let red = card_share(&capture, &since, theme_red);
+    println!("FakeProfileThemes: {:.1}% of the profile card is the hidden theme's red.", red * 100.0);
+    // A card drawn without a theme is under 1% red.
+    if red < 0.05 {
+        return Err("the profile is not drawn with the hidden colours".into());
+    }
+    // Copy 3y3 on the plugin's page copies the default colours, hidden.
+    // OCR may read the row's title as "Copy 3Y3".
+    let row = |text: &str| squeezed(text) == "copy3y3";
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "FakeProfileThemes", row, "fake-profile-themes-page")?;
+    let title = lines.iter().find(|line| row(&line.text)).ok_or("the page has no Copy 3y3 row")?;
+    let copy = lines
+        .iter()
+        .filter(|line| line.text == "Copy" && (line.center().1 - title.center().1).abs() < 30)
+        .max_by_key(|line| line.x)
+        .ok_or("the Copy 3y3 row has no Copy button; see fake-profile-themes-page.bmp")?;
+    let before = crate::clipboard::text();
+    let (x, y) = copy.center();
+    screen::click(window, x, y);
+    let text = copied(&before)?;
+    screen::press_escape(window);
+    let hidden: String = std::iter::once(' ')
+        .chain("[#5865f2,#eb459e]".chars().filter_map(|c| char::from_u32(0xe0000 + c as u32)))
+        .collect();
+    if text != hidden {
+        return Err(format!("Copy 3y3 copied {} characters that are not the default colours", text.chars().count()));
+    }
+    println!("FakeProfileThemes: Copy 3y3 copied the default colours as {} characters, all but the first invisible.", text.chars().count());
+    Ok(())
 }

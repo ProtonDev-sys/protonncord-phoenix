@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.no-profile-themes",
+  "name": "NoProfileThemes",
+  "version": "0.1.0",
+  "library": "protonncord_no_profile_themes_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["profiles", "settings"],
+  "permissions": { "account": ["profiles"], "discord": ["interface"] },
+  "description": "Show other people's profiles without their Nitro theme colours.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Appearance"],
+  "settings": {
+    "title": "NoProfileThemes",
+    "description": "Show other people's profiles without their Nitro theme colours.",
+    "items": [
+      {"kind": "text", "title": "Profiles", "subtitle": "Your own profile keeps its colours"}
+    ]
+  }
+}
