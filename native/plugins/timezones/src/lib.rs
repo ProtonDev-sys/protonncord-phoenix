@@ -104,7 +104,7 @@ export_plugin! {
     id: "protonncord.timezones",
     name: "Timezones",
     version: "0.1.0",
-    capabilities: ["header", "settings", "storage"]
+    capabilities: ["header", "settings", "storage", "desktop"]
 }
 
 #[cfg(test)]

@@ -228,3 +228,33 @@ pub fn uninstall() -> Result {
     println!("Plugins, themes and data were kept in {}", places.home.display());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A text option is changed in a window the host shows, so a plugin with
+    /// one that cannot show windows has an option no one can change.
+    #[test]
+    fn every_plugin_with_a_text_option_may_show_the_window_that_changes_it() {
+        let plugins = files::root().join("native").join("plugins");
+        let (mut checked, mut missing) = (0, Vec::new());
+        for folder in folders(&plugins, "plugin.json") {
+            let source = fs::read_to_string(folder.join("src").join("lib.rs")).unwrap_or_default();
+            if !source.contains("Opt::text(") {
+                continue;
+            }
+            checked += 1;
+            let text = fs::read_to_string(folder.join("plugin.json")).expect("a readable manifest");
+            let manifest: serde_json::Value =
+                serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).expect("a JSON manifest");
+            let capable = manifest["capabilities"].as_array().is_some_and(|all| all.iter().any(|one| one == "desktop"));
+            let allowed = manifest["permissions"]["desktop"].as_array().is_some_and(|all| all.iter().any(|one| one == "dialogs"));
+            if !(capable && allowed && source.contains("\"desktop\"")) {
+                missing.push(folder.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            }
+        }
+        assert!(checked > 5, "only {checked} plugins with text options found in {}", plugins.display());
+        assert!(missing.is_empty(), "text options no one can change in: {missing:?}");
+    }
+}

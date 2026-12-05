@@ -105,7 +105,7 @@ export_plugin! {
     id: "protonncord.google-that",
     name: "GoogleThat",
     version: "0.1.0",
-    capabilities: ["commands", "settings", "storage"]
+    capabilities: ["commands", "settings", "storage", "desktop"]
 }
 
 #[cfg(test)]
