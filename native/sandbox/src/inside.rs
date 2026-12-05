@@ -1179,6 +1179,14 @@ unsafe extern "C" fn presence_get(_: *mut c_void, sink: *const TextSinkV1) -> St
     unsafe { written(ask(host::PRESENCE_GET, |_| {}), sink) }
 }
 
+unsafe extern "C" fn chat_edit_message(_: *mut c_void, channel: u64, message: u64, edit: PcStr) -> Status {
+    // SAFETY: the plugin lends the edit for this call.
+    let edit = check!(unsafe { text(edit) });
+    status(host::CHAT_EDIT_MESSAGE, |request| {
+        request.u64(channel).u64(message).str(edit);
+    })
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1731,6 +1739,7 @@ struct Tables {
     profiles: ProfilesApiV1,
     navigation: NavigationApiV1,
     presence: PresenceApiV1,
+    chat: ChatApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -1766,6 +1775,7 @@ impl Tables {
             protocol::PROFILES => (&raw const self.profiles).cast(),
             protocol::NAVIGATION => (&raw const self.navigation).cast(),
             protocol::PRESENCE => (&raw const self.presence).cast(),
+            protocol::CHAT => (&raw const self.chat).cast(),
             _ => null(),
         }
     }
@@ -2015,6 +2025,12 @@ static TABLES: Tables = Tables {
         set_hook: presence_set_hook,
         refresh: presence_refresh,
         get: presence_get,
+    },
+    chat: ChatApiV1 {
+        struct_size: size_of::<ChatApiV1>() as u32,
+        version: CHAT_INTERFACE_VERSION,
+        context: null_mut(),
+        edit_message: chat_edit_message,
     },
 };
 

@@ -324,6 +324,10 @@ Links to Spotify, Steam, Epic Games, TIDAL, Apple Music, VRChat and Telegram ope
 
 A message with a song link from Spotify, Apple Music, YouTube Music, TIDAL or Deezer gets a line under it with the song's title and artist, and a line of links to the same song on other services, found on song.link. The plugin's page has a switch for the title line and one for each service. Up to three songs per message; a song that was not found is tried again after five minutes. song.link's page does not list Apple Music or YouTube, so those links are rarely shown. Equicord's `/musiclink` command is left out: a command answers at once, and song.link's API now needs a key.
 
+## UnsuppressEmbeds
+
+Each message's menu gets **Suppress Embeds**, which takes a message's link embeds off it for everyone, and **Unsuppress Embeds**, which brings them back. Discord lets you do either on your own messages, and on others' where you may manage messages; elsewhere it refuses and the log says so.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
