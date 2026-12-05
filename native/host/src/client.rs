@@ -10,6 +10,7 @@
 mod always_trust;
 mod custom_idle;
 mod disable_call_idle;
+mod expand_roles;
 mod image_quality;
 mod long_messages;
 mod experiments;
@@ -34,6 +35,7 @@ use std::{
 pub(crate) use always_trust::TWEAK as ALWAYS_TRUST_TWEAK;
 pub(crate) use custom_idle::TWEAK as CUSTOM_IDLE_TWEAK;
 pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
+pub(crate) use expand_roles::TWEAK as EXPAND_ROLES_TWEAK;
 pub(crate) use image_quality::TWEAK as IMAGE_QUALITY_TWEAK;
 pub(crate) use long_messages::TWEAK as LONG_MESSAGES_TWEAK;
 pub(crate) use experiments::TWEAK as EXPERIMENTS_TWEAK;
@@ -85,6 +87,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &no_masked_paste::CLIENT,
     &long_messages::CLIENT,
     &experiments::CLIENT,
+    &expand_roles::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.

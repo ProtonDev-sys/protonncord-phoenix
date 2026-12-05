@@ -391,6 +391,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `no-masked-paste` | none | `discord: interface` | Pasting a link over selected text in the message box pastes the link as it is, in place of the selection, not a masked link `[text](link)`. |
 | `long-messages` | none | `messages: rewrite` | A message over Discord's length limit is not stopped in the message box: it goes on to the send hooks, so a plugin can split or shorten it. Unchanged, Discord refuses it and Phoenix shows it as failed. |
 | `experiments` | none | `discord: interface` | User Settings lists the staff-only pages, Experiments, Build Overrides and Developer Options, under Staff Only. The account is not made staff, and experiment overrides set there change this client only. |
+| `expand-roles` | none | `discord: interface` | A profile lists all of a member's roles at once, without the View All Roles pill. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
 ### `protoncord.commands` v1 (`commands`, since 1.9)
@@ -765,13 +766,14 @@ It returns `PC_MEMBER_LIST_PASS`, or `PC_MEMBER_LIST_CHANGE` having written a JS
 
 - `name`: text to show in place of the name (one line, at most 128 bytes);
 - `color`: `"#rrggbb"` for the name;
-- `tags`: short texts shown after the name, each after a ` · ` (at most 4, each at most 32 bytes).
+- `tags`: short texts shown after the name, each after a ` · ` (at most 4, each at most 32 bytes);
+- `subtitle`: text for the line under the name, where Phoenix shows a custom status or an activity (one line, at most 128 bytes), or `""` for no line. Phoenix draws it as a custom status's text, without an emoji or icon. Without `subtitle` the line is Phoenix's own.
 
-Decorators from several plugins run in the order they were set, each given the name the one before it left; a later colour wins, and tags are drawn in order. Tags are part of the name: they take its colour and its display name font, and a row too narrow for both cuts them off with an ellipsis, as Phoenix cuts long names. A name Phoenix draws with a role's gradient keeps the gradient whatever colour is answered.
+Decorators from several plugins run in the order they were set, each given the name the one before it left; a later colour wins, tags are drawn in order, and the last `subtitle` given wins. Tags are part of the name: they take its colour and its display name font, and a row too narrow for both cuts them off with an ellipsis, as Phoenix cuts long names. A name Phoenix draws with a role's gradient keeps the gradient whatever colour is answered.
 
-The list never waits for a decorator. It is asked on the host's own threads once for each revision of a member (the name, colour, status, roles, presence, timeout and channel), and the row is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every row: call it when the plugin's options change, or as a time it shows moves on. A plugin that keeps a decorator waiting more than three seconds is ended. The headings of the list (a role's, **Online**, **Offline**) are not decorated. The decorator ends when the plugin unloads. Needs `account: conversations` and `discord: interface`; `refresh` needs `discord: interface`. Without the member list in this Phoenix build the interface is not offered (**ProtonnCord → Developer** says why).
+The list never waits for a decorator. It is asked on the host's own threads once for each revision of a member (the name, colour, status, roles, presence, timeout and channel), and the row is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every row: call it when the plugin's options change, or as a time it shows moves on. A plugin that keeps a decorator waiting more than three seconds is ended. The headings of the list (a role's, **Online**, **Offline**) are not decorated. The decorator ends when the plugin unloads. Needs `account: conversations` and `discord: interface`; `refresh` needs `discord: interface`. Without the member list in this Phoenix build the interface is not offered (**ProtonnCord → Developer** says why). The line under the name is a separate part, **Member list lines**: without it in a build, `subtitle` is ignored and the rest still works.
 
-In Rust: `host.member_list()?.set(|row| ...)` with `Listed { guild, member, channel, json }`, returning `Option<String>`, and `host.member_list()?.refresh()`. The `member_list` module of `protonncord-plugin-kit` reads the JSON into a `Listed` (with `Presence` and `Role`s) and `iso_millis` reads a time such as `communication_disabled_until`; answers are written with the `header` module's `Decoration`, whose `time` is ignored here.
+In Rust: `host.member_list()?.set(|row| ...)` with `Listed { guild, member, channel, json }`, returning `Option<String>`, and `host.member_list()?.refresh()`. The `member_list` module of `protonncord-plugin-kit` reads the JSON into a `Listed` (with `Presence` and `Role`s) and `iso_millis` reads a time such as `communication_disabled_until`; answers are written with the `header` module's `Decoration`, whose `time` is ignored here, and whose `subtitle` is used only here.
 
 ### `protoncord.lists` v1 (`lists`, since 1.9)
 

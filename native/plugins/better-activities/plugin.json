@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.better-activities",
+  "name": "BetterActivities",
+  "version": "0.1.0",
+  "library": "protonncord_better_activities_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["member_list", "settings", "storage"],
+  "permissions": { "account": ["conversations"], "discord": ["interface"] },
+  "description": "Shows everything people are doing in the member list.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Activity"],
+  "settings": {
+    "title": "BetterActivities",
+    "description": "Shows everything people are doing in the member list.",
+    "items": [
+      {"kind": "switch", "id": "icons", "title": "Icons", "subtitle": "🎮 🎧 📺 🏆 📡 after the name, one for each kind of activity", "checked": true},
+      {"kind": "switch", "id": "all", "title": "All activities", "subtitle": "The line under the name lists every activity", "checked": true},
+      {"kind": "switch", "id": "special_first", "title": "Special first", "subtitle": "Spotify and Twitch before other activities", "checked": true},
+      {"kind": "switch", "id": "no_games", "title": "No games", "subtitle": "Leave out what people are playing", "checked": false}
+    ]
+  }
+}

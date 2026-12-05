@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.show-song-name",
+  "name": "ShowSongName",
+  "version": "0.1.0",
+  "library": "protonncord_show_song_name_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["member_list", "settings"],
+  "permissions": { "account": ["conversations"], "discord": ["interface"] },
+  "description": "Shows the song someone listens to in the member list, not just Spotify.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Activity"],
+  "settings": {
+    "title": "ShowSongName",
+    "description": "Shows the song someone listens to in the member list, not just Spotify.",
+    "items": [
+      {"kind": "text", "title": "Member list", "subtitle": "Listening to the song's name, under the person's name"}
+    ]
+  }
+}

@@ -45,6 +45,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::NO_MASKED_PASTE_TWEAK,
     &crate::client::LONG_MESSAGES_TWEAK,
     &crate::client::EXPERIMENTS_TWEAK,
+    &crate::client::EXPAND_ROLES_TWEAK,
 
     &crate::expressions::EMOJI_AUTOCOMPLETE_TWEAK,
     &crate::reactions::TWEAK,
@@ -59,6 +60,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::presence::TWEAK,
     &crate::members::TWEAK,
     &crate::member_rows::TWEAK,
+    &crate::member_rows::SUBTITLE_TWEAK,
     &crate::sounds::TWEAK,
     &crate::lists::TWEAK,
 ];

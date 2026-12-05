@@ -14,6 +14,11 @@
 //! Each member is described to every decorator once per revision, on worker
 //! threads of the host's; a row is drawn as it is until its answer arrives,
 //! and then the window is drawn again, which builds the rows again.
+//!
+//! The line under a name, a custom status or an activity, is drawn from a
+//! pointer in the item to Phoenix's own description of it, which a separate
+//! function words. A decorator's line is a description the host makes, a
+//! custom status with only text, put in the item for the call the same way.
 
 use crate::{log, member_lists, members, sites::Site, tweaks::Tweak, window};
 use iced_x86::{Code, Instruction, OpKind, Register};
@@ -31,6 +36,14 @@ use std::{
 };
 
 pub(crate) const TWEAK: Tweak = Tweak { title: "Member list", sites: &["member_row"], find, check, install };
+
+pub(crate) const SUBTITLE_TWEAK: Tweak = Tweak {
+    title: "Member list lines",
+    sites: &["member_subtitle"],
+    find: find_subtitle,
+    check: check_subtitle,
+    install: install_subtitle,
+};
 
 /// Given `(guild, member, channel, json)`, a plugin's answer, if it has one.
 pub(crate) type Decorator = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync>;
@@ -54,6 +67,7 @@ const OFF_TAG: usize = 0x00; // 1 for a member, 0 for a heading
 const OFF_STATUS: usize = 0x01;
 const OFF_BOT: usize = 0x02;
 const OFF_USER: usize = 0x10;
+const OFF_SUBTITLE: usize = 0x50; // a pointer to the line under the name, or null
 const OFF_NAME: usize = 0x58; // Arc<str>: pointer, then length
 const OFF_COLOR: usize = 0x68; // Option<u32>: a tag dword, then 0x00RRGGBB
 const ITEM_SPAN: usize = 0x70;
@@ -65,6 +79,7 @@ const OFF_CHANNEL: usize = 0x10;
 const MAX_NAME: usize = 128;
 const MAX_TAG: usize = 32;
 const MAX_TAGS: usize = 4;
+const MAX_SUBTITLE: usize = 128;
 /// Answers kept; the least recently drawn quarter goes when full.
 const MAX_ENTRIES: usize = 4096;
 const WORKERS: usize = 2;
@@ -199,27 +214,7 @@ fn reads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
 /// stack slot, then loads it from there to take the name at `+0x58` and the
 /// colour's tag and value at `+0x68` and `+0x6c`.
 fn layout_of(body: &[Instruction]) -> Result<(), String> {
-    let kept = body
-        .iter()
-        .take(48)
-        .find(|instruction| {
-            matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.op1_kind() == OpKind::Register
-                && instruction.op1_register() == Register::RDX
-        })
-        .map(Instruction::op0_register)
-        .ok_or("the member row builder does not keep its item")?;
-    let slot = body
-        .iter()
-        .find(|instruction| {
-            instruction.code() == Code::Mov_rm64_r64
-                && instruction.op0_kind() == OpKind::Memory
-                && instruction.memory_base() == Register::RBP
-                && instruction.op1_register() == kept
-        })
-        .map(Instruction::memory_displacement64)
-        .ok_or("the member row builder does not keep its item on the stack")?;
+    let slot = item_slot(body)?;
     let (mut name, mut color) = (false, false);
     for (index, load) in body.iter().enumerate() {
         if load.code() != Code::Mov_r64_rm64 || !is_slot(load, slot) {
@@ -243,6 +238,30 @@ fn layout_of(body: &[Instruction]) -> Result<(), String> {
     }
 }
 
+/// The stack slot where the builder keeps its item, its second argument.
+fn item_slot(body: &[Instruction]) -> Result<u64, String> {
+    let kept = body
+        .iter()
+        .take(48)
+        .find(|instruction| {
+            matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::RDX
+        })
+        .map(Instruction::op0_register)
+        .ok_or("the member row builder does not keep its item")?;
+    body.iter()
+        .find(|instruction| {
+            instruction.code() == Code::Mov_rm64_r64
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RBP
+                && instruction.op1_register() == kept
+        })
+        .map(Instruction::memory_displacement64)
+        .ok_or_else(|| "the member row builder does not keep its item on the stack".into())
+}
+
 fn row_layout(image: &Image, function: usize) -> Result<(), String> {
     layout_of(&crate::code::function(image, function).ok_or("the member row builder is unreadable")?)
 }
@@ -253,6 +272,156 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let original = unsafe { protoncord_hook::hook(image, sites[0], row_detour as *const () as usize)? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Finding the line under a name
+
+/// The start of the text the function that words an activity loads.
+const LISTENING: &[u8] = b"Listening to **{name}**";
+/// A made line's size in words: more than any build reads of one.
+const SUBTITLE_WORDS: usize = 32;
+
+/// Where a build's description of the line under a name keeps what a made
+/// one sets, as offsets into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubtitleLayout {
+    /// The custom status's emoji: a tag word, `-1` for no custom status and
+    /// 2 for one without an emoji.
+    emoji: usize,
+    /// The custom status's text, an `Option<Arc<str>>`.
+    text: usize,
+    /// The pointer of the activities' `Vec`; its length follows it.
+    activities: usize,
+}
+
+static SUBTITLE_LAYOUT: OnceLock<SubtitleLayout> = OnceLock::new();
+
+/// The layout read from the code of the function that draws the line,
+/// `fn(out, &line, ..)`. It starts by taking the emoji's tag
+/// (`mov r, [rdx + emoji]; cmp r, -1`) and testing the text
+/// (`cmp qword [rdx + text], 0`), and words the first activity with
+/// `wording(out, activities.ptr, ..)`.
+fn subtitle_layout_of(body: &[Instruction], wording: &HashSet<usize>) -> Option<SubtitleLayout> {
+    let head = &body[..body.len().min(24)];
+    let emoji = head.windows(2).find_map(|pair| {
+        let compared = pair[0].code() == Code::Mov_r64_rm64
+            && pair[1].code() == Code::Cmp_rm64_imm8
+            && pair[1].op0_kind() == OpKind::Register
+            && pair[1].op0_register() == pair[0].op0_register()
+            && pair[1].immediate(1) as i64 == -1;
+        compared.then(|| crate::code::displacement(&pair[0], Register::RDX)).flatten()
+    })?;
+    let text = head.iter().find_map(|test| {
+        let tested = test.code() == Code::Cmp_rm64_imm8 && test.op0_kind() == OpKind::Memory && test.immediate(1) == 0;
+        tested.then(|| crate::code::displacement(test, Register::RDX)).flatten()
+    })?;
+    let call = body
+        .iter()
+        .position(|call| call.is_call_near() && wording.contains(&(call.near_branch_target() as usize)))?;
+    let activities = body[..call].iter().rev().take(8).find_map(|load| {
+        let loaded = load.code() == Code::Mov_r64_rm64
+            && load.op0_register() == Register::RDX
+            && load.op1_kind() == OpKind::Memory
+            && load.memory_index() == Register::None
+            && !matches!(load.memory_base(), Register::RSP | Register::RBP | Register::RIP);
+        loaded.then(|| usize::try_from(load.memory_displacement64()).ok()).flatten()
+    })?;
+    let fits = |offset: usize, words: usize| offset.is_multiple_of(8) && offset / 8 + words <= SUBTITLE_WORDS;
+    let apart = emoji != text && text != activities && emoji != activities;
+    (fits(emoji, 1) && fits(text, 2) && fits(activities, 2) && apart).then_some(SubtitleLayout { emoji, text, activities })
+}
+
+/// The function that draws the line under a name, and its layout: of the
+/// callers of the function that words an activity, the one whose code
+/// starts as [`subtitle_layout_of`] reads.
+fn find_subtitle_line(image: &Image) -> Result<(usize, SubtitleLayout), String> {
+    let wording = loaders(image, LISTENING);
+    if wording.is_empty() {
+        return Err("no function words an activity".into());
+    }
+    let targets: Vec<usize> = wording.iter().copied().collect();
+    let mut callers: Vec<usize> = image
+        .call_references(&targets)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    let found: Vec<(usize, SubtitleLayout)> = callers
+        .into_iter()
+        .filter_map(|caller| {
+            let body = crate::code::function(image, caller)?;
+            subtitle_layout_of(&body, &wording).map(|layout| (caller, layout))
+        })
+        .collect();
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err("no function draws the line under a member's name".into()),
+        _ => Err(format!("{} functions draw the line under a member's name", found.len())),
+    }
+}
+
+/// Checks the row builder takes the line from the item: a load of the item
+/// from its slot followed by `mov r, [item + 0x50]`.
+fn reads_subtitle(body: &[Instruction]) -> Result<(), String> {
+    let slot = item_slot(body)?;
+    let reads_it = body.windows(2).any(|pair| {
+        pair[0].code() == Code::Mov_r64_rm64
+            && is_slot(&pair[0], slot)
+            && pair[1].code() == Code::Mov_r64_rm64
+            && reads(&pair[1], pair[0].op0_register(), OFF_SUBTITLE as u64)
+    });
+    reads_it
+        .then_some(())
+        .ok_or_else(|| "the member row builder no longer takes the line under the name where it did".into())
+}
+
+fn subtitle_site(image: &Image) -> Result<usize, String> {
+    let row = find_row(image)?;
+    reads_subtitle(&crate::code::function(image, row).ok_or("the member row builder is unreadable")?)?;
+    find_subtitle_line(image).map(|(site, _)| site)
+}
+
+fn find_subtitle(image: &Image) -> Vec<Site> {
+    vec![subtitle_site(image)]
+}
+
+fn check_subtitle(image: &Image, sites: &[usize]) -> Result<(), String> {
+    if subtitle_site(image)? != sites[0] {
+        return Err("the function drawing the line under a name moved".into());
+    }
+    Ok(())
+}
+
+/// Nothing is hooked: the layout is kept for the lines the host makes.
+unsafe fn install_subtitle(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let wording = loaders(image, LISTENING);
+    let body = crate::code::function(image, sites[0]).ok_or("the line's function is unreadable")?;
+    let layout = subtitle_layout_of(&body, &wording).ok_or("the line's layout was not read")?;
+    let _ = SUBTITLE_LAYOUT.set(layout);
+    Ok(())
+}
+
+/// A description of a line under a name that shows just `text`, as a
+/// custom status without an emoji, made once for each text and never
+/// freed: `None` without a layout for this build.
+fn subtitle_line(text: &str) -> Option<usize> {
+    static LINES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+    let layout = *SUBTITLE_LAYOUT.get()?;
+    let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(*lines.entry(text.to_owned()).or_insert_with(|| made_line(layout, text)))
+}
+
+fn made_line(layout: SubtitleLayout, text: &str) -> usize {
+    let (arc, len) = crate::header::intern_name(text);
+    let mut words = Box::new([0u64; SUBTITLE_WORDS]);
+    words[layout.emoji / 8] = 2;
+    words[layout.text / 8] = arc as u64;
+    words[layout.text / 8 + 1] = len as u64;
+    // No activities: a `Vec`'s dangling pointer, and a length of 0.
+    words[layout.activities / 8] = 8;
+    Box::leak(words).as_ptr() as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +499,7 @@ struct Output {
     name: Option<String>,
     color: Option<String>,
     tags: Vec<String>,
+    subtitle: Option<String>,
 }
 
 /// One line of text, without control characters, cut at `max` bytes.
@@ -358,6 +528,8 @@ struct Decoration {
     /// The name with any tags after it.
     name: Option<String>,
     color: Option<u32>,
+    /// The line under the name; empty for none.
+    subtitle: Option<String>,
 }
 
 /// Asks each decorator in turn, each told the name the one before it left.
@@ -366,6 +538,7 @@ fn combine(question: &Question, decorators: &[Arc<Decorator>]) -> Decoration {
     let mut name_changed = false;
     let mut color = None;
     let mut tags = Vec::new();
+    let mut subtitle = None;
     for decorate in decorators {
         let json = question.describe(&name);
         let Some(raw) = decorate(question.guild, question.user, question.channel, &json) else { continue };
@@ -380,6 +553,9 @@ fn combine(question: &Question, decorators: &[Arc<Decorator>]) -> Decoration {
             && Some(rgb) != question.color
         {
             color = Some(rgb);
+        }
+        if let Some(text) = output.subtitle {
+            subtitle = Some(line(&text, MAX_SUBTITLE).unwrap_or_default());
         }
         for tag in output.tags {
             if tags.len() < MAX_TAGS
@@ -397,7 +573,7 @@ fn combine(question: &Question, decorators: &[Arc<Decorator>]) -> Decoration {
         }
         shown
     });
-    Decoration { name, color }
+    Decoration { name, color, subtitle }
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +592,9 @@ struct Drawn {
     decoration: Decoration,
     /// An interned `ArcInner<str>` of the name, never freed.
     name: Option<(usize, usize)>,
+    /// The line under the name to point the item at, never freed; 0 for
+    /// none.
+    subtitle: Option<usize>,
 }
 
 #[derive(Default)]
@@ -502,7 +681,11 @@ fn answer(job: Job) {
     let redraw = before != decoration;
     let changed = decoration != Decoration::default();
     let name = decoration.name.as_deref().map(crate::header::intern_name);
-    entry.drawn = Some(Arc::new(Drawn { decoration, name }));
+    let subtitle = decoration
+        .subtitle
+        .as_deref()
+        .and_then(|text| if text.is_empty() { Some(0) } else { subtitle_line(text) });
+    entry.drawn = Some(Arc::new(Drawn { decoration, name, subtitle }));
     drop(cache);
     if redraw {
         if changed {
@@ -607,9 +790,29 @@ fn question(item: &[u8], context: &[u8]) -> Option<Question> {
         status: item[OFF_STATUS],
         bot: item[OFF_BOT] != 0,
         author,
-        presence: member_lists::presence(user),
+        presence: probe_activities(member_lists::presence(user), item[OFF_STATUS]),
         timeout: (guild != 0).then(|| member_lists::timeout(guild, user).or_else(probe_timeout)).flatten(),
     })
+}
+
+/// With `PROTONCORD_PROBE_MEMBER_ACTIVITIES` set to a JSON list of
+/// activities, for a check: every member who is not offline is told of
+/// those activities in place of their own, as nobody may be made to play or
+/// listen to something for real. Nothing is sent.
+fn probe_activities(presence: Option<Value>, status: u8) -> Option<Value> {
+    static ACTIVITIES: OnceLock<Option<Value>> = OnceLock::new();
+    let probe = ACTIVITIES.get_or_init(|| {
+        let text = std::env::var("PROTONCORD_PROBE_MEMBER_ACTIVITIES").ok()?;
+        let list = serde_json::from_str::<Value>(&text).ok().filter(Value::is_array)?;
+        log("members", "INFO", &format!("probe: every member's activities are {list}"));
+        Some(list)
+    });
+    let Some(activities) = probe.as_ref().filter(|_| status != 4) else { return presence };
+    let mut presence = presence
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({"status": status_name(status), "client_status": {}}));
+    presence["activities"] = activities.clone();
+    Some(presence)
 }
 
 /// With `PROTONCORD_PROBE_TIMEOUT` set, for a check: every member is told
@@ -691,6 +894,9 @@ fn prepare(item: usize, context: usize) -> Option<Swap> {
     if let Some(rgb) = drawn.decoration.color {
         let words = [1u32.to_le_bytes(), rgb.to_le_bytes()].concat();
         swap.put(OFF_COLOR, &words);
+    }
+    if let Some(line) = drawn.subtitle {
+        swap.put(OFF_SUBTITLE, &line.to_le_bytes());
     }
     Some(swap)
 }
@@ -805,6 +1011,27 @@ mod tests {
     }
 
     #[test]
+    fn the_last_line_under_the_name_answered_wins() {
+        let first = decorator(|_| Some(r#"{"subtitle":"Listening to Song"}"#.into()));
+        let second = decorator(|_| Some(r#"{"tags":["x"]}"#.into()));
+        assert_eq!(combine(&asked(), &[first.clone(), second]).subtitle.as_deref(), Some("Listening to Song"));
+        let hide = decorator(|_| Some(r#"{"subtitle":"  "}"#.into()));
+        assert_eq!(combine(&asked(), &[first, hide]).subtitle.as_deref(), Some(""));
+        let long = decorator(|_| Some(format!(r#"{{"subtitle":"{}"}}"#, "a".repeat(300))));
+        assert_eq!(combine(&asked(), &[long]).subtitle.map(|text| text.len()), Some(MAX_SUBTITLE));
+    }
+
+    #[test]
+    fn a_made_line_is_a_custom_status_with_only_text() {
+        let layout = SubtitleLayout { emoji: 0x20, text: 0x48, activities: 0x68 };
+        let line = made_line(layout, "Playing Game");
+        let words = memory::read(line, SUBTITLE_WORDS * 8).unwrap();
+        let (arc, len) = crate::header::intern_name("Playing Game");
+        assert_eq!((word(&words, 0x20), word(&words, 0x48), word(&words, 0x50)), (Some(2), Some(arc), Some(len)));
+        assert_eq!((word(&words, 0x68), word(&words, 0x70), word(&words, 0x00)), (Some(8), Some(0), Some(0)));
+    }
+
+    #[test]
     fn times_are_written_as_discord_does() {
         assert_eq!(iso(0), "1970-01-01T00:00:00+00:00");
         assert_eq!(iso(1_730_000_000), "2024-10-27T03:33:20+00:00");
@@ -833,6 +1060,11 @@ mod tests {
             let layout = site.as_ref().ok().map(|&site| row_layout(&image, site));
             eprintln!("{}: {:x?} {layout:?}", path.display(), site.as_ref().map(|site| site - image.base()));
             assert!(matches!(layout, Some(Ok(()))), "{}", path.display());
+            let line = subtitle_site(&image).and_then(|site| find_subtitle_line(&image).map(|found| (site, found)));
+            eprintln!("{}: line {:x?}", path.display(), line.as_ref().map(|(site, (_, layout))| (site - image.base(), layout)));
+            let (site, (_, layout)) = line.unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            check_subtitle(&image, &[site]).unwrap();
+            assert!(layout.text > layout.emoji && layout.activities > layout.text, "{}: {layout:?}", path.display());
         }
     }
 }
