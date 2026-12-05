@@ -498,12 +498,13 @@ typedef struct pc_requests_api_v1 {
  * protects. Without the messages:read_selected permission a message is
  * only its id and channel_id. The NEEDS_ flags are for message items only;
  * a host older than a flag refuses it with PC_INVALID_ARGUMENT. For a user, channel or server it is {"user":{"id"}},
- * {"channel":{"id"}} or {"guild":{"id"}}. PC_MENU_MEDIA and PC_MENU_LINK
- * items go in a message's menu when it was opened on an image or
- * attachment, or on a link; the message's target then also has
- * "media":{"url","content_type","attachment_id"} or "link":{"url"}, given
- * only with messages:read_selected and never in a conversation Secure
- * Messaging protects. A click lets the plugin use the clipboard for a few
+ * {"channel":{"id"}} or {"guild":{"id"}}. PC_MENU_MEDIA, PC_MENU_LINK and
+ * PC_MENU_EMOJI items go in a message's menu when it was opened on an
+ * image or attachment, a link, or a server emoji; the message's target
+ * then also has "media":{"url","content_type","attachment_id"},
+ * "link":{"url"} or "emoji":{"id","name","animated"} (the name from the
+ * message's text, or null), given only with messages:read_selected and
+ * never in a conversation Secure Messaging protects. A click lets the plugin use the clipboard for a few
  * seconds. */
 #define PC_MENU_MESSAGE 1u
 #define PC_MENU_USER 2u

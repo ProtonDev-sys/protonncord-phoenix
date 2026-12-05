@@ -8,8 +8,8 @@
 //! first set them, below a separator of their own.
 
 use protoncord_phoenix_api::{
-    MENU_CHANNEL, MENU_GUILD, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_STICKER, MENU_ITEM_NEEDS_TEXT, MENU_LINK,
-    MENU_MEDIA, MENU_MESSAGE, MENU_USER,
+    MENU_CHANNEL, MENU_EMOJI, MENU_GUILD, MENU_ITEM_NEEDS_ATTACHMENT, MENU_ITEM_NEEDS_STICKER, MENU_ITEM_NEEDS_TEXT,
+    MENU_LINK, MENU_MEDIA, MENU_MESSAGE, MENU_USER,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -157,6 +157,7 @@ pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
             && match menu {
                 MENU_MEDIA => target.media.is_some(),
                 MENU_LINK => target.link.is_some(),
+                MENU_EMOJI => target.emoji.is_some(),
                 _ => true,
             }
     };
@@ -208,6 +209,31 @@ pub(crate) struct Target {
     /// The link a message's menu was opened on, where the message is the
     /// plugin's to read.
     pub(crate) link: Option<String>,
+    /// The server emoji a message's menu was opened on, where the message
+    /// is the plugin's to read.
+    pub(crate) emoji: Option<EmojiTarget>,
+}
+
+/// A server emoji in a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EmojiTarget {
+    pub(crate) id: u64,
+    /// Its name, from the message's text: Phoenix's menu has only the ID.
+    pub(crate) name: Option<String>,
+    pub(crate) animated: bool,
+}
+
+/// The name of the server emoji `id` as the text writes it, `<:name:id>` or
+/// `<a:name:id>`.
+pub(crate) fn emoji_name(content: &str, id: u64) -> Option<String> {
+    let tail = format!(":{id}>");
+    content.match_indices(&tail).find_map(|(end, _)| {
+        let start = content[..end].rfind('<')?;
+        let inner = &content[start + 1..end];
+        let name = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':'))?;
+        let valid = (2..=32).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        valid.then(|| name.to_owned())
+    })
 }
 
 /// An image or attachment in a message.
@@ -266,6 +292,12 @@ impl Target {
             }
             if let Some(link) = &self.link {
                 object.insert("link".into(), json!({ "url": link }));
+            }
+            if let Some(emoji) = &self.emoji {
+                object.insert(
+                    "emoji".into(),
+                    json!({ "id": emoji.id.to_string(), "name": emoji.name, "animated": emoji.animated }),
+                );
             }
         }
         Value::Object(object).to_string()
@@ -521,6 +553,7 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
             guild: None,
             media: None,
             link: None,
+            emoji: None,
             message: Some(MessageTarget {
                 id,
                 channel_id,
@@ -628,6 +661,29 @@ mod tests {
         assert!(items(&[MENU_MESSAGE], &without).iter().all(|shown| shown.id != "b"));
         revoke(owners[0]);
         revoke(owners[1]);
+    }
+
+    #[test]
+    fn an_emoji_is_named_from_the_text_and_its_items_need_one() {
+        assert_eq!(emoji_name("hi <:wave_2:123> and <a:spin:45>", 123).as_deref(), Some("wave_2"));
+        assert_eq!(emoji_name("<a:spin:45>", 45).as_deref(), Some("spin"));
+        assert_eq!(emoji_name("<:x:123>", 12), None);
+        assert_eq!(emoji_name("<:no spaces:7>", 7), None);
+        assert_eq!(emoji_name("<b:name:7>", 7), None);
+        let owner = 0xfeed_0007;
+        set_items(owner, vec![Item { menu: MENU_EMOJI, flags: 0, id: "md".into(), label: "Copy".into(), icon: 0 }]);
+        let message = MessageTarget { id: 1, channel_id: 2, content: Some("<:wave:9>".into()), ..Default::default() };
+        let mut target = Target { message: Some(message), ..Target::default() };
+        let shown = |target: &Target| items(&[MENU_MESSAGE, MENU_EMOJI], target).iter().any(|shown| shown.owner == owner);
+        assert!(!shown(&target));
+        target.emoji = Some(EmojiTarget { id: 9, name: Some("wave".into()), animated: false });
+        assert!(shown(&target));
+        let json: Value = serde_json::from_str(&target.json(true)).unwrap();
+        assert_eq!(json["emoji"], json!({"id": "9", "name": "wave", "animated": false}));
+        // Like the text, only with read_selected.
+        let json: Value = serde_json::from_str(&target.json(false)).unwrap();
+        assert!(json.get("emoji").is_none());
+        revoke(owner);
     }
 
     #[test]

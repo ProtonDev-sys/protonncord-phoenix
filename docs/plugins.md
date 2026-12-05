@@ -336,6 +336,10 @@ Picking a GIF in the GIF picker puts its link in the message box, at the cursor,
 
 Picking a sticker, in the sticker picker or from the suggestions while you type, puts its link in the message box instead of sending it: `https://media.discordapp.net/stickers/<id>.png` (`.gif` for GIF stickers, `.json` for animated ones made with Lottie, which Discord does not show as a picture). The picker closes, and the link is typed in at the cursor a moment later.
 
+## CopyEmojiMarkdown
+
+Right-click a server emoji in a message: **Copy Emoji Markdown** copies `<:name:id>`, or `<a:name:id>` for an animated one. Standard emojis have no markdown of their own and get no item. Right-clicking an emoji in the emoji picker is not done yet.
+
 ## CustomRPC
 
 Adds an activity of your own to what your profile shows, such as Playing Something: a name, a type (Playing, Listening, Watching, Competing or Streaming), details, a state, the time since it started, and with an application of your own its images and up to two buttons. Changes go to Discord within a few seconds, and switching the plugin off takes the activity away. Others see it only while **Activity Privacy → Share my activity** is on; otherwise Discord keeps it hidden.

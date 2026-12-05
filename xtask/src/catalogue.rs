@@ -830,6 +830,12 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(60),
     action: Some(send_with_ington),
+}, Check {
+    folder: "copy-emoji-markdown",
+    lines: &["[protonncord.copy-emoji-markdown] active", "copied an emoji's markdown"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(copy_emoji_markdown),
 }];
 
 /// A game the probe gives Phoenix's presence, as if it were playing one.
@@ -3738,6 +3744,69 @@ fn download_all_attachments(phoenix: &Phoenix, captures: &Path) -> Result {
 
 /// Sends a ZIP archive of two files with a line, clicks Show ZIP Contents
 /// on its menu and checks the dialog lists both.
+/// Finds a server emoji in Phoenix's emoji picker, copies it with
+/// Phoenix's own Copy Emoji, sends it after a stamped line in the @Protonn
+/// DM, and copies its markdown from the emoji's menu.
+fn copy_emoji_markdown(phoenix: &Phoenix, captures: &Path) -> Result {
+    let _saved = crate::clipboard::Saved::take();
+    let window = open_the_test_dm(phoenix, captures, "emoji")?;
+    // The emoji button is the fourth of the message box's five.
+    let size = screen::capture(window)?;
+    screen::click(window, size.width - 86, size.height - 45);
+    thread::sleep(Duration::from_secs(3));
+    screen::type_text(window, "smile");
+    thread::sleep(Duration::from_secs(3));
+    let picker = screen::capture(window)?;
+    picker.save(&captures.join("emoji-picker.bmp"));
+    let shown = screen::read_text(&picker)?;
+    // The footer names the first result and its server; the result is a
+    // server emoji when it says where it is from.
+    let close = |window| {
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+    };
+    let footer = shown.iter().find(|line| line.text.starts_with(':') && line.text.ends_with(':') && line.text.len() > 2);
+    let from = shown.iter().any(|line| line.text.starts_with("from "));
+    let tab = shown.iter().find(|line| line.text == "Emoji");
+    let (Some(footer), true, Some(tab)) = (footer, from, tab) else {
+        close(window);
+        return Err("the emoji picker's first result for \"smile\" is not a server emoji; see emoji-picker.bmp".into());
+    };
+    let name = footer.text.trim_matches(':').to_owned();
+    // The first result is above the footer's emoji, below the tabs and the
+    // search box.
+    let cell = (footer.x - 21, tab.center().1 + 110);
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "emoji-picker", cell, Some("Copy Emoji"), "Copy Emoji ID")?;
+    let id = copied(&before)?;
+    close(window);
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("Copy Emoji ID copied {id:?}"));
+    }
+    // The emoji goes last, after the stamp, so it is right of the line.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let markdown = format!("<:{name}:{id}>");
+    screen::type_text(window, &format!("emoji check {stamp} {markdown}"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    let (_, lines) = at_present(window, captures, "emoji-sent")?;
+    let sent = lines
+        .iter()
+        .filter(|line| line.text.contains(&stamp.to_string()))
+        .max_by_key(|line| line.y)
+        .ok_or("the emoji's line is not shown; see emoji-sent.bmp")?;
+    let at = (sent.right + 16, sent.center().1);
+    let before = crate::clipboard::text();
+    click_in_menu(window, captures, "emoji", at, None, "Copy Emoji Markdown")?;
+    let copied = copied(&before)?;
+    if copied != markdown {
+        return Err(format!("Copy Emoji Markdown copied {copied:?}, not {markdown:?}"));
+    }
+    println!("The emoji's markdown was copied: <:{name}:...>.");
+    Ok(())
+}
+
 fn show_zip_contents(phoenix: &Phoenix, captures: &Path) -> Result {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
     let file = format!("archive-{stamp}.zip");

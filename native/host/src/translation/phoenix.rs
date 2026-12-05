@@ -70,6 +70,10 @@ const MENU_LINK_OPTION: [Pattern; 2] = [
 /// cmp ecx, 3; jb`.
 const MENU_MEDIA_OPTION: Pattern = Pattern::new("8B ?? 98 00 00 00");
 const MENU_MEDIA_KIND: Pattern = Pattern::new("10 8D 48 FE 83 F9 03 0F 82");
+/// It adds the emoji and sticker items when the options' expression (at
+/// 0x50, none as -2) is there: `lea r8, [options + 0x50]; cmp qword
+/// [options + 0x50], -2; jne`.
+const MENU_EMOJI_OPTION: Pattern = Pattern::new("8D ?? 50 ?? 83 ?? 50 FE 75");
 /// Where Phoenix reads a media item's link: its `url` (`ptr`, `len` at
 /// 0x90) when the proxy link (0xd0) is absent, and its content type at
 /// 0x148, in the function that gives the link to open.
@@ -147,6 +151,7 @@ pub(crate) struct Plan {
     /// was opened on where the host reads them, or why not.
     media: Result<(), String>,
     link: Result<(), String>,
+    emoji: Result<(), String>,
     /// Phoenix's icon for each `MENU_ICON_*` from 1, where this build has it.
     icons: [Option<u16>; ICONS.len()],
     /// Translate's own half, the Markdown cache and where the message ID is
@@ -273,6 +278,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         Err("the message menu's link ABI changed".to_owned())
     };
     let media = if reads_media(image, menu) { Ok(()) } else { Err("the message menu's image ABI changed".to_owned()) };
+    let emoji = if has(image, menu, MENU_EMOJI_OPTION) { Ok(()) } else { Err("the message menu's emoji ABI changed".to_owned()) };
 
     let parse = (|| {
         let (content, row) = (content.clone()?, row.clone()?);
@@ -296,6 +302,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         others,
         media,
         link,
+        emoji,
         icons,
         parse,
     })
@@ -416,6 +423,7 @@ static OTHER_STATUS: OnceLock<[Result<(), String>; 3]> = OnceLock::new();
 /// on, or why not.
 static MEDIA_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
 static LINK_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
+static EMOJI_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// Whether plugins' items go into the menu of this `MENU_*` kind (user,
 /// channel or server, or an image's or link's in the message menu), or why
@@ -424,6 +432,7 @@ pub(crate) fn menu_status(kind: u32) -> Result<(), String> {
     let in_message_menu = match kind {
         protoncord_phoenix_api::MENU_MEDIA => Some(&MEDIA_STATUS),
         protoncord_phoenix_api::MENU_LINK => Some(&LINK_STATUS),
+        protoncord_phoenix_api::MENU_EMOJI => Some(&EMOJI_STATUS),
         _ => None,
     };
     if let Some(status) = in_message_menu {
@@ -526,6 +535,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         for (status, plan, kind) in [
             (&MEDIA_STATUS, plan.media, protoncord_phoenix_api::MENU_MEDIA),
             (&LINK_STATUS, plan.link, protoncord_phoenix_api::MENU_LINK),
+            (&EMOJI_STATUS, plan.emoji, protoncord_phoenix_api::MENU_EMOJI),
         ] {
             if plan.is_ok() {
                 menus::support(kind);
@@ -616,8 +626,12 @@ unsafe extern "C" fn menu(
 
 /// The kinds of plugin items a message's menu takes: its own, and those
 /// for the image or link it was opened on.
-const MESSAGE_MENU_KINDS: [u32; 3] =
-    [protoncord_phoenix_api::MENU_MESSAGE, protoncord_phoenix_api::MENU_MEDIA, protoncord_phoenix_api::MENU_LINK];
+const MESSAGE_MENU_KINDS: [u32; 4] = [
+    protoncord_phoenix_api::MENU_MESSAGE,
+    protoncord_phoenix_api::MENU_MEDIA,
+    protoncord_phoenix_api::MENU_LINK,
+    protoncord_phoenix_api::MENU_EMOJI,
+];
 
 // The message menu's options (see docs/phoenix-internals.md).
 /// The link it was opened on: a `String`, absent as a capacity of -1.
@@ -635,6 +649,11 @@ const MEDIA_URL: usize = 0x88;
 const MEDIA_CONTENT_TYPE: usize = 0x148;
 /// The longest link given to a plugin.
 const MAX_URL: usize = 8 * 1024;
+/// The emoji or sticker it was opened on, an enum: a server emoji is the
+/// tag `1 << 63` with its ID at 0x8 and whether it is animated at 0x10; a
+/// standard emoji (`1 << 63 | 1`) and a sticker give no emoji items.
+const OPTIONS_EXPRESSION: usize = 0x50;
+const EXPRESSION_SERVER_EMOJI: u64 = 1 << 63;
 
 /// What the plugins' message, image and link items are given, if any
 /// plugin adds one. The image and link are left out in a conversation
@@ -661,6 +680,17 @@ unsafe fn plugin_target(options: Ptr) -> Option<menus::Target> {
         // SAFETY: as above, for the media item's pointer.
         let item = unsafe { options.add(OPTIONS_MEDIA).cast::<usize>().read() };
         target.media = unsafe { media_target(item) };
+    }
+    if menu_status(protoncord_phoenix_api::MENU_EMOJI).is_ok() {
+        // SAFETY: as above; the checked builder reads the expression there.
+        let (tag, id, animated) = unsafe {
+            let expression = options.add(OPTIONS_EXPRESSION);
+            (expression.cast::<u64>().read(), expression.add(8).cast::<u64>().read(), expression.add(0x10).read())
+        };
+        if tag == EXPRESSION_SERVER_EMOJI && id != 0 {
+            let name = target.message.as_ref().and_then(|message| menus::emoji_name(message.content.as_deref()?, id));
+            target.emoji = Some(menus::EmojiTarget { id, name, animated: animated != 0 });
+        }
     }
     Some(target)
 }
@@ -1010,6 +1040,7 @@ mod tests {
             // on, and a media item keeps its link where it is read.
             plan.media.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             plan.link.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            plan.emoji.clone().unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(!image.scan(MEDIA_URL_READ).is_empty(), "{}: a media item's link moved", path.display());
             assert!(builders[0] != builders[1] && builders[1] != builders[2] && builders[0] != builders[2]);
             eprintln!(

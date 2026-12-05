@@ -315,18 +315,21 @@ This Phoenix build has a place for these kinds of menu:
 | `PC_MENU_GUILD` | a server: its icon, or its name above its channels | `{"guild": {"id"}}` |
 | `PC_MENU_MEDIA` | a message, opened on an image in it | the message's, with `"media": {"url", "content_type", "attachment_id"}` |
 | `PC_MENU_LINK` | a message, opened on a link in it | the message's, with `"link": {"url"}` |
+| `PC_MENU_EMOJI` | a message, opened on a server emoji in it | the message's, with `"emoji": {"id", "name", "animated"}` |
 
 Image and link items go in the message's menu, below its own items, and only when the menu was opened on an image or a link. `content_type` and `attachment_id` are `null` for an embed's image. A file that is not an image gives no image items. `PC_MENU_LINK` (7) is new: a 1.9 host without it returns `PC_INVALID_ARGUMENT` for it.
 
-IDs are strings. `set_items` with another kind (`EMOJI`), or with one whose place this build could not find, returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
+Emoji items go in the message's menu the same way, only when it was opened on a server emoji. Phoenix's menu knows only the emoji's ID and whether it is animated; `name` is read from the message's text (`<:name:id>`) and is `null` when the text does not write it. A standard emoji and a sticker give no emoji items. Hosts before this one return `PC_UNSUPPORTED` for `PC_MENU_EMOJI`.
 
-With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type`, `flags`, `stickers` and `attachments`, and the image or link is given. A sticker is `{"id", "name"}`. An attachment is `{"id", "filename", "url", "content_type", "size"}`; `content_type` is `null` when Discord gave none, and at most 10 are listed. Without the permission there is no `media`, `link`, `stickers` or `attachments`. Conversations Secure Messaging protects never give their `content`, attachments, image or link.
+IDs are strings. `set_items` with a kind whose place this build could not find returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
+
+With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type`, `flags`, `stickers` and `attachments`, and the image, link or emoji is given. A sticker is `{"id", "name"}`. An attachment is `{"id", "filename", "url", "content_type", "size"}`; `content_type` is `null` when Discord gave none, and at most 10 are listed. Without the permission there is no `media`, `link`, `emoji`, `stickers` or `attachments`. Conversations Secure Messaging protects never give their `content`, attachments, image, link or emoji.
 
 To fetch an attachment, pass its `id` and `url` to `messaging.download_attachment` (needs `messages: read` and `files`).
 
 Items and the handler end when the plugin unloads. Needs `discord: interface`.
 
-In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `clicked_attachments(target)`, `id_field` and `snowflake_millis` for reading the object. Its `zip` module makes an uncompressed ZIP archive (`stored`) and lists the files in one (`list`).
+In Rust: `host.menus()?.set_items(&[MenuItem { menu: MENU_MESSAGE, id, label, flags: 0, icon: MENU_ICON_COPY }])?` and `.set_handler(|click| ...)?` with `MenuClick { menu, item, target }`. `protonncord-plugin-kit` has `clicked_message(target)`, `clicked_id(target, kind)`, `clicked_media(target)`, `clicked_link(target)`, `clicked_attachments(target)`, `clicked_emoji(target)` (with `markdown()` and `image_url()`), `id_field` and `snowflake_millis` for reading the object. Its `zip` module makes an uncompressed ZIP archive (`stored`) and lists the files in one (`list`).
 
 ### `protoncord.send` v1 (`send`, since 1.8)
 
