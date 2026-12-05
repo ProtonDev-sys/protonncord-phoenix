@@ -32,14 +32,15 @@ fn wait_for(path: &Path) {
     assert!(path.is_file(), "fixture did not reach its entry point");
 }
 
-#[test]
-fn debugger_creation_detaches_and_runs_the_exact_image() {
+/// Runs the route for a fixture Phoenix with `environment` added, and
+/// returns what the fixture reported once it ran.
+fn route(name: &str, environment: &[(&str, &str)]) -> serde_json::Value {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let tree = TestTree(std::env::temp_dir().join(format!(
-        "protoncord-debugger-bypass-{}-{nonce}",
+        "protoncord-{name}-{}-{nonce}",
         std::process::id()
     )));
     let local = tree.0.join("Local");
@@ -68,13 +69,28 @@ fn debugger_creation_detaches_and_runs_the_exact_image() {
         .env("PROTONCORD_FIXTURE_OUTPUT", &output)
         .env("PROTONCORD_FIXTURE_EXPECT_MODULE", "winhttp.dll")
         .env("PROTONCORD_FIXTURE_SLEEP_MS", "100")
+        .envs(environment.iter().copied())
         .status()
         .unwrap();
     assert!(status.success(), "router exited with {status}");
     wait_for(&output);
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    let report = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    thread::sleep(Duration::from_millis(250));
+    report
+}
+
+#[test]
+fn debugger_creation_detaches_and_runs_the_exact_image() {
+    let report = route("debugger-bypass", &[]);
     assert_eq!(report["args"], serde_json::json!(["--hello", "world"]));
     assert_eq!(report["expected_module"], "winhttp.dll");
     assert_eq!(report["module_loaded"], true);
-    thread::sleep(Duration::from_millis(250));
+}
+
+/// Phoenix starts itself again (Ctrl+R) with the environment an earlier
+/// route gave it, and that start is routed like any other.
+#[test]
+fn a_start_from_a_routed_phoenix_is_routed_again() {
+    let report = route("routed-again", &[("PROTONCORD_IFEO_ROUTED", "1")]);
+    assert_eq!(report["module_loaded"], true);
 }
