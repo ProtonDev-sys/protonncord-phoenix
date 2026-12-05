@@ -894,6 +894,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-custom-commands-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-custom-idle-plugin"
 version = "0.3.0"
 dependencies = [
@@ -940,6 +948,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-message-tags-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -1031,6 +1047,7 @@ dependencies = [
 name = "protonncord-plugin-kit"
 version = "0.3.0"
 dependencies = [
+ "protoncord-phoenix-api",
  "serde_json",
  "windows-sys 0.61.2",
 ]

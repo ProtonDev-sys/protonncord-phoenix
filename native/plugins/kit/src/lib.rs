@@ -1,7 +1,8 @@
 //! What the bundled plugins share: changing the JSON body of a message on
-//! its way out, and a plugin's composer button.
+//! its way out, a plugin's composer button, and commands made at run time.
 
 pub use serde_json;
+pub mod commands;
 pub mod render;
 use serde_json::{Map, Value};
 
