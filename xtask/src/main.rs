@@ -53,6 +53,8 @@ Usage: cargo xtask <command>
   live-menu            Open Secure Messaging's menu from the lock in the @Protonn
                        test DM: a dialog over the dimmed window that keeps the
                        mouse from what is under it, and scrolls; sends nothing
+  live-translate       Translate a message in the @Protonn test DM into German
+                       from its right-click menu; sends nothing
   startup-time [runs]  Compare Phoenix's window time with and without ProtonnCord
   plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
                        separate Phoenix and check its log
@@ -72,7 +74,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-menu" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-menu" | "live-translate" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -102,6 +104,7 @@ fn main() -> ExitCode {
         ["live-image"] => live::image(),
         ["live-edit"] => live::edit(),
         ["live-menu"] => live::menu(),
+        ["live-translate"] => live::translate(),
         ["e2e"] => e2e::run(),
         ["update-check"] => e2e::update(),
         ["shots"] => e2e::shots(),

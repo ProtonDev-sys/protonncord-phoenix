@@ -4,7 +4,7 @@
 //! plugins add through `protoncord.menus` go into the same menu: after the
 //! builder returns its list of items, below a separator.
 
-use super::{Action, MAX_TEXT, Message, TOUCHED, action, invoke, rebuild, registered, replacement};
+use super::{Action, MAX_TEXT, Message, TOUCHED, action, invoke, keep_built, rebuild, registered, replacement, row_translation};
 use crate::{
     code, menus, send,
     settings::{self, SharedString},
@@ -924,6 +924,47 @@ unsafe extern "C" fn parse(
         return unsafe { orig(out, cache, key, &raw const projected, track) };
     }
     unsafe { orig(out, cache, key, input, track) }
+}
+
+/// Gives the row of `this` its message with the translation in place of
+/// its text, for the length of this draw, if it has one. Returns the guard
+/// that puts Phoenix's own back.
+///
+/// # Safety
+/// The arguments are the row renderer's own, on Phoenix's UI thread.
+pub(crate) unsafe fn prepare_row(
+    this: Ptr,
+    prepared: Ptr,
+    row_ctx: Ptr,
+    app_cx: usize,
+    ops: crate::projection::MessageOps,
+) -> Option<crate::projection::SwapGuard> {
+    if !TOUCHED.load(Ordering::Acquire) || (prepared as usize) < 0x10000 {
+        return None;
+    }
+    // SAFETY: the checked row builder reads this Arc field from `this`.
+    let arc = unsafe { this.cast::<u8>().add(0x7c0).cast::<usize>().read() };
+    if arc < 0x10000 {
+        return None;
+    }
+    let msg = (arc + 16) as *const u8;
+    let (channel, id, author, text) = unsafe { crate::projection::message_text(msg)? };
+    let source = std::str::from_utf8(text).ok()?;
+    let (translation, built) = row_translation(id, channel, source)?;
+    let (message, prepared_message) = match built {
+        Some(built) => built,
+        None => {
+            let built = unsafe {
+                crate::projection::rebuild_with_text(
+                    ops, msg, row_ctx, app_cx, channel, id, author, &translation,
+                    crate::projection::Leave::default(),
+                )?
+            };
+            keep_built(id, &translation, built);
+            built
+        }
+    };
+    Some(unsafe { crate::projection::SwapGuard::swap(this, prepared, message, prepared_message) })
 }
 
 pub(crate) fn should_force_row(this: Ptr) -> bool {

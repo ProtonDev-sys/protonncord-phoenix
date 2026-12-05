@@ -2032,11 +2032,11 @@ unsafe extern "C" fn row_detour(
     } else {
         (None, false)
     };
-    // A row Secure Messaging does not project may be drawn as renderers
-    // have it.
+    // A row Secure Messaging does not project is drawn translated, if the
+    // user translated it, or else as renderers have it.
     let guard = match (guard, hooks.ops) {
         (None, Some(ops)) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            crate::render::prepare_row(this, a, c, f, ops)
+            crate::translation::prepare_row(this, a, c, f, ops).or_else(|| crate::render::prepare_row(this, a, c, f, ops))
         }))
         .ok()
         .flatten(),
