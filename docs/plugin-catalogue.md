@@ -48,7 +48,7 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | WriteUpperCase | Starts each sentence you send with a capital letter | done |
 | PolishWording | Tidies capitals, apostrophes and punctuation in what you send | done |
 | SedEnhanced | `s/a/b` edits your last message | planned |
-| GoogleThat | Send a search link for what you typed | planned |
+| GoogleThat | Send a search link for what you typed | done |
 | SplitLargeMessages | Minimum delay between each chunk in seconds | planned |
 | AutoZipper | Comma-separated list of file extensions to auto-zip (e.g., .psd,.blend,.exe,.dmg) | planned |
 | FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned |
@@ -56,7 +56,7 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | ScheduledMessages | Max scheduled messages per channel that can fire in the same minute | planned |
 | MessageTags | Saved snippets | planned |
 | CustomCommands | Your own slash commands that send saved text | planned |
-| MoreCommands | Adds various fun and useful commands | planned |
+| MoreCommands | Adds various fun and useful commands | done |
 | BetterCommands | Fills in optional arguments too | planned |
 | SpotifyShareCommands | `/track`, `/album`, `/artist` | planned |
 | FriendInvites | Create and manage friend invite links via slash commands (/create friend invite, /view friend invites, /revoke friend invites) | planned |

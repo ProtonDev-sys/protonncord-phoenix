@@ -130,7 +130,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme` and `events`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events` and `commands`.
 
 ## Host APIs
 
@@ -336,6 +336,29 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `always-trust` | none | `discord: interface` | Links to websites and applications open without the "Leaving Discord" dialog. The list of trusted sites is not changed. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
+### `protoncord.commands` v1 (`commands`, since 1.9)
+
+Slash commands of the plugin's own, listed in Phoenix's slash-command list beside the built-in ones (`/shrug`, `/tableflip` and the rest) and run in the plugin when the user sends them.
+
+`set(commands, count, run, user)` replaces the plugin's commands, at most 25. A command (`pc_command_v1`) has:
+
+- a name: 1 to 32 of `a`-`z`, `0`-`9`, `-` and `_`, without the `/`;
+- a description: 1 to 100 characters on one line;
+- up to 25 options (`pc_command_option_v1`), each with a name and description like the command's, a type (`PC_COMMAND_OPTION_STRING` or `PC_COMMAND_OPTION_INTEGER`) and whether it is required. Required options come first.
+
+A count of 0 or a `NULL` `run` removes the commands. `PC_CONFLICT` when a built-in command or another plugin's has one of the names, `PC_UNSUPPORTED` when this Phoenix build has no place for them (**ProtonnCord → Developer** says why).
+
+When the user sends one, `run` gets the conversation's ID, the command's name, and the options the user gave as a JSON object by name: text as strings, whole numbers as numbers. It returns one of:
+
+- `PC_COMMAND_SEND`, having written text to `reply`: Phoenix sends it as the user, as it sends `/shrug`. Needs `messages: send`; without it the text is shown as a notice.
+- `PC_COMMAND_NOTICE`, having written text: shown to the user alone, in a window titled with the command and the plugin's name. Nothing is sent.
+- `PC_COMMAND_NOTHING`: nothing is sent.
+
+Either way the message box is cleared, as for a command that was sent. Phoenix lists the commands as **Built-In**, as it does its own.
+
+The text is at most `PC_MAX_COMMAND_REPLY` (4000 bytes). Phoenix waits for `run`, so it must be quick: a plugin that keeps it waiting more than three seconds is ended. Commands end when the plugin unloads. Needs `discord: interface`.
+
+In Rust: `host.commands()?.set(&[Command { name, description, options: &[CommandOption::text(..)] }], |invocation| CommandReply::Send(..))`, where `invocation.text("name")` and `.integer("name")` read the options.
 
 ### `protoncord.render` v1 (`render`, since 1.9)
 

@@ -4,6 +4,7 @@ mod backdrop;
 mod blocked_messages;
 mod client;
 mod code;
+mod commands;
 mod composer;
 mod desktop;
 mod devices;

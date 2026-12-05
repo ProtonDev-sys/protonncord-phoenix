@@ -1057,6 +1057,65 @@ impl Inner {
             host::RENDER_REFRESH => {
                 reply.i32(self.with(protocol::RENDER, |table: &RenderApiV1| unsafe { (table.refresh)(table.context) }));
             }
+            host::COMMANDS_SET => {
+                let (callback, user) = (call.u64()?, call.u64()?);
+                let count = call.count(12)?;
+                if count > MAX_COMMANDS {
+                    return Err(Malformed);
+                }
+                let mut texts = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let (name, description) = (call.str()?, call.str()?);
+                    let options = call.count(10)?;
+                    if options > MAX_COMMAND_OPTIONS {
+                        return Err(Malformed);
+                    }
+                    let mut kept = Vec::with_capacity(options);
+                    for _ in 0..options {
+                        kept.push((call.u8()?, call.u8()?, call.str()?, call.str()?));
+                    }
+                    texts.push((name, description, kept));
+                }
+                let options: Vec<Vec<CommandOptionV1>> = texts
+                    .iter()
+                    .map(|(_, _, options)| {
+                        options
+                            .iter()
+                            .map(|&(kind, required, name, description)| CommandOptionV1 {
+                                struct_size: size_of::<CommandOptionV1>() as u32,
+                                kind,
+                                required,
+                                reserved: [0; 2],
+                                name: PcStr::from_borrowed(name),
+                                description: PcStr::from_borrowed(description),
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let commands: Vec<CommandV1> = texts
+                    .iter()
+                    .zip(&options)
+                    .map(|((name, description, _), options)| CommandV1 {
+                        struct_size: size_of::<CommandV1>() as u32,
+                        reserved: 0,
+                        name: PcStr::from_borrowed(name),
+                        description: PcStr::from_borrowed(description),
+                        options: options.as_ptr(),
+                        option_count: options.len(),
+                    })
+                    .collect();
+                reply.i32(self.with(protocol::COMMANDS, |table: &CommandsApiV1| unsafe {
+                    let set = callback != 0;
+                    let user = if set { self.remember([callback, 0], user) } else { null_mut() };
+                    (table.set)(
+                        table.context,
+                        commands.as_ptr(),
+                        commands.len(),
+                        set.then_some(remote_command as CommandFn),
+                        user,
+                    )
+                }));
+            }
             host::BLOCKED_MESSAGES_CONFIGURE => {
                 let flags = call.u32()?;
                 let count = call.count(8)?;
@@ -1462,6 +1521,15 @@ fn parts<'a>(reply: &mut Reader<'a>) -> Result<Vec<&'a [u8]>, Malformed> {
 /// # Safety
 /// `sink` must be null or live.
 unsafe fn pass_text(reply: Option<Vec<u8>>, sink: *const TextSinkV1) -> u8 {
+    // SAFETY: guaranteed by the caller.
+    u8::from(unsafe { pass_answer(reply, sink) } != 0)
+}
+
+/// As `pass_text`, but gives back the plugin's answer as it was.
+///
+/// # Safety
+/// As for `pass_text`.
+unsafe fn pass_answer(reply: Option<Vec<u8>>, sink: *const TextSinkV1) -> u8 {
     let Some(reply) = reply else { return 0 };
     let mut reply = Reader::new(&reply);
     let (Ok(done), Ok(written)) = (reply.u8(), parts(&mut reply)) else {
@@ -1477,7 +1545,7 @@ unsafe fn pass_text(reply: Option<Vec<u8>>, sink: *const TextSinkV1) -> u8 {
         // SAFETY: guaranteed by the caller.
         unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(part)) };
     }
-    1
+    done
 }
 
 unsafe extern "C" fn remote_encrypt(
@@ -1609,6 +1677,31 @@ unsafe extern "C" fn remote_render(
                 })
                 .ok();
             pass_text(reply, sink)
+        }
+    })
+}
+
+unsafe extern "C" fn remote_command(
+    user: *mut c_void,
+    channel: u64,
+    name: PcStr,
+    options: PcStr,
+    sink: *const TextSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_encrypt`.
+        unsafe {
+            let (Some(remote), Ok(name), Ok(options)) = (remote(user), name.as_str(), options.as_str()) else {
+                return 0;
+            };
+            let Some(sandbox) = remote.sandbox.upgrade() else { return 0 };
+            let reply = sandbox
+                .ask(plugin::COMMAND, Some(UI_LIMIT), |request| {
+                    request.u64(remote.functions[0]).u64(remote.user);
+                    request.u64(channel).str(name).str(options);
+                })
+                .ok();
+            pass_answer(reply, sink)
         }
     })
 }

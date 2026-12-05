@@ -227,6 +227,23 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_keyword),
 }, Check {
+    folder: "more-commands",
+    lines: &[
+        "[protonncord.more-commands] active",
+        "protonncord.more-commands added /lenny",
+        "protonncord.more-commands ran /reverse: sending its text",
+        "protonncord.more-commands ran /wordcount: a notice",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_more_commands),
+}, Check {
+    folder: "google-that",
+    lines: &["[protonncord.google-that] active", "protonncord.google-that ran /googlethat: sending its text"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_search),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -467,6 +484,83 @@ fn press_f1(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
+/// What the window shows `name` (for its capture) after a moment.
+fn shown(window: HWND, captures: &Path, name: &str) -> Result<Vec<screen::Line>> {
+    thread::sleep(Duration::from_secs(2));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join(format!("{name}.bmp")));
+    screen::read_text(&capture)
+}
+
+/// Types the start of a command in the open conversation, checks Phoenix
+/// lists it with `listed` in its description, chooses it and sends it with
+/// `text` as its first option. Returns what the window shows after.
+fn send_a_command(window: HWND, captures: &Path, typed: &str, listed: &str, text: &str) -> Result<Vec<screen::Line>> {
+    let name = typed.trim_start_matches('/');
+    screen::type_text(window, typed);
+    let lines = shown(window, captures, &format!("{name}-listed"))?;
+    if !lines.iter().any(|line| line.text.contains(listed)) {
+        return Err(format!("Phoenix does not list {typed} while typing it"));
+    }
+    // Enter chooses it; what is typed next is its first option.
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(1));
+    screen::type_text(window, text);
+    shown(window, captures, &format!("{name}-typed"))?;
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(8));
+    shown(window, captures, &format!("{name}-sent"))
+}
+
+/// The seconds since 1970, to tell this run's lines from earlier ones.
+fn stamp() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs())
+}
+
+/// Sends `/reverse` in the @Protonn DM, listed with the built-in commands,
+/// and checks its line arrives backwards; then `/wordcount`, whose count is
+/// shown in a window of its own with nothing sent.
+fn send_more_commands(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "command")?;
+    let line = format!("command check {}", stamp());
+    let lines = send_a_command(window, captures, "/rever", "backwards", &line)?;
+    let backwards: String = line.chars().rev().collect();
+    if !lines.iter().any(|shown| shown.text.contains(&backwards)) {
+        return Err(format!("\"{backwards}\" is not shown as sent"));
+    }
+    // A notice: shown in a window of its own, and the message box cleared.
+    screen::type_text(window, "/wordc");
+    thread::sleep(Duration::from_secs(2));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(1));
+    screen::type_text(window, "one two three");
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let notice = loop {
+        if let Some(notice) = screen::find_window_titled(phoenix.pid, "/wordcount") {
+            break notice;
+        }
+        if Instant::now() > deadline {
+            return Err("no window shows /wordcount's notice".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    thread::sleep(Duration::from_secs(1));
+    let capture = screen::capture(notice)?;
+    capture.save(&captures.join("notice.bmp"));
+    let text: Vec<String> = screen::read_text(&capture)?.into_iter().map(|line| line.text).collect();
+    screen::close(notice);
+    // The text is selected when the window opens, which OCR reads less well.
+    if !text.iter().any(|line| line.contains("words, 13")) {
+        return Err(format!("the notice reads {text:?}, not the count"));
+    }
+    if !message_box_empty(window, captures, "notice-after")? {
+        return Err("the command is still in the message box after its notice".into());
+    }
+    Ok(())
+}
+
 /// Reads the window's title with Title on, which must end in the plugin's
 /// name, then switches the plugin off, after which it ends in Discord.
 fn read_the_title(phoenix: &Phoenix, captures: &Path) -> Result {
@@ -494,6 +588,18 @@ fn read_the_title(phoenix: &Phoenix, captures: &Path) -> Result {
         }
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Sends `/googlethat` in the @Protonn DM and checks the search arrives as
+/// the text of a link.
+fn send_a_search(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "search")?;
+    let search = format!("search check {}", stamp());
+    let lines = send_a_command(window, captures, "/googlet", "web search", &search)?;
+    if !lines.iter().any(|shown| shown.text.contains(&search)) {
+        return Err(format!("\"{search}\" is not shown as sent"));
+    }
+    Ok(())
 }
 
 /// The shell opens of the trust check's link the probe refused so far. The
