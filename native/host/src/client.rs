@@ -11,9 +11,11 @@ mod always_trust;
 mod custom_idle;
 mod disable_call_idle;
 mod image_quality;
+mod long_messages;
 mod no_f1;
 mod no_rpc;
 mod platform_spoofer;
+mod no_masked_paste;
 mod no_middle_click_open;
 mod no_pending_count;
 mod no_system_badge;
@@ -32,11 +34,13 @@ pub(crate) use always_trust::TWEAK as ALWAYS_TRUST_TWEAK;
 pub(crate) use custom_idle::TWEAK as CUSTOM_IDLE_TWEAK;
 pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
 pub(crate) use image_quality::TWEAK as IMAGE_QUALITY_TWEAK;
+pub(crate) use long_messages::TWEAK as LONG_MESSAGES_TWEAK;
 pub(crate) use no_f1::{
     FOCUS_KEY, FOCUS_PRESS, TWEAK as NO_F1_TWEAK, focus_answer, forget_focus_answer, installed as focus_press_installed,
 };
 pub(crate) use no_rpc::TWEAK as NO_RPC_TWEAK;
 pub(crate) use platform_spoofer::TWEAK as PLATFORM_TWEAK;
+pub(crate) use no_masked_paste::TWEAK as NO_MASKED_PASTE_TWEAK;
 pub(crate) use no_middle_click_open::TWEAK as NO_MIDDLE_CLICK_OPEN_TWEAK;
 pub(crate) use no_pending_count::TWEAK as NO_PENDING_COUNT_TWEAK;
 pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
@@ -76,6 +80,8 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &no_pending_count::CLIENT,
     &image_quality::CLIENT,
     &youtube_adblock::CLIENT,
+    &no_masked_paste::CLIENT,
+    &long_messages::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.

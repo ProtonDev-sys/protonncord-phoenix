@@ -40,39 +40,39 @@ Needs: the send hook and composer button Phoenix already has, plus local slash c
 | SilentTyping | Toggle functionality of your own typing indicator globally | done |
 | SilentMessageToggle | A composer button that sends without notifying anyone | done |
 | NoReplyMention | Replies do not ping by default | done |
-| QuickReply | Keyboard reply and edit | planned |
+| QuickReply | Keyboard reply and edit | planned: needs a way to start a reply to, or an edit of, a chosen message from a key; plugins can only add text to the message box. Phoenix already edits your last message with Up |
 | ReplyPingControl | Notify you of replies to your messages sent without a ping | done |
-| CharacterCounter | Enable yellow/red colouring as you get closer to the character limit | planned |
-| PreviewMessage | Lets you preview your message before sending it | planned |
+| CharacterCounter | Enable yellow/red colouring as you get closer to the character limit | planned: Phoenix builds its count in one function, but the message box decides on its own whether to draw it; answering with a count for short text was tried and nothing is drawn (see phoenix-internals.md) |
+| PreviewMessage | Lets you preview your message before sending it | planned: plugins cannot read what is in the message box before it is sent |
 | Signature | Ends each message you send with a line of your own | done |
 | WriteUpperCase | Starts each sentence you send with a capital letter | done |
 | PolishWording | Tidies capitals, apostrophes and punctuation in what you send | done |
-| SedEnhanced | `s/a/b` edits your last message | planned |
+| SedEnhanced | `s/a/b` edits your last message | planned: Phoenix does plain `s/old/new` on your last message itself (`search_replace`), so the text never reaches the send hooks; regular expressions need that function's input and output mapped |
 | GoogleThat | Send a search link for what you typed | done |
-| SplitLargeMessages | Minimum delay between each chunk in seconds | planned |
-| AutoZipper | Comma-separated list of file extensions to auto-zip (e.g., .psd,.blend,.exe,.dmg) | planned |
-| FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned |
-| NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | planned |
+| SplitLargeMessages | Minimum delay between each chunk in seconds | done |
+| AutoZipper | Comma-separated list of file extensions to auto-zip (e.g., .psd,.blend,.exe,.dmg) | planned: plugins are not given the files being attached, and a check needs a file attached through the system file dialog, which tests do not do yet |
+| FixFileExtensions | Fixes file extensions by renaming them to a compatible supported format if possible | planned: plugins are not given the files being attached, and a check needs a file attached through the system file dialog, which tests do not do yet |
+| NoMaskedUrlPaste | Pasting a link while having text selected will not paste as masked URL | done |
 | ScheduledMessages | Send a message later, after a while or at a time | done |
 | MessageTags | Saved snippets | done |
 | CustomCommands | Your own slash commands that send saved text | done |
 | MoreCommands | Adds various fun and useful commands | done |
-| BetterCommands | Fills in optional arguments too | planned |
+| BetterCommands | Fills in optional arguments too | planned: needs Phoenix's command picker, which plugins cannot change |
 | SpotifyShareCommands | `/track`, `/album`, `/artist` | done |
 | FriendInvites | Create and manage friend invite links via slash commands (/create friend invite, /view friend invites, /revoke friend invites) | done |
 | AtSomeone | Mention someone randomly | done |
-| UniversalMention | Mention users from any server | planned |
-| FullUserInChatbox | Makes the user mention in the chatbox have more functionalities, like left/right clicking | planned |
-| FakeNitro | Emojis and stickers as links, and stream quality | planned |
-| InvisibleChat | Hidden messages inside text | planned |
-| MessageCompression | Compress long messages so they fit, and expand them when shown | planned |
-| ForwardAnywhere | What should forwarded from be prefaced with | planned |
-| SelfForward | Adds the current channel to the forward list popup | planned |
-| BetterForwards | Retry failed forwards | planned |
+| UniversalMention | Mention users from any server | planned: needs Phoenix's mention suggestions to offer people from other servers, which plugins cannot add to |
+| FullUserInChatbox | Makes the user mention in the chatbox have more functionalities, like left/right clicking | planned: needs the mentions Phoenix draws in the message box, which plugins cannot reach |
+| FakeNitro | Emojis and stickers as links, and stream quality | planned: sending a server emoji or sticker you cannot use as its link needs Phoenix's picker to offer them and to say which the account may use. Stream quality and the rest, which pretend the account has Nitro, are left out |
+| InvisibleChat | Hidden messages inside text | done |
+| MessageCompression | Compress long messages so they fit, and expand them when shown | done |
+| ForwardAnywhere | What should forwarded from be prefaced with | planned: needs Phoenix's forward window, which plugins cannot change |
+| SelfForward | Adds the current channel to the forward list popup | planned: needs Phoenix's forward window, which plugins cannot change |
+| BetterForwards | Retry failed forwards | planned: needs Phoenix's forward window, which plugins cannot change |
 | BypassPinPrompt | Pin and unpin from a message's menu without being asked | done |
 | RepeatMessages | Repeat a message, or repeat it as a reply, from its menu | done |
-| BetterUploadButton | Upload with a single click, open menu with right click | planned |
-| Dragify | Drag users and channels into the composer | planned |
+| BetterUploadButton | Upload with a single click, open menu with right click | planned: the upload button's clicks are not mapped yet, and a check needs the system file dialog, which tests do not do yet |
+| Dragify | Drag users and channels into the composer | planned: plugins cannot take what is dropped on the message box |
 
 ## Emojis, stickers and GIFs
 

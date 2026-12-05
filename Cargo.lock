@@ -1228,6 +1228,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-invisible-chat-plugin"
+version = "0.3.0"
+dependencies = [
+ "aes",
+ "ctr",
+ "getrandom 0.3.4",
+ "hmac",
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "protonncord-irc-colors-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1264,6 +1277,14 @@ dependencies = [
 
 [[package]]
 name = "protonncord-last-active-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-message-compression-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1329,6 +1350,13 @@ dependencies = [
 
 [[package]]
 name = "protonncord-no-f1-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-no-masked-url-paste-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1654,6 +1682,14 @@ dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-split-large-messages-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

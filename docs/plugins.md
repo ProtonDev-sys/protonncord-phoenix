@@ -482,6 +482,22 @@ Plays sound files of your own in place of Phoenix's sounds. Each sound on the pa
 
 The sounds: New Message (`message1`), New Message in the channel you are reading (`message3`), Incoming Ring (`call_ringing`), and for voice and video Deafen, Undeafen, Mute, Unmute, Camera On, Camera Off, Voice Disconnected, PTT Activate, PTT Deactivate, User Join, User Leave, User Moved, Outgoing Ring, Stream Started, Stream Stopped, Viewer Join, Viewer Leave, Activity Start, Activity End, Activity User Join, Activity User Leave and Invited to Speak.
 
+## NoMaskedUrlPaste
+
+Pasting a link over selected text in the message box pastes the link in place of the selection, as it is. Without it, Phoenix makes the selection a masked link, `[text](link)`.
+
+## SplitLargeMessages
+
+A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **Nitro's limit** on), a second apart by default (**Seconds between parts**, 0.5 to 10). A part ends after a line end, else after a space, and mid-word only when there is neither. The first part replaces the message as you sent it, with its reply and attachments; the rest follow as new messages. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
+
+## MessageCompression
+
+A message longer than Discord allows is sent compressed, so it fits, and messages sent that way are shown expanded. Text that repeats itself compresses well; text that does not may still be too long, and then Discord refuses it as before. The compressed text is the 🗜 mark and a run of CJK ideographs, which is what people without the plugin see. With **Nitro's limit** on, only messages over 4000 characters are compressed.
+
+## InvisibleChat
+
+The button beside the message box asks for a hidden message and the message everyone sees (two words or more), and puts the second into the message box with the first hidden inside it, encrypted with your first password. Send it as usual. Messages with something hidden in them are shown with it opened underneath when one of your **Passwords** opens it, and with a lock line when none does; **Open Hidden Message** in a message's menu tries another password. It is the same scheme as Vencord's InvisibleChat (StegCloak, zero-width characters, AES-256-CTR with a key from the password), so each reads the other's messages; its default passwords are the same too.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

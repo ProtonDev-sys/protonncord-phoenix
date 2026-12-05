@@ -6,6 +6,7 @@ pub mod cdn;
 pub mod commands;
 pub mod render;
 pub mod header;
+pub mod lzutf8;
 pub mod presence;
 pub mod zip;
 use serde_json::{Map, Value};

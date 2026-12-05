@@ -360,6 +360,9 @@ pub(super) unsafe extern "C" fn desktop_ask(
         };
         match desktop::ask(&title, accept, &wanted(context, active, user)) {
             Ok(Some(text)) => {
+                // Its accept button is something of the plugin's the user
+                // clicked, as a dialog's buttons are.
+                context.clicked.store(super::now_ms(), Ordering::Relaxed);
                 // SAFETY: the sink is the plugin's to write through for this call.
                 unsafe {
                     let sink = &*sink;
