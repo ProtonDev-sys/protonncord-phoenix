@@ -15,7 +15,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | PlatformSpoofer | Show as mobile, web or console | planned |
 | ClearURLs | Strip tracking parameters from links you send | done |
 | AnonymiseFileNames | Random file names on upload | planned |
-| AlwaysTrust | No "untrusted link" popup | planned |
+| AlwaysTrust | Links open without asking whether you want to leave Discord | done |
 | NoNitroUpsell | Removes all of Discord's nitro upsells by tricking the client into thinking you have nitro | planned |
 | NoOnboardingDelay | Skips the slow and annoying onboarding delay | planned |
 | NoF1 | F1 no longer opens the help centre | done |

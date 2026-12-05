@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.always-trust",
+  "name": "AlwaysTrust",
+  "version": "0.1.0",
+  "library": "protonncord_always_trust_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Links open without asking whether you want to leave Discord.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "AlwaysTrust",
+    "description": "Links open without asking whether you want to leave Discord.",
+    "items": [
+      {"kind": "text", "title": "Trusted sites", "subtitle": "Your list of trusted sites stays as it is"}
+    ]
+  }
+}

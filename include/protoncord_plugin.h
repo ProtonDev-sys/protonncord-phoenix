@@ -509,6 +509,7 @@ typedef struct pc_send_api_v1 {
 #define PC_MAX_TWEAK_VALUE 256u
 #define PC_TWEAK_NO_F1 "no-f1" /* F1 does not open help; discord: interface. */
 #define PC_TWEAK_TITLE "title" /* The window title says the value for "Discord"; discord: interface. */
+#define PC_TWEAK_ALWAYS_TRUST "always-trust" /* Links open without asking to leave Discord; discord: interface. */
 typedef struct pc_client_api_v1 {
     uint32_t struct_size;
     uint32_t version;
