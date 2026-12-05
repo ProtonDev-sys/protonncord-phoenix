@@ -418,19 +418,20 @@ mod tests {
         generation.begin_drain();
 
         // Simulate two teardown workers continuously keeping `active_cleanups > 0`
-        // while completing cleanups every 25ms over ~75ms (> 45ms stall timeout,
-        // < 180ms hard deadline).
+        // while completing cleanups every 100ms over ~300ms (> 200ms stall
+        // timeout, < 800ms hard deadline). The margins leave room for a busy
+        // machine: a 25ms step against a 45ms timeout failed under load.
         let driver = thread::spawn(move || {
             while !queued.is_empty() {
                 let first = queued.remove(0).start();
                 let second = (!queued.is_empty()).then(|| queued.remove(0).start());
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(100));
                 drop(first);
                 drop(second);
             }
         });
 
-        assert_eq!(generation.wait_drained(Duration::from_millis(45)), Ok(()));
+        assert_eq!(generation.wait_drained(Duration::from_millis(200)), Ok(()));
         assert_eq!(generation.phase(), Phase::Draining);
         driver.join().unwrap();
     }
