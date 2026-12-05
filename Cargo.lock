@@ -861,12 +861,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-client-theme-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-content-warning-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
  "regex",
+]
+
+[[package]]
+name = "protonncord-font-loader-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]
@@ -948,6 +964,14 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
+]
+
+[[package]]
+name = "protonncord-quick-theme-switcher-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
 ]
 
 [[package]]

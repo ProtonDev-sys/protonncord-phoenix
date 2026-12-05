@@ -1,0 +1,27 @@
+{
+  "id": "protonncord.client-theme",
+  "name": "ClientTheme",
+  "version": "0.1.0",
+  "library": "protonncord_client_theme_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["theme", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
+  "description": "One colour tints the whole client.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ClientTheme",
+    "description": "One colour tints the whole client.",
+    "items": [
+      {"kind": "section", "title": "Colour", "subtitle": "Hex, such as #313338."},
+      {"kind": "button", "id": "colour.change", "title": "Colour", "subtitle": "“#313338”", "label": "Change"},
+      {"kind": "section", "title": "Ready-made"},
+      {"kind": "button", "id": "preset.#313338", "title": "Discord", "subtitle": "#313338", "label": "Use"},
+      {"kind": "button", "id": "preset.#1a2238", "title": "Midnight blue", "subtitle": "#1a2238", "label": "Use"},
+      {"kind": "button", "id": "preset.#1f2b22", "title": "Forest", "subtitle": "#1f2b22", "label": "Use"},
+      {"kind": "button", "id": "preset.#2b1f33", "title": "Plum", "subtitle": "#2b1f33", "label": "Use"},
+      {"kind": "button", "id": "preset.#f4f1ea", "title": "Paper", "subtitle": "#f4f1ea", "label": "Use"}
+    ]
+  }
+}

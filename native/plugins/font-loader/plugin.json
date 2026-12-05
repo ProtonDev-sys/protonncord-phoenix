@@ -1,0 +1,23 @@
+{
+  "id": "protonncord.font-loader",
+  "name": "FontLoader",
+  "version": "0.1.0",
+  "library": "protonncord_font_loader_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["theme", "settings", "storage", "desktop"],
+  "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
+  "description": "Draws Phoenix's text in fonts installed on your PC.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "FontLoader",
+    "description": "Draws Phoenix's text in fonts installed on your PC.",
+    "items": [
+      {"kind": "section", "title": "Fonts", "subtitle": "Installed in Windows, named as Settings > Fonts shows them. Not set keeps Phoenix's."},
+      {"kind": "button", "id": "text.change", "title": "Text", "subtitle": "Not set", "label": "Change"},
+      {"kind": "button", "id": "code.change", "title": "Code", "subtitle": "Not set", "label": "Change"},
+      {"kind": "switch", "id": "headings", "title": "Headings in the text font", "subtitle": "Otherwise they keep Phoenix's", "checked": true}
+    ]
+  }
+}

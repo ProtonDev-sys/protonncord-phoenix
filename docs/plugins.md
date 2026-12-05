@@ -98,6 +98,18 @@ Amounts in the other system's units are converted into yours in a small line und
 
 A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Name the words** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
 
+## ClientTheme
+
+One colour tints the whole client. Phoenix's sidebars, chat and panels take the colour's hue, each as much lighter or darker than it as in Phoenix's own theme, and a light colour switches Phoenix to its light theme so text stays readable. Type a hex colour under **Colour**, or use one of the ready-made ones. It goes over the active theme, so it also replaces a gradient client theme's panels.
+
+## QuickThemeSwitcher
+
+A button beside the message box lists Discord's own colours and every theme that can be used. Choosing one switches to it at once and saves the choice, as its switch on the Themes page does.
+
+## FontLoader
+
+Draws Phoenix's text in fonts installed on your PC: one for text (and headings, unless switched off) and one for code. Name a font as Settings > Fonts in Windows shows it. A font that is not installed is not used, and the settings page says so.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
