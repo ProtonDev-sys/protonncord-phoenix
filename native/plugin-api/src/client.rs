@@ -34,6 +34,9 @@ pub const TWEAK_PLATFORM: &str = "platform";
 /// Middle-clicking a link or an image does not open it in the browser.
 /// Needs `discord: interface`.
 pub const TWEAK_NO_MIDDLE_CLICK_OPEN: &str = "no-middle-click-open";
+/// Notification sounds play at the value's percentage of their volume,
+/// from 0 to 100. Needs `discord: notifications`.
+pub const TWEAK_NOTIFICATION_VOLUME: &str = "notification-volume";
 
 pub type ClientSetFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
 pub type ClientClearFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;

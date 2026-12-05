@@ -383,6 +383,10 @@ fn queue() -> &'static Queue {
 /// the handler's second and third arguments.
 unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *const Dispatch) {
     let _ = std::panic::catch_unwind(|| {
+        if !dispatch.is_null() && crate::notifications::ignores_calls() {
+            // SAFETY: as below; the handler has not started yet.
+            unsafe { ignore_call(&*dispatch) };
+        }
         let wanted = WANTED.load(Ordering::Acquire);
         let learning = LEARNING.load(Ordering::Acquire);
         if (wanted == 0 && !learning) || dispatch.is_null() {
@@ -425,6 +429,66 @@ unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *
         raw.push_back(Raw { kind, data, previous });
         queue.ready.notify_one();
     });
+}
+
+/// Keeps a call a plugin ignores from ringing the account: takes the
+/// account out of its `ringing` before Phoenix applies it.
+///
+/// # Safety
+/// `dispatch` must be the dispatch Phoenix is about to hand its handler, on
+/// the thread applying it.
+unsafe fn ignore_call(dispatch: &Dispatch) {
+    if dispatch.name.is_null() || dispatch.data.is_null() || dispatch.data_len > LARGEST_JSON {
+        return;
+    }
+    // SAFETY: Phoenix lends the name for the handler's call.
+    let name = unsafe { std::slice::from_raw_parts(dispatch.name, dispatch.name_len.min(64)) };
+    if name != b"CALL_CREATE" && name != b"CALL_UPDATE" {
+        return;
+    }
+    let Some(account) = crate::session::account() else { return };
+    let data = dispatch.data.cast_mut();
+    if !writable(data, dispatch.data_len) {
+        crate::log("events", "WARN", "a call's text cannot be changed; it rings");
+        return;
+    }
+    // SAFETY: the dispatch's text, received from Discord into memory Phoenix
+    // can write, which the handler has not read yet. Its length is kept.
+    let json = unsafe { std::slice::from_raw_parts_mut(data, dispatch.data_len) };
+    let recipients = |channel: u64| {
+        DIRECTORY
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .channels
+            .get(&channel)
+            .map(|channel| channel.recipients.clone())
+            .unwrap_or_default()
+    };
+    if crate::notifications::unring(json, account, recipients) {
+        crate::log("events", "INFO", "kept an ignored call from ringing");
+    }
+}
+
+/// Whether `len` bytes from `address` are committed memory Phoenix can write.
+fn writable(address: *mut u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut at = address as usize;
+    let end = at.saturating_add(len);
+    while at < end {
+        // SAFETY: a query about an address; it reads nothing there.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size) } != size {
+            return false;
+        }
+        if info.State != MEM_COMMIT || (info.Protect != PAGE_READWRITE && info.Protect != PAGE_EXECUTE_READWRITE) {
+            return false;
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+    true
 }
 
 #[derive(serde::Deserialize)]
