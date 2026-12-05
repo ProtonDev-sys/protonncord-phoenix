@@ -119,7 +119,7 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
             inject::stop(running).map_err(|error| format!("cannot close Discord: {error}"))?;
         }
         let mut again = Command::new(&program);
-        // What marks a start as having come through the route already.
+        // What earlier routes left in Phoenix's environment.
         again.env_remove("PROTONCORD_IFEO_ROUTED");
         if let Some(folder) = program.parent() {
             again.current_dir(folder);

@@ -154,23 +154,21 @@ fn router_error_path() -> Option<PathBuf> {
         .map(|local| local.join("ProtonnCord").join("router-error.txt"))
 }
 
-fn check_ifeo_reentry(marker: Option<&std::ffi::OsStr>) -> Result<(), String> {
-    if marker.is_some() {
-        return Err("Phoenix launch stopped because the IFEO route was entered twice".into());
-    }
-    Ok(())
-}
-
 /// IFEO appends the original image and its arguments after the configured
 /// debugger command: `protoncordw --ifeo <host> <Discord.exe> [args...]`.
 /// `<host>` is the host library, or the file that names the runtime in use.
+///
+/// Phoenix starts itself again (Ctrl+R, updates, restarts), and each start
+/// comes back through here, from a Phoenix this route started. What stops
+/// the route from running itself is in `inject::launch`: Phoenix is created
+/// as this process's debuggee, so Windows skips the IFEO entry, and it is
+/// checked to be Phoenix while still suspended.
 fn ifeo_route() -> Option<Result<u32, String>> {
     let mut args = env::args_os().skip(1);
     if args.next()?.to_string_lossy() != "--ifeo" {
         return None;
     }
     Some((|| {
-        check_ifeo_reentry(env::var_os("PROTONCORD_IFEO_ROUTED").as_deref())?;
         let host = PathBuf::from(args.next().ok_or("--ifeo needs a host path")?);
         let original = PathBuf::from(args.next().ok_or("IFEO supplied no Phoenix image")?);
         let parts = original
@@ -211,8 +209,6 @@ fn ifeo_route() -> Option<Result<u32, String>> {
                     .map_err(|_| "Phoenix argument is invalid Unicode".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // SAFETY: the single-threaded router sets the marker before creating a child.
-        unsafe { env::set_var("PROTONCORD_IFEO_ROUTED", "1") };
         run(&Options {
             phoenix: original,
             host: Some(host),
@@ -336,14 +332,6 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .into_iter()
-    }
-
-    #[test]
-    fn rejects_inherited_ifeo_marker_even_when_empty() {
-        assert!(check_ifeo_reentry(None).is_ok());
-        for value in ["1", ""] {
-            assert!(check_ifeo_reentry(Some(value.as_ref())).is_err());
-        }
     }
 
     #[test]
