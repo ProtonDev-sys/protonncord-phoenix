@@ -364,6 +364,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `platform` | `web`, `android`, `ios`, `xbox`, `playstation` or `vr` | `discord: requests` | Discord tells its servers it is that platform, from its next connection, so others see the account there. |
 | `always-trust` | none | `discord: interface` | Links to websites and applications open without the "Leaving Discord" dialog. The list of trusted sites is not changed. |
 | `no-middle-click-open` | none | `discord: interface` | Middle-clicking a link or an image does not open it in the browser. A left click still does. |
+| `open-in-app` | apps, comma-separated: `spotify`, `steam`, `epic`, `tidal`, `itunes`, `vrcx`, `telegram` | `discord: interface` | Links Discord opens for those apps open in the app instead of the browser: Spotify pages of tracks, albums, artists, playlists, shows and episodes (`spotify://`), Steam store, community and help pages (`steam://openurl/`), Epic store pages, TIDAL tracks, albums, artists, playlists, videos and mixes, Apple Music albums, artists, playlists and songs (`itunes://`), VRChat worlds and users through VRCX, and Telegram `t.me` names (`tg:`). Other links open as before. Short links such as `spotify.link` are not followed. |
 
 In Rust: `host.client()?.on(TWEAK_NO_F1)?`, `.set(TWEAK_TITLE, "Mine")?` and `.clear(TWEAK_TITLE)?`.
 ### `protoncord.commands` v1 (`commands`, since 1.9)

@@ -1207,6 +1207,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-open-in-app-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-pcem"
 version = "0.3.0"
 dependencies = [
@@ -1376,6 +1383,15 @@ name = "protonncord-silent-typing-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-song-link-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]

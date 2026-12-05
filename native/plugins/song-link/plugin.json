@@ -1,0 +1,31 @@
+{
+  "id": "protonncord.song-link",
+  "name": "SongLink",
+  "version": "0.1.0",
+  "library": "protonncord_song_link_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "net", "tasks", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"], "net": ["song.link"] },
+  "description": "Links to a song show the same song on other streaming services.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Media", "Utility"],
+  "settings": {
+    "title": "SongLink",
+    "description": "Links to a song show the same song on other streaming services.",
+    "items": [
+      {"kind": "section", "title": "Under song links", "subtitle": "Found with song.link"},
+      {"kind": "switch", "id": "title", "title": "Title", "subtitle": "The song's title and artist", "checked": true},
+      {"kind": "section", "title": "Services"},
+      {"kind": "switch", "id": "spotify", "title": "Spotify", "checked": true},
+      {"kind": "switch", "id": "apple-music", "title": "Apple Music", "checked": true},
+      {"kind": "switch", "id": "youtube-music", "title": "YouTube Music", "checked": true},
+      {"kind": "switch", "id": "youtube", "title": "YouTube", "checked": true},
+      {"kind": "switch", "id": "tidal", "title": "TIDAL", "checked": true},
+      {"kind": "switch", "id": "deezer", "title": "Deezer", "checked": true},
+      {"kind": "switch", "id": "soundcloud", "title": "SoundCloud", "checked": true},
+      {"kind": "switch", "id": "amazon-music", "title": "Amazon Music", "checked": true}
+    ]
+  }
+}

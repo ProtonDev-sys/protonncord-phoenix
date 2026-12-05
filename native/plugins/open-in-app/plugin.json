@@ -1,0 +1,28 @@
+{
+  "id": "protonncord.open-in-app",
+  "name": "OpenInApp",
+  "version": "0.1.0",
+  "library": "protonncord_open_in_app_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Links to music, games and chats open in their apps instead of the browser.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility"],
+  "settings": {
+    "title": "OpenInApp",
+    "description": "Links to music, games and chats open in their apps instead of the browser.",
+    "items": [
+      {"kind": "section", "title": "Apps", "subtitle": "Their links open in the app"},
+      {"kind": "switch", "id": "spotify", "title": "Spotify", "subtitle": "open.spotify.com", "checked": true},
+      {"kind": "switch", "id": "steam", "title": "Steam", "subtitle": "Steam store and community", "checked": true},
+      {"kind": "switch", "id": "epic", "title": "Epic Games Launcher", "subtitle": "store.epicgames.com", "checked": true},
+      {"kind": "switch", "id": "tidal", "title": "TIDAL", "subtitle": "tidal.com", "checked": true},
+      {"kind": "switch", "id": "apple-music", "title": "iTunes", "subtitle": "music.apple.com", "checked": true},
+      {"kind": "switch", "id": "vrchat", "title": "VRCX", "subtitle": "vrchat.com", "checked": true},
+      {"kind": "switch", "id": "telegram", "title": "Telegram", "subtitle": "t.me", "checked": true}
+    ]
+  }
+}
