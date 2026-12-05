@@ -617,6 +617,7 @@ typedef struct pc_send_api_v1 {
 #define PC_TWEAK_EXPERIMENTS "experiments" /* Settings lists Experiments, Build Overrides and Developer Options; discord: interface. */
 #define PC_TWEAK_EXPAND_ROLES "expand-roles" /* Profiles list all of a member's roles; discord: interface. */
 #define PC_TWEAK_SHOW_ALL_MESSAGE_BUTTONS "show-all-message-buttons" /* The hover bar shows Shift's buttons without Shift; discord: interface. */
+#define PC_TWEAK_MORE_QUICK_REACTIONS "more-quick-reactions" /* The hover bar offers up to N quick reactions, 1 to 20; discord: interface. */
 typedef struct pc_client_api_v1 {
     uint32_t struct_size;
     uint32_t version;

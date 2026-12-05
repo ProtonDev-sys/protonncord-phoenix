@@ -1471,6 +1471,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-more-quick-reactions-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-more-user-tags-plugin"
 version = "0.3.0"
 dependencies = [

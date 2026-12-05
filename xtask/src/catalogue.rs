@@ -1243,6 +1243,19 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(150),
     action: Some(show_every_message_button),
+}, Check {
+    // The plugin's own default is five.
+    folder: "more-quick-reactions",
+    lines: &[
+        "[protonncord.more-quick-reactions] active",
+        "more-quick-reactions is on, as a plugin asked",
+        "the hover bar offers up to 5 quick reactions",
+        "more-quick-reactions is off",
+        "the hover bar offers up to 3 quick reactions",
+    ],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(offer_more_quick_reactions),
 }];
 
 /// For ShowSongName's check: every member listens to a song on Spotify.
@@ -1783,36 +1796,15 @@ fn press_keys_for_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
 /// it off and Shift held: with the plugin on the bar must be the one Shift
 /// shows, and without either it must be smaller.
 fn show_every_message_button(phoenix: &Phoenix, captures: &Path) -> Result {
-    let (line, _) = send_a_line(phoenix, captures, "buttons", "hover bar check")?;
-    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
-    let (_, lines) = at_present(window, captures, "buttons-present")?;
-    let stamp = line.rsplit(' ').next().unwrap_or_default();
-    let sent = lines
-        .iter()
-        .filter(|shown| shown.text.contains(stamp))
-        .max_by_key(|shown| shown.y)
-        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?
-        .clone();
-    let (x, y) = sent.center();
-    let hovered = |name: &str| -> Result<screen::Capture> {
-        // Away first, so the bar is drawn afresh.
-        screen::hover(window, x, 60);
-        thread::sleep(Duration::from_millis(700));
-        screen::hover(window, x, y);
-        thread::sleep(Duration::from_millis(1200));
-        let capture = screen::capture(window)?;
-        capture.save(&captures.join(format!("buttons-{name}.bmp")));
-        Ok(capture)
-    };
-    let on = hovered("on")?;
+    let sent = send_to_hover(phoenix, captures, "buttons", "hover bar check")?;
+    let on = sent.hover(captures, "buttons-on")?;
     switch_off(phoenix, captures, "protonncord.show-all-message-buttons", "show-all-message-buttons is off")?;
-    let off = hovered("off")?;
-    screen::hold_shift(phoenix.pid, window, true)?;
-    let shift = hovered("shift");
-    screen::hold_shift(phoenix.pid, window, false)?;
+    let off = sent.hover(captures, "buttons-off")?;
+    screen::hold_shift(phoenix.pid, sent.window, true)?;
+    let shift = sent.hover(captures, "buttons-shift");
+    screen::hold_shift(phoenix.pid, sent.window, false)?;
     let shift = shift?;
-    // The bar sits over the top right of the hovered row.
-    let bar = (on.width / 3, (y - 70).max(0), on.width - 8, (y + 20).min(on.height));
+    let bar = sent.bar(&on);
     let (on_shift, on_off) = (crate::live::changed(&on, &shift, bar), crate::live::changed(&on, &off, bar));
     println!("buttons: the bar with the plugin on differs from Shift's by {on_shift:.4}, from without either by {on_off:.4}");
     if on_off < 0.002 {
@@ -1820,6 +1812,63 @@ fn show_every_message_button(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     if on_shift > on_off / 4.0 {
         return Err("the hover bar with the plugin on is not the one Shift shows; see buttons-on.bmp and buttons-shift.bmp".into());
+    }
+    Ok(())
+}
+
+/// A line sent in the @Protonn DM, where its row is to be hovered.
+struct Hoverable {
+    window: HWND,
+    x: i32,
+    y: i32,
+}
+
+impl Hoverable {
+    /// Hovers the row and captures the window as `name.bmp`.
+    fn hover(&self, captures: &Path, name: &str) -> Result<screen::Capture> {
+        // Away first, so the bar is drawn afresh.
+        screen::hover(self.window, self.x, 60);
+        thread::sleep(Duration::from_millis(700));
+        screen::hover(self.window, self.x, self.y);
+        thread::sleep(Duration::from_millis(1200));
+        let capture = screen::capture(self.window)?;
+        capture.save(&captures.join(format!("{name}.bmp")));
+        Ok(capture)
+    }
+
+    /// Where the hover bar sits: over the top right of the hovered row.
+    fn bar(&self, capture: &screen::Capture) -> (i32, i32, i32, i32) {
+        (capture.width / 3, (self.y - 70).max(0), capture.width - 8, (self.y + 20).min(capture.height))
+    }
+}
+
+/// Sends `text` with a stamp in the @Protonn DM and finds its row.
+fn send_to_hover(phoenix: &Phoenix, captures: &Path, name: &str, text: &str) -> Result<Hoverable> {
+    let (line, _) = send_a_line(phoenix, captures, name, text)?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let (_, lines) = at_present(window, captures, &format!("{name}-present"))?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    let (x, y) = sent.center();
+    Ok(Hoverable { window, x, y })
+}
+
+/// Sends a line and hovers it with the plugin on and off: with it on, the
+/// bar must be wider, offering more quick reactions.
+fn offer_more_quick_reactions(phoenix: &Phoenix, captures: &Path) -> Result {
+    let sent = send_to_hover(phoenix, captures, "reactions", "quick reactions check")?;
+    let on = sent.hover(captures, "reactions-on")?;
+    switch_off(phoenix, captures, "protonncord.more-quick-reactions", "more-quick-reactions is off")?;
+    let off = sent.hover(captures, "reactions-off")?;
+    let bar = sent.bar(&on);
+    let on_off = crate::live::changed(&on, &off, bar);
+    println!("reactions: the bar with the plugin on differs from the one without by {on_off:.4}");
+    if on_off < 0.002 {
+        return Err("the hover bar is the same with the plugin on and off; see reactions-on.bmp and reactions-off.bmp".into());
     }
     Ok(())
 }

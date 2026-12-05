@@ -618,6 +618,10 @@ In a server's member list, each row gets a symbol after the name for each kind o
 
 A message's hover bar shows the buttons it shows while Shift is held, without Shift: Copy Message ID (with developer mode), Copy Link, Mark Unread, Bookmark, Pin, Reply and the others the message allows, next to React, Edit, Forward and Delete. The quick reactions are left out, as with Shift. Turned off, the bar is Phoenix's own again from the next message you hover.
 
+## MoreQuickReactions
+
+A message's hover bar offers more quick reactions than Phoenix's three: up to **Quick reactions** of them (5 unless you change it, at most 20), from your frequently used reactions. With fewer than three of those, Discord's defaults fill in as before. The bar grows to the left. Holding Shift, or ShowAllMessageButtons, still hides them.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
