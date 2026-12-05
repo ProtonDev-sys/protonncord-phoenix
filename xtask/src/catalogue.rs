@@ -159,6 +159,18 @@ const CHECKS: &[Check] = &[Check {
 }, Check {
     // The test account has unread mentions, so Phoenix badges its taskbar
     // button once it has logged in.
+    folder: "no-rpc",
+    lines: &[
+        "[protonncord.no-rpc] active",
+        "no-rpc is on, as a plugin asked",
+        "kept a client out of the local RPC port",
+        "kept the local RPC pipe from new clients",
+        "no-rpc is off",
+    ],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(talk_to_the_rpc),
+}, Check {
     folder: "no-system-badge",
     lines: &[
         "[protonncord.no-system-badge] active",
@@ -470,6 +482,65 @@ fn installed_plugin(captures: &Path, id: &str) -> Result<std::path::PathBuf> {
 
 /// Switches the plugin off and waits until the host has turned its tweak
 /// off.
+/// The text after `prefix` on the log's first line that has it.
+fn logged_after(phoenix: &Phoenix, prefix: &str) -> Result<String> {
+    phoenix.wait_for_log(prefix, 1, STARTUP)?;
+    phoenix
+        .log()
+        .lines()
+        .find_map(|line| line.split_once(prefix).map(|(_, rest)| rest.trim().to_owned()))
+        .ok_or_else(|| format!("no line says \"{prefix}\""))
+}
+
+/// Whether the test Phoenix's RPC port answers a WebSocket handshake. Only
+/// the port its own log names is tried, never another Discord's.
+fn rpc_port_answers(port: u16) -> Result<bool> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|error| format!("port {port}: {error}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|error| error.to_string())?;
+    let request = format!(
+        "GET /?v=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return Ok(false);
+    }
+    let mut answer = [0u8; 64];
+    Ok(matches!(stream.read(&mut answer), Ok(read) if read > 0))
+}
+
+/// Whether the test Phoenix's RPC pipe, named in its own log, can be opened.
+fn rpc_pipe_opens(name: &str) -> bool {
+    std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\{name}")).is_ok()
+}
+
+/// Talks to the test Phoenix's local RPC with NoRPC on, which must keep the
+/// port and pipe from answering, then switches it off, after which both
+/// must answer again.
+fn talk_to_the_rpc(phoenix: &Phoenix, captures: &Path) -> Result {
+    let port: u16 = logged_after(phoenix, "Phoenix's local RPC listens on port ")?.parse().map_err(|_| "the RPC port is not a number")?;
+    let pipe = logged_after(phoenix, "Phoenix's local RPC pipe is ")?;
+    println!("local RPC: port {port}, pipe {pipe}");
+    phoenix.wait_for_log("no-rpc is on, as a plugin asked", 1, STARTUP)?;
+    if rpc_port_answers(port)? {
+        return Err("the RPC port answered with NoRPC on".into());
+    }
+    phoenix.wait_for_log("kept the local RPC pipe from new clients", 1, Duration::from_secs(30))?;
+    thread::sleep(Duration::from_secs(1));
+    if rpc_pipe_opens(&pipe) {
+        return Err("the RPC pipe opened with NoRPC on".into());
+    }
+    switch_off(phoenix, captures, "protonncord.no-rpc", "no-rpc is off")?;
+    thread::sleep(Duration::from_secs(3));
+    if !rpc_port_answers(port)? {
+        return Err("the RPC port did not answer once NoRPC was off, so the check proves nothing".into());
+    }
+    if !rpc_pipe_opens(&pipe) {
+        return Err("the RPC pipe did not open once NoRPC was off".into());
+    }
+    Ok(())
+}
+
 fn switch_off(phoenix: &Phoenix, captures: &Path, id: &str, off: &str) -> Result {
     set_enabled(&installed_plugin(captures, id)?, false)?;
     phoenix.wait_for_log(off, 1, Duration::from_secs(30))

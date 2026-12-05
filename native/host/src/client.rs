@@ -11,6 +11,7 @@ mod always_trust;
 mod custom_idle;
 mod disable_call_idle;
 mod no_f1;
+mod no_rpc;
 mod no_system_badge;
 mod title;
 
@@ -24,6 +25,7 @@ pub(crate) use always_trust::TWEAK as ALWAYS_TRUST_TWEAK;
 pub(crate) use custom_idle::TWEAK as CUSTOM_IDLE_TWEAK;
 pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
 pub(crate) use no_f1::TWEAK as NO_F1_TWEAK;
+pub(crate) use no_rpc::TWEAK as NO_RPC_TWEAK;
 pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
 pub(crate) use title::TWEAK as TITLE_TWEAK;
 
@@ -50,6 +52,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &no_system_badge::CLIENT,
     &custom_idle::CLIENT,
     &disable_call_idle::CLIENT,
+    &no_rpc::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.
