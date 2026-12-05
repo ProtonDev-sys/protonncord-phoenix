@@ -928,6 +928,22 @@ const CHECKS: &[Check] = &[Check {
     environment: &[("PROTONCORD_PROBE_PROFILE", PROBE_GITHUB)],
     within: Duration::from_secs(60),
     action: Some(show_github_repositories),
+}, Check {
+    // A kept file for New Message is played by the preview in Discord's
+    // settings; the files are silent, so nothing is heard.
+    folder: "custom-sounds",
+    lines: &[
+        "[protonncord.custom-sounds] active",
+        "[tweaks] Sound files: installed",
+        "a plugin replaced the sound message1 with a wav file",
+        "Phoenix plays a plugin's file",
+        "a plugin replaced the sound mute with a wav file",
+        "Mute plays a file of the user's now",
+        "the sound message1 is Phoenix's again",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(choose_sounds),
 }];
 
 /// A game the probe gives Phoenix's presence, as if it were playing one.
@@ -2466,7 +2482,34 @@ const PREPARE: &[(&str, fn(&Path) -> Result)] = &[
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
         std::fs::write(folder.join("theme.json"), CHECK_GREEN).map_err(|error| error.to_string())
     }),
+    ("custom-sounds", |home| {
+        let folder = home.join("data").join("protonncord.custom-sounds");
+        std::fs::create_dir_all(folder.join("sounds")).map_err(|error| error.to_string())?;
+        std::fs::write(folder.join("sounds").join("message1.wav"), silent_wav(300)).map_err(|error| error.to_string())?;
+        std::fs::write(folder.join("sounds.json"), r#"{"message1":"check-tone.wav"}"#).map_err(|error| error.to_string())
+    }),
 ];
+
+/// A WAV file of `millis` of silence: 16-bit mono at 22050 Hz.
+fn silent_wav(millis: u32) -> Vec<u8> {
+    const RATE: u32 = 22050;
+    let data = RATE * millis / 1000 * 2;
+    let mut bytes = Vec::with_capacity(44 + data as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&RATE.to_le_bytes());
+    bytes.extend_from_slice(&(RATE * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data.to_le_bytes());
+    bytes.resize(44 + data as usize, 0);
+    bytes
+}
 
 /// A theme whose surfaces are green.
 const CHECK_GREEN: &str = r##"{ "name": "Check Green", "colors": {
@@ -2824,6 +2867,12 @@ fn answer_a_dm(phoenix: &Phoenix, captures: &Path) -> Result {
 /// Opens Discord's Notifications settings and clicks Preview Sound, which
 /// plays at NotificationVolume's volume.
 fn preview_a_notification_sound(phoenix: &Phoenix, captures: &Path) -> Result {
+    preview_sound(phoenix, captures, "the notification sound preview plays at 0%")
+}
+
+/// Clicks Preview Sound on Discord's Notifications settings, waits for
+/// `logged`, and closes the settings.
+fn preview_sound(phoenix: &Phoenix, captures: &Path, logged: &str) -> Result {
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     let is_preview = |text: &str| text.to_ascii_lowercase().contains("preview sound");
     crate::e2e::phoenix_settings_page(phoenix, window, captures, "Notifications", |text| text == "Notifications", "volume-page")?;
@@ -2847,9 +2896,90 @@ fn preview_a_notification_sound(phoenix: &Phoenix, captures: &Path) -> Result {
     let (x, y, name) = preview.ok_or("the Notifications page has no Preview Sound; see volume-page-*.bmp")?;
     println!("Preview Sound in {name}.bmp at {x},{y}");
     screen::click(window, x, y);
-    phoenix.wait_for_log("the notification sound preview plays at 0%", 1, Duration::from_secs(15))?;
+    phoenix.wait_for_log(logged, 1, Duration::from_secs(15))?;
     screen::press_escape(window);
     Ok(())
+}
+
+/// CustomSounds with a silent file kept for New Message: the preview plays
+/// it; the page names it; Choose on Mute takes another silent file from the
+/// Open dialog; Reset gives New Message back to Phoenix.
+fn choose_sounds(phoenix: &Phoenix, captures: &Path) -> Result {
+    preview_sound(phoenix, captures, "Phoenix plays a plugin's file")?;
+    thread::sleep(Duration::from_secs(2));
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, "CustomSounds", |text| text == "New Message", "sounds-page")?;
+    if !lines.iter().any(|line| line.text.contains("check-tone")) {
+        let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        return Err(format!("the page does not name the kept file under New Message; it reads {read:?}"));
+    }
+    let file = captures.join("mute-check.wav");
+    std::fs::write(&file, silent_wav(200)).map_err(|error| error.to_string())?;
+    press_in_row(window, captures, "Mute", "Choose", "sounds-mute")?;
+    let (dialog, _) = plugin_window(phoenix, captures, "Open", "sounds-open")?;
+    let Some(name_box) = screen::file_name_box(dialog) else {
+        screen::press_button(dialog, "Cancel");
+        return Err("the Open dialog has no file name box; see sounds-open.bmp".into());
+    };
+    let typed = file.display().to_string();
+    screen::clear_text(name_box);
+    screen::type_text(name_box, &typed);
+    thread::sleep(Duration::from_secs(1));
+    if screen::text_of(name_box) != typed {
+        screen::press_button(dialog, "Cancel");
+        return Err("the file name did not take; cancelled".into());
+    }
+    screen::press_enter(name_box);
+    phoenix.wait_for_log("Mute plays a file of the user's now", 1, Duration::from_secs(15))?;
+    wait_for_page(window, captures, "sounds-chosen", |lines| lines.iter().any(|line| line.text.contains("mute-check")))?;
+    press_in_row(window, captures, "New Message", "Reset", "sounds-reset")?;
+    phoenix.wait_for_log("the sound message1 is Phoenix's again", 1, Duration::from_secs(15))?;
+    wait_for_page(window, captures, "sounds-back", |lines| !lines.iter().any(|line| line.text.contains("check-tone")))?;
+    screen::press_escape(window);
+    Ok(())
+}
+
+/// Clicks the button labelled `label` beside the row titled `row` on the
+/// open page, scrolling down to it if need be.
+fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str, name: &str) -> Result {
+    for attempt in 0..8 {
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("{name}.bmp")));
+        let lines = screen::read_text(&capture)?;
+        if let Some(title) = lines.iter().find(|line| line.text == row) {
+            let button = lines
+                .iter()
+                .filter(|line| line.text == label && (line.center().1 - title.center().1).abs() < 30)
+                .max_by_key(|line| line.x)
+                .ok_or_else(|| format!("the \"{row}\" row has no {label} button; see {name}.bmp"))?;
+            let (x, y) = button.center();
+            screen::click(window, x, y);
+            return Ok(());
+        }
+        // Down first, then back up past where it started.
+        if attempt < 7 {
+            let notches = if attempt < 3 { -3 } else { 3 };
+            screen::scroll(window, capture.width * 2 / 3, capture.height / 2, notches);
+            thread::sleep(Duration::from_millis(700));
+        }
+    }
+    Err(format!("the page has no \"{row}\" row; see {name}.bmp"))
+}
+
+/// Waits up to 15 seconds for the open page to read as `test` accepts.
+fn wait_for_page(window: HWND, captures: &Path, name: &str, test: impl Fn(&[screen::Line]) -> bool) -> Result {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("{name}.bmp")));
+        if test(&screen::read_text(&capture)?) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the page did not change as expected; see {name}.bmp"));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Lists the account itself in SilenceUsers, whose own messages never ping

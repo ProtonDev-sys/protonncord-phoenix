@@ -352,7 +352,7 @@ unsafe extern "C" fn gather_text(context: *mut c_void, value: PcStr) {
     }
 }
 
-fn bytes_sink(output: &mut Vec<u8>) -> BytesSinkV1 {
+pub(crate) fn bytes_sink(output: &mut Vec<u8>) -> BytesSinkV1 {
     BytesSinkV1 { context: (&raw mut *output).cast(), write: gather_bytes }
 }
 

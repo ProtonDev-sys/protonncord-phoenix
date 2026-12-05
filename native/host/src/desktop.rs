@@ -33,8 +33,8 @@ use windows_sys::{
             Controls::{
                 DRAWITEMSTRUCT,
                 Dialogs::{
-                    GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
-                    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+                    GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+                    OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
                 },
             },
             Shell::{IUnknown_AtomicRelease, SHCreateMemStream},
@@ -963,6 +963,78 @@ pub(crate) fn save(
         return Err("the file could not be saved there");
     }
     Ok(true)
+}
+
+/// A sound file the user chose with Windows' Open dialog.
+pub(crate) struct Chosen {
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Why a chosen sound file was not taken.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotChosen {
+    /// The user closed the dialog, or the plugin no longer wants it.
+    Cancelled,
+    /// Larger than the limit, or not a sound file.
+    Invalid,
+    Failed(&'static str),
+}
+
+/// Lets the user choose a sound file (MP3, WAV, Ogg, FLAC or M4A) of at
+/// most `max` bytes, and reads it. What it holds must be a sound file
+/// (`protoncord_phoenix_api::sound_kind`), whatever its name says.
+pub(crate) fn open_sound(max: u64, active: &(dyn Fn() -> bool + Sync)) -> Result<Chosen, NotChosen> {
+    let mut chosen = vec![0u16; 2048];
+    let filter: Vec<u16> = "Sound files (*.mp3, *.wav, *.ogg, *.flac, *.m4a)\0*.mp3;*.wav;*.ogg;*.flac;*.m4a\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: chosen.as_mut_ptr(),
+        nMaxFile: chosen.len() as u32,
+        Flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT
+            | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if !active() {
+        return Err(NotChosen::Cancelled);
+    }
+    let done = AtomicBool::new(false);
+    // SAFETY: plain call.
+    let thread = unsafe { GetCurrentThreadId() };
+    let picked = std::thread::scope(|scope| {
+        scope.spawn(|| close_when_unwanted(thread, active, &done));
+        // SAFETY: every pointer in `dialog` outlives the call.
+        let picked = unsafe { GetOpenFileNameW(&mut dialog) } != 0;
+        done.store(true, Ordering::Release);
+        picked
+    });
+    if !picked || !active() {
+        return Err(NotChosen::Cancelled);
+    }
+    let end = chosen.iter().position(|&unit| unit == 0).unwrap_or(0);
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&chosen[..end]));
+    let name =
+        path.file_name().and_then(|name| name.to_str()).ok_or(NotChosen::Failed("the file has no name"))?.to_owned();
+    let bytes = read_sound(&path, max)?;
+    Ok(Chosen { name, bytes })
+}
+
+/// The sound file at `path`, if it is one and no larger than `max`.
+fn read_sound(path: &Path, max: u64) -> Result<Vec<u8>, NotChosen> {
+    let file = fs::File::open(path).map_err(|_| NotChosen::Failed("the file cannot be opened"))?;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|_| NotChosen::Failed("the file cannot be read"))?;
+    if bytes.len() as u64 > max || protoncord_phoenix_api::sound_kind(&bytes).is_none() {
+        return Err(NotChosen::Invalid);
+    }
+    Ok(bytes)
 }
 
 /// Runs `run` on a thread of a desktop nobody sees: dialogs opened there

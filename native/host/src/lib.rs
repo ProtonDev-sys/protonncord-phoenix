@@ -44,6 +44,7 @@ mod send;
 mod session;
 mod settings;
 mod shapes;
+mod sounds;
 mod sites;
 mod spotify;
 mod spotify_sync;

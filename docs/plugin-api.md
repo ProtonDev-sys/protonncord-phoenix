@@ -140,7 +140,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence` and `chat`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat` and `audio`.
 
 ## Host APIs
 
@@ -647,6 +647,17 @@ Both read as the signed-in account, need `messages: read` and block until Discor
 `jump`, `history` and `search` were appended to the table in 1.9: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on an older host).
 
 In Rust: `host.chat()?.set_flags(channel, message, flags)?`, `.edit_content(channel, message, "text")?`, `.edit_message(channel, message, json)?`, `.jump(channel, message)?`, `.history(channel, r#"{"limit":1}"#)?` and `.search(channel, r#"{"author_id":"..."}"#)?`.
+
+### `protoncord.audio` v1 (`audio`, since 1.9)
+
+Phoenix's sounds: notifications, ringing, voice and the rest.
+
+- `set_sound(name, bytes)` makes Phoenix play `bytes` wherever it plays the sound `name`, until the plugin gives it empty bytes or unloads. `name` is Phoenix's file name without `.mp3`, at most `PC_MAX_SOUND_NAME` (64) characters of `a-z`, `0-9` and `_`: `message1`, `mute`, `call_ringing`, `user_join` and so on. The file is MP3, WAV, Ogg Vorbis, FLAC or M4A, at most `PC_MAX_SOUND_BYTES` (8 MiB). When two plugins set one sound, the later one plays. `PC_INVALID_ARGUMENT` for a name or file outside these; `PC_CONFLICT` once this run has taken 64 MiB of files. Needs `discord: notifications`.
+- `choose_file(name, bytes)` shows the Windows Open dialog for a sound file and writes its name and contents to the two sinks. The user picks the file; the plugin sees only that one. `PC_CANCELLED` when the user closes it, `PC_INVALID_ARGUMENT` for a file that is not a sound or is too large, `PC_CONFLICT` with two of the plugin's dialogs open. It waits for the user, so call it from a button, not while Phoenix waits. Needs `discord: notifications`.
+
+The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). `PC_UNSUPPORTED` when this Phoenix build's sound loader was not found (**ProtonnCord → Developer** says why).
+
+In Rust: `host.audio()?` with `set_sound(name, bytes)` and `choose_file()` (`Option<ChosenFile>`); `sound_kind(bytes)` names a file's kind.
 
 ## Options in Rust
 

@@ -348,7 +348,7 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 | StatusWhileActive | Change your status while you are in voice | planned |
 | CustomIdle | Choose when Discord marks you idle (10 minutes or more), or never | done |
 | ExitSounds | Play a soundboard sound when you leave voice | planned |
-| CustomSounds | Replace Discord's sounds with your own | planned |
+| CustomSounds | Replace Discord's sounds with your own | done |
 | ScreenRecorder | Adds an option to record your screen and upload the recording to the channel | planned |
 
 ## Media

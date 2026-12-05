@@ -34,6 +34,7 @@ pub(super) fn revoke(owner: u64) {
     crate::profiles::revoke(owner);
     crate::navigation::revoke(owner);
     crate::presence::revoke(owner);
+    crate::sounds::revoke(owner);
 }
 
 pub(super) unsafe extern "C" fn configure_blocked_messages(

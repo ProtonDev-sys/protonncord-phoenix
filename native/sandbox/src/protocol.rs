@@ -176,10 +176,13 @@ pub mod host {
     pub const PRESENCE_SET_HOOK: u16 = 620;
     pub const PRESENCE_REFRESH: u16 = 621;
     pub const PRESENCE_GET: u16 = 622;
+
+    pub const AUDIO_SET_SOUND: u16 = 710;
+    pub const AUDIO_CHOOSE_FILE: u16 = 711;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 31] = [
+pub const INTERFACES: [&str; 34] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -213,6 +216,10 @@ pub const INTERFACES: [&str; 31] = [
     // 29 is another interface's place in ABI 1.9.
     "protoncord.reserved-29",
     protoncord_phoenix_api::PRESENCE_INTERFACE_NAME,
+    // 31 and 32 are other interfaces' places in ABI 1.9.
+    "protoncord.reserved-31",
+    "protoncord.reserved-32",
+    protoncord_phoenix_api::AUDIO_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -244,3 +251,4 @@ pub const ACTIONS: usize = 25;
 pub const PROFILES: usize = 27;
 pub const NAVIGATION: usize = 28;
 pub const PRESENCE: usize = 30;
+pub const AUDIO: usize = 33;

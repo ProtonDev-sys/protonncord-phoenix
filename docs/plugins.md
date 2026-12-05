@@ -476,6 +476,12 @@ The plugin's page lists your friend codes, Discord's friend invites, with when e
 
 A profile with a GitHub account connected shows the account's most starred repositories under its bio, up to five, with their stars and descriptions, and how many public repositories it has. They are asked for from GitHub's API by the GitHub account's ID; nothing of your account is sent. Phoenix waits for the profile while plugins look at it, so the plugin waits for GitHub at most a second and a half: when GitHub is slower, the list shows the next time the profile is opened. Answers are kept for an hour.
 
+## CustomSounds
+
+Plays sound files of your own in place of Phoenix's sounds. Each sound on the page has **Choose**, which opens a sound file (MP3, WAV, Ogg, FLAC or M4A, up to 8 MB), and once one is chosen, the file's name and **Reset**. A copy of each file is kept in the plugin's data folder, so it still plays after a restart or after the original is moved. A chosen sound also replaces Phoenix's holiday and pack versions of it, such as `halloween_mute` or `asmr_message1`. Turned off, Phoenix's own sounds play again.
+
+The sounds: New Message (`message1`), New Message in the channel you are reading (`message3`), Incoming Ring (`call_ringing`), and for voice and video Deafen, Undeafen, Mute, Unmute, Camera On, Camera Off, Voice Disconnected, PTT Activate, PTT Deactivate, User Join, User Leave, User Moved, Outgoing Ring, Stream Started, Stream Stopped, Viewer Join, Viewer Leave, Activity Start, Activity End, Activity User Join, Activity User Leave and Invited to Speak.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
