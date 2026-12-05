@@ -244,6 +244,29 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_a_search),
 }, Check {
+    // Phoenix asks every ten seconds whether there was input.
+    folder: "custom-idle",
+    lines: &[
+        "[protonncord.custom-idle] active",
+        "custom-idle is on, as a plugin asked",
+        "Phoenix asked for input in the last 10 s; idle after 10 minutes",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: None,
+}, Check {
+    // No call is made: the check reads that the idle call end was changed
+    // and changed back.
+    folder: "disable-call-idle",
+    lines: &[
+        "[protonncord.disable-call-idle] active",
+        "an idle DM call now stays, as in the camp-in-DM experiment",
+        "an idle DM call ends again",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(switch_off_disable_call_idle),
+}, Check {
     // A test fixture: a stopped request never reaches Discord.
     folder: "requests-check",
     lines: &["[protoncord.requests-check] active", "stopped a request to /channels/"],
@@ -600,6 +623,12 @@ fn send_a_search(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err(format!("\"{search}\" is not shown as sent"));
     }
     Ok(())
+}
+
+/// Switches DisableCallIdle off once it has changed the idle call end.
+fn switch_off_disable_call_idle(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("an idle DM call now stays", 1, STARTUP)?;
+    switch_off(phoenix, captures, "protonncord.disable-call-idle", "an idle DM call ends again")
 }
 
 /// The shell opens of the trust check's link the probe refused so far. The

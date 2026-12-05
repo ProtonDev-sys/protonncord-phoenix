@@ -894,6 +894,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-custom-idle-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-disable-call-idle-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-font-loader-plugin"
 version = "0.3.0"
 dependencies = [

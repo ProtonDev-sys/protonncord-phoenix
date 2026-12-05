@@ -32,6 +32,8 @@ const TWEAKS: &[&Tweak] = &[
     &crate::client::NO_SYSTEM_BADGE_TWEAK,
     &crate::events::TWEAK,
     &crate::commands::TWEAK,
+    &crate::client::CUSTOM_IDLE_TWEAK,
+    &crate::client::DISABLE_CALL_IDLE_TWEAK,
 ];
 
 /// What became of each tweak at startup.

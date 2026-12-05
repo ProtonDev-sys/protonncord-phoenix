@@ -327,7 +327,7 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 | VoiceRejoin | Rejoin voice after a disconnect | planned |
 | WaitForSlot | Join the channel immediately instead of showing a notice | planned |
 | VcDoubleClick | Join voice channels with a double click | planned |
-| DisableCallIdle | Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel | planned: Phoenix has the DM call idle timer, but the plugin cannot be checked, because tests may not call anyone |
+| DisableCallIdle | Disables automatically getting kicked from a DM voice call after 3 minutes and being moved to an AFK voice channel | done |
 | DisableCameras | Disables cameras in a call by default | planned |
 | ToggleVideoBind | A keybind that turns your camera on and off | planned |
 | InstantScreenshare | Instantly screenshare when joining a voice channel with support for desktop sources, windows, and video input devices (cameras, capture cards) | planned |
@@ -346,7 +346,7 @@ Needs: voice and screenshare controls from `protoncord.media`, plus voice events
 | StreamerModeOnStream | Streamer mode while you stream | planned |
 | AutoDndWhilePlaying | Do Not Disturb while you play a game | planned |
 | StatusWhileActive | Change your status while you are in voice | planned |
-| CustomIdle | Choose when Discord marks you idle, or never | planned: a check would change the test account's status |
+| CustomIdle | Choose when Discord marks you idle (10 minutes or more), or never | done |
 | ExitSounds | Play a soundboard sound when you leave voice | planned |
 | CustomSounds | Replace Discord's sounds with your own | planned |
 | ScreenRecorder | Adds an option to record your screen and upload the recording to the channel | planned |

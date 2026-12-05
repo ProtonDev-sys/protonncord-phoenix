@@ -8,6 +8,8 @@
 //! with the value the latest asked for.
 
 mod always_trust;
+mod custom_idle;
+mod disable_call_idle;
 mod no_f1;
 mod no_system_badge;
 mod title;
@@ -19,6 +21,8 @@ use std::{
 };
 
 pub(crate) use always_trust::TWEAK as ALWAYS_TRUST_TWEAK;
+pub(crate) use custom_idle::TWEAK as CUSTOM_IDLE_TWEAK;
+pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
 pub(crate) use no_f1::TWEAK as NO_F1_TWEAK;
 pub(crate) use no_system_badge::TWEAK as NO_SYSTEM_BADGE_TWEAK;
 pub(crate) use title::TWEAK as TITLE_TWEAK;
@@ -39,7 +43,14 @@ pub(crate) struct ClientTweak {
     pub(crate) apply: fn(Option<&str>),
 }
 
-const CLIENT_TWEAKS: &[&ClientTweak] = &[&no_f1::CLIENT, &title::CLIENT, &always_trust::CLIENT, &no_system_badge::CLIENT];
+const CLIENT_TWEAKS: &[&ClientTweak] = &[
+    &no_f1::CLIENT,
+    &title::CLIENT,
+    &always_trust::CLIENT,
+    &no_system_badge::CLIENT,
+    &custom_idle::CLIENT,
+    &disable_call_idle::CLIENT,
+];
 
 /// Who asked for each tweak and with what value, oldest first.
 static ASKED: Mutex<BTreeMap<&'static str, Vec<(u64, String)>>> = Mutex::new(BTreeMap::new());

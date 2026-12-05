@@ -1,0 +1,20 @@
+{
+  "id": "protonncord.disable-call-idle",
+  "name": "DisableCallIdle",
+  "version": "0.1.0",
+  "library": "protonncord_disable_call_idle_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Discord no longer ends a DM call after you have been alone in it for a few minutes.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "DisableCallIdle",
+    "description": "Discord no longer ends a DM call after you have been alone in it for a few minutes.",
+    "items": [
+      {"kind": "text", "title": "Calls", "subtitle": "Leave a call yourself when you are done"}
+    ]
+  }
+}
