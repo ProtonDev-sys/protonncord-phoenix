@@ -10,6 +10,7 @@
   "permissions": { "discord": ["interface"], "desktop": ["clipboard"] },
   "description": "Adds Copy User Mention to a user's menu.",
   "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
   "settings": {
     "title": "CopyUserMention",
     "description": "Adds Copy User Mention to a user's menu.",
