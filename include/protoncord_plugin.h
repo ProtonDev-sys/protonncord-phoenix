@@ -607,6 +607,7 @@ typedef struct pc_send_api_v1 {
 #define PC_TWEAK_YOUTUBE_ADBLOCK "youtube-adblock" /* YouTube embeds play without ads; discord: interface. */
 #define PC_TWEAK_NO_MASKED_PASTE "no-masked-paste" /* A link pasted over a selection is not made a masked link; discord: interface. */
 #define PC_TWEAK_LONG_MESSAGES "long-messages" /* Messages over the length limit go on to send hooks; messages: rewrite. */
+#define PC_TWEAK_EXPERIMENTS "experiments" /* Settings lists Experiments, Build Overrides and Developer Options; discord: interface. */
 typedef struct pc_client_api_v1 {
     uint32_t struct_size;
     uint32_t version;

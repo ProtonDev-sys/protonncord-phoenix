@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.show-badges-in-chat",
+  "name": "ShowBadgesInChat",
+  "version": "0.1.0",
+  "library": "protonncord_show_badges_in_chat_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["header", "profiles", "settings", "storage", "tasks"],
+  "permissions": { "messages": ["read", "display"], "account": ["profiles"] },
+  "description": "Shows people's profile badges on their messages.",
+  "tags": ["Appearance", "Chat"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "ShowBadgesInChat",
+    "description": "Shows people's profile badges on their messages.",
+    "items": [
+      {"kind": "section", "title": "Badges", "subtitle": "From the person's profile, once Phoenix has loaded it: it does when you open the profile"},
+      {"kind": "switch", "id": "nitro", "title": "Nitro", "subtitle": "Nitro subscriptions", "checked": true},
+      {"kind": "switch", "id": "boosting", "title": "Server boosting", "subtitle": "Boosting a server", "checked": true},
+      {"kind": "switch", "id": "other", "title": "Other badges", "subtitle": "HypeSquad, Active Developer, Early Supporter and the rest", "checked": true}
+    ]
+  }
+}

@@ -550,6 +550,22 @@ Its page lists the people you have a DM with who are not your friends, by name a
 
 A profile you open shows, under the bio, the group DMs you share with that person, up to five by name and how many more.
 
+## UserMessagesPronouns
+
+An author's pronouns go after their name on the author line, as their profile gives them, a server profile's own first. They come from the profile once Phoenix has loaded it, which it does when you open the profile, so an author whose profile you have not opened this session shows none.
+
+## ShowBadgesInChat
+
+An author's profile badges go after their name on the author line as short names, at most three: Staff, Partner, HypeSquad Events, Bravery, Brilliance, Balance, Bug Hunter, Early Supporter, Active Developer, Nitro, Booster and the rest. **Nitro**, **Server boosting** and **Other badges** pick which are shown. As with UserMessagesPronouns, they come from the profile once Phoenix has loaded it. Equicord draws the badges' icons; here they are text.
+
+## FriendshipRanks
+
+A friend's profile shows the rank of the friendship under the bio, by how long you have been friends: Sprout, Blooming after a month, Burning after three, Fighter after six, Star after a year, Royal after two and Besties after five, each with Equicord's line about it. Equicord shows the rank as a badge..
+
+## Experiments
+
+User Settings lists Discord's staff-only pages under **Staff Only**: **Experiments**, which lists the client's experiments and lets you override them on this client, **Build Overrides** and **Developer Options**. The account is not made staff: Discord sees nothing different, and the pages show what they hold for anyone. Turning the plugin off hides them again.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

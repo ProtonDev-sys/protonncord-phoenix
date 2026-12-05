@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.experiments",
+  "name": "Experiments",
+  "version": "0.1.0",
+  "library": "protonncord_experiments_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["client", "settings"],
+  "permissions": { "discord": ["interface"] },
+  "description": "Shows Discord's Experiments, Build Overrides and Developer Options pages in User Settings.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Developers"],
+  "settings": {
+    "title": "Experiments",
+    "description": "Shows Discord's Experiments, Build Overrides and Developer Options pages in User Settings.",
+    "items": [
+      {"kind": "text", "title": "Where", "subtitle": "User Settings, under Staff Only. Experiment overrides you set there change this client only"}
+    ]
+  }
+}

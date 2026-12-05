@@ -1,0 +1,24 @@
+{
+  "id": "protonncord.friendship-ranks",
+  "name": "FriendshipRanks",
+  "version": "0.1.0",
+  "library": "protonncord_friendship_ranks_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "profiles", "settings"],
+  "permissions": {
+    "account": ["conversations", "profiles"],
+    "discord": ["interface"]
+  },
+  "description": "Shows how long you have been friends on friends' profiles.",
+  "tags": ["Friends", "Appearance"],
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "FriendshipRanks",
+    "description": "Shows how long you have been friends on friends' profiles.",
+    "items": [
+      {"kind": "text", "title": "Where", "subtitle": "Under a friend's bio: Sprout, then Blooming at a month, up to Besties at five years"}
+    ]
+  }
+}

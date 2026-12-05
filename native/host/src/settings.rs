@@ -10,7 +10,7 @@ pub(crate) use gpui::{
     DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel,
 };
 pub(crate) use gpui::{empty_element, quest_home};
-mod locate;
+pub(crate) mod locate;
 mod overlay;
 mod remembered;
 mod sidebar;

@@ -21,7 +21,7 @@ Needs: the request hook Phoenix already has, plus small feature flags
 | NoF1 | F1 no longer opens the help centre | done |
 | NoPendingCount | No count of incoming friend requests or message requests in the DM list; the Home button and the Pending tab still count them | done |
 | NoSystemBadge | No unread badge on the taskbar button | done |
-| UnreadBadgeCount | Unread counts on muted channels | planned |
+| UnreadBadgeCount | Unread counts on muted channels | planned: needs the badges of the server and channel lists, which plugins cannot change |
 | StopAutoUnread | Stops Discord from automatically bumping a channels notification setting to "All Messages" | planned: no counterpart of the web client's `maybeAutoUpgradeChannel` is found in Phoenix, so it is not known that Phoenix does this |
 | ColorSighted | Remove the colorblind status icons | planned: Phoenix picks the status masks (`mana/status-*.svg`) in more than one place, and builds 2208 and 2498 do it differently; all of them must be mapped first |
 | Title | A name of your own in the window title for Discord | done |
@@ -178,20 +178,20 @@ Needs: author-line decorations from `header` (live), and `profiles`
 |---|---|---|
 | RoleColorEverywhere | Show role colors in chat mentions (including in the message box) | done for author lines: names Phoenix draws plain get their top role's colour. Mentions, member list headers, voice users, reactors, polls and message text are not coloured: none of them can be changed by a plugin yet |
 | IrcColors | Gives every user's name a colour of its own, from their user ID | done |
-| BetterRoleDot | Show both role dot and coloured names | planned |
+| BetterRoleDot | Show both role dot and coloured names | planned: Phoenix builds the role dot with the name on author lines, but where it picks the dot or the coloured name is not found |
 | CustomUserColors | Draws the names of users you list in colours you pick | done |
-| MentionAvatars | Avatars beside user mentions | planned |
+| MentionAvatars | Avatars beside user mentions | planned: mentions are drawn in the message text, where plugins can change the text but not put images |
 | ShowMeYourName | Shows the username beside the display name or nickname on author lines | done |
-| UserMessagesPronouns | Adds pronouns to chat user messages | planned |
-| ShowBadgesInChat | Shows the message author's badges beside their name in chat | planned |
+| UserMessagesPronouns | Shows the author's pronouns after their name on the author line | done: from the profile once Phoenix has loaded it, which it does when the profile is opened |
+| ShowBadgesInChat | Shows the message author's badges beside their name in chat | done: as short text names, at most three, not icons; from the profile once Phoenix has loaded it |
 | ShowRolesInChat | Show people's highest role in chat | done: the role is a plain text tag, without Equicord's icon or colour, and roles are hidden from a setting rather than a role's menu |
 | MoreUserTags | Adds tags for webhooks and moderative roles (owner, admin, etc.) | done for author lines: server-wide permissions, without channel overwrites; the member list and profiles are not tagged |
-| FriendshipRanks | Show a friend icon on messages from friends | planned |
-| FriendTags | Tag friends and filter the friends list by tag | planned |
+| FriendshipRanks | Shows the rank of a friendship, by how long it has lasted, on a friend's profile | done: a line under the bio rather than a badge |
+| FriendTags | Tag friends and filter the friends list by tag | planned: needs the friends list's rows and search, which plugins cannot change |
 | Timezones | Shows what time it was for a message's author on its author line | done |
 | CustomTimestamps | Writes the time on author lines in a format you choose | done |
 | DontRoundMyTimestamps | Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y | planned: relative timestamps are drawn in the message text, not the author line |
-| ForceOwnerCrown | Force the owner crown next to usernames even if the server is large | planned |
+| ForceOwnerCrown | Force the owner crown next to usernames even if the server is large | planned: the member list decides the crown deep in its row builder, and whether Phoenix leaves it out in large servers is not found; MoreUserTags already tags the owner on author lines |
 
 ## Notifications
 
@@ -416,7 +416,7 @@ Needs: `protoncord.theme`
 
 | Plugin | What it does | Status |
 |---|---|---|
-| Experiments | Discord's experiments and developer settings | planned: Phoenix has them in a staff-only settings section (Experiments, Developer Options, Build Overrides); what keeps it to staff is not found yet |
+| Experiments | Discord's experiments and developer settings | done: User Settings lists Experiments, Build Overrides and Developer Options; the account is not made staff |
 | DiscordDevBanner | Discord's developer banner with the build number | planned: Phoenix already shows its release channel, build and version at the foot of the settings sidebar; its staff banner is not found yet |
 | IconViewer | Browse Phoenix's icons | planned: needs a plugin page that draws images; pages show text rows only |
 | StartupTimings | How long each part of startup took | planned: Phoenix keeps its startup timeline for its staff DevTools; the host's own startup marks are not given to plugins yet |

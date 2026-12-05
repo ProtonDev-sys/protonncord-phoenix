@@ -3,6 +3,7 @@
 
 pub use serde_json;
 pub mod cdn;
+pub mod authors;
 pub mod commands;
 pub mod render;
 pub mod header;

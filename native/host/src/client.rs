@@ -12,6 +12,7 @@ mod custom_idle;
 mod disable_call_idle;
 mod image_quality;
 mod long_messages;
+mod experiments;
 mod no_f1;
 mod no_rpc;
 mod platform_spoofer;
@@ -35,6 +36,7 @@ pub(crate) use custom_idle::TWEAK as CUSTOM_IDLE_TWEAK;
 pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
 pub(crate) use image_quality::TWEAK as IMAGE_QUALITY_TWEAK;
 pub(crate) use long_messages::TWEAK as LONG_MESSAGES_TWEAK;
+pub(crate) use experiments::TWEAK as EXPERIMENTS_TWEAK;
 pub(crate) use no_f1::{
     FOCUS_KEY, FOCUS_PRESS, TWEAK as NO_F1_TWEAK, focus_answer, forget_focus_answer, installed as focus_press_installed,
 };
@@ -82,6 +84,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &youtube_adblock::CLIENT,
     &no_masked_paste::CLIENT,
     &long_messages::CLIENT,
+    &experiments::CLIENT,
 ];
 
 /// Who asked for each tweak and with what value, oldest first.
