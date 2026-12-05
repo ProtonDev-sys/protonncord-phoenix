@@ -194,6 +194,24 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(30),
     action: None,
+}, Check {
+    folder: "tone-indicators",
+    lines: &["[protonncord.tone-indicators] active", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_tone_indicator),
+}, Check {
+    folder: "unit-converter",
+    lines: &["[protonncord.unit-converter] active", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_an_amount),
+}, Check {
+    folder: "content-warning",
+    lines: &["[protonncord.content-warning] active", "a plugin changed how a message is drawn"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_trigger_word),
 }];
 
 /// A plugin's options as saved: each option's ID and value.
@@ -205,6 +223,7 @@ const SEEDS: &[(&str, &str, Values)] = &[
     // Sent links are left as typed, so the shown one is the renderer's.
     ("normalize-message-links", "protonncord.normalize-message-links", &[("sent", &[0])]),
     ("block-keywords", "protonncord.block-keywords", &[("words", b"blockedcheck")]),
+    ("content-warning", "protonncord.content-warning", &[("words", b"warningcheck")]),
 ];
 
 /// Saves the options `SEEDS` gives for `folder` in the plugin's storage
@@ -286,6 +305,42 @@ fn send_a_canary_link(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err(format!("the sent line reads \"{shown}\", not the plain link"));
     }
     Ok(())
+}
+
+/// Sends `text` and checks the line under it reads `under`.
+fn send_with_a_line_under(phoenix: &Phoenix, captures: &Path, name: &str, text: &str, under: &str) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, name, text)?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    match below(&lines, stamp)?.first() {
+        Some(next) if next.text.contains(under) => Ok(()),
+        next => Err(format!("the line under the sent one reads {:?}, not \"{under}\"", next.map(|line| &line.text))),
+    }
+}
+
+/// Sends a line ending in a tone indicator and checks it is spelled out.
+fn send_a_tone_indicator(phoenix: &Phoenix, captures: &Path) -> Result {
+    // OCR reads the small line's slash as a quote.
+    send_with_a_line_under(phoenix, captures, "tone", "tone check /j", "j: joking")
+}
+
+/// Sends an amount in kilometres and checks it is converted to miles.
+fn send_an_amount(phoenix: &Phoenix, captures: &Path) -> Result {
+    // OCR reads the small "≈ 3.11" in several ways; the end is steady.
+    send_with_a_line_under(phoenix, captures, "unit", "unit check 5 km", "11 mi")
+}
+
+/// Sends a line holding the trigger word and checks it is drawn as a
+/// spoiler, its text unread, with the warning under it.
+fn send_a_trigger_word(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "warning", "warningcheck line")?;
+    if let Ok(shown) = stamped_line(&lines, &line) {
+        return Err(format!("the line with the trigger word is readable: \"{shown}\""));
+    }
+    if lines.iter().any(|shown| shown.text.contains("Content warning: warningcheck")) {
+        Ok(())
+    } else {
+        Err("no content warning is shown".into())
+    }
 }
 
 /// Sends a line holding the blocked word and checks it is not shown.

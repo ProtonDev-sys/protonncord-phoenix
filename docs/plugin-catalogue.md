@@ -123,7 +123,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ValidUser | Active Developer | planned |
 | FindReply | Will also search for messages that @ the author directly | planned |
 | RevealAllSpoilers | Reveal all spoilers in a message by Ctrl-clicking a spoiler, or in the chat with Ctrl+Shift-click | planned |
-| ContentWarning | Hide trigger words | planned |
+| ContentWarning | Draws messages holding your trigger words as a spoiler, with the words named under them | done |
 | HideAttachments | Hide a message's attachments and embeds | planned |
 | HideMessages | Hide the hide button in the message popover | planned |
 | ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned |
@@ -138,8 +138,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ZipPreview | Previews ZIP contents inside file attachments | planned |
 | RichMagnetLinks | Renders magnet links like message links | planned |
 | UrlHighlighter | URL patterns to highlight using glob patterns | planned |
-| UnitConverter | Convert units in messages between metric and imperial | planned |
-| ToneIndicators | Prefix character(s) for tone indicators | planned |
+| UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
+| ToneIndicators | Spells out tone indicators such as /j under the message | done |
 | PinIcon | Adds a pin icon to pinned messages | planned |
 | MessageLatency | Displays an indicator for messages that took ≥n seconds to send | planned |
 | MessageFetchTimer | Show fetch time icon in message bar | planned |

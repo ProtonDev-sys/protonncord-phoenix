@@ -86,6 +86,18 @@ Links into Discord Canary and PTB (`canary.discord.com`, `ptb.discord.com`) beco
 
 Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Patterns** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
 
+## ToneIndicators
+
+A tone indicator in a message, such as `/j` or `/srs`, is spelled out in a small line under it: `/j: joking · /srs: serious`. It knows the common ones; **Your own** adds more, written `jk=Just kidding; nm=Not mad`, and **Prefix** changes the `/` they start with. Indicators in code, links and `s/find/replace` are left alone.
+
+## UnitConverter
+
+Amounts in the other system's units are converted into yours in a small line under the message, such as `5 km ≈ 3.11 mi`: lengths, weights, temperatures and speeds, at most six to a message. Metric amounts are converted to imperial; with **I use metric** on, imperial ones are converted to metric instead. Amounts in code are left alone.
+
+## ContentWarning
+
+A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Name the words** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

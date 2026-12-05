@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.unit-converter",
+  "name": "UnitConverter",
+  "version": "0.1.0",
+  "library": "protonncord_unit_converter_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Converts amounts into your own units, under the message.",
+  "authors": ["ProtonnCord"],
+  "settings": {
+    "title": "UnitConverter",
+    "description": "Converts amounts into your own units, under the message.",
+    "items": [
+      {"kind": "section", "title": "Units"},
+      {"kind": "switch", "id": "metric", "title": "I use metric", "subtitle": "Imperial amounts are converted to metric; off, metric ones to imperial", "checked": false}
+    ]
+  }
+}

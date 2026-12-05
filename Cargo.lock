@@ -861,6 +861,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-content-warning-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
+]
+
+[[package]]
 name = "protonncord-no-blocked-messages-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1020,6 +1029,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-tone-indicators-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+]
+
+[[package]]
 name = "protonncord-translate-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1035,6 +1052,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-unit-converter-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
 ]
 
 [[package]]
