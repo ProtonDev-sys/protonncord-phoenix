@@ -636,7 +636,7 @@ A message's hover bar shows the buttons it shows while Shift is held, without Sh
 
 ## MoreQuickReactions
 
-A message's hover bar offers more quick reactions than Phoenix's three: up to **Quick reactions** of them (5 unless you change it, at most 20), from your frequently used reactions. With fewer than three of those, Discord's defaults fill in as before. The bar grows to the left. Holding Shift, or ShowAllMessageButtons, still hides them.
+A message's hover bar offers more quick reactions than Phoenix's three: up to **Quick reactions** of them (5 unless you change it, at most 20), from your frequently used reactions. With fewer than three of those, Discord's defaults fill in as before. The bar grows to the left. Holding Shift, or ShowAllMessageButtons, still hides them. Phoenix 0.1.0.2498 makes the list as a conversation opens, so there a change shows in the next conversation you open.
 
 ## MessageColors
 

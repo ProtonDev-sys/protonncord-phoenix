@@ -1695,7 +1695,7 @@ fn send_with_ington(phoenix: &Phoenix, captures: &Path) -> Result {
     // The only word that may take it: the stamp after it is not a word.
     let (line, lines) = send_a_line(phoenix, captures, "ington", "plumcheck")?;
     let shown = stamped_line(&lines, &line)?;
-    if !shown.contains("plumcheckington") {
+    if !ington_read(&shown).contains("plumcheckington") {
         return Err(format!("the sent line reads \"{shown}\", without -ington"));
     }
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
@@ -1707,10 +1707,16 @@ fn send_with_ington(phoenix: &Phoenix, captures: &Path) -> Result {
     thread::sleep(Duration::from_secs(1));
     let (line, lines) = send_another(window, captures, "ington-off", "plumcheck")?;
     let shown = stamped_line(&lines, &line)?;
-    if shown.contains("ington") {
+    if ington_read(&shown).contains("ington") {
         return Err(format!("the line sent with the button off reads \"{shown}\""));
     }
     Ok(())
+}
+
+/// A sent line as Ingtoninator's check compares it: the small "i" of
+/// "ington", which OCR may read as an "l" or "I", taken as read.
+fn ington_read(shown: &str) -> String {
+    shown.replace("lngton", "ington").replace("Ington", "ington")
 }
 
 /// Types a word, selects it, pastes a link over it and sends it: the link
@@ -2011,14 +2017,35 @@ fn send_to_hover(phoenix: &Phoenix, captures: &Path, name: &str, text: &str) -> 
 }
 
 /// Sends a line and hovers it with the plugin on and off: with it on, the
-/// bar must be wider, offering more quick reactions.
+/// bar must be wider, offering more quick reactions. Phoenix makes the
+/// list as a conversation opens (on 2498 only then), so the conversation is
+/// opened again once the plugin is off.
 fn offer_more_quick_reactions(phoenix: &Phoenix, captures: &Path) -> Result {
     let sent = send_to_hover(phoenix, captures, "reactions", "quick reactions check")?;
     let on = sent.hover(captures, "reactions-on")?;
     switch_off(phoenix, captures, "protonncord.more-quick-reactions", "more-quick-reactions is off")?;
-    let off = sent.hover(captures, "reactions-off")?;
-    let bar = sent.bar(&on);
-    let on_off = crate::live::changed(&on, &off, bar);
+    let window = open_the_test_dm(phoenix, captures, "reactions-again")?;
+    let (_, lines) = at_present(window, captures, "reactions-again-present")?;
+    let row = lines
+        .iter()
+        .filter(|shown| shown.text.contains(&sent.stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or("the check's line is not shown once the conversation is opened again; see reactions-again-present.bmp")?;
+    let (x, y) = row.center();
+    // The two bars are compared where they are drawn, over the same row.
+    if (y - sent.y).abs() > 4 {
+        return Err(format!("the check's line moved from y {} to {y} when the conversation was opened again", sent.y));
+    }
+    let again = Hoverable { window, x, y: sent.y, stamp: sent.stamp.clone() };
+    let mut on_off = 0.0;
+    for _ in 0..3 {
+        let off = again.hover(captures, "reactions-off")?;
+        on_off = crate::live::changed(&on, &off, sent.bar(&on));
+        if on_off >= 0.002 {
+            break;
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
     println!("reactions: the bar with the plugin on differs from the one without by {on_off:.4}");
     if on_off < 0.002 {
         return Err("the hover bar is the same with the plugin on and off; see reactions-on.bmp and reactions-off.bmp".into());
@@ -3606,8 +3633,9 @@ fn send_a_song_link(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// An image of 800 by 600 pixels, larger than chat draws it.
-const LARGE_IMAGE: &str = "https://upload.wikimedia.org/wikipedia/commons/4/47/PNG_transparency_demonstration_1.png";
+/// An image of 800 by 600 pixels, larger than chat draws it: red, with
+/// white text. (Discord stopped embedding the Wikimedia picture used before.)
+const LARGE_IMAGE: &str = "https://placehold.co/800x600/e02020/ffffff.png";
 
 /// Sends a link to an image larger than chat draws it, waits for the host
 /// to say Phoenix asked for it whole, and checks it is drawn.
@@ -3623,7 +3651,7 @@ fn send_a_large_image(phoenix: &Phoenix, captures: &Path) -> Result {
         .filter(|shown| shown.text.contains(stamp))
         .max_by_key(|shown| shown.y)
         .ok_or("the sent line is not shown; see quality-shown.bmp")?;
-    // The picture's red, green and blue dice.
+    // The picture's red.
     let (left, top) = (sent.x, sent.bottom + 4);
     let coloured = pixels_where(&capture, (left, top, (left + 500).min(capture.width), (top + 400).min(capture.height)), |[r, g, b]| {
         let (high, low) = (r.max(g).max(b), r.min(g).min(b));
@@ -4463,11 +4491,16 @@ fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str, name: &st
         capture.save(&captures.join(format!("{name}.bmp")));
         let lines = screen::read_text(&capture)?;
         if let Some(title) = lines.iter().find(|line| line.text == row) {
-            let button = lines
-                .iter()
-                .filter(|line| line.text == label && (line.center().1 - title.center().1).abs() < 30)
-                .max_by_key(|line| line.x)
-                .ok_or_else(|| format!("the \"{row}\" row has no {label} button; see {name}.bmp"))?;
+            let in_row = |line: &&screen::Line| line.text == label && (line.center().1 - title.center().1).abs() < 30;
+            // OCR may miss a short label alone on a button ("Reset"), which
+            // it reads at twice the size.
+            let mut button = lines.iter().filter(in_row).max_by_key(|line| line.x).cloned();
+            if button.is_none() {
+                let (_, y) = title.center();
+                let band = read_enlarged(&capture, (title.right, y - 40, capture.width, y + 40))?;
+                button = band.iter().filter(in_row).max_by_key(|line| line.x).cloned();
+            }
+            let button = button.ok_or_else(|| format!("the \"{row}\" row has no {label} button; see {name}.bmp"))?;
             let (x, y) = button.center();
             screen::click(window, x, y);
             return Ok(());
