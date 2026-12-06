@@ -8,7 +8,9 @@
 //! `take(3)`. The take's count is an immediate,
 //! `mov qword ptr [rdx + 0x20], 3`, just before the collect. The tweak
 //! writes another count there; the list made after that has as many as
-//! the account's frequently used reactions allow.
+//! the account's frequently used reactions allow. 2208 makes the list on
+//! every render; 2498 makes it as a conversation opens, so there a new
+//! count shows in the next conversation opened.
 //!
 //! Anchors: the defaults are a table of three `&str`s in read-only data;
 //! of the functions loading it, the one that stores the count 3 as a

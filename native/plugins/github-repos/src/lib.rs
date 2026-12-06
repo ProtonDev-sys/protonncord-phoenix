@@ -168,10 +168,13 @@ impl Shared {
             }
             kept.insert(id, Lookup::Pending);
             let shared = Arc::clone(self);
-            let spawned = self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.fetch(id, &login)));
-            if spawned.is_err() {
-                kept.remove(&id);
-                return None;
+            // Dropping the handle would cancel the fetch before it runs.
+            match self.host.tasks().and_then(|tasks| tasks.spawn(move || shared.fetch(id, &login))) {
+                Ok(fetching) => fetching.detach(),
+                Err(_) => {
+                    kept.remove(&id);
+                    return None;
+                }
             }
         }
         loop {
