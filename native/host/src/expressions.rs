@@ -46,8 +46,6 @@ use std::{
 
 /// Where Phoenix's emoji search lives.
 const SOURCE: &[u8] = b"markup/src\\emoji\\search.rs";
-/// Where a path in a panic location starts.
-const PATH_START: &[u8] = b"external/";
 /// How much longer than the list the search's cut may run while results
 /// are removed.
 const LIMIT_FACTOR: usize = 8;
@@ -239,29 +237,8 @@ fn change(edit: impl FnOnce(&mut BTreeMap<u64, Rules>)) {
     crate::picks::set_sticker_insert(all.values().any(|rules| rules.sticker_insert));
 }
 
-/// The functions that load a panic location in [`SOURCE`].
 fn source_functions(image: &Image) -> BTreeSet<usize> {
-    // Paths are stored one after another, so a path starts at the last
-    // `external/` before the file's name.
-    let mut starts = BTreeMap::new();
-    for hit in image.find_data(SOURCE) {
-        let window = hit.saturating_sub(512);
-        let Some(before) = image.read(window, hit - window) else { continue };
-        if let Some(at) = before.windows(PATH_START.len()).rposition(|bytes| bytes == PATH_START) {
-            let start = window + at;
-            starts.insert(start, hit + SOURCE.len() - start);
-        }
-    }
-    let needles: Vec<[u8; 8]> = starts.keys().map(|start| start.to_le_bytes()).collect();
-    let needles: Vec<&[u8]> = needles.iter().map(|bytes| &bytes[..]).collect();
-    // A location is the path's pointer, then its length.
-    let locations: Vec<usize> = image
-        .find_data_all(&needles)
-        .into_iter()
-        .zip(starts.values())
-        .flat_map(|(found, &length)| found.into_iter().filter(move |&at| image.read_usize(at + 8) == Some(length)))
-        .collect();
-    starts_of(image, image.lea_references(&locations).into_iter().map(|(_, site)| site))
+    code::source_functions(image, SOURCE)
 }
 
 fn starts_of(image: &Image, sites: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {

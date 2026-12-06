@@ -638,6 +638,14 @@ A message's hover bar shows the buttons it shows while Shift is held, without Sh
 
 A message's hover bar offers more quick reactions than Phoenix's three: up to **Quick reactions** of them (5 unless you change it, at most 20), from your frequently used reactions. With fewer than three of those, Discord's defaults fill in as before. The bar grows to the left. Holding Shift, or ShowAllMessageButtons, still hides them.
 
+## MessageColors
+
+A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it. **Colour the code** colours the code itself instead. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
+
+## UrlHighlighter
+
+Links matching your patterns get a background colour. Patterns are separated by commas, and `*` stands for any run of characters, so `*github.com/*` matches every GitHub link; a pattern matches with or without `https://`. **Colour** takes a CSS colour such as `#faa61a`, and a six-digit code is made see-through so the link stays readable. A colour Phoenix cannot read shows a notice on the plugin's page.
+
 ## Checking the runtime
 
 **ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.

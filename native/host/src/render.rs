@@ -11,7 +11,7 @@
 //! hidden messages are left out where the timeline is built, beside the
 //! blocked-user filter (blocked_messages.rs).
 
-use crate::{blocked_messages, log, menus, projection, window};
+use crate::{blocked_messages, log, menus, projection, spans, window};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -90,6 +90,7 @@ pub(crate) fn set_renderer(owner: u64, may_hide: bool, render: Option<Renderer>)
     ACTIVE.store(!renderers.is_empty(), Ordering::Release);
     HIDING.store(renderers.iter().any(|entry| entry.may_hide), Ordering::Release);
     drop(renderers);
+    spans::forget_links();
     if had && !set {
         forget_all();
     } else {
@@ -124,6 +125,8 @@ pub(crate) fn refresh(owner: u64) {
         .iter()
         .any(|entry| entry.owner == owner);
     if set {
+        // Links are styled again as the new answers arrive.
+        spans::forget_links();
         EPOCH.fetch_add(1, Ordering::AcqRel);
         window::refresh();
         blocked_messages::refilter();
@@ -237,6 +240,78 @@ struct Output {
     hide: bool,
     hide_media: bool,
     hide_stickers: bool,
+    spans: Vec<SpanOutput>,
+}
+
+/// A styled stretch of an answer's text: `start` and `end` are byte
+/// offsets into the text the renderer answered with (its `content`, or the
+/// text it was given).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SpanOutput {
+    start: usize,
+    end: usize,
+    color: Option<String>,
+    background: Option<String>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
+/// The most styled spans in one message.
+const MAX_SPANS: usize = 256;
+
+/// A styled span over the text so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Span {
+    start: usize,
+    end: usize,
+    style: spans::Style,
+}
+
+/// A colour a renderer gave: absent, or one the host can draw.
+fn span_color(text: Option<String>) -> Option<Option<spans::Color>> {
+    match text {
+        None => Some(None),
+        Some(text) => spans::Color::parse(&text).map(Some),
+    }
+}
+
+impl SpanOutput {
+    /// The span over `text`, if it falls on characters and styles anything.
+    fn span(self, text: &str) -> Option<Span> {
+        let fits = self.start < self.end
+            && self.end <= text.len()
+            && text.is_char_boundary(self.start)
+            && text.is_char_boundary(self.end);
+        let style = spans::Style {
+            color: span_color(self.color)?,
+            background: span_color(self.background)?,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+        };
+        (fits && !style.is_empty()).then_some(Span { start: self.start, end: self.end, style })
+    }
+}
+
+/// `spans` over `before`, moved to where the text each covers is in
+/// `after`, the place nearest where it was. A span whose text is gone is
+/// dropped.
+fn reanchor(spans: Vec<Span>, before: &str, after: &str) -> Vec<Span> {
+    spans
+        .into_iter()
+        .filter_map(|span| {
+            let covered = &before[span.start..span.end];
+            let start = after
+                .match_indices(covered)
+                .map(|(at, _)| at)
+                .min_by_key(|&at| at.abs_diff(span.start))?;
+            Some(Span { start, end: start + covered.len(), ..span })
+        })
+        .collect()
 }
 
 /// A renderer's answer, if it is one the host draws.
@@ -275,8 +350,14 @@ fn accessory_line(text: &str) -> Option<String> {
 
 /// Asks each renderer in turn, each given the text the one before it left.
 fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
+    combine_drawing(snapshot, renderers, spans::installed())
+}
+
+/// [`combine`], marking styled spans in the text when they can be drawn.
+fn combine_drawing(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)], draw_spans: bool) -> Answer {
     let mut content = snapshot.content.clone();
     let mut changed = false;
+    let mut styled: Vec<Span> = Vec::new();
     let mut hide = false;
     let mut hide_media = false;
     let mut hide_stickers = false;
@@ -289,8 +370,19 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
             && text != content
             && text.len() <= MAX_TEXT
         {
+            styled = reanchor(styled, &content, &text);
             content = text;
             changed = true;
+        }
+        if draw_spans {
+            for span in output.spans {
+                if styled.len() < MAX_SPANS
+                    && let Some(span) = span.span(&content)
+                    && !styled.iter().any(|other| other.start < span.end && span.start < other.end)
+                {
+                    styled.push(span);
+                }
+            }
         }
         hide |= *may_hide && output.hide;
         hide_media |= output.hide_media;
@@ -303,8 +395,13 @@ fn combine(snapshot: &Snapshot, renderers: &[(bool, Arc<Renderer>)]) -> Answer {
             }
         }
     }
-    let text = (changed || !accessories.is_empty() || hide_media || hide_stickers).then(|| {
-        let mut text = content;
+    let text = (changed || !styled.is_empty() || !accessories.is_empty() || hide_media || hide_stickers).then(|| {
+        let mut text = if styled.is_empty() {
+            content
+        } else {
+            let styled: Vec<_> = styled.into_iter().map(|span| (span.start, span.end, span.style)).collect();
+            spans::mark(&content, &styled)
+        };
         for line in accessories {
             if !text.is_empty() {
                 text.push('\n');
@@ -805,6 +902,63 @@ mod tests {
         assert_eq!(accessory_line(" a\nb ").as_deref(), Some("-# a b"));
         assert_eq!(accessory_line("\n"), None);
         assert_eq!(accessory_line(&"é".repeat(400)).unwrap().len(), 3 + MAX_ACCESSORY);
+    }
+
+    #[test]
+    fn spans_are_marked_in_the_text_and_follow_later_changes() {
+        let swatch = renderer(|json| {
+            let content = json["content"].as_str()?;
+            let at = content.find('#')?;
+            Some(
+                serde_json::json!({
+                    "content": format!("{}■ {}", &content[..at], &content[at..]),
+                    "spans": [{ "start": at, "end": at + '■'.len_utf8(), "color": "#ff8800" }],
+                })
+                .to_string(),
+            )
+        });
+        let shout = renderer(|json| {
+            Some(serde_json::json!({ "content": format!("look: {}", json["content"].as_str()?) }).to_string())
+        });
+        let link = renderer(|json| {
+            let content = json["content"].as_str()?;
+            let at = content.find("look")?;
+            Some(serde_json::json!({ "spans": [{ "start": at, "end": at + 4, "underline": true, "color": "text-link" }] }).to_string())
+        });
+        let answer = combine_drawing(&snapshot("see #ff8800"), &[(false, swatch), (false, shout), (false, link)], true);
+        let (plain, styled) = spans::drawn(answer.text.as_deref().unwrap());
+        assert_eq!(plain, "look: see ■ #ff8800");
+        assert_eq!(
+            styled,
+            vec![
+                ("look".into(), spans::Style { underline: true, color: Some(spans::Color::Token("text-link".into())), ..spans::Style::default() }),
+                ("■".into(), spans::Style { color: Some(spans::Color::Rgba(0xff88_00ff)), ..spans::Style::default() }),
+            ]
+        );
+    }
+
+    #[test]
+    fn bad_spans_are_left_out() {
+        let spans = |list: serde_json::Value| renderer(move |_| Some(serde_json::json!({ "spans": list }).to_string()));
+        let bad = spans(serde_json::json!([
+            { "start": 0, "end": 99, "bold": true },
+            { "start": 1, "end": 2, "bold": true },
+            { "start": 0, "end": 1 },
+            { "start": 0, "end": 1, "color": "not a colour!" },
+            { "start": 2, "end": 2, "bold": true },
+        ]));
+        assert_eq!(combine_drawing(&snapshot("é!"), &[(false, bad)], true), Answer::default());
+        let overlapping = spans(serde_json::json!([
+            { "start": 0, "end": 2, "bold": true },
+            { "start": 1, "end": 3, "italic": true },
+        ]));
+        let answer = combine_drawing(&snapshot("abc"), &[(false, overlapping)], true);
+        let (plain, styled) = spans::drawn(answer.text.as_deref().unwrap());
+        assert_eq!(plain, "abc");
+        assert_eq!(styled.len(), 1);
+        // Where spans cannot be drawn, they change nothing.
+        let one = spans(serde_json::json!([{ "start": 0, "end": 1, "bold": true }]));
+        assert_eq!(combine_drawing(&snapshot("abc"), &[(false, one)], false), Answer::default());
     }
 
     #[test]

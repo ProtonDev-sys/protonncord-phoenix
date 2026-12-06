@@ -1,0 +1,22 @@
+{
+  "id": "protonncord.message-colors",
+  "name": "MessageColors",
+  "version": "0.1.0",
+  "library": "protonncord_message_colors_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
+  "description": "Shows the colour of colour codes in messages.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Utility"],
+  "settings": {
+    "title": "MessageColors",
+    "description": "Shows the colour of colour codes in messages.",
+    "items": [
+      {"kind": "section", "title": "Colour codes", "subtitle": "#rgb, #rrggbb, rgb() and hsl(), outside code blocks"},
+      {"kind": "switch", "id": "tint", "title": "Colour the code", "subtitle": "Draw the code itself in its colour; off, a swatch goes before it", "checked": false}
+    ]
+  }
+}

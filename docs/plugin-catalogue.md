@@ -119,8 +119,8 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | MessageLinkTooltip | Show tooltip when hovering over message links | planned: `protoncord.overlay` can draw a tooltip at the mouse, but the host does not tell a plugin which link, reply or forward the mouse is over |
 | NormalizeMessageLinks | Turns Canary and PTB links into discord.com links, in what you send and what chat shows | done |
 | ReplyTimestamp | Shows a timestamp on replied-message previews | planned: left to the work on timestamps |
-| ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned: needs the reply line redrawn from a fetched message; no interface draws reply lines |
-| ValidUser | Active Developer | planned: needs unknown mentions filled from a fetched profile; no interface draws mentions |
+| ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned: needs the reply line redrawn from a fetched message; the reply line is drawn outside the message text and no interface reaches it |
+| ValidUser | Active Developer | planned: needs a mention of a user Phoenix has not loaded filled in; renderers could rewrite the mention but plugins have no call to look up a user by ID |
 | FindReply | Jump to the first reply to a message from its menu | done |
 | RevealAllSpoilers | Reveal Spoilers on a message's menu reveals its text spoilers, and Reveal Spoilers in Chat every one in the conversation | done |
 | ContentWarning | Draws messages holding your trigger words as a spoiler, with the words named under them | done |
@@ -129,15 +129,15 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ShowMessageEmbeds | Adds a context menu option to show embeds for links that don't have one | planned: needs Discord asked to embed a link; no interface asks for embeds |
 | UnsuppressEmbeds | Allows you to unsuppress embeds in messages | done |
 | ImageLink | A message that is only an image link shows the link as well as the image | done |
-| MessageColors | Show hex codes as colour swatches | planned: needs a swatch drawn inside message text; renderers give markdown only, and where Phoenix's markup crate styles a span is not found yet |
-| MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned: needs Phoenix's table drawing found; renderers give markdown only |
+| MessageColors | Show hex codes as colour swatches | done |
+| MarkdownTables | Hide the Table/Raw toggle and always show rendered tables | planned: Phoenix's table drawing and its Table/Raw toggle are not found; renderers can restyle text in a message but not lay it out as a table |
 | Unindent | Trims the indentation code blocks share, in what you send and what chat shows | done |
 | AutoCodeblockLanguage | Code blocks sent without a language are drawn highlighted as the one they look like | done |
 | Code highlighting | Replaces ShikiCodeblocks | planned: Phoenix highlights code blocks with a language itself; colours of its own need its highlighter found |
 | CopyFileContents | Copy File Contents on a message's menu copies its first text file, up to 1 MB. Upstream puts a button on the file | done |
 | ZipPreview | Show ZIP Contents on a message's menu lists the files in its ZIP archive and their sizes, up to 64 MB. Upstream shows them in the file's card | done |
-| RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers give markdown only |
-| UrlHighlighter | URL patterns to highlight using glob patterns | planned: needs a colour of its own on some links; renderers give markdown only, and where Phoenix's markup crate styles a span is not found yet |
+| RichMagnetLinks | Renders magnet links like message links | planned: needs a card drawn for a link; renderers can colour a link's text and background but not add a card or other element |
+| UrlHighlighter | URL patterns to highlight using glob patterns | done |
 | UnitConverter | Converts metric and imperial amounts into your own units, under the message | done |
 | ToneIndicators | Spells out tone indicators such as /j under the message | done |
 | PinIcon | Puts a pin on the author line of pinned messages | done |
@@ -180,7 +180,7 @@ Needs: author-line decorations from `header` (live), and `profiles`
 | IrcColors | Gives every user's name a colour of its own, from their user ID | done |
 | BetterRoleDot | Show both role dot and coloured names | planned: Phoenix builds the role dot with the name on author lines, but where it picks the dot or the coloured name is not found |
 | CustomUserColors | Draws the names of users you list in colours you pick | done |
-| MentionAvatars | Avatars beside user mentions | planned: mentions are drawn in the message text, where plugins can change the text but not put images |
+| MentionAvatars | Avatars beside user mentions | planned: needs an image beside each mention; renderers can change and colour message text but not put images in it |
 | ShowMeYourName | Shows the username beside the display name or nickname on author lines | done |
 | UserMessagesPronouns | Shows the author's pronouns after their name on the author line | done: from the profile once Phoenix has loaded it, which it does when the profile is opened |
 | ShowBadgesInChat | Shows the message author's badges beside their name in chat | done: as short text names, at most three, not icons; from the profile once Phoenix has loaded it |
@@ -190,7 +190,7 @@ Needs: author-line decorations from `header` (live), and `profiles`
 | FriendTags | Tag friends and filter the friends list by tag | planned: needs the friends list's rows and search, which plugins cannot change |
 | Timezones | Shows what time it was for a message's author on its author line | done |
 | CustomTimestamps | Writes the time on author lines in a format you choose | done |
-| DontRoundMyTimestamps | Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y | planned: relative timestamps are drawn in the message text, not the author line |
+| DontRoundMyTimestamps | Always rounds relative timestamps down, so 7.6y becomes 7y instead of 8y | planned: Phoenix rounds a `<t:…:R>` timestamp as it draws it; a renderer could only swap it for fixed text that would not count on, so the rounding itself must be found |
 | ForceOwnerCrown | Force the owner crown next to usernames even if the server is large | planned: the member list decides the crown deep in its row builder, and whether Phoenix leaves it out in large servers is not found; MoreUserTags already tags the owner on author lines |
 
 ## Notifications
