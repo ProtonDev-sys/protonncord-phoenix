@@ -39,6 +39,8 @@ use windows_sys::Win32::{
 pub(crate) const VK_SHIFT: u16 = 0x10;
 pub(crate) const VK_CONTROL: u16 = 0x11;
 pub(crate) const VK_MENU: u16 = 0x12;
+/// Right Alt, which is AltGr on the keyboards that have it.
+const VK_RMENU: u16 = 0xa5;
 
 const WM_NULL: u32 = 0x0000;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -363,17 +365,25 @@ pub(crate) fn watch() {
     });
 }
 
+/// The chord a key press is, with `held` saying which keys are down; none
+/// for a modifier alone and for anything typed with AltGr. Windows sends
+/// AltGr as right Alt with a left Ctrl of its own, so without this a
+/// plugin's Ctrl+Alt+Q would take the "@" of a German keyboard.
+fn chord_of(message: &MSG, held: impl Fn(u16) -> bool) -> Option<Chord> {
+    let key = message.wParam as u16;
+    if matches!(key, VK_SHIFT | VK_CONTROL | VK_MENU) || !(0x08..=0xfe).contains(&key) || held(VK_RMENU) {
+        return None;
+    }
+    let alt = (message.message == WM_SYSKEYDOWN && message.lParam & (1 << 29) != 0) || held(VK_MENU);
+    Some(Chord { ctrl: held(VK_CONTROL), alt, shift: held(VK_SHIFT), key })
+}
+
 /// What the hook does with a message Phoenix takes: whether it was a
 /// plugin's chord, which Phoenix is then not given.
 fn take(message: &MSG) -> bool {
     match message.message {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let key = message.wParam as u16;
-            if matches!(key, VK_SHIFT | VK_CONTROL | VK_MENU) || !(0x08..=0xfe).contains(&key) {
-                return false;
-            }
-            let alt = (message.message == WM_SYSKEYDOWN && message.lParam & (1 << 29) != 0) || held(VK_MENU);
-            let chord = Chord { ctrl: held(VK_CONTROL), alt, shift: held(VK_SHIFT), key };
+            let Some(chord) = chord_of(message, held) else { return false };
             let repeat = message.lParam & (1 << 30) != 0;
             if repeat {
                 // A held chord is told once, and its repeats are not
@@ -441,6 +451,31 @@ mod tests {
         for free in ["Ctrl+Shift+K", "Ctrl+K", "Alt+Shift+Tab", "Ctrl+Shift+C", "F13"] {
             assert!(!Chord::parse(free).unwrap().reserved(), "{free}");
         }
+    }
+
+    #[test]
+    fn altgr_keeps_typing_and_left_alt_makes_a_chord() {
+        let press = |message: u32, key: u16, alt_flag: bool| {
+            // SAFETY: MSG is plain data, for which all zeros is valid.
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            msg.message = message;
+            msg.wParam = usize::from(key);
+            msg.lParam = if alt_flag { 1 << 29 } else { 0 };
+            msg
+        };
+        const VK_LCONTROL: u16 = 0xa2;
+        const VK_LMENU: u16 = 0xa4;
+        // German AltGr+Q ("@") and Polish AltGr+A ("ą"): right Alt with
+        // the left Ctrl Windows adds.
+        let altgr = |key: u16| matches!(key, VK_CONTROL | VK_LCONTROL | VK_MENU | VK_RMENU);
+        assert_eq!(chord_of(&press(WM_KEYDOWN, 0x51, false), altgr), None);
+        assert_eq!(chord_of(&press(WM_KEYDOWN, 0x41, false), altgr), None);
+        assert_eq!(chord_of(&press(WM_SYSKEYDOWN, 0x45, true), altgr), None);
+        let left = |key: u16| matches!(key, VK_CONTROL | VK_LCONTROL | VK_MENU | VK_LMENU);
+        assert_eq!(chord_of(&press(WM_KEYDOWN, 0x51, false), left).map(|chord| chord.name()).as_deref(), Some("Ctrl+Alt+Q"));
+        let alt = |key: u16| matches!(key, VK_MENU | VK_LMENU);
+        assert_eq!(chord_of(&press(WM_SYSKEYDOWN, 0x51, true), alt).map(|chord| chord.name()).as_deref(), Some("Alt+Q"));
+        assert_eq!(chord_of(&press(WM_KEYDOWN, VK_CONTROL, false), left), None);
     }
 
     #[test]
