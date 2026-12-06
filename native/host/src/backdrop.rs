@@ -934,6 +934,9 @@ fn drawn_window() -> Option<(f32, f32)> {
 /// last, if it shows a background layer: since 2498 GPUI uploads a frame's
 /// records before `BeginDraw`, so they are taken to be that window's.
 static LAST_DRAWN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+/// Whether Phoenix draws its windows through composition surfaces, as
+/// since 2498, whose quads are not uploaded in the order they are painted.
+static SURFACE_FRAMES: AtomicBool = AtomicBool::new(false);
 
 /// Notes the window a surface's draw is for, as [`LAST_DRAWN`].
 fn note_drawn(surface: usize) {
@@ -1085,7 +1088,25 @@ unsafe extern "system" fn unmap_detour(context: *mut c_void, resource: *mut c_vo
             }
             if let Some((surfaces, panels)) = active {
                 probe_panels(quads, width, height, "unfaded");
-                fade_panels(quads, width, height, surfaces, crate::palette::surface_alphas(), panels);
+                probe_timeline(|| {
+                    let stacks: Vec<String> = panel_stacks(quads, width, height)
+                        .iter()
+                        .map(|(rect, fills)| {
+                            let kinds: String = fills
+                                .iter()
+                                .map(|&start| match quads[start + QUAD_TAG] {
+                                    1 => 'g',
+                                    _ if f32::from_bits(quads[start + QUAD_SOLID + 3]) >= 0.999 => 'O',
+                                    _ => 't',
+                                })
+                                .collect();
+                            format!("{:?}:{kinds}", rect.map(f32::round))
+                        })
+                        .collect();
+                    format!("batch {} quads: {}", count, stacks.join(" "))
+                });
+                let ordered = !SURFACE_FRAMES.load(Ordering::Acquire);
+                fade_panels(quads, width, height, surfaces, crate::palette::surface_alphas(), panels, ordered);
                 probe_panels(quads, width, height, "faded");
             }
         }));
@@ -1149,7 +1170,9 @@ struct Stack {
 ///
 /// Panels lie over one another too: the window's own fill under all of
 /// them, a toolbar over the top of the chat. A stack is cut down to where
-/// no opaque stack painted after it covers it, its spare fills taking the
+/// no opaque stack painted after it covers it (with `ordered` false, as
+/// since 2498 where the buffer is not in paint order: no smaller opaque
+/// stack inside it), its spare fills taking the
 /// further rectangles of what is left; a stack with too few for them stays
 /// whole, and is more opaque where it is covered. And where two panels
 /// leave a pixel between them, which the window's fill no longer covers,
@@ -1170,6 +1193,7 @@ fn fade_panels(
     surfaces: f32,
     tokens: [f32; 2],
     panels: Option<[f32; 3]>,
+    ordered: bool,
 ) {
     /// What a panel spans of the window's width or height, at least.
     const SPAN: f32 = 0.4;
@@ -1356,7 +1380,21 @@ fn fade_panels(
         // What is left of it, in rectangles, where later panels cover it.
         let covers: Vec<[f32; 4]> = stacks
             .iter()
-            .filter(|other| other.opaque && other.fills[0] > stack.fills[0])
+            .filter(|other| {
+                // In buffer order a later panel covers an earlier one. Out
+                // of order, a panel covers the larger ones it lies in, as
+                // Phoenix lays them out.
+                let inside = |outer: &[f32; 4], inner: &[f32; 4]| {
+                    outer[0] <= inner[0] + 1.0 && outer[1] <= inner[1] + 1.0 && outer[2] >= inner[2] - 1.0 && outer[3] >= inner[3] - 1.0
+                };
+                let area = |rect: &[f32; 4]| (rect[2] - rect[0]) * (rect[3] - rect[1]);
+                other.opaque
+                    && if ordered {
+                        other.fills[0] > stack.fills[0]
+                    } else {
+                        inside(&stack.rect, &other.rect) && area(&other.rect) < area(&stack.rect)
+                    }
+            })
             .map(|other| other.rect)
             .filter(|cover| {
                 cover[0] < stack.rect[2] && cover[2] > stack.rect[0] && cover[1] < stack.rect[3] && cover[3] > stack.rect[1]
@@ -1365,13 +1403,13 @@ fn fade_panels(
         let parts = (!covers.is_empty())
             .then(|| uncovered(stack.rect, &covers))
             .filter(|parts| parts.len() <= stack.fills.len());
+        // Black as well as clear: what does not show adds no colour, even
+        // where it is blended as already multiplied by its alpha.
         let zero = |quads: &mut [u32], fill: usize| {
             let quad = &mut quads[layers[fill].start..][..QUAD_WORDS];
-            quad[QUAD_SOLID + 3] = 0;
-            if layers[fill].gradient {
-                for stop in QUAD_STOPS {
-                    quad[stop + 3] = 0;
-                }
+            for at in [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]] {
+                quad[at + 2] = 0;
+                quad[at + 3] = 0;
             }
         };
         if parts.as_ref().is_some_and(Vec::is_empty) {
@@ -1786,6 +1824,16 @@ fn probe_step(step: &str) {
     seen.push(step.to_owned());
     drop(seen);
     crate::log("theme", "INFO", &format!("frame step: {step}"));
+}
+
+/// Logs the first events of the frames drawn over a background, under
+/// `PROTONCORD_PROBE_PANELS`.
+fn probe_timeline(event: impl FnOnce() -> String) {
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if !probing() || !SHOWING.load(Ordering::Acquire) || LINES.fetch_add(1, Ordering::Relaxed) >= 120 {
+        return;
+    }
+    crate::log("theme", "INFO", &format!("timeline: {}", event()));
 }
 
 /// Whether `PROTONCORD_PROBE_PANELS` asks for the frame hooks' probes.
@@ -2772,6 +2820,7 @@ unsafe fn note_draw(surface: *mut c_void, update: *const RECT, texture: *mut c_v
     if probing() {
         probe_step(&format!("a surface's draw began, its rectangle given: {}", update.is_some()));
     }
+    probe_timeline(|| format!("begin {:?} at {:?}", update.map(|rect| (rect.left, rect.top, rect.right, rect.bottom)), (offset.x, offset.y)));
     let Some((width, height)) = size else { return };
     let area = RECT { left: offset.x, top: offset.y, right: offset.x + width, bottom: offset.y + height };
     let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2780,6 +2829,7 @@ unsafe fn note_draw(surface: *mut c_void, update: *const RECT, texture: *mut c_v
         draws.remove(0);
     }
     draws.push(Draw { texture, surface, area, context });
+    SURFACE_FRAMES.store(true, Ordering::Release);
     drop(draws);
     note_drawn(surface);
 }
@@ -2810,6 +2860,7 @@ unsafe extern "system" fn end_draw_detour(surface: *mut c_void) -> i32 {
             probe_step(&format!("a surface's draw ended: a window's {window}, its context known {}", context.is_some()));
         }
         let context = context.filter(|_| window);
+        probe_timeline(|| format!("end, a window's {window}"));
         // SAFETY: the context drew this surface's frame on this thread.
         unsafe { frame_ended(surface, context) };
     });
@@ -3740,14 +3791,14 @@ mod tests {
 
     /// [`fade_panels`] for a theme that names no colour for the panels.
     fn fade_base_layer(quads: &mut [u32], width: f32, height: f32, surfaces: f32, tokens: [f32; 2]) {
-        fade_panels(quads, width, height, surfaces, tokens, None);
+        fade_panels(quads, width, height, surfaces, tokens, None, true);
     }
 
     #[test]
     fn a_themes_panel_colour_replaces_a_gradients_and_no_other() {
         const PINE: [f32; 3] = [0.42, 0.44, 0.1];
         let mut quads: Vec<u32> = [quad(1, CHAT, 1.0), gradient(CHAT, [0.0, 1.0])].concat();
-        fade_panels(&mut quads, 1080.0, 1872.0, 0.75, NO_TOKENS, Some(PINE));
+        fade_panels(&mut quads, 1080.0, 1872.0, 0.75, NO_TOKENS, Some(PINE), true);
         // Both ends of the panel are the theme's colour, as see-through as
         // the theme asks.
         for end in 0..2 {
@@ -3758,7 +3809,7 @@ mod tests {
 
         // A panel in a token colour is the theme's already: it keeps it.
         let mut solid = quad(1, CHAT, 1.0).to_vec();
-        fade_panels(&mut solid, 1080.0, 1872.0, 0.75, NO_TOKENS, Some(PINE));
+        fade_panels(&mut solid, 1080.0, 1872.0, 0.75, NO_TOKENS, Some(PINE), true);
         let colour = [0, 1, 2, 3].map(|index| word(&solid, 0, QUAD_SOLID + index));
         assert_eq!(colour, [0.6, 0.5, 0.1, 0.75]);
     }
@@ -3785,8 +3836,11 @@ mod tests {
     fn a_stack_with_a_gradient_becomes_that_gradient() {
         let mut quads: Vec<u32> = [quad(1, CHAT, 1.0), gradient(CHAT, [0.0, 1.0])].concat();
         fade_base_layer(&mut quads, 1080.0, 1872.0, 0.75, NO_TOKENS);
-        // The solid fill shows nothing; the gradient runs from its colour.
+        // The solid fill shows nothing, and adds nothing even where it is
+        // blended as already multiplied by its alpha; the gradient runs
+        // from its colour.
         assert_eq!(word(&quads, 0, QUAD_SOLID + 3), 0.0);
+        assert_eq!(word(&quads, 0, QUAD_SOLID + 2), 0.0);
         let stop = |end: usize| [0, 1, 2, 3].map(|index| word(&quads, 1, QUAD_STOPS[end] + index));
         assert_eq!(stop(0), [0.6, 0.5, 0.1, 0.75]);
         assert_eq!(stop(1), [0.7, 0.9, 0.3, 0.75]);
@@ -3863,6 +3917,20 @@ mod tests {
         let mut quads: Vec<u32> = [quad(1, CHAT, 1.0), quad(1, toolbar, 0.2)].concat();
         fade_base_layer(&mut quads, 1080.0, 1872.0, 0.75, NO_TOKENS);
         assert_eq!(mask(&quads, 0), WINDOW);
+    }
+
+    #[test]
+    fn out_of_order_a_panel_covers_the_larger_one_it_lies_in() {
+        // As 2498 uploads them: the chat, the window's full height, before
+        // the window it lies in.
+        let chat = [375.0, 0.0, 705.0, 1872.0];
+        let mut quads: Vec<u32> = [quad(1, chat, 1.0), quad(1, WINDOW, 1.0)].concat();
+        fade_panels(&mut quads, 1080.0, 1872.0, 0.75, NO_TOKENS, None, false);
+        // The window's fill is cut to what the chat leaves; the chat keeps
+        // its own.
+        assert_eq!(mask(&quads, 1), [0.0, 0.0, 375.0, 1872.0]);
+        assert_eq!(mask(&quads, 0), WINDOW);
+        assert_eq!([0, 1].map(|index| word(&quads, index, QUAD_SOLID + 3)), [0.75, 0.75]);
     }
 
     #[test]
