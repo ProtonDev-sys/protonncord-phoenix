@@ -1440,13 +1440,18 @@ fn rank_the_friendship(phoenix: &Phoenix, captures: &Path) -> Result {
     // Phoenix loads the profile as the DM opens, so it must open after.
     phoenix.wait_for_log("[events] ready:", 1, Duration::from_secs(150))?;
     let window = open_the_test_dm(phoenix, captures, "friendship-ranks")?;
-    let (capture, _) = show_the_profile(window, captures, "friendship-ranks-profile")?;
+    let (capture, since) = show_the_profile(window, captures, "friendship-ranks-profile")?;
     let ranked = quoted_after(&phoenix.log(), "ranked a friendship ");
     let line = ranked.first().ok_or("the plugin ranked no friendship; is @Protonn a friend of the test account?")?;
     let title = line.trim_start_matches('*').split('*').next().unwrap_or_default().to_owned();
-    let read = screen::read_text(&capture)?;
     let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    if !read.iter().any(|piece| squash(&piece.text).starts_with(&squash(&title))) {
+    let shows = |read: &[screen::Line]| read.iter().any(|piece| squash(&piece.text).starts_with(&squash(&title)));
+    // The rank is drawn small, its title bold: OCR of the whole window can
+    // drop the title ("Your friendship is strong"), so the card above the
+    // Since heading is read again, enlarged.
+    let shown = shows(&screen::read_text(&capture)?)
+        || shows(&screen::read_text_in(&capture, (since.x - 40, since.y - 500, since.x + 400, since.y), 2)?);
+    if !shown {
         return Err(format!("the profile does not show the rank \"{title}\"; see friendship-ranks-profile.bmp"));
     }
     println!("friendship-ranks: the profile shows \"{line}\"");
@@ -1831,7 +1836,13 @@ fn send_a_hidden_message(phoenix: &Phoenix, captures: &Path) -> Result {
     let lines = screen::read_text(&capture)?;
     stamped_line(&lines, &cover)?;
     let under = below(&lines, &format!("check {stamp}"))?;
-    if !under.iter().take(3).any(|line| line.text.contains(&secret)) {
+    // The secret is drawn small, and OCR can read a digit of its stamp as
+    // a letter ("1796S37672"); the word before it must read as it is.
+    let opened = |text: &str| {
+        text.split_once("secretcheck")
+            .is_some_and(|(_, rest)| as_digits(rest).starts_with(&stamp.to_string()))
+    };
+    if !under.iter().take(3).any(|line| opened(&line.text)) {
         let read: Vec<&str> = under.iter().take(3).map(|line| line.text.as_str()).collect();
         return Err(format!("the secret is not drawn under the cover: below it reads {read:?}"));
     }
@@ -3863,6 +3874,19 @@ fn below<'a>(lines: &'a [screen::Line], text: &str) -> Result<Vec<&'a screen::Li
     Ok(after)
 }
 
+/// `text` with the letters OCR reads for digits put back: an S for a 5, an
+/// O for a 0, an l or I for a 1.
+fn as_digits(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            'S' | 's' => '5',
+            'O' | 'o' => '0',
+            'l' | 'I' | '|' => '1',
+            c => c,
+        })
+        .collect()
+}
+
 /// Sends two sentences in lower case and checks that both start with a
 /// capital once sent.
 fn send_in_lower_case(phoenix: &Phoenix, captures: &Path) -> Result {
@@ -4974,13 +4998,14 @@ fn reveal_a_spoiler(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// The share of the band of `height` pixels under `top` drawn in the
-/// blurple of Discord's first default avatar.
-fn blurple_under(capture: &screen::Capture, top: i32, height: i32) -> f64 {
+/// The share of the band of `height` pixels under `top`, from `left` to the
+/// window's right edge, drawn in the blurple of Discord's first default
+/// avatar.
+fn blurple_under(capture: &screen::Capture, left: i32, top: i32, height: i32) -> f64 {
     let mut blurple = 0u32;
     let mut all = 0u32;
     for y in (top..(top + height).min(capture.height)).step_by(2) {
-        for x in (0..capture.width).step_by(2) {
+        for x in (left.max(0)..capture.width).step_by(2) {
             let [r, g, b] = capture.pixel(x, y);
             all += 1;
             blurple += u32::from(r.abs_diff(88) < 30 && g.abs_diff(101) < 30 && b > 200);
@@ -5022,7 +5047,9 @@ fn at_present(window: HWND, captures: &Path, name: &str) -> Result<(screen::Capt
 }
 
 /// The blurple under the sent line that reads `stamp`, in a new capture
-/// saved as `name`.
+/// saved as `name`. Only the chat is measured, from the line's left edge:
+/// the sidebar beside it can hold blurple of its own, such as a finished
+/// quest's Claim Reward button.
 fn media_under(window: HWND, captures: &Path, name: &str, stamp: &str) -> Result<(Vec<screen::Line>, f64)> {
     let (capture, lines) = at_present(window, captures, name)?;
     let sent = lines
@@ -5030,7 +5057,7 @@ fn media_under(window: HWND, captures: &Path, name: &str, stamp: &str) -> Result
         .filter(|shown| shown.text.contains(stamp))
         .max_by_key(|shown| shown.y)
         .ok_or_else(|| format!("the sent line is not shown; see {name}.bmp"))?;
-    let share = blurple_under(&capture, sent.bottom, 260);
+    let share = blurple_under(&capture, sent.x - 10, sent.bottom, 260);
     Ok((lines, share))
 }
 
@@ -5799,8 +5826,18 @@ fn role_in_profile(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32)
     thread::sleep(Duration::from_secs(3));
     let profile = screen::capture(window)?;
     profile.save(&captures.join(format!("{name}.bmp")));
-    let lines = screen::read_text(&profile)?;
-    let role = first_role(&profile, &lines);
+    let mut lines = screen::read_text(&profile)?;
+    let mut role = first_role(&profile, &lines);
+    if role.is_none() {
+        // OCR of the whole window can leave out a profile drawn over a
+        // picture of its own (a festive one read nothing at all); the
+        // profile opens right of the name, and is read again from there.
+        let column = screen::read_text_in(&profile, (x + 40, 0, x + 400, profile.height), 2)?;
+        role = first_role(&profile, &column);
+        if role.is_none() {
+            lines.extend(column);
+        }
+    }
     if role.is_none() {
         let near: Vec<(&str, i32, i32)> = lines
             .iter()
@@ -6917,9 +6954,16 @@ fn emoji_list(window: HWND, captures: &Path, name: &str, query: &str) -> Result<
         .find(|line| line.text.to_lowercase().contains("matching"))
         .ok_or_else(|| format!("{name}: no emoji list opened"))?;
     let box_top = capture.height - 120;
-    Ok(lines
+    // The names, top to bottom. Phoenix 2498 shows a server emoji's server
+    // at the row's right, which OCR may read before the names: only the
+    // column under the heading's start is the list.
+    let mut names: Vec<&screen::Line> = lines
         .iter()
-        .filter(|line| line.y > heading.bottom && line.y < box_top && line.x >= heading.x - 20)
+        .filter(|line| line.y > heading.bottom && line.y < box_top && line.x >= heading.x - 20 && line.x < heading.right)
+        .collect();
+    names.sort_by_key(|line| line.y);
+    Ok(names
+        .into_iter()
         .map(|line| line.text.trim().to_owned())
         .filter(|text| !text.is_empty())
         .collect())
@@ -7400,7 +7444,8 @@ const HIDDEN_RED_THEME: &str =
 
 /// Opens @Protonn's full profile from the name at the top of the test DM,
 /// saves it as `name` and closes it again. Returns the capture and the
-/// "Member Since" heading in its card.
+/// "Member Since" heading in its card, or the "Friends Since" one under
+/// it when OCR misses the first.
 fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen::Capture, screen::Line)> {
     let lines = shown(window, captures, &format!("{name}-dm"))?;
     // The name in the conversation's header bar, left of its buttons.
@@ -7437,9 +7482,16 @@ fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen
         if let Some(since) = lines.iter().filter(heading).min_by_key(|line| line.y) {
             return Ok((capture, since.clone()));
         }
+        // On a red theme OCR can miss "Member Since" altogether. "Friends
+        // Since", the next heading down, then places the card: a row of
+        // text lower, the band above it is still the card.
+        let friends = |line: &&screen::Line| squeezed(&line.text).trim_start_matches(|c: char| !c.is_alphanumeric()) == "friendssince";
+        if let Some(since) = lines.iter().filter(friends).min_by_key(|line| line.y) {
+            return Ok((capture, since.clone()));
+        }
         read = lines.into_iter().map(|line| line.text).collect();
     }
-    Err(format!("@{}'s profile did not open; the window reads {read:?}", crate::live::CONVERSATION))
+    Err(format!("@{}'s profile did not open, or its card reads no Since heading; the window reads {read:?}", crate::live::CONVERSATION))
 }
 
 /// The share of the profile card above `since` (its "Member Since"
@@ -7818,4 +7870,16 @@ fn clean_the_channel_list(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     switch_off(phoenix, captures, "protonncord.clean-channel-name", "no plugin names channels any more")?;
     wait_for(&format!("{NAME}-off"), &|now| now.is_empty(), "switched off, the list shows Phoenix's names again")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn puts_back_digits_read_as_letters() {
+        assert_eq!(as_digits("1796S37672"), "1796537672");
+        assert_eq!(as_digits("l79O"), "1790");
+        assert_eq!(as_digits("1796537672"), "1796537672");
+    }
 }
