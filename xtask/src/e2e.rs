@@ -761,7 +761,8 @@ fn broken_themes(ui: &Ui, themes: &std::path::Path) -> Result {
     write("damaged", "sky.png", b"\x89PNG\r\n\x1a\nthis is not an image")?;
     for (what, name, test) in [
         ("JSON that ends too early", "broken-unclosed", (|text: &str| loose(text).contains("endstoo")) as fn(&str) -> bool),
-        ("a theme without a name", "broken-nameless", |text: &str| loose(text).contains("hasnoname")),
+        // "theme.json has no name" wraps before "name" in a narrow column.
+        ("a theme without a name", "broken-nameless", |text: &str| loose(text).contains("hasno")),
         ("a colour that is not one", "broken-colour", |text: &str| loose(text).contains("isnota")),
         ("a CSS theme", "broken-css", |text: &str| loose(text).contains("thisisacsstheme")),
     ] {

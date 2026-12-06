@@ -79,7 +79,7 @@ use windows::{
     },
     core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, s},
 };
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
 
 /// How the image fills the window.
@@ -196,7 +196,8 @@ struct Stale {
 /// GPUI's progress through a frame on one device context.
 struct Frame {
     context: usize,
-    /// The swap chain of the window back buffer last bound, by COM identity.
+    /// The swap chain or composition surface of the window back buffer
+    /// last bound, by COM identity.
     chain: usize,
     /// The size of the back buffer bound now, when it belongs to a window
     /// with a background layer.
@@ -276,9 +277,39 @@ static CONTENT_SETTERS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// Each patched swap chain vtable with the `Present` and `Present1` it held.
 static PRESENTERS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 static PRESENTERS_1: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// The swap chain each of Phoenix's visuals shows, by COM identity; the
-/// newest last.
+/// Each patched composition surface vtable with the `BeginDraw` and
+/// `EndDraw` it held.
+static DRAW_BEGINNERS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static DRAW_ENDERS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// The swap chain or composition surface each of Phoenix's visuals shows,
+/// by COM identity; the newest last.
 static CONTENTS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Each patched composition visual vtable with the `AddVisual` it held.
+static CHILD_ADDERS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Each of Phoenix's visuals added to another, with that one, by COM
+/// identity; the newest last.
+static PARENTS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Visuals remembered in `PARENTS`.
+const MAX_PARENTS: usize = 256;
+/// Composition surfaces being drawn, the newest last.
+static DRAWS: Mutex<Vec<Draw>> = Mutex::new(Vec::new());
+/// Draws remembered in `DRAWS`: one per window at a time.
+const MAX_DRAWS: usize = 16;
+
+/// A composition surface GPUI is drawing to, between `BeginDraw` and
+/// `EndDraw`: since 2498 a window's root shows a virtual surface, which
+/// GPUI draws through a texture `BeginDraw` gives it, not a swap chain.
+struct Draw {
+    /// The texture, by COM identity.
+    texture: usize,
+    /// The surface, by COM identity.
+    surface: usize,
+    /// Where the draw is in the texture; `BeginDraw` may give part of a
+    /// larger one.
+    area: RECT,
+    /// The immediate context of the texture's device, which draws it.
+    context: usize,
+}
 /// Visuals remembered in `CONTENTS`; Phoenix makes one per window.
 const MAX_CONTENTS: usize = 64;
 /// Windows with a second composition target below GPUI's, which Phoenix
@@ -315,6 +346,9 @@ type CreateCompositionFn = unsafe extern "system" fn(*mut c_void, *const GUID, *
 type CreateTargetFn = unsafe extern "system" fn(*mut c_void, *mut c_void, i32, *mut *mut c_void) -> i32;
 type SetRootFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
 type SetContentFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+type AddVisualFn = unsafe extern "system" fn(*mut c_void, *mut c_void, i32, *mut c_void) -> i32;
+type BeginDrawFn = unsafe extern "system" fn(*mut c_void, *const RECT, *const GUID, *mut *mut c_void, *mut POINT) -> i32;
+type EndDrawFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
 /// `E_FAIL`, for a detour that lost its original.
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
@@ -335,7 +369,16 @@ pub(crate) struct Recolour {
     pub(crate) surfaces: bool,
     /// How saturated they are, 0 to 1.
     pub(crate) saturation: f32,
+    /// The theme's colours for the panels Phoenix paints in the client
+    /// theme's fills alone: at the window's edges, and the rest.
+    pub(crate) bare: [Option<[f32; 3]>; 2],
+    /// The hues and saturations of the theme's surface colours, which are
+    /// never the client theme's.
+    pub(crate) own: [Option<[f32; 2]>; OWN_KEPT],
 }
+
+/// How many of a theme's surface colours `Recolour` keeps.
+pub(crate) const OWN_KEPT: usize = 12;
 
 static RECOLOUR: RwLock<Option<Recolour>> = RwLock::new(None);
 /// Whether `RECOLOUR` holds anything, for the per-frame hooks.
@@ -352,6 +395,12 @@ pub(crate) fn set_recolour(recolour: Option<Recolour>) {
         }
         *current = recolour;
         RECOLOURING.store(recolour.is_some(), Ordering::Release);
+    }
+    // Where the last theme's surfaces were says nothing of this one's.
+    {
+        let mut client = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
+        client.surfaces.clear();
+        client.themed.clear();
     }
     redraw_windows();
 }
@@ -862,12 +911,46 @@ fn target_of(context: *mut c_void) -> Option<(f32, f32)> {
     if !TRACKING.load(Ordering::Acquire) || !drawing() || away(context) {
         return None;
     }
-    FRAMES
+    let bound = FRAMES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .find(|frame| frame.context == context as usize)
-        .and_then(|frame| frame.target)
+        .and_then(|frame| frame.target);
+    bound.or_else(drawn_window)
+}
+
+/// The size of the window whose surface GPUI is drawing now, between
+/// `BeginDraw` and `EndDraw`. Since 2498 GPUI uploads a frame's records
+/// before it binds the surface's texture, so they are not seen as a
+/// window's by the bind.
+fn drawn_window() -> Option<(f32, f32)> {
+    let size = *LAST_DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    probe_step("records taken to be the window's whose surface was drawn last");
+    size
+}
+
+/// The size of the window whose composition surface GPUI began drawing
+/// last, if it shows a background layer: since 2498 GPUI uploads a frame's
+/// records before `BeginDraw`, so they are taken to be that window's.
+static LAST_DRAWN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+/// Notes the window a surface's draw is for, as [`LAST_DRAWN`].
+fn note_drawn(surface: usize) {
+    let known = WINDOWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|window| window.chain == surface && window.tree.is_some())
+        .map(|window| window.hwnd);
+    let size = known
+        .or_else(|| surface_window(surface))
+        .filter(|&hwnd| underlaid(hwnd))
+        .and_then(client_size)
+        .map(|(width, height)| (width as f32, height as f32));
+    // A window without one takes the guess away: its records are not
+    // recoloured as another's.
+    *LAST_DRAWN.lock().unwrap_or_else(PoisonError::into_inner) = size;
 }
 
 /// Remembers the quad buffers GPUI maps while it draws over a background.
@@ -991,16 +1074,19 @@ unsafe extern "system" fn unmap_detour(context: *mut c_void, resource: *mut c_vo
         };
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             if recolour.is_some() {
-                probe_panels(quads, width, height);
+                probe_panels(quads, width, height, "before");
             }
             if let Some(recolour) = recolour {
                 // Over a background the panels are faded next, in the
                 // colour `panels` says.
                 let recolour = Recolour { panels: recolour.panels.filter(|_| active.is_none()), ..recolour };
                 recolour_panels(quads, width, height, recolour);
+                probe_panels(quads, width, height, "after");
             }
             if let Some((surfaces, panels)) = active {
+                probe_panels(quads, width, height, "unfaded");
                 fade_panels(quads, width, height, surfaces, crate::palette::surface_alphas(), panels);
+                probe_panels(quads, width, height, "faded");
             }
         }));
     }
@@ -1022,10 +1108,14 @@ struct Fill {
     /// What it covers, its bounds within its content mask: left, top,
     /// right, bottom.
     rect: [f32; 4],
+    /// Its bounds, before its content mask: left, top, right, bottom.
+    bounds: [f32; 4],
     /// Its opacity where a gradient starts and where it ends; the same for
     /// a solid fill.
     alpha: [f32; 2],
     gradient: bool,
+    /// Whether it is in a surface colour the palette lowered.
+    token: bool,
 }
 
 /// Fills of one size over one another: a panel as Phoenix paints it.
@@ -1036,6 +1126,10 @@ struct Stack {
     rect: [f32; 4],
     /// Whether nothing shows through them.
     opaque: bool,
+    /// Whether fills clipped to less of it joined it, as a gradient of a
+    /// 2498 client theme's does: its fill that shows is clipped to all of
+    /// it.
+    merged: bool,
 }
 
 /// Fades Phoenix's base layer (draw order 1) for a background, so that the
@@ -1135,8 +1229,9 @@ fn fade_panels(
         if !alpha.iter().all(|alpha| alpha.is_finite()) {
             continue;
         }
+        let token = !gradient && lowered(alpha[0]);
         let alpha = alpha.map(|alpha| if lowered(alpha) { 1.0 } else { alpha.clamp(0.0, 1.0) });
-        layers.push(Fill { start: index * QUAD_WORDS, rect: covers, alpha, gradient });
+        layers.push(Fill { start: index * QUAD_WORDS, rect: covers, bounds, alpha, gradient, token });
     }
 
     let mut stacks: Vec<Stack> = Vec::new();
@@ -1156,13 +1251,61 @@ fn fade_panels(
                     bottom.min(layer.rect[3]),
                 ];
             }
-            None => stacks.push(Stack { fills: vec![index], rect: layer.rect, opaque: false }),
+            None => stacks.push(Stack { fills: vec![index], rect: layer.rect, opaque: false, merged: false }),
         }
     }
-    for stack in &mut stacks {
-        stack.opaque = (0..2).all(|end| {
+    let opaque = |stack: &Stack| {
+        (0..2).all(|end| {
             let through: f32 = stack.fills.iter().map(|&fill| 1.0 - layers[fill].alpha[end]).product();
             through <= 1.0 - OPAQUE
+        })
+    };
+    for stack in &mut stacks {
+        stack.opaque = opaque(stack);
+    }
+    // Since 2498 a panel's fills are not all clipped alike: a gradient
+    // client theme's gradient may cover less of the panel than the fills
+    // under it, though its bounds are the panel's. Such fills, see-through
+    // alone, join the opaque stack they lie in.
+    let mut index = 0;
+    while index < stacks.len() {
+        let joins = if stacks[index].opaque {
+            None
+        } else {
+            stacks.iter().position(|other| {
+                let inside = (0..2).all(|at| other.rect[at] <= stacks[index].rect[at] + 1.0)
+                    && (2..4).all(|at| other.rect[at] >= stacks[index].rect[at] - 1.0);
+                let same = stacks[index].fills.iter().all(|&fill| {
+                    other.fills.iter().any(|&known| {
+                        layers[known].bounds.iter().zip(&layers[fill].bounds).all(|(a, b)| (a - b).abs() <= SAME)
+                    })
+                });
+                other.opaque && !std::ptr::eq(other, &stacks[index]) && inside && same
+            })
+        };
+        match joins {
+            Some(into) => {
+                let joined = stacks.remove(index);
+                let into = if into > index { into - 1 } else { into };
+                stacks[into].fills.extend(joined.fills);
+                stacks[into].merged = true;
+            }
+            None => index += 1,
+        }
+    }
+    // Since 2498 the fills' order in the buffer is not the order they are
+    // painted in: a stack is taken as Phoenix paints a panel, token
+    // surfaces, then other opaque fills, then gradients over them, then
+    // tints; in the buffer's order within each.
+    for stack in &mut stacks {
+        stack.fills.sort_by_key(|&fill| {
+            let layer = &layers[fill];
+            match (layer.token, layer.gradient, layer.alpha[0] >= OPAQUE) {
+                (true, ..) => 0,
+                (false, false, true) => 1,
+                (false, true, _) => 2,
+                (false, false, false) => 3,
+            }
         });
     }
     let whole = |rect: &[f32; 4]| {
@@ -1310,13 +1453,21 @@ fn fade_panels(
             }
             Some(carrier)
         };
-        let (Some(parts), Some(carrier)) = (parts, carrier) else {
+        let Some(carrier) = carrier else {
             continue;
         };
         let from = layers[carrier].start;
+        let Some(parts) = parts else {
+            if stack.merged {
+                let [left, top, right, bottom] = stack.rect;
+                quads[from + QUAD_MASK..from + QUAD_MASK + 4]
+                    .copy_from_slice(&[left, top, right - left, bottom - top].map(f32::to_bits));
+            }
+            continue;
+        };
         let mut copy = [0u32; QUAD_WORDS];
         copy.copy_from_slice(&quads[from..from + QUAD_WORDS]);
-        let mask = rect(&copy, QUAD_MASK);
+        let mask = if stack.merged { stack.rect } else { rect(&copy, QUAD_MASK) };
         let mut spare = stack.fills.iter().copied().filter(|&fill| fill != carrier);
         for (index, part) in parts.iter().enumerate() {
             let to = match index {
@@ -1349,9 +1500,11 @@ fn panel_stacks(quads: &[u32], width: f32, height: f32) -> Vec<([f32; 4], Vec<us
         if quad[QUAD_ORDER] == QUAD_UNUSED || quad[QUAD_ORDER] > 1 || quad[QUAD_TAG] > 1 {
             continue;
         }
+        // By the fill's own bounds, not its content mask: since 2498 a
+        // client theme's gradient comes with another mask than the fills
+        // under it, though it paints the same panel.
         let [x, y, w, h] = [0, 1, 2, 3].map(|at| float(quad[QUAD_BOUNDS + at]));
-        let [mx, my, mw, mh] = [0, 1, 2, 3].map(|at| float(quad[QUAD_MASK + at]));
-        let covers = [x.max(mx).max(0.0), y.max(my).max(0.0), (x + w).min(mx + mw).min(width), (y + h).min(my + mh).min(height)];
+        let covers = [x.max(0.0), y.max(0.0), (x + w).min(width), (y + h).min(height)];
         let (w, h) = (covers[2] - covers[0], covers[3] - covers[1]);
         // A NaN fails every comparison.
         let panel = w >= THICK && h >= THICK && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE);
@@ -1369,7 +1522,7 @@ fn panel_stacks(quads: &[u32], width: f32, height: f32) -> Vec<([f32; 4], Vec<us
 /// The hues and saturations of a gradient client theme's fills, as last
 /// seen in the panels: its opaque colours and its gradients.
 static CLIENT: Mutex<ClientColours> =
-    Mutex::new(ClientColours { solids: Vec::new(), gradients: Vec::new(), surfaces: Vec::new() });
+    Mutex::new(ClientColours { solids: Vec::new(), gradients: Vec::new(), surfaces: Vec::new(), themed: Vec::new() });
 
 struct ClientColours {
     solids: Vec<[f32; 2]>,
@@ -1377,6 +1530,9 @@ struct ClientColours {
     /// The panels in the theme's own surface colours, as last seen: what
     /// each covers, and the colour it shows (hue, saturation, lightness).
     surfaces: Vec<([f32; 4], [u32; 3])>,
+    /// Of those, the token surfaces: what the client theme's fills over
+    /// them hide to show.
+    themed: Vec<[f32; 4]>,
 }
 
 /// How many of each `CLIENT` keeps: a client theme has a few.
@@ -1421,38 +1577,111 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
     }
     let alpha = |quad: &[u32], at: usize| f32::from_bits(quad[at + 3]);
     let hue = |quad: &[u32], at: usize| [f32::from_bits(quad[at]), f32::from_bits(quad[at + 1])];
+    let opaque = |quad: &[u32]| quad[QUAD_TAG] == 0 && alpha(quad, QUAD_SOLID) >= 0.999;
     let stacks = panel_stacks(quads, width, height);
     let mut client = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
-    // The stacks with surfaces of the theme's, by what they cover, and the
-    // colour each shows.
-    let mut themed: Vec<[f32; 4]> = Vec::new();
-    let mut surfaces: Vec<([f32; 4], [u32; 3])> = Vec::new();
-    for (rect, fills) in &stacks {
-        let Some(first) = fills.iter().position(|&start| quads[start + QUAD_TAG] == 1) else {
-            themed.push(*rect);
-            continue;
-        };
-        let under = first.checked_sub(1).filter(|&below| {
-            let quad = &quads[fills[below]..];
-            quad[QUAD_TAG] == 0 && alpha(quad, QUAD_SOLID) >= 0.999
-        });
-        let theirs = under.unwrap_or(first);
-        let shown = fills[..theirs].iter().rev().find(|&&start| alpha(&quads[start..], QUAD_SOLID) > 0.0);
-        let over_mine = themed.iter().any(|known| {
-            known[0] <= rect[0] + 1.0 && known[1] <= rect[1] + 1.0 && known[2] >= rect[2] - 1.0 && known[3] >= rect[3] - 1.0
-        });
-        if let Some(&start) = shown {
-            themed.push(*rect);
-            surfaces.push((*rect, [0, 1, 2].map(|at| quads[start + QUAD_SOLID + at])));
-        }
-        for (count, &start) in fills[theirs..].iter().enumerate() {
-            let quad = &mut quads[start..start + QUAD_WORDS];
-            match quad[QUAD_TAG] {
-                0 => learn(&mut client.solids, hue(quad, QUAD_SOLID)),
-                _ => learn(&mut client.gradients, hue(quad, QUAD_STOPS[0])),
+    let own_colours: Vec<[f32; 2]> = recolour.own.iter().flatten().copied().collect();
+    let own = |colour: [f32; 2]| near_any(&own_colours, colour);
+    // The client theme's opaque colour, learnt first from every stack: the
+    // one opaque fill clipped as a gradient of the stack is, or else the
+    // opaque fill painted just before the first gradient.
+    for (_, fills) in &stacks {
+        for &gradient in fills.iter().filter(|&&start| quads[start + QUAD_TAG] == 1) {
+            let mut alike = fills.iter().filter(|&&start| {
+                opaque(&quads[start..]) && quads[start + QUAD_MASK..start + QUAD_MASK + 4] == quads[gradient + QUAD_MASK..gradient + QUAD_MASK + 4]
+            });
+            if let (Some(&only), None) = (alike.next(), alike.next()) {
+                let colour = hue(&quads[only..], QUAD_SOLID);
+                if !own(colour) {
+                    learn(&mut client.solids, colour);
+                }
             }
-            recolour_fill(quad, count == 0, recolour.surfaces && (shown.is_some() || over_mine), recolour);
+            learn(&mut client.gradients, hue(&quads[gradient..], QUAD_STOPS[0]));
         }
+        if let Some(first) = fills.iter().position(|&start| quads[start + QUAD_TAG] == 1) {
+            if let Some(&under) = first.checked_sub(1).map(|below| &fills[below]).filter(|&&under| opaque(&quads[under..])) {
+                let colour = hue(&quads[under..], QUAD_SOLID);
+                if !own(colour) {
+                    learn(&mut client.solids, colour);
+                }
+            }
+        }
+    }
+    // Since 2498 the order of the fills in the buffer is not the order they
+    // are painted in, so each stack is taken as a whole: its gradients and
+    // its opaque fills in the client theme's colour are the client
+    // theme's; any other opaque fill is a token surface it covers. Where a
+    // stack has one, or lies over a stack that has, the theme's surfaces
+    // show once the client theme's fills go. Phoenix paints some panels,
+    // such as the chat, in the client theme's fills alone; those take the
+    // theme's own base colour.
+    let theirs = |quad: &[u32]| quad[QUAD_TAG] == 1 || (opaque(quad) && near_any(&client.solids, hue(quad, QUAD_SOLID)));
+    let clipped = |quad: &[u32]| {
+        let [x, y, w, h] = [0, 1, 2, 3].map(|at| f32::from_bits(quad[QUAD_BOUNDS + at]));
+        let [mx, my, mw, mh] = [0, 1, 2, 3].map(|at| f32::from_bits(quad[QUAD_MASK + at]));
+        [x.max(mx).max(0.0), y.max(my).max(0.0), (x + w).min(mx + mw).min(width), (y + h).min(my + mh).min(height)]
+    };
+    // A token surface is opaque, or as opaque as the palette leaves the
+    // surfaces under a background; a hover's tint over a panel is neither.
+    let lowered = crate::palette::surface_alphas();
+    let token = |quad: &[u32]| {
+        let alpha = alpha(quad, QUAD_SOLID);
+        quad[QUAD_TAG] == 0 && (alpha >= 0.9 || lowered.iter().any(|&lowered| (alpha - lowered).abs() < 1e-3)) && !theirs(quad)
+    };
+    let mut themed: Vec<([f32; 4], [u32; 3])> = Vec::new();
+    for (_, fills) in &stacks {
+        for &start in fills {
+            let quad = &quads[start..start + QUAD_WORDS];
+            if token(quad) {
+                themed.push((clipped(quad), [0, 1, 2].map(|at| quad[QUAD_SOLID + at])));
+            }
+        }
+    }
+    let covered = |rect: [f32; 4], themed: &[[f32; 4]]| {
+        themed.iter().any(|known| {
+            known[0] <= rect[0] + 1.0 && known[1] <= rect[1] + 1.0 && known[2] >= rect[2] - 1.0 && known[3] >= rect[3] - 1.0
+        })
+    };
+    let mut surfaces = themed.clone();
+    let themed: Vec<[f32; 4]> = themed.into_iter().map(|(rect, _)| rect).collect();
+    // The client theme's fills of each stack, by what they cover: since
+    // 2498 one stack can hold several panels' fills, each clipped to its
+    // own.
+    let mut groups: Vec<([f32; 4], Vec<usize>)> = Vec::new();
+    for (_, fills) in &stacks {
+        let first = groups.len();
+        for &start in fills.iter().filter(|&&start| theirs(&quads[start..])) {
+            let rect = clipped(&quads[start..]);
+            match groups[first..].iter_mut().find(|(known, _)| known.iter().zip(&rect).all(|(a, b)| (a - b).abs() <= 2.0)) {
+                Some((_, mine)) => mine.push(start),
+                None => groups.push((rect, vec![start])),
+            }
+        }
+    }
+    for (rect, mine) in groups {
+        let under = covered(rect, &themed) || covered(rect, &client.themed);
+        // A panel the theme's surfaces do not reach: the window's edges
+        // (the title bar, the server list) in its lowest base colour, the
+        // rest in the one above.
+        let bare = recolour.bare[usize::from(rect[0] > 1.0 && rect[1] > 1.0)].filter(|_| recolour.surfaces && !under);
+        let colour = recolour
+            .panels
+            .or(bare)
+            .map(|[hue, saturation, lightness]| [hue, saturation * recolour.saturation, lightness]);
+        let carrier = mine.iter().copied().find(|&start| quads[start + QUAD_TAG] == 0).unwrap_or(mine[0]);
+        for &start in &mine {
+            let quad = &mut quads[start..start + QUAD_WORDS];
+            match colour {
+                Some(colour) if start == carrier => paint(quad, colour),
+                _ => recolour_fill(quad, colour.is_some() || (recolour.surfaces && under), recolour.saturation),
+            }
+        }
+        if let Some(colour) = colour {
+            surfaces.push((rect, colour.map(f32::to_bits)));
+        }
+    }
+    if !themed.is_empty() {
+        client.themed = themed;
     }
     if !surfaces.is_empty() {
         client.surfaces = surfaces;
@@ -1516,75 +1745,107 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
     }
 }
 
-/// Paints one of a client theme's fills: the first of a panel's takes the
-/// theme's `panels` colour and the rest go, or all of them go where the
-/// theme's own surfaces are under them (`hide`); and at the theme's
-/// saturation.
-fn recolour_fill(quad: &mut [u32], first: bool, hide: bool, recolour: Recolour) {
-    let colours = [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]];
-    match recolour.panels {
-        // The client theme's first fill takes the one colour, solid.
-        Some(colour) if first => {
-            for at in colours {
-                quad[at..at + 3].copy_from_slice(&colour.map(f32::to_bits));
-                quad[at + 3] = 1.0f32.to_bits();
-            }
-        }
-        Some(_) => {
-            for at in colours {
-                quad[at + 3] = 0;
-            }
-        }
-        None if hide => {
-            for at in colours {
-                quad[at + 3] = 0;
-            }
-        }
-        None => {}
+/// Paints one of a client theme's fills opaque in `colour`.
+fn paint(quad: &mut [u32], colour: [f32; 3]) {
+    quad[QUAD_TAG] = 0;
+    for at in [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]] {
+        quad[at..at + 3].copy_from_slice(&colour.map(f32::to_bits));
+        quad[at + 3] = 1.0f32.to_bits();
     }
-    if recolour.saturation < 1.0 {
+}
+
+/// Hides one of a client theme's fills, or brings it to the theme's
+/// saturation.
+fn recolour_fill(quad: &mut [u32], hide: bool, saturation: f32) {
+    let colours = [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]];
+    if hide {
         for at in colours {
-            let saturation = f32::from_bits(quad[at + 1]);
-            if saturation.is_finite() {
-                quad[at + 1] = (saturation * recolour.saturation).to_bits();
+            quad[at + 3] = 0;
+        }
+    } else if saturation < 1.0 {
+        for at in colours {
+            let value = f32::from_bits(quad[at + 1]);
+            if value.is_finite() {
+                quad[at + 1] = (value * saturation).to_bits();
             }
         }
     }
 }
 
-/// Logs the panels' fills now and then, under `PROTONCORD_PROBE_PANELS`.
-fn probe_panels(quads: &[u32], width: f32, height: f32) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    static WANTED: OnceLock<bool> = OnceLock::new();
-    if !*WANTED.get_or_init(|| std::env::var_os("PROTONCORD_PROBE_PANELS").is_some()) {
+/// Logs each step of the frame hooks the first time it is taken, under
+/// `PROTONCORD_PROBE_PANELS`: the step a new build no longer reaches.
+fn probe_step(step: &str) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if !probing() {
         return;
     }
-    {
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
-            return;
-        }
-        *last = Some(Instant::now());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.len() >= 64 || seen.iter().any(|known| known == step) {
+        return;
+    }
+    seen.push(step.to_owned());
+    drop(seen);
+    crate::log("theme", "INFO", &format!("frame step: {step}"));
+}
+
+/// Whether `PROTONCORD_PROBE_PANELS` asks for the frame hooks' probes.
+fn probing() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("PROTONCORD_PROBE_PANELS").is_some())
+}
+
+/// Logs each new set of the base layer's fills under four points of the
+/// window (the chat, the server list, the title bar and the sidebar),
+/// `before` and `after` the recolour, under `PROTONCORD_PROBE_PANELS`.
+fn probe_panels(quads: &[u32], width: f32, height: f32, label: &str) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if !probing() {
+        return;
     }
     let float = |word: u32| f32::from_bits(word);
-    let mut lines = vec![format!("panels in {width}x{height}:")];
-    for (_, fills) in panel_stacks(quads, width, height) {
-        let quad = &quads[fills[0]..];
-        let rect = [0, 1, 2, 3].map(|at| float(quad[QUAD_BOUNDS + at]).round());
-        let described: Vec<String> = fills
+    let mut lines = vec![format!("{label} {} quads in {width}x{height}:", quads.len() / QUAD_WORDS)];
+    for (index, quad) in quads.chunks_exact(QUAD_WORDS).enumerate() {
+        if quad[QUAD_ORDER] == QUAD_UNUSED || quad[QUAD_TAG] > 1 {
+            continue;
+        }
+        let bounds = [0, 1, 2, 3].map(|at| float(quad[QUAD_BOUNDS + at]));
+        let mask = [0, 1, 2, 3].map(|at| float(quad[QUAD_MASK + at]));
+        let inside = |[x, y]: [f32; 2]| {
+            [bounds, mask].iter().all(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+        };
+        let hits: Vec<usize> = [[800.0, 1000.0], [30.0, 1000.0], [800.0, 15.0], [250.0, 1000.0]]
             .iter()
-            .map(|&start| {
-                let quad = &quads[start..];
-                let hsla = |at: usize| format!("{:.2},{:.2},{:.2},{:.2}", float(quad[at]), float(quad[at + 1]), float(quad[at + 2]), float(quad[at + 3]));
-                match quad[QUAD_TAG] {
-                    0 => format!("solid {}", hsla(QUAD_SOLID)),
-                    _ => format!("gradient {} -> {}", hsla(QUAD_STOPS[0]), hsla(QUAD_STOPS[1])),
-                }
-            })
+            .enumerate()
+            .filter(|&(_, point)| inside(*point))
+            .map(|(at, _)| at)
             .collect();
-        lines.push(format!("  {rect:?}: {}", described.join(" | ")));
+        if hits.is_empty() || bounds[2] < 24.0 || bounds[3] < 24.0 {
+            continue;
+        }
+        let hsla = |at: usize| format!("{:.2},{:.2},{:.2},{:.2}", float(quad[at]), float(quad[at + 1]), float(quad[at + 2]), float(quad[at + 3]));
+        let kind = match quad[QUAD_TAG] {
+            0 => format!("solid {}", hsla(QUAD_SOLID)),
+            _ => format!("gradient {} -> {}", hsla(QUAD_STOPS[0]), hsla(QUAD_STOPS[1])),
+        };
+        let words: Vec<String> = quad[QUAD_TAG + 1..QUAD_SOLID].iter().chain(&quad[QUAD_STOPS[1] + 4..QUAD_STOPS[1] + 8]).map(|w| format!("{w:x}")).collect();
+        lines.push(format!(
+            "  #{index} at {hits:?} order {} {kind} bounds {:?} mask {:?} extra {}",
+            quad[QUAD_ORDER],
+            bounds.map(f32::round),
+            mask.map(f32::round),
+            words.join(",")
+        ));
     }
-    crate::log("theme", "INFO", &lines.join("\n"));
+    // Each new set of fills once, by what they are, not where they sit.
+    let key: String = lines[1..].iter().map(|line| line.split_once(" order ").map_or("", |(_, rest)| rest)).collect();
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if lines.len() < 2 || seen.len() >= 80 || seen.iter().any(|known| *known == format!("{label}{key}")) {
+        return;
+    }
+    seen.push(format!("{label}{key}"));
+    drop(seen);
+    crate::log("theme", "INFO", &lines.join("
+"));
 }
 
 /// `rect` without `covers`, as rectangles that do not overlap: the cells of
@@ -1698,10 +1959,14 @@ fn identity(object: &impl Interface) -> Option<usize> {
 
 /// The back buffer of a window that shows a background, as GPUI bound it.
 struct Bound {
+    /// The window's swap chain or composition surface, by COM identity.
     chain: usize,
+    /// The window's size, which GPUI's scene is laid out in.
     size: (f32, f32),
     context: ID3D11DeviceContext1,
     view: ID3D11View,
+    /// For a surface, where its draw is in the texture bound.
+    area: Option<RECT>,
 }
 
 /// `view` as the back buffer of a window that shows a background, if it is
@@ -1712,6 +1977,38 @@ unsafe fn window_target(context: *mut c_void, view: *mut c_void) -> Option<Bound
     unsafe {
         let view = ID3D11RenderTargetView::from_raw_borrowed(&view)?;
         let resource = view.GetResource().ok()?;
+        let texture = identity(&resource)?;
+        let drawn = DRAWS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|draw| draw.texture == texture)
+            .map(|draw| (draw.surface, draw.area));
+        if let Some((surface, area)) = drawn {
+            probe_step("bound a surface's draw");
+            let known = WINDOWS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|window| window.chain == surface && window.tree.is_some())
+                .map(|window| window.hwnd);
+            let hwnd = known.or_else(|| surface_window(surface))?;
+            probe_step("the surface is a window's");
+            if !underlaid(hwnd) {
+                return None;
+            }
+            let (width, height) = client_size(hwnd)?;
+            probe_step("the surface is an underlaid window's");
+            return Some(Bound {
+                chain: surface,
+                size: (width as f32, height as f32),
+                context: ID3D11DeviceContext::from_raw_borrowed(&context)?.cast().ok()?,
+                view: view.cast().ok()?,
+                area: Some(area),
+            });
+        }
+        probe_step("bound a texture that is not a surface's draw");
         let usage = resource.cast::<IDXGIResource>().ok()?.GetUsage().ok()?;
         if usage.0 & DXGI_USAGE_BACK_BUFFER.0 == 0 {
             return None;
@@ -1734,6 +2031,7 @@ unsafe fn window_target(context: *mut c_void, view: *mut c_void) -> Option<Bound
             size: (desc.Width as f32, desc.Height as f32),
             context: ID3D11DeviceContext::from_raw_borrowed(&context)?.cast().ok()?,
             view: view.cast().ok()?,
+            area: None,
         })
     }
 }
@@ -1794,7 +2092,30 @@ unsafe extern "system" fn bind_detour(
         }
     };
     if let (Some(rect), Some(bound)) = (clear, bound) {
-        if showing {
+        // A surface's texture may hold more than its draw: only that is
+        // cleared, and only all of it counts as the whole window.
+        let (rect, whole) = match bound.area {
+            Some(area) => {
+                let rect = rect.map_or(area, |rect| RECT {
+                    left: rect.left.max(area.left),
+                    top: rect.top.max(area.top),
+                    right: rect.right.min(area.right),
+                    bottom: rect.bottom.min(area.bottom),
+                });
+                let whole = rect == area;
+                (Some(rect), whole)
+            }
+            None => {
+                let whole = rect.is_none_or(|rect| {
+                    rect.left <= 0
+                        && rect.top <= 0
+                        && rect.right as f32 >= bound.size.0
+                        && rect.bottom as f32 >= bound.size.1
+                });
+                (rect, whole)
+            }
+        };
+        if showing && rect.is_none_or(|rect| rect.right > rect.left && rect.bottom > rect.top) {
             // SAFETY: clears the view GPUI just bound, outside the scissor
             // it keeps for its own draws.
             unsafe {
@@ -1803,9 +2124,6 @@ unsafe extern "system" fn bind_detour(
                     .ClearView(&bound.view, &[0.0; 4], rect.as_ref().map(std::slice::from_ref));
             }
         }
-        let whole = rect.is_none_or(|rect| {
-            rect.left <= 0 && rect.top <= 0 && rect.right as f32 >= bound.size.0 && rect.bottom as f32 >= bound.size.1
-        });
         if whole && STALE_COUNT.load(Ordering::Acquire) != 0 {
             // GPUI draws this window whole: nothing of a stale frame stays.
             let mut stale = STALE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1921,14 +2239,17 @@ unsafe extern "system" fn scissor_detour(context: *mut c_void, count: u32, rects
     frame.fresh = true;
 }
 
-/// Starts the next frame of a swap chain that was just presented. After a
-/// window's frame, the context hooks go back in if Direct3D took them out
-/// in a way the swap hook does not see.
+/// Whether the end of a frame has anything to do.
+fn frames_followed() -> bool {
+    STALE_COUNT.load(Ordering::Acquire) != 0
+        || drawing()
+        || AWAY.load(Ordering::Acquire) != 0
+        || TRACKING.load(Ordering::Acquire)
+}
+
+/// Starts the next frame of a swap chain that was just presented.
 unsafe fn presented(chain: *mut c_void) {
-    let stale = STALE_COUNT.load(Ordering::Acquire) != 0;
-    let showing = stale || drawing();
-    let swapped = AWAY.load(Ordering::Acquire) != 0;
-    if !showing && !swapped && !TRACKING.load(Ordering::Acquire) {
+    if !frames_followed() {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -1947,7 +2268,7 @@ unsafe fn presented(chain: *mut c_void) {
             .iter()
             .any(|window| window.chain == chain);
         // SAFETY: COM queries on the live swap chain.
-        let context = (window && (showing || swapped))
+        let context = window
             .then(|| unsafe {
                 unknown
                     .cast::<IDXGISwapChain>()
@@ -1956,29 +2277,48 @@ unsafe fn presented(chain: *mut c_void) {
                     .ok()
             })
             .flatten();
-        if let Some(context) = context {
-            let settled = settle(context.as_raw());
-            // SAFETY: this thread is the one drawing with the context.
-            let hooked = showing && unsafe { patch_context(context.as_raw()) };
-            if showing && (settled || hooked) {
-                unhooked();
-            }
-        }
-        {
-            let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
-            for frame in frames.iter_mut().filter(|frame| frame.chain == chain) {
-                frame.scissor = None;
-                frame.fresh = true;
-            }
-        }
-        if STALE_COUNT.load(Ordering::Acquire) != 0 {
-            // The window's next frame starts after it went stale.
-            let mut stale = STALE.lock().unwrap_or_else(PoisonError::into_inner);
-            for (_, armed) in stale.windows.iter_mut().filter(|(known, _)| *known == chain) {
-                *armed = true;
-            }
-        }
+        // SAFETY: the swap chain's device's context, which drew its frame.
+        unsafe { frame_ended(chain, context.as_ref().map(|context| context.as_raw() as usize)) };
     });
+}
+
+/// Starts the next frame of what a window's root shows, a swap chain or a
+/// composition surface, by COM identity, after a frame of it ended. The
+/// context hooks go back in if Direct3D took them out in a way the swap
+/// hook does not see. `context` drew the frame, if it is a window's.
+unsafe fn frame_ended(chain: usize, context: Option<usize>) {
+    let stale = STALE_COUNT.load(Ordering::Acquire) != 0;
+    let showing = stale || drawing();
+    let swapped = AWAY.load(Ordering::Acquire) != 0;
+    if !showing && !swapped && !TRACKING.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(context) = context.filter(|_| showing || swapped) {
+        let context = context as *mut c_void;
+        let settled = settle(context);
+        // SAFETY: this thread is the one drawing with the context.
+        let hooked = showing && unsafe { patch_context(context) };
+        if probing() {
+            probe_step(&format!("a frame ended: hooks put back {hooked}, showing {showing}"));
+        }
+        if showing && (settled || hooked) {
+            unhooked();
+        }
+    }
+    {
+        let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        for frame in frames.iter_mut().filter(|frame| frame.chain == chain) {
+            frame.scissor = None;
+            frame.fresh = true;
+        }
+    }
+    if STALE_COUNT.load(Ordering::Acquire) != 0 {
+        // The window's next frame starts after it went stale.
+        let mut stale = STALE.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, armed) in stale.windows.iter_mut().filter(|(known, _)| *known == chain) {
+            *armed = true;
+        }
+    }
 }
 
 unsafe extern "system" fn present_detour(chain: *mut c_void, interval: u32, flags: u32) -> i32 {
@@ -2032,6 +2372,9 @@ unsafe fn create_composition(index: usize, rendering: *mut c_void, iid: *const G
     let original: CreateCompositionFn =
         unsafe { std::mem::transmute(CREATE_COMPOSITION[index].load(Ordering::Acquire)) };
     let result = unsafe { original(rendering, iid, out) };
+    if probing() {
+        probe_step(&format!("composition device {index} made"));
+    }
     if result >= 0 && !out.is_null() {
         // SAFETY: on success `out` holds the new device.
         let device = unsafe { *out };
@@ -2061,21 +2404,111 @@ unsafe fn create_composition(index: usize, rendering: *mut c_void, iid: *const G
                     kinds.push(Device::Desktop(desktop));
                 }
                 // Visuals of a kind share a vtable; one made here stands
-                // for all of them.
+                // for all of them. A visual has a vtable per interface, and
+                // Phoenix may call `SetContent` through any of them: 2498's
+                // desktop device's visuals are used as `IDCompositionVisual2`.
                 for kind in kinds {
-                    if let Ok(visual) = kind.visual() {
-                        patch_slot(
-                            &CONTENT_SETTERS,
-                            visual.as_raw(),
-                            std::mem::offset_of!(IDCompositionVisual_Vtbl, SetContent),
-                            set_content_detour as SetContentFn as usize,
-                        );
+                    let Ok(visual) = kind.visual() else { continue };
+                    let second = visual.cast::<IDCompositionVisual2>().ok();
+                    let third = visual.cast::<IDCompositionVisual3>().ok();
+                    let pointers =
+                        [Some(visual.as_raw()), second.as_ref().map(Interface::as_raw), third.as_ref().map(Interface::as_raw)];
+                    for pointer in pointers.into_iter().flatten() {
+                        patch_content(pointer);
                     }
                 }
             }
         });
     }
     result
+}
+
+/// Hooks `SetContent` and `AddVisual` in the vtable of `visual`, any
+/// interface of a visual: each interface has them in the same place.
+unsafe fn patch_content(visual: *mut c_void) {
+    // SAFETY: a live visual's interface pointer.
+    unsafe {
+        patch_slot(
+            &CONTENT_SETTERS,
+            visual,
+            std::mem::offset_of!(IDCompositionVisual_Vtbl, SetContent),
+            set_content_detour as SetContentFn as usize,
+        );
+        patch_slot(
+            &CHILD_ADDERS,
+            visual,
+            std::mem::offset_of!(IDCompositionVisual_Vtbl, AddVisual),
+            add_visual_detour as AddVisualFn as usize,
+        );
+    }
+}
+
+/// Passes the call through, and remembers which visual `child` went in:
+/// since 2498 a window's surface is shown by a visual under GPUI's root.
+unsafe extern "system" fn add_visual_detour(
+    parent: *mut c_void,
+    child: *mut c_void,
+    above: i32,
+    reference: *mut c_void,
+) -> i32 {
+    let Some(original) = original_slot(&CHILD_ADDERS, parent) else {
+        return E_FAIL;
+    };
+    // SAFETY: the slot held this function, and the arguments are the caller's.
+    let result = unsafe { std::mem::transmute::<usize, AddVisualFn>(original)(parent, child, above, reference) };
+    if result >= 0 {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: the caller's live visuals, borrowed for this call.
+            let (Some(parent), Some(child)) = (unsafe {
+                (
+                    IUnknown::from_raw_borrowed(&parent).and_then(identity),
+                    IUnknown::from_raw_borrowed(&child).and_then(identity),
+                )
+            }) else {
+                return;
+            };
+            let mut parents = PARENTS.lock().unwrap_or_else(PoisonError::into_inner);
+            parents.retain(|&(known, _)| known != child);
+            if parents.len() >= MAX_PARENTS {
+                parents.remove(0);
+            }
+            parents.push((child, parent));
+        });
+    }
+    result
+}
+
+/// The window a composition surface is drawn in: the one whose root is,
+/// or holds, a visual that shows it. It becomes what the window shows.
+fn surface_window(surface: usize) -> Option<usize> {
+    /// Visuals nest a few deep.
+    const DEEPEST: usize = 16;
+    let visuals: Vec<usize> = CONTENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|&&(_, shown)| shown == surface)
+        .map(|&(visual, _)| visual)
+        .collect();
+    let parents = PARENTS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
+    for visual in visuals {
+        let mut at = visual;
+        for _ in 0..DEEPEST {
+            if let Some(window) = windows
+                .iter_mut()
+                .find(|window| window.tree.as_ref().is_some_and(|(_, _, root)| identity(root) == Some(at)))
+            {
+                window.chain = surface;
+                return Some(window.hwnd);
+            }
+            match parents.iter().rev().find(|&&(child, _)| child == at) {
+                Some(&(_, parent)) => at = parent,
+                None => break,
+            }
+        }
+    }
+    None
 }
 
 /// A composition device, of whichever kind Phoenix made.
@@ -2104,7 +2537,8 @@ struct Window {
     /// Once GPUI sets its root: the container set in its place, the host's
     /// layer and GPUI's root.
     tree: Option<(IDCompositionVisual, IDCompositionVisual, IDCompositionVisual)>,
-    /// The swap chain GPUI's root shows, by COM identity; 0 while unknown.
+    /// What GPUI's root shows, by COM identity: a swap chain, or since 2498
+    /// a composition surface; 0 while unknown.
     chain: usize,
 }
 
@@ -2207,7 +2641,18 @@ unsafe fn note_content(visual: *mut c_void, content: *mut c_void) {
         let Some(visual) = IUnknown::from_raw_borrowed(&visual).and_then(identity) else {
             return;
         };
-        let chain = IUnknown::from_raw_borrowed(&content).and_then(|content| content.cast::<IDXGISwapChain1>().ok());
+        let content = IUnknown::from_raw_borrowed(&content);
+        let chain = content.and_then(|content| content.cast::<IDXGISwapChain1>().ok());
+        if let Some(surface) = content.and_then(|content| content.cast::<IDCompositionSurface>().ok()) {
+            // Through the interfaces themselves: the pointer given may be
+            // another of the surface's, whose vtable is laid out otherwise.
+            patch_surface(surface.as_raw());
+            if let Ok(virtual_surface) = surface.cast::<IDCompositionVirtualSurface>() {
+                patch_surface(virtual_surface.as_raw());
+            }
+            probe_step("a visual shows a composition surface");
+            return note_shown(visual, identity(&surface).unwrap_or(0));
+        }
         if let Some(chain) = &chain {
             patch_slot(
                 &PRESENTERS,
@@ -2224,6 +2669,12 @@ unsafe fn note_content(visual: *mut c_void, content: *mut c_void) {
         }
         (visual, chain.as_ref().and_then(identity).unwrap_or(0))
     };
+    note_shown(visual, chain);
+}
+
+/// Remembers that `visual` shows `chain`, a swap chain or a composition
+/// surface by COM identity, or nothing (0).
+fn note_shown(visual: usize, chain: usize) {
     {
         let mut contents = CONTENTS.lock().unwrap_or_else(PoisonError::into_inner);
         contents.retain(|&(known, _)| known != visual);
@@ -2241,6 +2692,128 @@ unsafe fn note_content(visual: *mut c_void, content: *mut c_void) {
             window.chain = chain;
         }
     }
+}
+
+/// Hooks `BeginDraw` and `EndDraw` in the vtable of `surface`, any
+/// interface of a composition surface: both are in the same place in each.
+unsafe fn patch_surface(surface: *mut c_void) {
+    // SAFETY: a live surface's interface pointer.
+    unsafe {
+        patch_slot(
+            &DRAW_BEGINNERS,
+            surface,
+            std::mem::offset_of!(IDCompositionSurface_Vtbl, BeginDraw),
+            begin_draw_detour as BeginDrawFn as usize,
+        );
+        patch_slot(
+            &DRAW_ENDERS,
+            surface,
+            std::mem::offset_of!(IDCompositionSurface_Vtbl, EndDraw),
+            end_draw_detour as EndDrawFn as usize,
+        );
+    }
+}
+
+/// Passes the call through, and remembers the texture GPUI draws the
+/// surface through.
+unsafe extern "system" fn begin_draw_detour(
+    surface: *mut c_void,
+    update: *const RECT,
+    iid: *const GUID,
+    object: *mut *mut c_void,
+    offset: *mut POINT,
+) -> i32 {
+    let Some(original) = original_slot(&DRAW_BEGINNERS, surface) else {
+        return E_FAIL;
+    };
+    // SAFETY: the slot held this function, and the arguments are the caller's.
+    let result = unsafe { std::mem::transmute::<usize, BeginDrawFn>(original)(surface, update, iid, object, offset) };
+    if result >= 0 && !object.is_null() {
+        // SAFETY: on success `object` holds the texture, `offset` where the
+        // draw starts in it, and `update` is the caller's rectangle or null.
+        let _ = std::panic::catch_unwind(|| unsafe { note_draw(surface, update, *object, offset) });
+    }
+    result
+}
+
+unsafe fn note_draw(surface: *mut c_void, update: *const RECT, texture: *mut c_void, offset: *const POINT) {
+    // SAFETY: the caller's live objects, borrowed for this call.
+    let (surface, texture, context) = unsafe {
+        let Some(surface) = IUnknown::from_raw_borrowed(&surface).and_then(identity) else {
+            return;
+        };
+        let Some(unknown) = IUnknown::from_raw_borrowed(&texture) else {
+            return;
+        };
+        let Some(texture) = identity(unknown) else {
+            return;
+        };
+        // The device keeps its immediate context alive while it lives.
+        let context = unknown
+            .cast::<ID3D11DeviceChild>()
+            .and_then(|child| child.GetDevice())
+            .and_then(|device| device.GetImmediateContext())
+            .map_or(0, |context| context.as_raw() as usize);
+        (surface, texture, context)
+    };
+    // SAFETY: as the caller says.
+    let (offset, update) = unsafe { (offset.as_ref().copied().unwrap_or_default(), update.as_ref().copied()) };
+    // Without a rectangle the whole surface is drawn: the window's size.
+    let size = update.map(|rect| (rect.right - rect.left, rect.bottom - rect.top)).or_else(|| {
+        let known = WINDOWS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|window| window.chain == surface)
+            .map(|window| window.hwnd);
+        let hwnd = known.or_else(|| surface_window(surface))?;
+        client_size(hwnd).map(|(width, height)| (width as i32, height as i32))
+    });
+    if probing() {
+        probe_step(&format!("a surface's draw began, its rectangle given: {}", update.is_some()));
+    }
+    let Some((width, height)) = size else { return };
+    let area = RECT { left: offset.x, top: offset.y, right: offset.x + width, bottom: offset.y + height };
+    let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+    draws.retain(|draw| draw.surface != surface && draw.texture != texture);
+    if draws.len() >= MAX_DRAWS {
+        draws.remove(0);
+    }
+    draws.push(Draw { texture, surface, area, context });
+    drop(draws);
+    note_drawn(surface);
+}
+
+/// Passes the call through: the end of a frame of a window whose root shows
+/// a surface, as a present is for one that shows a swap chain.
+unsafe extern "system" fn end_draw_detour(surface: *mut c_void) -> i32 {
+    let Some(original) = original_slot(&DRAW_ENDERS, surface) else {
+        return E_FAIL;
+    };
+    // SAFETY: the slot held this function, and the argument is the caller's.
+    let result = unsafe { std::mem::transmute::<usize, EndDrawFn>(original)(surface) };
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the caller's live surface, borrowed for this call.
+        let Some(surface) = (unsafe { IUnknown::from_raw_borrowed(&surface) }).and_then(identity) else {
+            return;
+        };
+        let context = {
+            let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+            let context = draws.iter().find(|draw| draw.surface == surface).map(|draw| draw.context);
+            draws.retain(|draw| draw.surface != surface);
+            context.filter(|&context| context != 0)
+        };
+        probe_step("a surface's draw ended");
+        // Only a window's surface ends a GPUI frame.
+        let window = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|window| window.chain == surface);
+        if probing() {
+            probe_step(&format!("a surface's draw ended: a window's {window}, its context known {}", context.is_some()));
+        }
+        let context = context.filter(|_| window);
+        // SAFETY: the context drew this surface's frame on this thread.
+        unsafe { frame_ended(surface, context) };
+    });
+    result
 }
 
 /// Sets a container holding GPUI's root over the host's layer in its place.
@@ -2293,6 +2866,9 @@ unsafe fn adopt(target: *mut c_void, root: *mut c_void) -> Result<Option<IDCompo
             .find(|&&(known, _)| known == visual)
             .map(|&(_, chain)| chain)
     });
+    // GPUI's root, whatever interface it came as, has its content noted.
+    // SAFETY: Phoenix's live visual.
+    unsafe { patch_content(root.as_raw()) };
     let mut windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(window) = windows.iter_mut().find(|window| window.target == target as usize) else {
         return Ok(None);
@@ -3449,6 +4025,18 @@ mod tests {
         .concat()
     }
 
+    /// `CLIENT` is the process's, so the tests that recolour take turns,
+    /// each from nothing learnt.
+    fn fresh_client() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut client = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
+        *client = ClientColours { solids: Vec::new(), gradients: Vec::new(), surfaces: Vec::new(), themed: Vec::new() };
+        turn
+    }
+
+    const RECOLOUR_NONE: Recolour = Recolour { panels: None, surfaces: false, saturation: 1.0, bare: [None, None], own: [None; OWN_KEPT] };
+
     fn alphas(quads: &[u32]) -> Vec<f32> {
         (0..quads.len() / QUAD_WORDS)
             .map(|quad| {
@@ -3460,22 +4048,73 @@ mod tests {
 
     #[test]
     fn the_themes_surfaces_show_in_place_of_a_client_theme() {
+        let _turn = fresh_client();
         let mut quads = client_theme();
-        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: None, surfaces: true, saturation: 1.0 });
+        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { surfaces: true, ..RECOLOUR_NONE });
         // The token surfaces stay; the client theme's fills, the server
         // list's too as it lies over the window, are gone.
         assert_eq!(alphas(&quads), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         // A theme that colours no surfaces leaves them.
         let mut quads = client_theme();
-        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: None, surfaces: false, saturation: 1.0 });
+        recolour_panels(&mut quads, 1080.0, 1872.0, RECOLOUR_NONE);
         assert_eq!(quads, client_theme());
+    }
+
+    /// The panels as Phoenix 2498 sends them: each fill clipped on its own,
+    /// in no particular order, the chat and the server list in the client
+    /// theme's fills alone, and the sidebar's token surface after them.
+    fn client_theme_2498() -> Vec<u32> {
+        let clip = |mut quad: [u32; QUAD_WORDS], mask: [f32; 4]| {
+            quad[QUAD_MASK..QUAD_MASK + 4].copy_from_slice(&mask.map(f32::to_bits));
+            quad
+        };
+        let client = |bounds, lightness: f32| {
+            let mut quad = quad(1, bounds, 1.0);
+            quad[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&[0.65f32, 0.68, lightness].map(f32::to_bits));
+            quad
+        };
+        let rail = [0.0, 32.0, 72.0, 1642.0];
+        let sidebar = [73.0, 33.0, 302.0, 1839.0];
+        let chat = [375.0, 33.0, 705.0, 1839.0];
+        let mut green = quad(1, sidebar, 1.0);
+        green[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&[0.33f32, 1.0, 0.1].map(f32::to_bits));
+        [
+            clip(gradient(rail, [0.0, 1.0]), [0.0, 37.0, 67.0, 1494.0]),
+            clip(gradient(sidebar, [0.0, 1.0]), [73.0, 69.0, 302.0, 1591.0]),
+            clip(gradient(chat, [0.0, 1.0]), [375.0, 81.0, 705.0, 1791.0]),
+            clip(client(sidebar, 0.13), sidebar),
+            clip(green, sidebar),
+            clip(client(rail, 0.16), [0.0, 37.0, 67.0, 1494.0]),
+            clip(client(chat, 0.11), [375.0, 81.0, 705.0, 1791.0]),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn the_themes_surfaces_show_whatever_order_the_fills_come_in() {
+        let _turn = fresh_client();
+        let lowest = [0.33, 1.0, 0.1];
+        let lower = [0.33, 1.0, 0.13];
+        let mut own = [None; OWN_KEPT];
+        own[0] = Some([0.33, 1.0]);
+        let recolour = Recolour { surfaces: true, bare: [Some(lowest), Some(lower)], own, ..RECOLOUR_NONE };
+        let mut quads = client_theme_2498();
+        recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
+        // The sidebar's token surface shows; the server list at the
+        // window's edge and the chat take the theme's base colours.
+        assert_eq!(alphas(&quads), [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let colour = |quad: usize| [0, 1, 2].map(|at| word(&quads, quad, QUAD_SOLID + at));
+        assert_eq!(colour(4), [0.33, 1.0, 0.1]);
+        assert_eq!(colour(5), lowest);
+        assert_eq!(colour(6), lower);
     }
 
     #[test]
     fn one_panels_colour_replaces_a_client_theme() {
+        let _turn = fresh_client();
         let mut quads = client_theme();
         let orange = [0.083, 1.0, 0.35];
-        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: Some(orange), surfaces: false, saturation: 1.0 });
+        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: Some(orange), ..RECOLOUR_NONE });
         assert_eq!(alphas(&quads), [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         for quad in [1, 3, 7] {
             assert_eq!([0, 1, 2].map(|at| word(&quads, quad, QUAD_SOLID + at)), orange);
@@ -3484,8 +4123,9 @@ mod tests {
 
     #[test]
     fn saturation_reaches_a_client_themes_panels() {
+        let _turn = fresh_client();
         let mut quads = client_theme();
-        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { panels: None, surfaces: false, saturation: 0.0 });
+        recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { saturation: 0.0, ..RECOLOUR_NONE });
         assert_eq!(alphas(&quads), alphas(&client_theme()));
         for quad in [1, 2, 3, 4, 7, 8, 9, 10] {
             assert_eq!(word(&quads, quad, QUAD_SOLID + 1), 0.0, "{quad}");
