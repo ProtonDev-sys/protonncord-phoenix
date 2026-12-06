@@ -370,6 +370,62 @@ pub fn read_text(capture: &Capture) -> Result<Vec<Line>> {
     Ok(lines)
 }
 
+/// Reads the part of `capture` from `left`, `top` to `right`, `bottom`,
+/// drawn `zoom` times larger first, with the lines placed back in the
+/// capture's pixels. OCR of the whole window drops small text and text
+/// over a busy picture, such as a role list in a profile drawn over a
+/// conversation, that it reads once the part is cut out and enlarged.
+pub fn read_text_in(capture: &Capture, (left, top, right, bottom): (i32, i32, i32, i32), zoom: i32) -> Result<Vec<Line>> {
+    let zoomed = zoomed(capture, (left, top, right, bottom), zoom).ok_or("the part to read is outside the capture")?;
+    let (left, top) = (left.clamp(0, capture.width), top.clamp(0, capture.height));
+    Ok(read_text(&zoomed)?
+        .into_iter()
+        .map(|line| Line {
+            x: left + line.x / zoom,
+            y: top + line.y / zoom,
+            right: left + line.right / zoom,
+            bottom: top + line.bottom / zoom,
+            text: line.text,
+        })
+        .collect())
+}
+
+/// A part of `capture` enlarged `zoom` times, its pixels blended between
+/// their neighbours as an image viewer would.
+fn zoomed(capture: &Capture, (left, top, right, bottom): (i32, i32, i32, i32), zoom: i32) -> Option<Capture> {
+    let (left, top) = (left.clamp(0, capture.width), top.clamp(0, capture.height));
+    let (right, bottom) = (right.clamp(left, capture.width), bottom.clamp(top, capture.height));
+    let (width, height) = (right - left, bottom - top);
+    if width == 0 || height == 0 || zoom < 1 {
+        return None;
+    }
+    let (out_width, out_height) = (width * zoom, height * zoom);
+    let mut pixels = vec![0u8; (out_width * out_height * 4) as usize];
+    let source = |x: i32, y: i32, channel: usize| f32::from(capture.pixels[(((top + y) * capture.width + left + x) * 4) as usize + channel]);
+    for oy in 0..out_height {
+        let sy = ((oy as f32 + 0.5) / zoom as f32 - 0.5).clamp(0.0, (height - 1) as f32);
+        let (y0, fy) = (sy.floor() as i32, sy.fract());
+        let y1 = (y0 + 1).min(height - 1);
+        for ox in 0..out_width {
+            let sx = ((ox as f32 + 0.5) / zoom as f32 - 0.5).clamp(0.0, (width - 1) as f32);
+            let (x0, fx) = (sx.floor() as i32, sx.fract());
+            let x1 = (x0 + 1).min(width - 1);
+            let at = ((oy * out_width + ox) * 4) as usize;
+            for channel in 0..3 {
+                let upper = source(x0, y0, channel) * (1.0 - fx) + source(x1, y0, channel) * fx;
+                let lower = source(x0, y1, channel) * (1.0 - fx) + source(x1, y1, channel) * fx;
+                pixels[at + channel] = (upper * (1.0 - fy) + lower * fy).round() as u8;
+            }
+            pixels[at + 3] = 255;
+        }
+    }
+    Some(Capture {
+        width: out_width,
+        height: out_height,
+        pixels,
+    })
+}
+
 /// Posts a middle click at a point of a capture, as [`click`] does a left
 /// one.
 pub fn middle_click(window: HWND, x: i32, y: i32) {
@@ -958,4 +1014,25 @@ pub fn click_surface(window: HWND, x: i32, y: i32) -> bool {
         let _ = PostMessageW(Some(surface), WM_LBUTTONUP, WPARAM(0), position);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zooms_a_part_blending_its_pixels() {
+        // Three pixels in a row: black, white, black; the middle and right
+        // ones are the part zoomed.
+        let capture = Capture {
+            width: 3,
+            height: 1,
+            pixels: [[0, 0, 0, 255], [255, 255, 255, 255], [0, 0, 0, 255]].concat(),
+        };
+        let part = zoomed(&capture, (1, 0, 3, 1), 2).unwrap();
+        assert_eq!((part.width, part.height), (4, 2));
+        let reds: Vec<u8> = (0..4).map(|x| part.pixel(x, 0)[0]).collect();
+        assert_eq!(reds, [255, 191, 64, 0]);
+        assert!(zoomed(&capture, (5, 0, 9, 1), 2).is_none());
+    }
 }
