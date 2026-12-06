@@ -385,6 +385,48 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(90),
     action: Some(show_a_toast),
 }, Check {
+    // Its chord, posted to the test Phoenix over a server channel opened
+    // to read, opens the palette; "first" typed into it leaves "Go to the
+    // first message" on top, which Enter runs.
+    folder: "command-palette",
+    lines: &[
+        "[protonncord.command-palette] active",
+        "shortcuts watch the keys pressed in Phoenix's windows",
+        "Ctrl+Shift+P was pressed; Phoenix was not given it",
+        "[protonncord.command-palette] opened the palette with",
+        "showed the surface \"palette\"",
+        "[protonncord.command-palette] went to the first message",
+        "[chat] moved the open channel to a message",
+    ],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(run_from_the_command_palette),
+}, Check {
+    // Its page's Try it shows the scare, at 5% volume.
+    folder: "jumpscare",
+    lines: &[
+        "[protonncord.jumpscare] active",
+        "[protonncord.jumpscare] the scare is ready: ",
+        "showed the surface \"scare\"",
+        "[protonncord.jumpscare] jumpscared",
+        "ms of MP3 (44100 Hz, 2 channels) at 5%",
+    ],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(show_the_jumpscare),
+}, Check {
+    // The mouse is posted to the test Phoenix's window, never moved.
+    folder: "cursor-buddy",
+    lines: &[
+        "[protonncord.cursor-buddy] active",
+        "[protonncord.cursor-buddy] Oneko follows the mouse",
+        "[protonncord.cursor-buddy] drew the buddy over the window",
+        "showed the surface \"buddy\"",
+    ],
+    environment: &[],
+    within: Duration::from_secs(150),
+    action: Some(chase_the_mouse),
+}, Check {
     // Nobody can be made to join voice in a check: this proves the voice
     // changes Discord sends of others reach the plugin.
     folder: "voice-join-messages",
@@ -1986,6 +2028,8 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("notification-volume", "protonncord.notification-volume", &[("volume", b"0")]),
     // Long enough for the check to read the card before it closes.
     ("toast-notifications", "protonncord.toast-notifications", &[("seconds", b"30")]),
+    // Quiet, so a check plays the scare's song softly.
+    ("jumpscare", "protonncord.jumpscare", &[("volume", b"5")]),
     ("ignore-activities", "protonncord.ignore-activities", &[("names", b"Probe Game")]),
     // Words, which the OCR reads, in place of symbols.
     ("platform-indicators", "protonncord.platform-indicators", &[("words", &[1])]),
@@ -4015,6 +4059,157 @@ fn show_a_toast(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     screen::press_escape(window);
     thread::sleep(Duration::from_secs(1));
+    Ok(())
+}
+
+//// CommandPalette: with a server channel open to read, its chord (posted
+/// to the test Phoenix with Ctrl and Shift held) opens the palette over
+/// Phoenix's window, read in a capture. "first" typed into it leaves "Go to
+/// the first message" on top, and Enter runs it. Its page lists the chord
+/// under Shortcuts.
+fn run_from_the_command_palette(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ACTION: &str = "Go to the first message";
+    let (window, _) = crate::live::open_server_channel(phoenix, captures, "palette")?;
+    screen::hold_shift(phoenix.pid, window, true)?;
+    let pressed = screen::press_with_control(phoenix.pid, window, 0x50, 0x19);
+    screen::hold_shift(phoenix.pid, window, false)?;
+    pressed?;
+    phoenix.wait_for_log("Ctrl+Shift+P was pressed; Phoenix was not given it", 1, Duration::from_secs(10))?;
+    phoenix.wait_for_log("opened the palette with", 1, Duration::from_secs(10))?;
+    thread::sleep(Duration::from_millis(500));
+    let surface = *screen::overlays(window).first().ok_or("the palette is not a surface over Phoenix's window")?;
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("palette-open.bmp"));
+    let lines = screen::read_text(&capture)?;
+    if !lines.iter().any(|line| line.text.contains("Enter to open")) || !lines.iter().any(|line| line.text == ACTION) {
+        return Err("the palette or its actions are not drawn; see palette-open.bmp".into());
+    }
+    screen::type_text(surface, "first");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (capture, lines) = loop {
+        thread::sleep(Duration::from_millis(500));
+        let capture = screen::capture(window)?;
+        let lines = screen::read_text(&capture)?;
+        let narrowed = !lines.iter().any(|line| line.text == "Copy the channel's ID");
+        if narrowed || Instant::now() > deadline {
+            break (capture, lines);
+        }
+    };
+    capture.save(&captures.join("palette-typed.bmp"));
+    // What was typed, then the one row left.
+    let typed = lines.iter().find(|line| line.text == "first").ok_or("what was typed is not in the palette; see palette-typed.bmp")?;
+    let first = lines
+        .iter()
+        .filter(|line| line.y > typed.bottom + 8 && (line.x - typed.x).abs() < 40)
+        .min_by_key(|line| line.y)
+        .ok_or("the palette has no rows; see palette-typed.bmp")?;
+    if first.text != ACTION || lines.iter().any(|line| line.text == "Copy the channel's ID") {
+        screen::press_escape(surface);
+        return Err(format!("the palette was not narrowed to \"{ACTION}\"; see palette-typed.bmp"));
+    }
+    screen::press_enter(surface);
+    phoenix.wait_for_log("went to the first message", 1, Duration::from_secs(10))?;
+    phoenix.wait_for_log("[chat] moved the open channel to a message", 1, Duration::from_secs(10))?;
+    thread::sleep(Duration::from_secs(1));
+    if !screen::overlays(window).is_empty() {
+        return Err("the palette is still over Phoenix's window after Enter".into());
+    }
+    screen::capture(window)?.save(&captures.join("palette-ran.bmp"));
+    shortcut_on_the_page(phoenix, window, captures, "CommandPalette", "Ctrl+Shift+P")
+}
+
+/// Opens a plugin's page and finds `chord` under its Shortcuts.
+fn shortcut_on_the_page(phoenix: &Phoenix, window: HWND, captures: &Path, title: &str, chord: &str) -> Result {
+    let lines = crate::e2e::plugin_page(phoenix, window, captures, title, |text| text == "Shortcuts", "shortcuts-page")?;
+    let heading = lines.iter().find(|line| line.text == "Shortcuts").ok_or("the page has no Shortcuts section")?;
+    let loose = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+    if !lines.iter().any(|line| line.y > heading.y && loose(&line.text).contains(&loose(chord))) {
+        return Err(format!("{chord} is not listed under Shortcuts; see shortcuts-page.bmp"));
+    }
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
+    Ok(())
+}
+
+/// Jumpscare: once the face and song are fetched, its page's Try it shows
+/// the scare. It is on the window for 0.7 seconds: captures are taken one
+/// after another through it, and one must show the face, much whiter in
+/// the middle of the window than before.
+fn show_the_jumpscare(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("the scare is ready", 1, Duration::from_secs(90))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "Jumpscare", |text| text == "Try it", "scare-page")?;
+    // The share of near-white pixels in the middle of a capture.
+    let white = |capture: &screen::Capture| {
+        let (mut white, mut all) = (0usize, 0usize);
+        for y in (capture.height / 4..capture.height * 3 / 4).step_by(4) {
+            for x in (capture.width / 4..capture.width * 3 / 4).step_by(4) {
+                all += 1;
+                if capture.pixel(x, y).iter().all(|&channel| channel > 225) {
+                    white += 1;
+                }
+            }
+        }
+        white as f64 / all.max(1) as f64
+    };
+    let before = white(&screen::capture(window)?);
+    press_in_row(window, captures, "Try it", "Show", "scare-try")?;
+    let started = Instant::now();
+    let mut most = (0.0, None);
+    let mut taken = 0;
+    while started.elapsed() < Duration::from_millis(1500) {
+        let capture = screen::capture(window)?;
+        let share = white(&capture);
+        if share > most.0 {
+            most = (share, Some(capture));
+        }
+        taken += 1;
+    }
+    phoenix.wait_for_log("jumpscared", 1, Duration::from_secs(5))?;
+    let (share, capture) = most;
+    let capture = capture.ok_or("no capture was taken")?;
+    capture.save(&captures.join("scare.bmp"));
+    println!("scare: {taken} captures; the middle was {:.0}% white, {:.0}% before", share * 100.0, before * 100.0);
+    if share < before + 0.15 {
+        return Err("no capture shows the scare's face; see scare.bmp".into());
+    }
+    thread::sleep(Duration::from_secs(1));
+    if !screen::overlays(window).is_empty() {
+        return Err("the scare is still over the window after 0.7 seconds".into());
+    }
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
+    Ok(())
+}
+
+/// CursorBuddy: Oneko runs to where the mouse is posted over the window,
+/// then to a second spot, and rests near each.
+fn chase_the_mouse(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("Oneko follows the mouse", 1, Duration::from_secs(90))?;
+    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
+    let home = screen::capture(window)?;
+    for (at, (x, y)) in [(home.width * 2 / 3, home.height / 2), (home.width / 3, home.height * 3 / 4)].into_iter().enumerate() {
+        // Posted several times: Phoenix's own moves would not follow.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let rested = loop {
+            screen::hover(window, x, y);
+            thread::sleep(Duration::from_millis(500));
+            let near = screen::overlays(window).into_iter().filter_map(|surface| screen::surface_rect(window, surface)).find(
+                |&(left, top, right, bottom)| {
+                    let (cx, cy) = ((left + right) / 2, (top + bottom) / 2);
+                    (cx - x).abs() < 120 && (cy - y).abs() < 120
+                },
+            );
+            if near.is_some() || Instant::now() > deadline {
+                break near;
+            }
+        };
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("buddy-{at}.bmp")));
+        if rested.is_none() {
+            return Err(format!("Oneko did not come to the mouse at {x}, {y}; see buddy-{at}.bmp"));
+        }
+    }
     Ok(())
 }
 

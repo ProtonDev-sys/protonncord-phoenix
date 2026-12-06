@@ -116,7 +116,7 @@ Needs: message rendering (`protoncord.render`), message menus (`protoncord.menus
 | ViewRaw | View Raw on a message's menu shows its text as written and its data as JSON, with buttons that copy either | done |
 | BaseDecoder | Decode Base64 on a message's menu shows the Base64 in it decoded, with a button that copies it | done |
 | MessageLinkEmbeds | Background color for messages in rich embeds | planned: needs the linked message read in any channel; plugins can read only DMs' messages |
-| MessageLinkTooltip | Show tooltip when hovering over message links | planned: needs a popup on hovering a link; no interface draws one |
+| MessageLinkTooltip | Show tooltip when hovering over message links | planned: `protoncord.overlay` can draw a tooltip at the mouse, but the host does not tell a plugin which link, reply or forward the mouse is over |
 | NormalizeMessageLinks | Turns Canary and PTB links into discord.com links, in what you send and what chat shows | done |
 | ReplyTimestamp | Shows a timestamp on replied-message previews | planned: left to the work on timestamps |
 | ValidReply | Fixes "Message could not be loaded" upon hovering over the reply | planned: needs the reply line redrawn from a fetched message; no interface draws reply lines |
@@ -263,9 +263,9 @@ Needs: `protoncord.navigation` and `protoncord.channels`
 | ShowTimeoutDuration | Show how long a timeout lasts | done for the member list: the time left after the name; messages do not show it, as Phoenix tells plugins of timeouts only there |
 | KeepCurrentChannel | Attempt to navigate to the channel you were in before switching accounts or loading Discord | done |
 | FrequentQuickSwitcher | Rewrites and filters the quick switcher results to be your most frequent channels | planned: Phoenix keeps its own history (`quick_switcher.channel_history`); the switcher's results are not mapped yet |
-| RecentDMSwitcher | Switch between recent DMs with a shortcut | planned: `chat.jump` can open a DM, but plugins cannot take a keyboard shortcut yet (keybinds are next for `protoncord.commands` on the roadmap) |
-| CommandPalette | Raycast style command palette for running actions anywhere in Discord | planned: plugins cannot take a keyboard shortcut or draw a palette over Phoenix yet, and `chat.jump` covers opening channels, not Phoenix's other actions |
-| KeyboardNavigation | A command palette for moving around by keyboard | planned: `chat.jump` can open a channel, but plugins cannot take a keyboard shortcut or draw a palette over Phoenix yet |
+| RecentDMSwitcher | Switch between recent DMs with a shortcut | planned: `protoncord.shortcuts` tells a plugin of Ctrl+Tab and of Ctrl let go, and a surface can show the DMs, but `chat.jump` does not move Phoenix's window to another conversation (it stays on the one it shows) |
+| CommandPalette | Raycast style command palette for running actions anywhere in Discord | done: the open channel's newest or first message, copying its ID or link, and themes; not opening another conversation, which `chat.jump` cannot do yet |
+| KeyboardNavigation | A command palette for moving around by keyboard | planned: the palette and its shortcut are there (CommandPalette), but `chat.jump` does not move Phoenix's window to another channel (it stays on the one it shows) |
 | MutualGroupDMs | Shows mutual group dms in profiles | done: a profile lists the group DMs you share with them under the bio |
 | ImplicitRelationships | List people you talk to who are not friends | done: its page lists the people you have a DM with who are not friends; Phoenix's Friends page has no place for plugins yet |
 | AccountPanelServerProfile | Prioritize Server Profile when left clicking your account panel | planned: the account panel's click is not mapped yet |
@@ -427,14 +427,14 @@ Small, but people install them:
 | Plugin | What it does | Status |
 |---|---|---|
 | Moyai | A 🗿 boom for each 🗿 sent in the conversation you have open | done |
-| Soggy | A soggy cat that plays a song when clicked | planned: plugins have no surface to draw the cat on, and its song is longer than the 30 seconds a plugin's clip may be |
+| Soggy | A soggy cat that plays a song when clicked | planned: Equicord publishes the cat only as WebP, which the host does not decode (PNG and JPEG, with Windows' built-in codecs only) and the kit cannot read; its song would also be cut to the 30 seconds a clip may be |
 | Animalese | Short messages in the conversation you have open read out in Animal Crossing voices | done |
 | KeyboardSounds | Opera GX or osu! sounds as you type | done |
 | WigglyText | Wiggly text with ~~ marks | planned: a renderer changes a message's text but cannot animate it |
-| PartyMode | Everything spins and shakes | planned: plugins have no surface to draw on and cannot move Phoenix's |
-| CursorBuddy | A pet that follows your cursor | planned: plugins have no surface to draw on |
+| PartyMode | Everything spins and shakes | planned: it is Discord's party mode, confetti from the message box's caret on each key and the window shaking; a plugin is not told of keys typed or where the caret is, and shaking would move Phoenix's window |
+| CursorBuddy | A pet that follows your cursor | done |
 | Ingtoninator | Adds -ington to a random word of each message you send | done |
-| Jumpscare | A rare jumpscare when you open a channel | planned: plugins can play its sound now, but have no surface to draw the scare on |
+| Jumpscare | A rare jumpscare when you open a channel | done |
 | Equissant | Click the Equicord logo enough and something happens | left out: Phoenix has no Equicord logo to click |
 | SecretRingTone | Incoming calls always ring with Discord's secret ringtone, or the Snow Halation theme | done |
 | HopOn | Replies "hop on" when someone mentions a game | planned: kept for later, as the user asked |

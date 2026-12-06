@@ -242,7 +242,19 @@ Shows a notification for mentions of you and for direct messages, with mentions 
 
 ## ToastNotifications
 
-Shows a card in a corner of Phoenix's window for a mention of you or a direct message, and if you want, for anything your friends send in servers: their avatar, their name, where it was sent and what it says. Clicking the card opens the message; the cross closes it. A card closes by itself after the seconds you set (5 at first) and waits while the mouse is on it. At most three show at once, newest nearest the corner. It leaves out blocked users and, while Phoenix is in front, the conversation you have open. The cards go at the bottom or top, right or left, and **Show an example** on its page shows one. Phoenix's own notifications still show.
+Shows a card in a corner of Phoenix's window for a mention of you or a direct message, and if you want, for anything your friends send in servers: their avatar, their name, where it was sent and what it says. Clicking the card moves chat to the message when its conversation is the one open, and otherwise closes it, since Phoenix cannot be switched to another conversation yet; the cross closes it. A card closes by itself after the seconds you set (5 at first) and waits while the mouse is on it. At most three show at once, newest nearest the corner. It leaves out blocked users and, while Phoenix is in front, the conversation you have open. The cards go at the bottom or top, right or left, and **Show an example** on its page shows one. Phoenix's own notifications still show.
+
+## CommandPalette
+
+Ctrl+Shift+P (or the keys you set on its page) opens a palette near the top of Phoenix's window. Type to narrow it, move with the arrows and press Enter, or click a row: go to the newest or the first message of the channel you have open, copy its ID or a link to it, or switch to one of your themes. Escape or a click elsewhere closes it. Its page lists the keys under **Shortcuts**. Keys that Windows, text editing or another plugin needs are refused, and keys that are one of Phoenix's own shortcuts open the palette in its place. Opening a conversation from the palette is left out: Phoenix cannot be switched to another channel yet.
+
+## Jumpscare
+
+Each channel you open has a 1 in 1000 chance (or 1 in what you set) of a jumpscare: the troll face grows over the whole window and shrinks away in 0.7 seconds while its song plays, at the volume you set (100 at first). Clicks go through it. **Try it** on its page shows one now. The face and song are Equicord's, downloaded once when it starts.
+
+## CursorBuddy
+
+A pet follows your mouse over Phoenix's window: Oneko the cat, who naps or scratches once it catches up, or with **Fatass Horse** on, the horse, who fades when the mouse is on it and wanders off after 9 seconds of it still. Speed, frame rate, the cat's fur and outline colours and the horse's size can be set. Clicks go through it. The sprites are the ones Equicord uses, downloaded when it starts. The horse does not shake the window, as Equicord's can.
 
 ## RelationshipNotifier
 

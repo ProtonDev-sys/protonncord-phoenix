@@ -986,6 +986,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-command-palette-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-content-warning-plugin"
 version = "0.3.0"
 dependencies = [
@@ -1074,6 +1083,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-cursor-buddy-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]
@@ -1385,6 +1403,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-jumpscare-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]

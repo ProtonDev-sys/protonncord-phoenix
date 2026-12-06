@@ -933,6 +933,18 @@ pub fn surface_at(window: HWND, x: i32, y: i32) -> Option<(HWND, i32, i32)> {
     })
 }
 
+/// Where a plugin surface over `window` is, in the pixels of a capture of
+/// the window: its left, top, right and bottom.
+pub fn surface_rect(window: HWND, surface: HWND) -> Option<(i32, i32, i32, i32)> {
+    let (mut at, mut rect) = (RECT::default(), RECT::default());
+    // SAFETY: read-only queries of live windows.
+    unsafe {
+        GetWindowRect(window, &mut at).ok()?;
+        GetWindowRect(surface, &mut rect).ok()?;
+    }
+    Some((rect.left - at.left, rect.top - at.top, rect.right - at.left, rect.bottom - at.top))
+}
+
 /// Posts a click to the plugin surface at a point of a capture of
 /// `window`; false when no surface is there.
 pub fn click_surface(window: HWND, x: i32, y: i32) -> bool {

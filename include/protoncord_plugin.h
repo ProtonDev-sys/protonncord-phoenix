@@ -1255,9 +1255,11 @@ typedef struct pc_overlay_api_v1 {
  * removes them. The handler is told (user, PC_SHORTCUT_PRESSED, id,
  * {"keys", "channel"}) on a host thread when one is pressed, and of no
  * other key; "channel" is "0" unless the plugin has account: conversations.
- * Both need discord: interface. */
+ * After a press, PC_SHORTCUT_RELEASED comes with the same JSON when the
+ * chord's Ctrl or Alt is let go (not Shift). Both need discord: interface. */
 #define PC_MAX_SHORTCUTS 16u
 #define PC_MAX_SHORTCUTS_JSON (16u * 1024u)
+#define PC_SHORTCUT_RELEASED 2u
 #define PC_SHORTCUT_PRESSED 1u
 typedef void (PC_CALL *pc_shortcut_fn)(void *user, uint32_t kind, pc_str id, pc_str json);
 typedef struct pc_shortcuts_api_v1 {

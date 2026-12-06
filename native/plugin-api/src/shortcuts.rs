@@ -11,10 +11,14 @@ pub const SHORTCUTS_INTERFACE_VERSION: u32 = 1;
 pub const MAX_SHORTCUTS: usize = 16;
 /// The largest list of shortcuts, in bytes of JSON.
 pub const MAX_SHORTCUTS_JSON: usize = 16 * 1024;
-/// The event a handler is told: one of the plugin's chords was pressed.
+/// The events a handler is told: one of the plugin's chords was pressed,
 pub const SHORTCUT_PRESSED: u32 = 1;
+/// and, after that, its Ctrl or Alt was let go, as when the user lets go
+/// of Ctrl after Ctrl+Tab; letting go of Shift is not a release. A chord
+/// of F1 to F24 alone is never released. The JSON is the same as the press's.
+pub const SHORTCUT_RELEASED: u32 = 2;
 
-/// `(user, SHORTCUT_PRESSED, id, json)`: the chord's ID, and
+/// `(user, SHORTCUT_PRESSED or SHORTCUT_RELEASED, id, json)`: the chord's ID, and
 /// `{"keys", "channel"}`, the chord as the host writes it and the channel
 /// open in Phoenix's main view as a string (`"0"` when none is, or when the
 /// plugin may not see conversations: `account: conversations`).
@@ -50,14 +54,21 @@ pub struct Shortcut<'a> {
     pub title: &'a str,
 }
 
-/// A press of one of the plugin's shortcuts.
+/// A press of one of the plugin's shortcuts, or the release of its
+/// modifiers.
 #[derive(Clone, Copy, Debug)]
 pub struct Pressed<'a> {
+    /// `SHORTCUT_PRESSED` or `SHORTCUT_RELEASED`.
+    pub kind: u32,
     pub id: &'a str,
     pub json: &'a str,
 }
 
 impl Pressed<'_> {
+    pub fn released(&self) -> bool {
+        self.kind == SHORTCUT_RELEASED
+    }
+
     /// The channel open in Phoenix's main view, or 0 (also for a plugin
     /// without `account: conversations`).
     pub fn channel(&self) -> u64 {
@@ -144,14 +155,14 @@ impl Shortcuts {
 
 unsafe extern "C" fn shortcut_trampoline(user: *mut c_void, kind: u32, id: PcStr, json: PcStr) {
     let _ = catch_boundary(|| {
-        if kind != SHORTCUT_PRESSED {
+        if kind != SHORTCUT_PRESSED && kind != SHORTCUT_RELEASED {
             return;
         }
         // SAFETY: `user` is the handler `Shortcuts::set_handler` registered;
         // the text is lent for this call.
         let handler = unsafe { &*user.cast::<BoxedShortcutHandler>() };
         let (Ok(id), Ok(json)) = (unsafe { id.as_str() }, unsafe { json.as_str() }) else { return };
-        handler(&Pressed { id, json });
+        handler(&Pressed { kind, id, json });
     });
 }
 
@@ -169,8 +180,11 @@ mod tests {
     fn shortcuts_are_json_and_presses_name_the_channel() {
         let json = shortcuts_json(&[Shortcut { id: "open", keys: "Ctrl+Shift+P", title: "Open \"it\"" }]);
         assert_eq!(json, r#"[{"id":"open","keys":"Ctrl+Shift+P","title":"Open \"it\""}]"#);
-        let pressed = Pressed { id: "open", json: r#"{"keys":"Ctrl+Shift+P","channel":"1234"}"# };
+        let pressed = Pressed { kind: SHORTCUT_PRESSED, id: "open", json: r#"{"keys":"Ctrl+Shift+P","channel":"1234"}"# };
         assert_eq!(pressed.channel(), 1234);
-        assert_eq!(Pressed { id: "open", json: r#"{"keys":"F5","channel":"0"}"# }.channel(), 0);
+        assert!(!pressed.released());
+        let released = Pressed { kind: SHORTCUT_RELEASED, id: "open", json: r#"{"keys":"F5","channel":"0"}"# };
+        assert_eq!(released.channel(), 0);
+        assert!(released.released());
     }
 }

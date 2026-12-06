@@ -402,7 +402,11 @@ impl Shared {
                 if let Ok(overlay) = self.host.overlay() {
                     let _ = overlay.hide(&card.surface);
                 }
-                if on_close(x, y) || card.channel == 0 {
+                // Phoenix's window cannot be switched to another
+                // conversation yet (see chat.jump): only a message in the
+                // one open is moved to.
+                let open = self.host.navigation().and_then(|navigation| navigation.current()).ok().flatten();
+                if on_close(x, y) || card.channel == 0 || open != Some(card.channel) {
                     self.host.log(LogLevel::INFO, "a card was closed");
                 } else {
                     let jumped = self.host.chat().and_then(|chat| chat.jump(card.channel, card.message));
@@ -423,7 +427,7 @@ impl Shared {
         self.show(
             "ToastNotifications".to_owned(),
             "An example".to_owned(),
-            "This is how a message is shown. Click the card to open it.".to_owned(),
+            "This is how a message is shown. Click the card to close it.".to_owned(),
             avatar,
             0,
             0,
