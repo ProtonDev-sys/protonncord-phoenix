@@ -4610,6 +4610,15 @@ fn send_a_time(phoenix: &Phoenix, captures: &Path) -> Result {
     insert_a_timestamp(phoenix, captures)
 }
 
+/// Text read from the message box without the caret after it, which OCR
+/// may read as an "l", "I" or "|" at the end.
+fn caret_dropped(text: &str) -> String {
+    match text.strip_suffix(['l', 'I', '|']) {
+        Some(kept) if kept.ends_with("ago") => kept.to_owned(),
+        _ => text.to_owned(),
+    }
+}
+
 /// Clicks SendTimestamps' button beside the message box, picks Relative,
 /// and checks that the message box then holds a timestamp, typed in where
 /// the button had taken the focus. Clears it again.
@@ -4635,7 +4644,8 @@ fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
         .filter(|line| (line.y - y).abs() < 30 && line.x >= field.x - 10 && line.x < x - 40)
         .map(|line| line.text)
         .collect();
-    let in_the_box = squeezed(&in_the_box);
+    // The caret after the text may be read as a letter ("agol").
+    let in_the_box = caret_dropped(&squeezed(&in_the_box));
     // The message box shows a relative timestamp as it will read, such as
     // "3 seconds ago". The focus press's letter must not be left before it.
     if !in_the_box.ends_with("ago") || in_the_box.contains('q') {
@@ -7908,6 +7918,14 @@ fn clean_the_channel_list(phoenix: &Phoenix, captures: &Path) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caret_after_a_timestamp_is_not_read_as_text() {
+        assert_eq!(caret_dropped("3secondsagol"), "3secondsago");
+        assert_eq!(caret_dropped("3secondsago"), "3secondsago");
+        // Only after the timestamp: anything else is left to fail the check.
+        assert_eq!(caret_dropped("qwertyl"), "qwertyl");
+    }
 
     #[test]
     fn puts_back_digits_read_as_letters() {
