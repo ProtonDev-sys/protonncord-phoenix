@@ -60,6 +60,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::presence::TWEAK,
     &crate::members::TWEAK,
     &crate::member_rows::TWEAK,
+    &crate::member_rows::ROWS_TWEAK,
     &crate::member_rows::SUBTITLE_TWEAK,
     &crate::sounds::TWEAK,
     &crate::lists::TWEAK,
