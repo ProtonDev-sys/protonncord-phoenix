@@ -4825,28 +4825,39 @@ fn pick_from_the_menu_at(window: HWND, captures: &Path, name: &str, at: (i32, i3
 
 /// Right-clicks `at` and clicks `item` on the menu that opens, if it reads
 /// `confirm`, saving captures of the menu and of what followed.
-fn click_in_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), confirm: Option<&str>, item: &str) -> Result {
-    screen::right_click(window, x, y);
-    thread::sleep(Duration::from_secs(2));
-    let menu = screen::capture(window)?;
-    menu.save(&captures.join(format!("{name}-menu.bmp")));
-    let mut shown = screen::read_text(&menu)?;
-    let reads = |shown: &[screen::Line], text: &str| shown.iter().any(|line| squeezed(&line.text).contains(&squeezed(text)));
-    // A whole window's reading sometimes misses a short menu's items: the
-    // menu is read again, larger, right of the click and then left of it
-    // (where a menu opens near the window's edge).
-    for area in [(x - 40, y - 220, x + 360, y + 220), (x - 360, y - 220, x + 40, y + 220)] {
-        if !reads(&shown, item) || confirm.is_some_and(|confirm| !reads(&shown, confirm)) {
-            shown.extend(read_enlarged(&menu, area)?);
-        }
-    }
+fn click_in_menu(window: HWND, captures: &Path, name: &str, at: (i32, i32), confirm: Option<&str>, item: &str) -> Result {
+    let shown = open_menu(window, captures, name, at, &[Some(item), confirm])?;
     if let Some(confirm) = confirm
-        && !reads(&shown, confirm)
+        && !menu_has(&shown, confirm)
     {
         screen::press_escape(window);
         return Err(format!("the menu opened is not the one that reads \"{confirm}\"; see {name}-menu.bmp"));
     }
     click_item(window, captures, name, &shown, item)
+}
+
+/// Whether a menu's reading has `text` on it.
+fn menu_has(shown: &[screen::Line], text: &str) -> bool {
+    shown.iter().any(|line| squeezed(&line.text).contains(&squeezed(text)))
+}
+
+/// Right-clicks `at`, saves the menu that opens as `{name}-menu.bmp` and
+/// returns its reading, which has each of `wanted` if the menu does.
+fn open_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), wanted: &[Option<&str>]) -> Result<Vec<screen::Line>> {
+    screen::right_click(window, x, y);
+    thread::sleep(Duration::from_secs(2));
+    let menu = screen::capture(window)?;
+    menu.save(&captures.join(format!("{name}-menu.bmp")));
+    let mut shown = screen::read_text(&menu)?;
+    // A whole window's reading sometimes misses a short menu's items: the
+    // menu is read again, larger, right of the click and then left of it
+    // (where a menu opens near the window's edge).
+    for area in [(x - 40, y - 220, x + 360, y + 220), (x - 360, y - 220, x + 40, y + 220)] {
+        if wanted.iter().flatten().any(|text| !menu_has(&shown, text)) {
+            shown.extend(read_enlarged(&menu, area)?);
+        }
+    }
+    Ok(shown)
 }
 
 /// The text of an area of `capture` (left, top, right, bottom), read at
@@ -5591,14 +5602,31 @@ fn open_the_test_server(phoenix: &Phoenix, captures: &Path, name: &str) -> Resul
     let switcher = screen::capture(window)?;
     switcher.save(&captures.join(format!("{name}-switcher.bmp")));
     let lines = screen::read_text(&switcher)?;
-    // A result names the channel, and its server on the same row.
-    let result = lines.iter().filter(|line| squeezed(&line.text).contains(&server)).find_map(|beside| {
-        lines.iter().find(|line| {
-            let text = squeezed(&line.text);
-            // Read as "# alerts", with the category after it.
-            (line.y - beside.y).abs() < 24 && text.trim_start_matches(|character: char| !character.is_alphanumeric()).starts_with(TEST_CHANNEL)
-        })
-    });
+    // A result names the channel left of its server, on the same row: read
+    // as "# alerts", with the category after it. The whole window's reading
+    // misses the highlighted first result's name at times, so the row is
+    // read again, larger, before it is passed over.
+    let on_the_row = |beside: &screen::Line, lines: &[screen::Line]| {
+        lines
+            .iter()
+            .find(|line| {
+                let text = squeezed(&line.text);
+                (line.center().1 - beside.center().1).abs() < 12
+                    && text.trim_start_matches(|character: char| !character.is_alphanumeric()).starts_with(TEST_CHANNEL)
+            })
+            .cloned()
+    };
+    let mut result = None;
+    for beside in lines.iter().filter(|line| squeezed(&line.text).contains(&server)) {
+        result = on_the_row(beside, &lines);
+        if result.is_none() {
+            let row = (0, beside.y - 28, beside.x, beside.bottom + 28);
+            result = on_the_row(beside, &read_enlarged(&switcher, row)?);
+        }
+        if result.is_some() {
+            break;
+        }
+    }
     let Some(result) = result else {
         // Whatever was typed goes, wherever it went.
         screen::press_backspace(window, 20);
@@ -7754,10 +7782,28 @@ fn clean_the_channel_list(phoenix: &Phoenix, captures: &Path) -> Result {
     };
     thread::sleep(Duration::from_secs(2));
     let shown = listed(NAME)?;
-    let Some((first, at)) = shown.first().cloned() else {
+    if shown.is_empty() {
         return Err(format!("the list does not show any of {cleaned:?} as it is; see {NAME}.bmp"));
-    };
+    }
     println!("{NAME}: the list shows {:?}", shown.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    // The plugin cleans categories' names too, and a list may start with
+    // sections of its own: the row used is the first whose menu is a
+    // channel's. Each menu looked at is closed again.
+    let mut channel = None;
+    for (index, (name, at)) in shown.iter().enumerate() {
+        let menu = format!("{NAME}-row{}", index + 1);
+        let read = open_menu(window, captures, &menu, *at, &[Some("Copy Channel ID")])?;
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(1));
+        if menu_has(&read, "Copy Channel ID") {
+            channel = Some((name.clone(), *at));
+            break;
+        }
+        println!("{NAME}: \"{name}\" is not a channel's row ({menu}-menu.bmp)");
+    }
+    let Some((first, at)) = channel else {
+        return Err(format!("none of {:?} in the list opens a channel's menu", shown.iter().map(|(name, _)| name).collect::<Vec<_>>()));
+    };
     // Right-clicking a channel opens its menu, not the channel.
     for round in 1..=2 {
         click_in_menu(window, captures, &format!("{NAME}-keep{round}"), at, Some("Copy Channel ID"), "Keep Original Name")?;
