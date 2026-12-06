@@ -209,7 +209,7 @@ Needs: `events`, which has notifications
 | SilenceUsers | Comma-separated Discord user IDs to silence pings and server badges | done |
 | NotificationTitle | Makes desktop notifications more informative | planned: Phoenix builds the Windows notification from the message's text lines and a header title in one function, now found; a check cannot make a notification arrive, which needs another account to message the test account |
 | NotificationVolume | Plays notification sounds, and their previews in settings, at a volume you set | done |
-| ToastNotifications | Show notifications as toasts inside the client | planned: needs a place to draw toasts over the client, which plugins do not have |
+| ToastNotifications | Show notifications as toasts inside the client | done |
 | ReadAllNotificationsButton | Read all server notifications with a single button click! | planned: needs a button in the server list and a way to mark servers read, which plugins do not have |
 | Ghosted | Count the DMs you have left unanswered | done |
 | VoiceJoinMessages | Notify when friends join or leave voice | done |

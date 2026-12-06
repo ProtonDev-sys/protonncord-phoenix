@@ -281,11 +281,13 @@ pub fn capture(window: HWND) -> Result<Capture> {
         if !printed || rows != height {
             return Err("cannot capture the window".into());
         }
-        Ok(Capture {
+        let mut capture = Capture {
             width,
             height,
             pixels,
-        })
+        };
+        add_surfaces(window, rect, &mut capture);
+        Ok(capture)
     }
 }
 
@@ -813,4 +815,135 @@ pub fn title(window: HWND) -> String {
     // SAFETY: the buffer is writable for its length.
     let length = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window, &mut text) };
     String::from_utf16_lossy(&text[..length.max(0) as usize])
+}
+
+/// The surfaces plugins show over `window` (`protoncord.overlay`): the
+/// host's layered windows Phoenix's window owns, the topmost first.
+pub fn overlays(window: HWND) -> Vec<HWND> {
+    struct Search {
+        owner: HWND,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn visit(candidate: HWND, state: LPARAM) -> BOOL {
+        // SAFETY: state points at the Search below for this call.
+        let search = unsafe { &mut *(state.0 as *mut Search) };
+        let mut class = [0u16; 64];
+        // SAFETY: read-only queries of a window EnumWindows supplied.
+        unsafe {
+            if GetWindow(candidate, GW_OWNER).ok() != Some(search.owner) || !IsWindowVisible(candidate).as_bool() {
+                return BOOL(1);
+            }
+            let length = GetClassNameW(candidate, &mut class);
+            if String::from_utf16_lossy(&class[..length.max(0) as usize]) == "ProtonnCordOverlay" {
+                search.found.push(candidate);
+            }
+        }
+        BOOL(1)
+    }
+    let mut search = Search { owner: window, found: Vec::new() };
+    // SAFETY: the callback only uses `search` during this call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    search.found
+}
+
+/// A surface's pixels as Windows shows them, BGRA rows from the top, with
+/// where it stands on the screen.
+fn surface_pixels(surface: HWND) -> Option<(RECT, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::CreateDIBSection;
+    let mut rect = RECT::default();
+    // SAFETY: GDI objects are created, used and released within this call;
+    // the DIB's bits are read while it is alive.
+    unsafe {
+        GetWindowRect(surface, &mut rect).ok()?;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let memory = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(memory);
+            return None;
+        };
+        let previous = SelectObject(memory, bitmap.into());
+        // Windows keeps a layered window's pixels itself: only a copy as
+        // composed has them, over black and without their alpha.
+        let printed = PrintWindow(surface, memory, RENDER_FULL_CONTENT).as_bool();
+        let pixels = std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_vec();
+        SelectObject(memory, previous);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        printed.then_some((rect, pixels))
+    }
+}
+
+/// Lays the plugin surfaces over `window` onto its capture, as the screen
+/// shows them: Windows draws them in a window of their own, which
+/// `PrintWindow` of Phoenix's window leaves out.
+fn add_surfaces(window: HWND, at: RECT, capture: &mut Capture) {
+    for surface in overlays(window).into_iter().rev() {
+        let Some((rect, pixels)) = surface_pixels(surface) else { continue };
+        let width = rect.right - rect.left;
+        for y in 0..rect.bottom - rect.top {
+            let cy = rect.top - at.top + y;
+            if cy < 0 || cy >= capture.height {
+                continue;
+            }
+            for x in 0..width {
+                let cx = rect.left - at.left + x;
+                if cx < 0 || cx >= capture.width {
+                    continue;
+                }
+                let from = ((y * width + x) * 4) as usize;
+                // What is not the black it was composed over is the surface's.
+                if pixels[from..from + 3] != [0, 0, 0] {
+                    let to = ((cy * capture.width + cx) * 4) as usize;
+                    capture.pixels[to..to + 3].copy_from_slice(&pixels[from..from + 3]);
+                }
+            }
+        }
+    }
+}
+
+/// The surface over `window` at a point of a capture, the topmost there,
+/// with the point in the surface's own pixels.
+pub fn surface_at(window: HWND, x: i32, y: i32) -> Option<(HWND, i32, i32)> {
+    let mut at = RECT::default();
+    // SAFETY: a read-only query of a live window.
+    unsafe { GetWindowRect(window, &mut at).ok()? };
+    let (sx, sy) = (at.left + x, at.top + y);
+    overlays(window).into_iter().find_map(|surface| {
+        let mut rect = RECT::default();
+        // SAFETY: as above.
+        unsafe { GetWindowRect(surface, &mut rect).ok()? };
+        (sx >= rect.left && sx < rect.right && sy >= rect.top && sy < rect.bottom)
+            .then_some((surface, sx - rect.left, sy - rect.top))
+    })
+}
+
+/// Posts a click to the plugin surface at a point of a capture of
+/// `window`; false when no surface is there.
+pub fn click_surface(window: HWND, x: i32, y: i32) -> bool {
+    let Some((surface, sx, sy)) = surface_at(window, x, y) else { return false };
+    let position = LPARAM(((sy as isize) << 16) | (sx as isize & 0xffff));
+    // SAFETY: posted messages to a live window.
+    unsafe {
+        let _ = PostMessageW(Some(surface), WM_MOUSEMOVE, WPARAM(0), position);
+        thread::sleep(Duration::from_millis(50));
+        let _ = PostMessageW(Some(surface), WM_LBUTTONDOWN, WPARAM(1), position);
+        let _ = PostMessageW(Some(surface), WM_LBUTTONUP, WPARAM(0), position);
+    }
+    true
 }

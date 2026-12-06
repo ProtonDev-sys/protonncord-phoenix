@@ -37,6 +37,8 @@ mod policy;
 mod presence;
 mod probe;
 mod lists;
+mod overlay;
+mod shortcuts;
 mod picks;
 mod probe_open;
 mod profiles;

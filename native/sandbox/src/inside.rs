@@ -1245,6 +1245,82 @@ unsafe extern "C" fn lists_refresh(_: *mut c_void) -> Status {
     status(host::LISTS_REFRESH, |_| {})
 }
 
+/// Sends two texts the plugin lends; a text that is not UTF-8 is refused.
+fn two_texts(method: u16, first: PcStr, second: PcStr) -> Status {
+    // SAFETY: the plugin lends both texts for this call.
+    let (first, second) = (check!(unsafe { text(first) }), check!(unsafe { text(second) }));
+    status(method, |request| {
+        request.str(first).str(second);
+    })
+}
+
+unsafe extern "C" fn overlay_show(_: *mut c_void, surface: PcStr, placement: PcStr) -> Status {
+    two_texts(host::OVERLAY_SHOW, surface, placement)
+}
+
+unsafe extern "C" fn overlay_draw(_: *mut c_void, surface: PcStr, drawing: PcStr) -> Status {
+    two_texts(host::OVERLAY_DRAW, surface, drawing)
+}
+
+unsafe extern "C" fn overlay_hide(_: *mut c_void, surface: PcStr) -> Status {
+    // SAFETY: the plugin lends the name for this call.
+    let surface = check!(unsafe { text(surface) });
+    status(host::OVERLAY_HIDE, |request| {
+        request.str(surface);
+    })
+}
+
+unsafe extern "C" fn overlay_add_image(_: *mut c_void, image: PcBytes, width: u32, height: u32, id: *mut u32) -> Status {
+    if id.is_null() || !id.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the image for this call.
+    let image = check!(unsafe { bytes(image) });
+    if image.len() > MAX_OVERLAY_IMAGE_BYTES {
+        return INVALID_ARGUMENT;
+    }
+    let Ok(reply) = ask(host::OVERLAY_ADD_IMAGE, |request| {
+        request.u32(width).u32(height).bytes(image);
+    }) else {
+        return ERROR;
+    };
+    let mut reply = Reader::new(&reply);
+    let (Ok(status), Ok(added)) = (reply.i32(), reply.u32()) else { return ERROR };
+    // SAFETY: checked above; the plugin lends it for the call.
+    unsafe { *id = if status == OK { added } else { 0 } };
+    status
+}
+
+unsafe extern "C" fn overlay_remove_image(_: *mut c_void, id: u32) -> Status {
+    status(host::OVERLAY_REMOVE_IMAGE, |request| {
+        request.u32(id);
+    })
+}
+
+unsafe extern "C" fn overlay_set_handler(_: *mut c_void, handler: Option<OverlayEventFn>, user: *mut c_void) -> Status {
+    register(host::OVERLAY_SET_HANDLER, handler.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn overlay_window(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: `sink` was checked.
+    unsafe { written(ask(host::OVERLAY_WINDOW, |_| {}), sink) }
+}
+
+unsafe extern "C" fn shortcuts_set(_: *mut c_void, json: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let json = check!(unsafe { text(json) });
+    status(host::SHORTCUTS_SET, |request| {
+        request.str(json);
+    })
+}
+
+unsafe extern "C" fn shortcuts_set_handler(_: *mut c_void, handler: Option<ShortcutFn>, user: *mut c_void) -> Status {
+    register(host::SHORTCUTS_SET_HANDLER, handler.map(|call| call as usize), user)
+}
+
 unsafe extern "C" fn account_sessions(_: *mut c_void, sink: *const TextSinkV1) -> Status {
     if sink.is_null() {
         return INVALID_ARGUMENT;
@@ -2049,6 +2125,8 @@ struct Tables {
     member_list: MemberListApiV1,
     lists: ListsApiV1,
     uploads: UploadsApiV1,
+    overlay: OverlayApiV1,
+    shortcuts: ShortcutsApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -2092,6 +2170,8 @@ impl Tables {
             protocol::ACCOUNT => (&raw const self.account).cast(),
             protocol::MEMBER_LIST => (&raw const self.member_list).cast(),
             protocol::LISTS => (&raw const self.lists).cast(),
+            protocol::OVERLAY => (&raw const self.overlay).cast(),
+            protocol::SHORTCUTS => (&raw const self.shortcuts).cast(),
             protocol::UPLOADS => (&raw const self.uploads).cast(),
             _ => null(),
         }
@@ -2416,6 +2496,25 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_channel_namer: lists_set_channel_namer,
         refresh: lists_refresh,
+    },
+    overlay: OverlayApiV1 {
+        struct_size: size_of::<OverlayApiV1>() as u32,
+        version: OVERLAY_INTERFACE_VERSION,
+        context: null_mut(),
+        show: overlay_show,
+        draw: overlay_draw,
+        hide: overlay_hide,
+        add_image: overlay_add_image,
+        remove_image: overlay_remove_image,
+        set_handler: overlay_set_handler,
+        window: overlay_window,
+    },
+    shortcuts: ShortcutsApiV1 {
+        struct_size: size_of::<ShortcutsApiV1>() as u32,
+        version: SHORTCUTS_INTERFACE_VERSION,
+        context: null_mut(),
+        set: shortcuts_set,
+        set_handler: shortcuts_set_handler,
     },
 };
 

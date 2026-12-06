@@ -142,7 +142,7 @@ The rows are the ones `set_items` takes, and `checked` is what a switch shows un
 
 A switch changed on the declared page reaches the plugin as a switch event the first time it runs. ProtonnCord 0.3.0 and earlier refuse a manifest with a `settings` key, as they do any key they do not know.
 
-ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio`, `account`, `sound`, `member_list` and `uploads`.
+ABI 1.9 provides `window`, `settings`, `features`, `tasks`, `storage`, `secrets`, `messaging`, `translation`, `quests`, `spotify`, `blocked_messages`, `net`, `desktop`, `devices`, since 1.8 `requests` and `send`, and since 1.9 `client`, `render`, `menus`, `theme`, `events`, `commands`, `header`, `expressions`, `profiles`, `navigation`, `presence`, `chat`, `channels`, `audio`, `account`, `sound`, `member_list`, `uploads`, `lists`, `overlay` and `shortcuts`.
 
 ## Host APIs
 
@@ -793,6 +793,72 @@ Phoenix builds the list on its own threads whenever something in it changes: a m
 It is a new table, not added to an older one, at interface index 41.
 
 In Rust: `host.lists()?` with `set_channel_namer(|listed| ...)` (`ListedChannel { channel, json }`, returning `Option<String>`), `clear_channel_namer()` and `refresh()`.
+
+### `protoncord.overlay` v1 (`overlay`, since 1.9)
+
+Surfaces a plugin draws on over Phoenix's window: a card in a corner, a palette in the middle, a pet that follows the mouse. Each surface is a layered window of the host's, owned by Phoenix's main window, so it moves, minimises and closes with it, stays above it and opens on the same desktop. Every function needs `discord: interface`.
+
+- `show(surface, placement)` shows the surface named `surface` (1 to `PC_MAX_OVERLAY_NAME` (64) printable ASCII characters), or places one already shown again. A plugin has at most `PC_MAX_OVERLAY_SURFACES` (8) at once, then `PC_CONFLICT`. Nothing is on screen until the surface is drawn.
+- `draw(surface, drawing)` replaces what the surface shows. `PC_NOT_FOUND` for a surface that is not shown. The host draws each surface at most `PC_MAX_OVERLAY_FRAMES` (60) times a second; drawings in between are merged into the next.
+- `hide(surface)` removes it. Unloading removes every surface and image of the plugin.
+- `add_image(bytes, width, height, id)` gives the host an image to draw and writes its ID: PNG or JPEG bytes with a width and height of 0 (at most 4 MiB), or `width * height` RGBA pixels, four bytes each, not premultiplied, at most `PC_MAX_OVERLAY_IMAGE_SIDE` (4096) a side and `PC_MAX_OVERLAY_IMAGE_PIXELS` (4 Mi) in all. A plugin holds at most `PC_MAX_OVERLAY_IMAGES` (64) images and `PC_MAX_OVERLAY_IMAGE_MEMORY` (64 MiB) of decoded pixels, then `PC_CONFLICT`. `remove_image(id)` takes one back.
+- `set_handler(handler, user)` sets, or with `NULL` removes, the handler told of input on the plugin's surfaces: `(user, kind, surface, json)`, on a host thread of the plugin's own, in order. At most 256 wait; past that, new ones are dropped.
+- `window(sink)` writes Phoenix's window as `{"width", "height", "scale", "front", "cursor"}`: its inside in logical pixels, its display's scaling, whether it (or one of the surfaces) is the window in front, and where the mouse last was over it as `{"x", "y"}`, or `null` when it is not over it. The mouse is known from the moves Phoenix's window is sent; the host never reads the cursor.
+
+A placement is a JSON object; each key may be left out:
+
+| Key | Value |
+|---|---|
+| `anchor` | `"window"` (the default) or `"cursor"`. |
+| `at` | The point of the window, or of the surface on the mouse: `"top-left"` (the default), `"top"`, `"top-right"`, `"left"`, `"center"`, `"right"`, `"bottom-left"`, `"bottom"` or `"bottom-right"`. The same point of the surface is put on it. |
+| `x`, `y` | Moves it by that many logical pixels. |
+| `width`, `height` | Its size in logical pixels, at most `PC_MAX_OVERLAY_SIDE` (4096); 0 (the default) is the window's. |
+| `input` | `"none"` (the default): clicks go through it to Phoenix. `"clicks"`: it takes the mouse but never the keyboard. `"keyboard"`: it takes the keyboard too, and has it from when it is shown until the user clicks elsewhere. |
+
+A surface is kept inside Phoenix's window. One anchored to the mouse is not drawn while the mouse is not over the window. Only a surface that takes the keyboard ever takes the focus from Phoenix.
+
+A drawing is a JSON array of at most `PC_MAX_OVERLAY_COMMANDS` (2048) commands, at most `PC_MAX_OVERLAY_DRAWING` (256 KiB). Each is drawn over the ones before it, in the surface's logical pixels from its top left. Colours are `#rgb`, `#rrggbb` or `#rrggbbaa`. Each command is one of:
+
+| Command | Keys |
+|---|---|
+| `{"rect": [x, y, w, h]}` | `radius`, `fill`, `stroke` and `width` (the stroke's, 1 by default). |
+| `{"ellipse": [cx, cy, rx, ry]}` | `fill`, `stroke`, `width`. |
+| `{"line": [x1, y1, x2, y2]}` | `stroke` (needed), `width`. |
+| `{"text": "...", "box": [x, y, w, h]}` | `color` (`#dbdee1` by default), `size` (1 to 200, 14 by default), `weight` (100 to 950, 400 by default), `align` and `valign` (`"start"`, `"center"` or `"end"`), `wrap` (false by default), `font`: `"text"`, `"code"` or `"headings"`, Phoenix's own gg sans, gg sans mono and ABC Ginto. Text that does not fit its box ends in an ellipsis. At most `PC_MAX_OVERLAY_TEXT` (4000) bytes. |
+| `{"image": id, "box": [x, y, w, h]}` | `source` (`[x, y, w, h]` of the image's pixels), `radius`. An image the plugin took back draws nothing. |
+
+Any command may also have `opacity` (0 to 1) and `rotate` (degrees clockwise about the centre of its box). A key the host does not know, or a value out of range, refuses the whole drawing with `PC_INVALID_ARGUMENT`, and the log says why.
+
+The events, each with JSON:
+
+- `PC_OVERLAY_EVENT_CLICK` (1): a press of a button on a surface that takes clicks, `{"x", "y", "button"}`, the button `"left"`, `"right"` or `"middle"`.
+- `PC_OVERLAY_EVENT_MOVE` (2): the mouse moved over it, `{"x", "y"}`, at most 30 a second. `PC_OVERLAY_EVENT_LEAVE` (3): it left, `{}`.
+- `PC_OVERLAY_EVENT_WHEEL` (4): `{"x", "y", "delta"}`, 120 a notch, up positive.
+- `PC_OVERLAY_EVENT_KEY` (5): a key pressed on a surface that takes the keyboard, `{"key", "ctrl", "shift", "alt"}`, keys named as in [`protoncord.shortcuts`](#protoncordshortcuts-v1-shortcuts-since-19). `PC_OVERLAY_EVENT_TEXT` (6): text typed there, `{"text"}`.
+- `PC_OVERLAY_EVENT_BLUR` (7): it no longer has the keyboard, `{}`. The surface stays until the plugin hides it.
+
+A click, key or text event counts as the user clicking something of the plugin's, so for five seconds after it the plugin may use the clipboard or type into the message box. Text is drawn with Direct2D and DirectWrite in the fonts Phoenix carries inside itself (see `docs/phoenix-internals.md`); where they cannot be found, Segoe UI.
+
+It is a new table, not added to an older one, at interface index 39.
+
+In Rust: `host.overlay()?` with `show(name, &Placement::window(Spot::BottomRight, 360.0, 96.0).offset(-12.0, -12.0).input(Input::Clicks))`, `draw(name, &drawing)` where `Drawing::new()` builds the commands (`rect`, `outline`, `ellipse`, `line`, `text(Text::new(...).size(15.0).weight(600))`, `image`, then `radius`, `opacity` or `rotate` on the last one), `hide`, `add_image`, `add_rgba`, `remove_image`, `set_handler(|event| ...)` with `OverlayEvent { kind, surface, json }` and its `point()`, `key()`, `held("ctrl")` and `delta()`, and `window()`.
+
+### `protoncord.shortcuts` v1 (`shortcuts`, since 1.9)
+
+Keyboard shortcuts: a plugin names chords, such as Ctrl+Shift+K, and is told when one is pressed in Phoenix's windows. It is never told of any other key.
+
+- `set(json)` replaces the plugin's shortcuts with the JSON array `[{"id", "keys", "title"}]`, at most `PC_MAX_SHORTCUTS` (16) and `PC_MAX_SHORTCUTS_JSON` (16 KiB). `id` is 1 to 64 printable characters, `title` one line of 1 to 100 that says what it does, and `keys` the chord: `Ctrl`, `Alt` and `Shift` (any of them, in any order, joined by `+`), then one key. A chord needs Ctrl or Alt, unless its key is F1 to F24. `[]` removes them. Each is listed on the plugin's page under **Shortcuts**.
+- `set_handler(handler, user)` sets, or with `NULL` removes, the handler: `(user, PC_SHORTCUT_PRESSED, id, json)` on a host thread of the plugin's own, `json` being `{"keys", "channel"}`, the chord as the host writes it and the channel open in Phoenix's main view as a string: `"0"` before one is open, and always for a plugin without `account: conversations`. A press counts as the user clicking something of the plugin's, so for five seconds after it the plugin may use the clipboard or type into the message box.
+
+The keys are the letters, the digits, F1 to F24, `Tab`, `Enter`, `Escape`, `Space`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Left`, `Up`, `Right`, `Down`, and `;` `=` `,` `-` `.` `/` `` ` `` `[` `\` `]` `'` where a US keyboard has them.
+
+A chord a plugin has is taken from Phoenix: Phoenix never sees that key press, so a chord that is also one of Phoenix's own shortcuts does the plugin's thing in its place while the plugin runs. Every other key reaches Phoenix as it was. A chord with Alt matches only with the left Alt: right Alt is AltGr on many keyboards, which Windows sends as Ctrl+Alt, so AltGr+Q still types "@" on a German keyboard and is never a plugin's Ctrl+Alt+Q. A chord another plugin has, and the chords Windows and text editing need (Ctrl+A, C, V, X, Y, Z, Backspace, Delete and Escape, Ctrl+Shift+Z and Escape, Alt+F4, Tab, Space and Escape, Ctrl+Alt+Delete), are `PC_CONFLICT`, and none of the list is taken. A held chord is told once.
+
+The host watches the keys Phoenix's UI thread takes from its queue, as for key sounds, so a chord works while Phoenix's window, or one of its own, has the keyboard; not while another program has it, and not on a plugin's surface that takes the keyboard, which is told of every key itself. Both functions need `discord: interface`.
+
+It is a new table at interface index 42.
+
+In Rust: `host.shortcuts()?` with `set(&[Shortcut { id: "open", keys: "Ctrl+Shift+P", title: "Open the palette" }])`, `clear()`, and `set_handler(|pressed| ...)` with `Pressed { id, json }` and its `channel()`.
 
 ## Options in Rust
 

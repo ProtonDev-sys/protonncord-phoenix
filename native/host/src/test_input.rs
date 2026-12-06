@@ -42,6 +42,22 @@ fn held(event: &OnceLock<usize>) -> bool {
     event.get().is_some_and(|&event| unsafe { WaitForSingleObject(event as _, 0) } == 0)
 }
 
+/// Whether this process runs under a test.
+pub(crate) fn testing() -> bool {
+    std::env::var_os("PROTONCORD_TEST_INPUT").is_some()
+}
+
+/// Whether the test holds the modifier `key` (Ctrl or Shift, either side)
+/// down, for the host's own reading of the modifiers, which does not go
+/// through Phoenix's import.
+pub(crate) fn holds(key: u16) -> bool {
+    match key {
+        0x11 | 0xa2 | 0xa3 => held(&CONTROL),
+        0x10 | 0xa0 | 0xa1 => held(&SHIFT),
+        _ => false,
+    }
+}
+
 /// Ctrl and Shift are down while the test says so; everything else as
 /// Windows says.
 unsafe extern "system" fn get_key_state(key: i32) -> i16 {
@@ -96,7 +112,7 @@ unsafe extern "system" fn get_cursor_pos(_: *mut c_void) -> i32 {
 }
 
 pub fn install() {
-    if std::env::var_os("PROTONCORD_TEST_INPUT").is_none() {
+    if !testing() {
         return;
     }
     let Ok(image) = protoncord_hook::Image::main_module() else {

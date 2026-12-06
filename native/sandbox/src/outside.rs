@@ -1377,6 +1377,69 @@ impl Inner {
                     (table.set_channel_namer)(table.context, set.then_some(remote_render as ChannelNameFn), user)
                 }));
             }
+            host::OVERLAY_SHOW | host::OVERLAY_DRAW => {
+                let (surface, second) = (call.str()?, call.str()?);
+                reply.i32(self.with(protocol::OVERLAY, |table: &OverlayApiV1| unsafe {
+                    let call = if method == host::OVERLAY_SHOW { table.show } else { table.draw };
+                    call(table.context, PcStr::from_borrowed(surface), PcStr::from_borrowed(second))
+                }));
+            }
+            host::OVERLAY_HIDE => {
+                let surface = call.str()?;
+                reply.i32(self.with(protocol::OVERLAY, |table: &OverlayApiV1| unsafe {
+                    (table.hide)(table.context, PcStr::from_borrowed(surface))
+                }));
+            }
+            host::OVERLAY_ADD_IMAGE => {
+                let (width, height, image) = (call.u32()?, call.u32()?, call.bytes()?);
+                let mut id = 0u32;
+                reply.i32(self.with(protocol::OVERLAY, |table: &OverlayApiV1| unsafe {
+                    (table.add_image)(table.context, PcBytes::from_borrowed(image), width, height, &mut id)
+                }));
+                reply.u32(id);
+            }
+            host::OVERLAY_REMOVE_IMAGE => {
+                let id = call.u32()?;
+                reply.i32(self.with(protocol::OVERLAY, |table: &OverlayApiV1| unsafe {
+                    (table.remove_image)(table.context, id)
+                }));
+            }
+            host::OVERLAY_SET_HANDLER => {
+                let (handler, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::OVERLAY, |table: &OverlayApiV1| unsafe {
+                    if handler == 0 {
+                        (table.set_handler)(table.context, None, null_mut())
+                    } else {
+                        // An event is delivered as a menu click is: one
+                        // signature.
+                        (table.set_handler)(table.context, Some(remote_menu_click as OverlayEventFn), self.remember([handler, 0], user))
+                    }
+                }));
+            }
+            host::OVERLAY_WINDOW => {
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status =
+                    self.with(protocol::OVERLAY, |table: &OverlayApiV1| unsafe { (table.window)(table.context, &sink) });
+                reply.i32(status).str(&output.0);
+            }
+            host::SHORTCUTS_SET => {
+                let json = call.str()?;
+                reply.i32(self.with(protocol::SHORTCUTS, |table: &ShortcutsApiV1| unsafe {
+                    (table.set)(table.context, PcStr::from_borrowed(json))
+                }));
+            }
+            host::SHORTCUTS_SET_HANDLER => {
+                let (handler, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::SHORTCUTS, |table: &ShortcutsApiV1| unsafe {
+                    if handler == 0 {
+                        (table.set_handler)(table.context, None, null_mut())
+                    } else {
+                        // A press is delivered as a menu click is.
+                        (table.set_handler)(table.context, Some(remote_menu_click as ShortcutFn), self.remember([handler, 0], user))
+                    }
+                }));
+            }
             host::LISTS_REFRESH => {
                 reply.i32(self.with(protocol::LISTS, |table: &ListsApiV1| unsafe { (table.refresh)(table.context) }));
             }
