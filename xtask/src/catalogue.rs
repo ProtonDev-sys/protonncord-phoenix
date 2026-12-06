@@ -536,12 +536,12 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(share_a_track),
 }, Check {
-    // Phoenix asks every ten seconds whether there was input.
+    // Phoenix reads the last input about every ten seconds.
     folder: "custom-idle",
     lines: &[
         "[protonncord.custom-idle] active",
         "custom-idle is on, as a plugin asked",
-        "Phoenix asked for input in the last 10 s; idle after 10 minutes",
+        "Phoenix read the last input; idle after 10 minutes",
     ],
     environment: &[],
     within: Duration::from_secs(90),
@@ -4842,7 +4842,8 @@ fn menu_has(shown: &[screen::Line], text: &str) -> bool {
 }
 
 /// Right-clicks `at`, saves the menu that opens as `{name}-menu.bmp` and
-/// returns its reading, which has each of `wanted` if the menu does.
+/// returns its reading, which has each of `wanted` as an item if the menu
+/// does.
 fn open_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), wanted: &[Option<&str>]) -> Result<Vec<screen::Line>> {
     screen::right_click(window, x, y);
     thread::sleep(Duration::from_secs(2));
@@ -4851,9 +4852,10 @@ fn open_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), want
     let mut shown = screen::read_text(&menu)?;
     // A whole window's reading sometimes misses a short menu's items: the
     // menu is read again, larger, right of the click and then left of it
-    // (where a menu opens near the window's edge).
+    // (where a menu opens near the window's edge). Each must be read as an
+    // item, not only inside a longer one: "Repeat" in "Repeat and Reply".
     for area in [(x - 40, y - 220, x + 360, y + 220), (x - 360, y - 220, x + 40, y + 220)] {
-        if wanted.iter().flatten().any(|text| !menu_has(&shown, text)) {
+        if wanted.iter().flatten().any(|text| menu_entry(&shown, text).is_none()) {
             shown.extend(read_enlarged(&menu, area)?);
         }
     }
