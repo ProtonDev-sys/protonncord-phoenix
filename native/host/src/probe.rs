@@ -82,8 +82,7 @@ fn trace_body(message: usize) {
         "trace",
         "INFO",
         &format!(
-            "body: channel {} attachments (capacity {:#x}, length {}) text {:?} bytes from {}",
-            word(0x228),
+            "body: attachments (capacity {:#x}, length {}) text {:?} bytes from {}",
             word(0x110),
             word(0x120),
             string_at(message + 0xE0).map(|(_, _, length)| length),
@@ -288,23 +287,12 @@ fn observe_telemetry(out: usize, request: usize) {
 
 /// Any message body at all marks the process for ending at its request,
 /// not only one whose text is exactly the marker: a leftover draft once
-/// changed the text and a message went out.
+/// changed the text and a message went out. The message does not say which
+/// conversation it is for (2498 keeps no channel in it), so none is let go.
 fn observe_body(message: usize) {
     MARKED.store(true, Ordering::SeqCst);
-    let channel = memory::read_usize(message + 0x228).unwrap_or(0) as u64;
-    if Some(channel) != allowed_channel() {
-        log("probe", "ERROR", &format!("a message for channel {channel}, not the test conversation; ending the process"));
-        std::process::abort();
-    }
     let marker = text_at(message + 0xE0).is_some_and(|text| text.contains(MARKER));
     log("probe", "INFO", &format!("a message body is about to be built (marker text: {marker})"));
-    // Which account the body gate sees, against the signed-in session's.
-    let account = memory::read_usize(message + 0x230).unwrap_or(0) as u64;
-    log(
-        "probe",
-        "INFO",
-        &format!("body account {account}, session account {:?}", crate::session::account()),
-    );
 }
 
 /// The only conversation the send probe may act in, from

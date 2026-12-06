@@ -3,24 +3,28 @@
 //! Independent gates sit on Phoenix's send path:
 //!
 //! - The **body gate**, in the construction of a new message's request body,
-//!   sees the account, channel and text of every message the user sends. In
-//!   a protected conversation it asks the encrypting plugin for ciphertext.
-//!   If there is none, it empties the text, so Discord refuses the message
-//!   and Phoenix shows it as failed.
+//!   sees a message with attachments before it is serialized. Its drafts'
+//!   upload reservations say which conversation it is for; in a protected
+//!   one the encrypting plugin seals its text and files together, or the
+//!   text is emptied, so the message is refused.
 //! - The **edit gate**, in the serializer of every request's JSON body, sees
 //!   an edit of a message before its body is written. In a protected
 //!   conversation it asks the encrypting plugin for a new envelope for that
 //!   message, or empties the text, so the edit is refused.
 //! - The **serialized-body gate**, in the same serializer once the body is
 //!   written, sees the route and the body's bytes where Phoenix always puts
-//!   them. A request that would carry anything but ciphertext into a
-//!   protected conversation has its body blanked; one whose body cannot be
-//!   found is sent nowhere. A draft's upload reservation gets a random name
-//!   here, and a forward becomes an encrypted copy.
+//!   them. The text of a new message into a protected conversation becomes
+//!   the encrypting plugin's ciphertext here: the route names the
+//!   conversation, which the message itself does not. A request that would
+//!   carry anything else but ciphertext there has its body blanked, so
+//!   Discord refuses it and Phoenix shows it as failed; one whose body
+//!   cannot be found is sent nowhere. A draft's upload reservation gets a
+//!   random name here, and a forward becomes an encrypted copy.
 //! - The **transport gate**, in the request builder every Discord API call
-//!   passes through, checks again what it can find of a body the serializer
-//!   did not pass: it searches the built request for the body, so it is the
-//!   second line and not the first.
+//!   passes through, checks a request the serialized-body gate did not see
+//!   (its hook could not be installed): it searches the built request for
+//!   the body, so it is the second line and not the first. A request that
+//!   gate settled is left alone, since the search would find nothing of it.
 //! - The **response gate**, in the REST executor that runs the serializer
 //!   and the builder, tells them which request is being built: the route is
 //!   kept in the executor's future. It also sees Discord's answers, and
@@ -66,13 +70,10 @@ static CONTENT: AtomicUsize = AtomicUsize::new(0);
 fn content() -> usize {
     CONTENT.load(Ordering::Acquire)
 }
-/// The fields that are not serialized. The serialized ones, and the
-/// struct's size (0x2A0), are the same in 2208 and 2498, so these are too.
-const CHANNEL: usize = 0x228;
-const ACCOUNT: usize = 0x230;
-/// `CreateMessage.attachments`: a `Vec` of uploaded attachments. A message
-/// with attachments is built elsewhere, after its drafts' uploads, and
-/// carries no channel or account at the offsets above.
+/// `CreateMessage.attachments`: a `Vec` of uploaded attachments. The message
+/// does not say which conversation it is for: 2208 kept the channel and the
+/// account past its serialized fields (`+0x228`, `+0x230`), 2498 keeps
+/// neither there.
 const ATTACHMENTS: usize = 0x110;
 /// An uploaded attachment's size and fields.
 const ATTACHMENT: usize = 0xF0;
@@ -438,18 +439,36 @@ fn authorize(channel: u64, message: Option<u64>, text: &str, files: Vec<(String,
     });
 }
 
-fn consume(channel: u64, message: Option<u64>, text: &str, files: &[(String, String)]) -> bool {
-    let mut pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
+/// Where in `pending` exactly this was authorized, among those still valid.
+fn authorized_at(
+    pending: &mut VecDeque<Authorized>,
+    channel: u64,
+    message: Option<u64>,
+    text: &str,
+    files: &[(String, String)],
+) -> Option<usize> {
     let now = Instant::now();
     pending.retain(|record| record.expires > now);
     let digest: [u8; 32] = Sha256::digest(text).into();
-    let Some(index) = pending.iter().position(|record| {
+    pending.iter().position(|record| {
         record.channel == channel && record.message == message && record.digest == digest && record.files == files
-    }) else {
+    })
+}
+
+fn consume(channel: u64, message: Option<u64>, text: &str, files: &[(String, String)]) -> bool {
+    let mut pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(index) = authorized_at(&mut pending, channel, message, text, files) else {
         return false;
     };
     pending.remove(index);
     true
+}
+
+/// Whether a gate sealed exactly this text for a new message that has not
+/// left yet.
+fn awaits_sending(channel: u64, text: &str) -> bool {
+    let mut pending = AUTHORIZED.lock().unwrap_or_else(PoisonError::into_inner);
+    authorized_at(&mut pending, channel, None, text, &[]).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -666,58 +685,13 @@ unsafe extern "C" fn body_gate(out: usize, message: usize, c: usize, d: usize) -
     unsafe { original(out, message, c, d) }
 }
 
+/// A message without attachments is left to the serialized-body gate, which
+/// knows its conversation.
 fn guard_body(message: usize) {
     if let Some((list, count)) = attachments_at(message)
         && count > 0
     {
-        return guard_files(message, list, count);
-    }
-    let (Some(channel), Some(account)) = (
-        memory::read_usize(message + CHANNEL),
-        memory::read_usize(message + ACCOUNT),
-    ) else {
-        return;
-    };
-    let (channel, account) = (channel as u64, account as u64);
-    let protected = policy::is_protected(account, channel);
-    let Some(text) = text_at(message + content()) else {
-        if protected {
-            clear(message + content());
-            log(
-                "send",
-                "ERROR",
-                "refused a message whose text could not be read",
-            );
-        }
-        return;
-    };
-    if text.is_empty() || !protected {
-        return;
-    }
-    match prepare(account, channel, &text) {
-        Some((generation, ciphertext))
-            if looks_encrypted(&ciphertext) && replace(message + content(), &ciphertext) =>
-        {
-            let current = PREPARER.read().unwrap_or_else(PoisonError::into_inner);
-            if current.as_ref().is_some_and(|p| p.generation == generation) {
-                authorize(channel, None, &ciphertext, Vec::new());
-                log(
-                    "send",
-                    "INFO",
-                    &format!("encrypted a message to a protected conversation ({} bytes)", ciphertext.len()),
-                );
-            } else {
-                log("send", "WARN", "the encrypting plugin changed during a send");
-            }
-        }
-        _ => {
-            clear(message + content());
-            log(
-                "send",
-                "WARN",
-                "refused a plaintext message to a protected conversation",
-            );
-        }
+        guard_files(message, list, count);
     }
 }
 
@@ -1405,11 +1379,21 @@ fn hold_uploads(request: usize, stage: Stage, out: usize) -> bool {
 }
 
 fn guard_request(out: usize, request: usize) {
+    // A request the serialized-body gate settled has nothing left to find:
+    // a search by content can then only come upon another request's JSON.
+    let settled = take_settled();
     let route = match protected_route(request) {
         Ok(Some(route)) => route,
         Ok(None) => return,
+        Err(Unrouted) if settled.is_some() => return,
         Err(Unrouted) => return guard_unrouted(out),
     };
+    match settled {
+        // A history load brings envelopes to show decrypted.
+        Some(false) => return crate::reveal::schedule(),
+        Some(true) => return,
+        None => {}
+    }
     let Some((pointer, length)) = find_json_body(out) else {
         // Bodiless requests (history, deletes) carry nothing to check, but a
         // history load brings envelopes to show decrypted.
@@ -1469,6 +1453,7 @@ unsafe extern "C" fn serializer_gate(out: usize, value: usize, request: usize, d
     if std::panic::catch_unwind(|| guard_serialized(out, value, request)).is_err() {
         let _ = std::panic::catch_unwind(|| stop(request, "its check failed"));
     }
+    settle_request(has_body(value));
     let _ = std::panic::catch_unwind(|| run_send_hooks(out, request));
     let _ = std::panic::catch_unwind(|| hold_uploads(request, Stage::Serialized, out));
     result
@@ -1500,6 +1485,38 @@ fn was_checked(body: &[u8]) -> bool {
     let digest: [u8; 32] = Sha256::digest(body).into();
     let found = checked.iter().position(|(passed, _)| *passed == digest);
     found.is_some_and(|index| checked.remove(index).is_some())
+}
+
+/// The requests whose bodies the serialized-body gate has settled and the
+/// builder has not built yet: the executor future of each, and whether it
+/// has a body.
+static SETTLED: Mutex<VecDeque<(usize, bool)>> = Mutex::new(VecDeque::new());
+
+/// Notes that the request of the executor future on this thread passed the
+/// serialized-body gate: let go, sealed, blanked or stopped there.
+fn settle_request(body: bool) {
+    let future = polling_future();
+    if future == 0 {
+        return;
+    }
+    let mut settled = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+    settled.retain(|&(other, _)| other != future);
+    if settled.len() >= 256 {
+        settled.pop_front();
+    }
+    settled.push_back((future, body));
+}
+
+/// Whether the serialized-body gate settled the request being built on
+/// this thread, and if so whether it has a body. The transport gate then
+/// leaves it alone: its body was checked where Phoenix put it, and a
+/// request without one has none to find. On 2498 the search by content
+/// found, for a history load, the JSON of another request and blanked it.
+fn take_settled() -> Option<bool> {
+    let future = polling_future();
+    let mut settled = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+    let index = settled.iter().position(|&(other, _)| other == future && future != 0)?;
+    settled.remove(index).map(|(_, body)| body)
 }
 
 /// Whether the serializer was given a body to write: requests without one
@@ -1563,21 +1580,85 @@ fn guard_serialized(out: usize, value: usize, request: usize) {
     }
     if let Route::Message(channel, None) = route
         && let Ok(serde_json::Value::Object(body)) = serde_json::from_slice(&bytes)
-        && let Some(source) = forwarded(&body)
     {
-        match forward(at, pointer, length, channel, source, &body) {
-            Ok(size) => log(
-                "send",
-                "INFO",
-                &format!("sent a forward into a protected conversation as an encrypted copy ({size} bytes uploaded)"),
-            ),
-            Err(error) => {
-                blank(request, pointer, length);
-                return log("send", "WARN", &format!("refused a forward into a protected conversation: {error}"));
+        if let Some(source) = forwarded(&body) {
+            match forward(at, pointer, length, channel, source, &body) {
+                Ok(size) => log(
+                    "send",
+                    "INFO",
+                    &format!("sent a forward into a protected conversation as an encrypted copy ({size} bytes uploaded)"),
+                ),
+                Err(error) => {
+                    blank(request, pointer, length);
+                    return log("send", "WARN", &format!("refused a forward into a protected conversation: {error}"));
+                }
+            }
+        } else if let Some(text) = unsealed_text(channel, &body) {
+            match seal_text(at, pointer, length, channel, text, &body) {
+                Ok(size) => {
+                    log("send", "INFO", &format!("encrypted a message to a protected conversation ({size} bytes)"))
+                }
+                Err(error) => {
+                    blank(request, pointer, length);
+                    return log(
+                        "send",
+                        "WARN",
+                        &format!("refused a plaintext message to a protected conversation: {error}"),
+                    );
+                }
             }
         }
     }
     settle(out, request, &route);
+}
+
+/// The text a new message's body would carry into the protected
+/// conversation `channel` as it was typed: text without files that no gate
+/// sealed for this send. An envelope typed by hand is such text too. A
+/// message with files was sealed whole by the body gate, or is refused.
+fn unsealed_text<'a>(channel: u64, body: &'a serde_json::Map<String, serde_json::Value>) -> Option<&'a str> {
+    let text = body.get("content")?.as_str()?;
+    let files = body.get("attachments").is_some_and(|files| files.as_array().is_none_or(|files| !files.is_empty()));
+    (!text.is_empty() && !files && !awaits_sending(channel, text)).then_some(text)
+}
+
+/// `body` with `envelope` as its text.
+fn sealed_body(body: &serde_json::Map<String, serde_json::Value>, envelope: &str) -> String {
+    let mut sealed = body.clone();
+    sealed.insert("content".to_owned(), envelope.into());
+    serde_json::Value::Object(sealed).to_string()
+}
+
+/// Turns the text of the new message serialized at `pointer` into the
+/// encrypting plugin's envelope for the protected conversation `channel`.
+/// Returns the envelope's size.
+fn seal_text(
+    at: usize,
+    pointer: usize,
+    length: usize,
+    channel: u64,
+    text: &str,
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> Result<usize, String> {
+    let account = account().ok_or(SESSION_UNAVAILABLE)?;
+    if !policy::is_protected(account, channel) {
+        return Err("the conversation is protected for another account".into());
+    }
+    let (generation, envelope) = prepare(account, channel, text).ok_or("Secure Messaging refused the message")?;
+    if !looks_encrypted(&envelope) {
+        return Err("Secure Messaging returned an invalid envelope".into());
+    }
+    if PREPARER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_none_or(|preparer| preparer.generation != generation)
+    {
+        return Err("the encrypting plugin changed during the send".into());
+    }
+    put_body(at, pointer, length, &sealed_body(body, &envelope))?;
+    authorize(channel, None, &envelope, Vec::new());
+    Ok(envelope.len())
 }
 
 /// Checks the serialized body as it now is against its route, and blanks
@@ -2276,6 +2357,66 @@ mod tests {
             let body = serde_json::json!({"content": "", "message_reference": reference});
             assert_eq!(forwarded(body.as_object().unwrap()), None);
         }
+    }
+
+    #[test]
+    fn typed_text_is_sealed_where_the_body_is_serialized() {
+        let typed = serde_json::json!({
+            "content": "hello", "enforce_nonce": true, "flags": 0,
+            "mobile_network_type": "unknown", "nonce": "1445678901234567890", "tts": false,
+        });
+        let body = typed.as_object().unwrap();
+        assert_eq!(unsealed_text(21, body), Some("hello"));
+        let envelope = announcement();
+        let sealed = sealed_body(body, &envelope);
+        let sent: serde_json::Value = serde_json::from_str(&sealed).unwrap();
+        assert_eq!(sent["content"], envelope.as_str());
+        // Everything else of the message is kept: Phoenix matches Discord's
+        // answer to its pending message by the nonce.
+        for key in ["enforce_nonce", "flags", "mobile_network_type", "nonce", "tts"] {
+            assert_eq!(sent[key], typed[key]);
+        }
+        let destination = Route::Message(21, None);
+        assert!(!body_allowed(&destination, sealed.as_bytes()));
+        // An envelope nothing sealed for this send is typed text like any
+        // other; once sealed for it, it is left as it is.
+        assert_eq!(unsealed_text(21, sent.as_object().unwrap()), Some(envelope.as_str()));
+        authorize(21, None, &envelope, Vec::new());
+        assert_eq!(unsealed_text(21, sent.as_object().unwrap()), None);
+        assert_eq!(unsealed_text(22, sent.as_object().unwrap()), Some(envelope.as_str()));
+        assert!(body_allowed(&destination, sealed.as_bytes()));
+        // A message with files is the body gate's, sealed whole or refused;
+        // one without text has nothing to seal.
+        let file = serde_json::json!({"id": "0", "filename": "photo.png", "uploaded_filename": "slot/photo.png"});
+        for other in [
+            serde_json::json!({"content": "hello", "attachments": [file]}),
+            serde_json::json!({"content": "hello", "attachments": "photo.png"}),
+            serde_json::json!({"content": ""}),
+            serde_json::json!({"content": null}),
+            serde_json::json!({"sticker_ids": ["1"]}),
+        ] {
+            assert_eq!(unsealed_text(21, other.as_object().unwrap()), None);
+        }
+        let reply = serde_json::json!({"content": "hello", "attachments": [], "message_reference": {"message_id": "1"}});
+        assert_eq!(unsealed_text(21, reply.as_object().unwrap()), Some("hello"));
+    }
+
+    #[test]
+    fn a_request_the_serializer_settled_is_left_alone_once() {
+        POLLING.with(|polling| polling.set(0x5E77_1ED0));
+        assert_eq!(take_settled(), None);
+        settle_request(false);
+        assert_eq!(take_settled(), Some(false));
+        assert_eq!(take_settled(), None);
+        // The future's next request replaces what was noted of its last.
+        settle_request(false);
+        settle_request(true);
+        assert_eq!(take_settled(), Some(true));
+        assert_eq!(take_settled(), None);
+        // Without the executor's future nothing says which request is built.
+        POLLING.with(|polling| polling.set(0));
+        settle_request(true);
+        assert_eq!(take_settled(), None);
     }
 
     #[test]
