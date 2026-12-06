@@ -306,7 +306,9 @@ mod tests {
         assert_eq!(set(9003, "message1", b"MZ\x90\0not a sound"), Err(Refused::Invalid));
         assert_eq!(set(9003, "../message1", WAV), Err(Refused::Invalid));
         assert_eq!(set(9003, "Message1", WAV), Err(Refused::Invalid));
-        assert_eq!(replacement(b"message1"), None);
+        // Nothing was kept for this owner. `replacement` is not asked: the
+        // table is shared, and another test sets message1 at the same time.
+        assert!(OWNED.read().unwrap().get(&9003).is_none_or(HashMap::is_empty));
     }
 
     #[test]
