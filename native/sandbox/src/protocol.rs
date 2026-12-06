@@ -208,10 +208,21 @@ pub mod host {
 
     pub const LISTS_SET_CHANNEL_NAMER: u16 = 950;
     pub const LISTS_REFRESH: u16 = 951;
+
+    pub const OVERLAY_SHOW: u16 = 890;
+    pub const OVERLAY_DRAW: u16 = 891;
+    pub const OVERLAY_HIDE: u16 = 892;
+    pub const OVERLAY_ADD_IMAGE: u16 = 893;
+    pub const OVERLAY_REMOVE_IMAGE: u16 = 894;
+    pub const OVERLAY_SET_HANDLER: u16 = 895;
+    pub const OVERLAY_WINDOW: u16 = 896;
+
+    pub const SHORTCUTS_SET: u16 = 980;
+    pub const SHORTCUTS_SET_HANDLER: u16 = 981;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 42] = [
+pub const INTERFACES: [&str; 43] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -256,10 +267,10 @@ pub const INTERFACES: [&str; 42] = [
     "protoncord.reserved-36",
     protoncord_phoenix_api::SOUND_INTERFACE_NAME,
     protoncord_phoenix_api::MEMBER_LIST_INTERFACE_NAME,
-    // 39 is another interface's place in ABI 1.9.
-    "protoncord.reserved-39",
+    protoncord_phoenix_api::OVERLAY_INTERFACE_NAME,
     protoncord_phoenix_api::UPLOADS_INTERFACE_NAME,
     protoncord_phoenix_api::LISTS_INTERFACE_NAME,
+    protoncord_phoenix_api::SHORTCUTS_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -297,4 +308,6 @@ pub const ACCOUNT: usize = 35;
 pub const SOUND: usize = 37;
 pub const MEMBER_LIST: usize = 38;
 pub const UPLOADS: usize = 40;
+pub const OVERLAY: usize = 39;
 pub const LISTS: usize = 41;
+pub const SHORTCUTS: usize = 42;

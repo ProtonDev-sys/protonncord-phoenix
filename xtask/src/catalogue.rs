@@ -369,6 +369,22 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_an_own_ping),
 }, Check {
+    // A card can only come from another account's message: the account's
+    // own is left out, and the page's example is drawn in the corner,
+    // read there and closed with a click.
+    folder: "toast-notifications",
+    lines: &[
+        "[protonncord.toast-notifications] active",
+        "your own message never shows a card",
+        "[protonncord.toast-notifications] showed a card in toast-1",
+        "showed the surface \"toast-1\"",
+        "drew an avatar on a card",
+        "a card was closed",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(show_a_toast),
+}, Check {
     // Nobody can be made to join voice in a check: this proves the voice
     // changes Discord sends of others reach the plugin.
     folder: "voice-join-messages",
@@ -1968,6 +1984,8 @@ const SEEDS: &[(&str, &str, Values)] = &[
     ("message-compression", "protonncord.message-compression", &[("nitro", &[1])]),
     // Silent, so a check plays nothing out loud.
     ("notification-volume", "protonncord.notification-volume", &[("volume", b"0")]),
+    // Long enough for the check to read the card before it closes.
+    ("toast-notifications", "protonncord.toast-notifications", &[("seconds", b"30")]),
     ("ignore-activities", "protonncord.ignore-activities", &[("names", b"Probe Game")]),
     // Words, which the OCR reads, in place of symbols.
     ("platform-indicators", "protonncord.platform-indicators", &[("words", &[1])]),
@@ -3952,6 +3970,51 @@ fn notify_for_yourself(phoenix: &Phoenix, captures: &Path) -> Result {
 fn send_an_own_ping(phoenix: &Phoenix, captures: &Path) -> Result {
     let (line, lines) = send_a_line(phoenix, captures, "ping", "Ping notifications check")?;
     stamped_line(&lines, &line)?;
+    Ok(())
+}
+
+/// Sends a line in the @Protonn DM, which ToastNotifications leaves out as
+/// the account's own, then shows the example card from its page, reads it
+/// in the window's bottom right corner and closes it with a click.
+fn show_a_toast(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "toast", "Toast notifications check")?;
+    stamped_line(&lines, &line)?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "ToastNotifications", |text| text == "Show an example", "toast-page")?;
+    press_in_row(window, captures, "Show an example", "Show", "toast-show")?;
+    phoenix.wait_for_log("showed a card in toast-1", 1, Duration::from_secs(15))?;
+    phoenix.wait_for_log("drew an avatar on a card", 1, Duration::from_secs(30))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let card = loop {
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join("toast-card.bmp"));
+        let lines = screen::read_text(&capture)?;
+        let found = lines.iter().find(|line| {
+            line.text.contains("This is how a message") && line.x > capture.width / 2 && line.y > capture.height / 2
+        });
+        if let Some(found) = found {
+            if !lines.iter().any(|line| line.text == "ToastNotifications" && line.y > capture.height / 2) {
+                return Err("the card has no title; see toast-card.bmp".into());
+            }
+            break found.center();
+        }
+        if Instant::now() > deadline {
+            return Err("no card is drawn in the bottom right corner; see toast-card.bmp".into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    if !screen::click_surface(window, card.0, card.1) {
+        return Err("the card is not a surface over Phoenix's window".into());
+    }
+    phoenix.wait_for_log("a card was closed", 1, Duration::from_secs(10))?;
+    thread::sleep(Duration::from_secs(1));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("toast-closed.bmp"));
+    if screen::read_text(&capture)?.iter().any(|line| line.text.contains("This is how a message")) {
+        return Err("the card is still drawn after the click; see toast-closed.bmp".into());
+    }
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
     Ok(())
 }
 

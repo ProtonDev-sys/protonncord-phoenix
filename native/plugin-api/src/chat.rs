@@ -156,7 +156,7 @@ fn collect_text(call: impl FnOnce(*const TextSinkV1) -> Status) -> Result<String
 }
 
 /// `text` as a JSON string, quotes included.
-fn json_string(text: &str) -> String {
+pub(crate) fn json_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {

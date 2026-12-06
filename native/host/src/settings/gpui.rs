@@ -2137,6 +2137,19 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
         let rows = rows.iter().map(|item| page_item(ui, id, 0, item, running)).collect();
         root = ui.child(root, section(ui, heading, rows));
     }
+    // The keys it has, while it runs: what each does beside its chord.
+    let shortcuts = crate::shortcuts::listed(id);
+    if !shortcuts.is_empty() {
+        let rows = shortcuts
+            .iter()
+            .map(|(keys, title)| {
+                let words = ui.words(title, "");
+                ui.fill(&words);
+                ui.child(ui.child(ui.row(16.0), words), ui.tag(keys, hsla(0.0, 0.0, 0.5, 0.16)))
+            })
+            .collect();
+        root = ui.child(root, section(ui, Some(("Shortcuts", "Pressed in Phoenix's window")), rows));
+    }
     if plugin.permissions.is_empty() {
         return root;
     }

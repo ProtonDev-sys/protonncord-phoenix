@@ -1,0 +1,38 @@
+{
+  "id": "protonncord.toast-notifications",
+  "name": "ToastNotifications",
+  "version": "0.1.0",
+  "library": "protonncord_toast_notifications_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["events", "overlay", "chat", "navigation", "net", "tasks", "settings", "storage", "desktop"],
+  "permissions": {
+    "messages": ["read"],
+    "account": ["conversations"],
+    "discord": ["interface"],
+    "net": ["cdn.discordapp.com"],
+    "desktop": ["dialogs"]
+  },
+  "description": "Shows messages for you in a corner of Phoenix's window.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Notifications", "Chat"],
+  "settings": {
+    "title": "ToastNotifications",
+    "description": "Shows messages for you in a corner of Phoenix's window.",
+    "items": [
+      {"kind": "section", "title": "Notify for"},
+      {"kind": "switch", "id": "mentions", "title": "Mentions of you", "checked": true},
+      {"kind": "switch", "id": "dms", "title": "Direct messages", "subtitle": "And group DMs", "checked": true},
+      {"kind": "switch", "id": "friends", "title": "Friends in servers", "subtitle": "Anything they send", "checked": false},
+      {"kind": "section", "title": "Leave out"},
+      {"kind": "switch", "id": "blocked", "title": "Blocked users", "checked": true},
+      {"kind": "switch", "id": "open", "title": "The conversation you have open", "subtitle": "While Phoenix is in front", "checked": true},
+      {"kind": "section", "title": "Cards"},
+      {"kind": "switch", "id": "top", "title": "At the top", "subtitle": "Of Phoenix's window, not the bottom", "checked": false},
+      {"kind": "switch", "id": "left", "title": "On the left", "subtitle": "Not the right", "checked": false},
+      {"kind": "button", "id": "seconds.change", "title": "Seconds shown", "subtitle": "From 1 to 30", "label": "Change"},
+      {"kind": "button", "id": "example", "title": "Show an example", "subtitle": "A card as a message shows it", "label": "Show"}
+    ]
+  }
+}

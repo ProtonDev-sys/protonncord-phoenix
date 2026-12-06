@@ -1196,6 +1196,77 @@ typedef struct pc_lists_api_v1 {
     /* The namer's answers changed: every channel is asked again. */
     pc_status (PC_CALL *refresh)(void *context);
 } pc_lists_api_v1;
+/* Lookup "protoncord.overlay" (since 1.9) with the "overlay" capability:
+ * surfaces the plugin draws on over Phoenix's window. A surface is a host
+ * window owned by Phoenix's main window, named by the plugin (1 to
+ * PC_MAX_OVERLAY_NAME printable ASCII characters). show takes a JSON
+ * placement {"anchor": "window"|"cursor", "at": "top-left"|"top"|
+ * "top-right"|"left"|"center"|"right"|"bottom-left"|"bottom"|
+ * "bottom-right", "x", "y", "width", "height", "input": "none"|"clicks"|
+ * "keyboard"}, in Phoenix's logical pixels; a width or height of 0 is the
+ * window's. draw takes a JSON array of commands, each one of {"rect":
+ * [x,y,w,h]}, {"ellipse": [cx,cy,rx,ry]}, {"line": [x1,y1,x2,y2]},
+ * {"text": "...", "box": [x,y,w,h]} or {"image": id, "box": [x,y,w,h]},
+ * with "fill", "stroke", "width", "radius", "color", "size", "weight",
+ * "align", "valign", "wrap", "font", "source", "opacity" and "rotate" as
+ * docs/plugin-api.md says. add_image takes PNG or JPEG bytes with a width
+ * and height of 0, or width * height RGBA pixels, and writes the image's
+ * ID. Events reach the handler on a host thread, in order, as (user,
+ * PC_OVERLAY_EVENT_*, surface, json). Every function needs
+ * discord: interface. */
+#define PC_MAX_OVERLAY_SURFACES 8u
+#define PC_MAX_OVERLAY_NAME 64u
+#define PC_MAX_OVERLAY_SIDE 4096u
+#define PC_MAX_OVERLAY_DRAWING (256u * 1024u)
+#define PC_MAX_OVERLAY_COMMANDS 2048u
+#define PC_MAX_OVERLAY_TEXT 4000u
+#define PC_MAX_OVERLAY_IMAGES 64u
+#define PC_MAX_OVERLAY_IMAGE_BYTES (16u << 20)
+#define PC_MAX_OVERLAY_IMAGE_PIXELS (4u << 20)
+#define PC_MAX_OVERLAY_IMAGE_SIDE 4096u
+#define PC_MAX_OVERLAY_IMAGE_MEMORY (64u << 20)
+#define PC_MAX_OVERLAY_FRAMES 60u
+#define PC_OVERLAY_EVENT_CLICK 1u
+#define PC_OVERLAY_EVENT_MOVE 2u
+#define PC_OVERLAY_EVENT_LEAVE 3u
+#define PC_OVERLAY_EVENT_WHEEL 4u
+#define PC_OVERLAY_EVENT_KEY 5u
+#define PC_OVERLAY_EVENT_TEXT 6u
+#define PC_OVERLAY_EVENT_BLUR 7u
+typedef void (PC_CALL *pc_overlay_event_fn)(void *user, uint32_t kind, pc_str surface, pc_str json);
+typedef struct pc_overlay_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *show)(void *context, pc_str surface, pc_str placement);
+    pc_status (PC_CALL *draw)(void *context, pc_str surface, pc_str drawing);
+    pc_status (PC_CALL *hide)(void *context, pc_str surface);
+    pc_status (PC_CALL *add_image)(void *context, pc_bytes bytes, uint32_t width, uint32_t height, uint32_t *id);
+    pc_status (PC_CALL *remove_image)(void *context, uint32_t id);
+    pc_status (PC_CALL *set_handler)(void *context, pc_overlay_event_fn handler, void *user);
+    /* {"width", "height", "scale", "front", "cursor": {"x", "y"} | null} */
+    pc_status (PC_CALL *window)(void *context, const pc_text_sink_v1 *sink);
+} pc_overlay_api_v1;
+
+/* Lookup "protoncord.shortcuts" (since 1.9) with the "shortcuts"
+ * capability: keyboard shortcuts pressed in Phoenix's windows. set takes a
+ * JSON array of at most PC_MAX_SHORTCUTS {"id", "keys", "title"}, such as
+ * {"id": "open", "keys": "Ctrl+Shift+K", "title": "Open the palette"}; []
+ * removes them. The handler is told (user, PC_SHORTCUT_PRESSED, id,
+ * {"keys", "channel"}) on a host thread when one is pressed, and of no
+ * other key; "channel" is "0" unless the plugin has account: conversations.
+ * Both need discord: interface. */
+#define PC_MAX_SHORTCUTS 16u
+#define PC_MAX_SHORTCUTS_JSON (16u * 1024u)
+#define PC_SHORTCUT_PRESSED 1u
+typedef void (PC_CALL *pc_shortcut_fn)(void *user, uint32_t kind, pc_str id, pc_str json);
+typedef struct pc_shortcuts_api_v1 {
+    uint32_t struct_size;
+    uint32_t version;
+    void *context;
+    pc_status (PC_CALL *set)(void *context, pc_str json);
+    pc_status (PC_CALL *set_handler)(void *context, pc_shortcut_fn handler, void *user);
+} pc_shortcuts_api_v1;
 
 /* Lookup "protoncord.uploads" (since 1.9) with the "uploads" capability:
  * the files the user attaches to a message. set_hook (messages: rewrite and
@@ -1526,6 +1597,8 @@ static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout"
 static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
 static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
+static_assert(sizeof(pc_overlay_api_v1) == 72, "unexpected pc_overlay_api_v1 layout");
+static_assert(sizeof(pc_shortcuts_api_v1) == 32, "unexpected pc_shortcuts_api_v1 layout");
 static_assert(sizeof(pc_file_v1) == 56, "unexpected pc_file_v1 layout");
 static_assert(sizeof(pc_uploads_api_v1) == 24, "unexpected pc_uploads_api_v1 layout");
 static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");
@@ -1585,6 +1658,8 @@ _Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout
 _Static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
 _Static_assert(sizeof(pc_account_api_v1) == 24, "unexpected pc_account_api_v1 layout");
 _Static_assert(sizeof(pc_lists_api_v1) == 32, "unexpected pc_lists_api_v1 layout");
+_Static_assert(sizeof(pc_overlay_api_v1) == 72, "unexpected pc_overlay_api_v1 layout");
+_Static_assert(sizeof(pc_shortcuts_api_v1) == 32, "unexpected pc_shortcuts_api_v1 layout");
 _Static_assert(sizeof(pc_file_v1) == 56, "unexpected pc_file_v1 layout");
 _Static_assert(sizeof(pc_uploads_api_v1) == 24, "unexpected pc_uploads_api_v1 layout");
 _Static_assert(sizeof(pc_plugin_descriptor_v1) == 104, "unexpected descriptor layout");

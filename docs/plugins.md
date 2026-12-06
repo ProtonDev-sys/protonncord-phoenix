@@ -240,6 +240,10 @@ Shows a notification when one of the users you list sends a message anywhere you
 
 Shows a notification for mentions of you and for direct messages, with mentions written out as names. It can also notify for anything your friends send in servers, and leaves out blocked users. Phoenix's own notifications still show; this plugin cannot change or stop them.
 
+## ToastNotifications
+
+Shows a card in a corner of Phoenix's window for a mention of you or a direct message, and if you want, for anything your friends send in servers: their avatar, their name, where it was sent and what it says. Clicking the card opens the message; the cross closes it. A card closes by itself after the seconds you set (5 at first) and waits while the mouse is on it. At most three show at once, newest nearest the corner. It leaves out blocked users and, while Phoenix is in front, the conversation you have open. The cards go at the bottom or top, right or left, and **Show an example** on its page shows one. Phoenix's own notifications still show.
+
 ## RelationshipNotifier
 
 Shows a notification when a friend, a friend request, a server or a group DM is gone. When Discord connects, it also compares what you have with what it saw last time and tells you what went while Discord was closed; more than three at once become one notification. Its settings page counts what it watches and lists the latest notices. Phoenix does not say who ended a friendship or left a server, so changes you make show too.

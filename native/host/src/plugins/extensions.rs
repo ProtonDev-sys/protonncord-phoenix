@@ -38,6 +38,8 @@ pub(super) fn revoke(owner: u64) {
     crate::sounds::revoke(owner);
     crate::sound::revoke(owner);
     crate::lists::revoke(owner);
+    crate::overlay::revoke(owner);
+    crate::shortcuts::revoke(owner);
     crate::uploads::revoke(owner);
 }
 
@@ -1478,4 +1480,215 @@ pub(super) unsafe extern "C" fn channels_guilds(context: *mut c_void, sink: *con
 
 pub(super) unsafe extern "C" fn channels_channel(context: *mut c_void, channel: PcId, sink: *const TextSinkV1) -> Status {
     channels_answer(context, sink, || crate::channels::channel(channel))
+}
+
+/// A plugin's text that may be longer than the host takes elsewhere, up to
+/// `most` bytes.
+fn long_text<'a>(value: PcStr, most: usize) -> Result<&'a str, Status> {
+    if value.length > most {
+        return Err(INVALID_ARGUMENT);
+    }
+    // SAFETY: the plugin lends the text for this call.
+    unsafe { value.as_str() }.map_err(|_| INVALID_ARGUMENT)
+}
+
+/// What a plugin's overlay and shortcut handlers are wrapped in: a draining
+/// or faulted plugin is told nothing, and what the user did on something
+/// of the plugin's lets it use the clipboard for the next few seconds.
+fn event_handler(
+    context: &'static PluginContext,
+    handler: protoncord_phoenix_api::MenuClickFn,
+    user: *mut c_void,
+    acts: fn(u32) -> bool,
+) -> crate::overlay::Handler {
+    let generation = context.generation.clone();
+    let clicked = Arc::clone(&context.clicked);
+    let user = user as usize;
+    Arc::new(move |kind, name: &str, json: &str| {
+        let Some(_guard) = generation.try_enter() else { return };
+        if acts(kind) {
+            clicked.store(super::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: the plugin registered `handler` with `user`; the text
+        // outlives the call.
+        let _ = catch_plugin_status(|| unsafe {
+            handler(user as *mut c_void, kind, PcStr::from_borrowed(name), PcStr::from_borrowed(json));
+            OK
+        });
+    })
+}
+
+pub(super) unsafe extern "C" fn overlay_show(context: *mut c_void, surface: PcStr, placement: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "overlay", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let (Ok(surface), Ok(placement)) = (long_text(surface, 4096), long_text(placement, 4096)) else {
+            return INVALID_ARGUMENT;
+        };
+        let owner = context.generation.id();
+        let status = crate::overlay::show(owner, surface, placement);
+        if !context.generation.is_active() {
+            crate::overlay::revoke(owner);
+            return INVALID_STATE;
+        }
+        status
+    })
+}
+
+pub(super) unsafe extern "C" fn overlay_draw(context: *mut c_void, surface: PcStr, drawing: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "overlay", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let (Ok(surface), Ok(drawing)) =
+            (long_text(surface, 4096), long_text(drawing, protoncord_phoenix_api::MAX_OVERLAY_DRAWING))
+        else {
+            return INVALID_ARGUMENT;
+        };
+        crate::overlay::draw(context.generation.id(), surface, drawing)
+    })
+}
+
+pub(super) unsafe extern "C" fn overlay_hide(context: *mut c_void, surface: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "overlay", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(surface) = long_text(surface, 4096) else { return INVALID_ARGUMENT };
+        crate::overlay::hide(context.generation.id(), surface)
+    })
+}
+
+pub(super) unsafe extern "C" fn overlay_add_image(
+    context: *mut c_void,
+    image: protoncord_phoenix_api::PcBytes,
+    width: u32,
+    height: u32,
+    id: *mut u32,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "overlay", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if id.is_null() || !id.is_aligned() || image.length > protoncord_phoenix_api::MAX_OVERLAY_IMAGE_BYTES {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the plugin lends the image for this call.
+        let Ok(image) = (unsafe { image.as_slice() }) else { return INVALID_ARGUMENT };
+        let owner = context.generation.id();
+        match crate::overlay::add_image(owner, image, width, height) {
+            Ok(added) => {
+                if !context.generation.is_active() {
+                    crate::overlay::revoke(owner);
+                    return INVALID_STATE;
+                }
+                // SAFETY: checked above; the plugin lends it for the call.
+                unsafe { *id = added };
+                OK
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn overlay_remove_image(context: *mut c_void, id: u32) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "overlay", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::overlay::remove_image(context.generation.id(), id)
+    })
+}
+
+pub(super) unsafe extern "C" fn overlay_set_handler(
+    context: *mut c_void,
+    handler: Option<protoncord_phoenix_api::OverlayEventFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "overlay", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(handler) = handler else {
+            crate::overlay::set_handler(owner, None);
+            return OK;
+        };
+        fn acts(kind: u32) -> bool {
+            use protoncord_phoenix_api::{OVERLAY_EVENT_CLICK, OVERLAY_EVENT_KEY, OVERLAY_EVENT_TEXT};
+            matches!(kind, OVERLAY_EVENT_CLICK | OVERLAY_EVENT_KEY | OVERLAY_EVENT_TEXT)
+        }
+        crate::overlay::set_handler(owner, Some(event_handler(context, handler, user, acts)));
+        if !context.generation.is_active() {
+            crate::overlay::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn overlay_window(context: *mut c_void, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "overlay", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let Some(json) = crate::overlay::window_json() else { return INVALID_STATE };
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&json)) };
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn shortcuts_set(context: *mut c_void, json: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "shortcuts", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(json) = long_text(json, protoncord_phoenix_api::MAX_SHORTCUTS_JSON) else { return INVALID_ARGUMENT };
+        let owner = context.generation.id();
+        let status = crate::shortcuts::set(owner, &context.id, json);
+        if !context.generation.is_active() {
+            crate::shortcuts::revoke(owner);
+            return INVALID_STATE;
+        }
+        status
+    })
+}
+
+pub(super) unsafe extern "C" fn shortcuts_set_handler(
+    context: *mut c_void,
+    handler: Option<protoncord_phoenix_api::ShortcutFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "shortcuts", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(handler) = handler else {
+            crate::shortcuts::set_handler(owner, None);
+            return OK;
+        };
+        // Which channel is open is told only to a plugin that may see it.
+        let sees = context.granted().scopes.holds("account:conversations");
+        crate::shortcuts::set_handler(owner, Some(event_handler(context, handler, user, |_| true)), sees);
+        if !context.generation.is_active() {
+            crate::shortcuts::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
 }

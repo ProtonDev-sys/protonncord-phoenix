@@ -468,6 +468,24 @@ impl Drop for Bitmap {
 /// that was checked chunk by chunk and stripped to a single plain image of
 /// bounded size, and what it decodes is validated whole before it is used.
 fn decode(bytes: &[u8]) -> Option<Image> {
+    let mut image = decode_premultiplied(bytes)?;
+    // Premultiplied colour over white, for the opaque DIB.
+    for pixel in image.pixels.iter_mut() {
+        let [b, g, r, a] = pixel.to_le_bytes();
+        let white = 255 - a;
+        *pixel = u32::from_le_bytes([b.saturating_add(white), g.saturating_add(white), r.saturating_add(white), 0]);
+    }
+    Some(image)
+}
+
+/// A PNG or JPEG of at most `MAX_IMAGE_BYTES`, as [`decode`] reads it, with
+/// its alpha kept: premultiplied BGRA pixels, `0xAARRGGBB` each.
+pub(crate) fn decode_with_alpha(bytes: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let image = decode_premultiplied(bytes)?;
+    Some((image.width, image.height, image.pixels.to_vec()))
+}
+
+fn decode_premultiplied(bytes: &[u8]) -> Option<Image> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
@@ -517,12 +535,6 @@ fn decode(bytes: &[u8]) -> Option<Image> {
             || gdip::GdipBitmapUnlockBits(bitmap.0, &mut data) != gdip::Ok
         {
             return None;
-        }
-        // Premultiplied colour over white, for the opaque DIB.
-        for pixel in pixels.iter_mut() {
-            let [b, g, r, a] = pixel.to_le_bytes();
-            let white = 255 - a;
-            *pixel = u32::from_le_bytes([b.saturating_add(white), g.saturating_add(white), r.saturating_add(white), 0]);
         }
         Some(Image { width, height, pixels })
     }
