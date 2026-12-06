@@ -122,10 +122,20 @@ impl Look {
     /// them.
     pub(crate) fn with_recolour(mut self, panels: Option<u32>) -> Self {
         let surfaces = self.colors.keys().any(|token| palette::is_surface(token));
+        let base = |token: &str| self.colors.get(token).map(|&colour| hsl_of(colour));
+        let [lowest, lower] = [base("background-base-lowest"), base("background-base-lower")];
+        let mut own = [None; backdrop::OWN_KEPT];
+        let surface_colours = self.colors.iter().filter(|(token, _)| palette::is_surface(token));
+        for (slot, (_, &colour)) in own.iter_mut().zip(surface_colours) {
+            let [hue, saturation, _] = hsl_of(colour);
+            *slot = Some([hue, saturation]);
+        }
         self.recolour = (surfaces || panels.is_some() || self.saturation < 1.0).then(|| backdrop::Recolour {
             panels: panels.map(hsl_of),
             surfaces,
             saturation: self.saturation,
+            bare: [lowest.or(lower), lower.or(lowest)],
+            own,
         });
         self
     }
@@ -879,9 +889,23 @@ mod tests {
         assert_eq!(Look::of(None, &[]).saturation, 1.0);
         assert_eq!(Look::of(Some(&theme(&[("text-default", 0xffff_ffff)], None, None)), &[]).recolour, None);
         let surfaces = Look::of(Some(&theme(&[("background-base-low", 0x0055_00ff)], None, None)), &[]);
-        assert_eq!(surfaces.recolour, Some(backdrop::Recolour { panels: None, surfaces: true, saturation: 1.0 }));
+        let mut own = [None; backdrop::OWN_KEPT];
+        own[0] = Some([1.0 / 3.0, 1.0]);
+        let recolour = surfaces.recolour.unwrap();
+        assert_eq!((recolour.panels, recolour.surfaces, recolour.saturation, recolour.bare), (None, true, 1.0, [None, None]));
+        assert!(recolour.own.iter().zip(own).all(|(got, want)| match (got, want) {
+            (Some(got), Some(want)) => got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4),
+            (got, want) => got.is_none() && want.is_none(),
+        }));
         let grey = Look::of(Some(&theme(&[], Some(0.0), None)), &[]);
-        assert_eq!(grey.recolour, Some(backdrop::Recolour { panels: None, surfaces: false, saturation: 0.0 }));
+        assert_eq!(
+            grey.recolour,
+            Some(backdrop::Recolour { panels: None, surfaces: false, saturation: 0.0, bare: [None, None], own: [None; backdrop::OWN_KEPT] })
+        );
+        // The panels Phoenix paints in the client theme's fills alone take
+        // the theme's base colours, each standing in for the other.
+        let lower = Look::of(Some(&theme(&[("background-base-lower", 0x0044_00ff)], None, None)), &[]).recolour.unwrap();
+        assert_eq!(lower.bare, [Some(hsl_of(0x0044_00ff)); 2]);
         let panels = Look::of(Some(&theme(&[], None, Some(0xff00_00ff))), &[]).recolour.unwrap();
         assert_eq!(panels.panels, Some([0.0, 1.0, 0.5]));
         assert_eq!(surfaces.surfaces(), 1.0);
