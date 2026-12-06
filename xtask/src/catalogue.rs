@@ -5405,7 +5405,9 @@ fn send_a_colour_code(phoenix: &Phoenix, captures: &Path) -> Result {
 fn send_a_highlighted_link(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "link")?;
     let stamp = stamp();
-    screen::type_text(window, &format!("https://example.com/spancheck{stamp}"));
+    // OCR cannot read the link on its highlight, so the line is found by
+    // the plain words before it.
+    screen::type_text(window, &format!("link check {stamp} https://example.com/spancheck{stamp}"));
     thread::sleep(Duration::from_secs(1));
     screen::press_enter(window);
     thread::sleep(Duration::from_secs(12));
@@ -5414,14 +5416,22 @@ fn send_a_highlighted_link(phoenix: &Phoenix, captures: &Path) -> Result {
         .iter()
         .filter(|shown| shown.text.contains(&stamp.to_string()))
         .max_by_key(|shown| shown.y)
-        .ok_or("the sent link is not shown; see link-sent.bmp")?;
-    if !squeezed(&sent.text).ends_with(&format!("spancheck{stamp}")) {
-        return Err(format!("the link reads \"{}\", not as sent; see link-sent.bmp", sent.text));
+        .ok_or("the sent line is not shown; see link-sent.bmp")?;
+    if !squeezed(&sent.text).starts_with(&format!("linkcheck{stamp}")) {
+        return Err(format!("the line reads \"{}\", not as sent; see link-sent.bmp", sent.text));
     }
     let yellow = pixels_near(&capture, sent, [0xff, 0xe6, 0x80], 30);
     // The highlight is the link's box: a few thousand pixels.
     if yellow < 500 {
         return Err(format!("the link is not highlighted ({yellow} yellow pixels); see link-sent.bmp"));
+    }
+    // The words before the link are not.
+    let words = (sent.x.max(0)..(sent.x + 40).min(capture.width))
+        .flat_map(|x| (sent.y.max(0)..sent.bottom.min(capture.height)).map(move |y| (x, y)))
+        .filter(|&(x, y)| capture.pixel(x, y).iter().zip([0xff, 0xe6, 0x80]).all(|(&have, want): (&u8, u8)| have.abs_diff(want) <= 30))
+        .count();
+    if words > 0 {
+        return Err(format!("the words before the link are highlighted ({words} yellow pixels); see link-sent.bmp"));
     }
     println!("The link is highlighted ({yellow} yellow pixels) and reads \"{}\".", sent.text);
     Ok(())
