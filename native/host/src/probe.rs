@@ -99,7 +99,7 @@ fn trace_serialized(out: usize, value: usize, request: usize) {
     // for any other never leaves.
     if let Some(only) = allowed_channel()
         && body.is_some()
-        && paths.iter().any(|path| path.split('/').nth(2).and_then(|id| id.parse::<u64>().ok()) != Some(only))
+        && !only_names(&paths, only)
     {
         log("probe", "ERROR", "a message or upload for another conversation; ending the process");
         std::process::abort();
@@ -313,9 +313,21 @@ fn allowed_channel() -> Option<u64> {
     std::env::var("PROTONCORD_PROBE_CHANNEL").ok()?.parse().ok()
 }
 
-/// The route of the request being built, as the send gates read it.
+/// Whether a request's routes name `only` and no other conversation.
+/// Phoenix keeps a route's template beside the route itself (2498 does,
+/// `/channels/:id/messages`); a template names none. Routes that name no
+/// conversation at all do not pass.
+fn only_names(paths: &[String], only: u64) -> bool {
+    let mut named = paths.iter().filter_map(|path| path.split('/').nth(2)).filter(|id| !id.starts_with(':')).peekable();
+    named.peek().is_some() && named.all(|id| id.parse::<u64>().ok() == Some(only))
+}
+
+/// The route of the request being built, as the send gates read it: the
+/// first that is not a template.
 fn route(request: usize) -> Option<String> {
-    send::request_paths(request).into_iter().next()
+    let paths = send::request_paths(request);
+    let concrete = paths.iter().position(|path| !path.split('/').any(|part| part.starts_with(':')));
+    paths.into_iter().nth(concrete.unwrap_or(0))
 }
 
 fn before_request(request: usize) {
@@ -430,5 +442,24 @@ fn disarm(path: usize) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_name_no_conversation_and_others_end_the_check() {
+        let paths = |list: &[&str]| list.iter().map(|path| path.to_string()).collect::<Vec<_>>();
+        // 2498 keeps the template beside the route.
+        assert!(only_names(&paths(&["/channels/:id/messages", "/channels/42/messages", "/channels/:id/messages"]), 42));
+        assert!(only_names(&paths(&["/channels/42/attachments"]), 42));
+        assert!(!only_names(&paths(&["/channels/:id/messages", "/channels/43/messages"]), 42));
+        assert!(!only_names(&paths(&["/channels/42/messages", "/channels/43/messages"]), 42));
+        // Nothing but templates, or no route at all, is not the allowed conversation.
+        assert!(!only_names(&paths(&["/channels/:id/messages"]), 42));
+        assert!(!only_names(&[], 42));
+        assert!(!only_names(&paths(&["/channels/x/messages"]), 42));
     }
 }
