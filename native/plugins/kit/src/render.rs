@@ -95,6 +95,52 @@ pub struct Change {
     pub hide_media: bool,
     /// Draw the message without its stickers.
     pub hide_stickers: bool,
+    /// Styled stretches of the text: of `content` when it is set, else of
+    /// the text the renderer was given.
+    pub spans: Vec<Span>,
+}
+
+/// A stretch of a message's text drawn in its own style. `start` and `end`
+/// are byte offsets; a colour is CSS (`#ff8800`, `rgb(...)`, `hsl(...)`)
+/// or a theme token's name such as `text-link`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub color: Option<String>,
+    pub background: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
+impl Span {
+    /// The text at `range` drawn in `color`.
+    pub fn colored(range: std::ops::Range<usize>, color: impl Into<String>) -> Self {
+        Self { start: range.start, end: range.end, color: Some(color.into()), ..Self::default() }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut span = json!({ "start": self.start, "end": self.end });
+        if let Some(color) = &self.color {
+            span["color"] = json!(color);
+        }
+        if let Some(color) = &self.background {
+            span["background"] = json!(color);
+        }
+        for (set, name) in [
+            (self.bold, "bold"),
+            (self.italic, "italic"),
+            (self.underline, "underline"),
+            (self.strikethrough, "strikethrough"),
+        ] {
+            if set {
+                span[name] = json!(true);
+            }
+        }
+        span
+    }
 }
 
 impl Change {
@@ -115,7 +161,12 @@ impl Change {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.content.is_none() && self.accessories.is_empty() && !self.hide && !self.hide_media && !self.hide_stickers
+        self.content.is_none()
+            && self.accessories.is_empty()
+            && !self.hide
+            && !self.hide_media
+            && !self.hide_stickers
+            && self.spans.is_empty()
     }
 
     /// The renderer's answer, or `None` when it changes nothing.
@@ -138,6 +189,9 @@ impl Change {
         }
         if self.hide_stickers {
             answer["hide_stickers"] = json!(true);
+        }
+        if !self.spans.is_empty() {
+            answer["spans"] = Value::Array(self.spans.iter().map(Span::to_json).collect());
         }
         Some(answer.to_string())
     }
@@ -176,5 +230,13 @@ mod tests {
         assert_eq!(stickers.answer().as_deref(), Some(r#"{"hide_stickers":true}"#));
         assert_eq!(change_content(SHOWN, |_| Some("hi".into())), None);
         assert_eq!(change_content(SHOWN, |_| Some("ho".into())).as_deref(), Some(r#"{"content":"ho"}"#));
+        let styled = Change {
+            spans: vec![Span::colored(0..2, "#ff8800"), Span { start: 0, end: 1, bold: true, ..Span::default() }],
+            ..Change::default()
+        };
+        assert_eq!(
+            styled.answer().as_deref(),
+            Some(r##"{"spans":[{"color":"#ff8800","end":2,"start":0},{"bold":true,"end":1,"start":0}]}"##)
+        );
     }
 }

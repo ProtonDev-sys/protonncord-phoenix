@@ -65,6 +65,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::lists::TWEAK,
     &crate::hover_bar::TWEAK,
     &crate::quick_reactions::TWEAK,
+    &crate::spans::TWEAK,
 ];
 
 /// What became of each tweak at startup.

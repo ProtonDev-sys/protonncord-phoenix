@@ -762,6 +762,23 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_untagged_code),
 }, Check {
+    folder: "message-colors",
+    lines: &[
+        "[protonncord.message-colors] active",
+        "[tweaks] Text spans: installed",
+        "a plugin changed how a message is drawn",
+        "drew styled spans in text",
+    ],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_colour_code),
+}, Check {
+    folder: "url-highlighter",
+    lines: &["[protonncord.url-highlighter] active", "a plugin changed how a message is drawn", "drew styled spans in text"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(send_a_highlighted_link),
+}, Check {
     folder: "show-me-your-name",
     lines: &["[protonncord.show-me-your-name] active", "a plugin decorated an author line"],
     environment: &[],
@@ -2007,6 +2024,8 @@ const SEEDS: &[(&str, &str, Values)] = &[
     // Sent links are left as typed, so the shown one is the renderer's.
     ("normalize-message-links", "protonncord.normalize-message-links", &[("sent", &[0])]),
     ("block-keywords", "protonncord.block-keywords", &[("words", b"blockedcheck")]),
+    // Pale and opaque, so OCR still reads the blue link over it.
+    ("url-highlighter", "protonncord.url-highlighter", &[("patterns", b"*example.com/spancheck*"), ("colour", b"#ffe680ff")]),
     ("content-warning", "protonncord.content-warning", &[("words", b"warningcheck")]),
     ("client-theme", "protonncord.client-theme", &[("colour", b"#1f2b22")]),
     ("font-loader", "protonncord.font-loader", &[("text", b"Courier New"), ("code", b"Times New Roman")]),
@@ -5329,6 +5348,93 @@ fn coloured_text(capture: &screen::Capture, line: &screen::Line) -> usize {
         }
     }
     coloured
+}
+
+/// How many pixels on `line`'s band of the capture are within `within` of
+/// `rgb` in each channel.
+fn pixels_near(capture: &screen::Capture, line: &screen::Line, rgb: [u8; 3], within: u8) -> usize {
+    let mut near = 0;
+    for y in line.y.max(0)..line.bottom.min(capture.height) {
+        for x in 0..capture.width {
+            near += usize::from(capture.pixel(x, y).iter().zip(rgb).all(|(&have, want)| have.abs_diff(want) <= within));
+        }
+    }
+    near
+}
+
+/// Sends a colour code and checks a swatch of its colour is drawn on its
+/// line, and that the line still reads as sent: the marker the host puts
+/// before the swatch draws nothing.
+fn send_a_colour_code(phoenix: &Phoenix, captures: &Path) -> Result {
+    let (line, lines) = send_a_line(phoenix, captures, "colour", "colour check #ff8800")?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
+    let stamp = line.rsplit(' ').next().unwrap_or_default();
+    let (capture, lines) = if lines.iter().any(|shown| shown.text.contains(stamp)) {
+        (screen::capture(window)?, lines)
+    } else {
+        at_present(window, captures, "colour-present")?
+    };
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(stamp))
+        .max_by_key(|shown| shown.y)
+        .ok_or("the sent line is not shown; see colour-sent.bmp")?;
+    // Between the words and the code is only the swatch, which OCR reads as
+    // a character or two at most: a drawn marker would be several boxes.
+    let read = squeezed(&sent.text);
+    let gap = read
+        .find("colourcheck")
+        .zip(read.find("ff8800"))
+        .and_then(|(words, code)| read.get(words + "colourcheck".len()..code))
+        .map(|gap| gap.chars().count());
+    if !gap.is_some_and(|gap| gap <= 3) {
+        return Err(format!("the line reads \"{}\", not the code as sent; see colour-sent.bmp", sent.text));
+    }
+    let orange = pixels_near(&capture, sent, [0xff, 0x88, 0x00], 40);
+    // The swatch is about 8 by 8; the text around it is grey.
+    if orange < 30 {
+        return Err(format!("no orange swatch is drawn ({orange} orange pixels); see colour-sent.bmp"));
+    }
+    println!("The swatch is drawn ({orange} orange pixels) and the line reads \"{}\".", sent.text);
+    Ok(())
+}
+
+/// Sends a message that is only a link matching the seeded pattern, and
+/// checks it is drawn on the seeded pale yellow highlight and still reads
+/// as sent.
+fn send_a_highlighted_link(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "link")?;
+    let stamp = stamp();
+    // OCR cannot read the link on its highlight, so the line is found by
+    // the plain words before it.
+    screen::type_text(window, &format!("link check {stamp} https://example.com/spancheck{stamp}"));
+    thread::sleep(Duration::from_secs(1));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(12));
+    let (capture, lines) = at_present(window, captures, "link-sent")?;
+    let sent = lines
+        .iter()
+        .filter(|shown| shown.text.contains(&stamp.to_string()))
+        .max_by_key(|shown| shown.y)
+        .ok_or("the sent line is not shown; see link-sent.bmp")?;
+    if !squeezed(&sent.text).starts_with(&format!("linkcheck{stamp}")) {
+        return Err(format!("the line reads \"{}\", not as sent; see link-sent.bmp", sent.text));
+    }
+    let yellow = pixels_near(&capture, sent, [0xff, 0xe6, 0x80], 30);
+    // The highlight is the link's box: a few thousand pixels.
+    if yellow < 500 {
+        return Err(format!("the link is not highlighted ({yellow} yellow pixels); see link-sent.bmp"));
+    }
+    // The words before the link are not.
+    let words = (sent.x.max(0)..(sent.x + 40).min(capture.width))
+        .flat_map(|x| (sent.y.max(0)..sent.bottom.min(capture.height)).map(move |y| (x, y)))
+        .filter(|&(x, y)| capture.pixel(x, y).iter().zip([0xff, 0xe6, 0x80]).all(|(&have, want): (&u8, u8)| have.abs_diff(want) <= 30))
+        .count();
+    if words > 0 {
+        return Err(format!("the words before the link are highlighted ({words} yellow pixels); see link-sent.bmp"));
+    }
+    println!("The link is highlighted ({yellow} yellow pixels) and reads \"{}\".", sent.text);
+    Ok(())
 }
 
 /// Sends a code block without a language, on one line, and checks it is

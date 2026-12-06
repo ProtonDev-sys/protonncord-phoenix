@@ -162,6 +162,36 @@ pub(crate) fn function_loads(image: &Image, function: usize) -> Option<Vec<(usiz
     )
 }
 
+/// The functions that load a panic location in a file whose path ends with
+/// `source`. Paths are stored one after another, so a path starts at the
+/// last `external/` before the file's name; a location is the path's
+/// pointer, then its length.
+pub(crate) fn source_functions(image: &Image, source: &[u8]) -> std::collections::BTreeSet<usize> {
+    const PATH_START: &[u8] = b"external/";
+    let mut starts = std::collections::BTreeMap::new();
+    for hit in image.find_data(source) {
+        let window = hit.saturating_sub(512);
+        let Some(before) = image.read(window, hit - window) else { continue };
+        if let Some(at) = before.windows(PATH_START.len()).rposition(|bytes| bytes == PATH_START) {
+            let start = window + at;
+            starts.insert(start, hit + source.len() - start);
+        }
+    }
+    let needles: Vec<[u8; 8]> = starts.keys().map(|start| start.to_le_bytes()).collect();
+    let needles: Vec<&[u8]> = needles.iter().map(|bytes| &bytes[..]).collect();
+    let locations: Vec<usize> = image
+        .find_data_all(&needles)
+        .into_iter()
+        .zip(starts.values())
+        .flat_map(|(found, &length)| found.into_iter().filter(move |&at| image.read_usize(at + 8) == Some(length)))
+        .collect();
+    image
+        .lea_references(&locations)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect()
+}
+
 /// Whether the function starting at `function` loads a panic location in a
 /// source file whose path ends with `suffix`: a `core::panic::Location`
 /// starts with its file name's slice.

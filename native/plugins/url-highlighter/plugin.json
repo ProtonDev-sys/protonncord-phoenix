@@ -1,0 +1,21 @@
+{
+  "id": "protonncord.url-highlighter",
+  "name": "UrlHighlighter",
+  "version": "0.1.0",
+  "library": "protonncord_url_highlighter_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["render", "settings", "storage", "desktop"],
+  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "description": "Highlights links that match your patterns.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Chat", "Appearance"],
+  "settings": {
+    "title": "UrlHighlighter",
+    "description": "Highlights links that match your patterns.",
+    "items": [
+      {"kind": "section", "title": "Links"}
+    ]
+  }
+}

@@ -1451,6 +1451,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-message-colors-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
+]
+
+[[package]]
 name = "protonncord-message-compression-plugin"
 version = "0.3.0"
 dependencies = [
@@ -2082,6 +2091,15 @@ version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
+]
+
+[[package]]
+name = "protonncord-url-highlighter-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "regex",
 ]
 
 [[package]]

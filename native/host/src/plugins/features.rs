@@ -538,6 +538,7 @@ fn snapshot(has_window: bool) -> Vec<FeatureRecord> {
         records.push(FeatureRecord::site(feature, status));
     }
     records.push(FeatureRecord::site("chat.jump", crate::chat::can_jump()));
+    records.push(FeatureRecord::site("render.spans", crate::tweaks::status(crate::spans::TWEAK.title)));
     records
 }
 

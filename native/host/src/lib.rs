@@ -53,6 +53,7 @@ mod session;
 mod settings;
 mod shapes;
 mod sounds;
+mod spans;
 mod sound;
 mod sites;
 mod spotify;
