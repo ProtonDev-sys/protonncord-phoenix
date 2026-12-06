@@ -1,0 +1,27 @@
+{
+  "id": "protonncord.command-palette",
+  "name": "CommandPalette",
+  "version": "0.1.0",
+  "library": "protonncord_command_palette_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["overlay", "shortcuts", "chat", "navigation", "events", "theme", "settings", "storage", "desktop"],
+  "permissions": {
+    "account": ["conversations"],
+    "discord": ["interface"],
+    "desktop": ["clipboard", "dialogs"]
+  },
+  "description": "Search and run actions from a palette over Phoenix's window.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Shortcuts", "Utility"],
+  "settings": {
+    "title": "CommandPalette",
+    "description": "Search and run actions from a palette over Phoenix's window.",
+    "items": [
+      {"kind": "section", "title": "Palette"},
+      {"kind": "button", "id": "keys.change", "title": "Shortcut", "subtitle": "Opens the palette", "label": "Change"},
+      {"kind": "switch", "id": "themes", "title": "Themes", "subtitle": "To switch to", "checked": true}
+    ]
+  }
+}

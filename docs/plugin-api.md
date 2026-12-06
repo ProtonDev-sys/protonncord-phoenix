@@ -688,7 +688,7 @@ Phoenix shows the edit when Discord tells it, as it does an edit made on another
 - `PC_NOT_FOUND` when Discord has no such message; `PC_INVALID_STATE` before Phoenix has signed in.
 - The call waits for Discord's answer, so a plugin calls it from a menu click or a task, not while it must answer quickly.
 
-`jump(channel, message)` moves Phoenix's main view to `message` in `channel` and marks it, as a click on a reply's quote does. A channel that is not open is opened there first. 0 shows the channel's newest messages. Phoenix shows the messages around any ID, so the channel's own ID shows its first messages. It returns once Phoenix has been asked. Needs `discord: interface`. `PC_UNSUPPORTED` when this Phoenix build cannot move chat (**ProtonnCord → Developer**, site `chat.jump`); `PC_INVALID_STATE` before Phoenix has a window.
+`jump(channel, message)` moves Phoenix's main view to `message` in `channel` and marks it, as a click on a reply's quote does. For a channel that is not open, Phoenix's client is asked to open it, but the window does not follow yet: it stays on the channel it shows (see [Navigation](phoenix-internals.md#navigation-implemented-nativehostsrcnavigationrs)). 0 shows the channel's newest messages. Phoenix shows the messages around any ID, so the channel's own ID shows its first messages. It returns once Phoenix has been asked. Needs `discord: interface`. `PC_UNSUPPORTED` when this Phoenix build cannot move chat (**ProtonnCord → Developer**, site `chat.jump`); `PC_INVALID_STATE` before Phoenix has a window.
 
 `history(channel, query, sink)` writes up to `PC_MAX_CHAT_HISTORY` (50) of a channel's messages as Discord's JSON array, newest first. `query` is a JSON object with at most one of `before`, `after` or `around` (a message ID, as a string or a number) and a `limit` from 1 to 50; `{}` gives the newest 50.
 
@@ -841,14 +841,14 @@ A click, key or text event counts as the user clicking something of the plugin's
 
 It is a new table, not added to an older one, at interface index 39.
 
-In Rust: `host.overlay()?` with `show(name, &Placement::window(Spot::BottomRight, 360.0, 96.0).offset(-12.0, -12.0).input(Input::Clicks))`, `draw(name, &drawing)` where `Drawing::new()` builds the commands (`rect`, `outline`, `ellipse`, `line`, `text(Text::new(...).size(15.0).weight(600))`, `image`, then `radius`, `opacity` or `rotate` on the last one), `hide`, `add_image`, `add_rgba`, `remove_image`, `set_handler(|event| ...)` with `OverlayEvent { kind, surface, json }` and its `point()`, `key()`, `held("ctrl")` and `delta()`, and `window()`.
+In Rust: `host.overlay()?` with `show(name, &Placement::window(Spot::BottomRight, 360.0, 96.0).offset(-12.0, -12.0).input(Input::Clicks))`, `draw(name, &drawing)` where `Drawing::new()` builds the commands (`rect`, `outline`, `ellipse`, `line`, `text(Text::new(...).size(15.0).weight(600))`, `image`, then `radius`, `opacity` or `rotate` on the last one), `hide`, `add_image`, `add_rgba`, `remove_image`, `set_handler(|event| ...)` with `OverlayEvent { kind, surface, json }` and its `point()`, `key()`, `held("ctrl")` and `delta()`, and `window()`. The kit's `gif` module reads a GIF's frames as RGBA for `add_rgba`, as Jumpscare and CursorBuddy do.
 
 ### `protoncord.shortcuts` v1 (`shortcuts`, since 1.9)
 
 Keyboard shortcuts: a plugin names chords, such as Ctrl+Shift+K, and is told when one is pressed in Phoenix's windows. It is never told of any other key.
 
 - `set(json)` replaces the plugin's shortcuts with the JSON array `[{"id", "keys", "title"}]`, at most `PC_MAX_SHORTCUTS` (16) and `PC_MAX_SHORTCUTS_JSON` (16 KiB). `id` is 1 to 64 printable characters, `title` one line of 1 to 100 that says what it does, and `keys` the chord: `Ctrl`, `Alt` and `Shift` (any of them, in any order, joined by `+`), then one key. A chord needs Ctrl or Alt, unless its key is F1 to F24. `[]` removes them. Each is listed on the plugin's page under **Shortcuts**.
-- `set_handler(handler, user)` sets, or with `NULL` removes, the handler: `(user, PC_SHORTCUT_PRESSED, id, json)` on a host thread of the plugin's own, `json` being `{"keys", "channel"}`, the chord as the host writes it and the channel open in Phoenix's main view as a string: `"0"` before one is open, and always for a plugin without `account: conversations`. A press counts as the user clicking something of the plugin's, so for five seconds after it the plugin may use the clipboard or type into the message box.
+- `set_handler(handler, user)` sets, or with `NULL` removes, the handler: `(user, PC_SHORTCUT_PRESSED, id, json)` on a host thread of the plugin's own, `json` being `{"keys", "channel"}`, the chord as the host writes it and the channel open in Phoenix's main view as a string: `"0"` before one is open, and always for a plugin without `account: conversations`. A press counts as the user clicking something of the plugin's, so for five seconds after it the plugin may use the clipboard or type into the message box. After a press, `PC_SHORTCUT_RELEASED` (2) comes with the same `id` and JSON once the chord's Ctrl or Alt is let go, as Alt+Tab ends when Alt is: letting go of Shift is not a release, and a chord of F1 to F24 alone is never released.
 
 The keys are the letters, the digits, F1 to F24, `Tab`, `Enter`, `Escape`, `Space`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Left`, `Up`, `Right`, `Down`, and `;` `=` `,` `-` `.` `/` `` ` `` `[` `\` `]` `'` where a US keyboard has them.
 
@@ -858,7 +858,7 @@ The host watches the keys Phoenix's UI thread takes from its queue, as for key s
 
 It is a new table at interface index 42.
 
-In Rust: `host.shortcuts()?` with `set(&[Shortcut { id: "open", keys: "Ctrl+Shift+P", title: "Open the palette" }])`, `clear()`, and `set_handler(|pressed| ...)` with `Pressed { id, json }` and its `channel()`.
+In Rust: `host.shortcuts()?` with `set(&[Shortcut { id: "open", keys: "Ctrl+Shift+P", title: "Open the palette" }])`, `clear()`, and `set_handler(|pressed| ...)` with `Pressed { kind, id, json }`, its `released()` and `channel()`. The kit's `palette` module draws a searchable list on a surface and takes its keys, as CommandPalette's.
 
 ## Options in Rust
 

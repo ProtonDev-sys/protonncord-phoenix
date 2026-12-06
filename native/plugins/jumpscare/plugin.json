@@ -1,0 +1,29 @@
+{
+  "id": "protonncord.jumpscare",
+  "name": "Jumpscare",
+  "version": "0.1.0",
+  "library": "protonncord_jumpscare_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["overlay", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"],
+  "permissions": {
+    "account": ["conversations"],
+    "discord": ["interface", "notifications"],
+    "net": ["raw.githubusercontent.com"],
+    "desktop": ["dialogs"]
+  },
+  "description": "A small chance of a jumpscare whenever you open a channel.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Fun"],
+  "settings": {
+    "title": "Jumpscare",
+    "description": "A small chance of a jumpscare whenever you open a channel.",
+    "items": [
+      {"kind": "section", "title": "Scare"},
+      {"kind": "button", "id": "chance.change", "title": "Chance", "subtitle": "1 in this many channels opened", "label": "Change"},
+      {"kind": "button", "id": "volume.change", "title": "Volume", "subtitle": "From 0 to 100", "label": "Change"},
+      {"kind": "button", "id": "try", "title": "Try it", "subtitle": "The scare, now", "label": "Show"}
+    ]
+  }
+}

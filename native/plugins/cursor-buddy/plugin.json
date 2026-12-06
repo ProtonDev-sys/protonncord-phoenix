@@ -1,0 +1,35 @@
+{
+  "id": "protonncord.cursor-buddy",
+  "name": "CursorBuddy",
+  "version": "0.1.0",
+  "library": "protonncord_cursor_buddy_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["overlay", "net", "tasks", "settings", "storage", "desktop"],
+  "permissions": {
+    "discord": ["interface"],
+    "net": ["raw.githubusercontent.com"],
+    "desktop": ["dialogs"]
+  },
+  "description": "A pet that follows your mouse over Phoenix's window.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Fun", "Appearance"],
+  "settings": {
+    "title": "CursorBuddy",
+    "description": "A pet that follows your mouse over Phoenix's window.",
+    "items": [
+      {"kind": "section", "title": "Buddy"},
+      {"kind": "switch", "id": "horse", "title": "Fatass Horse", "subtitle": "In place of Oneko the cat", "checked": false},
+      {"kind": "button", "id": "speed.change", "title": "Speed", "subtitle": "Pixels a step", "label": "Change"},
+      {"kind": "button", "id": "fps.change", "title": "Frame rate", "subtitle": "Steps a second, up to 60", "label": "Change"},
+      {"kind": "section", "title": "Oneko"},
+      {"kind": "button", "id": "fur.change", "title": "Fur colour", "subtitle": "As #rrggbb", "label": "Change"},
+      {"kind": "button", "id": "outline.change", "title": "Outline colour", "subtitle": "As #rrggbb", "label": "Change"},
+      {"kind": "section", "title": "Fatass Horse"},
+      {"kind": "button", "id": "size.change", "title": "Size", "subtitle": "In pixels", "label": "Change"},
+      {"kind": "switch", "id": "fade", "title": "Fade near the mouse", "checked": true},
+      {"kind": "switch", "id": "roam", "title": "Roam when the mouse is still", "checked": true}
+    ]
+  }
+}

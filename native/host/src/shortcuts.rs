@@ -16,7 +16,7 @@ use crate::{
     log,
     overlay::{Handler, Lane},
 };
-use protoncord_phoenix_api::{CONFLICT, INVALID_ARGUMENT, MAX_SHORTCUTS, OK, SHORTCUT_PRESSED, Status};
+use protoncord_phoenix_api::{CONFLICT, INVALID_ARGUMENT, MAX_SHORTCUTS, OK, SHORTCUT_PRESSED, SHORTCUT_RELEASED, Status};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -44,7 +44,9 @@ const VK_RMENU: u16 = 0xa5;
 
 const WM_NULL: u32 = 0x0000;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 
@@ -306,11 +308,9 @@ fn pressed(chord: Chord) -> bool {
         chords.iter().find(|held| held.chord == chord).map(|held| (held.owner, held.id.clone()))
     };
     let Some((owner, id)) = found else { return false };
-    let lanes = LANES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((lane, sees_channel)) = lanes.as_ref().and_then(|lanes| lanes.get(&owner)) {
-        let channel = if *sees_channel { crate::navigation::current().unwrap_or(0) } else { 0 };
-        let json = format!(r#"{{"keys":"{}","channel":"{channel}"}}"#, chord.name().replace('\\', "\\\\"));
-        lane.tell(SHORTCUT_PRESSED, &id, json);
+    tell(owner, SHORTCUT_PRESSED, &id, chord);
+    if chord.ctrl || chord.alt || chord.shift {
+        *ARMED.lock().unwrap_or_else(PoisonError::into_inner) = Some((owner, id, chord));
     }
     if !LOGGED.swap(true, Ordering::Relaxed) || crate::test_input::testing() {
         log("shortcuts", "INFO", &format!("{} was pressed; Phoenix was not given it", chord.name()));
@@ -318,7 +318,39 @@ fn pressed(chord: Chord) -> bool {
     true
 }
 
+/// Tells the plugin `owner` of its chord `id`.
+fn tell(owner: u64, kind: u32, id: &str, chord: Chord) {
+    let lanes = LANES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((lane, sees_channel)) = lanes.as_ref().and_then(|lanes| lanes.get(&owner)) {
+        let channel = if *sees_channel { crate::navigation::current().unwrap_or(0) } else { 0 };
+        let json = format!(r#"{{"keys":"{}","channel":"{channel}"}}"#, chord.name().replace('\\', "\\\\"));
+        lane.tell(kind, id, json);
+    }
+}
+
+/// Tells the plugin whose chord was pressed last that its Ctrl or Alt was
+/// let go: `key` is Ctrl or Alt. Letting go of Shift is not a release, so
+/// Ctrl+Shift+Tab then Ctrl+Tab is one go, as in Windows.
+fn released(key: u16) {
+    let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((_, _, chord)) = armed.as_ref() else { return };
+    let part = match key {
+        VK_CONTROL => chord.ctrl,
+        VK_MENU => chord.alt,
+        _ => false,
+    };
+    if let Some((owner, id, chord)) = armed.take_if(|_| part) {
+        drop(armed);
+        tell(owner, SHORTCUT_RELEASED, &id, chord);
+        if crate::test_input::testing() {
+            log("shortcuts", "INFO", &format!("{} was let go", chord.name()));
+        }
+    }
+}
+
 static LOGGED: AtomicBool = AtomicBool::new(false);
+/// The chord pressed last, until its Ctrl or Alt is let go.
+static ARMED: Mutex<Option<(u64, String, Chord)>> = Mutex::new(None);
 
 /// Where the mouse last was over Phoenix's main window, in its client
 /// pixels, packed; `NO_POINTER` when it is not over it.
@@ -391,6 +423,13 @@ fn take(message: &MSG) -> bool {
                 return CHORDS.read().unwrap_or_else(PoisonError::into_inner).iter().any(|held| held.chord == chord);
             }
             pressed(chord)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let key = message.wParam as u16;
+            if matches!(key, VK_CONTROL | VK_MENU) {
+                released(key);
+            }
+            false
         }
         WM_MOUSEMOVE => {
             let main = crate::window::handle();
