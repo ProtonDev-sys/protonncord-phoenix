@@ -709,13 +709,36 @@ pub(crate) fn server_wanted() -> Option<String> {
 /// nothing more is done. Folders are never clicked, since opening one is
 /// kept in the account's settings. Returns the window and the title.
 pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, String)> {
+    let mut opened = None;
+    visit_server_channels(phoenix, captures, name, 1, |window, title| {
+        opened = Some((window, title.to_owned()));
+        Ok(true)
+    })?;
+    opened.ok_or_else(|| "no server channel was opened".into())
+}
+
+/// Opens a text channel of a server, as [`open_server_channel`] does, and
+/// gives it to `visit`, which reads it and says whether it had what it
+/// looked for. Without a server named by [`server_wanted`], when it did
+/// not, the next server down the list is opened and given to `visit`, up
+/// to `most` servers; a server that opens something other than a text
+/// channel is then passed over. Returns whether a visit found what it
+/// looked for. Only servers' icons are clicked.
+pub(crate) fn visit_server_channels(
+    phoenix: &Phoenix,
+    captures: &Path,
+    name: &str,
+    most: usize,
+    mut visit: impl FnMut(HWND, &str) -> Result<bool>,
+) -> Result<bool> {
     screen::send_to_back(screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?);
     thread::sleep(Duration::from_secs(20));
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
     screen::send_to_back(window);
     let home = screen::capture(window)?;
     home.save(&captures.join(format!("{name}-home.bmp")));
-    let before = screen::read_text(&home)?;
+    let mut before = screen::read_text(&home)?;
+    let mut height = home.height;
     let wanted = server_wanted();
     // The server list is the column left of the DM list, whose search box
     // ("Find or start a conversation") starts a little right of it.
@@ -725,19 +748,20 @@ pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str
         .ok_or("the DM list is not showing; the server list cannot be found")?;
     let rail = (search.x - 60).max(20) / 2;
     let mut seen = Vec::new();
+    let mut visited = 0;
     // Servers start below the short line under Direct Messages and its
     // unread DMs, which are never hovered: clicking one would open a DM.
     let separator = rail_separator(&home, rail, search.y - 60, search.y + 400)
         .ok_or("the line above the servers in the server list was not found")?;
     let mut y = separator + 28;
-    while y < home.height - 120 {
+    while y < height - 120 && visited < most {
         screen::hover(window, rail, y);
         thread::sleep(Duration::from_millis(600));
         let hovered = screen::capture(window)?;
         let lines = screen::read_text(&hovered)?;
         let tip: Vec<&screen::Line> = lines
             .iter()
-            .filter(|line| line.x > rail + 20 && line.x < home.width / 2 && (line.center().1 - y).abs() < 24)
+            .filter(|line| line.x > rail + 20 && line.x < hovered.width / 2 && (line.center().1 - y).abs() < 24)
             .filter(|line| !before.iter().any(|old| old.text == line.text && (old.y - line.y).abs() < 4))
             .collect();
         let tip = tip.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -747,6 +771,7 @@ pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str
             let chosen = !folder && wanted.as_ref().is_none_or(|wanted| tip.to_lowercase().contains(&wanted.to_lowercase()));
             seen.push((y, tip.clone()));
             if chosen {
+                visited += 1;
                 screen::click(window, rail, y);
                 // The title follows the channel a moment after it opens.
                 let deadline = Instant::now() + Duration::from_secs(15);
@@ -760,16 +785,35 @@ pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str
                 }
                 thread::sleep(Duration::from_secs(2));
                 let opened = screen::capture(window)?;
-                opened.save(&captures.join(format!("{name}-server.bmp")));
+                let shot = if visited == 1 { format!("{name}-server.bmp") } else { format!("{name}-server-{visited}.bmp") };
+                opened.save(&captures.join(shot));
                 let text_channel = title.starts_with('#') && title.contains(" | ");
-                if !text_channel {
+                let more = wanted.is_none() && visited < most;
+                if !text_channel && !more {
                     return Err(format!("the server \"{tip}\" opened \"{title}\", not a text channel; nothing more was done"));
                 }
-                println!("{name}: opened {title}");
-                return Ok((window, title));
+                if text_channel {
+                    println!("{name}: opened {title}");
+                    if visit(window, &title)? {
+                        return Ok(true);
+                    }
+                    if wanted.is_some() {
+                        return Ok(false);
+                    }
+                } else {
+                    println!("{name}: the server \"{tip}\" opened \"{title}\", not a text channel; passed over");
+                }
+                // What the window shows now, so the next tooltip is told
+                // apart from it.
+                let shown = screen::capture(window)?;
+                height = shown.height;
+                before = screen::read_text(&shown)?;
             }
         }
         y += 24;
+    }
+    if visited > 0 {
+        return Ok(false);
     }
     Err(format!("no server {} in the server list, whose tooltips read {seen:?}", wanted.as_deref().unwrap_or("that is not a folder")))
 }

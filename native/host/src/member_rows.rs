@@ -1,6 +1,6 @@
 //! `protoncord.member_list`: plugins change the rows of Phoenix's member list.
 //!
-//! One function builds every row of the member list, a role heading or a
+//! One function builds the rows of the member list, a role heading or a
 //! member: `fn(out, item, index, context, ...)`. It is found from the
 //! element IDs it loads, `"member-row-menu-{}-{}-{}"` and
 //! `"member-group-label"`. `item` is the row as the list keeps it: a tag
@@ -10,10 +10,17 @@
 //! The builder only clones what it draws from the item, so a decorated row
 //! is drawn by putting other values in the item for the length of the call
 //! and Phoenix's own back after it, as `header.rs` does for author lines.
+//! From 0.1.0.2498, the new member list draws most member rows itself, from
+//! the same items, in a function of its own; that one is hooked the same
+//! way. In the lists seen, the old builder still drew the headings it did
+//! and the rows with a server tag, a nameplate or a styled name.
 //!
 //! Each member is described to every decorator once per revision, on worker
-//! threads of the host's; a row is drawn as it is until its answer arrives,
-//! and then the window is drawn again, which builds the rows again.
+//! threads of the host's. A row about to be drawn waits a moment for its
+//! answer: 0.1.0.2498 draws a row again only when its member changes, not
+//! when the window is drawn again. A row whose answer comes later is drawn
+//! as it is, and the window is drawn again, which builds the old builder's
+//! rows again in the builds before.
 //!
 //! The line under a name, a custom status or an activity, is drawn from a
 //! pointer in the item to Phoenix's own description of it, which a separate
@@ -29,13 +36,22 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
+    time::{Duration, Instant},
 };
 
 pub(crate) const TWEAK: Tweak = Tweak { title: "Member list", sites: &["member_row"], find, check, install };
+
+pub(crate) const ROWS_TWEAK: Tweak = Tweak {
+    title: "Member list rows",
+    sites: &["member_rows_new", "member_rows_state", "member_rows_model", "member_rows_lookup"],
+    find: find_rows,
+    check: check_rows,
+    install: install_rows,
+};
 
 pub(crate) const SUBTITLE_TWEAK: Tweak = Tweak {
     title: "Member list lines",
@@ -272,6 +288,201 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let original = unsafe { protoncord_hook::hook(image, sites[0], row_detour as *const () as usize)? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The new member list's own rows (0.1.0.2498 and later)
+
+/// The element ID prefix only the new member list's row function loads, with
+/// its length byte.
+const ROW_TARGET: &[u8] = b"\x0emember-target-";
+
+/// How the new list's row function reaches its item, read from its code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowsLayout {
+    /// `fn(&Entity, &App) -> &State` for the list's own state.
+    state: usize,
+    /// The same for the list's model.
+    model: usize,
+    /// `fn(&Items, key) -> Option<&Item>`: the item for a row's key.
+    lookup: usize,
+    /// The items are at `[model + items_at] + items_add`.
+    items_at: usize,
+    items_add: usize,
+    /// The server and channel the list is for, in the list's state.
+    context: usize,
+}
+
+static ROWS: OnceLock<RowsLayout> = OnceLock::new();
+static ROWS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The new member list's row function, `fn(&list, &model, _, _, key, _, _,
+/// cx)`, which draws a member's row itself from the same item the old
+/// builder is given. It starts by reading its two entities (`call state`,
+/// `call model`), finds the item with `lookup([model + at] + add, key)`,
+/// tests the item's tag, takes the context at `lea r, [state + context]`,
+/// and reads the name, its colour and the line under it at the item's
+/// offsets.
+fn rows_layout_of(body: &[Instruction]) -> Option<RowsLayout> {
+    let head = &body[..body.len().min(64)];
+    let calls: Vec<(usize, usize)> = head
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.is_call_near())
+        .map(|(index, call)| (index, call.near_branch_target() as usize))
+        .collect();
+    let (state, model) = (calls.first()?.1, calls.get(1)?.1);
+    // `mov rcx, [r + at]; add rcx, add; mov rdx, key; call lookup; test rax, rax`
+    let (index, lookup, items_at, items_add) = calls.iter().skip(2).find_map(|&(index, target)| {
+        let window = &head[index.checked_sub(3)?..index];
+        let field = window.iter().find(|load| {
+            load.code() == Code::Mov_r64_rm64
+                && load.op0_register() == Register::RCX
+                && load.memory_index() == Register::None
+                && !matches!(load.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+        })?;
+        let add = window
+            .iter()
+            .find(|add| add.code() == Code::Add_rm64_imm8 && add.op0_kind() == OpKind::Register && add.op0_register() == Register::RCX)?;
+        let tested = head.get(index + 1).is_some_and(|test| test.code() == Code::Test_rm64_r64 && test.op0_register() == Register::RAX);
+        tested.then(|| (index, target, field.memory_displacement64() as usize, add.immediate(1) as usize))
+    })?;
+    let context = head[index + 1..].iter().take(16).find_map(|lea| {
+        let state = lea.code() == Code::Lea_r64_m
+            && lea.memory_index() == Register::None
+            && !matches!(lea.memory_base(), Register::RSP | Register::RBP | Register::RIP | Register::RAX);
+        state.then(|| usize::try_from(lea.memory_displacement64()).ok()).flatten()
+    })?;
+    // The member's own reads: the name, its length, its colour's tag and
+    // value, and the line under it, from one register, close together.
+    let reads_item = body.windows(16).any(|window| {
+        let base = |offset: usize| {
+            window.iter().find_map(|read| {
+                (read.op1_kind() == OpKind::Memory
+                    && read.memory_index() == Register::None
+                    && read.memory_displacement64() == offset as u64
+                    && !matches!(read.memory_base(), Register::RSP | Register::RBP | Register::RIP))
+                .then(|| read.memory_base())
+            })
+        };
+        let name = base(OFF_NAME);
+        name.is_some()
+            && [OFF_NAME + 8, OFF_COLOR, OFF_COLOR + 4, OFF_SUBTITLE].iter().all(|&offset| base(offset) == name)
+    });
+    let apart = state != model && lookup != state && lookup != model;
+    (reads_item && apart && items_at < 0x1000 && items_add < 0x100 && context < 0x1000).then_some(RowsLayout {
+        state,
+        model,
+        lookup,
+        items_at,
+        items_add,
+        context,
+    })
+}
+
+/// The new list's row function and its layout, or `None` in a build
+/// without the new list (0.1.0.2208 and earlier), where the old builder
+/// draws every row.
+fn find_rows_function(image: &Image) -> Result<Option<(usize, RowsLayout)>, String> {
+    let mut functions: Vec<usize> = loaders(image, ROW_TARGET).into_iter().collect();
+    functions.sort_unstable();
+    let function = match functions[..] {
+        [one] => one,
+        [] => return Ok(None),
+        _ => return Err(format!("{} functions draw the new member list's rows", functions.len())),
+    };
+    let body = crate::code::function(image, function).ok_or("the new member list's row function is unreadable")?;
+    let layout = rows_layout_of(&body).ok_or("the new member list's row function no longer reads its item as it did")?;
+    Ok(Some((function, layout)))
+}
+
+/// The sites of a build without the new list: the image base, where no
+/// function starts, so the site cache keeps them like any other.
+fn no_rows(image: &Image) -> [usize; 4] {
+    [image.base(); 4]
+}
+
+fn find_rows(image: &Image) -> Vec<Site> {
+    match find_rows_function(image) {
+        Ok(Some((function, layout))) => vec![Ok(function), Ok(layout.state), Ok(layout.model), Ok(layout.lookup)],
+        Ok(None) => no_rows(image).into_iter().map(Ok).collect(),
+        Err(why) => vec![Err(why.clone()), Err(why.clone()), Err(why.clone()), Err(why)],
+    }
+}
+
+fn check_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let expected = match find_rows_function(image)? {
+        Some((function, layout)) => [function, layout.state, layout.model, layout.lookup],
+        None => no_rows(image),
+    };
+    if expected != sites[..4] {
+        return Err("the new member list's row function moved".into());
+    }
+    Ok(())
+}
+
+unsafe fn install_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
+    // Without the new list there is nothing to hook.
+    let Some((_, layout)) = find_rows_function(image)? else {
+        return Ok(());
+    };
+    let _ = ROWS.set(layout);
+    // SAFETY: the site was checked to be the row function, and no thread
+    // runs it yet.
+    let original = unsafe { protoncord_hook::hook(image, sites[0], rows_detour as *const () as usize)? };
+    ROWS_ORIGINAL.store(original, Ordering::Release);
+    Ok(())
+}
+
+type EntityRead = unsafe extern "C" fn(usize, usize) -> usize;
+type Lookup = unsafe extern "C" fn(usize, usize) -> usize;
+type RowsFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+
+/// The item and context of the row the new list is about to draw, read as
+/// the row function itself is about to read them.
+///
+/// # Safety
+/// The arguments are the row function's own, on Phoenix's UI thread.
+unsafe fn rows_item(list: usize, model: usize, key: usize, cx: usize) -> Option<(usize, usize)> {
+    let layout = ROWS.get()?;
+    // SAFETY: the row function makes these same calls with these same
+    // arguments first thing; they only read.
+    unsafe {
+        let read: EntityRead = std::mem::transmute(layout.state);
+        let state = read(list, cx);
+        let read: EntityRead = std::mem::transmute(layout.model);
+        let model = read(model, cx);
+        let items = memory::read_usize(model.checked_add(layout.items_at)?)?.checked_add(layout.items_add)?;
+        let lookup: Lookup = std::mem::transmute(layout.lookup);
+        let item = lookup(items, key);
+        (state != 0 && item != 0).then(|| (item, state + layout.context))
+    }
+}
+
+unsafe extern "C" fn rows_detour(
+    list: usize,
+    model: usize,
+    c: usize,
+    d: usize,
+    key: usize,
+    f: usize,
+    g: usize,
+    cx: usize,
+) -> usize {
+    // SAFETY: set before the hook could run.
+    let original: RowsFn = unsafe { std::mem::transmute(ROWS_ORIGINAL.load(Ordering::Acquire)) };
+    let swap = if ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: the row function's own arguments, on its thread.
+        std::panic::catch_unwind(|| unsafe { rows_item(list, model, key, cx) }.and_then(|(item, context)| prepare(item, context)))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    // SAFETY: Phoenix's own arguments.
+    let result = unsafe { original(list, model, c, d, key, f, g, cx) };
+    drop(swap);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -691,7 +902,7 @@ fn answer(job: Job) {
     }
     entry.pending = false;
     let before = entry.drawn.as_ref().map(|drawn| drawn.decoration.clone()).unwrap_or_default();
-    let redraw = before != decoration;
+    let differs = before != decoration;
     let changed = decoration != Decoration::default();
     let name = decoration.name.as_deref().map(crate::header::intern_name);
     // Without the line's layout for this build, the line is left alone.
@@ -702,7 +913,8 @@ fn answer(job: Job) {
         .and_then(|text| if text.is_empty() { Some(0) } else { subtitle_line(text) });
     entry.drawn = Some(Arc::new(Drawn { decoration, name, subtitle }));
     drop(cache);
-    if redraw {
+    ANSWERED.notify_all();
+    if differs {
         if changed {
             let count = CHANGED.fetch_add(1, Ordering::Relaxed) + 1;
             if count <= 3 || count.is_multiple_of(100) {
@@ -762,7 +974,46 @@ fn observe(question: Question) -> Option<Arc<Drawn>> {
     if ask {
         enqueue(Job { question, revision, epoch });
     }
-    drawn
+    wait_for(key, revision).unwrap_or(drawn)
+}
+
+/// How long a row about to be drawn waits for its member's answer. Phoenix
+/// 2498 draws a row again only when its member changes: a redraw of the
+/// window reuses the row as it was drawn, so an answer that comes after it
+/// would not be seen.
+const WAIT: Duration = Duration::from_millis(50);
+/// After a wait runs out, rows are drawn without waiting for this long, so
+/// a decorator that does not answer slows the list down once, not on every
+/// row.
+const NO_WAITING: Duration = Duration::from_secs(5);
+
+static ANSWERED: Condvar = Condvar::new();
+static GAVE_UP: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The answer for `key` at `revision`, waiting up to [`WAIT`] for it when it
+/// is still to come. `None` when there is none to give: the member changed
+/// again, or the wait ran out.
+fn wait_for(key: (u64, u64), revision: u64) -> Option<Option<Arc<Drawn>>> {
+    let mut gave_up = GAVE_UP.lock().unwrap_or_else(PoisonError::into_inner);
+    if gave_up.is_some_and(|at| at.elapsed() < NO_WAITING) {
+        return None;
+    }
+    *gave_up = None;
+    drop(gave_up);
+    let deadline = Instant::now() + WAIT;
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let entry = cache.entries.get(&key).filter(|entry| entry.revision == revision)?;
+        if !entry.pending {
+            return Some(entry.drawn.clone());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            *GAVE_UP.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+            return None;
+        }
+        cache = ANSWERED.wait_timeout(cache, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,6 +1331,13 @@ mod tests {
             let (site, (_, layout)) = line.unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             check_subtitle(&image, &[site]).unwrap();
             assert!(layout.text > layout.emoji && layout.activities > layout.text, "{}: {layout:?}", path.display());
+            // The new member list (0.1.0.2498 on) draws most rows itself.
+            let rows = find_rows_function(&image);
+            let rows = rows.unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            eprintln!("{}: rows {:x?}", path.display(), rows.as_ref().map(|(site, layout)| (site - image.base(), layout)));
+            assert_eq!(rows.is_none(), image.find_data(ROW_TARGET).is_empty(), "{}", path.display());
+            let sites: Vec<usize> = find_rows(&image).into_iter().map(Result::unwrap).collect();
+            check_rows(&image, &sites).unwrap();
         }
     }
 }

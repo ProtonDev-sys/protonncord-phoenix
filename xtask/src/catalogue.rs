@@ -2386,6 +2386,19 @@ fn read_server_channel(
     prefix: &str,
 ) -> Result<(Vec<String>, screen::Capture, Vec<screen::Line>)> {
     let (window, title) = crate::live::open_server_channel(phoenix, captures, name)?;
+    read_open_channel(phoenix, window, &title, captures, name, prefix)
+}
+
+/// What the plugin logged after `prefix`, in quotes, once it has, and the
+/// server channel open in `window` as drawn then.
+fn read_open_channel(
+    phoenix: &Phoenix,
+    window: HWND,
+    title: &str,
+    captures: &Path,
+    name: &str,
+    prefix: &str,
+) -> Result<(Vec<String>, screen::Capture, Vec<screen::Line>)> {
     let quoted = |log: &str| -> Vec<String> {
         log.lines()
             .filter_map(|line| line.split_once(prefix))
@@ -2446,65 +2459,93 @@ fn show_highest_roles(phoenix: &Phoenix, captures: &Path) -> Result {
 /// MoreUserTags: in a server channel, a tag it logged is drawn before an
 /// author line's time, and one after a name in the member list.
 fn tag_moderators(phoenix: &Phoenix, captures: &Path) -> Result {
-    let (tags, _, lines) = read_server_channel(phoenix, captures, "more-user-tags", "tagged an author line ")?;
-    match tag_drawn(&lines, &tags) {
-        Some(tag) => println!("more-user-tags: logged {tags:?}; \"{tag}\" is drawn"),
-        None => return Err(format!("the tags {tags:?} were given, but none is drawn")),
-    }
-    let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(5))?;
-    let (tags, rows) = read_member_list(phoenix, window, captures, "more-user-tags-members", "tagged a member row ")?;
-    match member_tag_drawn(&rows, &tags) {
-        Some(tag) => {
-            println!("more-user-tags: logged {tags:?} in the member list; \"{tag}\" is drawn there");
-            Ok(())
+    let first = |window: HWND, title: &str| -> Result {
+        let (tags, _, lines) = read_open_channel(phoenix, window, title, captures, "more-user-tags", "tagged an author line ")?;
+        match tag_drawn(&lines, &tags) {
+            Some(tag) => {
+                println!("more-user-tags: logged {tags:?}; \"{tag}\" is drawn");
+                Ok(())
+            }
+            None => Err(format!("the tags {tags:?} were given, but none is drawn")),
         }
-        None => Err(format!("the member list was tagged {tags:?}, but none is drawn after a name")),
-    }
+    };
+    in_a_member_list(phoenix, captures, "more-user-tags", "tagged a member row ", first, |tags, rows| {
+        let tag = member_tag_drawn(rows, tags)?;
+        Some(format!("logged {tags:?} in the member list; \"{tag}\" is drawn there"))
+    })
 }
 
 /// PlatformIndicators, seeded to show words: in a server channel's member
 /// list, the devices it logged showing are drawn after a name.
 fn show_devices(phoenix: &Phoenix, captures: &Path) -> Result {
-    let (window, _) = crate::live::open_server_channel(phoenix, captures, "platform-indicators")?;
-    let (tags, rows) = read_member_list(phoenix, window, captures, "platform-indicators", "showed the devices ")?;
-    match member_tag_drawn(&rows, &tags) {
-        Some(tag) => {
-            println!("platform-indicators: logged {tags:?}; \"{tag}\" is drawn");
-            Ok(())
-        }
-        None => Err(format!("the devices {tags:?} were shown, but none is drawn after a name")),
-    }
+    in_a_member_list(phoenix, captures, "platform-indicators", "showed the devices ", |_, _| Ok(()), |tags, rows| {
+        let tag = member_tag_drawn(rows, tags)?;
+        Some(format!("logged {tags:?}; \"{tag}\" is drawn"))
+    })
 }
 
 /// ShowTimeoutDuration, with the probe giving every member a timeout of an
 /// hour and a half: the time left, a little under that, is drawn after a
 /// name in a server channel's member list.
 fn count_a_timeout_down(phoenix: &Phoenix, captures: &Path) -> Result {
-    let (window, _) = crate::live::open_server_channel(phoenix, captures, "show-timeout-duration")?;
-    let (tags, rows) = read_member_list(phoenix, window, captures, "show-timeout-duration", "showed a timeout ")?;
     let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    // "1h 29m", read with its spaces or without, and its 1 sometimes as an l.
-    // The name before it is not always read, red on the dark list.
-    let left = rows.iter().find(|row| {
-        let text = squash(&row.text).replace(['l', 'i'], "1");
-        ["1h30m", "1h29m", "1h28m", "1h27m"].iter().any(|left| text.contains(left))
-    });
-    match left {
-        Some(row) => {
-            println!("show-timeout-duration: logged {tags:?}; the row reads \"{}\"", row.text);
-            Ok(())
+    in_a_member_list(phoenix, captures, "show-timeout-duration", "showed a timeout ", |_, _| Ok(()), |tags, rows| {
+        // "1h 29m", read with its spaces or without, and its 1 sometimes as
+        // an l. The name before it is not always read, red on the dark list.
+        let row = rows.iter().find(|row| {
+            let text = squash(&row.text).replace(['l', 'i'], "1");
+            !tags.is_empty() && ["1h30m", "1h29m", "1h28m", "1h27m"].iter().any(|left| text.contains(left))
+        })?;
+        Some(format!("logged {tags:?}; the row reads \"{}\"", row.text))
+    })
+}
+
+/// The most servers a member list check opens when no server is named: a
+/// big server's list may show only a bot or two, with names too long for
+/// what a plugin adds to them, and the account's own name may be drawn in
+/// a font the OCR cannot read.
+const MEMBER_LIST_SERVERS: usize = 6;
+
+/// Reads the member list of a server channel for a plugin that logs
+/// `prefix` and a quoted text when it draws something there. `first` runs
+/// in the first server's channel before its list is read. `judge` is given
+/// what the plugin logged and the lines read in the list, and says what it
+/// found drawn, if anything. Without a server named by
+/// `PROTONCORD_LIVE_SERVER`, servers are tried down the server list until
+/// `judge` finds it; each is only read.
+fn in_a_member_list(
+    phoenix: &Phoenix,
+    captures: &Path,
+    name: &str,
+    prefix: &str,
+    mut first: impl FnMut(HWND, &str) -> Result,
+    judge: impl Fn(&[String], &[screen::Line]) -> Option<String>,
+) -> Result {
+    let mut tried = Vec::new();
+    let found = crate::live::visit_server_channels(phoenix, captures, name, MEMBER_LIST_SERVERS, |window, title| {
+        if tried.is_empty() {
+            first(window, title)?;
         }
-        None => {
-            let read: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
-            Err(format!("the timeout {tags:?} was shown, but no row of the member list shows the time left: {read:?}"))
+        let shot = if tried.is_empty() { format!("{name}-members") } else { format!("{name}-members-{}", tried.len() + 1) };
+        let (logged, rows) = read_member_list(phoenix, window, captures, &shot, prefix)?;
+        if let Some(found) = judge(&logged, &rows) {
+            println!("{name}: {found}");
+            return Ok(true);
         }
-    }
+        let read: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        let why = if logged.is_empty() { format!("the plugin never logged \"{prefix}\"") } else { format!("logged {logged:?}") };
+        println!("{name}: {title}: {why}, but the member list reads {read:?}");
+        tried.push(format!("{title}: {why}; the list reads {read:?}"));
+        Ok(false)
+    })?;
+    if found { Ok(()) } else { Err(format!("no member list shows what the plugin drew: {tried:?}")) }
 }
 
 /// Shows the member list of the server channel open in `window`, waits for
 /// the plugin to log `prefix` and a quoted text, captures the list as
 /// `name` and hides the list again if it was hidden. Returns the texts
-/// logged and the lines read in the list's column. Only the member list's
+/// logged, none if the plugin logged nothing, and the lines read in the
+/// list's column. Only the member list's
 /// button is clicked; the window is widened so the list has room.
 fn read_member_list(
     phoenix: &Phoenix,
@@ -2562,10 +2603,8 @@ fn read_member_list(
     if !listed(&lines) {
         return Err("the member list did not show".into());
     }
+    // Empty when the plugin drew nothing in this list.
     let logged = quoted(&phoenix.log());
-    if logged.is_empty() {
-        return Err(format!("the plugin never logged \"{prefix}\""));
-    }
     Ok((logged, column_text(&capture, column.max(0))?))
 }
 
@@ -2787,18 +2826,10 @@ fn member_row_with<'a>(rows: &'a [screen::Line], words: &[&str]) -> Option<&'a s
 /// on Spotify: in a server channel's member list, the line under a name
 /// reads "Listening to Probe Song".
 fn name_the_song(phoenix: &Phoenix, captures: &Path) -> Result {
-    let (window, _) = crate::live::open_server_channel(phoenix, captures, "show-song-name")?;
-    let (lines, rows) = read_member_list(phoenix, window, captures, "show-song-name", "showed a song ")?;
-    match member_row_with(&rows, &["Listening to Probe Song"]) {
-        Some(row) => {
-            println!("show-song-name: logged {lines:?}; a row reads \"{}\"", row.text);
-            Ok(())
-        }
-        None => {
-            let read: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
-            Err(format!("the song {lines:?} was shown, but no line of the member list reads it: {read:?}"))
-        }
-    }
+    in_a_member_list(phoenix, captures, "show-song-name", "showed a song ", |_, _| Ok(()), |lines, rows| {
+        let row = member_row_with(rows, &["Listening to Probe Song"]).filter(|_| !lines.is_empty())?;
+        Some(format!("logged {lines:?}; a row reads \"{}\"", row.text))
+    })
 }
 
 /// BetterActivities, with the probe having every member play Chess and
@@ -2806,18 +2837,10 @@ fn name_the_song(phoenix: &Phoenix, captures: &Path) -> Result {
 /// lists both, where Phoenix shows only the first. (The icons after the
 /// name are symbols the OCR does not read; the captures show them.)
 fn list_the_activities(phoenix: &Phoenix, captures: &Path) -> Result {
-    let (window, _) = crate::live::open_server_channel(phoenix, captures, "better-activities")?;
-    let (lines, rows) = read_member_list(phoenix, window, captures, "better-activities", "with the line ")?;
-    match member_row_with(&rows, &["Playing Chess", "Watching Jazz"]) {
-        Some(row) => {
-            println!("better-activities: logged the lines {lines:?}; a row reads \"{}\"", row.text);
-            Ok(())
-        }
-        None => {
-            let read: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
-            Err(format!("the lines {lines:?} were shown, but no line of the member list has both activities: {read:?}"))
-        }
-    }
+    in_a_member_list(phoenix, captures, "better-activities", "with the line ", |_, _| Ok(()), |lines, rows| {
+        let row = member_row_with(rows, &["Playing Chess", "Watching Jazz"]).filter(|_| !lines.is_empty())?;
+        Some(format!("logged the lines {lines:?}; a row reads \"{}\"", row.text))
+    })
 }
 
 /// RoleColorEverywhere: in a server channel, the roles read from Phoenix's
