@@ -805,6 +805,7 @@ dependencies = [
  "sha2 0.11.2",
  "subtle",
  "windows",
+ "windows-numerics",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -2002,6 +2003,15 @@ name = "protonncord-title-plugin"
 version = "0.3.0"
 dependencies = [
  "protoncord-phoenix-api",
+]
+
+[[package]]
+name = "protonncord-toast-notifications-plugin"
+version = "0.3.0"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
+ "serde_json",
 ]
 
 [[package]]

@@ -492,7 +492,7 @@ Nothing of Phoenix's is changed for `protoncord.overlay`: a plugin's surfaces ar
 ## Shortcuts (implemented: native/host/src/shortcuts.rs)
 
 - The host watches Phoenix's UI thread with a `WH_GETMESSAGE` hook, as for key sounds. On a `WM_KEYDOWN` or `WM_SYSKEYDOWN` taken from the queue whose key and modifiers (`GetKeyState`, which is the UI thread's view of the keyboard) make one of the plugins' chords, it sets the message to `WM_NULL`, so GPUI's loop never hands it to Phoenix's key handler, and tells the plugin. Repeats of a held chord are swallowed too and not told. Every other message passes on unchanged.
-- Under a test, posted keys carry no modifiers. The test input hook makes `GetKeyState` say Ctrl is held while `Local\ProtonCordTestControl-<pid>` is set, and now Shift while `Local\ProtonCordTestShift-<pid>` is; the host's own check of the modifiers reads the same events.
+- Under a test, posted keys carry no modifiers. The test input hook makes `GetKeyState` say Ctrl is held while `Local\ProtonCordTestControl-<pid>` is set, and Shift while `Local\ProtonCordTestShift-<pid>` is; the host's own check of the modifiers reads the same events.
 
 ## Server and channel lists (channel list implemented: native/host/src/lists.rs)
 

@@ -294,7 +294,7 @@ pub(crate) fn listed(plugin: &str) -> Vec<(String, String)> {
 /// under a test, as the test says.
 pub(crate) fn held(key: u16) -> bool {
     // SAFETY: only reads the calling thread's key state.
-    crate::test_input::held(key) || unsafe { GetKeyState(i32::from(key)) } < 0
+    crate::test_input::holds(key) || unsafe { GetKeyState(i32::from(key)) } < 0
 }
 
 /// Tells the plugin whose chord was pressed. Never waits.

@@ -1679,7 +1679,7 @@ pub(super) unsafe extern "C" fn shortcuts_set_handler(
         };
         let owner = context.generation.id();
         let Some(handler) = handler else {
-            crate::shortcuts::set_handler(owner, None);
+            crate::shortcuts::set_handler(owner, None, false);
             return OK;
         };
         // Which channel is open is told only to a plugin that may see it.
