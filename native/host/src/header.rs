@@ -402,9 +402,10 @@ fn row_message(id: u64) -> Option<*const u8> {
     if row < 0x10000 {
         return None;
     }
-    let arc = memory::read_usize(row + render::OFF_ROW_MESSAGE)?;
+    let layout = crate::projection::message_layout();
+    let arc = memory::read_usize(row + layout.row_arc)?;
     let msg = arc.checked_add(16)?;
-    let shown = memory::read_usize(msg + render::OFF_MESSAGE_ID)? as u64;
+    let shown = memory::read_usize(msg + layout.message_id)? as u64;
     (arc >= 0x10000 && shown == id).then_some(msg as *const u8)
 }
 
@@ -414,9 +415,10 @@ pub(crate) fn should_force_row(this: *const c_void) -> bool {
     if !REBUILDS.load(Ordering::Acquire) || (this as usize) < 0x10000 {
         return false;
     }
-    let Some(id) = memory::read_usize(this as usize + render::OFF_ROW_MESSAGE)
+    let layout = crate::projection::message_layout();
+    let Some(id) = memory::read_usize(this as usize + layout.row_arc)
         .filter(|&arc| arc >= 0x10000)
-        .and_then(|arc| memory::read_usize(arc + 16 + render::OFF_MESSAGE_ID))
+        .and_then(|arc| memory::read_usize(arc + 16 + layout.message_id))
     else {
         return false;
     };
@@ -431,15 +433,10 @@ pub(crate) fn should_force_row(this: *const c_void) -> bool {
 // ---------------------------------------------------------------------------
 // What a decorator is told and answers
 
-// Offsets in Phoenix's `Message` (from its serializer; the same in
-// 0.1.0.2208 and 0.1.0.2498).
+// Offsets in Phoenix's `Message` that are invariant across V1/V2; the rest
+// come from `projection::message_layout()`.
 const OFF_GUILD: usize = 0x0; // Option<u64>: tag, then the value at +8
 const OFF_WEBHOOK: usize = 0x10; // Option<u64>: tag, then the value at +8
-const OFF_NONCE: usize = 0x168;
-const OFF_PINNED: usize = 0x29a;
-const OFF_CHANNEL: usize = 0x1e0;
-const OFF_AUTHOR: usize = 0x1c0; // Arc<User>
-const OFF_USER_ID: usize = 0x50; // in the ArcInner<User>
 /// Discord's epoch, in milliseconds since 1970.
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 
@@ -852,7 +849,8 @@ fn word(bytes: &[u8], offset: usize) -> Option<usize> {
 /// # Safety
 /// `msg` must point at a live Phoenix `Message`.
 unsafe fn nonce(msg: *const u8) -> Option<u64> {
-    let bytes = memory::read(msg as usize + OFF_NONCE, 32)?;
+    let layout = crate::projection::message_layout();
+    let bytes = memory::read(msg as usize + layout.nonce, 32)?;
     let [first, second, third, fourth] = [word(&bytes, 0)?, word(&bytes, 8)?, word(&bytes, 16)?, word(&bytes, 24)?];
     if first == usize::MAX {
         return None;
@@ -888,12 +886,13 @@ unsafe fn question(
         let tag = unsafe { msg.add(offset).cast::<u64>().read() };
         if tag == 1 { unsafe { msg.add(offset + 8).cast::<u64>().read() } } else { 0 }
     };
+    let layout = crate::projection::message_layout();
     Some(Question {
         message,
         guild: unsafe { server(msg) }.unwrap_or(0),
         name,
         time,
-        pinned: unsafe { msg.add(OFF_PINNED).read() } == 1,
+        pinned: unsafe { msg.add(layout.pinned).read() } == 1,
         nonce: unsafe { nonce(msg) },
         webhook: option(OFF_WEBHOOK),
         color,
@@ -910,7 +909,8 @@ unsafe fn server(msg: *const u8) -> Option<u64> {
     if unsafe { msg.add(OFF_GUILD).cast::<u64>().read() } == 1 {
         return Some(unsafe { msg.add(OFF_GUILD + 8).cast::<u64>().read() }).filter(|&guild| guild != 0);
     }
-    let channel = unsafe { msg.add(OFF_CHANNEL).cast::<u64>().read() };
+    let layout = crate::projection::message_layout();
+    let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
     members::channel_server(crate::events::store()?, channel)
 }
 
@@ -920,7 +920,9 @@ unsafe fn server(msg: *const u8) -> Option<u64> {
 /// `msg` must point at a live Phoenix `Message`.
 unsafe fn author_ids(msg: *const u8) -> Option<(u64, u64)> {
     let guild = unsafe { server(msg) }?;
-    let user = memory::read_usize(msg as usize + OFF_AUTHOR).and_then(|user| memory::read_usize(user + OFF_USER_ID))?;
+    let layout = crate::projection::message_layout();
+    let user = memory::read_usize(msg as usize + layout.author)
+        .and_then(|user| memory::read_usize(user + layout.user_id))?;
     Some((guild, user as u64))
 }
 
@@ -1014,7 +1016,8 @@ fn observe(id: u64, msg: Option<*const u8>, name: &str, time: &str, color: Optio
         return entry.drawn.clone();
     };
     let msg = msg?;
-    let pinned = unsafe { msg.add(OFF_PINNED).read() };
+    let layout = crate::projection::message_layout();
+    let pinned = unsafe { msg.add(layout.pinned).read() };
     let revision = fnv(fnv(fnv(revision, name.as_bytes()), time.as_bytes()), &[pinned]);
     let revision = fnv(revision, &color.unwrap_or(u32::MAX).to_le_bytes());
     let revision = {

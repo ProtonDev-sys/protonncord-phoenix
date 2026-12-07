@@ -110,6 +110,8 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
         b"PresenceUpdatestatussinceactivitiesafk",
         b"op 3 presence update",
         b"UserProfileuseruser_profilebadges",
+        b"useruser_profilebadges",
+        b"profile.roles-toggle",
         &REACTION_KEY_TEMPLATE,
         b"\x1a/me/player/play?device_id=\xc0",
         b".SystemUIFont",

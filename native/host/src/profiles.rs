@@ -31,6 +31,8 @@ use std::{
 
 /// The struct's name and its first fields, as serde stores them.
 const NAME_RUN: &[u8] = b"UserProfileuseruser_profilebadges";
+/// The first fields alone, when LLVM places `"UserProfile"` elsewhere.
+const FIELDS_RUN: &[u8] = b"useruser_profilebadges";
 /// The longest function that only checks the text and reads the profile.
 const MOST_PARSE: usize = 0x100;
 /// The longest profile text the hooks are given.
@@ -327,13 +329,6 @@ fn callers(image: &Image, target: usize) -> BTreeSet<usize> {
     starts_of(image, image.call_references(&[target]).into_iter().map(|(_, site)| site))
 }
 
-fn only(found: BTreeSet<usize>, what: &str) -> Result<usize, String> {
-    match found.into_iter().collect::<Vec<_>>()[..] {
-        [one] => Ok(one),
-        ref many => Err(format!("found {} {what}, not 1", many.len())),
-    }
-}
-
 /// Whether `parse` is the small function that checks the text and then
 /// reads the profile through `deserialize`, leaving the text's registers
 /// to the check.
@@ -355,15 +350,38 @@ fn is_parse(image: &Image, parse: usize, deserialize: usize) -> bool {
             .all(|&register| crate::code::last_write(&body, first, register).is_none())
 }
 
+fn find_parse_from(image: &Image, needle: &[u8]) -> Result<(usize, usize), String> {
+    let runs = image.find_data(needle);
+    let mut layer = starts_of(image, image.lea_references(&runs).into_iter().map(|(_, site)| site));
+    if layer.is_empty() {
+        return Err("found 0 functions naming UserProfile's fields, not 1".into());
+    }
+    // Walk up callers (2 hops in older builds: shim -> deserialize -> parse;
+    // 3 hops when the visitor is wrapped before `serde_json::from_str`).
+    let mut found = BTreeSet::new();
+    for _ in 0..3 {
+        let mut next = BTreeSet::new();
+        for target in layer {
+            for caller in callers(image, target) {
+                if is_parse(image, caller, target) {
+                    found.insert((caller, target));
+                }
+                next.insert(caller);
+            }
+        }
+        layer = next;
+        if layer.is_empty() {
+            break;
+        }
+    }
+    match found.into_iter().collect::<Vec<_>>()[..] {
+        [one] => Ok(one),
+        ref many => Err(format!("found {} profile readers, not 1", many.len())),
+    }
+}
+
 fn find_parse(image: &Image) -> Result<(usize, usize), String> {
-    let runs = image.find_data(NAME_RUN);
-    let loads = starts_of(image, image.lea_references(&runs).into_iter().map(|(_, site)| site));
-    let shim = only(loads, "functions naming UserProfile's fields")?;
-    let deserialize = only(callers(image, shim), "readers of UserProfile")?;
-    let parse = only(callers(image, deserialize), "callers of UserProfile's reader")?;
-    is_parse(image, parse, deserialize)
-        .then_some((parse, deserialize))
-        .ok_or_else(|| "the function reading a profile's text changed".into())
+    find_parse_from(image, NAME_RUN).or_else(|_| find_parse_from(image, FIELDS_RUN))
 }
 
 fn find(image: &Image) -> Vec<Site> {

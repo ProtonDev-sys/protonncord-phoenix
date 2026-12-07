@@ -379,6 +379,73 @@ pub fn prepare_suspended_raw(
     prepare_suspended_line(exe, line, host, skip_ifeo_debugger)
 }
 
+/// Launches `exe` without injecting any host DLL, skipping any IFEO debugger
+/// entry via `DEBUG_ONLY_THIS_PROCESS` when `skip_ifeo_debugger` is set and
+/// preserving inherited handles (needed for Chromium/CEF `--type=...` helpers).
+pub fn launch_plain(
+    exe: &Path,
+    arguments: &[String],
+    skip_ifeo_debugger: bool,
+) -> io::Result<Process> {
+    let line = command_line(exe, arguments);
+    let application = wide(exe);
+    let mut line = wide(line);
+    let directory = exe
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(wide);
+    let mut startup: STARTUPINFOW = unsafe { zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    let flags = CREATE_SUSPENDED
+        | CREATE_UNICODE_ENVIRONMENT
+        | if skip_ifeo_debugger {
+            DEBUG_ONLY_THIS_PROCESS
+        } else {
+            0
+        };
+    // SAFETY: pointers are live null-terminated wide strings; `bInheritHandles = 1`
+    // preserves pipes/IPC handles passed by Phoenix to its subprocesses.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            flags,
+            null(),
+            directory.as_ref().map_or(null(), |dir| dir.as_ptr()),
+            &startup,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let suspended = SuspendedProcess {
+        process: Some(Process {
+            handle: info.hProcess,
+            id: info.dwProcessId,
+        }),
+        thread: info.hThread,
+    };
+    if skip_ifeo_debugger {
+        let actual = query_image_path(info.hProcess)?;
+        if !same_image_path(&actual, exe) {
+            return Err(io::Error::other(format!(
+                "IFEO redirected Phoenix to {}; stopped the suspended child",
+                actual.display()
+            )));
+        }
+        // SAFETY: created with DEBUG_ONLY_THIS_PROCESS above.
+        if unsafe { DebugActiveProcessStop(info.dwProcessId) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    suspended.resume()
+}
+
 fn prepare_suspended_line(
     exe: &Path,
     line: String,

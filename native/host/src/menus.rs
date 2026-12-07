@@ -481,16 +481,6 @@ pub(crate) unsafe fn arc_str(pair: *const [usize; 2], max: usize) -> Option<Stri
     std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
-// `Message` (see docs/phoenix-internals.md).
-const MESSAGE_AUTHOR: usize = 0x1c0;
-const MESSAGE_CONTENT: usize = 0x1c8;
-const MESSAGE_ID: usize = 0x1d8;
-const MESSAGE_CHANNEL: usize = 0x1e0;
-const MESSAGE_FLAGS: usize = 0x200;
-const MESSAGE_KIND: usize = 0x29d;
-const MESSAGE_ATTACHMENTS: usize = 0x90;
-/// The embeds `Vec`'s length: its capacity is at +0xa8, its pointer at +0xb0.
-const MESSAGE_EMBEDS_LENGTH: usize = 0xb8;
 /// Discord allows ten embeds on a message; a length past this is not one.
 const MAX_EMBEDS: usize = 64;
 // `Attachment`, from its serializer in 2208 and 2498 (`"Attachment"`
@@ -505,10 +495,6 @@ const ATTACHMENT_ID: usize = 0x1f0;
 const ATTACHMENT_SIZE_FIELD: usize = 0x210;
 /// Discord allows ten attachments on a message.
 const MAX_ATTACHMENTS: usize = 10;
-// `User`, after `ArcInner`'s two counts: from its serializer.
-const USER_ID: usize = 0x10 + 0x40;
-const USER_USERNAME: usize = 0x10 + 0x30;
-const USER_GLOBAL_NAME: usize = 0x10 + 0x48;
 
 /// Whether a conversation's messages are not a plugin's to read: Secure
 /// Messaging protects it, or that is not known.
@@ -562,8 +548,9 @@ pub(crate) unsafe fn plain_str(string: *const [usize; 3], max: usize) -> Option<
 /// # Safety
 /// `message` must be readable for a whole `Message`.
 pub(crate) unsafe fn attachments(message: *const u8) -> Vec<AttachmentTarget> {
+    let layout = crate::projection::message_layout();
     // SAFETY: guaranteed by the caller.
-    let [capacity, pointer, length] = unsafe { message.add(MESSAGE_ATTACHMENTS).cast::<[usize; 3]>().read() };
+    let [capacity, pointer, length] = unsafe { message.add(layout.attachments).cast::<[usize; 3]>().read() };
     if length == 0 || length > MAX_ATTACHMENTS || length > capacity || !readable(pointer, length * ATTACHMENT_SIZE) {
         return Vec::new();
     }
@@ -591,27 +578,28 @@ pub(crate) unsafe fn attachments(message: *const u8) -> Vec<AttachmentTarget> {
 /// # Safety
 /// `message` must be a live `Message`.
 pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<Target> {
-    if message.is_null() || !readable(message as usize, 0x2a0) {
+    let layout = crate::projection::message_layout();
+    if message.is_null() || !readable(message as usize, layout.message_size) {
         return None;
     }
     // SAFETY: the message was checked to be readable for its whole size.
     unsafe {
-        let id = message.add(MESSAGE_ID).cast::<u64>().read();
-        let channel_id = message.add(MESSAGE_CHANNEL).cast::<u64>().read();
+        let id = message.add(layout.message_id).cast::<u64>().read();
+        let channel_id = message.add(layout.channel_id).cast::<u64>().read();
         if id == 0 || channel_id == 0 {
             return None;
         }
         // A conversation Secure Messaging protects holds envelopes, not
         // what was written; its text is not the plugin's to read.
         let protected = protected(account, channel_id);
-        let content = if protected { None } else { arc_str(message.add(MESSAGE_CONTENT).cast(), MAX_CONTENT) };
-        let author = message.add(MESSAGE_AUTHOR).cast::<usize>().read();
-        let (author_id, username, global_name) = if readable(author, USER_GLOBAL_NAME + 16) {
+        let content = if protected { None } else { arc_str(message.add(layout.content).cast(), MAX_CONTENT) };
+        let author = message.add(layout.author).cast::<usize>().read();
+        let (author_id, username, global_name) = if readable(author, layout.user_global_name + 16) {
             let user = author as *const u8;
             (
-                user.add(USER_ID).cast::<u64>().read(),
-                arc_str(user.add(USER_USERNAME).cast(), 64),
-                arc_str(user.add(USER_GLOBAL_NAME).cast(), 128),
+                user.add(layout.user_id).cast::<u64>().read(),
+                arc_str(user.add(layout.user_name).cast(), 64),
+                arc_str(user.add(layout.user_global_name).cast(), 128),
             )
         } else {
             (0, None, None)
@@ -631,8 +619,8 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
                 username,
                 global_name,
                 content,
-                kind: message.add(MESSAGE_KIND).read(),
-                flags: message.add(MESSAGE_FLAGS).cast::<u32>().read(),
+                kind: message.add(layout.kind).read(),
+                flags: message.add(layout.flags).cast::<u32>().read(),
                 stickers: crate::render::stickers(message)
                     .into_iter()
                     .map(|sticker| (sticker.id, sticker.name))
@@ -640,7 +628,7 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
                 // A protected conversation's attachments are sealed.
                 attachments: if protected { Vec::new() } else { attachments(message) },
                 manage: account != 0 && (author_id == account || may_manage(account, channel_id)),
-                embeds: Some(message.add(MESSAGE_EMBEDS_LENGTH).cast::<usize>().read())
+                embeds: Some(message.add(layout.embeds + 0x10).cast::<usize>().read())
                     .filter(|&length| length <= MAX_EMBEDS)
                     .unwrap_or(0),
             }),
@@ -826,8 +814,9 @@ mod tests {
         put(&mut item, ATTACHMENT_CONTENT_TYPE, &[kind.len(), kind.as_ptr() as usize, kind.len()]);
         put(&mut item, ATTACHMENT_ID, &[42]);
         put(&mut item, ATTACHMENT_SIZE_FIELD, &[1234]);
-        let mut message = vec![0u8; 0x2a0];
-        put(&mut message, MESSAGE_ATTACHMENTS, &[1, item.as_ptr() as usize, 1]);
+        let layout = crate::projection::message_layout();
+        let mut message = vec![0u8; layout.message_size];
+        put(&mut message, layout.attachments, &[1, item.as_ptr() as usize, 1]);
         let read = unsafe { attachments(message.as_ptr()) };
         assert_eq!(
             read,
@@ -843,7 +832,7 @@ mod tests {
         put(&mut item, ATTACHMENT_CONTENT_TYPE, &[1 << 63, 0, 0]);
         assert_eq!(unsafe { attachments(message.as_ptr()) }[0].content_type, None);
         // More than a message can have: nothing.
-        put(&mut message, MESSAGE_ATTACHMENTS, &[20, item.as_ptr() as usize, 20]);
+        put(&mut message, layout.attachments, &[20, item.as_ptr() as usize, 20]);
         assert!(unsafe { attachments(message.as_ptr()) }.is_empty());
     }
 

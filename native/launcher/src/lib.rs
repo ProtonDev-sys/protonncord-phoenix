@@ -28,6 +28,38 @@ struct Options {
     arguments: Vec<String>,
 }
 
+pub(crate) const PHOENIX_EXECUTABLES: &[&str] = &[
+    "Discord.exe",
+    "DiscordDevelopment.exe",
+    "DiscordCanary.exe",
+    "DiscordPTB.exe",
+];
+
+pub(crate) fn is_phoenix_executable(name: &str) -> bool {
+    PHOENIX_EXECUTABLES
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+fn default_phoenix(local: &std::path::Path) -> PathBuf {
+    let app = local.join("DiscordPhoenix").join("app");
+    if let Ok(bytes) = std::fs::read(app.join("discord-packaging.json"))
+        && let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(name) = map.get("runtime_executable").and_then(serde_json::Value::as_str)
+        && is_phoenix_executable(name)
+    {
+        let candidate = app.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PHOENIX_EXECUTABLES
+        .iter()
+        .map(|name| app.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| app.join("Discord.exe"))
+}
+
 fn local_app_data() -> Result<PathBuf, String> {
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -57,10 +89,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     let phoenix = match phoenix {
         Some(path) => path,
-        None => local_app_data()?
-            .join("DiscordPhoenix")
-            .join("app")
-            .join("Discord.exe"),
+        None => default_phoenix(&local_app_data()?),
     };
     Ok(Options {
         phoenix,
@@ -168,6 +197,38 @@ fn router_error_path() -> Option<PathBuf> {
 /// the route from running itself is in `inject::launch`: Phoenix is created
 /// as this process's debuggee, so Windows skips the IFEO entry, and it is
 /// checked to be Phoenix while still suspended.
+fn is_subprocess_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == "DISCORD_DESKTOP_CRASH_HANDLER"
+        || upper == "CRASH_REPORTER"
+        || upper == "CRASH_PARENT"
+        || upper.ends_with("_CRASH_REPORTER")
+        || upper.ends_with("_CRASH_PARENT")
+        || upper.ends_with("_CRASH_REPORTER_READY")
+        || upper.ends_with("_MEDIA_PROCESS")
+}
+
+/// Whether this launch is a Phoenix helper subprocess (crash handler,
+/// out-of-process media engine, Chromium/CEF `--type=...`, or maintenance helper)
+/// that must run unmodified without injecting the ProtonnCord host DLL.
+pub(crate) fn is_phoenix_subprocess(arguments: &[String]) -> bool {
+    env::vars_os().any(|(key, _)| key.to_str().is_some_and(is_subprocess_env))
+        || arguments.iter().any(|arg| {
+            arg.starts_with("--type=")
+                || matches!(
+                    arg.as_str(),
+                    "discord-media"
+                        | "discord-media-video"
+                        | "--pipe"
+                        | "--video-pipe"
+                        | "--phoenix-swap-helper"
+                        | "--phoenix-setup-quit"
+                        | "--print-voice-engine"
+                        | "--uninstall"
+                )
+        })
+}
+
 fn ifeo_route() -> Option<Result<u32, String>> {
     let mut args = env::args_os().skip(1);
     if args.next()?.to_string_lossy() != "--ifeo" {
@@ -183,7 +244,7 @@ fn ifeo_route() -> Option<Result<u32, String>> {
             .map(|part| part.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         if parts.len() != 3
-            || !parts[0].eq_ignore_ascii_case("Discord.exe")
+            || !is_phoenix_executable(&parts[0])
             || !parts[1].eq_ignore_ascii_case("app")
             || !parts[2].eq_ignore_ascii_case("DiscordPhoenix")
         {
@@ -214,6 +275,12 @@ fn ifeo_route() -> Option<Result<u32, String>> {
                     .map_err(|_| "Phoenix argument is invalid Unicode".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(windows)]
+        if is_phoenix_subprocess(&arguments) {
+            let process = inject::launch_plain(&original, &arguments, true)
+                .map_err(|error| error.to_string())?;
+            return process.wait().map_err(|error| error.to_string());
+        }
         run(&Options {
             phoenix: original,
             host: Some(host),
@@ -355,6 +422,25 @@ mod tests {
         assert_eq!(options.home, Some(PathBuf::from("state")));
         assert!(!options.wait);
         assert_eq!(options.arguments, ["--multi-instance", "--wait"]);
+    }
+
+    #[test]
+    fn recognizes_phoenix_subprocesses() {
+        assert!(is_phoenix_subprocess(&[
+            "--type=gpu-process".into(),
+            "--no-sandbox".into(),
+        ]));
+        assert!(is_phoenix_subprocess(&["--type=crashpad-handler".into()]));
+        assert!(is_phoenix_subprocess(&["discord-media".into(), "--pipe".into()]));
+        assert!(is_subprocess_env("DISCORD_DESKTOP_CRASH_REPORTER"));
+        assert!(is_subprocess_env("DISCORD_DESKTOP_CRASH_PARENT"));
+        assert!(is_subprocess_env("LIBDISCORD_MEDIA_PROCESS"));
+        assert!(!is_subprocess_env("PROTONCORD_HOME"));
+        assert!(!is_phoenix_subprocess(&[
+            "--multi-instance".into(),
+            "--no-tray".into(),
+        ]));
+        assert!(!is_phoenix_subprocess(&[]));
     }
 
     #[test]

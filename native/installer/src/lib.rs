@@ -5,6 +5,7 @@
 #![cfg(windows)]
 
 pub mod install;
+pub mod latest;
 pub mod payload;
 pub mod process;
 pub mod registered;

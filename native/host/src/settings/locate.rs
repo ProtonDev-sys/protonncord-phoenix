@@ -25,7 +25,7 @@ pub(super) fn unique<T: PartialEq + std::fmt::Debug>(mut found: Vec<T>, what: &s
 const COMMON: &[&[u8]] = &[
     b"a11y-underline",
     b"billing-loading",
-    b"voice-loading",
+    b"notifications-loading",
     b"accessibility-loading",
     b"phoenix-upload-logs",
     BUTTON_RENDER,
@@ -81,9 +81,9 @@ const TRANSLATION: &[&[u8]] = &[
 pub(crate) struct Anchors<'a> {
     pub(crate) image: &'a Image,
     strings: Vec<(&'static [u8], Vec<usize>)>,
-    /// The page's name and its localization ID, stored as one literal:
-    /// `Phoenix` followed by one of [`LABEL_IDS`].
-    labels: Vec<(usize, usize)>,
+    /// The page's name, its localization ID, and the name's byte length
+    /// (`"Phoenix Dev"` = 11 or `"Phoenix"` = 7), stored as one literal.
+    labels: Vec<(usize, usize, u8)>,
     /// `(target, lea address)`, sorted.
     references: Vec<(usize, usize)>,
 }
@@ -126,8 +126,8 @@ pub(crate) fn all_needles(ui: crate::startup::UiFeatures) -> Vec<&'static [u8]> 
 }
 
 /// The localization IDs the Phoenix settings page's title has had:
-/// `DESKTOP_PHOENIX` (2208), then `PHOENIX` (2498).
-const LABEL_IDS: [&[u8]; 2] = [b"DESKTOP_PHOENIX", b"PHOENIX"];
+/// `DESKTOP_PHOENIX` (2208), `PHOENIX` (2498), and `DESKTOP_PHOENIX_DEV` (2.0.100863).
+const LABEL_IDS: [&[u8]; 3] = [b"DESKTOP_PHOENIX_DEV", b"DESKTOP_PHOENIX", b"PHOENIX"];
 
 /// Whether one of [`LABEL_IDS`] is stored at `id`.
 pub(crate) fn is_label_id(image: &Image, id: usize) -> bool {
@@ -143,12 +143,20 @@ impl<'a> Anchors<'a> {
         let strings: Vec<_> = needles.iter().copied().zip(found).collect();
         let labels: Vec<_> = names
             .into_iter()
-            .filter_map(|name| is_label_id(image, name + 7).then_some((name, name + 7)))
+            .filter_map(|name| {
+                if image.read(name, 11) == Some(b"Phoenix Dev") && is_label_id(image, name + 11) {
+                    Some((name, name + 11, 11u8))
+                } else if is_label_id(image, name + 7) {
+                    Some((name, name + 7, 7u8))
+                } else {
+                    None
+                }
+            })
             .collect();
         let targets: Vec<usize> = strings
             .iter()
             .flat_map(|(_, addresses)| addresses.iter().copied())
-            .chain(labels.iter().map(|&(name, _)| name))
+            .chain(labels.iter().map(|&(name, _, _)| name))
             .collect();
         Self {
             image,
@@ -158,7 +166,7 @@ impl<'a> Anchors<'a> {
         }
     }
 
-    pub(crate) fn labels(&self) -> &[(usize, usize)] {
+    pub(crate) fn labels(&self) -> &[(usize, usize, u8)] {
         &self.labels
     }
 
@@ -220,7 +228,7 @@ pub(crate) struct Section {
 /// loads together, since it renders every User Settings page.
 const SECTION_IDS: [&[u8]; 3] = [
     b"billing-loading",
-    b"voice-loading",
+    b"notifications-loading",
     b"accessibility-loading",
 ];
 
@@ -302,21 +310,31 @@ pub(crate) struct Visibility {
 /// `is_page_visible` switches on pages 9 to 24 and returns true for any
 /// other non-zero page. Pointing page 24's case at that default path shows
 /// the page without changing any other page's rule.
-// movzx ecx, cl; mov al, 1; lea r8d, [rcx-9]; cmp r8d, 15; ja default;
-// lea rcx, [rip+table]; movsxd r8, [rcx+r8*4]; add r8, rcx; jmp r8
+// movzx ecx, cl; mov al, 1; lea r8d/r9d, [rcx-9]; cmp r8d/r9d, 15; ja default;
+// lea rcx, [rip+table]; movsxd r8/r9, [rcx+r8/r9*4]; add r8/r9, rcx; jmp r8/r9
 pub(crate) const SWITCH: Pattern = Pattern::new(
     "0F B6 C9 B0 01 44 8D 41 F7 41 83 F8 0F 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 04 81 49 01 C8 41 FF E0",
 );
+pub(crate) const SWITCH_R9: Pattern = Pattern::new(
+    "0F B6 C9 B0 01 44 8D 49 F7 41 83 F9 0F 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 0C 89 49 01 C9 41 FF E1",
+);
+
+fn matches_visibility_switch(code: &[u8]) -> bool {
+    SWITCH.matches(code) || SWITCH_R9.matches(code)
+}
 
 pub(crate) fn find_visibility(image: &Image) -> Result<usize, String> {
-    unique(image.scan(SWITCH), "settings page visibility switch")
+    let mut found = image.scan(SWITCH);
+    found.extend(image.scan(SWITCH_R9));
+    found.sort_unstable();
+    unique(found, "settings page visibility switch")
 }
 
 pub(crate) fn visibility_at(image: &Image, site: usize) -> Result<Visibility, String> {
     if !image.is_code(site)
         || !image
             .read(site, SWITCH.span())
-            .is_some_and(|code| SWITCH.matches(code))
+            .is_some_and(matches_visibility_switch)
     {
         return Err("settings page visibility switch changed".into());
     }
@@ -1068,10 +1086,7 @@ mod tests {
     fn locates_installed_phoenix() {
         let path = std::env::var_os("PROTONCORD_PHOENIX")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|local| PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
-            });
+            .or_else(protoncord_hook::builds::installed);
         let Some(path) = path.filter(|path| path.is_file()) else {
             eprintln!("Phoenix is not installed; skipping");
             return;

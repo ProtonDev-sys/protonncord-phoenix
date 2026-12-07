@@ -37,6 +37,37 @@ pub struct Places {
     pub phoenix: PathBuf,
 }
 
+/// Known Discord Phoenix executable filenames under `DiscordPhoenix\app`.
+pub const PHOENIX_EXECUTABLES: &[&str] = &[
+    "Discord.exe",
+    "DiscordDevelopment.exe",
+    "DiscordCanary.exe",
+    "DiscordPTB.exe",
+];
+
+/// Resolves the Discord Phoenix executable under `<local>\DiscordPhoenix\app`,
+/// honoring `discord-packaging.json`'s `runtime_executable` when it names a
+/// known Phoenix executable that exists on disk, then probing the known names,
+/// and falling back to `Discord.exe` when Phoenix is not installed yet.
+pub fn phoenix_in(local: &Path) -> PathBuf {
+    let app = local.join("DiscordPhoenix").join("app");
+    if let Ok(bytes) = fs::read(app.join("discord-packaging.json"))
+        && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(name) = map.get("runtime_executable").and_then(Value::as_str)
+        && PHOENIX_EXECUTABLES.iter().any(|candidate| candidate.eq_ignore_ascii_case(name))
+    {
+        let candidate = app.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PHOENIX_EXECUTABLES
+        .iter()
+        .map(|name| app.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| app.join("Discord.exe"))
+}
+
 impl Places {
     /// Where this user's are.
     pub fn standard() -> Result<Self, String> {
@@ -46,7 +77,7 @@ impl Places {
         let local = known("LOCALAPPDATA")?;
         Ok(Self {
             home: known("APPDATA")?.join("ProtonnCord"),
-            phoenix: local.join("DiscordPhoenix").join("app").join("Discord.exe"),
+            phoenix: phoenix_in(&local),
             local: local.join("ProtonnCord"),
         })
     }

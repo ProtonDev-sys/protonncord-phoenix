@@ -54,6 +54,13 @@ fn value_of(instruction: &Instruction) -> Value {
                 instruction.memory_displacement64() as i64,
             )
         }
+        Code::Mov_r64_rm64 | Code::Mov_rm64_r64
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && matches!(instruction.op1_register(), Register::RBP | Register::RSP) =>
+        {
+            Value::Frame(instruction.op1_register(), 0)
+        }
         _ if instruction.mnemonic() == Mnemonic::Mov
             && matches!(
                 instruction.op1_kind(),

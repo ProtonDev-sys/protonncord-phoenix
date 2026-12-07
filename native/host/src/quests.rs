@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-pub(crate) const ANCHOR: &[u8] = b"useNoFillAd";
+pub(crate) const ANCHOR: &[u8] = b"quest-bar-visibility";
 pub(crate) const BOUNTY_ANCHOR: &[u8] = b"quest-bar-bounty-visibility";
 pub(crate) const HOME_ANCHOR: &[u8] = b"QUESTS_ALL_QUESTS_HEADING";
 /// Loaded by Quest Home's renderer and not by the quest list it also

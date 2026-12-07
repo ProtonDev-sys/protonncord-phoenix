@@ -65,22 +65,68 @@ const RELATIONSHIP_BLOCKED: u8 = 2;
 /// `ArcInner<T>` header size (`strong: AtomicUsize`, `weak: AtomicUsize`).
 const ARC_INNER_HEADER: usize = 0x10;
 
-/// Verified field offsets inside Phoenix's `Message` (`sizeof == 0x2a0`),
-/// `ArcInner<User>`, `Interaction`, `InteractionMetadata`, and `MessageReference`.
-const OFF_MSG_AUTHOR: usize = 0x1c0; // Arc<User>
-const OFF_MSG_REFERENCE: usize = 0x208; // Option<Box<MessageReference>>
-const OFF_MSG_REFERENCED_MSG: usize = 0x210; // Option<Box<Message>>
-const OFF_MSG_INTERACTION: usize = 0x238; // Option<Box<Interaction>>
-const OFF_MSG_INTERACTION_META: usize = 0x270; // Option<Box<InteractionMetadata>>
-const OFF_MSG_REFERENCE_TYPE: usize = 0x29b; // u8 (0 = Default/Reply, 1 = Forward)
-const OFF_MSG_KIND: usize = 0x29d; // u8
-const OFF_MSG_ID: usize = 0x1d8; // u64
-const OFF_MSG_CHANNEL: usize = 0x1e0; // u64
-/// `Arc<Message>` inside the message row's `this` (see projection.rs).
-const OFF_ROW_MESSAGE: usize = 0x7c0;
+/// Verified field offsets inside Phoenix's `Message`, `ArcInner<User>`,
+/// `Interaction`, `InteractionMetadata`, and `MessageReference`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MessageLayout {
+    msg_author: usize,
+    msg_reference: usize,
+    /// `None`: direct `Option<Box<Message>>` pointer at `msg_referenced_msg`.
+    /// `Some(tag_off)`: tagged enum at `tag_off` where `tag == 1` stores `Box<Message>` at `msg_referenced_msg`.
+    msg_referenced_tag: Option<usize>,
+    msg_referenced_msg: usize,
+    msg_interaction: usize,
+    msg_interaction_meta: usize,
+    /// `Some(off)`: `u8` reference type directly on `Message` (`0` = Default/Reply).
+    /// `None`: `Option<MessageReferenceType>` inside `MessageReference` (`+0x60 == 1 && +0x61 != 0` = Forward).
+    msg_reference_type: Option<usize>,
+    msg_kind: usize,
+    msg_id: usize,
+    msg_channel: usize,
+    /// `Arc<Message>` inside the message row's `this` (see projection.rs).
+    row_message: usize,
+    arc_user_id: usize,
+    interaction_user_id: usize,
+}
 
-const OFF_ARC_USER_ID: usize = 0x50; // ArcInner<User> + 0x50 (User + 0x40)
-const OFF_INTERACTION_USER_ID: usize = 0x40;
+/// Layout in Phoenix 0.1.0.2498 (`sizeof(Message) == 0x2a0`).
+const LAYOUT_V1: MessageLayout = MessageLayout {
+    msg_author: 0x1c0,
+    msg_reference: 0x208,
+    msg_referenced_tag: None,
+    msg_referenced_msg: 0x210,
+    msg_interaction: 0x238,
+    msg_interaction_meta: 0x270,
+    msg_reference_type: Some(0x29b),
+    msg_kind: 0x29d,
+    msg_id: 0x1d8,
+    msg_channel: 0x1e0,
+    row_message: 0x7c0,
+    arc_user_id: 0x50,
+    interaction_user_id: 0x40,
+};
+
+/// Layout in Phoenix 2.0.100863 (`sizeof(Message) == 0x2b0`).
+const LAYOUT_V2: MessageLayout = MessageLayout {
+    msg_author: 0x1d0,
+    msg_reference: 0x218,
+    msg_referenced_tag: Some(0x60),
+    msg_referenced_msg: 0x68,
+    msg_interaction: 0x240,
+    msg_interaction_meta: 0x280,
+    msg_reference_type: None,
+    msg_kind: 0x2ab,
+    msg_id: 0x1e8,
+    msg_channel: 0x1f0,
+    row_message: 0x7d0,
+    arc_user_id: 0x38,
+    interaction_user_id: 0x28,
+};
+
+const KNOWN_LAYOUTS: [MessageLayout; 2] = [LAYOUT_V1, LAYOUT_V2];
+
+const OFF_REF_TYPE_OPT_TAG: usize = 0x60;
+const OFF_REF_TYPE_OPT_VAL: usize = 0x61;
 
 const OFF_META_USER1_FLAG: usize = 0x00;
 const OFF_META_USER1_ID: usize = 0x08;
@@ -136,6 +182,7 @@ struct Hooks {
     should_notify: ShouldNotifyFn,
     should_sound: ShouldSoundFn,
     arc_user_bot_offset: usize,
+    layout: MessageLayout,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -356,6 +403,10 @@ fn as_slices_in(image: &Image, build: usize, spam: usize) -> Option<usize> {
 
 /// Extracts `is_message_blocked` and `is_message_ignored` from `prepare_row`
 /// and cross-checks them against `collapsed_reason_with_spam`.
+///
+/// Newer builds wrap `is_message_blocked` / `is_message_ignored` in a small
+/// thread-starter helper for `prepare_row` and `collapsed_reason`, while
+/// notifications, sound, and reply quotes still call the inner helpers.
 fn find_msg_rel_helpers(
     image: &Image,
     prepare_row: usize,
@@ -381,7 +432,30 @@ fn find_msg_rel_helpers(
     if col_targets.len() < 2 || col_targets[0] != blocked || col_targets[1] != ignored {
         return Err("is_message_blocked / is_message_ignored cross-check failed".into());
     }
+    if fn_size(image, blocked).is_some_and(|sz| sz < 600)
+        && fn_size(image, ignored).is_some_and(|sz| sz < 600)
+        && let (Some(inner_b), Some(inner_i)) = (
+            code::call_targets(image, blocked).and_then(|ts| ts.first().copied()),
+            code::call_targets(image, ignored).and_then(|ts| ts.first().copied()),
+        )
+        && inner_b != inner_i
+        && fn_size(image, inner_b).is_some_and(|sz| sz >= 600)
+        && fn_size(image, inner_i).is_some_and(|sz| sz >= 600)
+    {
+        return Ok((inner_b, inner_i));
+    }
     Ok((blocked, ignored))
+}
+
+/// Detects the `Message` / `User` / `Interaction` layout from `is_message_blocked`.
+fn detect_message_layout(body: &[Instruction]) -> Option<MessageLayout> {
+    KNOWN_LAYOUTS.into_iter().find(|layout| {
+        uses_disp(body, layout.msg_author as u64)
+            && uses_disp(body, layout.msg_interaction as u64)
+            && uses_disp(body, layout.msg_interaction_meta as u64)
+            && uses_disp(body, layout.arc_user_id as u64)
+            && uses_disp(body, layout.interaction_user_id as u64)
+    })
 }
 
 /// Extracts the `store.relationships` length offset from `is_message_blocked`
@@ -442,9 +516,13 @@ fn user_bot_offset(image: &Image, user_serialize: usize) -> Result<usize, String
         .ok_or_else(|| format!("User.bot offset {offset:#x} is implausible"))
 }
 
-/// Extracts `get_message` (`0x7beb3f0`) and validates `Message` reference offsets
+/// Extracts `get_message` and validates `Message` reference offsets
 /// from `prepare_row` -> `resolve_thread_starter`.
-fn resolve_get_message(image: &Image, prepare_row: usize) -> Result<usize, String> {
+fn resolve_get_message(
+    image: &Image,
+    prepare_row: usize,
+    layout: MessageLayout,
+) -> Result<usize, String> {
     let targets = code::call_targets(image, prepare_row).ok_or("prepare_row is unmapped")?;
     let resolve_starter = targets
         .into_iter()
@@ -452,10 +530,13 @@ fn resolve_get_message(image: &Image, prepare_row: usize) -> Result<usize, Strin
         .find(|&t| {
             fn_size(image, t).is_some_and(|sz| (180..700).contains(&sz))
                 && code::function(image, t).is_some_and(|body| {
-                    checks_byte_imm(&body, OFF_MSG_KIND as i64, u64::from(MSG_TYPE_THREAD_STARTER))
-                        && checks_byte_imm(&body, OFF_MSG_REFERENCE_TYPE as i64, 0)
-                        && uses_disp(&body, OFF_MSG_REFERENCE as u64)
-                        && uses_disp(&body, OFF_MSG_REFERENCED_MSG as u64)
+                    checks_byte_imm(&body, layout.msg_kind as i64, u64::from(MSG_TYPE_THREAD_STARTER))
+                        && layout.msg_reference_type.is_none_or(|off| checks_byte_imm(&body, off as i64, 0))
+                        && uses_disp(&body, layout.msg_reference as u64)
+                        && uses_disp(
+                            &body,
+                            layout.msg_referenced_tag.unwrap_or(layout.msg_referenced_msg) as u64,
+                        )
                 })
         })
         .ok_or("resolve_thread_starter was not found in prepare_row")?;
@@ -737,83 +818,100 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         .functions_loading(RELATIONSHIP_ADD_ANCHOR)
         .into_iter()
         .collect();
-    let receive_msg = unique(
-        anchors
-            .functions_loading(RECEIVE_MESSAGE_ANCHOR)
-            .into_iter()
-            .filter(|&f| !rel_add.contains(&f) && fn_size(image, f).is_some_and(|sz| sz > 10_000)),
-        "receiveMessage handler",
-    );
 
     let (update_read_state, update_last_msg, update_dm_unread, should_notify) =
-        match (&receive_msg, &msg_rel) {
-            (Ok(rm_fn), Ok((is_msg_blocked, is_msg_ignored))) => {
-                let (rm_fn, is_msg_blocked, is_msg_ignored) =
-                    (*rm_fn, *is_msg_blocked, *is_msg_ignored);
-                let targets = code::call_targets(image, rm_fn).unwrap_or_default();
+        match &msg_rel {
+            Ok((is_msg_blocked, is_msg_ignored)) => {
+                let (is_msg_blocked, is_msg_ignored) = (*is_msg_blocked, *is_msg_ignored);
                 let calls_both = |f: usize| {
                     code::call_targets(image, f).is_some_and(|ts| {
                         ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored)
                     })
                 };
-                // Locate is_mention -> update_last_msg -> update_dm_unread
-                let mut last_cands = Vec::new();
-                let mut dm_cands = Vec::new();
-                let mut read_cands = Vec::new();
-                let mut mention_fns = HashSet::new();
-                for i in 0..targets.len() {
-                    let t = targets[i];
-                    if !calls_both(t) {
-                        continue;
-                    }
-                    // Does `t` call another `calls_both` helper? If so, `t` is `mention_kind`,
-                    // and the very next call is `update_read_state`.
-                    let t_callees = code::call_targets(image, t).unwrap_or_default();
-                    if t_callees.iter().any(|&sub| sub != t && calls_both(sub)) {
-                        if let Some(&next) = targets.get(i + 1) {
-                            read_cands.push(next);
+                // Push-replay / batch dispatch can also load `receiveMessage`
+                // without loading `RELATIONSHIP_ADD`, but only the real
+                // `receiveMessage` handler calls both `is_mention` and
+                // `mention_kind` (at least two distinct `calls_both` helpers).
+                let receive_msg = unique(
+                    anchors
+                        .functions_loading(RECEIVE_MESSAGE_ANCHOR)
+                        .into_iter()
+                        .filter(|&f| {
+                            !rel_add.contains(&f)
+                                && fn_size(image, f).is_some_and(|sz| sz > 10_000)
+                                && code::call_targets(image, f).is_some_and(|ts| {
+                                    let distinct: HashSet<usize> =
+                                        ts.into_iter().filter(|&t| calls_both(t)).collect();
+                                    distinct.len() >= 2
+                                })
+                        }),
+                    "receiveMessage handler",
+                );
+                match receive_msg {
+                    Ok(rm_fn) => {
+                        let targets = code::call_targets(image, rm_fn).unwrap_or_default();
+                        // Locate is_mention -> update_last_msg -> update_dm_unread
+                        let mut last_cands = Vec::new();
+                        let mut dm_cands = Vec::new();
+                        let mut read_cands = Vec::new();
+                        let mut mention_fns = HashSet::new();
+                        for i in 0..targets.len() {
+                            let t = targets[i];
+                            if !calls_both(t) {
+                                continue;
+                            }
+                            // Does `t` call another `calls_both` helper? If so, `t` is `mention_kind`,
+                            // and the very next call is `update_read_state`.
+                            let t_callees = code::call_targets(image, t).unwrap_or_default();
+                            if t_callees.iter().any(|&sub| sub != t && calls_both(sub)) {
+                                if let Some(&next) = targets.get(i + 1) {
+                                    read_cands.push(next);
+                                }
+                                mention_fns.insert(t);
+                            } else if let (Some(&n1), Some(&n2)) =
+                                (targets.get(i + 1), targets.get(i + 2))
+                                && targets.iter().filter(|&&x| x == n2).count() == 2
+                                && fn_size(image, n1).is_some_and(|sz| (400..1200).contains(&sz))
+                                && fn_size(image, n2).is_some_and(|sz| (400..1200).contains(&sz))
+                            {
+                                last_cands.push(n1);
+                                dm_cands.push(n2);
+                                mention_fns.insert(t);
+                            }
                         }
-                        mention_fns.insert(t);
-                    } else if let (Some(&n1), Some(&n2)) = (targets.get(i + 1), targets.get(i + 2))
-                        && targets.iter().filter(|&&x| x == n2).count() == 2
-                        && fn_size(image, n1).is_some_and(|sz| (400..1200).contains(&sz))
-                        && fn_size(image, n2).is_some_and(|sz| (400..1200).contains(&sz))
-                    {
-                        last_cands.push(n1);
-                        dm_cands.push(n2);
-                        mention_fns.insert(t);
+                        // 2208 and 2.0 call `should_desktop_notify` directly; 2498 calls
+                        // it from a helper that passes the message on.
+                        let is_notify = |t: usize| {
+                            calls_both(t)
+                                && !mention_fns.contains(&t)
+                                && !code::call_targets(image, t)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|&sub| sub != t && calls_both(sub))
+                        };
+                        let mut notify_cands: Vec<usize> =
+                            targets.iter().copied().filter(|&t| is_notify(t)).collect();
+                        if notify_cands.is_empty() {
+                            notify_cands = targets
+                                .iter()
+                                .copied()
+                                .filter(|&t| !calls_both(t))
+                                .filter_map(|t| code::call_targets(image, t))
+                                .flatten()
+                                .filter(|&t| is_notify(t))
+                                .collect();
+                        }
+                        (
+                            unique(read_cands, "update_read_state"),
+                            unique(last_cands, "update_last_msg"),
+                            unique(dm_cands, "update_dm_unread"),
+                            unique(notify_cands, "should_desktop_notify"),
+                        )
                     }
+                    Err(e) => (Err(e.clone()), Err(e.clone()), Err(e.clone()), Err(e)),
                 }
-                // 2208 calls `should_desktop_notify` itself; 2498 calls it
-                // from a helper that takes the message on.
-                let is_notify = |t: usize| {
-                    calls_both(t)
-                        && !mention_fns.contains(&t)
-                        && !code::call_targets(image, t)
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|&sub| sub != t && calls_both(sub))
-                };
-                let mut notify_cands: Vec<usize> =
-                    targets.iter().copied().filter(|&t| is_notify(t)).collect();
-                if notify_cands.is_empty() {
-                    notify_cands = targets
-                        .iter()
-                        .copied()
-                        .filter(|&t| !calls_both(t))
-                        .filter_map(|t| code::call_targets(image, t))
-                        .flatten()
-                        .filter(|&t| is_notify(t))
-                        .collect();
-                }
-                (
-                    unique(read_cands, "update_read_state"),
-                    unique(last_cands, "update_last_msg"),
-                    unique(dm_cands, "update_dm_unread"),
-                    unique(notify_cands, "should_desktop_notify"),
-                )
             }
-            (Err(e), _) | (_, Err(e)) => (
+            Err(e) => (
                 Err(e.clone()),
                 Err(e.clone()),
                 Err(e.clone()),
@@ -824,6 +922,9 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
     let should_sound = match &msg_rel {
         Ok((is_msg_blocked, is_msg_ignored)) => {
             let (is_msg_blocked, is_msg_ignored) = (*is_msg_blocked, *is_msg_ignored);
+            let msg_kind = code::function(image, is_msg_blocked)
+                .and_then(|body| detect_message_layout(&body))
+                .map(|layout| layout.msg_kind);
             // The sound settings page loads the name too, but calls no
             // message check.
             unique(
@@ -837,12 +938,19 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                             && code::call_targets(image, t).is_some_and(|ts| {
                                 ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored)
                             })
-                            && code::function(image, t).is_some_and(|body| {
-                                checks_byte_imm(
+                            && code::function(image, t).is_some_and(|body| match msg_kind {
+                                Some(off) => checks_byte_imm(
                                     &body,
-                                    OFF_MSG_KIND as i64,
+                                    off as i64,
                                     u64::from(MSG_TYPE_THREAD_STARTER),
-                                )
+                                ),
+                                None => KNOWN_LAYOUTS.iter().any(|l| {
+                                    checks_byte_imm(
+                                        &body,
+                                        l.msg_kind as i64,
+                                        u64::from(MSG_TYPE_THREAD_STARTER),
+                                    )
+                                }),
                             })
                     }),
                 "should_play_sound",
@@ -926,6 +1034,7 @@ pub(crate) struct Plan {
     should_notify: usize,
     should_sound: usize,
     arc_user_bot_offset: usize,
+    layout: MessageLayout,
     /// The reply header builder and the return address of the one call that
     /// draws a chat message's header, or why they cannot be hooked. Message
     /// filtering works without them.
@@ -1011,17 +1120,35 @@ pub(crate) fn plan(
         return Err("VecDeque::as_slices changed".into());
     }
 
-    // 2. Validate timeline_tick tests `force` in r8b.
+    // 2. Validate timeline_tick tests `force` passed in r8b (either directly
+    // or after copying `r8d`/`r8b` into a callee-saved register like `ebx`).
     let tick_body = code::function(image, timeline_tick).ok_or("TimelineSelector::tick missing")?;
-    let tests_r8b = tick_body.iter().take(24).any(|ins| {
-        ins.mnemonic() == Mnemonic::Test
+    let mut force_regs = vec![Register::R8];
+    let mut tests_force = false;
+    for ins in tick_body.iter().take(24) {
+        if ins.mnemonic() == Mnemonic::Mov
             && ins.op_count() == 2
             && ins.op0_kind() == OpKind::Register
             && ins.op1_kind() == OpKind::Register
-            && ins.op0_register() == Register::R8L
-            && ins.op1_register() == Register::R8L
-    });
-    if !tests_r8b {
+            && matches!(ins.op1_register(), Register::R8L | Register::R8D | Register::R8)
+        {
+            let dst = ins.op0_register().full_register();
+            if !force_regs.contains(&dst) {
+                force_regs.push(dst);
+            }
+        } else if ins.mnemonic() == Mnemonic::Test
+            && ins.op_count() == 2
+            && ins.op0_kind() == OpKind::Register
+            && ins.op1_kind() == OpKind::Register
+            && ins.op0_register() == ins.op1_register()
+            && ins.op0_register().size() == 1
+            && force_regs.contains(&ins.op0_register().full_register())
+        {
+            tests_force = true;
+            break;
+        }
+    }
+    if !tests_force {
         return Err("TimelineSelector::tick ABI changed".into());
     }
 
@@ -1033,16 +1160,10 @@ pub(crate) fn plan(
         find_msg_rel_helpers(image, prepare_row, spam_redaction)?;
     let blocked_body =
         code::function(image, is_msg_blocked).ok_or("is_message_blocked is unmapped")?;
-    if !uses_disp(&blocked_body, OFF_MSG_AUTHOR as u64)
-        || !uses_disp(&blocked_body, OFF_MSG_INTERACTION as u64)
-        || !uses_disp(&blocked_body, OFF_MSG_INTERACTION_META as u64)
-        || !uses_disp(&blocked_body, OFF_ARC_USER_ID as u64)
-        || !uses_disp(&blocked_body, OFF_INTERACTION_USER_ID as u64)
-    {
-        return Err("Message author/interaction offsets changed".into());
-    }
+    let layout = detect_message_layout(&blocked_body)
+        .ok_or("Message author/interaction offsets changed")?;
     let rel_len_off = relationships_len_offset(image, is_msg_blocked)?;
-    let get_message = resolve_get_message(image, prepare_row)?;
+    let get_message = resolve_get_message(image, prepare_row, layout)?;
 
     // 4. Validate relationship_type and is_user_ignored.
     let rt_body = code::function(image, relationship_type).ok_or("relationship_type missing")?;
@@ -1065,6 +1186,11 @@ pub(crate) fn plan(
         if fn_size(image, addr).is_none() {
             return Err(format!("{name} is missing"));
         }
+    }
+    if !code::function(image, update_last_msg).is_some_and(|body| {
+        uses_disp(&body, layout.msg_id as u64) && uses_disp(&body, layout.msg_channel as u64)
+    }) {
+        return Err("Message id/channel offsets changed".into());
     }
     if !code::call_targets(image, should_notify)
         .is_some_and(|ts| ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored))
@@ -1095,6 +1221,7 @@ pub(crate) fn plan(
         should_notify,
         should_sound,
         arc_user_bot_offset,
+        layout,
         reply: plan_reply(image, reply_quote, reply_call, is_msg_blocked, is_msg_ignored),
     })
 }
@@ -1167,11 +1294,13 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             should_notify: std::mem::transmute::<usize, ShouldNotifyFn>(should_notify),
             should_sound: std::mem::transmute::<usize, ShouldSoundFn>(should_sound),
             arc_user_bot_offset: plan.arc_user_bot_offset,
+            layout: plan.layout,
         }
     };
     HOOKS
         .set(hooks)
         .map_err(|_| "blocked messages hooks installed twice".to_owned())?;
+    crate::projection::set_message_layout(plan.layout.msg_author == crate::projection::LAYOUT_V2.author);
     let reply = plan.reply.and_then(|(quote, call_return)| {
         // SAFETY: as above; `plan_reply` checked the builder's entry and the
         // one call whose return address routes to the detour.
@@ -1348,16 +1477,16 @@ fn should_suppress_notification(cfg: &Config, keep: bool, suppressed: bool) -> b
     !keep || (suppressed && cfg.disable_notifications)
 }
 
-unsafe fn read_author_id(msg: *const u8) -> u64 {
-    let arc_user = unsafe { msg.add(OFF_MSG_AUTHOR).cast::<*const u8>().read() };
+unsafe fn read_author_id(layout: MessageLayout, msg: *const u8) -> u64 {
+    let arc_user = unsafe { msg.add(layout.msg_author).cast::<*const u8>().read() };
     if arc_user.is_null() {
         return 0;
     }
-    unsafe { arc_user.add(OFF_ARC_USER_ID).cast::<u64>().read() }
+    unsafe { arc_user.add(layout.arc_user_id).cast::<u64>().read() }
 }
 
 unsafe fn read_author_is_bot(hooks: &Hooks, msg: *const u8) -> bool {
-    let arc_user = unsafe { msg.add(OFF_MSG_AUTHOR).cast::<*const u8>().read() };
+    let arc_user = unsafe { msg.add(hooks.layout.msg_author).cast::<*const u8>().read() };
     if arc_user.is_null() {
         return false;
     }
@@ -1372,16 +1501,34 @@ unsafe fn resolve_referenced_message(
     store: *const c_void,
     msg: *const u8,
 ) -> Option<*const u8> {
-    let embedded = unsafe { msg.add(OFF_MSG_REFERENCED_MSG).cast::<*const u8>().read() };
+    let layout = hooks.layout;
+    let embedded = match layout.msg_referenced_tag {
+        Some(tag_off) => {
+            let tag = unsafe { msg.add(tag_off).cast::<u32>().read() };
+            if tag == 1 {
+                unsafe { msg.add(layout.msg_referenced_msg).cast::<*const u8>().read() }
+            } else {
+                std::ptr::null()
+            }
+        }
+        None => unsafe { msg.add(layout.msg_referenced_msg).cast::<*const u8>().read() },
+    };
     if !embedded.is_null() {
         return Some(embedded);
     }
-    let ref_type = unsafe { msg.add(OFF_MSG_REFERENCE_TYPE).read() };
-    if ref_type != 0 {
+    if let Some(ref_type_off) = layout.msg_reference_type
+        && unsafe { msg.add(ref_type_off).read() } != 0
+    {
         return None;
     }
-    let msg_ref = unsafe { msg.add(OFF_MSG_REFERENCE).cast::<*const u8>().read() };
+    let msg_ref = unsafe { msg.add(layout.msg_reference).cast::<*const u8>().read() };
     if msg_ref.is_null() {
+        return None;
+    }
+    if layout.msg_reference_type.is_none()
+        && unsafe { msg_ref.add(OFF_REF_TYPE_OPT_TAG).read() } == 1
+        && unsafe { msg_ref.add(OFF_REF_TYPE_OPT_VAL).read() } != 0
+    {
         return None;
     }
     let msg_tag = unsafe { msg_ref.add(OFF_REF_MSG_TAG).cast::<u32>().read() };
@@ -1401,25 +1548,26 @@ unsafe fn message_suppression(
     cfg: &Config,
     msg: *const u8,
 ) -> Suppression {
+    let layout = hooks.layout;
     let mut users = [0u64; 5];
     let mut count = 0usize;
 
-    let author_id = unsafe { read_author_id(msg) };
+    let author_id = unsafe { read_author_id(layout, msg) };
     if author_id != 0 {
         users[count] = author_id;
         count += 1;
     }
 
-    let interaction = unsafe { msg.add(OFF_MSG_INTERACTION).cast::<*const u8>().read() };
+    let interaction = unsafe { msg.add(layout.msg_interaction).cast::<*const u8>().read() };
     if !interaction.is_null() {
-        let uid = unsafe { interaction.add(OFF_INTERACTION_USER_ID).cast::<u64>().read() };
+        let uid = unsafe { interaction.add(layout.interaction_user_id).cast::<u64>().read() };
         if uid != 0 {
             users[count] = uid;
             count += 1;
         }
     }
 
-    let meta = unsafe { msg.add(OFF_MSG_INTERACTION_META).cast::<*const u8>().read() };
+    let meta = unsafe { msg.add(layout.msg_interaction_meta).cast::<*const u8>().read() };
     if !meta.is_null() && unsafe { meta.cast::<u32>().read() } != 2 {
         if unsafe { meta.add(OFF_META_USER1_FLAG).read() } != 0 {
             let uid = unsafe { meta.add(OFF_META_USER1_ID).cast::<u64>().read() };
@@ -1442,7 +1590,7 @@ unsafe fn message_suppression(
     if unsafe { read_author_is_bot(hooks, msg) }
         && let Some(ref_msg) = unsafe { resolve_referenced_message(hooks, store, msg) }
     {
-        let uid = unsafe { read_author_id(ref_msg) };
+        let uid = unsafe { read_author_id(layout, ref_msg) };
         if uid != 0 {
             users[count] = uid;
             count += 1;
@@ -1464,13 +1612,14 @@ unsafe fn evaluate_message(
     cfg: &Config,
     msg: *const u8,
 ) -> (bool, bool) {
-    let raw_kind = unsafe { msg.add(OFF_MSG_KIND).read() };
+    let layout = hooks.layout;
+    let raw_kind = unsafe { msg.add(layout.msg_kind).read() };
     let effective = if raw_kind == MSG_TYPE_THREAD_STARTER {
         unsafe { resolve_referenced_message(hooks, store, msg) }.unwrap_or(msg)
     } else {
         msg
     };
-    let kind = unsafe { effective.add(OFF_MSG_KIND).read() };
+    let kind = unsafe { effective.add(layout.msg_kind).read() };
     let direct = unsafe { message_suppression(hooks, store, cfg, effective) };
     let reply = if cfg.hide_blocked_replies && raw_kind != MSG_TYPE_THREAD_STARTER {
         unsafe { resolve_referenced_message(hooks, store, effective) }
@@ -1504,10 +1653,18 @@ unsafe fn plugins_mute(path: crate::notifications::Path, msg: *const u8) -> bool
     if msg.is_null() || !crate::notifications::active() {
         return false;
     }
+    let Some(hooks) = HOOKS.get() else {
+        return false;
+    };
+    let layout = hooks.layout;
     std::panic::catch_unwind(|| {
         // SAFETY: `msg` is the message Phoenix is deciding about.
         let (author, message, channel) = unsafe {
-            (read_author_id(msg), msg.add(OFF_MSG_ID).cast::<u64>().read(), msg.add(OFF_MSG_CHANNEL).cast::<u64>().read())
+            (
+                read_author_id(layout, msg),
+                msg.add(layout.msg_id).cast::<u64>().read(),
+                msg.add(layout.msg_channel).cast::<u64>().read(),
+            )
         };
         crate::notifications::mutes(path, author, channel, message, crate::events::channel_kind(channel))
     })
@@ -1827,17 +1984,21 @@ pub(crate) fn should_force_row(this: *const c_void) -> bool {
     if epoch == 0 || this.is_null() || REPLY_STATUS.get().is_none_or(Result::is_err) {
         return false;
     }
+    let Some(hooks) = HOOKS.get() else {
+        return false;
+    };
+    let layout = hooks.layout;
     std::panic::catch_unwind(|| {
         // SAFETY: the checked row builder reads this Arc<Message> from `this`.
-        let arc = unsafe { this.cast::<u8>().add(OFF_ROW_MESSAGE).cast::<*const u8>().read() };
+        let arc = unsafe { this.cast::<u8>().add(layout.row_message).cast::<*const u8>().read() };
         if arc.is_null() {
             return false;
         }
         let msg = unsafe { arc.add(ARC_INNER_HEADER) };
-        if unsafe { msg.add(OFF_MSG_KIND).read() } != MSG_TYPE_REPLY {
+        if unsafe { msg.add(layout.msg_kind).read() } != MSG_TYPE_REPLY {
             return false;
         }
-        let id = unsafe { msg.add(OFF_MSG_ID).cast::<u64>().read() };
+        let id = unsafe { msg.add(layout.msg_id).cast::<u64>().read() };
         let mut rows = REPLY_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
         if rows.len() > 4096 {
             rows.clear();

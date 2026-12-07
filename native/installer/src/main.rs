@@ -11,6 +11,7 @@
 
 use protoncord_installer::{
     install::{self, Options, Places, Route, SETUP},
+    latest,
     payload::Payload,
     registered,
 };
@@ -69,10 +70,57 @@ fn tell(error: bool, heading: &str, text: &str) {
     ask(error, heading, text, &["Close"], None);
 }
 
-/// What this program carries to install.
+/// What this program carries to install, or `None` if built as a thin bootstrapper.
+fn embedded_payload() -> Result<Option<Payload>, String> {
+    let own = env::current_exe()
+        .and_then(fs::read)
+        .map_err(|error| format!("cannot read the setup program: {error}"))?;
+    Payload::unpack(&own)
+}
+
 fn payload() -> Result<Payload, String> {
-    let own = env::current_exe().and_then(fs::read).map_err(|error| format!("cannot read the setup program: {error}"))?;
-    Payload::unpack(&own)?.ok_or_else(|| "This setup program carries nothing to install. Build one with cargo xtask package.".into())
+    embedded_payload()?.ok_or_else(|| {
+        "This setup program carries nothing to install and could not fetch the latest release."
+            .into()
+    })
+}
+
+/// Checks GitHub Releases for a newer signed setup program and, if found,
+/// runs it with `--no-self-update` so the user always installs the latest version.
+fn handoff_to_latest(arguments: &[String]) -> Option<Result<ExitCode, String>> {
+    let embedded = embedded_payload().ok().flatten();
+    let embedded_version = embedded.as_ref().map(|p| p.version.as_str());
+    let downloaded = match latest::fetch(embedded_version) {
+        Ok(Some(downloaded)) => downloaded,
+        Ok(None) => return None,
+        // Offline or unreachable: fall back to the embedded payload when we have one.
+        Err(error) => {
+            return if embedded.is_some() {
+                None
+            } else {
+                Some(Err(format!(
+                    "Could not download the latest ProtonnCord release: {error}"
+                )))
+            };
+        }
+    };
+    let copy = env::temp_dir().join(format!(
+        "ProtonnCord-Setup-{}-{}.exe",
+        downloaded.version,
+        std::process::id()
+    ));
+    Some((|| {
+        fs::write(&copy, &downloaded.bytes)
+            .map_err(|error| format!("cannot stage ProtonnCord {}: {error}", downloaded.version))?;
+        let status = Command::new(&copy)
+            .arg("--no-self-update")
+            .args(arguments)
+            .status()
+            .map_err(|error| format!("cannot start ProtonnCord {}: {error}", downloaded.version));
+        let _ = fs::remove_file(&copy);
+        let code = status?.code().unwrap_or(1);
+        Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+    })())
 }
 
 fn list(places: &Places, version: &str) -> Result<(), String> {
@@ -173,39 +221,47 @@ fn from_a_copy(arguments: &[String]) -> Option<Result<(), String>> {
     )
 }
 
-fn run(arguments: &[String]) -> Result<(), String> {
+fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
-    if let Some(unknown) =
-        arguments.iter().find(|argument| !["--quiet", "--update", "--uninstall"].contains(&argument.as_str()))
-    {
+    if let Some(unknown) = arguments.iter().find(|argument| {
+        !["--quiet", "--update", "--uninstall", "--no-self-update"].contains(&argument.as_str())
+    }) {
         return Err(format!("{unknown} is not something this setup program understands."));
     }
     if has("--uninstall") {
         if let Some(started) = from_a_copy(arguments) {
-            return started;
+            return started.map(|()| ExitCode::SUCCESS);
         }
         let places = Places::standard()?;
-        return if has("--quiet") {
+        let res = if has("--quiet") {
             let close = install::running(&places);
             uninstall(&places, Route::Ask, false, close)
         } else {
             uninstall_asking(&places)
         };
+        return res.map(|()| ExitCode::SUCCESS);
     }
-    if has("--update") {
+    if !has("--update")
+        && !has("--no-self-update")
+        && let Some(handed) = handoff_to_latest(arguments)
+    {
+        return handed;
+    }
+    let res = if has("--update") {
         install_quietly(Route::Quiet)
     } else if has("--quiet") {
         install_quietly(Route::Ask)
     } else {
         install_asking()
-    }
+    };
+    res.map(|()| ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
     let silent = arguments.iter().any(|argument| argument == "--quiet" || argument == "--update");
     match run(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             if !silent {
                 let heading = if arguments.iter().any(|argument| argument == "--uninstall") {

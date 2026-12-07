@@ -17,10 +17,9 @@ use zeroize::Zeroizing;
 
 /// The function's choice between a message of components and one of text:
 /// nothing else in Phoenix tests that flag of a message in `rdx`.
-// test byte ptr [rdx+0x201], 0x80
+// test byte ptr [rdx+0x201], 0x80 (V1) or [rdx+0x211], 0x80 (V2)
 pub(crate) const COMPONENTS_TEST: Pattern = Pattern::new("F6 82 01 02 00 00 80");
-/// `Message.flags`' second byte, and its bit of `IS_COMPONENTS_V2`.
-const FLAGS_BYTE: usize = projection::OFF_FLAGS + 1;
+pub(crate) const COMPONENTS_TEST_V2: Pattern = Pattern::new("F6 82 11 02 00 00 80");
 const COMPONENTS: u64 = 0x80;
 /// Where a `String` keeps its length.
 const LENGTH: usize = 0x10;
@@ -47,22 +46,27 @@ fn editable_at(image: &Image, function: usize) -> bool {
             && instruction.op0_register() == Register::RSI
             && instruction.op1_register() == Register::RCX
     });
-    let tests_flag = head().any(|instruction| {
-        instruction.mnemonic() == Mnemonic::Test
-            && code::displacement(instruction, Register::RDX) == Some(FLAGS_BYTE)
-            && immediate(instruction) == Some(COMPONENTS)
-    });
-    let formats_content = body.iter().any(|instruction| {
-        instruction.mnemonic() == Mnemonic::Add
-            && instruction.op0_register() == Register::RDX
-            && immediate(instruction) == Some(projection::OFF_CONTENT as u64)
-    });
+    let matches_layout = |layout: &projection::MessageLayout| {
+        let tests_flag = head().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Test
+                && code::displacement(instruction, Register::RDX) == Some(layout.flags + 1)
+                && immediate(instruction) == Some(COMPONENTS)
+        });
+        let formats_content = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Add
+                && instruction.op0_register() == Register::RDX
+                && immediate(instruction) == Some(layout.content as u64)
+        });
+        tests_flag && formats_content
+    };
     let writes_out = body.iter().any(|instruction| {
         instruction.mnemonic() == Mnemonic::Mov
             && instruction.op0_kind() == OpKind::Memory
             && code::displacement(instruction, Register::RSI) == Some(LENGTH)
     });
-    keeps_out && tests_flag && formats_content && writes_out
+    keeps_out
+        && (matches_layout(&projection::LAYOUT_V1) || matches_layout(&projection::LAYOUT_V2))
+        && writes_out
 }
 
 /// The function that gives a message's editor its text.
@@ -70,6 +74,7 @@ pub(crate) fn find(image: &Image) -> Site {
     let mut found: Vec<usize> = image
         .scan(COMPONENTS_TEST)
         .into_iter()
+        .chain(image.scan(COMPONENTS_TEST_V2))
         .filter_map(|site| image.function(site).map(|(start, _)| start))
         .filter(|&function| editable_at(image, function))
         .collect();
@@ -164,12 +169,19 @@ mod tests {
 
     #[test]
     fn pattern_is_the_components_flag_test() {
-        // test byte ptr [rdx+0x201], 0x80
-        let code = [0xF6, 0x82, 0x01, 0x02, 0x00, 0x00, 0x80];
-        assert!(COMPONENTS_TEST.matches(&code));
-        let instruction = code::instructions(&code, 0x1000).next().unwrap();
-        assert_eq!(instruction.mnemonic(), Mnemonic::Test);
-        assert_eq!(code::displacement(&instruction, Register::RDX), Some(FLAGS_BYTE));
-        assert_eq!(instruction.try_immediate(1).ok(), Some(COMPONENTS));
+        // test byte ptr [rdx+0x201], 0x80 (V1) and [rdx+0x211], 0x80 (V2)
+        let code_v1 = [0xF6, 0x82, 0x01, 0x02, 0x00, 0x00, 0x80];
+        assert!(COMPONENTS_TEST.matches(&code_v1));
+        let ins_v1 = code::instructions(&code_v1, 0x1000).next().unwrap();
+        assert_eq!(ins_v1.mnemonic(), Mnemonic::Test);
+        assert_eq!(code::displacement(&ins_v1, Register::RDX), Some(projection::LAYOUT_V1.flags + 1));
+        assert_eq!(ins_v1.try_immediate(1).ok(), Some(COMPONENTS));
+
+        let code_v2 = [0xF6, 0x82, 0x11, 0x02, 0x00, 0x00, 0x80];
+        assert!(COMPONENTS_TEST_V2.matches(&code_v2));
+        let ins_v2 = code::instructions(&code_v2, 0x1000).next().unwrap();
+        assert_eq!(ins_v2.mnemonic(), Mnemonic::Test);
+        assert_eq!(code::displacement(&ins_v2, Register::RDX), Some(projection::LAYOUT_V2.flags + 1));
+        assert_eq!(ins_v2.try_immediate(1).ok(), Some(COMPONENTS));
     }
 }

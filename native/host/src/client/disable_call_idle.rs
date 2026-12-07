@@ -26,12 +26,22 @@ use std::sync::{Mutex, PoisonError};
 /// The idle disconnect's analytics event, loaded only by the function that
 /// ends an idle call.
 const EVENT: &[u8] = b"call_idle_disconnect";
-/// `test al, 1; je rel32; cmp rdx, 1; mov rax, [rbp + disp32]; je rel8`.
+/// `test al, 1; je rel32; cmp rdx, 1; mov rax, [rbp + disp32]; je rel8`
+/// (older builds where `STAY` is reached through a short jump after a shared load).
 const BUCKET_TEST: Pattern = Pattern::new("A8 01 0F 84 ?? ?? ?? ?? 48 83 FA 01 48 8B 85 ?? ?? ?? ?? 74 ??");
 const MISSING_REL: usize = 4;
 const LOAD: usize = 12;
 const LOAD_LEN: usize = 7;
 const STAY_JUMP: usize = 19;
+/// `test al, 1; je +0x0a; cmp rdx, 1; je rel32` (newer builds where missing
+/// falls through to end the call and bucket 1 jumps straight to `STAY`).
+const BUCKET_TEST_DIRECT: Pattern = Pattern::new("A8 01 74 0A 48 83 FA 01 0F 84 ?? ?? ?? ??");
+const DIRECT_MISSING_JE: usize = 2;
+const DIRECT_STAY_JE: usize = 8;
+const DIRECT_STAY_REL: usize = 10;
+const DIRECT_END: usize = 14;
+/// `lock dec qword ptr [rax]`: the `Arc` drop right after loading the handle at `STAY`.
+const LOCK_DEC_RAX: [u8; 4] = [0xF0, 0x48, 0xFF, 0x08];
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "No idle call end",
@@ -54,13 +64,19 @@ pub(super) const CLIENT: ClientTweak = ClientTweak {
 static SITE: Mutex<Option<Patch>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
-struct Patch {
-    test: usize,
-    missing_rel: [u8; 4],
-    stay_jump: u8,
-    /// `je MISSING`'s displacement that lands on a copy of the load before
-    /// `STAY`.
-    stay_rel: [u8; 4],
+enum Patch {
+    /// Older layout: `test al, 1; je rel32 (MISSING); cmp rdx, 1; mov rax, [rbp+x]; je rel8 (STAY)`.
+    Split {
+        test: usize,
+        missing_rel: [u8; 4],
+        stay_jump: u8,
+        /// `je MISSING`'s displacement that lands on a copy of the load before `STAY`.
+        stay_rel: [u8; 4],
+    },
+    /// Newer layout: `test al, 1; je +0x0a (END); cmp rdx, 1; je rel32 (STAY)`.
+    Direct {
+        test: usize,
+    },
 }
 
 /// The functions that load the analytics event's name.
@@ -80,20 +96,34 @@ fn tests(image: &Image) -> Vec<usize> {
     let mut found = Vec::new();
     for (start, _) in idle_disconnects(image) {
         if let Some(code) = image.function_code(start) {
-            for offset in BUCKET_TEST.find_in(code) {
-                let test = start + offset;
-                if plan(image, test).is_some() {
-                    found.push(test);
+            for pattern in [BUCKET_TEST, BUCKET_TEST_DIRECT] {
+                for offset in pattern.find_in(code) {
+                    let test = start + offset;
+                    if plan(image, test).is_some() {
+                        found.push(test);
+                    }
                 }
             }
         }
     }
+    found.sort_unstable();
+    found.dedup();
     found
 }
 
-/// What to write at `test`: the stay jump goes to `STAY`, and `STAY` must
-/// be preceded by the same load as the one after the bucket compare.
+/// What to write at `test`: supports both the older split-jump layout and the
+/// newer direct-jump layout, validating `STAY`'s handle load in both cases.
 fn plan(image: &Image, test: usize) -> Option<Patch> {
+    if image.read(test, BUCKET_TEST.span()).is_some_and(|bytes| BUCKET_TEST.matches(bytes)) {
+        return plan_split(image, test);
+    }
+    if image.read(test, BUCKET_TEST_DIRECT.span()).is_some_and(|bytes| BUCKET_TEST_DIRECT.matches(bytes)) {
+        return plan_direct(image, test);
+    }
+    None
+}
+
+fn plan_split(image: &Image, test: usize) -> Option<Patch> {
     let load = image.read(test + LOAD, LOAD_LEN)?;
     let jump = test + STAY_JUMP;
     let stay = (jump + 2).checked_add_signed(i8::from_le_bytes([image.read(jump + 1, 1)?[0]]) as isize)?;
@@ -103,12 +133,29 @@ fn plan(image: &Image, test: usize) -> Option<Patch> {
     }
     let from = test + MISSING_REL + 4;
     let stay_rel = i32::try_from(landing as isize - from as isize).ok()?.to_le_bytes();
-    Some(Patch {
+    Some(Patch::Split {
         test,
         missing_rel: image.read(test + MISSING_REL, 4)?.try_into().ok()?,
         stay_jump: image.read(jump, 1)?[0],
         stay_rel,
     })
+}
+
+fn plan_direct(image: &Image, test: usize) -> Option<Patch> {
+    let stay = image.rel32(test + DIRECT_STAY_REL)?;
+    if image.function(stay) != image.function(test) {
+        return None;
+    }
+    // Both the fallthrough END path and `STAY` start by loading the same
+    // handle from `[rbp + disp32]`, and `STAY` immediately drops its `Arc`.
+    let end_load = image.read(test + DIRECT_END, LOAD_LEN)?;
+    if end_load[..3] != [0x48, 0x8B, 0x85]
+        || image.read(stay, LOAD_LEN)? != end_load
+        || image.read(stay + LOAD_LEN, LOCK_DEC_RAX.len())? != LOCK_DEC_RAX
+    {
+        return None;
+    }
+    Some(Patch::Direct { test })
 }
 
 fn find(image: &Image) -> Vec<Site> {
@@ -122,16 +169,10 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     let &[test] = sites else {
         return Err("the idle call end needs one site".into());
     };
-    let Some(bytes) = image.read(test, BUCKET_TEST.span()) else {
-        return Err("the idle call end's bucket test is unreadable".into());
-    };
     let Some((func_start, _)) = image.function(test) else {
         return Err("the idle call end's bucket test is outside a function".into());
     };
-    if !BUCKET_TEST.matches(bytes)
-        || plan(image, test).is_none()
-        || crate::code::loads_text(image, func_start, EVENT).is_none()
-    {
+    if plan(image, test).is_none() || crate::code::loads_text(image, func_start, EVENT).is_none() {
         return Err("the idle call end's bucket test changed".into());
     }
     Ok(())
@@ -147,14 +188,30 @@ fn apply(value: Option<&str>) {
     let Some(patch) = *SITE.lock().unwrap_or_else(PoisonError::into_inner) else {
         return;
     };
-    let (rel, jump) = if value.is_some() { (patch.stay_rel, 0xEB) } else { (patch.missing_rel, patch.stay_jump) };
     let result = protoncord_hook::Image::main_module().and_then(|image| {
-        // SAFETY: a jump's one-byte opcode and a displacement within one
-        // cache line, each written whole; both forms are valid code. The
-        // code runs only when an idle call's timer ends.
+        // SAFETY: each write is a 1-, 2-, or 4-byte instruction update at an
+        // instruction boundary; both forms are valid code, and the code runs
+        // only when an idle call's timer ends.
         unsafe {
-            image.patch(patch.test + STAY_JUMP, &[jump])?;
-            image.patch(patch.test + MISSING_REL, &rel)
+            match patch {
+                Patch::Split { test, missing_rel, stay_jump, stay_rel } => {
+                    let (rel, jump) = if value.is_some() { (stay_rel, 0xEB) } else { (missing_rel, stay_jump) };
+                    image.patch(test + STAY_JUMP, &[jump])?;
+                    image.patch(test + MISSING_REL, &rel)
+                }
+                Patch::Direct { test } => {
+                    // When on: NOP `je +0x0a` (`74 0A` -> `90 90`) and turn
+                    // `je rel32` (`0F 84`) into `nop; jmp rel32` (`90 E9`),
+                    // preserving the 4-byte `STAY` displacement untouched.
+                    let (missing, stay): (&[u8], &[u8]) = if value.is_some() {
+                        (&[0x90, 0x90], &[0x90, 0xE9])
+                    } else {
+                        (&[0x74, 0x0A], &[0x0F, 0x84])
+                    };
+                    image.patch(test + DIRECT_STAY_JE, stay)?;
+                    image.patch(test + DIRECT_MISSING_JE, missing)
+                }
+            }
         }
     });
     match result {

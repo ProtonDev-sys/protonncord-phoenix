@@ -27,11 +27,25 @@ use windows_sys::Win32::{
     },
 };
 
-const IFEO: &str =
-    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Discord.exe";
+const IFEO_BASE: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 const FILTER: &str = "ProtonnCordPhoenix";
 const OWNER: &str = "ProtonnCordOwnerPath";
 const OWNED_USE_FILTER: &str = "ProtonnCordOwnedUseFilter";
+
+fn ifeo_key_for(phoenix: &Path) -> io::Result<(String, String)> {
+    let exe = phoenix
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| crate::is_phoenix_executable(name))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "route target is not a known Discord Phoenix executable",
+            )
+        })?;
+    Ok((exe.to_owned(), format!(r"{IFEO_BASE}\{exe}")))
+}
 
 enum Action {
     Install {
@@ -100,20 +114,21 @@ fn dos_path(path: &Path) -> io::Result<PathBuf> {
 
 fn install(phoenix: &Path, launcher: &Path, host: &Path) -> io::Result<()> {
     let phoenix = dos_path(phoenix)?;
+    let (exe, ifeo) = ifeo_key_for(&phoenix)?;
     let launcher = dos_path(launcher)?;
     let host = dos_path(host)?;
     let debugger = format!("{} --ifeo {}", quote(&launcher), quote(&host));
-    if routed(&phoenix, &debugger)? {
+    if routed(&ifeo, &phoenix, &debugger)? {
         return Ok(());
     }
-    let root = Key::create(HKEY_LOCAL_MACHINE, IFEO)?;
+    let root = Key::create(HKEY_LOCAL_MACHINE, &ifeo)?;
     if root.dword("UseFilter")?.is_none() {
         root.set_dword(OWNED_USE_FILTER, 1)?;
         root.set_dword("UseFilter", 1)?;
     } else if root.dword("UseFilter")? != Some(1) {
-        return Err(io::Error::other(
-            "Discord.exe has an incompatible IFEO UseFilter",
-        ));
+        return Err(io::Error::other(format!(
+            "{exe} has an incompatible IFEO UseFilter"
+        )));
     }
     let filter = Key::create(root.0, FILTER)?;
     if let Some(owner) = filter.string(OWNER)?
@@ -129,13 +144,27 @@ fn install(phoenix: &Path, launcher: &Path, host: &Path) -> io::Result<()> {
     for name in ["GlobalFlag", "VerifierFlags", "VerifierDlls"] {
         delete_value(filter.0, name)?;
     }
+    // If Discord Phoenix changed executable names in the same `app` folder
+    // (e.g. `Discord.exe` -> `DiscordDevelopment.exe`), clean up any stale
+    // ProtonnCord route owned by that replaced path while we are elevated.
+    if let Some(folder) = phoenix.parent() {
+        for &candidate in crate::PHOENIX_EXECUTABLES {
+            if candidate.eq_ignore_ascii_case(&exe) {
+                continue;
+            }
+            let sibling = folder.join(candidate);
+            if !sibling.is_file() {
+                let _ = uninstall_one(&sibling);
+            }
+        }
+    }
     Ok(())
 }
 
 /// Whether the route is already exactly this one. Anyone may read it, so
 /// installing over an unchanged route needs no administrator.
-fn routed(phoenix: &Path, debugger: &str) -> io::Result<bool> {
-    let Some(root) = Key::open_optional(HKEY_LOCAL_MACHINE, IFEO, KEY_QUERY_VALUE)? else {
+fn routed(ifeo: &str, phoenix: &Path, debugger: &str) -> io::Result<bool> {
+    let Some(root) = Key::open_optional(HKEY_LOCAL_MACHINE, ifeo, KEY_QUERY_VALUE)? else {
         return Ok(false);
     };
     let Some(filter) = Key::open_optional(root.0, FILTER, KEY_QUERY_VALUE)? else {
@@ -154,9 +183,26 @@ fn routed(phoenix: &Path, debugger: &str) -> io::Result<bool> {
 
 fn uninstall(phoenix: &Path) -> io::Result<()> {
     let expected = dos_path(phoenix).unwrap_or_else(|_| phoenix.to_owned());
+    uninstall_one(&expected)?;
+    // Also clean up any stale sibling route in the same `app` folder if
+    // Discord renamed its executable between install and uninstall.
+    if let Some(folder) = expected.parent() {
+        let current = expected.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        for &candidate in crate::PHOENIX_EXECUTABLES {
+            if candidate.eq_ignore_ascii_case(current) {
+                continue;
+            }
+            let _ = uninstall_one(&folder.join(candidate));
+        }
+    }
+    Ok(())
+}
+
+fn uninstall_one(expected: &Path) -> io::Result<()> {
+    let (_, ifeo) = ifeo_key_for(expected)?;
     let Some(root) = Key::open_optional(
         HKEY_LOCAL_MACHINE,
-        IFEO,
+        &ifeo,
         DELETE | KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_ENUMERATE_SUB_KEYS,
     )?
     else {
@@ -166,7 +212,7 @@ fn uninstall(phoenix: &Path) -> io::Result<()> {
         let owner = filter.string(OWNER)?;
         if owner
             .as_deref()
-            .is_some_and(|owner| Path::new(owner).eq_ignore_ascii_case(&expected))
+            .is_some_and(|owner| Path::new(owner).eq_ignore_ascii_case(expected))
         {
             drop(filter);
             win32(unsafe { RegDeleteTreeW(root.0, wide(FILTER).as_ptr()) })?;

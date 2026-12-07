@@ -279,31 +279,51 @@ const NAV_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 81 EC B0 00 00 00 48 8D AC 24 80 00 00 00");
 const PUSH_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF");
-/// `lea rax, [icons]; movzx r9d, word [rax + rdi*2]`: a page's icon.
+/// `lea rax, [icons]; movzx r9d, word [rax + rdi*2]`: a page's icon (inlined).
 const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78");
+/// Helper function `fn(page: u8) -> u16` reading the page icon table (2.0.100863).
+const PAGE_ICON_FN: Pattern = Pattern::new("0F B6 C1 48 8D 0D ?? ?? ?? ?? 0F B7 04 41 C3");
 pub(crate) const GROUP_LOAD: Pattern =
     Pattern::new("48 8D 0D ?? ?? ?? ?? 48 8B 44 0E 30 48 8B 4C 0E 38 48 01 C1");
 const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D 18 E8 ?? ?? ?? ??");
+/// Inlined `BuildNav` indirect call site inside `render` (2.0.100863):
+/// `mov [rsp+0x20], rsi; lea rcx, [rbp+disp32]; call [__guard_dispatch_icall_fptr]`.
+const INLINED_NAV_CALL: Pattern =
+    Pattern::new("48 89 74 24 20 48 8D 8D ?? ?? 00 00 FF 15 ?? ?? ?? ??");
+/// Empty-branch `drop_list` call inside inlined `BuildNav`: `lea rcx, [rbp+disp32]; call rel32; nop`.
+const INLINED_DROP_CALL: Pattern = Pattern::new("48 8D 8D ?? ?? 00 00 E8 ?? ?? ?? ?? 90");
 /// A sidebar row's size, which the row list's push copies.
 const NAV_ROW_SIZE: u64 = 0xa8;
+
+enum NavHook {
+    /// Separate `BuildNav` function hooked at its entry (0.1.0.2498).
+    Function(usize),
+    /// Inlined `BuildNav` CFG call site inside `render` (2.0.100863).
+    Inlined {
+        site: usize,
+        original_prefix: [u8; 12],
+        cfg_fptr: usize,
+        return_to: usize,
+    },
+}
 
 /// The sidebar code [`install_hooks`] changes, found without changing it.
 pub(super) struct Located {
     render: usize,
-    nav: usize,
+    nav: NavHook,
     old_row_count: usize,
     backend: Backend,
 }
 
 /// The sidebar builder's call into the row list: in the one renderer that
-/// walks the page groups' table, the call that hands the built rows (in
-/// r9) to the builder.
+/// walks the page groups' table, either the direct call to `BuildNav` or its
+/// inlined indirect CFG dispatch site.
 pub(crate) fn find_call(image: &Image) -> Result<usize, String> {
     let mut found: Vec<usize> = image
         .scan(GROUP_LOAD)
         .into_iter()
         .filter_map(|site| image.function(site).map(|(start, _)| start))
-        .filter_map(|render| nav_call(image, render).ok())
+        .filter_map(|render| nav_call(image, render).or_else(|_| inlined_nav_call(image, render)).ok())
         .collect();
     found.sort_unstable();
     found.dedup();
@@ -337,6 +357,55 @@ fn nav_call(image: &Image, render: usize) -> Result<usize, String> {
     unique(calls, "settings sidebar list call")
 }
 
+/// In `render`, finds the inlined `BuildNav` CFG call site and its preceding
+/// pair of `drop_list` calls.
+fn inlined_nav_site(image: &Image, render: usize) -> Result<(usize, usize), String> {
+    if !image
+        .read(render, HOST_RENDER.span())
+        .is_some_and(|code| HOST_RENDER.matches(code))
+    {
+        return Err("settings sidebar renderer changed".into());
+    }
+    let code = function_code(image, render)?;
+    let mut matches = Vec::new();
+    for offset in INLINED_NAV_CALL.find_in(code) {
+        let window_start = offset.saturating_sub(0x140);
+        let drops: Vec<usize> = INLINED_DROP_CALL
+            .find_in(&code[window_start..offset])
+            .into_iter()
+            .filter_map(|at| direct_target(image, render + window_start + at + 7).ok())
+            .collect();
+        if let Some(pair) = drops.windows(2).rev().find(|pair| pair[0] == pair[1]) {
+            matches.push((render + offset, pair[0]));
+        }
+    }
+    unique(matches, "settings sidebar list call")
+}
+
+fn inlined_nav_call(image: &Image, render: usize) -> Result<usize, String> {
+    inlined_nav_site(image, render).map(|(site, _)| site)
+}
+
+fn find_icons_table(image: &Image, render: usize, code: &[u8], body: &[iced_x86::Instruction]) -> Result<usize, String> {
+    let direct = ICONS.find_in(code);
+    if direct.len() == 1 {
+        return relative(image, render + direct[0] + 3);
+    }
+    let mut helpers: Vec<usize> = crate::code::calls(body)
+        .into_iter()
+        .map(|call| call.target)
+        .filter(|&target| {
+            image
+                .read(target, PAGE_ICON_FN.span())
+                .is_some_and(|bytes| PAGE_ICON_FN.matches(bytes))
+        })
+        .collect();
+    helpers.sort_unstable();
+    helpers.dedup();
+    let helper = unique(helpers, "settings sidebar icon table")?;
+    relative(image, helper + 6)
+}
+
 /// Whether the function at `target` copies one sidebar row into a list.
 fn is_row_push(image: &Image, target: usize) -> bool {
     image
@@ -355,11 +424,41 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
     let (render, _) = image
         .function(nav_site)
         .ok_or("missing settings host function")?;
-    if nav_call(image, render) != Ok(nav_site) {
+    let (nav_hook, drop_list) = if nav_call(image, render) == Ok(nav_site) {
+        let nav = direct_target(image, nav_site)?;
+        let nav_drop = unique(
+            NAV_DROP.find_in(function_code(image, nav)?),
+            "native sidebar list drop",
+        )?;
+        let drop_list = direct_target(image, nav + nav_drop + 3)?;
+        if !image
+            .read(nav, NAV_PROLOGUE.span())
+            .is_some_and(|code| NAV_PROLOGUE.matches(code))
+        {
+            return Err("settings sidebar prologues changed".into());
+        }
+        (NavHook::Function(nav), drop_list)
+    } else if let Ok((site, drop_list)) = inlined_nav_site(image, render)
+        && site == nav_site
+    {
+        let bytes = image
+            .read(site, INLINED_NAV_CALL.span())
+            .ok_or("missing inlined sidebar call")?;
+        let original_prefix: [u8; 12] = bytes[..12].try_into().unwrap();
+        let cfg_fptr = relative(image, site + 14)?;
+        (
+            NavHook::Inlined {
+                site,
+                original_prefix,
+                cfg_fptr,
+                return_to: site + INLINED_NAV_CALL.span(),
+            },
+            drop_list,
+        )
+    } else {
         return Err("settings sidebar list call changed".into());
-    }
+    };
     let code = function_code(image, render)?;
-    let nav = direct_target(image, nav_site)?;
     let group_load = unique(GROUP_LOAD.find_in(code), "settings sidebar group table")?;
     let table = relative(image, render + group_load + 3)?;
     let count = old_phoenix_group_count(image, table)?;
@@ -372,8 +471,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
     pushes.sort_unstable();
     pushes.dedup();
     let push = unique(pushes, "settings sidebar list insertion")?;
-    let icons_load = unique(ICONS.find_in(code), "settings sidebar icon table")?;
-    let icons = relative(image, render + icons_load + 3)?;
+    let icons = find_icons_table(image, render, code, &body)?;
     let icon = |page: usize| {
         let bytes = image
             .read(icons + page * 2, 2)
@@ -381,20 +479,9 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
         Ok::<_, String>(u16::from_le_bytes(bytes.try_into().unwrap()))
     };
 
-    let nav_drop = unique(
-        NAV_DROP.find_in(function_code(image, nav)?),
-        "native sidebar list drop",
-    )?;
-    let drop_list = direct_target(image, nav + nav_drop + 3)?;
-
-    // The prologues are checked as well as decoded, since the detours assume
-    // these exact functions.
     if !image
         .read(render, HOST_RENDER.span())
         .is_some_and(|code| HOST_RENDER.matches(code))
-        || !image
-            .read(nav, NAV_PROLOGUE.span())
-            .is_some_and(|code| NAV_PROLOGUE.matches(code))
     {
         return Err("settings sidebar prologues changed".into());
     }
@@ -410,7 +497,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
     };
     Ok(Located {
         render,
-        nav,
+        nav: nav_hook,
         old_row_count: count,
         backend,
     })
@@ -443,14 +530,114 @@ pub(super) unsafe fn install_hooks(
         ORIGINAL_RENDER
             .set(std::mem::transmute::<usize, Render>(render))
             .map_err(|_| "settings renderer already installed")?;
-        let nav = patches.hook(located.nav, nav_detour as *const () as usize)?;
-        ORIGINAL_NAV
-            .set(std::mem::transmute::<usize, BuildNav>(nav))
-            .map_err(|_| "settings sidebar already installed")?;
+        match located.nav {
+            NavHook::Function(nav) => {
+                let nav = patches.hook(nav, nav_detour as *const () as usize)?;
+                ORIGINAL_NAV
+                    .set(std::mem::transmute::<usize, BuildNav>(nav))
+                    .map_err(|_| "settings sidebar already installed")?;
+            }
+            NavHook::Inlined {
+                site,
+                original_prefix,
+                cfg_fptr,
+                return_to,
+            } => {
+                let stub = place_inlined_nav_stub(
+                    original_prefix,
+                    inlined_nav_detour as *const () as usize,
+                    cfg_fptr,
+                    return_to,
+                )?;
+                let mut jump = [0x90u8; 18];
+                jump[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+                jump[6..14].copy_from_slice(&stub.to_le_bytes());
+                patches.apply(site, &jump)?;
+            }
+        }
     }
     BACKEND
         .set(located.backend)
         .map_err(|_| "settings sidebar backend already installed".to_owned())
+}
+
+/// Places a W^X (RW -> RX) stub for the inlined `BuildNav` CFG call site:
+/// runs the moved 12-byte prefix, saves Win64 argument registers + `rax`,
+/// invokes `inlined_nav_detour(rows)` with `[orig_rsp + 0x20]`, restores the
+/// registers, calls `[cfg_fptr]`, and jumps back to `return_to`.
+unsafe fn place_inlined_nav_stub(
+    original_prefix: [u8; 12],
+    detour: usize,
+    cfg_fptr: usize,
+    return_to: usize,
+) -> Result<usize, String> {
+    use windows_sys::Win32::System::{
+        Diagnostics::Debug::FlushInstructionCache,
+        Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+            VirtualAlloc, VirtualProtect,
+        },
+        Threading::GetCurrentProcess,
+    };
+    let mut code = Vec::with_capacity(128);
+    code.extend_from_slice(&original_prefix);
+    // sub rsp, 0x60 (keeps 16-byte stack alignment; [rsp+0x80] == [orig_rsp+0x20] == rows)
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x60]);
+    // save rax, rcx, rdx, r8, r9 above the 32-byte Win64 shadow space
+    code.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+    code.extend_from_slice(&[0x48, 0x89, 0x4c, 0x24, 0x28]);
+    code.extend_from_slice(&[0x48, 0x89, 0x54, 0x24, 0x30]);
+    code.extend_from_slice(&[0x4c, 0x89, 0x44, 0x24, 0x38]);
+    code.extend_from_slice(&[0x4c, 0x89, 0x4c, 0x24, 0x40]);
+    // mov rcx, [rsp + 0x80] (rows: *mut NavRows)
+    code.extend_from_slice(&[0x48, 0x8b, 0x8c, 0x24, 0x80, 0x00, 0x00, 0x00]);
+    // mov r10, detour; call r10
+    code.extend_from_slice(&[0x49, 0xba]);
+    code.extend_from_slice(&detour.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xff, 0xd2]);
+    // restore rax, rcx, rdx, r8, r9
+    code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
+    code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x28]);
+    code.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x30]);
+    code.extend_from_slice(&[0x4c, 0x8b, 0x44, 0x24, 0x38]);
+    code.extend_from_slice(&[0x4c, 0x8b, 0x4c, 0x24, 0x40]);
+    // add rsp, 0x60
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x60]);
+    // mov r10, cfg_fptr; call qword ptr [r10]
+    code.extend_from_slice(&[0x49, 0xba]);
+    code.extend_from_slice(&cfg_fptr.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xff, 0x12]);
+    // jmp qword ptr [rip + 0]; return_to
+    code.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    code.extend_from_slice(&return_to.to_le_bytes());
+
+    // SAFETY: page is allocated RW, populated once before anyone jumps to it,
+    // transitioned to RX (W^X), and instruction-cache flushed.
+    unsafe {
+        let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if page.is_null() {
+            return Err("cannot allocate sidebar trampoline page".into());
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
+        let mut previous: PAGE_PROTECTION_FLAGS = 0;
+        if VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &mut previous) == 0 {
+            return Err("cannot protect sidebar trampoline page".into());
+        }
+        FlushInstructionCache(GetCurrentProcess(), page, code.len());
+        Ok(page as usize)
+    }
+}
+
+unsafe extern "C" fn inlined_nav_detour(rows: *mut NavRows) {
+    if PAGE_READY.get().is_some() && !rows.is_null() {
+        let _ = std::panic::catch_unwind(|| {
+            if let Some(backend) = BACKEND.get() {
+                // SAFETY: Phoenix's inlined BuildNav owns and supplies a live
+                // NavRows Vec for the duration of this call.
+                unsafe { insert_group(rows, backend) };
+            }
+        });
+    }
 }
 
 fn old_phoenix_group_count(image: &Image, table: usize) -> Result<usize, String> {

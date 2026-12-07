@@ -82,8 +82,9 @@ pub(crate) struct Layout {
     properties: Properties,
     /// The global holding the address of the hash's multiplier.
     multiplier: usize,
-    /// The client state's map of channel to server.
+    /// The client state's map of channel to server, and its bucket size.
     channels: usize,
+    channels_bucket: usize,
 }
 
 /// Where a server's properties are, in its `Guild`, from the serializer of
@@ -156,8 +157,8 @@ fn layout(image: &Image, sites: &[usize]) -> Result<Layout, String> {
         guild.get("id").zip(guild.get("owner_id")).ok_or("the server's properties have no ID or owner")?;
     let properties = Properties::read(&guild)?;
     let multiplier = hash_multiplier(image, sites[3]).ok_or("the ID hash changed")?;
-    let channels = channel_servers(image, sites[4], sites[3]).ok_or("the channel server map changed")?;
-    Ok(Layout { role, guild_id, owner, properties, multiplier, channels, ..member })
+    let (channels, channels_bucket) = channel_servers(image, sites[4], sites[3]).ok_or("the channel server map changed")?;
+    Ok(Layout { role, guild_id, owner, properties, multiplier, channels, channels_bucket, ..member })
 }
 
 /// The member update: among the `GUILD_MEMBER_UPDATE` handler and the
@@ -250,13 +251,15 @@ fn find_channel_servers(image: &Image, hash: usize) -> Site {
 }
 
 /// Where in the client state the map of channel ID to server is that
-/// `function` merges a list into. The list's entries are `0x28` bytes, the
-/// channel ID and then the value (`cmp qword [entry+8],2` ends the list:
-/// the niche of its `Option<GuildId>`), and so are the map's buckets
-/// (`cmp [ctrl - i*0x28 - 0x28], id`). The map's hasher is given to the ID
-/// hash as `lea rcx,[state+H]`, and its control bytes are read from
-/// `[state+H-0x20]` after.
-fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<usize> {
+/// `function` merges a list into, and the map's bucket size. The list's
+/// entries and the map's buckets share one size `B` (`0x28` in 0.1.x, `0x20`
+/// in 2.0+), starting with the channel ID and then the `Option<GuildId>`
+/// (`cmp qword [entry+8],2` ends the list: its niche). The bucket key is
+/// checked at `[ctrl - i*B - B]` (either `[ctrl + neg_i*8 - 0x28]` or
+/// `[base - 0x20]` after `shl`/`sub`), and the list cursor steps by `B`.
+/// The map's hasher is given to the ID hash as `lea rcx,[state+H]`, and its
+/// control bytes are read from `[state+H-0x20]` after.
+fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<(usize, usize)> {
     let body = code::function(image, function)?;
     if body.len() > 1000 {
         return None;
@@ -269,15 +272,37 @@ fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<usize>
             && matches!(instruction.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
             && instruction.immediate(1) == 2
     });
-    let keyed = body.iter().any(|instruction| {
-        instruction.mnemonic() == Mnemonic::Cmp
-            && instruction.op0_kind() == OpKind::Memory
-            && instruction.memory_index_scale() == 8
-            && instruction.memory_displacement64() as i64 == -0x28
-    });
-    if !ends || !keyed {
+    if !ends {
         return None;
     }
+    let mut buckets = HashSet::new();
+    for instruction in &body {
+        if instruction.mnemonic() == Mnemonic::Cmp
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.op1_kind() == OpKind::Register
+            && !instruction.is_ip_rel_memory_operand()
+            && !matches!(instruction.memory_base(), Register::None | Register::RBP | Register::RSP | Register::RIP)
+            && (instruction.memory_index_scale() == 8 || instruction.memory_index() == Register::None)
+            && let Some(bucket) = negative(instruction)
+            && (0x18..=0x40).contains(&bucket)
+            && bucket.is_multiple_of(8)
+        {
+            buckets.insert(bucket);
+        }
+    }
+    let buckets: Vec<usize> = buckets
+        .into_iter()
+        .filter(|&bucket| {
+            body.iter().any(|instruction| {
+                instruction.code() == Code::Add_rm64_imm8
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.immediate(1) == bucket as u64
+            })
+        })
+        .collect();
+    let [bucket] = buckets[..] else {
+        return None;
+    };
     let mut found = None;
     for (index, instruction) in body.iter().enumerate() {
         if instruction.mnemonic() != Mnemonic::Call || instruction.near_branch_target() as usize != hash {
@@ -302,7 +327,7 @@ fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<usize>
             found = Some(table);
         }
     }
-    found
+    found.map(|table| (table, bucket))
 }
 
 /// The global `mov rcx,[rip+K]` of the hash at `function` reads. The hash
@@ -531,6 +556,7 @@ pub(crate) fn member_layout(image: &Image, function: usize) -> Result<Layout, St
         properties: NO_PROPERTIES,
         multiplier: 0,
         channels: 0,
+        channels_bucket: 0,
     })
 }
 
@@ -628,7 +654,7 @@ pub(crate) fn channel_server(store: usize, channel: u64) -> Option<u64> {
     let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
     let table = memory::read(store + layout.channels, 0x28)?;
     let (ctrl, mask, seed) = (word(&table, 0)? as usize, word(&table, 8)? as usize, word(&table, 0x20)?);
-    let bucket_of = |index: usize| ctrl.wrapping_sub((index + 1) * 0x28);
+    let bucket_of = |index: usize| ctrl.wrapping_sub((index + 1) * layout.channels_bucket);
     let index = probe(ctrl, mask, hash(channel, seed, multiplier), |index| {
         memory::read_usize(bucket_of(index)) == Some(channel as usize)
     })?;
