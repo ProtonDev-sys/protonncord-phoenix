@@ -126,7 +126,12 @@ fn phoenix_descendants(root: u32) -> Vec<u32> {
             if *ppid == parent
                 && *pid != root
                 && !found.contains(pid)
-                && (name == "Discord.exe" || name.starts_with("Discord Phoenix"))
+                && (name.eq_ignore_ascii_case("Discord.exe")
+                    || name.eq_ignore_ascii_case("DiscordDevelopment.exe")
+                    || name.eq_ignore_ascii_case("DiscordCanary.exe")
+                    || name.eq_ignore_ascii_case("DiscordPTB.exe")
+                    || name.starts_with("Discord Phoenix")
+                    || name.starts_with("Discord Development"))
             {
                 found.push(*pid);
                 parents.push(*pid);

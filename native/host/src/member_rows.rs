@@ -28,7 +28,7 @@
 //! custom status with only text, put in the item for the call the same way.
 
 use crate::{log, member_lists, members, sites::Site, tweaks::Tweak, window};
-use iced_x86::{Code, Instruction, OpKind, Register};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use protoncord_hook::{Image, memory};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,6 +77,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const ROW_MENU: &[u8] = b"member-row-menu-{}-{}-{}";
 const GROUP_LABEL: &[u8] = b"member-group-label";
+const ROW_HOST: &[u8] = b"member-row-host-{}-{}";
+const GROUP_HOST: &[u8] = b"member-group-host-{}-{}";
 
 /// Where the builder finds what it draws in a member's item.
 const OFF_TAG: usize = 0x00; // 1 for a member, 0 for a heading
@@ -101,6 +103,9 @@ const MAX_ENTRIES: usize = 4096;
 const WORKERS: usize = 2;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Whether the row builder receives `context` in `r8` (3rd arg, 2.0+) instead
+/// of `r9` (4th arg, 0.1.x).
+static ROW_CONTEXT_IN_R8: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_decorator(owner: u64, decorate: Option<Decorator>) {
     let mut decorators = DECORATORS.write().unwrap_or_else(PoisonError::into_inner);
@@ -187,10 +192,16 @@ fn loaders(image: &Image, text: &[u8]) -> HashSet<usize> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowLayout {
+    context_in_r8: bool,
+}
+
 fn find_row(image: &Image) -> Site {
-    let menus = loaders(image, ROW_MENU);
-    let labels = loaders(image, GROUP_LABEL);
-    let mut both: Vec<usize> = menus.intersection(&labels).copied().collect();
+    let mut both: Vec<usize> = loaders(image, ROW_MENU).intersection(&loaders(image, GROUP_LABEL)).copied().collect();
+    if both.is_empty() {
+        both = loaders(image, ROW_HOST).intersection(&loaders(image, GROUP_HOST)).copied().collect();
+    }
     both.sort_unstable();
     match both[..] {
         [one] => Ok(one),
@@ -200,12 +211,12 @@ fn find_row(image: &Image) -> Site {
 }
 
 fn find(image: &Image) -> Vec<Site> {
-    vec![find_row(image).and_then(|site| row_layout(image, site).map(|()| site))]
+    vec![find_row(image).and_then(|site| row_layout(image, site).map(|_| site))]
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     match find_row(image) {
-        Ok(found) if found == sites[0] => row_layout(image, found),
+        Ok(found) if found == sites[0] => row_layout(image, found).map(|_| ()),
         Ok(_) => Err("the member row builder moved".into()),
         Err(why) => Err(why),
     }
@@ -227,10 +238,11 @@ fn reads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
 
 /// Checks the builder reads the name and its colour where the item is
 /// written to and read from: it keeps the item (its second argument) in a
-/// stack slot, then loads it from there to take the name at `+0x58` and the
+/// callee-saved register and a stack slot, then takes the name at `+0x58`
+/// (`lea [item+0x58]` or `mov [item+0x58]; mov [item+0x60]`) and the
 /// colour's tag and value at `+0x68` and `+0x6c`.
-fn layout_of(body: &[Instruction]) -> Result<(), String> {
-    let slot = item_slot(body)?;
+fn layout_of(body: &[Instruction]) -> Result<RowLayout, String> {
+    let (kept, slot) = item_slot(body)?;
     let (mut name, mut color) = (false, false);
     for (index, load) in body.iter().enumerate() {
         if load.code() != Code::Mov_r64_rm64 || !is_slot(load, slot) {
@@ -238,7 +250,10 @@ fn layout_of(body: &[Instruction]) -> Result<(), String> {
         }
         let item = load.op0_register();
         let next = |offset: usize| body.get(index + offset);
-        if next(1).is_some_and(|lea| lea.code() == Code::Lea_r64_m && reads(lea, item, OFF_NAME as u64)) {
+        if next(1).is_some_and(|lea| lea.code() == Code::Lea_r64_m && reads(lea, item, OFF_NAME as u64))
+            || (next(1).is_some_and(|ptr| ptr.code() == Code::Mov_r64_rm64 && reads(ptr, item, OFF_NAME as u64))
+                && next(2).is_some_and(|len| len.code() == Code::Mov_r64_rm64 && reads(len, item, OFF_NAME as u64 + 8)))
+        {
             name = true;
         }
         if next(1).is_some_and(|tag| tag.code() == Code::Mov_r32_rm32 && reads(tag, item, OFF_COLOR as u64))
@@ -247,15 +262,30 @@ fn layout_of(body: &[Instruction]) -> Result<(), String> {
             color = true;
         }
     }
+    if !color {
+        color = body.windows(2).any(|pair| {
+            pair[0].code() == Code::Mov_r32_rm32
+                && reads(&pair[0], kept, OFF_COLOR as u64)
+                && pair[1].code() == Code::Mov_r32_rm32
+                && reads(&pair[1], kept, OFF_COLOR as u64 + 4)
+        });
+    }
+    let context_in_r8 = body.iter().take(32).any(|instruction| {
+        matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register() == Register::R8
+    });
     match (name, color) {
-        (true, true) => Ok(()),
+        (true, true) => Ok(RowLayout { context_in_r8 }),
         (false, _) => Err("the member row builder no longer reads the name where it did".into()),
         (true, false) => Err("the member row builder no longer reads the name colour where it did".into()),
     }
 }
 
-/// The stack slot where the builder keeps its item, its second argument.
-fn item_slot(body: &[Instruction]) -> Result<u64, String> {
+/// The callee-saved register and stack slot where the builder keeps its item,
+/// its second argument.
+fn item_slot(body: &[Instruction]) -> Result<(Register, u64), String> {
     let kept = body
         .iter()
         .take(48)
@@ -267,7 +297,8 @@ fn item_slot(body: &[Instruction]) -> Result<u64, String> {
         })
         .map(Instruction::op0_register)
         .ok_or("the member row builder does not keep its item")?;
-    body.iter()
+    let slot = body
+        .iter()
         .find(|instruction| {
             instruction.code() == Code::Mov_rm64_r64
                 && instruction.op0_kind() == OpKind::Memory
@@ -275,14 +306,17 @@ fn item_slot(body: &[Instruction]) -> Result<u64, String> {
                 && instruction.op1_register() == kept
         })
         .map(Instruction::memory_displacement64)
-        .ok_or_else(|| "the member row builder does not keep its item on the stack".into())
+        .ok_or_else(|| "the member row builder does not keep its item on the stack".to_owned())?;
+    Ok((kept, slot))
 }
 
-fn row_layout(image: &Image, function: usize) -> Result<(), String> {
+fn row_layout(image: &Image, function: usize) -> Result<RowLayout, String> {
     layout_of(&crate::code::function(image, function).ok_or("the member row builder is unreadable")?)
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let layout = row_layout(image, sites[0])?;
+    ROW_CONTEXT_IN_R8.store(layout.context_in_r8, Ordering::Release);
     // SAFETY: the site was checked to be the row builder, and no thread
     // runs it yet.
     let original = unsafe { protoncord_hook::hook(image, sites[0], row_detour as *const () as usize)? };
@@ -311,18 +345,21 @@ struct RowsLayout {
     items_add: usize,
     /// The server and channel the list is for, in the list's state.
     context: usize,
+    /// Whether `arg1` is `&{ list, model }` with `(key, flags, cx)` in
+    /// `rdx`/`r8`/`r9` (2.0+) instead of `(list, model, _, _, key, _, _, cx)`
+    /// (0.1.0.2498).
+    indirect: bool,
 }
 
 static ROWS: OnceLock<RowsLayout> = OnceLock::new();
 static ROWS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-/// The new member list's row function, `fn(&list, &model, _, _, key, _, _,
-/// cx)`, which draws a member's row itself from the same item the old
-/// builder is given. It starts by reading its two entities (`call state`,
-/// `call model`), finds the item with `lookup([model + at] + add, key)`,
-/// tests the item's tag, takes the context at `lea r, [state + context]`,
-/// and reads the name, its colour and the line under it at the item's
-/// offsets.
+/// The new member list's row function, which draws a member's row itself from
+/// the same item the old builder is given. It starts by reading its two
+/// entities (`call state`, `call model`), finds the item with
+/// `lookup([model + at] + add, key)`, tests the item's tag, takes the context
+/// at `lea r, [state + context]`, and reads the name, its colour and the line
+/// under it at the item's offsets.
 fn rows_layout_of(body: &[Instruction]) -> Option<RowsLayout> {
     let head = &body[..body.len().min(64)];
     let calls: Vec<(usize, usize)> = head
@@ -331,7 +368,16 @@ fn rows_layout_of(body: &[Instruction]) -> Option<RowsLayout> {
         .filter(|(_, call)| call.is_call_near())
         .map(|(index, call)| (index, call.near_branch_target() as usize))
         .collect();
-    let (state, model) = (calls.first()?.1, calls.get(1)?.1);
+    let &(state_at, state) = calls.first()?;
+    let &(_, model) = calls.get(1)?;
+    let indirect = head[..state_at].iter().any(|load| {
+        load.code() == Code::Mov_r64_rm64
+            && load.op0_register() == Register::RCX
+            && load.op1_kind() == OpKind::Memory
+            && load.memory_base() == Register::RCX
+            && load.memory_index() == Register::None
+            && load.memory_displacement64() == 0
+    });
     // `mov rcx, [r + at]; add rcx, add; mov rdx, key; call lookup; test rax, rax`
     let (index, lookup, items_at, items_add) = calls.iter().skip(2).find_map(|&(index, target)| {
         let window = &head[index.checked_sub(3)?..index];
@@ -347,28 +393,82 @@ fn rows_layout_of(body: &[Instruction]) -> Option<RowsLayout> {
         let tested = head.get(index + 1).is_some_and(|test| test.code() == Code::Test_rm64_r64 && test.op0_register() == Register::RAX);
         tested.then(|| (index, target, field.memory_displacement64() as usize, add.immediate(1) as usize))
     })?;
-    let context = head[index + 1..].iter().take(16).find_map(|lea| {
-        let state = lea.code() == Code::Lea_r64_m
-            && lea.memory_index() == Register::None
-            && !matches!(lea.memory_base(), Register::RSP | Register::RBP | Register::RIP | Register::RAX);
-        state.then(|| usize::try_from(lea.memory_displacement64()).ok()).flatten()
-    })?;
-    // The member's own reads: the name, its length, its colour's tag and
-    // value, and the line under it, from one register, close together.
-    let reads_item = body.windows(16).any(|window| {
-        let base = |offset: usize| {
-            window.iter().find_map(|read| {
-                (read.op1_kind() == OpKind::Memory
+    // Follow `state` (returned in `rax` by `call state`) through copies to
+    // find `lea r, [state + context]`, whether before or after `call lookup`.
+    let mut info = InstructionInfoFactory::new();
+    let mut state_regs = vec![Register::RAX];
+    let mut context = None;
+    for instruction in &head[state_at + 1..(index + 16).min(head.len())] {
+        if instruction.mnemonic() == Mnemonic::Call {
+            state_regs.retain(|reg| {
+                !matches!(
+                    reg,
+                    Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
+                )
+            });
+            continue;
+        }
+        if instruction.code() == Code::Lea_r64_m
+            && instruction.memory_index() == Register::None
+            && !instruction.is_ip_rel_memory_operand()
+            && state_regs.contains(&instruction.memory_base())
+            && let Ok(disp) = usize::try_from(instruction.memory_displacement64())
+            && disp > 0
+            && disp < 0x1000
+        {
+            context = Some(disp);
+            break;
+        }
+        let copied = (matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && state_regs.contains(&instruction.op1_register()))
+        .then(|| instruction.op0_register());
+        for used in info.info(instruction).used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+            ) {
+                let written = used.register().full_register();
+                state_regs.retain(|&reg| reg != written);
+            }
+        }
+        if let Some(dest) = copied {
+            state_regs.push(dest);
+        }
+    }
+    let context = context?;
+    // The member's own reads: the name pair, its colour pair, and the line
+    // under it at the item's offsets.
+    let reads_pair = |code: Code, first: usize, second: usize| {
+        body.windows(4).any(|window| {
+            window.iter().any(|read| {
+                let base = read.memory_base();
+                read.code() == code
+                    && read.op1_kind() == OpKind::Memory
                     && read.memory_index() == Register::None
-                    && read.memory_displacement64() == offset as u64
-                    && !matches!(read.memory_base(), Register::RSP | Register::RBP | Register::RIP))
-                .then(|| read.memory_base())
+                    && read.memory_displacement64() == first as u64
+                    && !matches!(base, Register::None | Register::RSP | Register::RBP | Register::RIP)
+                    && window.iter().any(|other| {
+                        other.code() == code
+                            && other.op1_kind() == OpKind::Memory
+                            && other.memory_index() == Register::None
+                            && other.memory_base() == base
+                            && other.memory_displacement64() == second as u64
+                    })
             })
-        };
-        let name = base(OFF_NAME);
-        name.is_some()
-            && [OFF_NAME + 8, OFF_COLOR, OFF_COLOR + 4, OFF_SUBTITLE].iter().all(|&offset| base(offset) == name)
+        })
+    };
+    let reads_subtitle_field = body.iter().any(|read| {
+        read.code() == Code::Mov_r64_rm64
+            && read.op1_kind() == OpKind::Memory
+            && read.memory_index() == Register::None
+            && read.memory_displacement64() == OFF_SUBTITLE as u64
+            && !matches!(read.memory_base(), Register::None | Register::RSP | Register::RBP | Register::RIP)
     });
+    let reads_item = reads_pair(Code::Mov_r64_rm64, OFF_NAME, OFF_NAME + 8)
+        && reads_pair(Code::Mov_r32_rm32, OFF_COLOR, OFF_COLOR + 4)
+        && reads_subtitle_field;
     let apart = state != model && lookup != state && lookup != model;
     (reads_item && apart && items_at < 0x1000 && items_add < 0x100 && context < 0x1000).then_some(RowsLayout {
         state,
@@ -377,6 +477,7 @@ fn rows_layout_of(body: &[Instruction]) -> Option<RowsLayout> {
         items_at,
         items_add,
         context,
+        indirect,
     })
 }
 
@@ -427,9 +528,10 @@ unsafe fn install_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
         return Ok(());
     };
     let _ = ROWS.set(layout);
+    let detour = if layout.indirect { rows_detour_indirect as *const () as usize } else { rows_detour as *const () as usize };
     // SAFETY: the site was checked to be the row function, and no thread
     // runs it yet.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], rows_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], detour)? };
     ROWS_ORIGINAL.store(original, Ordering::Release);
     Ok(())
 }
@@ -437,6 +539,7 @@ unsafe fn install_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
 type EntityRead = unsafe extern "C" fn(usize, usize) -> usize;
 type Lookup = unsafe extern "C" fn(usize, usize) -> usize;
 type RowsFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+type RowsIndirectFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 
 /// The item and context of the row the new list is about to draw, read as
 /// the row function itself is about to read them.
@@ -481,6 +584,27 @@ unsafe extern "C" fn rows_detour(
     };
     // SAFETY: Phoenix's own arguments.
     let result = unsafe { original(list, model, c, d, key, f, g, cx) };
+    drop(swap);
+    result
+}
+
+unsafe extern "C" fn rows_detour_indirect(handles: usize, key: usize, flags: usize, cx: usize) -> usize {
+    // SAFETY: set before the hook could run.
+    let original: RowsIndirectFn = unsafe { std::mem::transmute(ROWS_ORIGINAL.load(Ordering::Acquire)) };
+    let swap = if ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: the row function's own arguments, on its thread.
+        std::panic::catch_unwind(|| {
+            let list = memory::read_usize(handles)?;
+            let model = memory::read_usize(handles.checked_add(8)?)?;
+            unsafe { rows_item(list, model, key, cx) }.and_then(|(item, context)| prepare(item, context))
+        })
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    // SAFETY: Phoenix's own arguments.
+    let result = unsafe { original(handles, key, flags, cx) };
     drop(swap);
     result
 }
@@ -576,7 +700,7 @@ fn find_subtitle_line(image: &Image) -> Result<(usize, SubtitleLayout), String> 
 /// Checks the row builder takes the line from the item: a load of the item
 /// from its slot followed by `mov r, [item + 0x50]`.
 fn reads_subtitle(body: &[Instruction]) -> Result<(), String> {
-    let slot = item_slot(body)?;
+    let (_, slot) = item_slot(body)?;
     let reads_it = body.windows(2).any(|pair| {
         pair[0].code() == Code::Mov_r64_rm64
             && is_slot(&pair[0], slot)
@@ -590,7 +714,10 @@ fn reads_subtitle(body: &[Instruction]) -> Result<(), String> {
 
 fn subtitle_site(image: &Image) -> Result<usize, String> {
     let row = find_row(image)?;
-    reads_subtitle(&crate::code::function(image, row).ok_or("the member row builder is unreadable")?)?;
+    let row_reads = crate::code::function(image, row).is_some_and(|body| reads_subtitle(&body).is_ok());
+    if !row_reads && find_rows_function(image)?.is_none() {
+        return Err("the member row builder no longer takes the line under the name where it did".into());
+    }
     find_subtitle_line(image).map(|(site, _)| site)
 }
 
@@ -1187,8 +1314,9 @@ unsafe extern "C" fn row_detour(
 ) -> usize {
     // SAFETY: set before the hook could run.
     let original: RowFn = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    let row_context = if ROW_CONTEXT_IN_R8.load(Ordering::Acquire) { index } else { context };
     let swap = if ACTIVE.load(Ordering::Acquire) {
-        std::panic::catch_unwind(|| prepare(item, context)).ok().flatten()
+        std::panic::catch_unwind(|| prepare(item, row_context)).ok().flatten()
     } else {
         None
     };
@@ -1325,7 +1453,7 @@ mod tests {
             let site = find_row(&image);
             let layout = site.as_ref().ok().map(|&site| row_layout(&image, site));
             eprintln!("{}: {:x?} {layout:?}", path.display(), site.as_ref().map(|site| site - image.base()));
-            assert!(matches!(layout, Some(Ok(()))), "{}", path.display());
+            assert!(matches!(layout, Some(Ok(_))), "{}", path.display());
             let line = subtitle_site(&image).and_then(|site| find_subtitle_line(&image).map(|found| (site, found)));
             eprintln!("{}: line {:x?}", path.display(), line.as_ref().map(|(site, (_, layout))| (site - image.base(), layout)));
             let (site, (_, layout)) = line.unwrap_or_else(|why| panic!("{}: {why}", path.display()));

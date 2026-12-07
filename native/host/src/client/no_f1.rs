@@ -30,11 +30,14 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 /// The keybinding whose F1 is taken away.
 const HELP: &[u8] = b"TOGGLE_HELP";
 const F1: &[u8] = b"f1";
-/// `mov eax, [rbp + message]; and eax, !4; cmp eax, WM_KEYDOWN; jne`: the
-/// message loop's test for a key press.
-pub(crate) const KEY_TEST: Pattern = Pattern::new("8B 85 ?? ?? ?? ?? 83 E0 FB 3D 00 01 00 00 0F 85");
-/// `add rcx, 0x10; call`: the call of the key handler after the test.
+/// `and eax, !4; cmp eax, WM_KEYDOWN`: the message loop's test for a key press.
+pub(crate) const KEY_TEST: Pattern = Pattern::new("83 E0 FB 3D 00 01 00 00");
+/// `add rcx, 0x10; call`: the call of the key handler after the test (older
+/// builds where the message loop calls the window key handler directly).
 const HANDLER_CALL: Pattern = Pattern::new("48 83 C1 10 E8");
+/// `mov eax, [rdx + 8]`: loads `MSG.message` right before [`KEY_TEST`] in
+/// builds where the message loop delegates key dispatch to a `fn(state, &MSG) -> bool`.
+const MSG_LOAD: [u8; 3] = [0x8B, 0x42, 0x08];
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "No F1",
@@ -67,14 +70,34 @@ static FOCUS_ANSWER: AtomicU8 = AtomicU8::new(0);
 static ON: AtomicU8 = AtomicU8::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandlerKind {
+    /// `fn(window_state + 0x10, wparam, lparam) -> (al, rdx)` called directly
+    /// from the message loop after [`KEY_TEST`].
+    Direct,
+    /// `fn(state, msg: *const MSG) -> bool` whose prologue tests `MSG.message`
+    /// with [`KEY_TEST`] and returns `true` when the key was handled.
+    MessageLoop,
+}
+
 fn find(image: &Image) -> Vec<Site> {
-    let (handler, test) = match image.scan(KEY_TEST)[..] {
-        [test] => (
-            handler_after(image, test).ok_or_else(|| "the message loop calls no key handler after its key test".into()),
-            Ok(test),
-        ),
-        ref found => {
-            let err = format!("found {} key tests in a message loop, not 1", found.len());
+    let mut found: Vec<(HandlerKind, usize, usize)> = image
+        .scan(KEY_TEST)
+        .into_iter()
+        .filter_map(|test| classify_test(image, test).map(|(kind, handler)| (kind, handler, test)))
+        .collect();
+    // Multiple message-loop iterations in older builds call the same handler;
+    // keep the first test per distinct handler.
+    let mut unique: Vec<(HandlerKind, usize, usize)> = Vec::new();
+    for entry in found.drain(..) {
+        if !unique.iter().any(|existing| existing.1 == entry.1) {
+            unique.push(entry);
+        }
+    }
+    let (handler, test) = match unique[..] {
+        [(_, handler, test)] => (Ok(handler), Ok(test)),
+        ref list => {
+            let err = format!("found {} key tests in a message loop, not 1", list.len());
             (Err(err.clone()), Err(err))
         }
     };
@@ -83,12 +106,39 @@ fn find(image: &Image) -> Vec<Site> {
     vec![handler, help, test]
 }
 
+/// Identifies the key handler associated with the [`KEY_TEST`] at `test`.
+fn classify_test(image: &Image, test: usize) -> Option<(HandlerKind, usize)> {
+    if !followed_by_jne(image, test) {
+        return None;
+    }
+    if let Some(handler) = handler_after(image, test) {
+        return Some((HandlerKind::Direct, handler));
+    }
+    msg_handler_of(image, test).map(|handler| (HandlerKind::MessageLoop, handler))
+}
+
+fn followed_by_jne(image: &Image, test: usize) -> bool {
+    let after = test + KEY_TEST.span();
+    image.read(after, 1) == Some(&[0x75]) || image.read(after, 2) == Some(&[0x0F, 0x85])
+}
+
 /// The function the first `add rcx, 0x10; call` after the key test calls.
 fn handler_after(image: &Image, test: usize) -> Option<usize> {
     let after = test + KEY_TEST.span();
     let call = HANDLER_CALL.find_in(image.read(after, 0x60)?).first().map(|at| after + at)?;
     let target = image.rel32(call + HANDLER_CALL.span())?;
     (image.function(target)?.0 == target).then_some(target)
+}
+
+/// The enclosing `fn(state, msg: *const MSG) -> bool` when [`KEY_TEST`] sits
+/// right after `mov eax, [rdx + 8]` near the function's entry.
+fn msg_handler_of(image: &Image, test: usize) -> Option<usize> {
+    let prev = test.checked_sub(MSG_LOAD.len())?;
+    if image.read(prev, MSG_LOAD.len()) != Some(&MSG_LOAD) {
+        return None;
+    }
+    let (start, _) = image.function(test)?;
+    (test - start < 0x60).then_some(start)
 }
 
 /// The `&str` at `at`: a pointer, then a length.
@@ -134,7 +184,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     };
     if !image.is_code(test)
         || !image.read(test, KEY_TEST.span()).is_some_and(|code| KEY_TEST.matches(code))
-        || handler_after(image, test) != Some(handler)
+        || classify_test(image, test).is_none_or(|(_, found)| found != handler)
     {
         return Err("the message loop's key handler changed".into());
     }
@@ -145,9 +195,14 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let (kind, _) = classify_test(image, sites[2]).ok_or("the message loop's key handler changed")?;
+    let detour = match kind {
+        HandlerKind::Direct => key_down_entry as *const () as usize,
+        HandlerKind::MessageLoop => msg_key_down_entry as *const () as usize,
+    };
     // SAFETY: the caller guarantees no thread runs the handler; the stub
     // keeps its arguments for the original.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], key_down_entry as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], detour)? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
 }
@@ -206,6 +261,50 @@ unsafe extern "C" fn key_down_entry() {
         "add rsp, 0x28",
         "mov eax, 1",
         "xor edx, edx",
+        "ret",
+        mark = const FOCUS_PRESS,
+        noted = sym noted,
+        on = sym ON,
+        kept = sym kept_f1,
+        original = sym ORIGINAL,
+    )
+}
+
+/// Detour for `fn(state, msg: *const MSG) -> bool` on builds where key
+/// dispatch is wrapped in a message-loop helper. Reads `MSG.message` (+0x08),
+/// `MSG.wParam` (+0x10), and `MSG.lParam` (+0x18), answering `true` (`al = 1`)
+/// for suppressed F1 presses and host focus presses.
+#[unsafe(naked)]
+unsafe extern "C" fn msg_key_down_entry() {
+    std::arch::naked_asm!(
+        "test rdx, rdx",
+        "jz 2f",
+        "mov eax, dword ptr [rdx + 8]",
+        "and eax, -5",
+        "cmp eax, 0x100",
+        "jne 2f",
+        "mov rax, {mark}",
+        "cmp qword ptr [rdx + 0x18], rax",
+        "je 3f",
+        "cmp byte ptr [rip + {on}], 0",
+        "je 2f",
+        "cmp qword ptr [rdx + 0x10], 0x70",
+        "jne 2f",
+        "sub rsp, 0x28",
+        "call {kept}",
+        "add rsp, 0x28",
+        "mov eax, 1",
+        "ret",
+        "2:",
+        "jmp qword ptr [rip + {original}]",
+        "3:",
+        "sub rsp, 0x28",
+        "call qword ptr [rip + {original}]",
+        "movzx ecx, al",
+        "xor edx, edx",
+        "call {noted}",
+        "add rsp, 0x28",
+        "mov eax, 1",
         "ret",
         mark = const FOCUS_PRESS,
         noted = sym noted,

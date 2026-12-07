@@ -45,6 +45,10 @@ const PREFIX: usize = 24;
 
 type ParseMarkdownFn =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, *const c_void) -> *mut c_void;
+/// Fallback (`rules`) parser: takes 4 register args plus 2 stack args in
+/// Phoenix 2.0.100863 (`stats_ptr` and `flags` passed at `[rsp+0x20..0x28]`).
+type OldMarkdownFn =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *const c_void, usize, usize) -> *mut c_void;
 
 pub(crate) type DecryptHandler = Box<dyn Fn(u64, &str) -> Option<String> + Send + Sync>;
 
@@ -55,7 +59,7 @@ struct RegisteredDecryptor {
 
 static DECRYPTOR: RwLock<Option<RegisteredDecryptor>> = RwLock::new(None);
 static PARSE_MD_ORIG: OnceLock<ParseMarkdownFn> = OnceLock::new();
-static OLD_MD_ORIG: OnceLock<ParseMarkdownFn> = OnceLock::new();
+static OLD_MD_ORIG: OnceLock<OldMarkdownFn> = OnceLock::new();
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 struct CachedText {
@@ -208,7 +212,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         let old_tramp =
             protoncord_hook::hook(image, plan.old_md, old_md_detour as *const () as usize)?;
         let _ = PARSE_MD_ORIG.set(std::mem::transmute::<usize, ParseMarkdownFn>(parse_tramp));
-        let _ = OLD_MD_ORIG.set(std::mem::transmute::<usize, ParseMarkdownFn>(old_tramp));
+        let _ = OLD_MD_ORIG.set(std::mem::transmute::<usize, OldMarkdownFn>(old_tramp));
     }
     HOOKS_INSTALLED.store(true, Ordering::Release);
     Ok(())
@@ -289,28 +293,17 @@ fn resolve_digest(digest: [u8; 32], bytes: &[u8]) -> Option<String> {
     None
 }
 
-unsafe fn dispatch_md(
-    orig: ParseMarkdownFn,
-    out: *mut c_void,
-    ptr: *const u8,
-    len: usize,
-    opts: *const c_void,
-) -> *mut c_void {
+fn maybe_decrypt(ptr: *const u8, len: usize) -> Option<String> {
     if !ptr.is_null() && (24..=MAX_TEXT).contains(&len) {
         // SAFETY: Phoenix passes a valid UTF-8 `&str` slice `(ptr, len)` for this call.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
         if looks_like_pcem_prefix(bytes) {
-            let replacement = std::panic::catch_unwind(|| resolve_for_render(bytes))
+            return std::panic::catch_unwind(|| resolve_for_render(bytes))
                 .ok()
                 .flatten();
-            if let Some(plaintext) = replacement {
-                // SAFETY: `plaintext` stays alive across `orig`, which produces owned AST nodes.
-                return unsafe { orig(out, plaintext.as_ptr(), plaintext.len(), opts) };
-            }
         }
     }
-    // SAFETY: forwards original arguments unchanged.
-    unsafe { orig(out, ptr, len, opts) }
+    None
 }
 
 unsafe extern "C" fn parse_md_detour(
@@ -322,7 +315,12 @@ unsafe extern "C" fn parse_md_detour(
     let Some(orig) = PARSE_MD_ORIG.get().copied() else {
         return out;
     };
-    unsafe { dispatch_md(orig, out, ptr, len, opts) }
+    if let Some(plaintext) = maybe_decrypt(ptr, len) {
+        // SAFETY: `plaintext` stays alive across `orig`, which produces owned AST nodes.
+        return unsafe { orig(out, plaintext.as_ptr(), plaintext.len(), opts) };
+    }
+    // SAFETY: forwards original arguments unchanged.
+    unsafe { orig(out, ptr, len, opts) }
 }
 
 unsafe extern "C" fn old_md_detour(
@@ -330,11 +328,18 @@ unsafe extern "C" fn old_md_detour(
     ptr: *const u8,
     len: usize,
     opts: *const c_void,
+    arg5: usize,
+    arg6: usize,
 ) -> *mut c_void {
     let Some(orig) = OLD_MD_ORIG.get().copied() else {
         return out;
     };
-    unsafe { dispatch_md(orig, out, ptr, len, opts) }
+    if let Some(plaintext) = maybe_decrypt(ptr, len) {
+        // SAFETY: `plaintext` stays alive across `orig`, forwarding stack args unchanged.
+        return unsafe { orig(out, plaintext.as_ptr(), plaintext.len(), opts, arg5, arg6) };
+    }
+    // SAFETY: forwards all 6 original arguments unchanged.
+    unsafe { orig(out, ptr, len, opts, arg5, arg6) }
 }
 
 struct State {

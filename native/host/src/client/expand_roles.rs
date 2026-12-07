@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The element ID of the role list's View All Roles pill.
 const TOGGLE: &[u8] = b"pb-roles-toggle-ix";
+/// Newer builds name the toggle element `profile.roles-toggle` inside a child
+/// builder whose caller chain computes the fit.
+const TOGGLE_V2: &[u8] = b"profile.roles-toggle";
 
 pub(crate) const TWEAK: Tweak = Tweak { title: "Expand roles", sites: &["profile_role_fit"], find, check, install };
 
@@ -38,9 +41,8 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// Lists expanded since the tweak was turned on, for the log.
 static EXPANDED: AtomicUsize = AtomicUsize::new(0);
 
-/// The role list's builder: the one function loading the pill's ID.
-fn builder(image: &Image) -> Result<usize, String> {
-    let ids = image.find_data(TOGGLE);
+fn functions_loading(image: &Image, needle: &[u8]) -> Vec<usize> {
+    let ids = image.find_data(needle);
     let mut functions: Vec<usize> = image
         .lea_references(&ids)
         .into_iter()
@@ -48,31 +50,59 @@ fn builder(image: &Image) -> Result<usize, String> {
         .collect();
     functions.sort_unstable();
     functions.dedup();
+    functions
+}
+
+/// The role list's toggle builder: the one function loading the pill's ID.
+fn builder(image: &Image) -> Result<usize, String> {
+    let mut functions = functions_loading(image, TOGGLE);
+    if functions.is_empty() {
+        functions = functions_loading(image, TOGGLE_V2);
+    }
     match functions[..] {
         [one] => Ok(one),
         _ => Err(format!("found {} role lists, not 1", functions.len())),
     }
 }
 
-/// The call in `builder` that counts the pills that fit: the first call
-/// right after `movss xmm3, [rip + width]`, whose answer is then taken
+/// Calls in `func` that count the pills that fit: a direct call within four
+/// instructions of `movss xmm3, [rip + width]`, whose answer is then taken
 /// from the number of roles (a `sub` within a few instructions).
-fn fit_of(image: &Image, builder: usize) -> Result<usize, String> {
-    let body = crate::code::function(image, builder).ok_or("the role list is unreadable")?;
-    body.windows(2)
-        .enumerate()
-        .find(|(_, pair)| {
-            pair[0].code() == Code::Movss_xmm_xmmm32
-                && pair[0].op0_register() == Register::XMM3
-                && pair[0].is_ip_rel_memory_operand()
-                && pair[1].mnemonic() == Mnemonic::Call
-                && pair[1].op0_kind() == OpKind::NearBranch64
-        })
-        .filter(|(index, _)| {
-            body[index + 2..].iter().take(8).any(|next| next.mnemonic() == Mnemonic::Sub && next.op1_kind() == OpKind::Register)
-        })
-        .map(|(_, pair)| pair[1].near_branch64() as usize)
-        .ok_or_else(|| "the role list no longer counts the roles that fit".into())
+fn fits_in(image: &Image, func: usize) -> Vec<usize> {
+    let Some(body) = crate::code::function(image, func) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (index, ins) in body.iter().enumerate() {
+        if ins.code() != Code::Movss_xmm_xmmm32
+            || ins.op0_register() != Register::XMM3
+            || !ins.is_ip_rel_memory_operand()
+        {
+            continue;
+        }
+        let Some(call_offset) = body[index + 1..]
+            .iter()
+            .take(4)
+            .position(|next| next.mnemonic() == Mnemonic::Call)
+        else {
+            continue;
+        };
+        let call_idx = index + 1 + call_offset;
+        let call = &body[call_idx];
+        if call.op0_kind() != OpKind::NearBranch64 {
+            continue;
+        }
+        if body[call_idx + 1..]
+            .iter()
+            .take(16)
+            .any(|next| next.mnemonic() == Mnemonic::Sub && next.op1_kind() == OpKind::Register)
+        {
+            found.push(call.near_branch64() as usize);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// Checks the fit's shape: its inner count, the first function it calls,
@@ -92,9 +122,43 @@ fn checked(image: &Image, fit: usize) -> Result<usize, String> {
     Ok(fit)
 }
 
+fn callers_of(image: &Image, targets: &[usize]) -> Vec<usize> {
+    let mut callers: Vec<usize> = image
+        .call_references(targets)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    callers
+}
+
 fn site(image: &Image) -> Result<usize, String> {
-    let builder = builder(image)?;
-    checked(image, fit_of(image, builder)?)
+    let toggle = builder(image)?;
+    // Older builds compute the fit directly inside `toggle`; newer builds
+    // split the toggle pill into a child renderer called up to two levels down
+    // from the profile popout that runs the fit.
+    let mut frontier = vec![toggle];
+    for _ in 0..=2 {
+        let mut fits: Vec<usize> = frontier
+            .iter()
+            .flat_map(|&func| fits_in(image, func))
+            .filter(|&fit| checked(image, fit).is_ok())
+            .collect();
+        fits.sort_unstable();
+        fits.dedup();
+        if !fits.is_empty() {
+            return match fits[..] {
+                [one] => Ok(one),
+                _ => Err(format!("found {} role fit candidates, not 1", fits.len())),
+            };
+        }
+        frontier = callers_of(image, &frontier);
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    Err("the role list no longer counts the roles that fit".into())
 }
 
 fn find(image: &Image) -> Vec<Site> {

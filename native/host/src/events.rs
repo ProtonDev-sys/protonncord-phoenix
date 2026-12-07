@@ -113,12 +113,7 @@ const QUEUED_PER_PLUGIN: usize = 4096;
 const BURST: usize = 5;
 const BURST_WINDOW: Duration = Duration::from_secs(10);
 
-/// `Message` in Phoenix's store (see `projection.rs`).
-const MESSAGE_AUTHOR: usize = 0x1c0; // Arc<User>; the user's ID at +0x50
-const MESSAGE_CONTENT: usize = 0x1c8; // Arc<str>: [ArcInner pointer, length]
-const MESSAGE_ID: usize = 0x1d8;
-const MESSAGE_CHANNEL: usize = 0x1e0;
-const ARC_USER_ID: usize = 0x50;
+/// Offset of UTF-8 bytes inside `ArcInner<str>`.
 const ARC_DATA: usize = 0x10;
 
 /// What a handler is given: the event's name and its payload.
@@ -548,15 +543,16 @@ unsafe fn message_text(message: *const u8, channel: u64, id: u64) -> Option<(u64
     if message.is_null() {
         return None;
     }
+    let layout = crate::projection::message_layout();
     // SAFETY: guaranteed by the caller; every field read is plain data or a
     // pointer the message owns.
     unsafe {
-        if message.add(MESSAGE_ID).cast::<u64>().read_unaligned() != id
-            || message.add(MESSAGE_CHANNEL).cast::<u64>().read_unaligned() != channel
+        if message.add(layout.message_id).cast::<u64>().read_unaligned() != id
+            || message.add(layout.channel_id).cast::<u64>().read_unaligned() != channel
         {
             return None;
         }
-        let [arc, length] = message.add(MESSAGE_CONTENT).cast::<[usize; 2]>().read_unaligned();
+        let [arc, length] = message.add(layout.content).cast::<[usize; 2]>().read_unaligned();
         let text = if length == 0 {
             String::new()
         } else if arc == 0 || length > 1 << 20 {
@@ -564,8 +560,8 @@ unsafe fn message_text(message: *const u8, channel: u64, id: u64) -> Option<(u64
         } else {
             String::from_utf8_lossy(std::slice::from_raw_parts((arc + ARC_DATA) as *const u8, length)).into_owned()
         };
-        let user = message.add(MESSAGE_AUTHOR).cast::<usize>().read_unaligned();
-        let author = if user == 0 { 0 } else { ((user + ARC_USER_ID) as *const u64).read_unaligned() };
+        let user = message.add(layout.author).cast::<usize>().read_unaligned();
+        let author = if user == 0 { 0 } else { ((user + layout.user_id) as *const u64).read_unaligned() };
         Some((author, text))
     }
 }

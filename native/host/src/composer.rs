@@ -49,9 +49,9 @@ const ICON_LOCK: &str = "icons/Lock.svg";
 const ICON_UNLOCKED: &str = "icons/LockUnlocked.svg";
 const ICON_WARNING: &str = "icons/Warning.svg";
 
-const DIV_CAPACITY: usize = 0x100;
-const CLICKABLE_CAPACITY: usize = 0x400;
-const SVG_CAPACITY: usize = 0x800;
+const DIV_CAPACITY: usize = 0x800;
+const CLICKABLE_CAPACITY: usize = 0x1000;
+const SVG_CAPACITY: usize = 0x1000;
 
 #[repr(C, align(16))]
 struct Buffer<const N: usize>([u8; N]);
@@ -115,7 +115,7 @@ struct State {
     clickable_justify_center: ClickableMapFn,
     clickable_rounded: ClickableF32Fn,
     clickable_child_svg: ClickableChildSvgFn,
-    clickable_tooltip: ClickableTooltipFn,
+    clickable_tooltip: Option<ClickableTooltipFn>,
     svg_new: SvgNewFn,
     svg_path: SvgPathFn,
     svg_size: SvgSizeFn,
@@ -373,7 +373,7 @@ pub(crate) struct Plan {
     clickable_justify_center: usize,
     clickable_rounded: usize,
     clickable_child_svg: usize,
-    clickable_tooltip: usize,
+    clickable_tooltip: Option<usize>,
     svg_new: usize,
     svg_path: usize,
     svg_size_fn: usize,
@@ -488,6 +488,14 @@ pub(crate) fn plan(
             code::call_targets(image, call.target)
                 .is_some_and(|targets| targets.contains(&div_new))
         })
+        .or_else(|| {
+            // In 2.0.100863 `Clickable::new(out, "attach", 6, &mut aria)` embeds
+            // `StyleRefinement` directly instead of calling `Div::new`.
+            attach_calls[..on_click_idx].iter().find(|call| {
+                matches!(call.args[1], Value::Static(ptr) if image.read(ptr, 6) == Some(b"attach"))
+                    && call.args[2] == Value::Immediate(6)
+            })
+        })
         .map(|call| call.target)
         .ok_or("cannot locate Clickable::new")?;
 
@@ -587,8 +595,9 @@ pub(crate) fn plan(
         "Svg::text_color(Hsla)",
     )?;
 
-    // 4. `Clickable::tooltip` inside `reply_mention`.
-    let clickable_tooltip = find_clickable_tooltip(image, reply_mention)?;
+    // 4. Optional `Clickable::tooltip` inside `reply_mention` (2.0.100863 moved
+    //    tooltips to a separate `Tooltip` wrapper, leaving `aria_label` on `Clickable`).
+    let clickable_tooltip = find_clickable_tooltip(image, reply_mention).ok();
 
     // 5. `Div::child<Option<AnyElement>>` inside `composer_render`: copies
     //    `div_size` bytes, loads a 32-byte `AnyElement` from `[r8]` + `[r8+0x10]`
@@ -921,7 +930,9 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             clickable_justify_center: f::<usize, ClickableMapFn>(plan.clickable_justify_center),
             clickable_rounded: f::<usize, ClickableF32Fn>(plan.clickable_rounded),
             clickable_child_svg: f::<usize, ClickableChildSvgFn>(plan.clickable_child_svg),
-            clickable_tooltip: f::<usize, ClickableTooltipFn>(plan.clickable_tooltip),
+            clickable_tooltip: plan
+                .clickable_tooltip
+                .map(|addr| f::<usize, ClickableTooltipFn>(addr)),
             svg_new: f::<usize, SvgNewFn>(plan.svg_new),
             svg_path: f::<usize, SvgPathFn>(plan.svg_path),
             svg_size: f::<usize, SvgSizeFn>(plan.svg_size_fn),
@@ -1091,10 +1102,12 @@ fn build_button(
         let mut c7 = Clickable::new();
         (state.clickable_child_svg)(&raw mut c7, &raw mut c6, &raw mut svg3);
 
-        let mut final_btn = if !tooltip.is_empty() {
+        let mut final_btn = if !tooltip.is_empty()
+            && let Some(set_tooltip) = state.clickable_tooltip
+        {
             let mut tip_ss = SharedString::from_str(tooltip);
             let mut c8 = Clickable::new();
-            (state.clickable_tooltip)(&raw mut c8, &raw mut c7, &raw mut tip_ss);
+            set_tooltip(&raw mut c8, &raw mut c7, &raw mut tip_ss);
             c8
         } else {
             c7

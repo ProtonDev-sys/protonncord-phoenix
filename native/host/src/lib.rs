@@ -204,7 +204,44 @@ unsafe extern "system" fn pre_entry_apc(_param: usize) {
     initialize_pre_entry();
 }
 
+fn is_subprocess_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == "DISCORD_DESKTOP_CRASH_HANDLER"
+        || upper == "CRASH_REPORTER"
+        || upper == "CRASH_PARENT"
+        || upper.ends_with("_CRASH_REPORTER")
+        || upper.ends_with("_CRASH_PARENT")
+        || upper.ends_with("_CRASH_REPORTER_READY")
+        || upper.ends_with("_MEDIA_PROCESS")
+}
+
+fn is_phoenix_subprocess() -> bool {
+    env::vars_os().any(|(key, _)| key.to_str().is_some_and(is_subprocess_env))
+        || env::args_os().skip(1).any(|arg| {
+            arg.to_str().is_some_and(|text| {
+                text.starts_with("--type=")
+                    || matches!(
+                        text,
+                        "discord-media"
+                            | "discord-media-video"
+                            | "--pipe"
+                            | "--video-pipe"
+                            | "--phoenix-swap-helper"
+                            | "--phoenix-setup-quit"
+                            | "--print-voice-engine"
+                            | "--uninstall"
+                    )
+            })
+        })
+}
+
 fn initialize_pre_entry() {
+    // Phoenix 2.0+ re-executes itself for Chromium/CEF helper processes
+    // (`--type=gpu-process`, `--type=utility`, `--type=crashpad-handler`, etc.).
+    // Never patch hooks or truncate `latest.log` inside a child subprocess.
+    if is_phoenix_subprocess() {
+        return;
+    }
     // A panic in this DLL is caught and reported. The default hook would
     // print it and may symbolize a backtrace, which loads dbghelp.dll, so
     // record the message only.

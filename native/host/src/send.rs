@@ -56,8 +56,7 @@ pub(crate) const BODY_ANCHOR: &[u8] = b"mobile_network_typecontentnonce";
 /// The field whose offset the serializer passes along with this name.
 const CONTENT_FIELD: &[u8] = b"contentnonce";
 /// Loaded together only by the REST request builder: header names it adds.
-/// 2208 stores them as one literal, 2498 apart.
-pub(crate) const REST_ANCHOR: &[u8] = b"x-discord-mfa-authorization";
+pub(crate) const REST_ANCHOR: &[u8] = b"X-Installation-ID";
 pub(crate) const REST_SECOND_ANCHOR: &[u8] = b"X-Fingerprint";
 /// Loaded only by the request body serializer: its error for a request
 /// whose own content type is not a header value.

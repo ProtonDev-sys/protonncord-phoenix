@@ -20,8 +20,11 @@ use std::sync::{Mutex, PoisonError};
 
 /// Experiments, Build Overrides and Developer Options.
 const PAGES: [u8; 3] = [21, 22, 23];
-/// The staff case the three share: `mov rax, 0x10000000001; jmp`.
+/// The staff case the three share:
+/// - 0.1.0.2498: `mov rax, 0x10000000001; jmp`
+/// - 2.0.100863: `shr rdx, 40; jmp` (after a hoisted `test dl, 1` staff check)
 const STAFF_CASE: Pattern = Pattern::new("48 B8 01 00 00 00 00 01 00 00 EB");
+const STAFF_CASE_SHIFT: Pattern = Pattern::new("48 C1 EA 28 EB");
 /// The default path, which returns `page != 0`.
 const DEFAULT_PATH: Pattern = Pattern::new("85 C9 75 ?? 31 C0");
 
@@ -63,7 +66,13 @@ fn plan(image: &Image, site: usize) -> Result<Plan, String> {
         let entry = table + usize::from(page - 9) * 4;
         let value = image.read_u32(entry).ok_or("a staff page's entry is unmapped")? as i32;
         let case = table.checked_add_signed(value as isize).ok_or("a staff page's case is out of range")?;
-        if !image.read(case, STAFF_CASE.span()).is_some_and(|code| STAFF_CASE.matches(code)) {
+        let is_staff_case = image
+            .read(case, STAFF_CASE.span())
+            .is_some_and(|code| STAFF_CASE.matches(code))
+            || image
+                .read(case, STAFF_CASE_SHIFT.span())
+                .is_some_and(|code| STAFF_CASE_SHIFT.matches(code));
+        if !is_staff_case {
             return Err(format!("page {page} is no longer shown to staff alone"));
         }
         *slot = (entry, value);

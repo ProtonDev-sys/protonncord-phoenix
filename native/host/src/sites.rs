@@ -185,11 +185,13 @@ impl Sites {
         let mut patterns = vec![
             gate::SELECTOR,
             settings::VISIBILITY_SWITCH,
+            settings::VISIBILITY_SWITCH_R9,
             settings::SIDEBAR_GROUP_LOAD,
             window::CHECK,
         ];
         if ui.messaging {
             patterns.push(editing::COMPONENTS_TEST);
+            patterns.push(editing::COMPONENTS_TEST_V2);
         }
         patterns.extend(crate::tweaks::search_patterns());
 
@@ -647,9 +649,7 @@ mod tests {
     #[test]
     fn locates_every_target_build() {
         let mut builds = protoncord_hook::builds::all();
-        let installed = std::env::var_os("LOCALAPPDATA")
-            .map(|local| std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"))
-            .filter(|path| path.is_file());
+        let installed = protoncord_hook::builds::installed();
         builds.extend(installed.map(|path| ("installed".to_owned(), path)));
         let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
         let mut rows: Vec<(String, Vec<Result<usize, String>>)> = Vec::new();

@@ -17,8 +17,9 @@ mod sidebar;
 
 use crate::plugins::{self, PluginReport};
 pub(crate) use locate::{
-    Anchors, SWITCH as VISIBILITY_SWITCH, StyleFields, all_needles, find_section, find_style_debug,
-    find_switch_row, find_upload_row, find_visibility, rc_setter, rust_alloc_in, style_fields,
+    Anchors, SWITCH as VISIBILITY_SWITCH, SWITCH_R9 as VISIBILITY_SWITCH_R9, StyleFields,
+    all_needles, find_section, find_style_debug, find_switch_row, find_upload_row,
+    find_visibility, rc_setter, rust_alloc_in, style_fields,
 };
 pub(crate) use sidebar::{GROUP_LOAD as SIDEBAR_GROUP_LOAD, find_call as find_sidebar_call};
 
@@ -531,7 +532,7 @@ pub(crate) struct Patches<'a> {
 impl Patches<'_> {
     /// # Safety
     /// As for [`Image::patch`].
-    unsafe fn apply(&mut self, address: usize, bytes: &[u8]) -> Result<(), String> {
+    pub(super) unsafe fn apply(&mut self, address: usize, bytes: &[u8]) -> Result<(), String> {
         let original = self
             .image
             .read(address, bytes.len())
@@ -727,28 +728,39 @@ struct SidebarLabel {
     patch: [u8; 34],
 }
 
-const ORIGINAL_TAIL: &[u8] = &[
-    0x48, 0x8d, 0x4c, 0x24, 0x30, // lea rcx,[rsp+30h]
-    0x48, 0x89, 0x01, // mov [rcx],rax
-    0x48, 0xc7, 0x41, 0x08, 0x07, 0x00, 0x00, 0x00, // mov qword [rcx+8],7
-    0x48, 0xc7, 0x41, 0x10, 0x01, 0x00, 0x00, 0x00, // mov qword [rcx+10h],1
-    0x48, 0x83, 0x61, 0x18, 0x00, // and qword [rcx+18h],0
-    0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+20h],rcx
-    0x48, 0x8d, 0x15, // lea rdx,[rip+localization_id]
-];
+const fn original_tail(name_len: u8) -> [u8; 37] {
+    [
+        0x48, 0x8d, 0x4c, 0x24, 0x30, // lea rcx,[rsp+30h]
+        0x48, 0x89, 0x01, // mov [rcx],rax
+        0x48, 0xc7, 0x41, 0x08, name_len, 0x00, 0x00, 0x00, // mov qword [rcx+8], name_len
+        0x48, 0xc7, 0x41, 0x10, 0x01, 0x00, 0x00, 0x00, // mov qword [rcx+10h],1
+        0x48, 0x83, 0x61, 0x18, 0x00, // and qword [rcx+18h],0
+        0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+20h],rcx
+        0x48, 0x8d, 0x15, // lea rdx,[rip+localization_id]
+    ]
+}
+
+const ORIGINAL_TAIL_7: [u8; 37] = original_tail(7);
+const ORIGINAL_TAIL_11: [u8; 37] = original_tail(11);
 
 /// The page's label branch: `lea rax, [name]`, the tail above, then a load
-/// of the localization ID.
+/// of the localization ID, inside the User Settings page label switch (page 24).
 pub(crate) fn find_label(anchors: &locate::Anchors) -> Result<usize, String> {
     let image = anchors.image;
     let sites: Vec<usize> = anchors
         .labels()
         .iter()
-        .flat_map(|&(name, id)| {
+        .flat_map(|&(name, id, len)| {
+            let tail = if len == 11 {
+                &ORIGINAL_TAIL_11
+            } else {
+                &ORIGINAL_TAIL_7
+            };
             anchors.loads_of(name).filter(move |&site| {
                 image.read(site, 3) == Some(&[0x48, 0x8d, 0x05])
-                    && image.read(site + 7, ORIGINAL_TAIL.len()) == Some(ORIGINAL_TAIL)
-                    && image.rel32(site + 7 + ORIGINAL_TAIL.len()) == Some(id)
+                    && image.read(site + 7, tail.len()) == Some(tail.as_slice())
+                    && image.rel32(site + 7 + tail.len()) == Some(id)
+                    && sidebar_label(image, site).is_ok()
             })
         })
         .collect();
@@ -760,10 +772,16 @@ pub(crate) fn find_label(anchors: &locate::Anchors) -> Result<usize, String> {
 
 fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
     let name = image.rel32(site + 3);
-    let id = image.rel32(site + 7 + ORIGINAL_TAIL.len());
+    let tail_matches = if image.read(site + 7, ORIGINAL_TAIL_11.len()) == Some(&ORIGINAL_TAIL_11) {
+        name.and_then(|name| image.read(name, 11)) == Some(b"Phoenix Dev")
+    } else if image.read(site + 7, ORIGINAL_TAIL_7.len()) == Some(&ORIGINAL_TAIL_7) {
+        name.and_then(|name| image.read(name, 7)) == Some(b"Phoenix")
+    } else {
+        false
+    };
+    let id = image.rel32(site + 7 + ORIGINAL_TAIL_7.len());
     if image.read(site, 3) != Some(&[0x48, 0x8d, 0x05])
-        || image.read(site + 7, ORIGINAL_TAIL.len()) != Some(ORIGINAL_TAIL)
-        || name.and_then(|name| image.read(name, 7)) != Some(b"Phoenix")
+        || !tail_matches
         || !id.is_some_and(|id| locate::is_label_id(image, id))
     {
         return Err("Phoenix settings label loader changed".to_owned());

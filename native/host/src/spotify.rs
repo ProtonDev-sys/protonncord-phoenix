@@ -24,8 +24,8 @@ use std::{
 /// analytics event, shows the "paused while transmitting" notice and starts
 /// the `/me/player/pause` request.
 pub(crate) const AUTO_PAUSE_ANCHOR: &[u8] = b"spotify: playback auto paused";
-/// The Spotify `Account` serializer's name followed by its field names.
-pub(crate) const ACCOUNT_ANCHOR: &[u8] = b"Accountconnecteddevicesplayershow_activity";
+/// The Spotify `Account` serializer's name followed by its first field name.
+pub(crate) const ACCOUNT_ANCHOR: &[u8] = b"Accountconnected";
 /// The `premium` field's name.
 const PREMIUM_FIELD: &[u8] = b"premium";
 /// `mov r8, [reg]; mov [reg + disp32], r8`: storing the account's
@@ -40,6 +40,10 @@ type BlockFn = unsafe extern "C" fn(*mut c_void, *const [usize; 5], usize);
 /// 2498: `(state, devices, device_count, args, extra)` where `args` holds
 /// the account key and a pointer to the new `premium` value.
 type SplitFn = unsafe extern "C" fn(*mut c_void, usize, usize, *const [usize; 3], usize);
+/// 2.0.100863: `(out, state, devices, device_count, args, extra) -> out`
+/// where `args` is passed in the fifth argument slot on the stack.
+type Stack5Fn =
+    unsafe extern "C" fn(*mut c_void, usize, usize, usize, *const [usize; 3], usize) -> *mut c_void;
 
 /// Which argument the premium update takes its argument block in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,11 +52,14 @@ enum Shape {
     Block,
     /// The fourth; the devices come before it.
     Split,
+    /// The fifth (stack slot `[rsp_entry + 0x28]`), with sret in `rcx`.
+    Stack5,
 }
 
 static AUTO_PAUSE: OnceLock<AutoPauseFn> = OnceLock::new();
 static BLOCK: OnceLock<BlockFn> = OnceLock::new();
 static SPLIT: OnceLock<SplitFn> = OnceLock::new();
+static STACK5: OnceLock<Stack5Fn> = OnceLock::new();
 /// The union of every plugin's flags.
 static FLAGS: AtomicU32 = AtomicU32::new(0);
 static OWNERS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
@@ -69,31 +76,40 @@ pub(crate) struct Sites {
 /// The `premium` field's offset in `Account`, read from its serializer.
 fn premium_offset(anchors: &settings::Anchors) -> Result<u32, String> {
     let image = anchors.image;
-    let [serializer] = anchors.functions_loading(ACCOUNT_ANCHOR)[..] else {
+    let candidates = anchors.functions_loading(ACCOUNT_ANCHOR);
+    if candidates.is_empty() {
         return Err("Spotify account serializer was not found uniquely".into());
-    };
-    let body = crate::code::function(image, serializer).ok_or("Spotify account serializer is missing")?;
+    }
     // Each field is written as `lea r9, [account + offset]`, `lea rdx,
     // [name]`, the name's length in r8, then a call. The name is stored with
     // the next one after it ("premiumDevice…" in 2208, "premiumexpires_at…"
-    // in 2498), so its length tells it apart.
-    let offsets: Vec<u64> = crate::code::calls(&body)
-        .into_iter()
-        .filter(|call| {
-            call.args[2] == Value::Immediate(PREMIUM_FIELD.len() as u64)
-                && matches!(call.args[1], Value::Static(name)
-                    if image.read(name, PREMIUM_FIELD.len()) == Some(PREMIUM_FIELD))
-        })
-        .filter_map(|call| {
-            let index = body.iter().position(|i| i.ip() as usize == call.at)?;
-            body[index.saturating_sub(6)..index]
-                .iter()
-                .rev()
-                .find(|i| i.code() == Code::Lea_r64_m && i.op0_register() == Register::R9)
-                .filter(|i| !i.is_ip_rel_memory_operand() && i.memory_index() == Register::None)
-                .map(|i| i.memory_displacement64())
-        })
-        .collect();
+    // in 2498, "premiumdevices…" in 2.0.100863), so its length tells it apart.
+    // Checking all candidates loading `ACCOUNT_ANCHOR` distinguishes `Serialize`
+    // from `Deserialize` when both share the concatenated field-names literal.
+    let mut offsets: Vec<u64> = Vec::new();
+    for serializer in candidates {
+        let Some(body) = crate::code::function(image, serializer) else {
+            continue;
+        };
+        offsets.extend(
+            crate::code::calls(&body)
+                .into_iter()
+                .filter(|call| {
+                    call.args[2] == Value::Immediate(PREMIUM_FIELD.len() as u64)
+                        && matches!(call.args[1], Value::Static(name)
+                            if image.read(name, PREMIUM_FIELD.len()) == Some(PREMIUM_FIELD))
+                })
+                .filter_map(|call| {
+                    let index = body.iter().position(|i| i.ip() as usize == call.at)?;
+                    body[index.saturating_sub(6)..index]
+                        .iter()
+                        .rev()
+                        .find(|i| i.code() == Code::Lea_r64_m && i.op0_register() == Register::R9)
+                        .filter(|i| !i.is_ip_rel_memory_operand() && i.memory_index() == Register::None)
+                        .map(|i| i.memory_displacement64())
+                }),
+        );
+    }
     let [offset] = offsets[..] else {
         return Err("Spotify account serializer does not write premium".into());
     };
@@ -175,10 +191,29 @@ fn premium_store(image: &Image, function: usize) -> Option<(Shape, u32)> {
         {
             return None;
         }
-        let shape = match crate::code::argument_in(&body, at, fetch.memory_base())? {
-            Register::RDX => Shape::Block,
-            Register::R9 => Shape::Split,
-            _ => return None,
+        let shape = match crate::code::argument_in(&body, at, fetch.memory_base()) {
+            Some(Register::RDX) => Shape::Block,
+            Some(Register::R9) => Shape::Split,
+            Some(_) => return None,
+            None => {
+                // In 2.0.100863 the argument block is passed as the 5th argument
+                // on the stack (`[rsp_entry + 0x28]`), loaded into a register via
+                // `mov reg, [rbp + disp]` after pushes + `sub rsp, frame` + `lea rbp, [rsp + bias]`.
+                let base_write = crate::code::last_write(&body, at, fetch.memory_base())?;
+                let load_arg = &body[base_write];
+                if load_arg.code() != Code::Mov_r64_rm64
+                    || load_arg.op1_kind() != OpKind::Memory
+                    || load_arg.memory_index() != Register::None
+                    || load_arg.memory_base() != Register::RBP
+                {
+                    return None;
+                }
+                let expected_disp = fifth_arg_rbp_disp(&body)?;
+                if load_arg.memory_displacement64() != expected_disp {
+                    return None;
+                }
+                Shape::Stack5
+            }
         };
         Some((shape, offset))
     });
@@ -228,6 +263,14 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
                 let original =
                     protoncord_hook::hook(image, plan.premium, split_detour as *const () as usize)?;
                 let _ = SPLIT.set(std::mem::transmute::<usize, SplitFn>(original));
+            }
+            Shape::Stack5 => {
+                let original = protoncord_hook::hook(
+                    image,
+                    plan.premium,
+                    stack5_detour as *const () as usize,
+                )?;
+                let _ = STACK5.set(std::mem::transmute::<usize, Stack5Fn>(original));
             }
         }
     }
@@ -334,4 +377,50 @@ unsafe extern "C" fn split_detour(
     copy[2] = (&raw const PREMIUM_TRUE) as usize;
     // SAFETY: as above.
     unsafe { original(state, devices, count, &raw const copy, extra) }
+}
+
+/// Computes the `rbp`-relative displacement of the 5th Win64 argument (`[rsp_entry + 0x28]`)
+/// from a standard prologue (`push...; sub rsp, frame; lea rbp, [rsp + bias]`).
+fn fifth_arg_rbp_disp(body: &[iced_x86::Instruction]) -> Option<u64> {
+    let mut pushes = 0u64;
+    let mut frame = None;
+    let mut bias = None;
+    for ins in body.iter().take(16) {
+        if ins.mnemonic() == iced_x86::Mnemonic::Push && frame.is_none() {
+            pushes += 1;
+        } else if ins.mnemonic() == iced_x86::Mnemonic::Sub
+            && ins.op0_register() == Register::RSP
+            && frame.is_none()
+        {
+            frame = ins.try_immediate(1).ok();
+        } else if ins.code() == Code::Lea_r64_m
+            && ins.op0_register() == Register::RBP
+            && ins.memory_base() == Register::RSP
+        {
+            bias = Some(ins.memory_displacement64());
+            break;
+        }
+    }
+    let frame = frame?;
+    let bias = bias?;
+    Some(frame.checked_sub(bias)? + pushes * 8 + 0x28)
+}
+
+unsafe extern "C" fn stack5_detour(
+    out: *mut c_void,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    args: *const [usize; 3],
+    a6: usize,
+) -> *mut c_void {
+    let original = *STACK5.get().expect("Spotify premium original");
+    // SAFETY: as in `block_detour`.
+    if args.is_null() || !store_premium(unsafe { (*args)[2] } as *const u8) {
+        return unsafe { original(out, a2, a3, a4, args, a6) };
+    }
+    let mut copy = unsafe { args.read() };
+    copy[2] = (&raw const PREMIUM_TRUE) as usize;
+    // SAFETY: as above.
+    unsafe { original(out, a2, a3, a4, &raw const copy, a6) }
 }

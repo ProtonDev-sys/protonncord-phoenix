@@ -53,29 +53,13 @@ const MAX_ACCESSORY: usize = 300;
 const MAX_ENTRIES: usize = 1024;
 const WORKERS: usize = 2;
 
-// Offsets in Phoenix's `Message` (see projection.rs) and `ArcInner<User>`
-// (`User::serialize` writes `username` from `User + 0x30`, an `Arc<str>`,
-// and `global_name` from `User + 0x48`, an `Option<Arc<str>>`).
-const OFF_ATTACHMENTS_LEN: usize = 0x90 + 0x10;
-const OFF_EMBEDS_LEN: usize = 0xa8 + 0x10;
-// `sticker_items: Vec<StickerItem>`, as `Message`'s serializer writes it
-// in 2208 and 2498. A `StickerItem` is 0x28 bytes: the name `String` at
-// +0x00, the ID at +0x18 and the format at +0x20.
-pub(crate) const OFF_STICKERS: usize = 0xd8;
+// `StickerItem` is 0x28 bytes: the name `String` at +0x00, the ID at +0x18
+// and the format at +0x20. `Message` and `ArcInner<User>` field offsets come
+// from `projection::message_layout()`.
 const STICKER_SIZE: usize = 0x28;
 const STICKER_ID: usize = 0x18;
 /// Discord allows three stickers on a message.
 const MAX_STICKERS: usize = 3;
-const OFF_AUTHOR: usize = 0x1c0;
-const OFF_CONTENT: usize = projection::OFF_CONTENT;
-pub(crate) const OFF_MESSAGE_ID: usize = 0x1d8;
-const OFF_CHANNEL_ID: usize = 0x1e0;
-const OFF_FLAGS: usize = projection::OFF_FLAGS;
-const OFF_KIND: usize = 0x29d;
-pub(crate) const OFF_ROW_MESSAGE: usize = 0x7c0;
-const OFF_USER_ID: usize = 0x50;
-const OFF_USER_NAME: usize = 0x40;
-const OFF_USER_GLOBAL_NAME: usize = 0x58;
 /// Discord's epoch, in milliseconds since 1970.
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
 
@@ -569,24 +553,25 @@ unsafe fn arc_str<'a>(at: *const u8, limit: usize) -> Option<&'a [u8]> {
 /// # Safety
 /// `msg` must point at a live Phoenix `Message`.
 pub(crate) unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
-    let id = unsafe { msg.add(OFF_MESSAGE_ID).cast::<u64>().read() };
-    let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
-    let author = unsafe { msg.add(OFF_AUTHOR).cast::<usize>().read() };
+    let layout = projection::message_layout();
+    let id = unsafe { msg.add(layout.message_id).cast::<u64>().read() };
+    let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
+    let author = unsafe { msg.add(layout.author).cast::<usize>().read() };
     if id == 0 || channel == 0 || author < 0x10000 {
         return None;
     }
-    let content = unsafe { arc_str(msg.add(OFF_CONTENT), MAX_TEXT) }.unwrap_or_default();
+    let content = unsafe { arc_str(msg.add(layout.content), MAX_TEXT) }.unwrap_or_default();
     // Secure Messaging draws its envelopes; renderers are never given them.
     if projection::looks_like_pcem(content) {
         return None;
     }
     let mut revision = fnv(0xcbf2_9ce4_8422_2325, content);
     for word in [
-        u64::from(unsafe { msg.add(OFF_FLAGS).cast::<u32>().read() }),
-        u64::from(unsafe { msg.add(OFF_KIND).read() }),
-        unsafe { msg.add(OFF_ATTACHMENTS_LEN).cast::<u64>().read() },
-        unsafe { msg.add(OFF_EMBEDS_LEN).cast::<u64>().read() },
-        unsafe { msg.add(OFF_STICKERS + 0x10).cast::<u64>().read() },
+        u64::from(unsafe { msg.add(layout.flags).cast::<u32>().read() }),
+        u64::from(unsafe { msg.add(layout.kind).read() }),
+        unsafe { msg.add(layout.attachments + 0x10).cast::<u64>().read() },
+        unsafe { msg.add(layout.embeds + 0x10).cast::<u64>().read() },
+        unsafe { msg.add(layout.stickers + 0x10).cast::<u64>().read() },
         author as u64,
     ] {
         revision = fnv(revision, &word.to_le_bytes());
@@ -597,12 +582,13 @@ pub(crate) unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
 /// # Safety
 /// As [`identify`].
 pub(crate) unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
-    let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
-    let user = unsafe { msg.add(OFF_AUTHOR).cast::<*const u8>().read() };
+    let layout = projection::message_layout();
+    let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
+    let user = unsafe { msg.add(layout.author).cast::<*const u8>().read() };
     let text = |bytes: Option<&[u8]>| bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-    let content = text(unsafe { arc_str(msg.add(OFF_CONTENT), MAX_TEXT) }).unwrap_or_default();
-    let username = text(unsafe { arc_str(user.add(OFF_USER_NAME), 256) }).unwrap_or_default();
-    let global_name = text(unsafe { arc_str(user.add(OFF_USER_GLOBAL_NAME), 256) });
+    let content = text(unsafe { arc_str(msg.add(layout.content), MAX_TEXT) }).unwrap_or_default();
+    let username = text(unsafe { arc_str(user.add(layout.user_name), 256) }).unwrap_or_default();
+    let global_name = text(unsafe { arc_str(user.add(layout.user_global_name), 256) });
     let bot = blocked_messages::arc_user_bot_offset().is_some_and(|offset| unsafe { user.add(offset).read() } != 0);
     let count = |offset: usize| {
         let count = unsafe { msg.add(offset).cast::<usize>().read() };
@@ -612,15 +598,15 @@ pub(crate) unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
         id,
         channel,
         guild: 0,
-        author: unsafe { user.add(OFF_USER_ID).cast::<u64>().read() },
+        author: unsafe { user.add(layout.user_id).cast::<u64>().read() },
         username,
         global_name,
         bot,
         content,
-        kind: unsafe { msg.add(OFF_KIND).read() },
-        flags: unsafe { msg.add(OFF_FLAGS).cast::<u32>().read() },
-        attachments: count(OFF_ATTACHMENTS_LEN)?,
-        embeds: count(OFF_EMBEDS_LEN)?,
+        kind: unsafe { msg.add(layout.kind).read() },
+        flags: unsafe { msg.add(layout.flags).cast::<u32>().read() },
+        attachments: count(layout.attachments + 0x10)?,
+        embeds: count(layout.embeds + 0x10)?,
         stickers: unsafe { stickers(msg) },
     })
 }
@@ -630,7 +616,8 @@ pub(crate) unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
 /// # Safety
 /// As [`identify`].
 pub(crate) unsafe fn stickers(msg: *const u8) -> Vec<Sticker> {
-    let [capacity, pointer, length] = unsafe { msg.add(OFF_STICKERS).cast::<[usize; 3]>().read() };
+    let layout = projection::message_layout();
+    let [capacity, pointer, length] = unsafe { msg.add(layout.stickers).cast::<[usize; 3]>().read() };
     if length == 0 || length > MAX_STICKERS || length > capacity || !menus::readable(pointer, length * STICKER_SIZE) {
         return Vec::new();
     }
@@ -715,7 +702,8 @@ pub(crate) fn should_force_row(this: *const c_void) -> bool {
     if !REBUILDS.load(Ordering::Acquire) {
         return false;
     }
-    let Some(id) = row_message(this).map(|msg| unsafe { msg.add(OFF_MESSAGE_ID).cast::<u64>().read() }) else {
+    let layout = projection::message_layout();
+    let Some(id) = row_message(this).map(|msg| unsafe { msg.add(layout.message_id).cast::<u64>().read() }) else {
         return false;
     };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -730,7 +718,8 @@ fn row_message(this: *const c_void) -> Option<*const u8> {
     if (this as usize) < 0x10000 {
         return None;
     }
-    let arc = unsafe { this.cast::<u8>().add(OFF_ROW_MESSAGE).cast::<usize>().read() };
+    let layout = projection::message_layout();
+    let arc = unsafe { this.cast::<u8>().add(layout.row_arc).cast::<usize>().read() };
     (arc >= 0x10000).then_some((arc + 16) as *const u8)
 }
 
@@ -766,9 +755,10 @@ pub(crate) unsafe fn prepare_row(
     let (message, prepared_message) = match drawn {
         Some(drawn) => drawn,
         None => {
-            let channel = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
+            let layout = projection::message_layout();
+            let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
             let author = unsafe {
-                msg.add(OFF_AUTHOR).cast::<*const u8>().read().add(OFF_USER_ID).cast::<u64>().read()
+                msg.add(layout.author).cast::<*const u8>().read().add(layout.user_id).cast::<u64>().read()
             };
             let built = unsafe {
                 projection::rebuild_with_text(
@@ -880,13 +870,14 @@ mod tests {
             &[name.capacity(), name.as_ptr() as usize, name.len()].map(usize::to_le_bytes).concat(),
         );
         item[STICKER_ID..STICKER_ID + 8].copy_from_slice(&749_054_660_769_218_631u64.to_le_bytes());
-        let mut message = vec![0u8; 0x2a0];
-        message[OFF_STICKERS..OFF_STICKERS + 24]
+        let layout = projection::message_layout();
+        let mut message = vec![0u8; layout.message_size];
+        message[layout.stickers..layout.stickers + 24]
             .copy_from_slice(&[1usize, item.as_ptr() as usize, 1].map(usize::to_le_bytes).concat());
         let read = unsafe { stickers(message.as_ptr()) };
         assert_eq!(read, vec![Sticker { id: 749_054_660_769_218_631, name: "Wave".into() }]);
         // Too many to be a message's stickers: nothing.
-        message[OFF_STICKERS + 16..OFF_STICKERS + 24].copy_from_slice(&9usize.to_le_bytes());
+        message[layout.stickers + 16..layout.stickers + 24].copy_from_slice(&9usize.to_le_bytes());
         assert!(unsafe { stickers(message.as_ptr()) }.is_empty());
     }
 

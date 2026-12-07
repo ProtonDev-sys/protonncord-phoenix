@@ -43,14 +43,18 @@ pub(crate) struct Found {
 }
 
 const LARGE_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
-// The builder's frame differs between builds (2208, 2498); what it reads
+// The builder's frame differs between builds (2208, 2498, 2.0.100863); what it reads
 // from the options and the message does not.
-const MENU_OPTIONS: Pattern = Pattern::new("48 8B 85 ?? ?? 00 00 48 8B 88 88 00 00 00");
+const MENU_OPTIONS: [Pattern; 2] = [
+    Pattern::new("48 8B 85 ?? ?? 00 00 48 8B 88 88 00 00 00"),
+    Pattern::new("48 8B 8D ?? ?? 00 00 48 8B 81 88 00 00 00"),
+];
 const MENU_MESSAGE_FIELD: Pattern = Pattern::new("48 8D 4A 70 E8 ?? ?? ?? ?? 90 48 89");
 /// The message's ID and channel, read one at a time (2208) or as a pair
-/// (2498).
+/// (2498 at +0x1d8, 2.0.100863 at +0x1e8).
 const MENU_MESSAGE_IDS: Pattern = Pattern::new("4C 8B B8 D8 01 00 00 4C 8B B0 E0 01 00 00");
 const MENU_MESSAGE_ID_PAIR: Pattern = Pattern::new("0F 10 ?? D8 01 00 00");
+const MENU_MESSAGE_ID_PAIR_V2: Pattern = Pattern::new("0F 10 ?? E8 01 00 00");
 /// The server menu's builder has a fixed frame.
 const SMALL_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00");
 /// The user menu's builder keeps the user's ID (`rdx`) in its frame.
@@ -58,10 +62,12 @@ const USER_MENU_ID: Pattern = Pattern::new("48 89 95 ?? ?? 00 00");
 /// The channel menu's builder keeps its arguments, the channel's ID in
 /// `r14`, and passes them to its helper.
 const CHANNEL_MENU_ID: Pattern = Pattern::new("4D 89 ?? 4C 89 C6 49 89 D6 48 89 CF 48 89 D1");
-/// The server menu's builder keeps the server's ID in `r14`, its list and
-/// the window in its frame.
-const GUILD_MENU_ID: Pattern =
-    Pattern::new("45 89 ?? 49 89 D6 48 89 8D ?? ?? 00 00 4C 89 8D ?? ?? 00 00 4C 89 C9");
+/// The server menu's builder keeps the server's ID in `r14`, its list (`rcx`)
+/// in the frame (2498) or `r12` (2.0.100863), and the window (`r9`) in its frame.
+const GUILD_MENU_ID: [Pattern; 2] = [
+    Pattern::new("45 89 ?? 49 89 D6 48 89 8D ?? ?? 00 00 4C 89 8D ?? ?? 00 00 4C 89 C9"),
+    Pattern::new("44 89 ?? 49 89 D6 49 89 ?? 4C 89 8D ?? ?? 00 00 4C 89 C9"),
+];
 /// The role menu's builder is `fn(out, server: Option<GuildId>, role, ...)`,
 /// the server as a tag (`rdx`, 1 for one) and an ID (`r8`): it keeps them,
 /// the role (`r9`) and `out` (`mov r14, r9; mov r15, r8; mov rsi, rdx; mov
@@ -71,12 +77,15 @@ const GUILD_MENU_ID: Pattern =
 const ROLE_MENU_ARGS: Pattern = Pattern::new("4D 89 CE 4D 89 C7 48 89 D6 48 89 CB");
 const ROLE_MENU_IN_SERVER: Pattern = Pattern::new("48 83 FE 01");
 const ROLE_MENU_NONE: Pattern = Pattern::new("48 83 0B FF");
-/// The menu of a role in a profile is `fn(out, &RoleId) -> out`, a function
-/// of under 256 bytes: it keeps its arguments (`mov rsi, rdx; mov rbx,
-/// rcx`) and builds its one item, Copy Role ID, with the role's ID (`mov
-/// rdx, [rsi]; lea rcx, [rbp - 0x60]; call`).
+/// The menu of a role in a profile is either a standalone helper
+/// `fn(out, &RoleId) -> out` of under 256 bytes (2498), or inlined into the
+/// right-click closure of under 512 bytes (2.0.100863) that reads `*r12`
+/// (loaded from `*(*rcx)`), builds the single `Copy Role ID` item, and passes
+/// `&Vec<MenuItem>` in `[rsp + 0x28]` to `open_context_menu`.
 const PROFILE_ROLE_ARGS: Pattern = Pattern::new("48 89 D6 48 89 CB");
 const PROFILE_ROLE_ITEM: Pattern = Pattern::new("48 8B 16 48 8D 4D A0 E8");
+const PROFILE_ROLE_INLINED_ITEM: Pattern = Pattern::new("49 8B 14 24 48 8D 4D B0 E8");
+const PROFILE_ROLE_INLINED_LIST: Pattern = Pattern::new("48 8D 8D ?? ?? 00 00 48 89 4C 24 28");
 /// The message menu's builder adds Copy Link and Open Link when the
 /// options' link (a `String` at 0x30, absent as a capacity of -1) is there,
 /// copying its text (0x38) and its kind (0x48). 2208 loads a byte from its
@@ -93,8 +102,11 @@ const MENU_MEDIA_OPTION: Pattern = Pattern::new("8B ?? 98 00 00 00");
 const MENU_MEDIA_KIND: Pattern = Pattern::new("10 8D 48 FE 83 F9 03 0F 82");
 /// It adds the emoji and sticker items when the options' expression (at
 /// 0x50, none as -2) is there: `lea r8, [options + 0x50]; cmp qword
-/// [options + 0x50], -2; jne`.
-const MENU_EMOJI_OPTION: Pattern = Pattern::new("8D ?? 50 ?? 83 ?? 50 FE 75");
+/// [options + 0x50], -2; [optional frame spill]; jne`.
+const MENU_EMOJI_OPTION: [Pattern; 2] = [
+    Pattern::new("8D ?? 50 ?? 83 ?? 50 FE 75"),
+    Pattern::new("8D ?? 50 ?? 83 ?? 50 FE ?? ?? ?? ?? ?? 00 00 75"),
+];
 /// Where Phoenix reads a media item's link: its `url` (`ptr`, `len` at
 /// 0x90) when the proxy link (0xd0) is absent, and its content type at
 /// 0x148, in the function that gives the link to open.
@@ -114,38 +126,65 @@ fn unique(candidates: impl IntoIterator<Item = usize>, name: &str) -> Site {
 }
 
 pub(crate) fn find(anchors: &settings::Anchors) -> Found {
+    let image = anchors.image;
     let menu = unique(
-        anchors.functions_loading(MENU_ANCHOR),
+        anchors
+            .functions_loading(MENU_ANCHOR)
+            .into_iter()
+            .filter(|&site| at(image, site, LARGE_ENTRY)),
         "message context menu",
     );
     let content = crate::projection::find_content(anchors);
     let row = crate::projection::find_row(anchors);
-    let image = anchors.image;
     let loading_all = |texts: [&[u8]; 2]| -> Vec<usize> {
         let [first, second] = texts.map(|text| anchors.functions_loading(text));
         first.into_iter().filter(|function| second.contains(function)).collect()
     };
     let user = unique(anchors.functions_loading(USER_MENU_ANCHOR), "user menu");
-    // The builder calls its helper, which loads the same labels.
+    // The builder calls its helper (2498), or is the unique large entry
+    // matching `CHANNEL_MENU_ID` (2.0.100863).
     let channels = loading_all(CHANNEL_MENU_ANCHORS);
-    let channel = unique(
-        channels.iter().copied().filter(|&function| {
+    let channel_callers: Vec<usize> = channels
+        .iter()
+        .copied()
+        .filter(|&function| {
             code::call_targets(image, function)
                 .is_some_and(|targets| channels.iter().any(|other| *other != function && targets.contains(other)))
-        }),
-        "channel menu",
-    );
+        })
+        .collect();
+    let channel = if !channel_callers.is_empty() {
+        unique(channel_callers, "channel menu")
+    } else {
+        unique(
+            channels
+                .into_iter()
+                .filter(|&function| at(image, function, LARGE_ENTRY) && in_prologue(image, function, CHANNEL_MENU_ID)),
+            "channel menu",
+        )
+    };
     let guild = unique(loading_all(GUILD_MENU_ANCHORS), "server menu");
     let role = unique(anchors.functions_loading(ROLE_MENU_ANCHOR), "role menu");
     let copy_role_id = anchors.functions_loading(COPY_ROLE_ID_ANCHOR);
-    let profile_role = unique(
-        image
-            .call_references(&copy_role_id)
-            .into_iter()
-            .filter_map(|(_, call)| image.function(call).map(|(start, _)| start))
-            .filter(|&function| is_profile_role_menu(image, function)),
-        "profile role menu",
-    );
+    let copy_role_callers: Vec<usize> = image
+        .call_references(&copy_role_id)
+        .into_iter()
+        .filter_map(|(_, call)| image.function(call).map(|(start, _)| start))
+        .collect();
+    let direct_profile_roles: Vec<usize> = copy_role_callers
+        .iter()
+        .copied()
+        .filter(|&function| is_profile_role_menu(image, function))
+        .collect();
+    let profile_role = if !direct_profile_roles.is_empty() {
+        unique(direct_profile_roles, "profile role menu")
+    } else {
+        unique(
+            copy_role_callers
+                .into_iter()
+                .filter(|&function| inlined_profile_role_open_target(image, function).is_some()),
+            "profile role menu",
+        )
+    };
     Found { menu, content, row, others: [user, channel, guild, role, profile_role] }
 }
 
@@ -155,6 +194,19 @@ fn is_profile_role_menu(image: &Image, function: usize) -> bool {
     image.function(function).is_some_and(|(start, end)| start == function && end - start < 0x100)
         && in_prologue(image, function, PROFILE_ROLE_ARGS)
         && has(image, function, PROFILE_ROLE_ITEM)
+}
+
+/// In 2.0.100863, the profile role menu builder is inlined into the right-click
+/// closure (`< 0x200` bytes). Returns the `open_context_menu` target called
+/// right after passing `&Vec<MenuItem>` in `[rsp + 0x28]`.
+fn inlined_profile_role_open_target(image: &Image, function: usize) -> Option<usize> {
+    if !image.function(function).is_some_and(|(start, end)| start == function && end - start < 0x200)
+        || !has(image, function, PROFILE_ROLE_INLINED_ITEM)
+    {
+        return None;
+    }
+    let list_store = first_match(image, function, PROFILE_ROLE_INLINED_LIST)?;
+    calls_after(image, function, list_store).ok()?.first().map(|call| call.target)
 }
 
 fn at(image: &Image, address: usize, pattern: Pattern) -> bool {
@@ -186,6 +238,9 @@ pub(crate) struct Plan {
     /// The user, channel, server and role menus' builders, and the profile's
     /// role menu's, or why each is not the code its hook expects.
     others: [Result<usize, String>; 5],
+    /// When the profile role menu is inlined into its click closure
+    /// (2.0.100863), the `open_context_menu` target that receives `&Vec<Item>`.
+    inlined_profile_role_open: Option<usize>,
     /// Whether the message menu's options hold the image and the link it
     /// was opened on where the host reads them, or why not.
     media: Result<(), String>,
@@ -249,9 +304,13 @@ fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String>
                 && in_prologue(image, function, CHANNEL_MENU_ID)
                 && loads(&CHANNEL_MENU_ANCHORS)
         }
-        2 => at(image, function, SMALL_ENTRY) && in_prologue(image, function, GUILD_MENU_ID) && loads(&GUILD_MENU_ANCHORS),
+        2 => {
+            at(image, function, SMALL_ENTRY)
+                && GUILD_MENU_ID.iter().any(|&p| in_prologue(image, function, p))
+                && loads(&GUILD_MENU_ANCHORS)
+        }
         4 => {
-            is_profile_role_menu(image, function)
+            (is_profile_role_menu(image, function) || inlined_profile_role_open_target(image, function).is_some())
                 && code::call_targets(image, function).is_some_and(|targets| {
                     targets.iter().any(|&target| code::loads_text(image, target, COPY_ROLE_ID_ANCHOR).is_some())
                 })
@@ -281,21 +340,34 @@ impl Plan {
 pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, others: [&Site; 5]) -> Result<Plan, String> {
     let menu = menu.clone()?;
     if !at(image, menu, LARGE_ENTRY)
-        || !has(image, menu, MENU_OPTIONS)
+        || !MENU_OPTIONS.iter().any(|&p| has(image, menu, p))
         || !has(image, menu, MENU_MESSAGE_FIELD)
-        || !(has(image, menu, MENU_MESSAGE_IDS) || has(image, menu, MENU_MESSAGE_ID_PAIR))
+        || !(has(image, menu, MENU_MESSAGE_IDS)
+            || has(image, menu, MENU_MESSAGE_ID_PAIR)
+            || has(image, menu, MENU_MESSAGE_ID_PAIR_V2))
         || code::loads_text(image, menu, MENU_ANCHOR).is_none()
     {
         return Err("message menu ABI changed".into());
     }
 
-    let copy =
-        code::loads_text(image, menu, b"copy-text").ok_or("Copy Text menu item is missing")?;
+    let (copy, expect_copy_icon) = match code::loads_text(image, menu, b"copy-text") {
+        Some(at) => (at, true),
+        None => (
+            code::loads_text(image, menu, b"copy-native-link")
+                .ok_or("Copy Text menu item is missing")?,
+            false,
+        ),
+    };
     let copies = calls_after(image, menu, copy)?;
     let [id, icon, append, ..] = copies.as_slice() else {
         return Err("Copy Text builders changed".into());
     };
-    if !at(image, icon.at - 5, Pattern::new("66 41 B8 99 00")) {
+    let expected_icon_pat = if expect_copy_icon {
+        Pattern::new("66 41 B8 99 00")
+    } else {
+        Pattern::new("66 41 B8 ?? ??")
+    };
+    if !at(image, icon.at - 5, expected_icon_pat) {
         return Err("Copy Text menu structure changed".into());
     }
     let chain = |callee, index| {
@@ -303,7 +375,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     };
     let read_u32 = |address: usize| image.read(address, 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize);
     // The push copies one item (`mov ecx, size; ...; rep movsb`): 0x1f8
-    // bytes in 2208, 0x210 in 2498.
+    // bytes in 2208, 0x210 in 2498/2.0.100863.
     let size = first_match(image, append.target, Pattern::new("B9 ?? ?? 00 00 48 8B 75 F0 F3 A4"))
         .and_then(|at| read_u32(at + 1))
         .filter(|&size| (0x100..=MAX_ITEM).contains(&size) && size % 8 == 0)
@@ -318,8 +390,9 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         .ok_or("menu item icon ABI changed")?;
     // The disabled flag follows the icon by 0x15 bytes in both builds.
     let layout = Layout { size, icon: icon_offset, disabled: icon_offset + 0x15 };
-    let copy_builder =
-        code::loads_text(image, menu, b"COPY_TEXT").ok_or("Copy Text label is missing")?;
+    let copy_builder = code::loads_text(image, menu, b"COPY_TEXT")
+        .or_else(|| code::loads_text(image, menu, b"COPY_IMAGE_MENU_ITEM"))
+        .ok_or("Copy Text label is missing")?;
     let copy_builder = calls_after(image, menu, copy_builder)?
         .get(1)
         .ok_or("Copy Text builder is missing")?
@@ -329,27 +402,56 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         .and_then(|target| chain(target, 0))
         .filter(|&target| at(image, target, ITEM_BASE))
         .ok_or("menu item builder ABI changed")?;
-    let icons = ICONS.map(|id| icon_of(image, menu, icon.target, id));
+    let helper_menu = code::call_targets(image, menu).and_then(|targets| {
+        targets
+            .into_iter()
+            .find(|&target| code::loads_text(image, target, b"copy-text").is_some())
+    });
+    let icons = ICONS.map(|id| {
+        icon_of(image, menu, icon.target, id)
+            .or_else(|| helper_menu.and_then(|helper| icon_of(image, helper, icon.target, id)))
+            .or_else(|| (id == b"copy-text").then(|| icon_of(image, menu, icon.target, b"copy")).flatten())
+            .or_else(|| (id == b"copy-link").then(|| icon_of(image, menu, icon.target, b"copy-native-link")).flatten())
+    });
     let others = [0, 1, 2, 3, 4].map(|index| plan_other(image, index, others[index]));
+    let inlined_profile_role_open = others[PROFILE_ROLE]
+        .as_ref()
+        .ok()
+        .and_then(|&site| (!is_profile_role_menu(image, site)).then(|| inlined_profile_role_open_target(image, site)).flatten());
     let link = if MENU_LINK_OPTION.iter().any(|&pattern| has(image, menu, pattern)) {
         Ok(())
     } else {
         Err("the message menu's link ABI changed".to_owned())
     };
     let media = if reads_media(image, menu) { Ok(()) } else { Err("the message menu's image ABI changed".to_owned()) };
-    let emoji = if has(image, menu, MENU_EMOJI_OPTION) { Ok(()) } else { Err("the message menu's emoji ABI changed".to_owned()) };
+    let emoji = if MENU_EMOJI_OPTION.iter().any(|&pattern| has(image, menu, pattern)) {
+        Ok(())
+    } else {
+        Err("the message menu's emoji ABI changed".to_owned())
+    };
 
     let parse = (|| {
         let (content, row) = (content.clone()?, row.clone()?);
-        crate::projection::row(image, row)?;
+        let (_, _, msg_layout) = crate::projection::row_with_layout(image, row)?;
         let toggle = crate::projection::content_toggle(image, content)
             .ok_or("message rendering anchor changed")?;
-        // The parser is given the toggle's answer, two calls on.
-        let parser = calls_after(image, content, toggle)?
+        // The parser is given the toggle's answer, two calls on. In 2.0.100863
+        // it is wrapped in a short helper that tail-jumps to the real parser.
+        let mut parser = calls_after(image, content, toggle)?
             .get(1)
             .ok_or("message parser is missing")?
             .target;
-        markdown_cache(image, parser)
+        if let Some(body) = code::function(image, parser)
+            && let Some(last) = body.last()
+            && last.mnemonic() == iced_x86::Mnemonic::Jmp
+            && last.op0_kind() == OpKind::NearBranch64
+        {
+            let tail = last.near_branch64() as usize;
+            if image.function(tail).is_some_and(|(start, _)| start == tail) {
+                parser = tail;
+            }
+        }
+        markdown_cache(image, parser, msg_layout)
     })();
 
     Ok(Plan {
@@ -359,6 +461,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         item_id: id.target,
         layout,
         others,
+        inlined_profile_role_open,
         media,
         link,
         emoji,
@@ -381,11 +484,17 @@ fn reads_media(image: &Image, menu: usize) -> bool {
 /// &text, track)` with the key and text in the parser's frame, and where
 /// the message ID is in the key. The parser fills the key itself (2208), or
 /// has the first function it calls fill one and copies it whole (2498).
-fn markdown_cache(image: &Image, parser: usize) -> Result<(usize, usize), String> {
+fn markdown_cache(
+    image: &Image,
+    parser: usize,
+    msg_layout: &crate::projection::MessageLayout,
+) -> Result<(usize, usize), String> {
     let changed = || "message parser changed".to_owned();
     let body = code::function(image, parser).ok_or_else(changed)?;
     let calls = code::calls(&body);
-    let in_frame = |value: code::Value| matches!(value, code::Value::Frame(Register::RSP, _));
+    let in_frame = |value: code::Value| {
+        matches!(value, code::Value::Frame(Register::RSP | Register::RBP, _))
+    };
     let caches: Vec<&code::Call> = calls
         .iter()
         .filter(|call| in_frame(call.args[0]) && in_frame(call.args[2]) && in_frame(call.args[3]))
@@ -396,7 +505,7 @@ fn markdown_cache(image: &Image, parser: usize) -> Result<(usize, usize), String
     let code::Value::Frame(_, key) = cache.args[2] else {
         return Err(changed());
     };
-    let (filler, copied) = if message_id_store(&body).is_some() {
+    let (filler, copied) = if message_id_store(&body, msg_layout.message_id).is_some() {
         (body, false)
     } else {
         let first = calls.first().filter(|call| call.at < cache.at && in_frame(call.args[0])).ok_or_else(changed)?;
@@ -404,13 +513,13 @@ fn markdown_cache(image: &Image, parser: usize) -> Result<(usize, usize), String
     };
     // The text given is the message's content.
     if !filler.iter().any(|instruction| {
-        instruction.code() == Code::Add_rm64_imm32 && instruction.immediate(1) == CONTENT as u64
+        instruction.code() == Code::Add_rm64_imm32 && instruction.immediate(1) == msg_layout.content as u64
     }) {
         return Err("message parser input changed".into());
     }
-    let (base, displacement) = message_id_store(&filler).ok_or_else(changed)?;
+    let (base, displacement) = message_id_store(&filler, msg_layout.message_id).ok_or_else(changed)?;
     let offset = match (copied, base) {
-        (false, Register::RSP) => displacement - key,
+        (false, Register::RSP | Register::RBP) => displacement - key,
         (true, Register::RCX) => displacement,
         _ => return Err(changed()),
     };
@@ -422,14 +531,14 @@ fn markdown_cache(image: &Image, parser: usize) -> Result<(usize, usize), String
 }
 
 /// Where `body` stores the message ID it loads: the first store of the
-/// register `mov reg, [message + MESSAGE_ID]` filled, as `(base,
+/// register `mov reg, [message + message_id]` filled, as `(base,
 /// displacement)`. A store through rcx counts only while rcx is still the
 /// first argument.
-fn message_id_store(body: &[iced_x86::Instruction]) -> Option<(Register, i64)> {
+fn message_id_store(body: &[iced_x86::Instruction], message_id: usize) -> Option<(Register, i64)> {
     let loaded = body.iter().position(|instruction| {
         instruction.code() == Code::Mov_r64_rm64
             && instruction.op1_kind() == OpKind::Memory
-            && instruction.memory_displacement64() == MESSAGE_ID as u64
+            && instruction.memory_displacement64() == message_id as u64
     })?;
     let register = body[loaded].op0_register();
     let store = (loaded + 1..body.len()).find(|&at| {
@@ -603,6 +712,31 @@ unsafe extern "C" fn role_menu(
     result
 }
 
+type OpenMenuFn = unsafe extern "C" fn(Ptr, Ptr, f32, f32, usize, Ptr) -> usize;
+static PROFILE_ROLE_OPEN: OnceLock<OpenMenuFn> = OnceLock::new();
+
+thread_local! {
+    static INLINED_PROFILE_ROLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn add_profile_role_items(list: Ptr, id: u64) {
+    let kind = OTHER_MENUS[PROFILE_ROLE];
+    let _ = std::panic::catch_unwind(|| {
+        let found = crate::events::store().and_then(|store| crate::members::role_anywhere(store, id));
+        let target = menus::Target {
+            role: Some(menus::RoleTarget {
+                id,
+                guild_id: found.as_ref().map(|(guild, _)| *guild),
+                name: found.as_ref().map(|(_, known)| known.name.clone()),
+                color: found.map(|(_, known)| known.color),
+            }),
+            ..menus::Target::default()
+        };
+        // SAFETY: the checked builder/opener holds a live Vec<Item> at `list`.
+        unsafe { add_plugin_items(list, &[kind], target) }
+    });
+}
+
 /// The menu of a role in a profile: `fn(out, &RoleId)`. It knows no
 /// server, so the role's is found in the client state.
 unsafe extern "C" fn profile_role_menu(
@@ -623,22 +757,55 @@ unsafe extern "C" fn profile_role_menu(
     // SAFETY: the original builder, called as Phoenix called it.
     let result = unsafe { OTHER[PROFILE_ROLE].get().expect("menu original")(out, role, a, b, c, d, e, f, g, h) };
     if id != 0 {
-        let _ = std::panic::catch_unwind(|| {
-            let found = crate::events::store().and_then(|store| crate::members::role_anywhere(store, id));
-            let target = menus::Target {
-                role: Some(menus::RoleTarget {
-                    id,
-                    guild_id: found.as_ref().map(|(guild, _)| *guild),
-                    name: found.as_ref().map(|(_, known)| known.name.clone()),
-                    color: found.map(|(_, known)| known.color),
-                }),
-                ..menus::Target::default()
-            };
-            // SAFETY: the checked builder returned its items in `out`.
-            unsafe { add_plugin_items(out, &[kind], target) }
-        });
+        add_profile_role_items(out, id);
     }
     result
+}
+
+/// 2.0.100863 inlined profile role click closure: stashes the role ID from
+/// `*(*closure_env)` while `inlined_profile_role_open` intercepts `&Vec<Item>`.
+unsafe extern "C" fn inlined_profile_role_closure(
+    closure: Ptr,
+    a: u64,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+    g: usize,
+    h: usize,
+    i: usize,
+) -> Ptr {
+    let kind = OTHER_MENUS[PROFILE_ROLE];
+    let id = if menus::wanted(kind) {
+        protoncord_hook::memory::read_usize(closure as usize)
+            .and_then(|slot| protoncord_hook::memory::read_usize(slot))
+            .and_then(|role_ptr| protoncord_hook::memory::read_usize(role_ptr))
+            .unwrap_or(0) as u64
+    } else {
+        0
+    };
+    let previous = INLINED_PROFILE_ROLE.replace(id);
+    // SAFETY: forwards to the original right-click closure.
+    let result = unsafe { OTHER[PROFILE_ROLE].get().expect("menu original")(closure, a, b, c, d, e, f, g, h, i) };
+    INLINED_PROFILE_ROLE.set(previous);
+    result
+}
+
+unsafe extern "C" fn inlined_profile_role_open(
+    a: Ptr,
+    b: Ptr,
+    x: f32,
+    y: f32,
+    e: usize,
+    list: Ptr,
+) -> usize {
+    let id = INLINED_PROFILE_ROLE.replace(0);
+    if id != 0 && !list.is_null() {
+        add_profile_role_items(list, id);
+    }
+    // SAFETY: forwards to Phoenix's open_context_menu.
+    unsafe { PROFILE_ROLE_OPEN.get().expect("profile role open original")(a, b, x, y, e, list) }
 }
 
 const OTHER_DETOURS: [OtherFn; 5] = [user_menu, channel_menu, guild_menu, role_menu, profile_role_menu];
@@ -663,8 +830,28 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             Err(why) => Err(why),
         };
         let _ = TRANSLATE.set(translate);
+        let inlined_open = plan.inlined_profile_role_open;
         let others = plan.others.into_iter().enumerate().map(|(index, site)| {
-            let orig = protoncord_hook::hook(image, site?, OTHER_DETOURS[index] as usize)?;
+            let site = site?;
+            if index == PROFILE_ROLE
+                && let Some(open_target) = inlined_open
+            {
+                let open_orig = protoncord_hook::hook(
+                    image,
+                    open_target,
+                    inlined_profile_role_open as *const () as usize,
+                )?;
+                let _ = PROFILE_ROLE_OPEN.set(std::mem::transmute::<usize, OpenMenuFn>(open_orig));
+                let orig = protoncord_hook::hook(
+                    image,
+                    site,
+                    inlined_profile_role_closure as *const () as usize,
+                )?;
+                let _ = OTHER[index].set(std::mem::transmute::<usize, OtherFn>(orig));
+                menus::support(OTHER_MENUS[index]);
+                return Ok(());
+            }
+            let orig = protoncord_hook::hook(image, site, OTHER_DETOURS[index] as usize)?;
             let _ = OTHER[index].set(std::mem::transmute::<usize, OtherFn>(orig));
             menus::support(OTHER_MENUS[index]);
             Ok(())
@@ -694,17 +881,12 @@ thread_local! {
     static MENU_MESSAGE: RefCell<Option<MenuMessage>> = const { RefCell::new(None) };
 }
 
-// Message layout used by the native menu and the text cache. The content
-// pair is an Arc<str>, with sixteen bytes of reference counts before the text.
-const CONTENT: usize = 0x1c8;
-const MESSAGE_ID: usize = 0x1d8;
-const CHANNEL_ID: usize = 0x1e0;
-
 unsafe fn menu_message(options: Ptr) -> Option<MenuMessage> {
     if !registered() {
         return None;
     }
     let account = send::account()?;
+    let layout = crate::projection::message_layout();
     // SAFETY: menu construction owns these populated options and keeps the
     // source Message alive until the builder returns.
     let message = unsafe { options.cast::<u8>().add(0x70).cast::<*const u8>().read() };
@@ -714,11 +896,11 @@ unsafe fn menu_message(options: Ptr) -> Option<MenuMessage> {
     let key = unsafe {
         Message {
             account,
-            channel: message.add(CHANNEL_ID).cast::<u64>().read(),
-            id: message.add(MESSAGE_ID).cast::<u64>().read(),
+            channel: message.add(layout.channel_id).cast::<u64>().read(),
+            id: message.add(layout.message_id).cast::<u64>().read(),
         }
     };
-    let [arc, len] = unsafe { message.add(CONTENT).cast::<[usize; 2]>().read() };
+    let [arc, len] = unsafe { message.add(layout.content).cast::<[usize; 2]>().read() };
     if arc == 0 || !(1..=MAX_TEXT).contains(&len) {
         return None;
     }
@@ -1111,7 +1293,7 @@ pub(crate) unsafe fn prepare_row(
         return None;
     }
     // SAFETY: the checked row builder reads this Arc field from `this`.
-    let arc = unsafe { this.cast::<u8>().add(0x7c0).cast::<usize>().read() };
+    let arc = unsafe { this.cast::<u8>().add(crate::projection::message_layout().row_arc).cast::<usize>().read() };
     if arc < 0x10000 {
         return None;
     }
@@ -1141,8 +1323,9 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
     }
     std::panic::catch_unwind(|| {
         // SAFETY: the checked row builder reads this Arc field from `this`.
-        let message = unsafe { this.cast::<u8>().add(0x7c0).cast::<*const u8>().read() };
-        !message.is_null() && rebuild(unsafe { message.add(16 + MESSAGE_ID).cast::<u64>().read() })
+        let layout = crate::projection::message_layout();
+        let message = unsafe { this.cast::<u8>().add(layout.row_arc).cast::<*const u8>().read() };
+        !message.is_null() && rebuild(unsafe { message.add(16 + layout.message_id).cast::<u64>().read() })
     })
     .unwrap_or(false)
 }
@@ -1156,8 +1339,12 @@ mod tests {
     /// tests (docs/platforms.md).
     #[test]
     fn every_menu_plans_on_every_windows_build() {
-        for (target, path) in protoncord_hook::builds::all() {
-            if target != "win-x64" {
+        let mut builds = protoncord_hook::builds::all();
+        if let Some(installed) = protoncord_hook::builds::installed() {
+            builds.push(("installed".into(), installed));
+        }
+        for (target, path) in builds {
+            if target != "win-x64" && target != "installed" {
                 continue;
             }
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));

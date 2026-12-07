@@ -374,7 +374,14 @@ fn find_drop(image: &Image, search: usize, stride: usize) -> Result<usize, Strin
             }
         }
         let Some(collect) = collect else { continue };
-        for leftover in code::call_targets(image, collect).unwrap_or_default() {
+        let mut leftovers = BTreeSet::new();
+        for callee in code::call_targets(image, collect).unwrap_or_default() {
+            leftovers.insert(callee);
+            for nested in code::call_targets(image, callee).unwrap_or_default() {
+                leftovers.insert(nested);
+            }
+        }
+        for leftover in leftovers {
             let Some(body) = code::function(image, leftover) else { continue };
             for (at, instruction) in body.iter().enumerate() {
                 if !steps_by(instruction, stride) {

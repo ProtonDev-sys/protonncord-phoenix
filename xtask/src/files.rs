@@ -42,10 +42,7 @@ pub fn legacy() -> Result<PathBuf> {
 }
 
 pub fn phoenix() -> Result<PathBuf> {
-    Ok(known("LOCALAPPDATA")?
-        .join("DiscordPhoenix")
-        .join("app")
-        .join("Discord.exe"))
+    Ok(protoncord_installer::install::phoenix_in(&known("LOCALAPPDATA")?))
 }
 
 /// A fresh, empty home for a test, under `target`.

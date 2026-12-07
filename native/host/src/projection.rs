@@ -51,20 +51,98 @@ const EQUAL_PROLOGUE: Pattern = Pattern::new("56 57 48 83 EC 28 48 89 D6 48 89 C
 const ARC_COPY_2A0: Pattern = Pattern::new("B9 A0 02 00 00 F3 A4");
 const ARC_ALLOC_2B0: Pattern = Pattern::new("BA B0 02 00 00");
 const SIZE_2A0: Pattern = Pattern::new("41 B8 A0 02 00 00");
+const ARC_COPY_2B0: Pattern = Pattern::new("B9 B0 02 00 00 F3 A4");
+const ARC_ALLOC_2C0: Pattern = Pattern::new("BA C0 02 00 00");
+const SIZE_2B0: Pattern = Pattern::new("41 B8 B0 02 00 00");
 
-/// Field offsets inside Phoenix's `Message` struct (`sizeof == 0x2a0`).
-/// `PreparedMessage` changes size between builds (0x858 in 2208, 0x870 in
-/// 2498); the plan reads its size from the row renderer.
-const MESSAGE_SIZE: usize = 0x2a0;
+/// Field offsets inside Phoenix's `Message`, `ArcInner<User>`, and row `this`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MessageLayout {
+    pub(crate) is_v2: bool,
+    pub(crate) message_size: usize,
+    pub(crate) attachments: usize,
+    pub(crate) embeds: usize,
+    pub(crate) stickers: usize,
+    pub(crate) nonce: usize,
+    pub(crate) author: usize,
+    pub(crate) content: usize,
+    pub(crate) message_id: usize,
+    pub(crate) channel_id: usize,
+    pub(crate) flags: usize,
+    pub(crate) pinned: usize,
+    pub(crate) kind: usize,
+    pub(crate) row_arc: usize,
+    pub(crate) user_id: usize,
+    pub(crate) user_name: usize,
+    pub(crate) user_global_name: usize,
+}
+
+/// Phoenix 0.1.0.2208 / 0.1.0.2498 (`sizeof(Message) == 0x2a0`).
+pub(crate) const LAYOUT_V1: MessageLayout = MessageLayout {
+    is_v2: false,
+    message_size: 0x2a0,
+    attachments: 0x90,
+    embeds: 0xa8,
+    stickers: 0xd8,
+    nonce: 0x168,
+    author: 0x1c0,
+    content: 0x1c8,
+    message_id: 0x1d8,
+    channel_id: 0x1e0,
+    flags: 0x200,
+    pinned: 0x29a,
+    kind: 0x29d,
+    row_arc: 0x7c0,
+    user_id: 0x50,
+    user_name: 0x40,
+    user_global_name: 0x58,
+};
+
+/// Phoenix 2.0.100863 (`sizeof(Message) == 0x2b0`).
+pub(crate) const LAYOUT_V2: MessageLayout = MessageLayout {
+    is_v2: true,
+    message_size: 0x2b0,
+    attachments: 0xa0,
+    embeds: 0xb8,
+    stickers: 0xe8,
+    nonce: 0x178,
+    author: 0x1d0,
+    content: 0x1d8,
+    message_id: 0x1e8,
+    channel_id: 0x1f0,
+    flags: 0x210,
+    pinned: 0x2a8,
+    kind: 0x2ab,
+    row_arc: 0x7d0,
+    user_id: 0x38,
+    user_name: 0x28,
+    user_global_name: 0x40,
+};
+
+const MAX_MESSAGE_SIZE: usize = 0x2b0;
 const MAX_PREPARED: usize = 0x1000;
-const OFF_ATTACHMENTS: usize = 0x90; // Vec<Attachment> (24 bytes)
-const OFF_EMBEDS: usize = 0xa8; // Vec<Embed> (24 bytes)
-const OFF_AUTHOR: usize = 0x1c0; // Arc<User> (8 bytes; user_id at +0x50)
-pub(crate) const OFF_CONTENT: usize = 0x1c8; // Arc<str> (16 bytes: [arc_ptr, len])
-const OFF_MESSAGE_ID: usize = 0x1d8; // u64
-const OFF_CHANNEL_ID: usize = 0x1e0; // u64
-pub(crate) const OFF_FLAGS: usize = 0x200; // u32
-const OFF_ROW_ARC: usize = 0x7c0; // Arc<Message> inside row `this`
+/// Active build's `Message` layout (`false` = V1, `true` = V2); set at startup.
+static ACTIVE_V2: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn message_layout() -> &'static MessageLayout {
+    if ACTIVE_V2.load(Ordering::Acquire) {
+        &LAYOUT_V2
+    } else {
+        &LAYOUT_V1
+    }
+}
+
+pub(crate) fn set_message_layout(v2: bool) {
+    ACTIVE_V2.store(v2, Ordering::Release);
+}
+
+fn has_arc_message_new(image: &Image, callee: usize, layout: &MessageLayout) -> bool {
+    if layout.is_v2 {
+        has(image, callee, ARC_COPY_2B0) && has(image, callee, ARC_ALLOC_2C0)
+    } else {
+        has(image, callee, ARC_COPY_2A0) && has(image, callee, ARC_ALLOC_2B0)
+    }
+}
 
 const MAX_TEXT: usize = protonncord_pcem::MAX_TEXT;
 const MAX_CACHE: usize = 512;
@@ -110,6 +188,7 @@ pub(crate) struct Found {
 pub(crate) struct Plan {
     row: usize,
     equal: usize,
+    layout: &'static MessageLayout,
     ops: Option<OpsAddrs>,
     /// Absent without projection. A failure leaves rows projecting and only
     /// the media viewer unable to open what they show.
@@ -265,19 +344,31 @@ pub(crate) fn find_row(anchors: &settings::Anchors) -> Site {
     )
 }
 
-/// The row renderer's code and frame size, if it is
+/// The row renderer's code, frame size, and detected `Message` layout, if it is
 /// `fn(out, this, prepared, _, row_ctx, _, _, app_cx, ...)` reading the row's
 /// `Arc<Message>` from `this`.
-pub(crate) fn row(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize), String> {
+pub(crate) fn row_with_layout(
+    image: &Image,
+    row: usize,
+) -> Result<(Vec<Instruction>, usize, &'static MessageLayout), String> {
     if !at(image, row, ROW_ENTRY) {
         return Err("message row ABI changed".into());
     }
     let frame = image.read_u32(row + 13).ok_or("message row is missing")? as usize;
     let body = code::function(image, row).ok_or("message row is missing")?;
-    if !code::argument_fields(&body, Register::RDX).contains(&OFF_ROW_ARC) {
+    let fields = code::argument_fields(&body, Register::RDX);
+    let layout = if fields.contains(&LAYOUT_V2.row_arc) {
+        &LAYOUT_V2
+    } else if fields.contains(&LAYOUT_V1.row_arc) {
+        &LAYOUT_V1
+    } else {
         return Err("message row no longer reads its message".into());
-    }
-    Ok((body, frame))
+    };
+    Ok((body, frame, layout))
+}
+
+pub(crate) fn row(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize), String> {
+    row_with_layout(image, row).map(|(body, frame, _)| (body, frame))
 }
 
 /// Where the row renderer's stack argument `index` (from 0) is, from rbp:
@@ -440,7 +531,7 @@ fn prepare_at(
         .rposition(|instruction| is_call(instruction).is_some())
         .ok_or(changed("prepare"))?;
     let target = is_call(&body[first]).ok_or(changed("prepare"))?;
-    let (prepare, media) = if base == Register::RBP {
+    let (prepare, first, media) = if base == Register::RBP {
         // The copy's source is the buffer `prepare` wrote.
         let source = &body[code::last_write(body, copy, Register::RSI).ok_or(changed("prepare"))?];
         if source.code() != Code::Lea_r64_m || source.memory_base() != Register::RBP {
@@ -455,30 +546,87 @@ fn prepare_at(
             return Err(changed("prepare"));
         }
         let media = (media as u64).wrapping_sub(buffer) as usize;
-        (PrepareAt::Direct(target), media)
+        (PrepareAt::Direct(target), first, media)
     } else {
-        // The media are read from the box the lookup returned.
+        // The media are read from the box the lookup returned, either directly
+        // after an inline downcast (2498) or via a frame slot filled by an
+        // outlined `Box::<dyn Any>::downcast::<PreparedMessage>` (2.0.100863).
         let boxed = code::last_write(body, post, base).ok_or(changed("prepare"))?;
-        if body[boxed].mnemonic() != Mnemonic::Mov
-            || body[boxed].op1_kind() != OpKind::Register
-            || body[boxed].op1_register() != Register::RAX
-            || code::last_write(body, boxed, Register::RAX) != Some(first)
+        let (lookup_idx, lookup_target, type_id, type_id_slot) = if body[boxed].mnemonic()
+            == Mnemonic::Mov
+            && body[boxed].op1_kind() == OpKind::Register
+            && body[boxed].op1_register() == Register::RAX
+            && code::last_write(body, boxed, Register::RAX) == Some(first)
         {
+            let between = &body[first + 1..post];
+            let type_id = between
+                .iter()
+                .find(|instruction| {
+                    instruction.code() == Code::Pcmpeqb_xmm_xmmm128
+                        && instruction.is_ip_rel_memory_operand()
+                })
+                .and_then(|instruction| image.read(instruction.ip_rel_memory_address() as usize, 16))
+                .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                .ok_or(changed("prepared message type check"))?;
+            let type_id_slot = between
+                .iter()
+                .find_map(|instruction| {
+                    load(instruction)
+                        .filter(|&(_, base, _)| base == Register::RDX)
+                        .map(|(_, _, slot)| slot as usize)
+                })
+                .ok_or(changed("prepared message type check"))?;
+            (first, target, type_id, type_id_slot)
+        } else if let Some((_, Register::RBP, slot_plus_8)) = load(&body[boxed])
+            && let Some(slot) = slot_plus_8.checked_sub(8)
+        {
+            // Find the outlined `Box::<dyn Any>::downcast::<PreparedMessage>`
+            // call writing `Result<Box<PreparedMessage>, _>` into `[rbp + slot]`.
+            // Skip other calls using the same frame slot (such as `drop` on the
+            // `Err` path) by checking for the `pcmpeqb` `TypeId` comparison.
+            let (downcast_idx, type_id, type_id_slot) = body[..boxed]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(idx, ins)| {
+                    let downcast_target = is_call(ins)?;
+                    let writes_slot = code::last_write(body, idx, Register::RCX).is_some_and(|w| {
+                        body[w].code() == Code::Lea_r64_m
+                            && body[w].memory_base() == Register::RBP
+                            && body[w].memory_displacement64() == slot
+                    });
+                    if !writes_slot {
+                        return None;
+                    }
+                    let downcast_body = code::function(image, downcast_target)?;
+                    let type_id = downcast_body
+                        .iter()
+                        .find(|instruction| {
+                            instruction.code() == Code::Pcmpeqb_xmm_xmmm128
+                                && instruction.is_ip_rel_memory_operand()
+                        })
+                        .and_then(|instruction| {
+                            image.read(instruction.ip_rel_memory_address() as usize, 16)
+                        })
+                        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())?;
+                    let type_id_slot = downcast_body.iter().find_map(|instruction| {
+                        load(instruction)
+                            .filter(|&(_, base, _)| matches!(base, Register::R8 | Register::RDX))
+                            .map(|(_, _, slot)| slot as usize)
+                    })?;
+                    Some((idx, type_id, type_id_slot))
+                })
+                .ok_or(changed("prepared message type check"))?;
+            let lookup_idx = body[..downcast_idx]
+                .iter()
+                .rposition(|ins| is_call(ins).is_some())
+                .ok_or(changed("prepared message lookup"))?;
+            let lookup_target =
+                is_call(&body[lookup_idx]).ok_or(changed("prepared message lookup"))?;
+            (lookup_idx, lookup_target, type_id, type_id_slot)
+        } else {
             return Err(changed("prepared message lookup"));
-        }
-        let between = &body[first + 1..post];
-        let type_id = between
-            .iter()
-            .find(|instruction| instruction.code() == Code::Pcmpeqb_xmm_xmmm128 && instruction.is_ip_rel_memory_operand())
-            .and_then(|instruction| image.read(instruction.ip_rel_memory_address() as usize, 16))
-            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-            .ok_or(changed("prepared message type check"))?;
-        let type_id_slot = between
-            .iter()
-            .find_map(|instruction| {
-                load(instruction).filter(|&(_, base, _)| base == Register::RDX).map(|(_, _, slot)| slot as usize)
-            })
-            .ok_or(changed("prepared message type check"))?;
+        };
         // The box is freed once its value is copied out.
         let free = body[copy + 1..]
             .iter()
@@ -490,11 +638,12 @@ fn prepare_at(
             .ok_or(changed("prepared message box"))?;
         (
             PrepareAt::Boxed {
-                lookup: target,
+                lookup: lookup_target,
                 type_id,
                 type_id_slot,
                 free,
             },
+            lookup_idx,
             media,
         )
     };
@@ -632,7 +781,8 @@ fn viewer_at(image: &Image, function: usize) -> bool {
         .take_while(|instruction| instruction.mnemonic() != Mnemonic::Call)
         .filter_map(|instruction| code::displacement(instruction, Register::R8))
         .collect();
-    read.contains(&OFF_MESSAGE_ID) && read.contains(&OFF_CHANNEL_ID)
+    (read.contains(&LAYOUT_V1.message_id) && read.contains(&LAYOUT_V1.channel_id))
+        || (read.contains(&LAYOUT_V2.message_id) && read.contains(&LAYOUT_V2.channel_id))
 }
 
 /// The media viewer's content builder.
@@ -651,12 +801,12 @@ pub(crate) fn find_viewer(anchors: &settings::Anchors) -> Site {
 pub(crate) fn find(anchors: &settings::Anchors, row: Site, content: Site) -> Found {
     let image = anchors.image;
 
-    // 1. Locate `serde_json` Message wrapper (`0x7fc5cf0`) via `MESSAGE_FIELDS_ANCHOR` + `mov r8d, 0x2a0`.
+    // 1. Locate `serde_json` Message wrapper via `MESSAGE_FIELDS_ANCHOR` + `mov r8d, 0x2a0|0x2b0`.
     let deser_inner = unique(
         anchors
             .functions_loading(MESSAGE_FIELDS_ANCHOR)
             .into_iter()
-            .filter(|&site| has(image, site, SIZE_2A0)),
+            .filter(|&site| has(image, site, SIZE_2A0) || has(image, site, SIZE_2B0)),
         "message JSON deserializer wrapper",
     );
 
@@ -693,46 +843,52 @@ pub(crate) fn find(anchors: &settings::Anchors, row: Site, content: Site) -> Fou
         )
     });
 
-    // 4. Inside `row`, `Message::clone` is the unique callee of size > 9000 bytes.
-    let clone_message = row.as_ref().map_err(Clone::clone).and_then(|&row_fn| {
-        let callees = code::call_targets(image, row_fn).unwrap_or_default();
+    // 4. Inside `row`, `Message::clone` is the unique callee of size > 7000 bytes.
+    let row_info = row.as_ref().map_err(Clone::clone).and_then(|&row_fn| {
+        self::row_with_layout(image, row_fn).map(|(body, frame, layout)| (row_fn, body, frame, layout))
+    });
+    let clone_message = row_info.as_ref().map_err(Clone::clone).and_then(|(row_fn, ..)| {
+        let callees = code::call_targets(image, *row_fn).unwrap_or_default();
         unique(
             callees.into_iter().filter(|&target| {
                 image
                     .function(target)
-                    .is_some_and(|(s, e)| s == target && e - s > 9000)
+                    .is_some_and(|(s, e)| s == target && e - s > 7000)
             }),
             "Message::clone",
         )
     });
 
-    // 5. Callers of `Message::clone` call `Arc::<Message>::new` (< 160 bytes, copies 0x2a0 & allocs 0x2b0).
-    let arc_message_new = clone_message.as_ref().map_err(Clone::clone).and_then(|&clone_fn| {
-        let callers: Vec<usize> = image
-            .call_references(&[clone_fn])
-            .into_iter()
-            .filter_map(|(_, site)| image.function(site).map(|(s, _)| s))
-            .collect();
-        for caller in callers {
-            for callee in code::call_targets(image, caller).unwrap_or_default() {
-                if let Some((s, e)) = image.function(callee)
-                    && s == callee
-                    && e - s < 160
-                    && has(image, callee, ARC_COPY_2A0)
-                    && has(image, callee, ARC_ALLOC_2B0)
-                {
-                    return Ok(callee);
+    // 5. Callers of `Message::clone` call `Arc::<Message>::new` (< 160 bytes, copies sizeof(Message) & allocs +0x10).
+    let arc_message_new = match (&row_info, &clone_message) {
+        (Ok((_, _, _, layout)), Ok(clone_fn)) => {
+            let callers: Vec<usize> = image
+                .call_references(&[*clone_fn])
+                .into_iter()
+                .filter_map(|(_, site)| image.function(site).map(|(s, _)| s))
+                .collect();
+            let mut found = Err("Arc::<Message>::new was not found".into());
+            'outer: for caller in callers {
+                for callee in code::call_targets(image, caller).unwrap_or_default() {
+                    if let Some((s, e)) = image.function(callee)
+                        && s == callee
+                        && e - s < 160
+                        && has_arc_message_new(image, callee, layout)
+                    {
+                        found = Ok(callee);
+                        break 'outer;
+                    }
                 }
             }
+            found
         }
-        Err("Arc::<Message>::new was not found".into())
-    });
+        (Err(e), _) | (_, Err(e)) => Err(e.clone()),
+    };
 
     // 6. `Arc::<PreparedMessage>::new`, for the size the row copies, is
     // called by a caller of the content builder, which prepares messages.
-    let arc_prepared_new = row.as_ref().map_err(Clone::clone).and_then(|&row_fn| {
-        let (body, frame) = self::row(image, row_fn)?;
-        let size = prepared(image, &body, frame)?.size;
+    let arc_prepared_new = row_info.as_ref().map_err(Clone::clone).and_then(|(_, body, frame, _)| {
+        let size = prepared(image, body, *frame)?.size;
         let content = content.clone()?;
         unique(
             image
@@ -767,7 +923,7 @@ pub(crate) fn plan(
     need_projection: bool,
 ) -> Result<Plan, String> {
     let row = row.clone()?;
-    let (body, frame) = self::row(image, row)?;
+    let (body, frame, layout) = self::row_with_layout(image, row)?;
     let equal = equality(image, &body)?;
     let ops = if need_projection {
         let p = parse_message.clone()?;
@@ -786,9 +942,8 @@ pub(crate) fn plan(
         };
         if image.function(p).is_none_or(|(s, e)| s != p || e - s >= 100)
             || image.function(d).is_none_or(|(s, e)| s != d || e - s <= 1800)
-            || image.function(c).is_none_or(|(s, e)| s != c || e - s <= 9000)
-            || !has(image, a, ARC_COPY_2A0)
-            || !has(image, a, ARC_ALLOC_2B0)
+            || image.function(c).is_none_or(|(s, e)| s != c || e - s <= 7000)
+            || !has_arc_message_new(image, a, layout)
             || !arc_new_of(image, ap, prepared.size)
             || !prepare_starts
             || !starts(prepared.post)
@@ -821,6 +976,7 @@ pub(crate) fn plan(
     Ok(Plan {
         row,
         equal,
+        layout,
         ops,
         viewer,
     })
@@ -831,6 +987,7 @@ pub(crate) fn plan(
 /// # Safety
 /// Must be called before Phoenix's entry point while no thread runs these functions.
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
+    set_message_layout(plan.layout.is_v2);
     let (row_orig, equal_orig) = unsafe {
         let row = protoncord_hook::hook(image, plan.row, row_detour as *const () as usize)?;
         let equal = protoncord_hook::hook::hook_with_scratch_rax(
@@ -1491,7 +1648,7 @@ fn build_synthetic_message_json(
 // UI-thread materialization & row swap
 
 #[repr(C, align(16))]
-struct MessageBuf([u8; MESSAGE_SIZE]);
+struct MessageBuf([u8; MAX_MESSAGE_SIZE]);
 
 /// Room for the largest `PreparedMessage` a plan accepts; only the build's
 /// own size is written and copied.
@@ -1585,7 +1742,7 @@ unsafe fn prepare_into(
 }
 
 unsafe fn try_parse(ops: MessageOps, json: &str) -> Option<MessageBuf> {
-    let mut buf = MessageBuf([0u8; MESSAGE_SIZE]);
+    let mut buf = MessageBuf([0u8; MAX_MESSAGE_SIZE]);
     unsafe {
         (ops.parse)(buf.0.as_mut_ptr(), json.as_ptr(), json.len());
         let tag = *(buf.0.as_ptr().cast::<u64>());
@@ -1630,41 +1787,42 @@ unsafe fn materialize(
             return None;
         }
     };
-    let mut cloned = MessageBuf([0u8; MESSAGE_SIZE]);
+    let layout = message_layout();
+    let mut cloned = MessageBuf([0u8; MAX_MESSAGE_SIZE]);
     unsafe {
         (ops.clone)(cloned.0.as_mut_ptr(), src_msg);
-        // Swap `content: Arc<str>` (16 bytes at +0x1c8).
+        // Swap `content: Arc<str>` (16 bytes).
         std::ptr::swap_nonoverlapping(
-            cloned.0.as_mut_ptr().add(OFF_CONTENT),
-            dummy.0.as_mut_ptr().add(OFF_CONTENT),
+            cloned.0.as_mut_ptr().add(layout.content),
+            dummy.0.as_mut_ptr().add(layout.content),
             16,
         );
-        // Swap `attachments: Vec<Attachment>` (24 bytes at +0x90).
+        // Swap `attachments: Vec<Attachment>` (24 bytes).
         if payload.replace_attachments {
             std::ptr::swap_nonoverlapping(
-                cloned.0.as_mut_ptr().add(OFF_ATTACHMENTS),
-                dummy.0.as_mut_ptr().add(OFF_ATTACHMENTS),
+                cloned.0.as_mut_ptr().add(layout.attachments),
+                dummy.0.as_mut_ptr().add(layout.attachments),
                 24,
             );
         }
-        // Swap `embeds: Vec<Embed>` (24 bytes at +0xa8).
+        // Swap `embeds: Vec<Embed>` (24 bytes).
         if used_embeds {
             std::ptr::swap_nonoverlapping(
-                cloned.0.as_mut_ptr().add(OFF_EMBEDS),
-                dummy.0.as_mut_ptr().add(OFF_EMBEDS),
+                cloned.0.as_mut_ptr().add(layout.embeds),
+                dummy.0.as_mut_ptr().add(layout.embeds),
                 24,
             );
         }
-        // Swap `sticker_items: Vec<StickerItem>` (24 bytes at +0xd8).
+        // Swap `sticker_items: Vec<StickerItem>` (24 bytes).
         if payload.replace_stickers {
             std::ptr::swap_nonoverlapping(
-                cloned.0.as_mut_ptr().add(crate::render::OFF_STICKERS),
-                dummy.0.as_mut_ptr().add(crate::render::OFF_STICKERS),
+                cloned.0.as_mut_ptr().add(layout.stickers),
+                dummy.0.as_mut_ptr().add(layout.stickers),
                 24,
             );
         }
         if payload.flags != 0 {
-            let flags_ptr = cloned.0.as_mut_ptr().add(OFF_FLAGS).cast::<u32>();
+            let flags_ptr = cloned.0.as_mut_ptr().add(layout.flags).cast::<u32>();
             flags_ptr.write(flags_ptr.read() | payload.flags);
         }
         // Drop `dummy` (frees old ciphertext Arc<str>, old .pcaf Vec<Attachment>, old Vec<Embed>).
@@ -1748,7 +1906,7 @@ impl SwapGuard {
     /// `this` and `prepared` are the row renderer's own arguments, both
     /// holding live arcs, and the arcs given outlive the draw.
     pub(crate) unsafe fn swap(this: Ptr, prepared: Ptr, message: usize, prepared_message: usize) -> Self {
-        let msg_slot = unsafe { this.cast::<u8>().add(OFF_ROW_ARC).cast::<usize>() };
+        let msg_slot = unsafe { this.cast::<u8>().add(message_layout().row_arc).cast::<usize>() };
         let prep_slot = prepared.cast::<usize>();
         let guard = Self {
             msg_slot,
@@ -1821,10 +1979,11 @@ impl Drop for SwapGuard {
 /// # Safety
 /// `msg` must point at a live Phoenix `Message` that outlives `'a`.
 pub(crate) unsafe fn message_text<'a>(msg: *const u8) -> Option<(u64, u64, u64, &'a [u8])> {
-    let [content_arc, content_len] = unsafe { msg.add(OFF_CONTENT).cast::<[usize; 2]>().read() };
-    let author_arc = unsafe { msg.add(OFF_AUTHOR).cast::<usize>().read() };
-    let message_id = unsafe { msg.add(OFF_MESSAGE_ID).cast::<u64>().read() };
-    let channel_id = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
+    let layout = message_layout();
+    let [content_arc, content_len] = unsafe { msg.add(layout.content).cast::<[usize; 2]>().read() };
+    let author_arc = unsafe { msg.add(layout.author).cast::<usize>().read() };
+    let message_id = unsafe { msg.add(layout.message_id).cast::<u64>().read() };
+    let channel_id = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
     if content_arc < 0x10000
         || !(1..=MAX_TEXT).contains(&content_len)
         || author_arc < 0x10000
@@ -1833,7 +1992,7 @@ pub(crate) unsafe fn message_text<'a>(msg: *const u8) -> Option<(u64, u64, u64, 
     {
         return None;
     }
-    let author_id = unsafe { (author_arc as *const u8).add(0x50).cast::<u64>().read() };
+    let author_id = unsafe { (author_arc as *const u8).add(layout.user_id).cast::<u64>().read() };
     let content = unsafe { std::slice::from_raw_parts((content_arc + 16) as *const u8, content_len) };
     Some((channel_id, message_id, author_id, content))
 }
@@ -1844,7 +2003,8 @@ pub(crate) unsafe fn message_text<'a>(msg: *const u8) -> Option<(u64, u64, u64, 
 /// # Safety
 /// `msg` must point at a live Phoenix `Message` that outlives `'a`.
 unsafe fn envelope_key<'a>(msg: *const u8) -> Option<(Key, &'a [u8], u64)> {
-    let [content_arc, content_len] = unsafe { msg.add(OFF_CONTENT).cast::<[usize; 2]>().read() };
+    let layout = message_layout();
+    let [content_arc, content_len] = unsafe { msg.add(layout.content).cast::<[usize; 2]>().read() };
     if content_arc < 0x10000 || !(24..=MAX_TEXT).contains(&content_len) {
         return None;
     }
@@ -1858,13 +2018,13 @@ unsafe fn envelope_key<'a>(msg: *const u8) -> Option<(Key, &'a [u8], u64)> {
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()?
         .generation;
-    let message_id = unsafe { msg.add(OFF_MESSAGE_ID).cast::<u64>().read() };
-    let channel_id = unsafe { msg.add(OFF_CHANNEL_ID).cast::<u64>().read() };
-    let author_arc = unsafe { msg.add(OFF_AUTHOR).cast::<usize>().read() };
+    let message_id = unsafe { msg.add(layout.message_id).cast::<u64>().read() };
+    let channel_id = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
+    let author_arc = unsafe { msg.add(layout.author).cast::<usize>().read() };
     if author_arc < 0x10000 || message_id == 0 || channel_id == 0 {
         return None;
     }
-    let author_id = unsafe { (author_arc as *const u8).add(0x50).cast::<u64>().read() };
+    let author_id = unsafe { (author_arc as *const u8).add(layout.user_id).cast::<u64>().read() };
     let key = Key {
         channel: channel_id,
         message: message_id,
@@ -1884,7 +2044,7 @@ unsafe fn prepare_row(
     if (a as usize) < 0x10000 {
         return (None, false);
     }
-    let msg_slot = unsafe { this.cast::<u8>().add(OFF_ROW_ARC).cast::<usize>() };
+    let msg_slot = unsafe { this.cast::<u8>().add(message_layout().row_arc).cast::<usize>() };
     let msg_orig = unsafe { msg_slot.read() };
     let prep_slot = a.cast::<usize>();
     let prep_orig = unsafe { prep_slot.read() };
