@@ -84,7 +84,9 @@ fn find(image: &Image) -> Vec<Site> {
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     let &[select, import] = sites else { return Err("two sites are needed".into()) };
-    if select_functions(image) != [select] || !image.is_code(select) {
+    if image.function(select).map(|(start, _)| start) != Some(select)
+        || crate::code::loads_text(image, select, JUMP_LOG).is_none()
+    {
         return Err("the channel operation changed".into());
     }
     let (dll, name) = COMMAND_LINE_IMPORT;

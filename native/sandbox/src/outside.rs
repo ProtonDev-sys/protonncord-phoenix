@@ -171,7 +171,10 @@ fn watchdog() -> &'static Watchdog {
             changed: Condvar::new(),
             next: AtomicU64::new(1),
         }));
-        let _ = thread::Builder::new().name("plugin-watchdog".into()).spawn(move || {
+        let _ = thread::Builder::new()
+            .name("plugin-watchdog".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
             let mut watched = watchdog.watched.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 let now = Instant::now();
@@ -2431,12 +2434,25 @@ unsafe extern "C" fn sandbox_destroy(instance: *mut c_void) {
 impl Sandbox {
     /// Starts the plugin's process and loads its DLL there.
     pub fn start(options: Options<'_>) -> Result<Self, String> {
+        static GRANTED_RUNNERS: Mutex<std::collections::BTreeSet<PathBuf>> =
+            Mutex::new(std::collections::BTreeSet::new());
         let failed = |what: &str, error: &dyn std::fmt::Display| format!("{what}: {error}");
         let container = Container::named(options.container).map_err(|error| failed("no sandbox for it", &error))?;
-        // The program is the same for every plugin and no secret.
-        Container::every()
-            .and_then(|every| every.grant(options.runner, false))
-            .map_err(|error| failed(&format!("cannot let it use {}", options.runner.display()), &error))?;
+        // The program is the same for every plugin and no secret; check its
+        // ACL once per runner path per process.
+        let runner_granted = GRANTED_RUNNERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(options.runner);
+        if !runner_granted {
+            Container::every()
+                .and_then(|every| every.grant(options.runner, false))
+                .map_err(|error| failed(&format!("cannot let it use {}", options.runner.display()), &error))?;
+            GRANTED_RUNNERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(options.runner.to_path_buf());
+        }
         for (paths, write) in [(options.readable, false), (options.writable, true)] {
             for path in paths {
                 container
@@ -2497,6 +2513,7 @@ impl Sandbox {
         let serving = Arc::clone(&sandbox);
         thread::Builder::new()
             .name("plugin-links".into())
+            .stack_size(128 * 1024)
             .spawn(move || {
                 asked.serve(serving.owner, &|method, _, reply| {
                     if method != host::CONNECT {
@@ -2655,6 +2672,7 @@ impl Inner {
         let given = far.give(self.process.handle()).ok()?;
         thread::Builder::new()
             .name("plugin-api".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let serving = &counted.0;
                 near.serve(serving.owner, &|method, call, reply| serving.serve(method, call, reply));

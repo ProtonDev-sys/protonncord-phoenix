@@ -77,35 +77,151 @@ pub(crate) fn names() -> impl Iterator<Item = &'static str> {
     TWEAKS.iter().flat_map(|tweak| tweak.sites.iter().copied())
 }
 
+/// Static read-only data needles used across tweaks, pre-scanned in a single
+/// pass by [`Sites::find`].
+pub(crate) fn search_needles() -> Vec<&'static [u8]> {
+    const CLSID_TASKBAR_LIST: [u8; 16] = [
+        0x44, 0xf3, 0xfd, 0x56, 0x6d, 0xfd, 0xd0, 0x11, 0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0,
+        0x90,
+    ];
+    const REACTION_KEY_TEMPLATE: [u8; 13] =
+        [b'a', b'_', 1, b'<', 0xc0, 1, b':', 0xc0, 1, b':', 0xc0, 1, b'>'];
+    let mut needles: Vec<&'static [u8]> = vec![
+        b"libdiscord.masked_link.trusted",
+        b"call_idle_disconnect",
+        b"TOGGLE_HELP",
+        &CLSID_TASKBAR_LIST,
+        b"notification sound: playing",
+        b"Discord Client",
+        b"COMMAND_SHRUG_DESCRIPTION",
+        b"unknown command /\xc0",
+        b"getBuiltInCommands",
+        b"markup/src\\emoji\\search.rs",
+        b"\x05name-\xc0\x00\trole-dot-",
+        b"mentionable",
+        b"unicode_emoji",
+        b"permissions",
+        b"position",
+        b"owner_id",
+        b"discovery_splash",
+        b"home_header",
+        b"ops\\monitoring.rs",
+        b"history: opened for a jump",
+        b"PresenceUpdatestatussinceactivitiesafk",
+        b"op 3 presence update",
+        b"UserProfileuseruser_profilebadges",
+        &REACTION_KEY_TEMPLATE,
+        b"\x1a/me/player/play?device_id=\xc0",
+        b".SystemUIFont",
+    ];
+    needles.extend(crate::events::event_needles());
+    needles
+}
+
+/// Static code patterns used across tweaks, pre-scanned in a single pass by
+/// [`Sites::find`].
+pub(crate) fn search_patterns() -> Vec<protoncord_hook::Pattern> {
+    vec![crate::client::NO_F1_KEY_TEST, crate::members::ID_HASH]
+}
+
 /// Searches for every tweak's sites, in the order of [`names`].
 pub(crate) fn find(image: &Image) -> Vec<Site> {
-    TWEAKS
-        .iter()
-        .flat_map(|tweak| {
+    let mut results: Vec<Vec<Site>> = vec![Vec::new(); TWEAKS.len()];
+    let results_ptr = results.as_mut_ptr() as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = if protoncord_hook::image::parallel_enabled() {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(TWEAKS.len()))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (index, tweak) in TWEAKS.iter().enumerate() {
             let mut found = (tweak.find)(image);
-            found.resize_with(tweak.sites.len(), || Err("its finder returned too few sites".into()));
+            found.resize_with(tweak.sites.len(), || {
+                Err("its finder returned too few sites".into())
+            });
             found.truncate(tweak.sites.len());
-            found
-        })
-        .collect()
+            results[index] = found;
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= TWEAKS.len() {
+                            break;
+                        }
+                        let tweak = TWEAKS[index];
+                        let mut found = (tweak.find)(image);
+                        found.resize_with(tweak.sites.len(), || {
+                            Err("its finder returned too few sites".into())
+                        });
+                        found.truncate(tweak.sites.len());
+                        // SAFETY: each `index` is claimed by at most one worker.
+                        unsafe {
+                            *(results_ptr as *mut Vec<Site>).add(index) = found;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    results.into_iter().flatten().collect()
 }
 
 /// Each tweak's sites, checked: the addresses, or why it cannot be made.
 pub(crate) fn plan(image: &Image, sites: &[Site]) -> Vec<Result<Vec<usize>, String>> {
+    let mut slices: Vec<&[Site]> = Vec::with_capacity(TWEAKS.len());
     let mut rest = sites;
-    TWEAKS
-        .iter()
-        .map(|tweak| {
-            let (own, next) = rest.split_at(tweak.sites.len().min(rest.len()));
-            rest = next;
-            let addresses: Vec<usize> = own.iter().cloned().collect::<Result<_, _>>()?;
-            if addresses.len() != tweak.sites.len() {
-                return Err("its sites are missing from the cache".into());
-            }
-            (tweak.check)(image, &addresses)?;
-            Ok(addresses)
-        })
-        .collect()
+    for tweak in TWEAKS {
+        let (own, next) = rest.split_at(tweak.sites.len().min(rest.len()));
+        slices.push(own);
+        rest = next;
+    }
+    let check_one = |index: usize| -> Result<Vec<usize>, String> {
+        let tweak = TWEAKS[index];
+        let own = slices[index];
+        let addresses: Vec<usize> = own.iter().cloned().collect::<Result<_, _>>()?;
+        if addresses.len() != tweak.sites.len() {
+            return Err("its sites are missing from the cache".into());
+        }
+        (tweak.check)(image, &addresses)?;
+        Ok(addresses)
+    };
+    if !protoncord_hook::image::parallel_enabled() || TWEAKS.len() <= 1 {
+        return (0..TWEAKS.len()).map(check_one).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(4).min(TWEAKS.len()))
+        .unwrap_or(1);
+    if workers <= 1 {
+        return (0..TWEAKS.len()).map(check_one).collect();
+    }
+    let mut results: Vec<Result<Vec<usize>, String>> =
+        (0..TWEAKS.len()).map(|_| Err(String::new())).collect();
+    let results_ptr = results.as_mut_ptr() as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= TWEAKS.len() {
+                        break;
+                    }
+                    let outcome = check_one(index);
+                    // SAFETY: each `index` is claimed by at most one worker.
+                    unsafe {
+                        *(results_ptr as *mut Result<Vec<usize>, String>).add(index) = outcome;
+                    }
+                }
+            });
+        }
+    });
+    results
 }
 
 /// Whether a tweak failed its check although all its sites were found: the

@@ -17,10 +17,18 @@ mod sidebar;
 
 use crate::plugins::{self, PluginReport};
 pub(crate) use locate::{
-    Anchors, StyleFields, find_section, find_style_debug, find_switch_row, find_upload_row,
-    find_visibility, rc_setter, rust_alloc_in, style_fields,
+    Anchors, SWITCH as VISIBILITY_SWITCH, StyleFields, all_needles, find_section, find_style_debug,
+    find_switch_row, find_upload_row, find_visibility, rc_setter, rust_alloc_in, style_fields,
 };
-pub(crate) use sidebar::find_call as find_sidebar_call;
+pub(crate) use sidebar::{GROUP_LOAD as SIDEBAR_GROUP_LOAD, find_call as find_sidebar_call};
+
+pub(crate) fn set_cached_developer_icon(icon: u16) {
+    sidebar::set_cached_developer_icon(icon);
+}
+
+pub(crate) fn developer_icon() -> u16 {
+    sidebar::developer_icon()
+}
 
 use crate::sites::Sites;
 use locate::PAGE as PROTONNCORD_PAGE;
@@ -1177,6 +1185,7 @@ pub(crate) fn watch_themes() {
     let Some(folder) = themes_folder() else { return };
     let _ = std::thread::Builder::new()
         .name("protoncord-themes".into())
+        .stack_size(128 * 1024)
         .spawn(move || {
             let mut changes = FolderChanges::new(&folder);
             let mut last = None;

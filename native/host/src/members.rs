@@ -42,7 +42,7 @@ pub(crate) const TWEAK: Tweak = Tweak {
 
 /// `mov rax,[rdx]; xor rax,[rcx]; mov rcx,[rip+K]; mul qword [rcx];
 /// xor rax,rdx; ret`: the hash of a `u64` key.
-const ID_HASH: Pattern = Pattern::new("48 8B 02 48 33 01 48 8B 0D ?? ?? ?? ?? 48 F7 21 48 31 D0 C3");
+pub(crate) const ID_HASH: Pattern = Pattern::new("48 8B 02 48 33 01 48 8B 0D ?? ?? ?? ?? 48 F7 21 48 31 D0 C3");
 
 /// Where a role's fields are, in the role (after its key in the bucket).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

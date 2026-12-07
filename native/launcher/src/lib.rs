@@ -86,7 +86,10 @@ pub fn cli() -> ExitCode {
                 }
             };
         }
-        if let Some(result) = update::restart(env::args_os().skip(1)).or_else(ifeo_route) {
+        if let Some(result) = update::fast_restart(env::args_os().skip(1))
+            .or_else(|| update::restart(env::args_os().skip(1)))
+            .or_else(ifeo_route)
+        {
             return match result {
                 Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
                 Err(error) => {
@@ -119,7 +122,9 @@ pub fn cli() -> ExitCode {
 /// there is no console to print them to.
 pub fn gui() -> ExitCode {
     #[cfg(windows)]
-    let routed = update::restart(env::args_os().skip(1)).or_else(ifeo_route);
+    let routed = update::fast_restart(env::args_os().skip(1))
+        .or_else(|| update::restart(env::args_os().skip(1)))
+        .or_else(ifeo_route);
     #[cfg(not(windows))]
     let routed = ifeo_route();
     let result = match routed {
@@ -243,11 +248,12 @@ fn show_error(message: &str) {
 
 #[cfg(windows)]
 fn run(options: &Options) -> Result<u32, String> {
-    let exe = env::current_exe().map_err(|error| error.to_string())?;
-    let host = options
-        .host
-        .clone()
-        .unwrap_or_else(|| exe.with_file_name("protoncord_phoenix_host.dll"));
+    let host = match &options.host {
+        Some(host) => host.clone(),
+        None => env::current_exe()
+            .map_err(|error| error.to_string())?
+            .with_file_name("protoncord_phoenix_host.dll"),
+    };
     if !host.is_file() {
         return Err(format!("missing runtime library {}", host.display()));
     }
@@ -266,23 +272,24 @@ fn run(options: &Options) -> Result<u32, String> {
         unsafe { env::set_var("PROTONCORD_HOME", &home) };
     }
     let arguments = &options.arguments;
-    let running = inject::find_running(&options.phoenix).map_err(|error| error.to_string())?;
-    let host_name = host
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("protoncord_phoenix_host.dll");
     let separate = arguments
         .iter()
         .any(|argument| argument == "--multi-instance");
-    // A Phoenix that already has ProtonCord receives this launch through its
-    // own single-instance handoff, so start Phoenix plainly and let it focus
-    // that window. An explicit --multi-instance always starts a new one.
-    if !separate
-        && let Some(&pid) = running
+    // Skip expensive Toolhelp32 process + module snapshots when IFEO routed
+    // (skip_ifeo_debugger) or explicitly launching a separate instance.
+    if !options.skip_ifeo_debugger && !separate {
+        let running = inject::find_running(&options.phoenix).map_err(|error| error.to_string())?;
+        let host_name = host
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("protoncord_phoenix_host.dll");
+        // A Phoenix that already has ProtonCord receives this launch through its
+        // own single-instance handoff, so start Phoenix plainly and let it focus
+        // that window. An explicit --multi-instance always starts a new one.
+        if let Some(&pid) = running
             .iter()
             .find(|&&pid| inject::has_module(pid, host_name))
-    {
-        if !options.skip_ifeo_debugger {
+        {
             std::process::Command::new(&options.phoenix)
                 .args(arguments)
                 .spawn()
@@ -290,16 +297,13 @@ fn run(options: &Options) -> Result<u32, String> {
             println!("Phoenix PID {pid} is already running with ProtonCord; handed off to it.");
             return Ok(0);
         }
-    }
-    // A second window beside an unmodified Phoenix would contend for its
-    // single-instance lock, so ask for a clean start instead.
-    if !options.skip_ifeo_debugger
-        && !separate
-        && let Some(pid) = running.first()
-    {
-        return Err(format!(
-            "Discord Phoenix (PID {pid}) is already running without ProtonnCord. Quit it from the tray icon, then start it again."
-        ));
+        // A second window beside an unmodified Phoenix would contend for its
+        // single-instance lock, so ask for a clean start instead.
+        if let Some(pid) = running.first() {
+            return Err(format!(
+                "Discord Phoenix (PID {pid}) is already running without ProtonnCord. Quit it from the tray icon, then start it again."
+            ));
+        }
     }
     // A launch with its own home (tests, portable runs) must load this
     // launcher's runtime; the installed IFEO route would substitute its own.

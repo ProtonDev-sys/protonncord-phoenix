@@ -32,13 +32,13 @@ const HELP: &[u8] = b"TOGGLE_HELP";
 const F1: &[u8] = b"f1";
 /// `mov eax, [rbp + message]; and eax, !4; cmp eax, WM_KEYDOWN; jne`: the
 /// message loop's test for a key press.
-const KEY_TEST: Pattern = Pattern::new("8B 85 ?? ?? ?? ?? 83 E0 FB 3D 00 01 00 00 0F 85");
+pub(crate) const KEY_TEST: Pattern = Pattern::new("8B 85 ?? ?? ?? ?? 83 E0 FB 3D 00 01 00 00 0F 85");
 /// `add rcx, 0x10; call`: the call of the key handler after the test.
 const HANDLER_CALL: Pattern = Pattern::new("48 83 C1 10 E8");
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "No F1",
-    sites: &["key_down_handler", "keybinding_help"],
+    sites: &["key_down_handler", "keybinding_help", "key_down_test"],
     find,
     check,
     install,
@@ -68,13 +68,19 @@ static ON: AtomicU8 = AtomicU8::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 fn find(image: &Image) -> Vec<Site> {
-    let handler = match image.scan(KEY_TEST)[..] {
-        [test] => handler_after(image, test).ok_or_else(|| "the message loop calls no key handler after its key test".into()),
-        ref found => Err(format!("found {} key tests in a message loop, not 1", found.len())),
+    let (handler, test) = match image.scan(KEY_TEST)[..] {
+        [test] => (
+            handler_after(image, test).ok_or_else(|| "the message loop calls no key handler after its key test".into()),
+            Ok(test),
+        ),
+        ref found => {
+            let err = format!("found {} key tests in a message loop, not 1", found.len());
+            (Err(err.clone()), Err(err))
+        }
     };
     // Some builds list help twice (one per context); the first is checked.
     let help = help_entries(image).first().copied().ok_or_else(|| "found no help keybinding with F1".into());
-    vec![handler, help]
+    vec![handler, help, test]
 }
 
 /// The function the first `add rcx, 0x10; call` after the key test calls.
@@ -123,11 +129,16 @@ fn help_entries(image: &Image) -> Vec<usize> {
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let tests = image.scan(KEY_TEST);
-    if tests.len() != 1 || handler_after(image, tests[0]) != Some(sites[0]) {
+    let &[handler, help, test] = sites else {
+        return Err("No F1 needs three sites".into());
+    };
+    if !image.is_code(test)
+        || !image.read(test, KEY_TEST.span()).is_some_and(|code| KEY_TEST.matches(code))
+        || handler_after(image, test) != Some(handler)
+    {
         return Err("the message loop's key handler changed".into());
     }
-    if !is_help_with_f1(image, sites[1]) {
+    if !is_help_with_f1(image, help) {
         return Err("F1 no longer opens help".into());
     }
     Ok(())

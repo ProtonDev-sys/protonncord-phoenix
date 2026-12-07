@@ -1133,8 +1133,8 @@ struct UnfurlJob {
     urls: Vec<String>,
 }
 
-const PROJECT_WORKERS: usize = 6;
-const UNFURL_WORKERS: usize = 4;
+const PROJECT_WORKERS: usize = 2;
+const UNFURL_WORKERS: usize = 2;
 
 static WORKER_TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
 static UNFURL_TX: OnceLock<Mutex<mpsc::Sender<UnfurlJob>>> = OnceLock::new();
@@ -1147,6 +1147,7 @@ fn enqueue(job: Job) {
             let rx = rx.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("protoncord-project-{idx}"))
+                .stack_size(256 * 1024)
                 .spawn(move || worker_loop(rx));
         }
         Mutex::new(tx)
@@ -1164,6 +1165,7 @@ fn enqueue_unfurl(job: UnfurlJob) {
             let rx = rx.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("protoncord-unfurl-{idx}"))
+                .stack_size(256 * 1024)
                 .spawn(move || unfurl_loop(rx));
         }
         Mutex::new(tx)

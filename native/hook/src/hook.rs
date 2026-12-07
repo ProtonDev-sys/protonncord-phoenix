@@ -67,12 +67,60 @@ fn movable_prefix(code: &[u8], address: usize, jump_len: usize) -> Result<usize,
 struct Arena {
     page: usize,
     used: usize,
+    /// Number of active [`HookBatch`] scopes deferring the final RX protect.
+    batch_depth: usize,
+    /// Whether the current page is currently `PAGE_READWRITE`.
+    writable: bool,
 }
 
 static ARENA: Mutex<Arena> = Mutex::new(Arena {
     page: 0,
     used: PAGE,
+    batch_depth: 0,
+    writable: false,
 });
+
+/// Keeps trampoline arena pages writable until dropped, avoiding repeated
+/// `VirtualProtect` and `FlushInstructionCache` transitions when installing
+/// many hooks before Phoenix's entry point.
+pub struct HookBatch(());
+
+/// Defers `PAGE_EXECUTE_READ` protection of newly filled trampoline pages until
+/// the returned guard is dropped.
+///
+/// # Safety
+/// No thread may execute any trampoline until the returned [`HookBatch`] is
+/// dropped.
+pub unsafe fn begin_batch() -> HookBatch {
+    let mut arena = ARENA.lock().unwrap_or_else(PoisonError::into_inner);
+    arena.batch_depth += 1;
+    HookBatch(())
+}
+
+impl Drop for HookBatch {
+    fn drop(&mut self) {
+        let mut arena = ARENA.lock().unwrap_or_else(PoisonError::into_inner);
+        arena.batch_depth = arena.batch_depth.saturating_sub(1);
+        if arena.batch_depth == 0 && arena.writable && arena.page != 0 {
+            let mut previous: PAGE_PROTECTION_FLAGS = 0;
+            // SAFETY: the arena owns this page and no trampoline has run yet.
+            unsafe {
+                if VirtualProtect(
+                    arena.page as *const c_void,
+                    PAGE,
+                    PAGE_EXECUTE_READ,
+                    &mut previous,
+                ) == 0
+                {
+                    arena.used = PAGE;
+                } else {
+                    FlushInstructionCache(GetCurrentProcess(), arena.page as *const c_void, arena.used);
+                }
+            }
+            arena.writable = false;
+        }
+    }
+}
 
 /// # Safety
 /// `bytes` must be valid code that only jumps to valid code.
@@ -85,6 +133,19 @@ unsafe fn place_trampoline(bytes: &[u8]) -> Result<usize, String> {
     // thread starts, and each trampoline is written once.
     unsafe {
         if arena.used + SLOT > PAGE {
+            // Finalize the previous full page if it was kept writable in a batch.
+            if arena.writable && arena.page != 0 {
+                if VirtualProtect(
+                    arena.page as *const c_void,
+                    PAGE,
+                    PAGE_EXECUTE_READ,
+                    &mut previous,
+                ) != 0
+                {
+                    FlushInstructionCache(GetCurrentProcess(), arena.page as *const c_void, arena.used);
+                }
+                arena.writable = false;
+            }
             let page = VirtualAlloc(
                 std::ptr::null(),
                 PAGE,
@@ -94,35 +155,41 @@ unsafe fn place_trampoline(bytes: &[u8]) -> Result<usize, String> {
             if page.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            *arena = Arena {
-                page: page as usize,
-                used: 0,
-            };
-        } else if VirtualProtect(
-            arena.page as *const c_void,
-            PAGE,
-            PAGE_READWRITE,
-            &mut previous,
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error().to_string());
+            arena.page = page as usize;
+            arena.used = 0;
+            arena.writable = true;
+        } else if !arena.writable {
+            if VirtualProtect(
+                arena.page as *const c_void,
+                PAGE,
+                PAGE_READWRITE,
+                &mut previous,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            arena.writable = true;
         }
         let slot = arena.page + arena.used;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot as *mut u8, bytes.len());
-        if VirtualProtect(
-            arena.page as *const c_void,
-            PAGE,
-            PAGE_EXECUTE_READ,
-            &mut previous,
-        ) == 0
-        {
-            // Earlier trampolines on this page may now be unusable, so never
-            // reuse it.
-            arena.used = PAGE;
-            return Err(std::io::Error::last_os_error().to_string());
-        }
         arena.used += SLOT;
-        FlushInstructionCache(GetCurrentProcess(), slot as *const c_void, bytes.len());
+        if arena.batch_depth == 0 {
+            if VirtualProtect(
+                arena.page as *const c_void,
+                PAGE,
+                PAGE_EXECUTE_READ,
+                &mut previous,
+            ) == 0
+            {
+                // Earlier trampolines on this page may now be unusable, so never
+                // reuse it.
+                arena.used = PAGE;
+                arena.writable = false;
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            arena.writable = false;
+            FlushInstructionCache(GetCurrentProcess(), slot as *const c_void, bytes.len());
+        }
         Ok(slot)
     }
 }

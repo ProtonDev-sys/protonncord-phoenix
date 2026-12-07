@@ -93,7 +93,7 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 24";
+const FORMAT: &str = "protoncord-sites 25";
 const NAMES: [&str; 66] = [
     "gate",
     "label",
@@ -179,15 +179,140 @@ fn selected_site<T>(group: Option<&T>, field: impl FnOnce(&T) -> &Site) -> Site 
 impl Sites {
     /// Searches the whole image.
     pub(crate) fn find(image: &Image, ui: crate::startup::UiFeatures) -> Self {
-        // The locators ask for the callers of more than a dozen functions.
-        let _calls = image.index_calls();
+        // Pre-scan all code patterns, calls, RIP-relative LEAs, read-only
+        // pointers and data strings in one parallel tiled pass over code and
+        // read-only data.
+        let mut patterns = vec![
+            gate::SELECTOR,
+            settings::VISIBILITY_SWITCH,
+            settings::SIDEBAR_GROUP_LOAD,
+            window::CHECK,
+        ];
+        if ui.messaging {
+            patterns.push(editing::COMPONENTS_TEST);
+        }
+        patterns.extend(crate::tweaks::search_patterns());
+
+        let mut needles = settings::all_needles(ui);
+        needles.extend(crate::tweaks::search_needles());
+
+        let _calls = image.index_search(&patterns, &needles);
         let anchors = settings::Anchors::new(image, ui);
-        let upload = settings::find_upload_row(&anchors);
-        let switch = settings::find_switch_row(&anchors);
-        let theme = ui.theme.then(|| palette::find_sites(&anchors));
-        let comp = ui.messaging.then(|| composer::find_sites(&anchors));
-        let markdown = ui.messaging.then(|| reveal::find_markdown(&anchors));
-        let translation = ui.translation.then(|| translation::find(&anchors));
+
+        let parallel = protoncord_hook::image::parallel_enabled();
+        let (
+            (upload, switch, theme, comp, markdown, translation, spotify, blocked, send_rest, send_executor),
+            (gate_site, label, visibility, section, style_debug, sidebar_call, refresh_check, send_body, quest_bar, bounty_bar, quest_home, button_render, font_resolve, viewer_content, edit_text),
+            tweaks,
+        ) = if parallel {
+            std::thread::scope(|scope| {
+                let tweaks_h = scope.spawn(|| crate::tweaks::find(image));
+                let blocked_h = scope.spawn(|| blocked_messages::find(&anchors));
+                let comp_h = scope.spawn(|| ui.messaging.then(|| composer::find_sites(&anchors)));
+                let tr_h = scope.spawn(|| ui.translation.then(|| translation::find(&anchors)));
+                let spotify_h = scope.spawn(|| spotify::find(&anchors));
+                let theme_h = scope.spawn(|| ui.theme.then(|| palette::find_sites(&anchors)));
+                let misc_h = scope.spawn(|| {
+                    (
+                        gate::find(image),
+                        settings::find_label(&anchors),
+                        settings::find_visibility(image),
+                        settings::find_section(&anchors),
+                        settings::find_style_debug(&anchors),
+                        settings::find_sidebar_call(image),
+                        window::find_refresh_check(image),
+                        send::find_body(&anchors),
+                        quests::find(&anchors, quests::ANCHOR),
+                        quests::find(&anchors, quests::BOUNTY_ANCHOR),
+                        quests::find_home(&anchors),
+                        settings::find_button_render(&anchors),
+                        if ui.theme {
+                            crate::fonts::find(&anchors)
+                        } else {
+                            Err("not selected at startup".into())
+                        },
+                        if ui.messaging {
+                            projection::find_viewer(&anchors)
+                        } else {
+                            Err("not selected at startup".into())
+                        },
+                        if ui.messaging {
+                            editing::find(image)
+                        } else {
+                            Err("not selected at startup".into())
+                        },
+                    )
+                });
+                let upload = settings::find_upload_row(&anchors);
+                let switch = settings::find_switch_row(&anchors);
+                let markdown = ui.messaging.then(|| reveal::find_markdown(&anchors));
+                let send_rest = send::find_rest(&anchors);
+                let send_executor = send::find_executor(image, &send_rest);
+                (
+                    (
+                        upload,
+                        switch,
+                        theme_h.join().unwrap(),
+                        comp_h.join().unwrap(),
+                        markdown,
+                        tr_h.join().unwrap(),
+                        spotify_h.join().unwrap(),
+                        blocked_h.join().unwrap(),
+                        send_rest,
+                        send_executor,
+                    ),
+                    misc_h.join().unwrap(),
+                    tweaks_h.join().unwrap(),
+                )
+            })
+        } else {
+            let upload = settings::find_upload_row(&anchors);
+            let switch = settings::find_switch_row(&anchors);
+            let theme = ui.theme.then(|| palette::find_sites(&anchors));
+            let comp = ui.messaging.then(|| composer::find_sites(&anchors));
+            let markdown = ui.messaging.then(|| reveal::find_markdown(&anchors));
+            let translation = ui.translation.then(|| translation::find(&anchors));
+            let spotify = spotify::find(&anchors);
+            let blocked = blocked_messages::find(&anchors);
+            let send_rest = send::find_rest(&anchors);
+            let send_executor = send::find_executor(image, &send_rest);
+            let misc = (
+                gate::find(image),
+                settings::find_label(&anchors),
+                settings::find_visibility(image),
+                settings::find_section(&anchors),
+                settings::find_style_debug(&anchors),
+                settings::find_sidebar_call(image),
+                window::find_refresh_check(image),
+                send::find_body(&anchors),
+                quests::find(&anchors, quests::ANCHOR),
+                quests::find(&anchors, quests::BOUNTY_ANCHOR),
+                quests::find_home(&anchors),
+                settings::find_button_render(&anchors),
+                if ui.theme {
+                    crate::fonts::find(&anchors)
+                } else {
+                    Err("not selected at startup".into())
+                },
+                if ui.messaging {
+                    projection::find_viewer(&anchors)
+                } else {
+                    Err("not selected at startup".into())
+                },
+                if ui.messaging {
+                    editing::find(image)
+                } else {
+                    Err("not selected at startup".into())
+                },
+            );
+            let tweaks = crate::tweaks::find(image);
+            (
+                (upload, switch, theme, comp, markdown, translation, spotify, blocked, send_rest, send_executor),
+                misc,
+                tweaks,
+            )
+        };
+
         let row_site = if let Some(ref tr) = translation {
             tr.row.clone()
         } else if ui.messaging {
@@ -202,15 +327,11 @@ impl Sites {
             };
             projection::find(&anchors, row_site.clone(), content)
         });
-        let spotify = spotify::find(&anchors);
-        let blocked = blocked_messages::find(&anchors);
-        let send_rest = send::find_rest(&anchors);
-        let send_executor = send::find_executor(image, &send_rest);
         let mut sites = Self {
-            gate: gate::find(image),
-            label: settings::find_label(&anchors),
-            visibility: settings::find_visibility(image),
-            section: settings::find_section(&anchors),
+            gate: gate_site,
+            label,
+            visibility,
+            section,
             upload_row: upload.as_ref().map(|&(row, _)| row).map_err(Clone::clone),
             upload_id: upload.map(|(_, id)| id),
             switch_section: switch
@@ -218,10 +339,10 @@ impl Sites {
                 .map(|&(section, _)| section)
                 .map_err(Clone::clone),
             switch_id: switch.map(|(_, id)| id),
-            style_debug: settings::find_style_debug(&anchors),
-            sidebar_call: settings::find_sidebar_call(image),
-            refresh_check: window::find_refresh_check(image),
-            send_body: send::find_body(&anchors),
+            style_debug,
+            sidebar_call,
+            refresh_check,
+            send_body,
             send_serializer: send::find_serializer(&anchors, &send_executor),
             send_rest,
             send_executor,
@@ -236,9 +357,9 @@ impl Sites {
             composer_reply_mention: selected_site(comp.as_ref(), |sites| &sites.reply_mention),
             markdown_parse: selected_site(markdown.as_ref(), |sites| &sites.0),
             markdown_old: selected_site(markdown.as_ref(), |sites| &sites.1),
-            quest_bar: quests::find(&anchors, quests::ANCHOR),
-            bounty_bar: quests::find(&anchors, quests::BOUNTY_ANCHOR),
-            quest_home: quests::find_home(&anchors),
+            quest_bar,
+            bounty_bar,
+            quest_home,
             translation_menu: selected_site(translation.as_ref(), |sites| &sites.menu),
             translation_content: selected_site(translation.as_ref(), |sites| &sites.content),
             translation_row: row_site,
@@ -252,16 +373,8 @@ impl Sites {
             message_clone: selected_site(proj.as_ref(), |sites| &sites.clone_message),
             arc_message_new: selected_site(proj.as_ref(), |sites| &sites.arc_message_new),
             arc_prepared_new: selected_site(proj.as_ref(), |sites| &sites.arc_prepared_new),
-            viewer_content: if ui.messaging {
-                projection::find_viewer(&anchors)
-            } else {
-                Err("not selected at startup".into())
-            },
-            edit_text: if ui.messaging {
-                editing::find(image)
-            } else {
-                Err("not selected at startup".into())
-            },
+            viewer_content,
+            edit_text,
             spotify_pause: spotify.auto_pause,
             spotify_premium: spotify.premium,
             blocked_spam_redaction: blocked.spam_redaction,
@@ -281,14 +394,10 @@ impl Sites {
             blocked_reply_call: blocked.reply_call,
             deferred_any: Err("not searched for".into()),
             hitbox_insert: Err("not searched for".into()),
-            button_render: settings::find_button_render(&anchors),
+            button_render,
             button_size: Err("not searched for".into()),
-            font_resolve: if ui.theme {
-                crate::fonts::find(&anchors)
-            } else {
-                Err("not selected at startup".into())
-            },
-            tweaks: crate::tweaks::find(image),
+            font_resolve,
+            tweaks,
         };
         // These start from the page builders, which the sites above place.
         (sites.deferred_any, sites.hitbox_insert) = settings::find_overlay(image, &sites);

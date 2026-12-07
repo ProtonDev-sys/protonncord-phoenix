@@ -44,7 +44,7 @@ const SOURCE_MESSAGE_MENU: usize = 5;
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "Reactions",
-    sites: &["reaction_toggle", "reaction_pane_lookup"],
+    sites: &["reaction_toggle", "reaction_pane_lookup", "reaction_writer"],
     find,
     check,
     install,
@@ -203,17 +203,30 @@ fn find(image: &Image) -> Vec<Site> {
         };
         let read = first_call(image, toggle).ok_or("the reaction action calls nothing")?;
         let lookup = first_call(image, read).ok_or("the chat pane's read calls nothing")?;
-        Ok::<_, String>((toggle, lookup))
+        Ok::<_, String>((toggle, lookup, writer))
     })();
     match found {
-        Ok((toggle, lookup)) => vec![Ok(toggle), Ok(lookup)],
-        Err(why) => vec![Err(why.clone()), Err(why)],
+        Ok((toggle, lookup, writer)) => vec![Ok(toggle), Ok(lookup), Ok(writer)],
+        Err(why) => vec![Err(why.clone()), Err(why.clone()), Err(why)],
     }
 }
 
+fn is_writer(image: &Image, writer: usize) -> bool {
+    code::function_loads(image, writer).is_some_and(|loads| {
+        loads.into_iter().any(|(_, target)| {
+            target
+                .checked_sub(2)
+                .and_then(|start| image.read(start, KEY_TEMPLATE.len()))
+                == Some(KEY_TEMPLATE)
+        })
+    })
+}
+
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let [toggle, lookup] = sites[..] else { return Err("reactions have 2 sites".into()) };
-    let writer = find_writer(image)?;
+    let [toggle, lookup, writer] = sites[..] else { return Err("reactions have 3 sites".into()) };
+    if !is_writer(image, writer) {
+        return Err("the emoji writer changed".into());
+    }
     shape(image, toggle, writer).ok_or("the reaction action changed")?;
     let read = first_call(image, toggle).ok_or("the reaction action changed")?;
     if !is_pane_read(image, read) || first_call(image, read) != Some(lookup) {
@@ -226,7 +239,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let writer = find_writer(image)?;
+    let writer = sites[2];
     let shape = shape(image, sites[0], writer).ok_or("the reaction action changed")?;
     WITH_SELF.store(u8::from(shape == Shape::WithSelf), Ordering::Release);
     // SAFETY: the caller guarantees no thread runs the lookup; the detour

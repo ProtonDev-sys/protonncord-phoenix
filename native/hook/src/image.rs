@@ -6,12 +6,16 @@
 //! but [`Image::patch`] writes.
 
 use crate::formats::{self, Arch, Format, FunctionTable};
-use crate::pattern::Pattern;
+use crate::pattern::{Parsed, Pattern};
 use memchr::memmem;
 use std::{
+    collections::HashMap,
     path::Path,
     slice,
-    sync::{Mutex, PoisonError},
+    sync::{
+        PoisonError, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 #[cfg(windows)]
 use std::ffi::c_void;
@@ -34,6 +38,53 @@ const OPTIONAL_CHECKSUM: usize = 0x40;
 const OPTIONAL_DIRECTORY_COUNT: usize = 0x6c;
 const OPTIONAL_DIRECTORIES: usize = 0x70;
 
+/// Whether `Image` search operations may spawn worker threads. Disabled only
+/// when called under the Windows loader lock (`DllMain`).
+static PARALLEL_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables multithreaded image scanning.
+pub fn set_parallel(enabled: bool) {
+    PARALLEL_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether multithreaded image work is currently enabled.
+pub fn parallel_enabled() -> bool {
+    PARALLEL_ENABLED.load(Ordering::Relaxed)
+}
+
+fn worker_count() -> usize {
+    if !PARALLEL_ENABLED.load(Ordering::Relaxed) {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(1)
+}
+
+/// Whether a read-only non-executable section holds program constants and
+/// string literals rather than unwind, relocation or resource metadata.
+fn is_data_searchable(name: &str, executable: bool, writable: bool) -> bool {
+    if executable || writable {
+        return false;
+    }
+    !matches!(
+        name,
+        ".pdata"
+            | ".xdata"
+            | ".reloc"
+            | ".rsrc"
+            | ".eh_fram"
+            | ".eh_frame"
+            | ".eh_frame_hdr"
+            | ".gcc_except_table"
+            | ".didat"
+            | "__TEXT,__unwind_info"
+            | "__TEXT,__eh_frame"
+    ) && !name.starts_with(".rela.")
+        && !name.starts_with(".relr.")
+        && !name.starts_with(".debug")
+}
+
 /// One mapped, readable section of the image.
 #[derive(Clone, Copy)]
 pub struct Section {
@@ -41,6 +92,7 @@ pub struct Section {
     pub len: usize,
     pub executable: bool,
     pub writable: bool,
+    pub data_searchable: bool,
 }
 
 #[repr(C)]
@@ -61,9 +113,9 @@ pub struct Image {
     format: Format,
     /// Sorted, non-overlapping function ranges.
     functions: Functions,
-    /// Built by [`Image::index_calls`] for a search that asks for the callers
-    /// of many functions.
-    calls: Mutex<Option<CallIndex>>,
+    /// Built by [`Image::index_calls`] / [`Image::index_search`] for a search
+    /// that queries calls, LEAs, pointers, patterns and data strings.
+    search: RwLock<Option<SearchIndex>>,
 }
 
 enum Functions {
@@ -73,21 +125,92 @@ enum Functions {
     Ranges(Vec<(u32, u32)>),
 }
 
-/// Every `call rel32` in the image's code whose target lies inside the
-/// image, grouped by the 4 KiB page of its target.
-struct CallIndex {
-    /// `sites[starts[page]..starts[page + 1]]` call into `page`.
+/// `(target_rva, site_rva)` entries grouped by the 4 KiB page of `target_rva`.
+struct PageIndex {
+    /// `entries[starts[page]..starts[page + 1]]` target `page`.
     starts: Vec<u32>,
-    /// RVAs of the call instructions.
-    sites: Vec<u32>,
+    entries: Vec<(u32, u32)>,
 }
 
-/// Keeps the call index of an [`Image`] until dropped.
+impl PageIndex {
+    fn build(pages: usize, shards: Vec<Vec<(u32, u32)>>) -> Self {
+        let mut starts = vec![0u32; pages + 1];
+        for shard in &shards {
+            for &(target_rva, _) in shard {
+                let page = (target_rva as usize) >> 12;
+                if page < pages {
+                    starts[page + 1] += 1;
+                }
+            }
+        }
+        for page in 0..pages {
+            starts[page + 1] += starts[page];
+        }
+        let mut next = starts.clone();
+        let mut entries = vec![(0u32, 0u32); starts[pages] as usize];
+        for shard in shards {
+            for (target_rva, site_rva) in shard {
+                let page = (target_rva as usize) >> 12;
+                if page < pages {
+                    let slot = next[page] as usize;
+                    entries[slot] = (target_rva, site_rva);
+                    next[page] += 1;
+                }
+            }
+        }
+        Self { starts, entries }
+    }
+
+    fn lookup(&self, base: usize, target: usize, out: &mut Vec<(usize, usize)>) {
+        let Some(rva) = target.checked_sub(base) else {
+            return;
+        };
+        let page = rva >> 12;
+        if page + 1 >= self.starts.len() {
+            return;
+        }
+        let target_rva = rva as u32;
+        let bucket = &self.entries[self.starts[page] as usize..self.starts[page + 1] as usize];
+        for &(entry_target, site_rva) in bucket {
+            if entry_target == target_rva {
+                out.push((target, base + site_rva as usize));
+            }
+        }
+    }
+
+    fn lookup_sites(&self, base: usize, target: usize, out: &mut Vec<usize>) {
+        let Some(rva) = target.checked_sub(base) else {
+            return;
+        };
+        let page = rva >> 12;
+        if page + 1 >= self.starts.len() {
+            return;
+        }
+        let target_rva = rva as u32;
+        let bucket = &self.entries[self.starts[page] as usize..self.starts[page + 1] as usize];
+        for &(entry_target, site_rva) in bucket {
+            if entry_target == target_rva {
+                out.push(base + site_rva as usize);
+            }
+        }
+    }
+}
+
+/// Pre-built indexes for a single-pass search of an [`Image`].
+struct SearchIndex {
+    calls: PageIndex,
+    leas: PageIndex,
+    pointers: PageIndex,
+    patterns: HashMap<&'static str, Vec<usize>>,
+    strings: HashMap<Vec<u8>, Vec<usize>>,
+}
+
+/// Keeps the search index of an [`Image`] until dropped.
 pub struct IndexedCalls<'a>(&'a Image);
 
 impl Drop for IndexedCalls<'_> {
     fn drop(&mut self) {
-        *self.0.calls.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.0.search.write().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -130,6 +253,7 @@ impl Image {
                 len: section.len,
                 executable: section.executable,
                 writable: section.writable,
+                data_searchable: is_data_searchable(&section.name, section.executable, section.writable),
             });
         }
         let functions = match layout.functions {
@@ -143,7 +267,7 @@ impl Image {
             format: layout.format,
             sections,
             functions,
-            calls: Mutex::new(None),
+            search: RwLock::new(None),
         })
     }
 
@@ -199,17 +323,25 @@ impl Image {
         let sections = (0..count)
             .map(|index| {
                 let entry = table + index * 40;
+                let raw_name = headers
+                    .get(entry..entry + 8)
+                    .ok_or_else(|| "truncated PE header".to_owned())?;
+                let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                let name = std::str::from_utf8(&raw_name[..name_len]).unwrap_or("");
                 let rva = field::<u32>(headers, entry + 12)? as usize;
                 let len = field::<u32>(headers, entry + 8)? as usize;
                 let flags = field::<u32>(headers, entry + 36)?;
                 if rva.checked_add(len).is_none_or(|end| end > image_size) {
                     return Err("a section lies outside the image".to_owned());
                 }
+                let executable = flags & IMAGE_SCN_MEM_EXECUTE != 0;
+                let writable = flags & IMAGE_SCN_MEM_WRITE != 0;
                 Ok(Section {
                     address: base + rva,
                     len,
-                    executable: flags & IMAGE_SCN_MEM_EXECUTE != 0,
-                    writable: flags & IMAGE_SCN_MEM_WRITE != 0,
+                    executable,
+                    writable,
+                    data_searchable: is_data_searchable(name, executable, writable),
                 })
                 .map(|section| (flags & IMAGE_SCN_MEM_READ != 0).then_some(section))
             })
@@ -227,7 +359,7 @@ impl Image {
             format: Format::Pe,
             sections,
             functions: Functions::Pdata(0, 0),
-            calls: Mutex::new(None),
+            search: RwLock::new(None),
         };
         let entries = base + pdata.0;
         let count = pdata.1 / size_of::<RuntimeFunction>();
@@ -354,63 +486,293 @@ impl Image {
         self.sections.iter().filter(|section| section.executable)
     }
 
+    fn data_sections(&self) -> impl Iterator<Item = &Section> {
+        self.sections.iter().filter(|section| section.data_searchable)
+    }
+
+    fn lookup_pointer(&self, index: &SearchIndex, needle: &[u8]) -> Option<Vec<usize>> {
+        if needle.len() == 8 {
+            let value = usize::from_le_bytes(needle.try_into().ok()?);
+            if self.call_page(value).is_some() {
+                let mut out = Vec::new();
+                index.pointers.lookup_sites(self.base, value, &mut out);
+                out.sort_unstable();
+                return Some(out);
+            }
+        } else if needle.len() == 16 {
+            let value = usize::from_le_bytes(needle[..8].try_into().ok()?);
+            if self.call_page(value).is_some() {
+                let mut sites = Vec::new();
+                index.pointers.lookup_sites(self.base, value, &mut sites);
+                sites.retain(|&site| self.read(site + 8, 8) == Some(&needle[8..16]));
+                sites.sort_unstable();
+                return Some(sites);
+            }
+        }
+        None
+    }
+
     /// Every match of `pattern` in executable sections.
     pub fn scan(&self, pattern: Pattern) -> Vec<usize> {
-        let find = pattern.finder();
-        self.code_sections()
-            .flat_map(|section| {
-                find(self.bytes(section))
-                    .into_iter()
-                    .map(move |at| section.address + at)
-            })
-            .collect()
+        if let Some(index) = self.search.read().unwrap_or_else(PoisonError::into_inner).as_ref()
+            && let Some(hits) = index.patterns.get(pattern.as_str())
+        {
+            return hits.clone();
+        }
+        let parsed = pattern.parse();
+        let workers = worker_count();
+        let mut found = Vec::new();
+        for section in self.code_sections() {
+            let bytes = self.bytes(section);
+            if workers <= 1 || bytes.len() < (4 << 20) {
+                found.extend(parsed.find_in(bytes).into_iter().map(|at| section.address + at));
+            } else {
+                let tile = (bytes.len() / workers).clamp(1 << 20, 8 << 20);
+                let tiles: Vec<(usize, usize)> = (0..bytes.len())
+                    .step_by(tile)
+                    .map(|start| (start, (start + tile).min(bytes.len())))
+                    .collect();
+                let next = AtomicUsize::new(0);
+                let mut per_tile: Vec<Vec<usize>> = vec![Vec::new(); tiles.len()];
+                let per_tile_ptr = per_tile.as_mut_ptr() as usize;
+                let parsed_ref = &parsed;
+                std::thread::scope(|scope| {
+                    for _ in 0..workers.min(tiles.len()) {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tiles.len() {
+                                    break;
+                                }
+                                let (start, end) = tiles[idx];
+                                let hits = parsed_ref.find_in_range(bytes, start, end);
+                                // SAFETY: each `idx` is claimed by at most one thread.
+                                unsafe {
+                                    *(per_tile_ptr as *mut Vec<usize>).add(idx) = hits;
+                                }
+                            }
+                        });
+                    }
+                });
+                for hits in per_tile {
+                    found.extend(hits.into_iter().map(|at| section.address + at));
+                }
+            }
+        }
+        found
+    }
+
+    fn find_data_uncached(&self, needle: &[u8]) -> Vec<usize> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let finder = memmem::Finder::new(needle);
+        let workers = worker_count();
+        let mut found = Vec::new();
+        for section in self.data_sections() {
+            let bytes = self.bytes(section);
+            if workers <= 1 || bytes.len() < (4 << 20) {
+                found.extend(finder.find_iter(bytes).map(|at| section.address + at));
+            } else {
+                let tile = (bytes.len() / workers).clamp(1 << 20, 8 << 20);
+                let overlap = needle.len().saturating_sub(1);
+                let tiles: Vec<(usize, usize)> = (0..bytes.len())
+                    .step_by(tile)
+                    .map(|start| (start, (start + tile).min(bytes.len())))
+                    .collect();
+                let next = AtomicUsize::new(0);
+                let mut per_tile: Vec<Vec<usize>> = vec![Vec::new(); tiles.len()];
+                let per_tile_ptr = per_tile.as_mut_ptr() as usize;
+                let finder_ref = &finder;
+                std::thread::scope(|scope| {
+                    for _ in 0..workers.min(tiles.len()) {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tiles.len() {
+                                    break;
+                                }
+                                let (start, end) = tiles[idx];
+                                let slice_end = (end + overlap).min(bytes.len());
+                                let sub = &bytes[start..slice_end];
+                                let mut hits = Vec::new();
+                                let mut from = 0;
+                                while let Some(hit) = sub.get(from..).and_then(|rest| finder_ref.find(rest)) {
+                                    let at = start + from + hit;
+                                    if at >= end {
+                                        break;
+                                    }
+                                    hits.push(at);
+                                    from += hit + 1;
+                                }
+                                // SAFETY: each `idx` is claimed by at most one thread.
+                                unsafe {
+                                    *(per_tile_ptr as *mut Vec<usize>).add(idx) = hits;
+                                }
+                            }
+                        });
+                    }
+                });
+                let mut free = 0usize;
+                for hits in per_tile {
+                    for at in hits {
+                        if at >= free {
+                            found.push(section.address + at);
+                            free = at + needle.len();
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Every occurrence of `needle` in read-only data sections, where string
     /// literals live.
     pub fn find_data(&self, needle: &[u8]) -> Vec<usize> {
-        let finder = memmem::Finder::new(needle);
-        self.sections
-            .iter()
-            .filter(|section| !section.executable && !section.writable)
-            .flat_map(|section| {
-                finder
-                    .find_iter(self.bytes(section))
-                    .map(move |at| section.address + at)
-            })
-            .collect()
+        if let Some(index) = self.search.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            if let Some(hits) = index.strings.get(needle) {
+                return hits.clone();
+            }
+            if let Some(hits) = self.lookup_pointer(index, needle) {
+                return hits;
+            }
+        }
+        self.find_data_uncached(needle)
+    }
+
+    fn build_ac(needles: &[&[u8]]) -> Result<aho_corasick::AhoCorasick, aho_corasick::BuildError> {
+        if needles.len() > 64
+            && let Ok(dfa) = aho_corasick::AhoCorasick::builder()
+                .kind(Some(aho_corasick::AhoCorasickKind::DFA))
+                .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+                .build(needles)
+        {
+            return Ok(dfa);
+        }
+        aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+            .build(needles)
+    }
+
+    fn find_data_all_uncached(&self, needles: &[&[u8]]) -> Vec<Vec<usize>> {
+        if needles.is_empty() {
+            return Vec::new();
+        }
+        if needles.len() == 1 {
+            return vec![self.find_data_uncached(needles[0])];
+        }
+        let Ok(searcher) = Self::build_ac(needles) else {
+            return needles.iter().map(|needle| self.find_data_uncached(needle)).collect();
+        };
+        let mut found = vec![Vec::new(); needles.len()];
+        let max_len = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+        let overlap = max_len.saturating_sub(1);
+        let workers = worker_count();
+        let mut free = vec![0usize; needles.len()];
+        for section in self.data_sections() {
+            let bytes = self.bytes(section);
+            free.fill(0);
+            if workers <= 1 || bytes.len() < (4 << 20) {
+                let mut from = 0;
+                while let Some(first) = searcher.find(aho_corasick::Input::new(bytes).range(from..)) {
+                    let at = first.start();
+                    for (index, needle) in needles.iter().enumerate() {
+                        if at >= free[index] && bytes[at..].starts_with(needle) {
+                            found[index].push(section.address + at);
+                            free[index] = at + needle.len();
+                        }
+                    }
+                    from = at + 1;
+                }
+            } else {
+                let tile = (bytes.len() / workers).clamp(1 << 20, 4 << 20);
+                let tiles: Vec<(usize, usize)> = (0..bytes.len())
+                    .step_by(tile)
+                    .map(|start| (start, (start + tile).min(bytes.len())))
+                    .collect();
+                let next = AtomicUsize::new(0);
+                let mut per_tile: Vec<Vec<(usize, usize)>> = vec![Vec::new(); tiles.len()];
+                let per_tile_ptr = per_tile.as_mut_ptr() as usize;
+                let searcher_ref = &searcher;
+                std::thread::scope(|scope| {
+                    for _ in 0..workers.min(tiles.len()) {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tiles.len() {
+                                    break;
+                                }
+                                let (start, end) = tiles[idx];
+                                let slice_end = (end + overlap).min(bytes.len());
+                                let mut hits = Vec::new();
+                                let mut from = start;
+                                while let Some(first) =
+                                    searcher_ref.find(aho_corasick::Input::new(bytes).range(from..slice_end))
+                                {
+                                    let at = first.start();
+                                    if at >= end {
+                                        break;
+                                    }
+                                    for (needle_idx, needle) in needles.iter().enumerate() {
+                                        if bytes[at..].starts_with(needle) {
+                                            hits.push((needle_idx, at));
+                                        }
+                                    }
+                                    from = at + 1;
+                                }
+                                // SAFETY: each `idx` is claimed by at most one thread.
+                                unsafe {
+                                    *(per_tile_ptr as *mut Vec<(usize, usize)>).add(idx) = hits;
+                                }
+                            }
+                        });
+                    }
+                });
+                for hits in per_tile {
+                    for (needle_idx, at) in hits {
+                        if at >= free[needle_idx] {
+                            found[needle_idx].push(section.address + at);
+                            free[needle_idx] = at + needles[needle_idx].len();
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// What [`Image::find_data`] returns for each of `needles`, from one pass
     /// over the data instead of one for each.
     pub fn find_data_all(&self, needles: &[&[u8]]) -> Vec<Vec<usize>> {
-        let Ok(searcher) = aho_corasick::AhoCorasick::builder()
-            .match_kind(aho_corasick::MatchKind::LeftmostFirst)
-            .build(needles)
-        else {
-            return needles.iter().map(|needle| self.find_data(needle)).collect();
-        };
-        let mut found = vec![Vec::new(); needles.len()];
-        // Where each needle's next occurrence may start: one needle's
-        // occurrences do not overlap, as in `find_data`.
-        let mut free = vec![0usize; needles.len()];
-        for section in self.sections.iter().filter(|section| !section.executable && !section.writable) {
-            let bytes = self.bytes(section);
-            free.fill(0);
-            let mut from = 0;
-            while let Some(first) = searcher.find(aho_corasick::Input::new(bytes).range(from..)) {
-                let at = first.start();
-                // The search reports one needle here; others may start here too.
-                for (index, needle) in needles.iter().enumerate() {
-                    if at >= free[index] && bytes[at..].starts_with(needle) {
-                        found[index].push(section.address + at);
-                        free[index] = at + needle.len();
-                    }
-                }
-                from = at + 1;
-            }
+        if needles.is_empty() {
+            return Vec::new();
         }
-        found
+        if let Some(index) = self.search.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            let mut results: Vec<Option<Vec<usize>>> = Vec::with_capacity(needles.len());
+            let mut missing_indices = Vec::new();
+            let mut missing_needles = Vec::new();
+            for (i, &needle) in needles.iter().enumerate() {
+                if let Some(hits) = index.strings.get(needle) {
+                    results.push(Some(hits.clone()));
+                } else if let Some(hits) = self.lookup_pointer(index, needle) {
+                    results.push(Some(hits));
+                } else {
+                    results.push(None);
+                    missing_indices.push(i);
+                    missing_needles.push(needle);
+                }
+            }
+            if missing_needles.is_empty() {
+                return results.into_iter().map(Option::unwrap).collect();
+            }
+            let computed = self.find_data_all_uncached(&missing_needles);
+            for (slot, hits) in missing_indices.into_iter().zip(computed) {
+                results[slot] = Some(hits);
+            }
+            return results.into_iter().map(Option::unwrap).collect();
+        }
+        self.find_data_all_uncached(needles)
     }
 
     /// Visits `(target, ADRP address)` of every `adrp xN, page` followed
@@ -455,6 +817,16 @@ impl Image {
             return Vec::new();
         };
         let mut found = Vec::new();
+        if let Some(index) = self.search.read().unwrap_or_else(PoisonError::into_inner).as_ref()
+            && self.call_page(low).is_some()
+            && self.call_page(high).is_some()
+        {
+            for &target in &sorted {
+                index.leas.lookup(self.base, target, &mut found);
+            }
+            found.sort_unstable();
+            return found;
+        }
         if self.arch == Arch::Aarch64 {
             self.each_page_reference(|target, site| {
                 if (low..=high).contains(&target) && sorted.binary_search(&target).is_ok() {
@@ -511,10 +883,9 @@ impl Image {
             }
             return;
         }
-        let finder = memmem::Finder::new(&[0xe8]);
         for section in self.code_sections() {
             let bytes = self.bytes(section);
-            for at in finder.find_iter(bytes) {
+            for at in memchr::memchr_iter(0xe8, bytes) {
                 let Some(instruction) = bytes.get(at..at + 5) else {
                     continue;
                 };
@@ -534,31 +905,340 @@ impl Image {
         (rva < self.build.2 as usize).then_some(rva >> 12)
     }
 
-    /// Indexes every call in the image by its target, in two passes over the
-    /// code, so that each [`Image::call_references`] until the result is
-    /// dropped reads one page of the index instead of all the code. Worth it
-    /// from the third lookup on. The index describes the code as it is now:
-    /// build it before anything is patched.
+    /// Indexes every call, RIP-relative LEA, and read-only pointer in the image
+    /// in a single parallel pass over code and data.
     pub fn index_calls(&self) -> IndexedCalls<'_> {
-        let pages = (self.build.2 as usize >> 12) + 1;
-        let mut starts = vec![0u32; pages + 1];
-        self.each_call(|target, _| {
-            if let Some(page) = self.call_page(target) {
-                starts[page + 1] += 1;
+        self.index_search(&[], &[])
+    }
+
+    /// Indexes every call, RIP-relative LEA, and read-only pointer in the image,
+    /// while also pre-scanning `patterns` in code and `needles` in read-only data
+    /// in the same L2-tiled parallel passes.
+    pub fn index_search(&self, patterns: &[Pattern], needles: &[&[u8]]) -> IndexedCalls<'_> {
+        let image_size = self.build.2 as usize;
+        let pages = (image_size >> 12) + 1;
+        let base = self.base;
+        let workers = worker_count();
+
+        // Deduplicate patterns and needles while preserving order.
+        let mut unique_patterns: Vec<Pattern> = Vec::with_capacity(patterns.len());
+        for &pattern in patterns {
+            if !unique_patterns.iter().any(|p| p.as_str() == pattern.as_str()) {
+                unique_patterns.push(pattern);
             }
-        });
-        for page in 0..pages {
-            starts[page + 1] += starts[page];
         }
-        let mut next = starts.clone();
-        let mut sites = vec![0u32; starts[pages] as usize];
-        self.each_call(|target, site| {
-            if let Some(page) = self.call_page(target) {
-                sites[next[page] as usize] = (site - self.base) as u32;
-                next[page] += 1;
+        let parsed_patterns: Vec<Parsed> = unique_patterns.iter().map(|p| p.parse()).collect();
+
+        let mut unique_needles: Vec<&[u8]> = Vec::with_capacity(needles.len());
+        for &needle in needles {
+            if !needle.is_empty() && !unique_needles.contains(&needle) {
+                unique_needles.push(needle);
+            }
+        }
+        let ac = (!unique_needles.is_empty()).then(|| Self::build_ac(&unique_needles).ok()).flatten();
+        let max_needle_len = unique_needles.iter().map(|n| n.len()).max().unwrap_or(0);
+        let needle_overlap = max_needle_len.saturating_sub(1);
+
+        // Compute code RVA bounds so false-positive `E8` bytes targeting data are dropped.
+        let (code_min_rva, code_max_rva) = self.code_sections().fold(
+            (usize::MAX, 0usize),
+            |(lo, hi), section| {
+                let rva = section.address.saturating_sub(base);
+                (lo.min(rva), hi.max(rva.saturating_add(section.len)))
+            },
+        );
+
+        // Build 2 MiB tile queues for code and searchable read-only data.
+        const TILE: usize = 2 << 20;
+        let mut code_tiles: Vec<(usize, &[u8], usize, usize)> = Vec::new();
+        for section in self.code_sections() {
+            let bytes = self.bytes(section);
+            let mut start = 0;
+            while start < bytes.len() {
+                let end = (start + TILE).min(bytes.len());
+                code_tiles.push((section.address, bytes, start, end));
+                start = end;
+            }
+        }
+        let mut data_tiles: Vec<(usize, usize, &[u8], usize, usize)> = Vec::new();
+        for (sec_idx, section) in self.data_sections().enumerate() {
+            let bytes = self.bytes(section);
+            let mut start = 0;
+            while start < bytes.len() {
+                let end = (start + TILE).min(bytes.len());
+                data_tiles.push((sec_idx, section.address, bytes, start, end));
+                start = end;
+            }
+        }
+        let data_sec_count = self.data_sections().count();
+
+        let active_workers = workers.min((code_tiles.len() + data_tiles.len()).max(1));
+        let next_code = AtomicUsize::new(0);
+        let next_data = AtomicUsize::new(0);
+
+        let mut call_shards: Vec<Vec<(u32, u32)>> = vec![Vec::new(); active_workers];
+        let mut lea_shards: Vec<Vec<(u32, u32)>> = vec![Vec::new(); active_workers];
+        let mut ptr_shards: Vec<Vec<(u32, u32)>> = vec![Vec::new(); active_workers];
+        let mut pat_shards: Vec<Vec<Vec<usize>>> =
+            (0..active_workers).map(|_| vec![Vec::new(); parsed_patterns.len()]).collect();
+        let mut str_tile_hits: Vec<Vec<(usize, usize)>> = vec![Vec::new(); data_tiles.len()];
+
+        let call_ptr = call_shards.as_mut_ptr() as usize;
+        let lea_ptr = lea_shards.as_mut_ptr() as usize;
+        let ptr_ptr = ptr_shards.as_mut_ptr() as usize;
+        let pat_ptr = pat_shards.as_mut_ptr() as usize;
+        let str_ptr = str_tile_hits.as_mut_ptr() as usize;
+
+        let arch = self.arch;
+        let parsed_ref = &parsed_patterns;
+        let needles_ref = &unique_needles;
+        let ac_ref = &ac;
+        let code_tiles_ref = &code_tiles;
+        let data_tiles_ref = &data_tiles;
+
+        std::thread::scope(|scope| {
+            for worker_id in 0..active_workers {
+                let next_code = &next_code;
+                let next_data = &next_data;
+                let _ = std::thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn_scoped(scope, move || {
+                    let mut calls = Vec::new();
+                    let mut leas = Vec::new();
+                    let mut ptrs = Vec::new();
+                    let mut pats: Vec<Vec<usize>> = vec![Vec::new(); parsed_ref.len()];
+
+                    // 1. Scan code tiles (calls + LEAs + byte patterns on hot L2 tile).
+                    loop {
+                        let idx = next_code.fetch_add(1, Ordering::Relaxed);
+                        if idx >= code_tiles_ref.len() {
+                            break;
+                        }
+                        let (sec_addr, bytes, start, end) = code_tiles_ref[idx];
+                        match arch {
+                            Arch::X86_64 => {
+                                let tile = &bytes[start..end];
+                                for rel in memchr::memchr2_iter(0xe8, 0x8d, tile) {
+                                    let at = start + rel;
+                                    let byte = bytes[at];
+                                    if byte == 0xe8 {
+                                        if at + 5 <= bytes.len() {
+                                            let delta = i32::from_le_bytes(
+                                                bytes[at + 1..at + 5].try_into().unwrap(),
+                                            ) as isize;
+                                            let site = sec_addr + at;
+                                            if let Some(target) = (site + 5).checked_add_signed(delta)
+                                                && let Some(target_rva) = target.checked_sub(base)
+                                                && target_rva >= code_min_rva
+                                                && target_rva < code_max_rva
+                                            {
+                                                calls.push((target_rva as u32, (site - base) as u32));
+                                            }
+                                        }
+                                    } else if at >= 1
+                                        && at + 6 <= bytes.len()
+                                        && matches!(bytes[at - 1], 0x48 | 0x4c)
+                                        && bytes[at + 1] & 0xc7 == 0x05
+                                    {
+                                        let delta = i32::from_le_bytes(
+                                            bytes[at + 2..at + 6].try_into().unwrap(),
+                                        ) as isize;
+                                        let site = sec_addr + (at - 1);
+                                        if let Some(target) = (site + 7).checked_add_signed(delta)
+                                            && let Some(target_rva) = target.checked_sub(base)
+                                            && target_rva < image_size
+                                        {
+                                            leas.push((target_rva as u32, (site - base) as u32));
+                                        }
+                                    }
+                                }
+                            }
+                            Arch::Aarch64 => {
+                                let words = bytes.len() / 4;
+                                let w_start = start.div_ceil(4);
+                                let w_end = (end / 4).min(words);
+                                let word = |index: usize| {
+                                    u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+                                };
+                                for index in w_start..w_end {
+                                    let w = word(index);
+                                    if w & 0xfc00_0000 == 0x9400_0000 {
+                                        let delta = ((w as i32) << 6 >> 6) as isize * 4;
+                                        let site = sec_addr + index * 4;
+                                        if let Some(target) = site.checked_add_signed(delta)
+                                            && let Some(target_rva) = target.checked_sub(base)
+                                            && target_rva >= code_min_rva
+                                            && target_rva < code_max_rva
+                                        {
+                                            calls.push((target_rva as u32, (site - base) as u32));
+                                        }
+                                    } else if w & 0x9f00_0000 == 0x9000_0000 {
+                                        let register = w & 31;
+                                        let immediate = (((w >> 5) & 0x7_ffff) << 2) | ((w >> 29) & 3);
+                                        let delta = ((immediate as i64) << 43 >> 43) << 12;
+                                        let site = sec_addr + index * 4;
+                                        if let Some(page) = (site & !0xfff).checked_add_signed(delta as isize) {
+                                            for next in index + 1..(index + 5).min(words) {
+                                                let add = word(next);
+                                                if add & 0xffc0_0000 == 0x9100_0000
+                                                    && (add >> 5) & 31 == register
+                                                {
+                                                    let target = page + ((add >> 10) & 0xfff) as usize;
+                                                    if let Some(target_rva) = target.checked_sub(base)
+                                                        && target_rva < image_size
+                                                    {
+                                                        leas.push((target_rva as u32, (site - base) as u32));
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (p_idx, parsed) in parsed_ref.iter().enumerate() {
+                            for at in parsed.find_in_range(bytes, start, end) {
+                                pats[p_idx].push(sec_addr + at);
+                            }
+                        }
+                    }
+
+                    // 2. Scan read-only data tiles (aligned pointers + string needles on hot L2 tile).
+                    loop {
+                        let idx = next_data.fetch_add(1, Ordering::Relaxed);
+                        if idx >= data_tiles_ref.len() {
+                            break;
+                        }
+                        let (_sec_idx, sec_addr, bytes, start, end) = data_tiles_ref[idx];
+                        // Scan 8-byte aligned pointers within this tile.
+                        let aligned_start = (sec_addr + start + 7) & !7;
+                        let mut pos = aligned_start.saturating_sub(sec_addr);
+                        let ptr_limit = end.min(bytes.len().saturating_sub(7));
+                        while pos < ptr_limit {
+                            let val = usize::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+                            if let Some(target_rva) = val.checked_sub(base)
+                                && target_rva < image_size
+                            {
+                                ptrs.push((target_rva as u32, ((sec_addr + pos) - base) as u32));
+                            }
+                            pos += 8;
+                        }
+
+                        if let Some(searcher) = ac_ref.as_ref() {
+                            let slice_end = (end + needle_overlap).min(bytes.len());
+                            let mut hits = Vec::new();
+                            let mut from = start;
+                            while let Some(first) =
+                                searcher.find(aho_corasick::Input::new(bytes).range(from..slice_end))
+                            {
+                                let at = first.start();
+                                if at >= end {
+                                    break;
+                                }
+                                for (needle_idx, needle) in needles_ref.iter().enumerate() {
+                                    if bytes[at..].starts_with(needle) {
+                                        hits.push((needle_idx, at));
+                                    }
+                                }
+                                from = at + 1;
+                            }
+                            // SAFETY: each `idx` is claimed by at most one worker.
+                            unsafe {
+                                *(str_ptr as *mut Vec<(usize, usize)>).add(idx) = hits;
+                            }
+                        }
+                    }
+
+                    // SAFETY: each `worker_id` is unique across spawned threads.
+                    unsafe {
+                        *(call_ptr as *mut Vec<(u32, u32)>).add(worker_id) = calls;
+                        *(lea_ptr as *mut Vec<(u32, u32)>).add(worker_id) = leas;
+                        *(ptr_ptr as *mut Vec<(u32, u32)>).add(worker_id) = ptrs;
+                        *(pat_ptr as *mut Vec<Vec<usize>>).add(worker_id) = pats;
+                    }
+                });
             }
         });
-        *self.calls.lock().unwrap_or_else(PoisonError::into_inner) = Some(CallIndex { starts, sites });
+
+        // Free the Aho-Corasick DFA and temporary scan structures before
+        // allocating the CSR index tables so peak memory stays minimal.
+        let had_ac = ac.is_some();
+        drop(ac);
+        drop(parsed_patterns);
+        drop(code_tiles);
+
+        let mut patterns_map = HashMap::with_capacity(unique_patterns.len());
+        for (p_idx, pattern) in unique_patterns.iter().enumerate() {
+            let mut merged = Vec::new();
+            for shard in &pat_shards {
+                merged.extend_from_slice(&shard[p_idx]);
+            }
+            merged.sort_unstable();
+            patterns_map.insert(pattern.as_str(), merged);
+        }
+        drop(pat_shards);
+
+        let mut strings_map = HashMap::with_capacity(unique_needles.len());
+        if had_ac {
+            let mut merged: Vec<Vec<usize>> = vec![Vec::new(); unique_needles.len()];
+            let mut free = vec![0usize; unique_needles.len()];
+            let mut current_sec = usize::MAX;
+            for (tile_idx, &(sec_idx, sec_addr, _, _, _)) in data_tiles.iter().enumerate() {
+                if sec_idx != current_sec {
+                    free.fill(0);
+                    current_sec = sec_idx;
+                }
+                for &(needle_idx, at) in &str_tile_hits[tile_idx] {
+                    if at >= free[needle_idx] {
+                        merged[needle_idx].push(sec_addr + at);
+                        free[needle_idx] = at + unique_needles[needle_idx].len();
+                    }
+                }
+            }
+            let _ = data_sec_count;
+            for (needle, hits) in unique_needles.into_iter().zip(merged) {
+                strings_map.insert(needle.to_vec(), hits);
+            }
+        }
+        drop(str_tile_hits);
+        drop(data_tiles);
+
+        // Build the three CSR page indexes while consuming and freeing each
+        // shard immediately; restrict `calls` to code pages.
+        let call_pages = if code_max_rva > 0 {
+            ((code_max_rva >> 12) + 1).min(pages)
+        } else {
+            pages
+        };
+        let (calls, leas, pointers) = if active_workers >= 3 {
+            std::thread::scope(|scope| {
+                let c = std::thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn_scoped(scope, move || PageIndex::build(call_pages, call_shards))
+                    .unwrap();
+                let l = std::thread::Builder::new()
+                    .stack_size(256 * 1024)
+                    .spawn_scoped(scope, move || PageIndex::build(pages, lea_shards))
+                    .unwrap();
+                let p = PageIndex::build(pages, ptr_shards);
+                (c.join().unwrap(), l.join().unwrap(), p)
+            })
+        } else {
+            (
+                PageIndex::build(call_pages, call_shards),
+                PageIndex::build(pages, lea_shards),
+                PageIndex::build(pages, ptr_shards),
+            )
+        };
+
+        *self.search.write().unwrap_or_else(PoisonError::into_inner) = Some(SearchIndex {
+            calls,
+            leas,
+            pointers,
+            patterns: patterns_map,
+            strings: strings_map,
+        });
         IndexedCalls(self)
     }
 
@@ -572,19 +1252,12 @@ impl Image {
             return Vec::new();
         };
         let mut found = Vec::new();
-        let index = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = self.search.read().unwrap_or_else(PoisonError::into_inner);
         match index.as_ref() {
             // The index holds only calls into the image.
             Some(index) if self.call_page(low).is_some() && self.call_page(high).is_some() => {
                 for &target in &sorted {
-                    let page = (target - self.base) >> 12;
-                    let sites = &index.sites[index.starts[page] as usize..index.starts[page + 1] as usize];
-                    for &rva in sites {
-                        let site = self.base + rva as usize;
-                        if self.call_target(site) == Some(target) {
-                            found.push((target, site));
-                        }
-                    }
+                    index.calls.lookup(self.base, target, &mut found);
                 }
             }
             _ => self.each_call(|target, site| {
@@ -594,6 +1267,139 @@ impl Image {
             }),
         }
         found.sort_unstable();
+        found
+    }
+
+    /// Every `call qword ptr [rip + disp32]` (`FF 15`) in executable sections
+    /// that loads `target` (such as an IAT slot).
+    pub fn indirect_call_references(&self, target: usize) -> Vec<usize> {
+        let finder = memmem::Finder::new(&[0xff, 0x15]);
+        let workers = worker_count();
+        let mut found = Vec::new();
+        for section in self.code_sections() {
+            let bytes = self.bytes(section);
+            let scan_range = |start: usize, end: usize| {
+                let mut hits = Vec::new();
+                let slice_end = (end + 1).min(bytes.len());
+                let sub = &bytes[start..slice_end];
+                let mut from = 0;
+                while let Some(hit) = sub.get(from..).and_then(|rest| finder.find(rest)) {
+                    let at = start + from + hit;
+                    if at >= end {
+                        break;
+                    }
+                    if at + 6 <= bytes.len() {
+                        let delta =
+                            i32::from_le_bytes(bytes[at + 2..at + 6].try_into().unwrap()) as isize;
+                        let site = section.address + at;
+                        if (site + 6).checked_add_signed(delta) == Some(target) {
+                            hits.push(site);
+                        }
+                    }
+                    from += hit + 1;
+                }
+                hits
+            };
+            if workers <= 1 || bytes.len() < (4 << 20) {
+                found.extend(scan_range(0, bytes.len()));
+            } else {
+                let tile = (bytes.len() / workers).clamp(1 << 20, 8 << 20);
+                let tiles: Vec<(usize, usize)> = (0..bytes.len())
+                    .step_by(tile)
+                    .map(|start| (start, (start + tile).min(bytes.len())))
+                    .collect();
+                let next = AtomicUsize::new(0);
+                let mut per_tile: Vec<Vec<usize>> = vec![Vec::new(); tiles.len()];
+                let per_tile_ptr = per_tile.as_mut_ptr() as usize;
+                std::thread::scope(|scope| {
+                    for _ in 0..workers.min(tiles.len()) {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tiles.len() {
+                                    break;
+                                }
+                                let (start, end) = tiles[idx];
+                                let hits = scan_range(start, end);
+                                // SAFETY: each `idx` is claimed by at most one thread.
+                                unsafe {
+                                    *(per_tile_ptr as *mut Vec<usize>).add(idx) = hits;
+                                }
+                            }
+                        });
+                    }
+                });
+                for hits in per_tile {
+                    found.extend(hits);
+                }
+            }
+        }
+        found
+    }
+
+    /// Every occurrence of literal `needle` in executable sections.
+    pub fn find_code_bytes(&self, needle: &[u8]) -> Vec<usize> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let finder = memmem::Finder::new(needle);
+        let workers = worker_count();
+        let overlap = needle.len().saturating_sub(1);
+        let mut found = Vec::new();
+        for section in self.code_sections() {
+            let bytes = self.bytes(section);
+            if workers <= 1 || bytes.len() < (4 << 20) {
+                found.extend(finder.find_iter(bytes).map(|at| section.address + at));
+            } else {
+                let tile = (bytes.len() / workers).clamp(1 << 20, 8 << 20);
+                let tiles: Vec<(usize, usize)> = (0..bytes.len())
+                    .step_by(tile)
+                    .map(|start| (start, (start + tile).min(bytes.len())))
+                    .collect();
+                let next = AtomicUsize::new(0);
+                let mut per_tile: Vec<Vec<usize>> = vec![Vec::new(); tiles.len()];
+                let per_tile_ptr = per_tile.as_mut_ptr() as usize;
+                let finder_ref = &finder;
+                std::thread::scope(|scope| {
+                    for _ in 0..workers.min(tiles.len()) {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tiles.len() {
+                                    break;
+                                }
+                                let (start, end) = tiles[idx];
+                                let slice_end = (end + overlap).min(bytes.len());
+                                let sub = &bytes[start..slice_end];
+                                let mut hits = Vec::new();
+                                let mut from = 0;
+                                while let Some(hit) = sub.get(from..).and_then(|rest| finder_ref.find(rest)) {
+                                    let at = start + from + hit;
+                                    if at >= end {
+                                        break;
+                                    }
+                                    hits.push(at);
+                                    from += hit + 1;
+                                }
+                                // SAFETY: each `idx` is claimed by at most one thread.
+                                unsafe {
+                                    *(per_tile_ptr as *mut Vec<usize>).add(idx) = hits;
+                                }
+                            }
+                        });
+                    }
+                });
+                let mut free = 0usize;
+                for hits in per_tile {
+                    for at in hits {
+                        if at >= free {
+                            found.push(section.address + at);
+                            free = at + needle.len();
+                        }
+                    }
+                }
+            }
+        }
         found
     }
 

@@ -87,7 +87,7 @@ use protoncord_sandbox::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     fs,
@@ -884,6 +884,7 @@ impl LifecycleRunner {
             let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
             let handle = thread::Builder::new()
                 .name(self.name.clone())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
                         job();
@@ -973,6 +974,9 @@ struct Loaded {
     stamp: u64,
     /// Its private copy of the plugin's DLLs.
     copy: PathBuf,
+    /// Whether `copy` is a shared content-addressed cache folder that stays on
+    /// disk across reloads/restarts so Windows Defender and NTFS ACLs stay warm.
+    cached_copy: bool,
     /// Full path of the shadow DLL loaded for this generation.
     library_path: PathBuf,
     module: HMODULE,
@@ -1234,12 +1238,12 @@ static SANDBOXES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 static RECONCILE: Mutex<Option<Arc<ReconcileSignal>>> = Mutex::new(None);
 /// The folder that holds every plugin's data folder, and the host's own.
 static DATA: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// Why the last plugin asked did not describe itself.
-static QUERY_FAILED: Mutex<Option<String>> = Mutex::new(None);
 
 thread_local! {
     /// The plugin process this lifecycle thread is about to ask what it is.
     static QUERIED: Cell<HMODULE> = const { Cell::new(null_mut()) };
+    /// Why the last plugin asked on this lifecycle thread did not describe itself.
+    static QUERY_FAILED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// The plugin process behind `module`, if it is one.
@@ -1328,7 +1332,7 @@ unsafe extern "C" fn sandbox_query(host_abi: u32) -> *const PluginDescriptorV1 {
     match sandbox.describe(host_abi) {
         Ok(descriptor) => descriptor,
         Err(error) => {
-            *QUERY_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            QUERY_FAILED.with(|slot| *slot.borrow_mut() = Some(error));
             null()
         }
     }
@@ -1353,6 +1357,7 @@ fn unload_module_bounded(
     let (tx, rx) = mpsc::sync_channel::<UnloadOutcome>(1);
     let Ok(handle) = thread::Builder::new()
         .name("protoncord-plugin-unload".into())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let outcome = unload_fn(module_addr as HMODULE, &owned_path);
             let _ = tx.send(outcome);
@@ -1579,7 +1584,11 @@ fn run_owner_loop(
 pub(crate) fn start(paths: Paths, window: HWND, logger: Arc<Logger>) -> io::Result<()> {
     fs::create_dir_all(&paths.plugins)?;
     fs::create_dir_all(&paths.data)?;
-    remove_stale_copies(&paths.shadow);
+    let cleanup_shadow = paths.shadow.clone();
+    let _ = thread::Builder::new()
+        .name("protoncord-shadow-cleanup".into())
+        .stack_size(128 * 1024)
+        .spawn(move || remove_stale_copies(&cleanup_shadow));
 
     let signal = ReconcileSignal::new(true);
     *RECONCILE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&signal));
@@ -1590,6 +1599,7 @@ pub(crate) fn start(paths: Paths, window: HWND, logger: Arc<Logger>) -> io::Resu
     let (armed_tx, armed_rx) = mpsc::sync_channel::<()>(1);
     thread::Builder::new()
         .name("protoncord-plugins".into())
+        .stack_size(128 * 1024)
         .spawn(move || {
             watch(watch_root, watch_signal, watch_logger, Some(armed_tx));
         })?;
@@ -1602,6 +1612,7 @@ pub(crate) fn start(paths: Paths, window: HWND, logger: Arc<Logger>) -> io::Resu
     let mut manager = Manager::new(paths, window, logger);
     thread::Builder::new()
         .name("protoncord-plugin-manager".into())
+        .stack_size(256 * 1024)
         .spawn(move || {
             run_owner_loop(
                 &mut manager,
@@ -1854,14 +1865,94 @@ impl Manager {
                 return self.last_reports.clone();
             }
         };
+        struct PendingLoad {
+            report_index: usize,
+            directory: PathBuf,
+            manifest: Manifest,
+            allowed: Scopes,
+            asked: Vec<grants::Permission>,
+            decided: grants::Decided,
+            stamp: u64,
+        }
+        // Pre-read manifests and permission decisions once (in parallel when
+        // there are many plugin folders) so we never parse permissions.json
+        // twice per plugin on disk.
+        let decided_fn = self.decided_fn;
+        let data_root = &self.paths.data;
+        let read_entry = |directory: &Path| {
+            match read_manifest(directory) {
+                Ok(manifest) => {
+                    let decided = decided_fn(data_root, &manifest.id);
+                    Ok((manifest, decided))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let scanned: Vec<(PathBuf, Result<(Manifest, grants::Decided), String>)> =
+            if folders.len() >= 8 {
+                let workers = thread::available_parallelism()
+                    .map(|n| n.get().min(8).min(folders.len()))
+                    .unwrap_or(1);
+                if workers > 1 {
+                    let next = AtomicUsize::new(0);
+                    let mut out: Vec<Option<Result<(Manifest, grants::Decided), String>>> =
+                        (0..folders.len()).map(|_| None).collect();
+                    let out_ptr = out.as_mut_ptr() as usize;
+                    thread::scope(|scope| {
+                        for _ in 0..workers {
+                            scope.spawn(|| {
+                                loop {
+                                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= folders.len() {
+                                        break;
+                                    }
+                                    let entry = read_entry(&folders[idx]);
+                                    // SAFETY: each `idx` is claimed by at most one worker.
+                                    unsafe {
+                                        *(out_ptr
+                                            as *mut Option<
+                                                Result<(Manifest, grants::Decided), String>,
+                                            >)
+                                        .add(idx) = Some(entry);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    folders
+                        .into_iter()
+                        .zip(out)
+                        .map(|(dir, res)| (dir, res.expect("every folder scanned")))
+                        .collect()
+                } else {
+                    folders
+                        .into_iter()
+                        .map(|dir| {
+                            let res = read_entry(&dir);
+                            (dir, res)
+                        })
+                        .collect()
+                }
+            } else {
+                folders
+                    .into_iter()
+                    .map(|dir| {
+                        let res = read_entry(&dir);
+                        (dir, res)
+                    })
+                    .collect()
+            };
         let mut reports: Vec<PluginReport> = Vec::new();
-        for directory in folders {
-            let manifest = match read_manifest(&directory) {
-                Ok(manifest) => manifest,
+        let mut decided_by_report: Vec<Option<grants::Decided>> = Vec::new();
+        let mut pending: Vec<PendingLoad> = Vec::new();
+        for (directory, entry) in scanned {
+            let (manifest, decided) = match entry {
+                Ok(parsed) => parsed,
                 Err(error) => {
                     let folder = folder_name(&directory);
                     self.logger.line(&folder, "ERROR", &error);
                     reports.push(PluginReport::failed(&directory, folder, error));
+                    decided_by_report.push(None);
                     continue;
                 }
             };
@@ -1870,12 +1961,14 @@ impl Manager {
                 let error = format!("another plugin folder already provides {}", manifest.id);
                 self.logger.line(&folder_name(&directory), "ERROR", &error);
                 reports.push(PluginReport::failed(&directory, manifest.id, error));
+                decided_by_report.push(None);
                 continue;
             }
             if let Some(pinned) = self.pinned.get(&manifest.id) {
                 let mut report = PluginReport::from_manifest(&directory, &manifest, "faulted");
                 report.error = Some(pinned.reason.clone());
                 reports.push(report);
+                decided_by_report.push(Some(decided));
                 continue;
             }
             // A plugin whose process crashed or was ended for misbehaving.
@@ -1890,13 +1983,13 @@ impl Manager {
                     let mut report = PluginReport::from_manifest(&directory, &manifest, "faulted");
                     report.error = Some(pinned.reason.clone());
                     reports.push(report);
+                    decided_by_report.push(Some(decided));
                     continue;
                 }
                 self.ended.insert(manifest.id.clone(), (stamp, reason));
             }
             // A plugin runs only once the user has switched it on with what
             // it asks for in front of them, and again when it asks for more.
-            let decided = (self.decided_fn)(&self.paths.data, &manifest.id);
             let asked = grants::describe(&manifest.permissions);
             if manifest.enabled && !decided.reviewed(&asked) {
                 if let Some(index) = self.loaded.iter().position(|plugin| plugin.id == manifest.id) {
@@ -1913,6 +2006,7 @@ impl Manager {
                 // Its switch shows off: switching it on is the approval.
                 report.enabled = false;
                 reports.push(report);
+                decided_by_report.push(Some(decided));
                 continue;
             }
             if manifest.enabled && crate::startup::selected().needs_restart(&manifest.capabilities)
@@ -1923,6 +2017,7 @@ impl Manager {
                 self.logger
                     .line(&manifest.id, "INFO", "restart required for native UI hooks");
                 reports.push(report);
+                decided_by_report.push(Some(decided));
                 continue;
             }
             // It runs with the permissions the user left on.
@@ -1940,6 +2035,7 @@ impl Manager {
                     let mut report = PluginReport::from_manifest(&directory, &manifest, "faulted");
                     report.error = Some(pinned.reason.clone());
                     reports.push(report);
+                    decided_by_report.push(Some(decided));
                     continue;
                 }
             }
@@ -1948,6 +2044,7 @@ impl Manager {
                 reports.push(PluginReport::from_manifest(
                     &directory, &manifest, "disabled",
                 ));
+                decided_by_report.push(Some(decided));
                 continue;
             };
             match self.ended.get(&manifest.id) {
@@ -1955,6 +2052,7 @@ impl Manager {
                     let mut report = PluginReport::from_manifest(&directory, &manifest, "failed");
                     report.error = Some(format!("This plugin stopped: {reason}. Turn it off and on to try again."));
                     reports.push(report);
+                    decided_by_report.push(Some(decided));
                     continue;
                 }
                 Some(_) => {
@@ -1962,8 +2060,9 @@ impl Manager {
                 }
                 None => {}
             }
-            let state = if self.loaded.iter().any(|plugin| plugin.id == manifest.id) {
-                "active"
+            if self.loaded.iter().any(|plugin| plugin.id == manifest.id) {
+                reports.push(PluginReport::from_manifest(&directory, &manifest, "active"));
+                decided_by_report.push(Some(decided));
             } else if let Some(degraded) = self.loader_degraded.as_ref() {
                 let error =
                     format!("plugin loading suspended ({degraded}); restart Phoenix to recover");
@@ -1971,48 +2070,146 @@ impl Manager {
                 let mut report = PluginReport::from_manifest(&directory, &manifest, "failed");
                 report.error = Some(error);
                 reports.push(report);
-                continue;
+                decided_by_report.push(Some(decided));
             } else {
-                match self.load(&directory, &manifest, &allowed, stamp) {
+                let report_index = reports.len();
+                reports.push(PluginReport::from_manifest(&directory, &manifest, "failed"));
+                decided_by_report.push(None);
+                pending.push(PendingLoad {
+                    report_index,
+                    directory,
+                    manifest,
+                    allowed,
+                    asked,
+                    decided,
+                    stamp,
+                });
+            }
+        }
+        // Load all ready plugins concurrently when using the real sandbox
+        // loader (multiple isolated processes start in parallel); fall back to
+        // sequential loading for a single plugin or test fault-injection mocks.
+        let parallel_ok = pending.len() > 1
+            && self.loader_degraded.is_none()
+            && std::ptr::fn_addr_eq(self.load_library_fn, load_library_sync as LoadLibraryFn);
+        if parallel_ok {
+            let env = &LoadEnv {
+                paths: &self.paths,
+                window: self.window,
+                logger: &self.logger,
+                drain_timeout: self.drain_timeout,
+                lifecycle_timeout: self.lifecycle_timeout,
+                load_library_fn: self.load_library_fn,
+                resolve_query_fn: self.resolve_query_fn,
+                unload_module_fn: self.unload_module_fn,
+            };
+            let outcomes: Vec<(Result<Loaded, LoadError>, Option<String>)> =
+                thread::scope(|scope| {
+                    let handles: Vec<_> = pending
+                        .iter()
+                        .map(|item| {
+                            scope.spawn(move || {
+                                load_plugin_parallel(
+                                    env,
+                                    &item.directory,
+                                    &item.manifest,
+                                    &item.allowed,
+                                    item.stamp,
+                                )
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().unwrap())
+                        .collect()
+                });
+            for (item, (outcome, degraded)) in pending.into_iter().zip(outcomes) {
+                let report_index = item.report_index;
+                if let Some(reason) = degraded {
+                    self.enter_loader_degraded(reason);
+                }
+                match outcome {
                     Ok(plugin) => {
                         self.logger.line(
                             &plugin.id,
                             "INFO",
-                            &format!("active v{}", manifest.version),
+                            &format!("active v{}", item.manifest.version),
                         );
                         self.loaded.push(plugin);
-                        "active"
+                        reports[report_index].state = "active";
                     }
                     Err(LoadError::Failed(error)) => {
-                        self.logger.line(&manifest.id, "ERROR", &error);
-                        let mut report =
-                            PluginReport::from_manifest(&directory, &manifest, "failed");
-                        // What it most likely could not do without.
-                        let off: Vec<&str> = asked
+                        self.logger.line(&item.manifest.id, "ERROR", &error);
+                        let off: Vec<&str> = item
+                            .asked
                             .iter()
-                            .filter(|permission| !decided.allows(permission))
+                            .filter(|permission| !item.decided.allows(permission))
                             .map(|permission| permission.title)
                             .collect();
-                        report.error = Some(match off.as_slice() {
+                        reports[report_index].state = "failed";
+                        reports[report_index].error = Some(match off.as_slice() {
                             [] => error,
                             off => format!("It did not start. Switched off: {}.", off.join(", ")),
                         });
-                        reports.push(report);
-                        continue;
                     }
                     Err(LoadError::Faulted(pinned)) => {
                         let reason = pinned.reason.clone();
-                        self.logger.line(&manifest.id, "ERROR", &reason);
-                        self.pinned.insert(manifest.id.clone(), pinned);
-                        let mut report =
-                            PluginReport::from_manifest(&directory, &manifest, "faulted");
-                        report.error = Some(reason);
-                        reports.push(report);
-                        continue;
+                        self.logger.line(&item.manifest.id, "ERROR", &reason);
+                        self.pinned.insert(item.manifest.id.clone(), pinned);
+                        reports[report_index].state = "faulted";
+                        reports[report_index].error = Some(reason);
                     }
                 }
-            };
-            reports.push(PluginReport::from_manifest(&directory, &manifest, state));
+                decided_by_report[report_index] = Some(item.decided);
+            }
+        } else {
+            for item in pending {
+                let report_index = item.report_index;
+                if let Some(degraded) = self.loader_degraded.as_ref() {
+                    let error = format!(
+                        "plugin loading suspended ({degraded}); restart Phoenix to recover"
+                    );
+                    self.logger.line(&item.manifest.id, "ERROR", &error);
+                    reports[report_index].state = "failed";
+                    reports[report_index].error = Some(error);
+                    decided_by_report[report_index] = Some(item.decided);
+                    continue;
+                }
+                match self.load(&item.directory, &item.manifest, &item.allowed, item.stamp) {
+                    Ok(plugin) => {
+                        self.logger.line(
+                            &plugin.id,
+                            "INFO",
+                            &format!("active v{}", item.manifest.version),
+                        );
+                        self.loaded.push(plugin);
+                        reports[report_index].state = "active";
+                    }
+                    Err(LoadError::Failed(error)) => {
+                        self.logger.line(&item.manifest.id, "ERROR", &error);
+                        let off: Vec<&str> = item
+                            .asked
+                            .iter()
+                            .filter(|permission| !item.decided.allows(permission))
+                            .map(|permission| permission.title)
+                            .collect();
+                        reports[report_index].state = "failed";
+                        reports[report_index].error = Some(match off.as_slice() {
+                            [] => error,
+                            off => format!("It did not start. Switched off: {}.", off.join(", ")),
+                        });
+                    }
+                    Err(LoadError::Faulted(pinned)) => {
+                        let reason = pinned.reason.clone();
+                        self.logger.line(&item.manifest.id, "ERROR", &reason);
+                        self.pinned.insert(item.manifest.id.clone(), pinned);
+                        reports[report_index].state = "faulted";
+                        reports[report_index].error = Some(reason);
+                    }
+                }
+                decided_by_report[report_index] = Some(item.decided);
+            }
         }
         // Plugins whose folder is gone.
         while let Some(index) = self.loaded.iter().position(|plugin| {
@@ -2022,10 +2219,13 @@ impl Manager {
         }) {
             self.unload(index);
         }
-        for report in reports.iter_mut().filter(|report| report.name.is_some()) {
-            let decided = (self.decided_fn)(&self.paths.data, &report.id);
-            report.approved = decided.reviewed(&report.permissions);
-            report.permissions = decided.mark(std::mem::take(&mut report.permissions));
+        for (report, decided) in reports.iter_mut().zip(decided_by_report) {
+            if report.name.is_some()
+                && let Some(decided) = decided
+            {
+                report.approved = decided.reviewed(&report.permissions);
+                report.permissions = decided.mark(std::mem::take(&mut report.permissions));
+            }
         }
         self.last_reports = reports.clone();
         reports
@@ -2038,21 +2238,12 @@ impl Manager {
         allowed: &Scopes,
         stamp: u64,
     ) -> Result<Loaded, LoadError> {
-        // A folder of its own for every load: a generation just stopped
-        // may still hold the last copy open while its sandbox exits, and the
-        // same files loaded again would otherwise be copied over it.
-        static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let load = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let copy = self
-            .paths
-            .shadow
-            .join(std::process::id().to_string())
-            .join(format!("{}-{stamp:016x}-{load}", manifest.id));
-        copy_libraries(directory, &copy).map_err(|error| {
-            LoadError::Failed(format!("cannot copy the plugin's DLLs: {error}"))
-        })?;
-        let result = self.load_copy(&copy, manifest, allowed, stamp, directory);
-        if matches!(result, Err(LoadError::Failed(_))) {
+        let (copy, cached_copy) = prepare_shadow_copy(&self.paths.shadow, &manifest.id, directory, stamp)
+            .map_err(|error| {
+                LoadError::Failed(format!("cannot copy the plugin's DLLs: {error}"))
+            })?;
+        let result = self.load_copy(&copy, cached_copy, manifest, allowed, stamp, directory);
+        if !cached_copy && matches!(result, Err(LoadError::Failed(_))) {
             let _ = fs::remove_dir_all(&copy);
         }
         result
@@ -2061,6 +2252,7 @@ impl Manager {
     fn load_copy(
         &mut self,
         copy: &Path,
+        cached_copy: bool,
         manifest: &Manifest,
         allowed: &Scopes,
         stamp: u64,
@@ -2213,14 +2405,17 @@ impl Manager {
         };
         // SAFETY: the named export is required to have QueryV1's signature.
         let query: QueryV1 = unsafe { transmute(query_addr) };
-        let descriptor = match lifecycle.run(self.lifecycle_timeout, move || {
-            catch_boundary(|| {
+        let (descriptor, query_error) = match lifecycle.run(self.lifecycle_timeout, move || {
+            QUERY_FAILED.with(|slot| slot.borrow_mut().take());
+            let addr = catch_boundary(|| {
                 // SAFETY: the query is the first ABI call and receives the host version.
                 unsafe { query(ABI_VERSION) as usize }
-            })
+            });
+            let error = QUERY_FAILED.with(|slot| slot.borrow_mut().take());
+            (addr, error)
         }) {
-            Ok(Some(address)) => address as *const PluginDescriptorV1,
-            Ok(None) => return free(self, &mut lifecycle, "plugin query panicked".into()),
+            Ok((Some(address), error)) => (address as *const PluginDescriptorV1, error),
+            Ok((None, _)) => return free(self, &mut lifecycle, "plugin query panicked".into()),
             Err(()) => {
                 return Err(LoadError::Faulted(Pinned {
                     reason: format!(
@@ -2236,10 +2431,7 @@ impl Manager {
             }
         };
         if descriptor.is_null() {
-            let error = QUERY_FAILED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
+            let error = query_error
                 .unwrap_or_else(|| format!("plugin rejected host ABI {ABI_MAJOR}.{ABI_MINOR}"));
             return free(self, &mut lifecycle, error);
         }
@@ -2365,6 +2557,7 @@ impl Manager {
             directory: directory.to_owned(),
             stamp,
             copy: copy.to_owned(),
+            cached_copy,
             library_path: library,
             module,
             context,
@@ -2723,15 +2916,63 @@ impl Manager {
         }
         let id = plugin.id;
         let copy = plugin.copy;
+        let cached_copy = plugin.cached_copy;
         // SAFETY: lifecycle thread exited, module is confirmed unmapped, and
         // no callbacks remain.
         unsafe {
             plugin.api.release();
             plugin.context.release();
         }
-        let _ = fs::remove_dir_all(&copy);
+        if !cached_copy {
+            let _ = fs::remove_dir_all(&copy);
+        }
         self.logger.line(&id, "INFO", "unloaded");
     }
+}
+
+/// Shared read-only configuration passed to parallel plugin load workers.
+struct LoadEnv<'a> {
+    paths: &'a Paths,
+    window: HWND,
+    logger: &'a Arc<Logger>,
+    drain_timeout: Duration,
+    lifecycle_timeout: Duration,
+    load_library_fn: LoadLibraryFn,
+    resolve_query_fn: ResolveQueryFn,
+    unload_module_fn: UnloadModuleFn,
+}
+
+// SAFETY: `HWND` is an opaque Win32 handle; every other field is Sync.
+unsafe impl Sync for LoadEnv<'_> {}
+
+/// Loads one plugin end-to-end on a worker thread without touching `Manager`'s
+/// mutable state; any loader-degraded reason is returned to the manager thread.
+fn load_plugin_parallel(
+    env: &LoadEnv<'_>,
+    directory: &Path,
+    manifest: &Manifest,
+    allowed: &Scopes,
+    stamp: u64,
+) -> (Result<Loaded, LoadError>, Option<String>) {
+    let mut scratch = Manager {
+        paths: env.paths.clone(),
+        window: env.window,
+        logger: Arc::clone(env.logger),
+        loaded: Vec::new(),
+        pinned: BTreeMap::new(),
+        ended: BTreeMap::new(),
+        last_reports: Vec::new(),
+        drain_timeout: env.drain_timeout,
+        lifecycle_timeout: env.lifecycle_timeout,
+        loader_degraded: None,
+        last_scan_failed: false,
+        load_library_fn: env.load_library_fn,
+        resolve_query_fn: env.resolve_query_fn,
+        unload_module_fn: env.unload_module_fn,
+        decided_fn: grants::decided,
+    };
+    let outcome = scratch.load(directory, manifest, allowed, stamp);
+    (outcome, scratch.loader_degraded)
 }
 
 fn folder_name(directory: &Path) -> String {
@@ -2793,41 +3034,144 @@ fn fingerprint(directory: &Path, manifest: &Manifest, allowed: &Scopes) -> u64 {
     hasher.finish()
 }
 
-fn copy_libraries(directory: &Path, copy: &Path) -> io::Result<()> {
+/// Fingerprint of just the plugin's DLL files (names, lengths, mtimes).
+fn dll_fingerprint(dlls: &[PathBuf]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for library in dlls {
+        library.file_name().hash(&mut hasher);
+        if let Ok(metadata) = fs::metadata(library) {
+            metadata.len().hash(&mut hasher);
+            metadata.modified().ok().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Returns a shadow directory holding a private copy of `directory`'s DLLs and
+/// whether it is a content-addressed cache folder (`true`) or a single-load
+/// fallback (`false`).
+///
+/// Reusing a content-addressed read-only folder when a plugin's DLLs have not
+/// changed avoids copying megabytes of DLLs, rewriting NTFS ACLs, and
+/// triggering cold Windows Defender scans on every startup and restart.
+fn prepare_shadow_copy(
+    shadow_root: &Path,
+    id: &str,
+    directory: &Path,
+    stamp: u64,
+) -> io::Result<(PathBuf, bool)> {
+    let dlls = libraries(directory);
+    let dll_hash = dll_fingerprint(&dlls);
+    let cache_root = shadow_root.join("cache");
+    let target = cache_root.join(format!("{id}-{dll_hash:016x}"));
+    let ready = target.join(".ready");
+
+    let is_ready = || {
+        ready.is_file()
+            && dlls.iter().all(|src| {
+                src.file_name().is_some_and(|name| {
+                    let dst = target.join(name);
+                    match (fs::metadata(src), fs::metadata(dst)) {
+                        (Ok(a), Ok(b)) => b.is_file() && a.len() == b.len(),
+                        _ => false,
+                    }
+                })
+            })
+    };
+    if is_ready() {
+        return Ok((target, true));
+    }
+
+    static SEQS: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQS.fetch_add(1, Ordering::Relaxed);
+    fs::create_dir_all(&cache_root)?;
+    let staging = cache_root.join(format!(".tmp-{id}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    copy_library_list(&dlls, &staging)?;
+    fs::write(staging.join(".ready"), b"1")?;
+    if fs::rename(&staging, &target).is_ok() {
+        return Ok((target, true));
+    }
+    let _ = fs::remove_dir_all(&staging);
+    if is_ready() {
+        return Ok((target, true));
+    }
+
+    // Fallback: unique per-load folder if atomic publish lost an unusual race.
+    let copy = shadow_root
+        .join(std::process::id().to_string())
+        .join(format!("{id}-{stamp:016x}-{seq}"));
+    copy_library_list(&dlls, &copy)?;
+    Ok((copy, false))
+}
+
+fn copy_library_list(dlls: &[PathBuf], copy: &Path) -> io::Result<()> {
     fs::create_dir_all(copy)?;
-    for library in libraries(directory) {
+    for library in dlls {
         if let Some(name) = library.file_name() {
-            fs::copy(&library, copy.join(name))?;
+            fs::copy(library, copy.join(name))?;
         }
     }
     Ok(())
 }
 
-/// Removes DLL copies left by Phoenix processes that have exited.
+/// Removes DLL copies left by Phoenix processes that have exited, plus
+/// abandoned temporary staging folders in `cache`.
 fn remove_stale_copies(shadow: &Path) {
     for entry in fs::read_dir(shadow)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
     {
+        if entry.file_name() == "cache" {
+            let current_pid = std::process::id();
+            for temp in fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+            {
+                let stale_temp = temp.file_name().to_str().is_some_and(|name| {
+                    let Some(rest) = name.strip_prefix(".tmp-") else {
+                        return false;
+                    };
+                    // Format: `.tmp-<id>-<pid>-<seq>`: never delete a staging
+                    // folder owned by this process or another live Phoenix.
+                    let owner_pid = rest
+                        .rsplit('-')
+                        .nth(1)
+                        .and_then(|segment| segment.parse::<u32>().ok());
+                    match owner_pid {
+                        Some(pid) if pid == current_pid => false,
+                        Some(pid) => !process_alive(pid),
+                        None => true,
+                    }
+                });
+                if stale_temp {
+                    let _ = fs::remove_dir_all(temp.path());
+                }
+            }
+            continue;
+        }
         let alive = entry
             .file_name()
             .to_str()
             .and_then(|name| name.parse::<u32>().ok())
-            .is_some_and(|pid| {
-                // SAFETY: a query-only handle, closed at once.
-                let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-                let open = !process.is_null();
-                if open {
-                    // SAFETY: closes the handle just opened.
-                    unsafe { CloseHandle(process) };
-                }
-                open
-            });
+            .is_some_and(process_alive);
         if !alive {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: a query-only handle, closed at once.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let open = !process.is_null();
+    if open {
+        // SAFETY: closes the handle just opened.
+        unsafe { CloseHandle(process) };
+    }
+    open
 }
 
 /// Text without a leading UTF-8 byte-order mark, which Windows editors often
@@ -4658,6 +5002,7 @@ mod tests {
             stamp: 0,
             library_path: copy.join(format!("{id}.dll")),
             copy,
+            cached_copy: false,
             module: null_mut(),
             context,
             api,

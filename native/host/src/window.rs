@@ -22,6 +22,15 @@ use windows_sys::Win32::{
 };
 
 static FOUND: AtomicIsize = AtomicIsize::new(0);
+static WINDOW_SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Wakes [`wait_for_main_window`] immediately when GPUI creates a window target.
+pub(crate) fn notify_window_created() {
+    let (lock, condvar) = &WINDOW_SIGNAL;
+    let mut generation = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    *generation = generation.wrapping_add(1);
+    condvar.notify_all();
+}
 
 pub(crate) fn handle() -> HWND {
     FOUND.load(Ordering::Acquire) as HWND
@@ -113,7 +122,7 @@ static REFRESH_TOKEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// (`cmp r14, [rdx + offset]` in 2208; 2498 first reloads the state from
 /// its frame) and keep that field offset. Without it, a redraw only
 /// repaints the previous frame.
-const CHECK: Pattern =
+pub(crate) const CHECK: Pattern =
     Pattern::new("8D ?? FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ??");
 
 pub(crate) fn find_refresh_check(image: &Image) -> Result<usize, String> {
@@ -183,6 +192,7 @@ pub(crate) fn refresh() {
     let started = *REFRESH_THREAD.get_or_init(|| {
         thread::Builder::new()
             .name("protoncord-refresh".into())
+            .stack_size(128 * 1024)
             .spawn(|| {
                 loop {
                     let mut wanted = REFRESH_WANTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -291,7 +301,9 @@ unsafe extern "system" fn find_window(window: HWND, parameter: LPARAM) -> i32 {
 
 pub(crate) fn wait_for_main_window(timeout: Duration) -> io::Result<HWND> {
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    let (lock, condvar) = &WINDOW_SIGNAL;
+    let mut seen = *lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
         FOUND.store(0, Ordering::Release);
         // SAFETY: callback obeys EnumWindows' contract; LPARAM carries a PID.
         unsafe { EnumWindows(Some(find_window), GetCurrentProcessId() as LPARAM) };
@@ -299,7 +311,19 @@ pub(crate) fn wait_for_main_window(timeout: Duration) -> io::Result<HWND> {
         if !window.is_null() {
             return Ok(window);
         }
-        thread::sleep(Duration::from_millis(100));
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let slice = Duration::from_millis(5).min(remaining);
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if *guard != seen {
+            seen = *guard;
+            continue;
+        }
+        let (guard, _) = condvar
+            .wait_timeout(guard, slice)
+            .unwrap_or_else(PoisonError::into_inner);
+        seen = *guard;
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,

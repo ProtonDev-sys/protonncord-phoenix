@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 /// The function's choice between a message of components and one of text:
 /// nothing else in Phoenix tests that flag of a message in `rdx`.
 // test byte ptr [rdx+0x201], 0x80
-const COMPONENTS_TEST: Pattern = Pattern::new("F6 82 01 02 00 00 80");
+pub(crate) const COMPONENTS_TEST: Pattern = Pattern::new("F6 82 01 02 00 00 80");
 /// `Message.flags`' second byte, and its bit of `IS_COMPONENTS_V2`.
 const FLAGS_BYTE: usize = projection::OFF_FLAGS + 1;
 const COMPONENTS: u64 = 0x80;

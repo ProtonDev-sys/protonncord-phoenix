@@ -11,7 +11,7 @@ use protoncord_hook::{Image, Pattern};
 // push rsi; sub rsp, 32; mov rsi, rcx; call experiments; mov ecx, eax;
 // mov al, 2; test cl, cl; je done; mov rcx, rsi; call access; cmp al, 1;
 // sete al; done: add rsp, 32; pop rsi; ret
-const SELECTOR: Pattern = Pattern::new(
+pub(crate) const SELECTOR: Pattern = Pattern::new(
     "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 89 C1 B0 02 84 C9 74 0D 48 89 F1 E8 ?? ?? ?? ?? 3C 01 0F 94 C0 48 83 C4 20 5E C3",
 );
 /// mov al, 1; ret

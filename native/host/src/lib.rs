@@ -14,6 +14,7 @@ mod devices;
 mod drafts;
 mod editing;
 mod expressions;
+mod fast_restart;
 mod favorites;
 mod focus;
 mod fonts;
@@ -86,7 +87,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HINSTANCE},
-    System::{LibraryLoader::GetModuleFileNameW, Threading::CreateThread},
+    System::{
+        LibraryLoader::GetModuleFileNameW,
+        Threading::{CreateThread, GetCurrentThread, QueueUserAPC},
+    },
 };
 
 /// The log, once the worker has opened it.
@@ -178,9 +182,32 @@ fn initialize(module: HINSTANCE) {
     if INITIALIZED.swap(true, Ordering::AcqRel) {
         return;
     }
+    // Defer pre-entry patching out of DllMain via a user APC on this same
+    // thread. Because the launcher loads this DLL via `QueueUserAPC(LoadLibraryW)`
+    // during `LdrInitializeThunk`'s `NtTestAlert`, `KiUserApcDispatcher` calls
+    // `NtContinue(ctx, TestAlert=TRUE)` right after `LoadLibraryW` releases
+    // the Windows loader lock — so `pre_entry_apc` runs on Phoenix's main
+    // thread BEFORE its entry point without holding the loader lock, allowing
+    // full multi-threaded scanning and planning with zero deadlock risk.
+    // SAFETY: `GetCurrentThread()` is the main thread running `LoadLibraryW`
+    // under `NtTestAlert`; `pre_entry_apc` has the `PAPCFUNC` signature.
+    let queued = unsafe { QueueUserAPC(Some(pre_entry_apc), GetCurrentThread(), 0) };
+    if queued == 0 {
+        // Fallback if APC queueing ever fails: stay single-threaded under the
+        // loader lock so we never deadlock `LdrInitializeThunk`.
+        protoncord_hook::image::set_parallel(false);
+        initialize_pre_entry();
+    }
+}
+
+unsafe extern "system" fn pre_entry_apc(_param: usize) {
+    initialize_pre_entry();
+}
+
+fn initialize_pre_entry() {
     // A panic in this DLL is caught and reported. The default hook would
-    // print it and may symbolize a backtrace, which loads dbghelp.dll and
-    // must never happen under the loader lock, so record the message only.
+    // print it and may symbolize a backtrace, which loads dbghelp.dll, so
+    // record the message only.
     std::panic::set_hook(Box::new(|info| {
         let _ = PANIC.set(info.to_string());
     }));
@@ -192,8 +219,8 @@ fn initialize(module: HINSTANCE) {
     startup::prepare();
     probe::install();
     test_input::install();
-    // SAFETY: no waits or joins occur under the loader lock. Windows
-    // serializes DLL notifications before the worker loads plugins.
+    // SAFETY: starts the background worker thread; runs after pre-entry hooks
+    // are in place and without holding the Windows loader lock.
     unsafe {
         let worker = CreateThread(null(), 0, Some(start), null_mut(), 0, null_mut());
         if !worker.is_null() {
@@ -263,8 +290,20 @@ fn run() -> io::Result<()> {
     );
     startup::log(&logger);
     startup::flush_cache();
-    // A search of all of Phoenix's data: nothing waits for it.
-    let _ = std::thread::Builder::new().name("protoncord-icons".into()).spawn(settings::find_icons);
+    // A search of all of Phoenix's data (instant when cached by build key):
+    // nothing waits for it.
+    let had_cached_icon = settings::developer_icon() != 0;
+    let _ = std::thread::Builder::new()
+        .name("protoncord-icons".into())
+        .spawn(move || {
+            settings::find_icons();
+            if !had_cached_icon {
+                let icon = settings::developer_icon();
+                if icon != 0 {
+                    startup::save_developer_icon(icon);
+                }
+            }
+        });
     // Until this loads, the send gates treat every conversation as protected.
     policy::load(
         &home

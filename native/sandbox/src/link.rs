@@ -32,7 +32,7 @@ const RETURN: u8 = 1;
 /// Larger than anything the plugin API carries, small enough that a
 /// plugin cannot make the host allocate without bound.
 const LARGEST_FRAME: usize = 256 << 20;
-const PIPE_BUFFER: u32 = 64 << 10;
+const PIPE_BUFFER: u32 = 16 << 10;
 /// How much of a frame is made room for at a time: what the other side
 /// has sent, not what it says it will.
 const STEP: usize = 1 << 20;

@@ -61,7 +61,7 @@ const MAX_TIME: usize = 128;
 const MAX_TAG: usize = 32;
 const MAX_TAGS: usize = 4;
 /// Answers kept; the least recently drawn quarter goes when full.
-const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES: usize = 1024;
 const WORKERS: usize = 2;
 
 pub(crate) fn set_decorator(owner: u64, decorate: Option<Decorator>) {
@@ -651,21 +651,30 @@ fn hsla(rgb: u32) -> [f32; 4] {
 }
 
 /// An `Arc<str>` of `text` that is never freed: Phoenix keeps clones of a
-/// name it is given, so each name is made once and kept.
+/// name it is given, so each name is made once and kept. The map keys borrow
+/// directly from the leaked block instead of allocating a duplicate `String`.
 pub(crate) fn intern_name(text: &str) -> (usize, usize) {
-    static NAMES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+    static NAMES: LazyLock<Mutex<HashMap<&'static str, usize>>> = LazyLock::new(Mutex::default);
     let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    let arc = *names.entry(text.to_owned()).or_insert_with(|| {
-        let words = 2 + text.len().div_ceil(8);
-        let mut block = vec![0u64; words].into_boxed_slice();
-        // A strong count no clone and drop can take to zero or past
-        // isize::MAX.
-        block[0] = 1 << 40;
-        block[1] = 1;
-        let bytes: &mut [u8] = bytemuck_bytes(&mut block[2..]);
-        bytes[..text.len()].copy_from_slice(text.as_bytes());
-        Box::leak(block).as_ptr() as usize
-    });
+    if let Some(&arc) = names.get(text) {
+        return (arc, text.len());
+    }
+    let words = 2 + text.len().div_ceil(8);
+    let mut block = vec![0u64; words].into_boxed_slice();
+    // A strong count no clone and drop can take to zero or past
+    // isize::MAX.
+    block[0] = 1 << 40;
+    block[1] = 1;
+    let bytes: &mut [u8] = bytemuck_bytes(&mut block[2..]);
+    bytes[..text.len()].copy_from_slice(text.as_bytes());
+    let leaked: &'static [u64] = Box::leak(block);
+    let arc = leaked.as_ptr() as usize;
+    // SAFETY: `text` is valid UTF-8 and was just copied verbatim into `&leaked[2..]`.
+    let key: &'static str = unsafe {
+        let raw = std::slice::from_raw_parts(leaked[2..].as_ptr().cast::<u8>(), text.len());
+        std::str::from_utf8_unchecked(raw)
+    };
+    names.insert(key, arc);
     (arc, text.len())
 }
 
@@ -765,6 +774,7 @@ fn enqueue(job: Job) {
             let receiver = Arc::clone(&receiver);
             let _ = std::thread::Builder::new()
                 .name(format!("protoncord-header-{index}"))
+                .stack_size(256 * 1024)
                 .spawn(move || work(&receiver));
         }
         Mutex::new(sender)
@@ -941,7 +951,10 @@ fn await_member(id: u64, author: (u64, u64)) {
     }
     drop(unloaded);
     WATCHER.get_or_init(|| {
-        let _ = thread::Builder::new().name("protoncord-members".into()).spawn(watch_members);
+        let _ = thread::Builder::new()
+            .name("protoncord-members".into())
+            .stack_size(128 * 1024)
+            .spawn(watch_members);
     });
 }
 

@@ -189,7 +189,10 @@ pub(crate) fn start(local: &Path) {
     };
     let updates = local.join("updates");
     let testing = matches!(source, Source::Folder(_));
-    let _ = std::thread::Builder::new().name("protoncord-update".into()).spawn(move || {
+    let _ = std::thread::Builder::new()
+        .name("protoncord-update".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
         std::thread::sleep(if testing { Duration::from_secs(1) } else { FIRST_CHECK });
         loop {
             match stage(&source, &key, VERSION, &updates) {

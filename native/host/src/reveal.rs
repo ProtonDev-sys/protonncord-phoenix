@@ -38,7 +38,7 @@ pub(crate) const MD_REFUSED: &[u8] = b"discord-markdown refused message content"
 const MAX_TEXT: usize = protonncord_pcem::MAX_TEXT;
 const CHUNK: usize = 1 << 20;
 /// Most envelopes remembered; the oldest go first.
-const MAX_ENTRIES: usize = 20_000;
+const MAX_ENTRIES: usize = 4_096;
 
 /// Bytes of a PCEM string's start used to find its copies.
 const PREFIX: usize = 24;
@@ -108,10 +108,12 @@ pub(crate) fn revoke_generation(generation: u64) {
     }
     let mut cache = FAST_CACHE.write().unwrap_or_else(PoisonError::into_inner);
     cache.retain(|_, entry| entry.owner != generation);
-    RENDERED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+    if cache.is_empty() {
+        cache.shrink_to_fit();
+    }
+    let mut rendered = RENDERED.lock().unwrap_or_else(PoisonError::into_inner);
+    rendered.clear();
+    rendered.shrink_to_fit();
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let State {
         replacements,
@@ -121,7 +123,9 @@ pub(crate) fn revoke_generation(generation: u64) {
     replacements.retain(|_, entry| entry.owner != generation);
     order.retain(|(digest, _, _)| replacements.contains_key(digest));
     if replacements.is_empty() {
+        order.shrink_to_fit();
         due.clear();
+        due.shrink_to_fit();
     }
 }
 
@@ -475,6 +479,7 @@ pub(crate) fn schedule() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("protoncord-reveal".into())
+            .stack_size(256 * 1024)
             .spawn(scanner);
     });
     state.due.extend([

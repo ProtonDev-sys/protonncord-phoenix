@@ -40,7 +40,8 @@ pub(crate) use image_quality::TWEAK as IMAGE_QUALITY_TWEAK;
 pub(crate) use long_messages::TWEAK as LONG_MESSAGES_TWEAK;
 pub(crate) use experiments::TWEAK as EXPERIMENTS_TWEAK;
 pub(crate) use no_f1::{
-    FOCUS_KEY, FOCUS_PRESS, TWEAK as NO_F1_TWEAK, focus_answer, forget_focus_answer, installed as focus_press_installed,
+    FOCUS_KEY, FOCUS_PRESS, KEY_TEST as NO_F1_KEY_TEST, TWEAK as NO_F1_TWEAK, focus_answer,
+    forget_focus_answer, installed as focus_press_installed,
 };
 pub(crate) use no_rpc::TWEAK as NO_RPC_TWEAK;
 pub(crate) use platform_spoofer::TWEAK as PLATFORM_TWEAK;

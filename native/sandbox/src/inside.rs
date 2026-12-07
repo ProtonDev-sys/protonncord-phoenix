@@ -24,8 +24,13 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::GetLastError,
-    System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    System::{
+        LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            LoadLibraryExW,
+        },
+        Memory::SetProcessWorkingSetSizeEx,
+        Threading::GetCurrentProcess,
     },
 };
 
@@ -2659,6 +2664,7 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
             let link = unsafe { Link::from_handles(read, write) };
             let started = std::thread::Builder::new()
                 .name("plugin-api".into())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     link.serve(HOST, &serve);
                 })
@@ -2701,6 +2707,15 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
                 _ => INVALID_STATE,
             };
             reply.i32(status);
+            if method == plugin::START && status == OK {
+                // Trim cold one-time startup pages out of this plugin process's
+                // working set once initialization has finished.
+                // SAFETY: `GetCurrentProcess()` always allows trimming our own
+                // working set with `(-1, -1)`.
+                unsafe {
+                    SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+                }
+            }
         }
         plugin::DESTROY => {
             let instance = INSTANCE.swap(null_mut(), Ordering::AcqRel);

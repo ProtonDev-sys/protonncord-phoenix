@@ -29,8 +29,9 @@ use windows_sys::Win32::{
     Security::{
         ACL,
         Authorization::{
-            EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
-            SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+            ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+            SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+            TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
         },
         AllocateAndInitializeSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetSecurityDescriptorControl,
         Isolation::{
@@ -46,6 +47,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
             JobObjectExtendedLimitInformation, SetInformationJobObject,
         },
+        Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW},
         SystemInformation::GetSystemDirectoryW,
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
@@ -107,16 +109,66 @@ pub struct Container(PSID);
 unsafe impl Send for Container {}
 unsafe impl Sync for Container {}
 
+/// Whether Windows already has an AppContainer profile registered for `sid`
+/// under `HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\<SID>`.
+fn profile_registered(sid: PSID) -> bool {
+    let mut sid_string: *mut u16 = null_mut();
+    // SAFETY: `sid` is a valid derived SID; `sid_string` is freed via `LocalFree`.
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == 0 || sid_string.is_null() {
+        return false;
+    }
+    // SAFETY: `sid_string` is NUL-terminated UTF-16 allocated by Windows.
+    let sid_slice = unsafe {
+        let mut len = 0;
+        while *sid_string.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(sid_string, len)
+    };
+    const PREFIX: &str =
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\";
+    let mut subkey: Vec<u16> = Vec::with_capacity(PREFIX.len() + sid_slice.len() + 1);
+    subkey.extend(PREFIX.encode_utf16());
+    subkey.extend_from_slice(sid_slice);
+    subkey.push(0);
+    // SAFETY: `sid_string` came from `ConvertSidToStringSidW` and is no longer used.
+    unsafe { LocalFree(sid_string.cast()) };
+
+    let mut key: HKEY = null_mut();
+    // SAFETY: `subkey` is NUL-terminated; `key` is closed immediately on success.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if status == ERROR_SUCCESS {
+        unsafe { RegCloseKey(key) };
+        true
+    } else {
+        false
+    }
+}
+
 impl Container {
     /// The container called `name` (at most 64 letters, digits, dots and
     /// dashes), registered with Windows the first time it is asked for: a
     /// process cannot start in a container Windows has not heard of.
     pub fn named(name: &str) -> io::Result<Self> {
         const ALREADY_EXISTS: i32 = 0x8007_00b7_u32 as i32;
+        let name = wide(name.as_ref());
+        // Fast path: derive the SID locally (~1 us) and check if Windows already
+        // registered this container profile in HKCU, avoiding the UserEnv RPC
+        // and global mutex on every warm startup.
+        let mut derived = null_mut();
+        // SAFETY: `name` is NUL-terminated and `derived` is writable.
+        if unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut derived) } >= 0
+            && !derived.is_null()
+        {
+            if profile_registered(derived) {
+                return Ok(Self(derived));
+            }
+            // SAFETY: `derived` came from `DeriveAppContainerSidFromAppContainerName`.
+            unsafe { FreeSid(derived) };
+        }
         // Windows refuses to register one container twice at once.
         static REGISTERING: Mutex<()> = Mutex::new(());
         let _registering = REGISTERING.lock().unwrap_or_else(PoisonError::into_inner);
-        let name = wide(name.as_ref());
         let mut result = 0;
         // Another Phoenix may be registering the same one right now.
         for attempt in 0..5 {
@@ -160,11 +212,23 @@ impl Container {
         let folder = path.is_dir();
         let access = if write { MODIFY } else { READ_EXECUTE };
         let name = wide(path.as_os_str());
+        let already_allowed = |listed: &Listed| {
+            listed.entries().any(|entry| {
+                entry.allows(self.0)
+                    && entry.mask & access == access
+                    && (!folder || entry.flags & INHERIT_TO_CHILDREN == INHERIT_TO_CHILDREN)
+            })
+        };
+        // Optimistic lock-free read check so parallel plugin startups never
+        // serialize on `CHANGING` when ACLs are already in place.
+        if let Ok(listed) = Listed::of(&name)
+            && already_allowed(&listed)
+        {
+            return Ok(());
+        }
         let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = Listed::of(&name)?;
-        if listed.entries().any(|entry| {
-            entry.allows(self.0) && entry.mask & access == access && (!folder || entry.flags & INHERIT_TO_CHILDREN == INHERIT_TO_CHILDREN)
-        }) {
+        if already_allowed(&listed) {
             return Ok(());
         }
         let entry = EXPLICIT_ACCESS_W {
@@ -212,6 +276,12 @@ impl Container {
     /// can neither remove nor replace it.
     pub fn withhold(&self, path: &Path) -> io::Result<()> {
         let name = wide(path.as_os_str());
+        if let Ok(listed) = Listed::of(&name)
+            && listed.protected
+            && !listed.entries().any(|entry| entry.names(self.0))
+        {
+            return Ok(());
+        }
         let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = Listed::of(&name)?;
         if listed.protected && !listed.entries().any(|entry| entry.names(self.0)) {

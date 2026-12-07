@@ -119,6 +119,12 @@ fn anchor_strings(ui: crate::startup::UiFeatures) -> impl Iterator<Item = &'stat
         .chain(ui.translation.then_some(TRANSLATION).into_iter().flatten())
 }
 
+pub(crate) fn all_needles(ui: crate::startup::UiFeatures) -> Vec<&'static [u8]> {
+    let mut needles: Vec<&'static [u8]> = anchor_strings(ui).copied().collect();
+    needles.push(b"Phoenix");
+    needles
+}
+
 /// The localization IDs the Phoenix settings page's title has had:
 /// `DESKTOP_PHOENIX` (2208), then `PHOENIX` (2498).
 const LABEL_IDS: [&[u8]; 2] = [b"DESKTOP_PHOENIX", b"PHOENIX"];
@@ -298,7 +304,7 @@ pub(crate) struct Visibility {
 /// the page without changing any other page's rule.
 // movzx ecx, cl; mov al, 1; lea r8d, [rcx-9]; cmp r8d, 15; ja default;
 // lea rcx, [rip+table]; movsxd r8, [rcx+r8*4]; add r8, rcx; jmp r8
-const SWITCH: Pattern = Pattern::new(
+pub(crate) const SWITCH: Pattern = Pattern::new(
     "0F B6 C9 B0 01 44 8D 41 F7 41 83 F8 0F 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 04 81 49 01 C8 41 FF E0",
 );
 
