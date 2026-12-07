@@ -3,7 +3,7 @@
 //! it scores enough and more than any other.
 
 use protonncord_plugin_kit::serde_json;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::sync::LazyLock;
 
 /// The least score a guess needs.
@@ -143,8 +143,24 @@ const TYPESCRIPT: &[(&str, u32)] = &[
 
 type Compiled = Vec<(&'static str, Vec<(Regex, u32)>)>;
 
+fn compile_ascii(pattern: &str) -> Option<Regex> {
+    RegexBuilder::new(pattern)
+        .unicode(false)
+        .dfa_size_limit(4 * 1024)
+        .build()
+        .or_else(|_| {
+            RegexBuilder::new(pattern)
+                .dfa_size_limit(4 * 1024)
+                .build()
+        })
+        .ok()
+}
+
 fn compile(rules: &[(&str, u32)]) -> Vec<(Regex, u32)> {
-    rules.iter().filter_map(|&(pattern, weight)| Some((Regex::new(pattern).ok()?, weight))).collect()
+    rules
+        .iter()
+        .filter_map(|&(pattern, weight)| Some((compile_ascii(pattern)?, weight)))
+        .collect()
 }
 
 static COMPILED: LazyLock<Compiled> = LazyLock::new(|| RULES.iter().map(|&(name, rules)| (name, compile(rules))).collect());
@@ -158,7 +174,7 @@ fn score(rules: &[(Regex, u32)], code: &str) -> u32 {
 /// YAML: `key: value`, `- item` or `key:`.
 fn looks_like_yaml(code: &str) -> bool {
     static LINE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r#"^\s*(-\s+)?([\w"'.-]+:(\s+[^{};]*)?|-\s+[^{};]+|---)\s*$"#).ok());
+        LazyLock::new(|| compile_ascii(r#"^\s*(-\s+)?([\w"'.-]+:(\s+[^{};]*)?|-\s+[^{};]+|---)\s*$"#));
     let Some(line) = LINE.as_ref() else { return false };
     let lines: Vec<&str> = code.lines().filter(|text| !text.trim().is_empty() && !text.trim_start().starts_with('#')).collect();
     lines.len() >= 2 && lines.iter().all(|text| line.is_match(text))

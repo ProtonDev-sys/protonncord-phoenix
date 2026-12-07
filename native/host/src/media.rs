@@ -36,8 +36,8 @@ use windows_sys::Win32::{
 use windows_sys::core::GUID;
 use zeroize::Zeroizing;
 
-const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 128;
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 64;
 /// The longest request, header or chunk-size line the server reads.
 const MAX_LINE: usize = 8 * 1024;
 /// The most header lines one request may carry.
@@ -124,6 +124,10 @@ impl Cache {
             }
         }
         self.order = kept;
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
     }
 }
 
@@ -180,6 +184,7 @@ fn ensure_server() -> Result<&'static Server, &'static str> {
             let expected = token.clone();
             std::thread::Builder::new()
                 .name("protoncord-media".into())
+                .stack_size(128 * 1024)
                 .spawn(move || serve_loop(listener, expected))
                 .map_err(|e| format!("cannot start loopback media thread: {e}"))?;
             crate::log(
@@ -433,6 +438,7 @@ fn serve_loop(listener: TcpListener, expected_token: String) {
         // never head-of-line block each other.
         let _ = std::thread::Builder::new()
             .name("protoncord-media-conn".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let _place = place;
                 if let Err(err) = handle_connection(stream, &token)

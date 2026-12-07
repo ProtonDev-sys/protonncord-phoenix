@@ -110,13 +110,15 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         _ => Err("Spotify auto-pause was not found uniquely".into()),
     };
     let premium = premium_offset(anchors).and_then(|offset| {
+        let needle = offset.to_le_bytes();
         let mut functions: Vec<usize> = image
-            .scan(PREMIUM_STORE)
+            .find_code_bytes(&needle)
             .into_iter()
+            .filter_map(|at| at.checked_sub(4))
             .filter(|&site| {
                 image
-                    .read(site + 4, 4)
-                    .is_some_and(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) == offset)
+                    .read(site, PREMIUM_STORE.span())
+                    .is_some_and(|bytes| PREMIUM_STORE.matches(bytes))
             })
             .filter_map(|site| image.function(site).map(|(start, _)| start))
             .filter(|&start| premium_store(image, start).is_some_and(|(_, stored)| stored == offset))

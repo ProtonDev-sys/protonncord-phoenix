@@ -8,7 +8,7 @@ use memchr::memmem;
 pub struct Pattern(&'static str);
 
 /// A parsed pattern: each byte, or `None` for a wildcard.
-struct Parsed {
+pub(crate) struct Parsed {
     bytes: Vec<Option<u8>>,
     /// Where the longest run of literal bytes starts, and a finder for it.
     anchor: (usize, memmem::Finder<'static>),
@@ -24,6 +24,10 @@ const fn hex(digit: u8) -> u8 {
 }
 
 impl Pattern {
+    pub(crate) const fn as_str(self) -> &'static str {
+        self.0
+    }
+
     /// Panics on malformed text, which fails compilation in a `const`.
     pub const fn new(text: &'static str) -> Self {
         let bytes = text.as_bytes();
@@ -50,7 +54,7 @@ impl Pattern {
         Self(text)
     }
 
-    fn parse(self) -> Parsed {
+    pub(crate) fn parse(self) -> Parsed {
         let bytes: Vec<Option<u8>> = self
             .0
             .split_ascii_whitespace()
@@ -95,11 +99,6 @@ impl Pattern {
     pub fn find_in(self, haystack: &[u8]) -> Vec<usize> {
         self.parse().find_in(haystack)
     }
-
-    pub(crate) fn finder(self) -> impl Fn(&[u8]) -> Vec<usize> {
-        let parsed = self.parse();
-        move |haystack| parsed.find_in(haystack)
-    }
 }
 
 impl Parsed {
@@ -112,25 +111,44 @@ impl Parsed {
                 .all(|(expected, actual)| expected.is_none_or(|expected| expected == *actual))
     }
 
-    fn find_in(&self, haystack: &[u8]) -> Vec<usize> {
+    pub(crate) fn find_in(&self, haystack: &[u8]) -> Vec<usize> {
+        self.find_in_range(haystack, 0, haystack.len())
+    }
+
+    /// Finds every match whose start offset lies in `start..end`, reading up to
+    /// `haystack.len()` to check patterns straddling `end`.
+    pub(crate) fn find_in_range(&self, haystack: &[u8], start: usize, end: usize) -> Vec<usize> {
+        let pat_len = self.bytes.len();
+        if pat_len == 0 || start >= end || haystack.len() < pat_len {
+            return Vec::new();
+        }
+        let max_start = end.min(haystack.len() - pat_len + 1);
+        if start >= max_start {
+            return Vec::new();
+        }
         let (offset, anchor) = &self.anchor;
         if anchor.needle().is_empty() {
-            return (0..=haystack.len().saturating_sub(self.bytes.len()))
+            return (start..max_start)
                 .filter(|&at| self.matches(&haystack[at..]))
                 .collect();
         }
-        // Advance one byte past each anchor hit rather than past the whole
-        // anchor, so an anchor that overlaps itself cannot hide a match.
+        // Only search the subslice where the anchor can appear for a match
+        // starting in `start..max_start`.
+        let anchor_from = start + *offset;
+        let anchor_end = (max_start - 1 + *offset + anchor.needle().len()).min(haystack.len());
+        if anchor_from >= anchor_end {
+            return Vec::new();
+        }
+        let search_slice = &haystack[anchor_from..anchor_end];
         let mut found = Vec::new();
         let mut from = 0;
-        while let Some(hit) = haystack.get(from..).and_then(|rest| anchor.find(rest)) {
-            let at = from + hit;
-            if let Some(start) = at.checked_sub(*offset)
-                && self.matches(&haystack[start..])
-            {
-                found.push(start);
+        while let Some(hit) = search_slice.get(from..).and_then(|rest| anchor.find(rest)) {
+            let at = anchor_from + from + hit;
+            let match_start = at - *offset;
+            if match_start < max_start && self.matches(&haystack[match_start..]) {
+                found.push(match_start);
             }
-            from = at + 1;
+            from += hit + 1;
         }
         found
     }

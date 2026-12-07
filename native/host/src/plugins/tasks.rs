@@ -29,8 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_WORKERS: usize = 4;
-const TEARDOWN_WORKERS: usize = 2;
+const DEFAULT_WORKERS: usize = 2;
+const TEARDOWN_WORKERS: usize = 1;
 /// Maximum total teardown threads (base + on-demand overflow if another
 /// plugin's `drop_user` stalls a teardown thread).
 const MAX_TEARDOWN_WORKERS: usize = 16;
@@ -127,6 +127,7 @@ impl TaskScheduler {
         let timer_inner = Arc::clone(&self.inner);
         let timer = thread::Builder::new()
             .name("protoncord-timers".into())
+            .stack_size(128 * 1024)
             .spawn(move || timer_loop(timer_inner))
             .map_err(|_| protoncord_phoenix_api::ERROR)?;
         threads.push(timer);
@@ -135,6 +136,7 @@ impl TaskScheduler {
             let worker_inner = Arc::clone(&self.inner);
             let worker = thread::Builder::new()
                 .name(format!("protoncord-worker-{index}"))
+                .stack_size(256 * 1024)
                 .spawn(move || worker_loop(worker_inner))
                 .map_err(|_| protoncord_phoenix_api::ERROR)?;
             threads.push(worker);
@@ -145,6 +147,7 @@ impl TaskScheduler {
             let teardown_inner = Arc::clone(&self.inner);
             let teardown = thread::Builder::new()
                 .name(format!("protoncord-teardown-{index}"))
+                .stack_size(256 * 1024)
                 .spawn(move || teardown_loop(teardown_inner, false))
                 .map_err(|_| protoncord_phoenix_api::ERROR)?;
             threads.push(teardown);

@@ -259,6 +259,9 @@ fn once_per_read(pinged: &mut HashMap<u64, u64>, channel: u64, message: u64) -> 
     match pinged.get(&channel) {
         Some(&first) => first != message,
         None => {
+            if pinged.len() >= 2048 {
+                pinged.clear();
+            }
             pinged.insert(channel, message);
             false
         }

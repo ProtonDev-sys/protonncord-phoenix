@@ -50,8 +50,8 @@ const MAX_TEXT: usize = 16 << 10;
 const MAX_ACCESSORIES: usize = 8;
 const MAX_ACCESSORY: usize = 300;
 /// Answers kept; the least recently drawn quarter goes when full.
-const MAX_ENTRIES: usize = 4096;
-const WORKERS: usize = 4;
+const MAX_ENTRIES: usize = 1024;
+const WORKERS: usize = 2;
 
 // Offsets in Phoenix's `Message` (see projection.rs) and `ArcInner<User>`
 // (`User::serialize` writes `username` from `User + 0x30`, an `Arc<str>`,
@@ -473,6 +473,7 @@ fn enqueue(job: Job) {
             let receiver = Arc::clone(&receiver);
             let _ = std::thread::Builder::new()
                 .name(format!("protoncord-render-{index}"))
+                .stack_size(256 * 1024)
                 .spawn(move || work(&receiver));
         }
         Mutex::new(sender)

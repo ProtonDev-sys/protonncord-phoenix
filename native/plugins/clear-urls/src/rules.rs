@@ -7,12 +7,16 @@ use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor},
 };
-use std::{borrow::Cow, fmt, sync::LazyLock};
+use std::{borrow::Cow, fmt, sync::{LazyLock, OnceLock}};
 use url::{Url, form_urlencoded};
 
 /// A link in a message, as the original's `MESSAGE_URL_REGEX` finds it.
-static MESSAGE_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<]+[^<.,:;"'>)|\]\s]"#).expect("the link pattern compiles"));
+static MESSAGE_URL: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r#"(?i)https?://[^\s<]+[^<.,:;"'>)|\]\s]"#)
+        .dfa_size_limit(4 * 1024)
+        .build()
+        .expect("the link pattern compiles")
+});
 
 /// Trackers the catalogue does not have, cleaned whichever rules are in
 /// use, in the catalogue's form: Spotify's `si`.
@@ -46,14 +50,48 @@ pub const BUILT_IN: &str = r#"{"providers":{
   "exceptions":["^https?:\\/\\/(?:[a-z0-9-]+\\.)*?amazon(?:\\.[a-z]{2,}){1,}\\/gp\\/.*?(?:redirector.html|cart\\/ajax-update.html|video\\/api\\/)"]}
 }}"#;
 
-/// One provider's compiled rules.
+/// Compiled rules for a single provider, built lazily on first URL match so
+/// the ~250 catalogue providers that never match stay as tiny raw strings
+/// instead of ~1,500 resident Regex DFAs.
+struct CompiledRules {
+    /// Combined query parameter regex `^(?:r1|r2|...)$` (falls back to
+    /// individual regexes only if combining ever exceeds the size limit).
+    rules_combined: Option<Regex>,
+    rules_fallback: Vec<Regex>,
+    raw_rules: Vec<Regex>,
+    exceptions_combined: Option<Regex>,
+    exceptions_fallback: Vec<Regex>,
+}
+
+/// One provider's rules.
 struct Provider {
     url_pattern: Regex,
-    /// Query parameter names, each matched whole.
-    rules: Vec<Regex>,
-    /// Removed from the whole link wherever they match.
-    raw_rules: Vec<Regex>,
-    exceptions: Vec<Regex>,
+    rule_patterns: Box<[Box<str>]>,
+    raw_rule_patterns: Box<[Box<str>]>,
+    exception_patterns: Box<[Box<str>]>,
+    compiled: OnceLock<CompiledRules>,
+}
+
+impl Provider {
+    fn compiled(&self) -> &CompiledRules {
+        self.compiled.get_or_init(|| {
+            let (rules_combined, rules_fallback) = compile_combined(&self.rule_patterns, true);
+            let raw_rules = self
+                .raw_rule_patterns
+                .iter()
+                .filter_map(|p| compile(p))
+                .collect();
+            let (exceptions_combined, exceptions_fallback) =
+                compile_combined(&self.exception_patterns, false);
+            CompiledRules {
+                rules_combined,
+                rules_fallback,
+                raw_rules,
+                exceptions_combined,
+                exceptions_fallback,
+            }
+        })
+    }
 }
 
 /// A compiled catalogue.
@@ -106,9 +144,64 @@ struct RawProvider {
     exceptions: Vec<String>,
 }
 
-/// A JavaScript `i` pattern as a Rust regex, if it compiles.
+/// A JavaScript `i` pattern as a compact Rust regex, if it compiles.
+/// Pure-ASCII patterns try `unicode(false)` first to skip Unicode case-folding
+/// tables, falling back to `unicode(true)` if needed for UTF-8 character classes.
 fn compile(pattern: &str) -> Option<Regex> {
-    RegexBuilder::new(pattern).case_insensitive(true).build().ok()
+    let ascii = pattern.is_ascii() && !pattern.contains("\\p") && !pattern.contains("\\P");
+    if ascii
+        && let Ok(regex) = RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .unicode(false)
+            .dfa_size_limit(4 * 1024)
+            .build()
+    {
+        return Some(regex);
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .dfa_size_limit(4 * 1024)
+        .build()
+        .ok()
+}
+
+fn compile_combined(patterns: &[Box<str>], whole: bool) -> (Option<Regex>, Vec<Regex>) {
+    if patterns.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut joined = String::new();
+    if whole {
+        joined.push_str("^(?:");
+    } else {
+        joined.push_str("(?:");
+    }
+    for (index, pattern) in patterns.iter().enumerate() {
+        if index > 0 {
+            joined.push('|');
+        }
+        joined.push_str("(?:");
+        joined.push_str(pattern);
+        joined.push(')');
+    }
+    if whole {
+        joined.push_str(")$");
+    } else {
+        joined.push(')');
+    }
+    if let Some(regex) = compile(&joined) {
+        return (Some(regex), Vec::new());
+    }
+    let fallback = patterns
+        .iter()
+        .filter_map(|pattern| {
+            if whole {
+                compile(&format!("^(?:{pattern})$"))
+            } else {
+                compile(pattern)
+            }
+        })
+        .collect();
+    (None, fallback)
 }
 
 impl Rules {
@@ -134,28 +227,39 @@ impl Rules {
         Ok(rules)
     }
 
-    /// Compiles a provider and adds it after the others.
+    /// Validates a provider and keeps only its `url_pattern` compiled up front;
+    /// its rules, raw rules and exceptions compile lazily on first match.
     fn push(&mut self, provider: RawProvider) {
         let Some(url_pattern) = compile(&provider.url_pattern) else {
             self.skipped += 1 + provider.rules.len() + provider.raw_rules.len() + provider.exceptions.len();
             return;
         };
-        let mut all = |patterns: Vec<String>, whole: bool| -> Vec<Regex> {
-            let compiled: Vec<Regex> = patterns
+        let mut keep = |patterns: Vec<String>, whole: bool| -> Box<[Box<str>]> {
+            let valid: Vec<Box<str>> = patterns
                 .iter()
-                .filter_map(|pattern| if whole { compile(&format!("^(?:{pattern})$")) } else { compile(pattern) })
+                .filter(|pattern| {
+                    if whole {
+                        compile(&format!("^(?:{pattern})$")).is_some()
+                    } else {
+                        compile(pattern).is_some()
+                    }
+                })
+                .map(|pattern| pattern.as_str().into())
                 .collect();
-            self.skipped += patterns.len() - compiled.len();
-            compiled
+            self.skipped += patterns.len() - valid.len();
+            valid.into_boxed_slice()
         };
-        let compiled = Provider {
+        let rule_patterns = keep(provider.rules, true);
+        let raw_rule_patterns = keep(provider.raw_rules, false);
+        let exception_patterns = keep(provider.exceptions, false);
+        self.count += rule_patterns.len() + raw_rule_patterns.len();
+        self.providers.push(Provider {
             url_pattern,
-            rules: all(provider.rules, true),
-            raw_rules: all(provider.raw_rules, false),
-            exceptions: all(provider.exceptions, false),
-        };
-        self.count += compiled.rules.len() + compiled.raw_rules.len();
-        self.providers.push(compiled);
+            rule_patterns,
+            raw_rule_patterns,
+            exception_patterns,
+            compiled: OnceLock::new(),
+        });
     }
 
     /// The built-in rules.
@@ -170,11 +274,23 @@ impl Rules {
         let original = url.as_str().to_owned();
         for provider in &self.providers {
             let href = url.as_str();
-            if !provider.url_pattern.is_match(href) || provider.exceptions.iter().any(|exception| exception.is_match(href)) {
+            if !provider.url_pattern.is_match(href) {
+                continue;
+            }
+            let compiled = provider.compiled();
+            let excepted = compiled
+                .exceptions_combined
+                .as_ref()
+                .is_some_and(|exception| exception.is_match(href))
+                || compiled
+                    .exceptions_fallback
+                    .iter()
+                    .any(|exception| exception.is_match(href));
+            if excepted {
                 continue;
             }
             let mut cleaned = Cow::Borrowed(href);
-            for raw in &provider.raw_rules {
+            for raw in &compiled.raw_rules {
                 if let Cow::Owned(changed) = raw.replace_all(&cleaned, "") {
                     cleaned = Cow::Owned(changed);
                 }
@@ -185,7 +301,7 @@ impl Rules {
                     return None;
                 }
             }
-            strip_parameters(&mut url, &provider.rules);
+            strip_parameters(&mut url, compiled.rules_combined.as_ref(), &compiled.rules_fallback);
         }
         (url.as_str() != original).then(|| url.into())
     }
@@ -204,8 +320,8 @@ impl Rules {
 
 /// Removes each query parameter whose name a rule matches. The parameters
 /// kept stay as they were written.
-fn strip_parameters(url: &mut Url, rules: &[Regex]) {
-    if rules.is_empty() {
+fn strip_parameters(url: &mut Url, combined: Option<&Regex>, fallback: &[Regex]) {
+    if combined.is_none() && fallback.is_empty() {
         return;
     }
     let Some(query) = url.query().map(str::to_owned) else { return };
@@ -217,7 +333,8 @@ fn strip_parameters(url: &mut Url, rules: &[Regex]) {
                 return false;
             }
             let name = form_urlencoded::parse(pair.as_bytes()).next().map(|(name, _)| name).unwrap_or_default();
-            let tracking = rules.iter().any(|rule| rule.is_match(&name));
+            let tracking = combined.is_some_and(|rule| rule.is_match(&name))
+                || fallback.iter().any(|rule| rule.is_match(&name));
             removed |= tracking;
             !tracking
         })

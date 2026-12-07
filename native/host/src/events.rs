@@ -96,6 +96,10 @@ const SITES: [&str; 21] = [
     "event_guild_member_list_update",
 ];
 
+pub(crate) fn event_needles() -> impl Iterator<Item = &'static [u8]> {
+    EVENTS.iter().map(|(name, _)| name.as_bytes())
+}
+
 pub(crate) const TWEAK: Tweak = Tweak { title: "Gateway events", sites: &SITES, find, check, install };
 
 /// The most JSON one dispatch may carry to plugins; larger ones arrive
@@ -618,7 +622,10 @@ pub(crate) fn kinds(kinds: u64) -> impl Iterator<Item = u32> {
 pub(crate) fn subscribe(owner: u64, kinds: u64, deliver: Deliver) {
     let (sender, receiver) = mpsc::sync_channel::<Arc<Event>>(QUEUED_PER_PLUGIN);
     let dropped = Arc::new(AtomicU64::new(0));
-    let spawned = std::thread::Builder::new().name("protoncord-events-plugin".into()).spawn(move || {
+    let spawned = std::thread::Builder::new()
+        .name("protoncord-events-plugin".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
         for event in receiver {
             let v1 = EventV1 {
                 struct_size: size_of::<EventV1>() as u32,
@@ -673,7 +680,10 @@ fn update_wanted(subscriptions: &[Subscription]) {
 pub(crate) fn start_dispatcher() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("protoncord-events".into()).spawn(dispatch);
+        let _ = std::thread::Builder::new()
+            .name("protoncord-events".into())
+            .stack_size(256 * 1024)
+            .spawn(dispatch);
     });
 }
 
@@ -723,7 +733,7 @@ fn dispatch() {
 }
 
 /// The most recent messages remembered for their edits and deletes.
-const REMEMBERED: usize = 10_000;
+const REMEMBERED: usize = 2_500;
 
 /// What the newest messages said, for their edits and deletes.
 #[derive(Default)]
@@ -761,7 +771,7 @@ impl Names {
 }
 
 /// The most users the directory keeps before it starts again.
-const USERS: usize = 200_000;
+const USERS: usize = 50_000;
 
 /// What the host knows of the account's world, from `READY` and every
 /// dispatch since: names for events that carry only IDs, and what plugins
@@ -770,7 +780,7 @@ const USERS: usize = 200_000;
 struct Directory {
     users: HashMap<u64, User>,
     channels: HashMap<u64, Channel>,
-    guilds: HashMap<u64, String>,
+    guilds: HashMap<u64, Box<str>>,
     /// By server: the hashes of its icon and banner, from its server
     /// object.
     guild_images: HashMap<u64, Images>,
@@ -795,8 +805,10 @@ struct Relationship {
 
 #[derive(Clone, Default)]
 struct User {
-    name: String,
-    username: String,
+    /// Stored only when it differs from `username`, saving a heap allocation
+    /// for every user without a separate display name.
+    display_name: Option<Box<str>>,
+    username: Box<str>,
     bot: bool,
     /// The hash of the user's avatar; `None` for Discord's default one.
     avatar: Option<String>,
@@ -817,9 +829,15 @@ fn image_hash(value: &Value) -> Option<String> {
         .then(|| hash.to_owned())
 }
 
+impl User {
+    fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.username)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Channel {
-    name: String,
+    name: Box<str>,
     /// Discord's channel type: 1 a DM, 3 a group DM.
     kind: i64,
     guild: u64,
@@ -836,14 +854,24 @@ impl Directory {
         if self.users.len() >= USERS && !self.users.contains_key(&id) {
             self.users.clear();
         }
-        let name = display_name(user).unwrap_or_else(|| username.to_owned());
+        let display_name = display_name(user)
+            .filter(|name| name != username)
+            .map(String::into_boxed_str);
         // A user object without the key, such as some partial ones, keeps
         // what was known.
         let avatar = match user.get("avatar") {
             Some(avatar) => image_hash(avatar),
             None => self.users.get(&id).and_then(|known| known.avatar.clone()),
         };
-        self.users.insert(id, User { name, username: username.to_owned(), bot: user["bot"].as_bool() == Some(true), avatar });
+        self.users.insert(
+            id,
+            User {
+                display_name,
+                username: username.into(),
+                bot: user["bot"].as_bool() == Some(true),
+                avatar,
+            },
+        );
     }
 
     /// Learns a channel object, in `guild` or outside any.
@@ -855,10 +883,11 @@ impl Directory {
             recipients.push(self::id(&user["id"]));
         }
         recipients.retain(|&user| user != 0);
+        recipients.shrink_to_fit();
         let known = self.channels.remove(&id).unwrap_or_default();
         let guild = snowflake(&channel["guild_id"]).unwrap_or(if guild != 0 { guild } else { known.guild });
         let entry = Channel {
-            name: channel["name"].as_str().map_or(known.name, str::to_owned),
+            name: channel["name"].as_str().map_or(known.name, Box::<str>::from),
             kind: channel["type"].as_i64().unwrap_or(known.kind),
             guild,
             recipients: if recipients.is_empty() { known.recipients } else { recipients },
@@ -870,7 +899,7 @@ impl Directory {
     fn learn_guild(&mut self, guild: &Value) {
         let Some(id) = snowflake(&guild["id"]) else { return };
         if let Some(name) = guild["name"].as_str().or(guild["properties"]["name"].as_str()) {
-            self.guilds.insert(id, name.to_owned());
+            self.guilds.insert(id, name.into());
         }
         // `READY`'s servers keep theirs under `properties`.
         let properties = if guild.get("properties").is_some_and(Value::is_object) { &guild["properties"] } else { guild };
@@ -944,16 +973,17 @@ impl Directory {
     fn user_name(&self, id: u64) -> String {
         self.relationships
             .get(&id)
-            .and_then(|relationship| relationship.nickname.clone())
-            .or_else(|| self.users.get(&id).map(|user| user.name.clone()))
+            .and_then(|relationship| relationship.nickname.as_deref())
+            .or_else(|| self.users.get(&id).map(User::name))
             .unwrap_or_default()
+            .to_owned()
     }
 
     /// A conversation's name: its own, or else its recipients' names.
     fn channel_name(&self, id: u64) -> String {
         let Some(channel) = self.channels.get(&id) else { return String::new() };
         if !channel.name.is_empty() {
-            return channel.name.clone();
+            return channel.name.as_ref().to_owned();
         }
         let names: Vec<String> =
             channel.recipients.iter().map(|&user| self.user_name(user)).filter(|name| !name.is_empty()).collect();
@@ -978,7 +1008,7 @@ impl Directory {
                 Some(serde_json::json!({
                     "id": id.to_string(),
                     "name": self.user_name(id),
-                    "username": user.map(|user| user.username.as_str()),
+                    "username": user.map(|user| user.username.as_ref()),
                     "bot": user.is_some_and(|user| user.bot),
                     "avatar": user.and_then(|user| user.avatar.as_deref()),
                     "relationship": relationship.map_or(0, |relationship| relationship.kind),
@@ -1162,7 +1192,7 @@ fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory)
                 directory.guilds.remove(&guild);
                 directory.guild_images.remove(&guild);
             }
-            vec![event(0, guild, 0, 0, name)]
+            vec![event(0, guild, 0, 0, name.into_string())]
         }
         EVENT_CHANNEL_RECIPIENT_ADD | EVENT_CHANNEL_RECIPIENT_REMOVE => {
             directory.learn(&value["user"]);
@@ -1412,8 +1442,8 @@ mod tests {
         assert!(directory.ready);
         // A friend's nickname comes first.
         assert_eq!(directory.user_name(40), "Bobby");
-        assert_eq!(directory.guilds.get(&10).map(String::as_str), Some("Tea Room"));
-        assert_eq!(directory.guilds.get(&12).map(String::as_str), Some("Old Style"));
+        assert_eq!(directory.guilds.get(&10).map(Box::as_ref), Some("Tea Room"));
+        assert_eq!(directory.guilds.get(&12).map(Box::as_ref), Some("Old Style"));
         assert_eq!(directory.channel_name(11), "general");
         // A group without a name is called by its members.
         assert_eq!(directory.channel_name(21), "Bobby, cat");

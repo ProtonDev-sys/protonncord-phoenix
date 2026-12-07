@@ -45,9 +45,10 @@ pub(crate) const TWEAK: Tweak = Tweak {
 
 /// Consumers of the table that walk it as an iterator, at most this many.
 const LISTS: usize = 10;
-const SITES: [&str; 7 + LISTS] = [
+const SITES: [&str; 8 + LISTS] = [
     "commands_table",
     "commands_parse",
+    "commands_parse_caller",
     "commands_available",
     "commands_builtin_name",
     "commands_option_required",
@@ -66,12 +67,13 @@ const SITES: [&str; 7 + LISTS] = [
 ];
 const TABLE: usize = 0;
 const PARSE: usize = 1;
-const AVAILABLE: usize = 2;
-const BUILTIN_NAME: usize = 3;
-const OPTION_REQUIRED: usize = 4;
-const EXECUTE: usize = 5;
-const OPTIONS: usize = 6;
-const FIRST_LIST: usize = 7;
+const PARSE_CALLER: usize = 2;
+const AVAILABLE: usize = 3;
+const BUILTIN_NAME: usize = 4;
+const OPTION_REQUIRED: usize = 5;
+const EXECUTE: usize = 6;
+const OPTIONS: usize = 7;
+const FIRST_LIST: usize = 8;
 
 // A command record.
 const RECORD: usize = 0x58;
@@ -410,10 +412,56 @@ fn find_all(image: &Image) -> Result<Vec<usize>, String> {
         [one] => one,
         ref other => return Err(format!("found {} option lookups of built-in commands, not 1", other.len())),
     };
-    let mut sites = vec![table, parse, available, builtin_name, option_required, execute, options];
+    let mut sites = vec![
+        table,
+        parse,
+        parse_function,
+        available,
+        builtin_name,
+        option_required,
+        execute,
+        options,
+    ];
     // Unused list slots repeat the first list.
     sites.extend((0..LISTS).map(|index| lists.get(index).copied().unwrap_or(lists[0])));
     Ok(sites)
+}
+
+/// Validates an unrolled command parser `caller` against `matcher` without
+/// scanning the whole image.
+fn check_unrolled_parse(
+    image: &Image,
+    caller: usize,
+    start: usize,
+    count: usize,
+    matcher: usize,
+) -> bool {
+    let Some(body) = code::function(image, caller) else {
+        return false;
+    };
+    let end = start + count * RECORD;
+    let is_record_addr = |addr: usize| {
+        addr >= start && addr < end && (addr - start).is_multiple_of(RECORD)
+    };
+    let mut calls = 0usize;
+    for (index, instruction) in body.iter().enumerate() {
+        if instruction.mnemonic() != Mnemonic::Call
+            || instruction.op0_kind() != OpKind::NearBranch64
+            || instruction.near_branch64() as usize != matcher
+        {
+            continue;
+        }
+        let loaded = body[index.saturating_sub(6)..index].iter().any(|before| {
+            before.code() == Code::Lea_r64_m
+                && before.op0_register() == Register::R9
+                && before.is_ip_rel_memory_operand()
+                && is_record_addr(before.ip_rel_memory_address() as usize)
+        });
+        if loaded {
+            calls += 1;
+        }
+    }
+    calls + 2 >= count
 }
 
 /// How Phoenix recognises a typed command.
@@ -515,7 +563,7 @@ fn plan(image: &Image, sites: &[usize]) -> Result<Plan, String> {
         ends.extend(parse_ends);
         Parse::Loop { compare }
     } else if image.function(sites[PARSE]).map(|(start, _)| start) == Some(sites[PARSE])
-        && unrolled_parse(image, table, count).map(|(_, matcher)| matcher) == Some(sites[PARSE])
+        && check_unrolled_parse(image, sites[PARSE_CALLER], table, count, sites[PARSE])
     {
         Parse::Matcher(sites[PARSE])
     } else {

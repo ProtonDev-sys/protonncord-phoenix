@@ -7,7 +7,10 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_BAD_LENGTH, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED},
+    Foundation::{
+        CloseHandle, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, HANDLE, INVALID_HANDLE_VALUE,
+        WAIT_FAILED,
+    },
     System::{
         Diagnostics::{
             Debug::{DebugActiveProcessStop, WriteProcessMemory},
@@ -27,6 +30,87 @@ use windows_sys::Win32::{
         },
     },
 };
+
+const SYNCHRONIZE: u32 = 0x0010_0000;
+
+/// A suspended child process ready to run as soon as [`resume`](Self::resume)
+/// is called: its image is mapped, the host DLL load APC is queued on its
+/// primary thread, and any IFEO debug session is already detached.
+pub struct SuspendedProcess {
+    process: Option<Process>,
+    thread: HANDLE,
+}
+
+impl SuspendedProcess {
+    pub fn resume(mut self) -> io::Result<Process> {
+        let process = self.process.take().expect("suspended process live");
+        let thread = std::mem::replace(&mut self.thread, null_mut());
+        // SAFETY: `thread` came from CreateProcessW and is closed right after.
+        let resumed = unsafe { ResumeThread(thread) };
+        let error = io::Error::last_os_error();
+        unsafe { CloseHandle(thread) };
+        if resumed == u32::MAX {
+            // SAFETY: child never ran Phoenix code; terminate it on failure.
+            unsafe { TerminateProcess(process.handle, 1) };
+            Err(error)
+        } else {
+            Ok(process)
+        }
+    }
+}
+
+impl Drop for SuspendedProcess {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            // SAFETY: child was never resumed; terminate it cleanly.
+            unsafe { TerminateProcess(process.handle, 1) };
+        }
+        if !self.thread.is_null() {
+            // SAFETY: owned thread handle from CreateProcessW.
+            unsafe { CloseHandle(self.thread) };
+            self.thread = null_mut();
+        }
+    }
+}
+
+/// An open wait handle to a specific process verified to be running `expected`.
+pub struct ParentWait {
+    handle: HANDLE,
+}
+
+impl ParentWait {
+    /// Opens `pid` for synchronization only if its image path matches `expected`.
+    /// Returns `None` if `pid` has already exited or belongs to another program.
+    pub fn open_matching(pid: u32, expected: &Path) -> Option<Self> {
+        let expected = expected.canonicalize().ok()?;
+        // SAFETY: limited query + synchronize access on a specific PID.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        match query_image_path(handle) {
+            Ok(actual) if same_image_path(&actual, &expected) => Some(Self { handle }),
+            _ => {
+                // SAFETY: handle opened above and not kept.
+                unsafe { CloseHandle(handle) };
+                None
+            }
+        }
+    }
+
+    /// Blocks in the kernel until the target process exits (zero polling).
+    pub fn wait(&self) {
+        // SAFETY: `handle` has `SYNCHRONIZE` access and is owned by `self`.
+        unsafe { WaitForSingleObject(self.handle, INFINITE) };
+    }
+}
+
+impl Drop for ParentWait {
+    fn drop(&mut self) {
+        // SAFETY: `handle` came from `OpenProcess` and is closed once.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
 
 pub struct Process {
     handle: HANDLE,
@@ -100,6 +184,40 @@ fn command_line(exe: &Path, arguments: &[String]) -> String {
     line
 }
 
+fn query_image_path(process: HANDLE) -> io::Result<PathBuf> {
+    let mut stack = [0u16; 1024];
+    let mut length = stack.len() as u32;
+    // SAFETY: `process` is a valid query handle and `stack` is writable.
+    if unsafe { QueryFullProcessImageNameW(process, 0, stack.as_mut_ptr(), &mut length) } != 0 {
+        return Ok(PathBuf::from(String::from_utf16_lossy(&stack[..length as usize])));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+        return Err(error);
+    }
+    let mut heap = vec![0u16; 32_768];
+    let mut length = heap.len() as u32;
+    // SAFETY: `process` is valid and `heap` is writable for `length` units.
+    if unsafe { QueryFullProcessImageNameW(process, 0, heap.as_mut_ptr(), &mut length) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(&heap[..length as usize])))
+}
+
+/// Whether `pid` is currently running `exe`, without enumerating all processes.
+pub fn matches_image(pid: u32, exe: &Path) -> io::Result<bool> {
+    let expected = exe.canonicalize()?;
+    // SAFETY: query-only access on a specific PID.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Ok(false);
+    }
+    let result = query_image_path(process);
+    // SAFETY: handle opened above.
+    unsafe { CloseHandle(process) };
+    Ok(result.is_ok_and(|actual| same_image_path(&actual, &expected)))
+}
+
 /// Returns a running process whose image path is `exe`, if one exists.
 /// Every running process whose image is `exe`.
 pub fn find_running(exe: &Path) -> io::Result<Vec<u32>> {
@@ -139,20 +257,13 @@ fn find_in_snapshot(snapshot: HANDLE, expected: &Path) -> io::Result<Vec<u32>> {
             let process =
                 unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
             if !process.is_null() {
-                let mut path = vec![0u16; 32_768];
-                let mut length = path.len() as u32;
-                // SAFETY: path is writable for length UTF-16 code units.
-                let queried = unsafe {
-                    QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length)
-                };
+                let queried = query_image_path(process);
                 // SAFETY: process is an owned query handle.
                 unsafe { CloseHandle(process) };
-                if queried != 0 {
-                    path.truncate(length as usize);
-                    let actual = PathBuf::from(String::from_utf16_lossy(&path));
-                    if same_image_path(&actual, expected) {
-                        found.push(entry.th32ProcessID);
-                    }
+                if let Ok(actual) = queried
+                    && same_image_path(&actual, expected)
+                {
+                    found.push(entry.th32ProcessID);
                 }
             }
         }
@@ -165,7 +276,6 @@ fn find_in_snapshot(snapshot: HANDLE, expected: &Path) -> io::Result<Vec<u32>> {
 
 /// Ends process `pid` and waits until it is gone.
 pub fn stop(pid: u32) -> io::Result<()> {
-    const SYNCHRONIZE: u32 = 0x0010_0000;
     // SAFETY: the handle is checked, used for this process alone and closed.
     unsafe {
         let process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
@@ -237,8 +347,46 @@ pub fn launch(
     host: &Path,
     skip_ifeo_debugger: bool,
 ) -> io::Result<Process> {
+    prepare_suspended(exe, arguments, host, skip_ifeo_debugger)?.resume()
+}
+
+/// Starts `exe` suspended with `arguments`, queues `host` on its main thread,
+/// and detaches any IFEO debug session so it can be resumed immediately once
+/// an exiting parent finishes shutting down.
+pub fn prepare_suspended(
+    exe: &Path,
+    arguments: &[String],
+    host: &Path,
+    skip_ifeo_debugger: bool,
+) -> io::Result<SuspendedProcess> {
+    prepare_suspended_line(exe, command_line(exe, arguments), host, skip_ifeo_debugger)
+}
+
+/// Like [`prepare_suspended`], but appends a pre-formatted Windows argument
+/// string (`raw_arguments`) verbatim after the quoted executable path.
+pub fn prepare_suspended_raw(
+    exe: &Path,
+    raw_arguments: &str,
+    host: &Path,
+    skip_ifeo_debugger: bool,
+) -> io::Result<SuspendedProcess> {
+    let mut line = String::new();
+    quote(&exe.to_string_lossy(), &mut line);
+    if !raw_arguments.trim().is_empty() {
+        line.push(' ');
+        line.push_str(raw_arguments);
+    }
+    prepare_suspended_line(exe, line, host, skip_ifeo_debugger)
+}
+
+fn prepare_suspended_line(
+    exe: &Path,
+    line: String,
+    host: &Path,
+    skip_ifeo_debugger: bool,
+) -> io::Result<SuspendedProcess> {
     let application = wide(exe);
-    let mut line = wide(command_line(exe, arguments));
+    let mut line = wide(line);
     // A bare file name has an empty parent, which CreateProcessW rejects.
     let directory = exe
         .parent()
@@ -279,58 +427,34 @@ pub fn launch(
         return Err(io::Error::last_os_error());
     }
 
-    let process = Process {
-        handle: info.hProcess,
-        id: info.dwProcessId,
+    let suspended = SuspendedProcess {
+        process: Some(Process {
+            handle: info.hProcess,
+            id: info.dwProcessId,
+        }),
+        thread: info.hThread,
     };
     // The runtime loads before Phoenix's entry point and makes its built-in
     // changes from inside the process, so the launcher never reads the
     // executable.
-    let result = (|| {
-        if skip_ifeo_debugger {
-            let mut path = vec![0u16; 32_768];
-            let mut length = path.len() as u32;
-            // SAFETY: the child handle is live and path holds length writable units.
-            if unsafe {
-                QueryFullProcessImageNameW(process.handle, 0, path.as_mut_ptr(), &mut length)
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let actual = String::from_utf16(&path[..length as usize])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if !same_image_path(Path::new(&actual), exe) {
-                return Err(io::Error::other(format!(
-                    "IFEO redirected Phoenix to {actual}; stopped the suspended child"
-                )));
-            }
-        }
-        queue_load(&info, &wide(host))?;
-        if skip_ifeo_debugger {
-            // SAFETY: this process created the child with
-            // DEBUG_ONLY_THIS_PROCESS and remains its debugger here.
-            if unsafe { DebugActiveProcessStop(info.dwProcessId) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        // SAFETY: the thread handle is valid until it is closed below.
-        if unsafe { ResumeThread(info.hThread) } == u32::MAX {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    })();
-    // SAFETY: the thread handle came from CreateProcessW and is closed once.
-    unsafe { CloseHandle(info.hThread) };
-    match result {
-        Ok(()) => Ok(process),
-        Err(error) => {
-            // SAFETY: the process handle is valid; the suspended child never
-            // ran Phoenix code.
-            unsafe { TerminateProcess(process.handle, 1) };
-            Err(error)
+    if skip_ifeo_debugger {
+        let actual = query_image_path(info.hProcess)?;
+        if !same_image_path(&actual, exe) {
+            return Err(io::Error::other(format!(
+                "IFEO redirected Phoenix to {}; stopped the suspended child",
+                actual.display()
+            )));
         }
     }
+    queue_load(&info, &wide(host))?;
+    if skip_ifeo_debugger {
+        // SAFETY: this process created the child with
+        // DEBUG_ONLY_THIS_PROCESS and remains its debugger here.
+        if unsafe { DebugActiveProcessStop(info.dwProcessId) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(suspended)
 }
 
 /// Copies `dll` into the child and queues `LoadLibraryW(dll)` on its main
@@ -361,7 +485,11 @@ fn queue_load(info: &PROCESS_INFORMATION, dll: &[u16]) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
-        let kernel32 = GetModuleHandleW(wide("kernel32.dll").as_ptr());
+        const KERNEL32: &[u16] = &[
+            b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+            b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let kernel32 = GetModuleHandleW(KERNEL32.as_ptr());
         let load = GetProcAddress(kernel32, c"LoadLibraryW".as_ptr().cast())
             .ok_or_else(io::Error::last_os_error)?;
         // SAFETY: LoadLibraryW takes one pointer-sized argument, as a PAPCFUNC does.

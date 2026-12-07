@@ -140,7 +140,7 @@ struct Active {
 
 /// Largest file read, and largest decoded animation kept.
 const MAX_FILE: u64 = 64 << 20;
-const MAX_PIXELS: usize = 512 << 20;
+const MAX_PIXELS: usize = 128 << 20;
 /// Larger images are scaled down to fit this.
 const MAX_SIDE: u32 = 8192;
 
@@ -153,6 +153,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// The latest request; a slower decode of an older one is dropped.
 static WANTED: Mutex<Option<(Spec, (u64, Option<SystemTime>))>> = Mutex::new(None);
 static ANIMATOR: OnceLock<()> = OnceLock::new();
+static ANIMATOR_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// Each patched context vtable with the `OMSetRenderTargets`, `Map`, `Unmap`
 /// and `RSSetScissorRects` it held.
@@ -431,6 +432,7 @@ pub(crate) fn set(spec: Option<Spec>) {
         *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = None;
         if ACTIVE.write().unwrap_or_else(PoisonError::into_inner).take().is_some() {
             SHOWING.store(false, Ordering::Release);
+            wake_animator();
             wake();
             // GPUI's base layer comes back with its next upload.
             redraw_windows();
@@ -510,27 +512,40 @@ pub(crate) fn set(spec: Option<Spec>) {
             if animated {
                 start_animator();
             }
+            wake_animator();
             wake();
             redraw_windows();
         });
 }
 
-/// Advances animated backgrounds by their frame delays. Idle while the
-/// background is still.
+fn wake_animator() {
+    let (lock, condvar) = &ANIMATOR_WAKE;
+    let mut seq = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    *seq = seq.wrapping_add(1);
+    condvar.notify_one();
+}
+
+/// Advances animated backgrounds by their frame delays. Parks on a condvar
+/// while no animated background is active.
 fn start_animator() {
     ANIMATOR.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("protoncord-backdrop-frames".into())
+            .stack_size(128 * 1024)
             .spawn(|| {
+                let (lock, condvar) = &ANIMATOR_WAKE;
                 loop {
                     let active = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).clone();
                     let Some(active) = active.filter(|active| active.frames.pixels.len() > 1) else {
-                        std::thread::sleep(Duration::from_millis(250));
+                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        drop(condvar.wait(guard));
                         continue;
                     };
                     let count = active.frames.pixels.len();
                     let frame = FRAME.load(Ordering::Acquire) % count;
-                    std::thread::sleep(active.frames.delays[frame]);
+                    let delay = active.frames.delays[frame];
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    drop(condvar.wait_timeout(guard, delay));
                     let still_active = ACTIVE
                         .read()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -2652,6 +2667,7 @@ unsafe extern "system" fn create_target_detour(
                 std::mem::offset_of!(IDCompositionTarget_Vtbl, SetRoot),
                 set_root_detour as SetRootFn as usize,
             );
+            crate::window::notify_window_created();
             let mut windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
             windows.retain(|window| window.target != target as usize && is_window(window.hwnd));
             windows.push(Window {
@@ -3083,6 +3099,7 @@ fn start_renderer() {
     RENDERER.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("protoncord-backdrop-render".into())
+            .stack_size(256 * 1024)
             .spawn(render_loop);
     });
 }

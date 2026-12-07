@@ -77,13 +77,18 @@ fn idle_disconnects(image: &Image) -> Vec<(usize, usize)> {
 
 /// The bucket tests inside the idle disconnect.
 fn tests(image: &Image) -> Vec<usize> {
-    let functions = idle_disconnects(image);
-    image
-        .scan(BUCKET_TEST)
-        .into_iter()
-        .filter(|&test| functions.iter().any(|&(start, end)| (start..end).contains(&test)))
-        .filter(|&test| plan(image, test).is_some())
-        .collect()
+    let mut found = Vec::new();
+    for (start, _) in idle_disconnects(image) {
+        if let Some(code) = image.function_code(start) {
+            for offset in BUCKET_TEST.find_in(code) {
+                let test = start + offset;
+                if plan(image, test).is_some() {
+                    found.push(test);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// What to write at `test`: the stay jump goes to `STAY`, and `STAY` must
@@ -114,7 +119,19 @@ fn find(image: &Image) -> Vec<Site> {
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    if tests(image) != sites {
+    let &[test] = sites else {
+        return Err("the idle call end needs one site".into());
+    };
+    let Some(bytes) = image.read(test, BUCKET_TEST.span()) else {
+        return Err("the idle call end's bucket test is unreadable".into());
+    };
+    let Some((func_start, _)) = image.function(test) else {
+        return Err("the idle call end's bucket test is outside a function".into());
+    };
+    if !BUCKET_TEST.matches(bytes)
+        || plan(image, test).is_none()
+        || crate::code::loads_text(image, func_start, EVENT).is_none()
+    {
         return Err("the idle call end's bucket test changed".into());
     }
     Ok(())

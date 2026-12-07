@@ -244,9 +244,24 @@ impl Backend {
     }
 }
 
+/// Stores a cached Developer page icon ID so [`find_icons`] needs no data scan.
+pub(super) fn set_cached_developer_icon(icon: u16) {
+    if icon != 0 {
+        DEVELOPER_ICON.store(icon, Ordering::Release);
+    }
+}
+
+/// The Developer page icon ID, once known.
+pub(super) fn developer_icon() -> u16 {
+    DEVELOPER_ICON.load(Ordering::Acquire)
+}
+
 /// Finds the icons that are not in the sidebar's own table. It reads all
 /// of Phoenix's data once, so it runs off the UI thread, after startup.
 pub(super) fn find_icons() -> Result<(), String> {
+    if DEVELOPER_ICON.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
     let backend = BACKEND.get().ok_or("the settings sidebar is not installed")?;
     let icon = backend.wrench(&Image::main_module()?)?;
     DEVELOPER_ICON.store(icon, Ordering::Release);
@@ -266,7 +281,7 @@ const PUSH_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF");
 /// `lea rax, [icons]; movzx r9d, word [rax + rdi*2]`: a page's icon.
 const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78");
-const GROUP_LOAD: Pattern =
+pub(crate) const GROUP_LOAD: Pattern =
     Pattern::new("48 8D 0D ?? ?? ?? ?? 48 8B 44 0E 30 48 8B 4C 0E 38 48 01 C1");
 const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D 18 E8 ?? ?? ?? ??");
 /// A sidebar row's size, which the row list's push copies.

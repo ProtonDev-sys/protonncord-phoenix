@@ -102,9 +102,9 @@ struct Report {
 }
 
 static REPORT: OnceLock<Result<Report, String>> = OnceLock::new();
-/// Formatted cache write prepared during `DllMain` and flushed on the host's
-/// background worker thread so startup never blocks on filesystem writes under
-/// the Windows loader lock.
+static BUILD_KEY: OnceLock<String> = OnceLock::new();
+/// Formatted cache write prepared during startup and flushed on the host's
+/// background worker thread so startup never blocks on filesystem writes.
 static PENDING_CACHE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +175,38 @@ fn cache_path(ui: UiFeatures) -> Option<PathBuf> {
     )))
 }
 
+fn icon_cache_path() -> Option<PathBuf> {
+    Some(
+        crate::local_directory()
+            .ok()?
+            .join("cache")
+            .join("phoenix-icon.txt"),
+    )
+}
+
+fn load_cached_developer_icon(key: &str) -> Option<u16> {
+    let path = icon_cache_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != key {
+        return None;
+    }
+    let icon = lines.next()?.trim().parse::<u16>().ok()?;
+    (icon != 0).then_some(icon)
+}
+
+/// Persists the Developer page icon index keyed by the current Phoenix build
+/// so future startups skip the full-image icon search.
+pub(crate) fn save_developer_icon(icon: u16) {
+    if icon == 0 {
+        return;
+    }
+    let (Some(key), Some(path)) = (BUILD_KEY.get(), icon_cache_path()) else {
+        return;
+    };
+    sites::write(&path, &format!("{key}\n{icon}\n"));
+}
+
 /// The per-feature plans for one set of sites.
 struct Plans {
     gate: Result<usize, String>,
@@ -196,53 +228,30 @@ struct Plans {
 
 impl Plans {
     fn new(image: &Image, sites: &Sites, ui: UiFeatures) -> Self {
-        let settings = settings::plan(image, sites);
-        let composer = ui.messaging.then(|| match &settings {
-            Ok(plan) => {
-                let (div_new, div_size) = plan.div_info();
-                composer::plan(
-                    image,
-                    &sites.composer_render,
-                    &sites.composer_when_apps,
-                    &sites.composer_apps_closure,
-                    &sites.composer_sticker_closure,
-                    &sites.composer_send_closure,
-                    &sites.composer_reply_mention,
-                    &sites.style_debug,
-                    div_new,
-                    div_size,
-                )
-            }
-            Err(error) => Err(format!("settings builders unavailable: {error}")),
-        });
-        Self {
-            gate: sites.gate.clone().and_then(|site| gate::check(image, site)),
-            settings,
-            redraw: sites
-                .refresh_check
-                .clone()
-                .and_then(|site| window::refresh_token_offset(image, site)),
-            send: send::plan(
-                image,
-                &sites.send_body,
-                &sites.send_rest,
-                &sites.send_executor,
-                &sites.send_serializer,
-            ),
-            palette: ui.theme.then(|| {
-                palette::plan(
-                    image,
-                    &sites.theme_init,
-                    &sites.theme_sync,
-                    &sites.theme_update_sat,
-                )
-            }),
-            fonts: ui.theme.then(|| crate::fonts::plan(image, &sites.font_resolve)),
-            composer,
-            reveal: ui
-                .messaging
-                .then(|| reveal::plan(image, &sites.markdown_parse, &sites.markdown_old)),
-            projection: (ui.messaging || ui.translation).then(|| {
+        let plan_settings_and_composer = || {
+            let settings = settings::plan(image, sites);
+            let composer = ui.messaging.then(|| match &settings {
+                Ok(plan) => {
+                    let (div_new, div_size) = plan.div_info();
+                    composer::plan(
+                        image,
+                        &sites.composer_render,
+                        &sites.composer_when_apps,
+                        &sites.composer_apps_closure,
+                        &sites.composer_sticker_closure,
+                        &sites.composer_send_closure,
+                        &sites.composer_reply_mention,
+                        &sites.style_debug,
+                        div_new,
+                        div_size,
+                    )
+                }
+                Err(error) => Err(format!("settings builders unavailable: {error}")),
+            });
+            (settings, composer)
+        };
+        let plan_projection = || {
+            (ui.messaging || ui.translation).then(|| {
                 projection::plan(
                     image,
                     &sites.translation_row,
@@ -254,27 +263,10 @@ impl Plans {
                     &sites.viewer_content,
                     ui.messaging,
                 )
-            }),
-            editing: ui
-                .messaging
-                .then(|| editing::plan(image, &sites.edit_text)),
-            quests: quests::plan(
-                image,
-                &sites.quest_bar,
-                &sites.bounty_bar,
-                &sites.quest_home,
-            ),
-            translation: ui.translation.then(|| {
-                translation::plan(
-                    image,
-                    &sites.translation_menu,
-                    &sites.translation_content,
-                    &sites.translation_row,
-                    [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role],
-                )
-            }),
-            spotify: spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium),
-            blocked_messages: blocked_messages::plan(
+            })
+        };
+        let plan_blocked = || {
+            blocked_messages::plan(
                 image,
                 &sites.blocked_spam_redaction,
                 &sites.blocked_build_timeline,
@@ -291,8 +283,112 @@ impl Plans {
                 &sites.blocked_user_serialize,
                 &sites.blocked_reply_quote,
                 &sites.blocked_reply_call,
-            ),
-            tweaks: crate::tweaks::plan(image, &sites.tweaks),
+            )
+        };
+        let plan_core = || {
+            let gate = sites.gate.clone().and_then(|site| gate::check(image, site));
+            let redraw = sites
+                .refresh_check
+                .clone()
+                .and_then(|site| window::refresh_token_offset(image, site));
+            let send = send::plan(
+                image,
+                &sites.send_body,
+                &sites.send_rest,
+                &sites.send_executor,
+                &sites.send_serializer,
+            );
+            let palette = ui.theme.then(|| {
+                palette::plan(
+                    image,
+                    &sites.theme_init,
+                    &sites.theme_sync,
+                    &sites.theme_update_sat,
+                )
+            });
+            let fonts = ui.theme.then(|| crate::fonts::plan(image, &sites.font_resolve));
+            let reveal = ui
+                .messaging
+                .then(|| reveal::plan(image, &sites.markdown_parse, &sites.markdown_old));
+            let editing = ui
+                .messaging
+                .then(|| editing::plan(image, &sites.edit_text));
+            let quests = quests::plan(
+                image,
+                &sites.quest_bar,
+                &sites.bounty_bar,
+                &sites.quest_home,
+            );
+            let translation = ui.translation.then(|| {
+                translation::plan(
+                    image,
+                    &sites.translation_menu,
+                    &sites.translation_content,
+                    &sites.translation_row,
+                    [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role],
+                )
+            });
+            let spotify = spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium);
+            (
+                gate,
+                redraw,
+                send,
+                palette,
+                fonts,
+                reveal,
+                editing,
+                quests,
+                translation,
+                spotify,
+            )
+        };
+
+        let (
+            (settings, composer),
+            projection,
+            blocked_messages,
+            (gate, redraw, send, palette, fonts, reveal, editing, quests, translation, spotify),
+            tweaks,
+        ) = if protoncord_hook::image::parallel_enabled() {
+            std::thread::scope(|scope| {
+                let h_settings = scope.spawn(plan_settings_and_composer);
+                let h_projection = scope.spawn(plan_projection);
+                let h_blocked = scope.spawn(plan_blocked);
+                let h_core = scope.spawn(plan_core);
+                let tweaks = crate::tweaks::plan(image, &sites.tweaks);
+                (
+                    h_settings.join().unwrap(),
+                    h_projection.join().unwrap(),
+                    h_blocked.join().unwrap(),
+                    h_core.join().unwrap(),
+                    tweaks,
+                )
+            })
+        } else {
+            (
+                plan_settings_and_composer(),
+                plan_projection(),
+                plan_blocked(),
+                plan_core(),
+                crate::tweaks::plan(image, &sites.tweaks),
+            )
+        };
+        Self {
+            gate,
+            settings,
+            redraw,
+            send,
+            palette,
+            fonts,
+            composer,
+            reveal,
+            projection,
+            editing,
+            quests,
+            translation,
+            spotify,
+            blocked_messages,
+            tweaks,
         }
     }
 }
@@ -448,6 +544,10 @@ fn run() -> Result<Report, String> {
     let _ = SELECTED.set(ui);
     let image = Image::main_module()?;
     let key = sites::build_key(&image);
+    let _ = BUILD_KEY.set(key.clone());
+    if let Some(icon) = load_cached_developer_icon(&key) {
+        settings::set_cached_developer_icon(icon);
+    }
     let path = cache_path(ui);
     let cached = path
         .as_deref()
@@ -476,7 +576,9 @@ fn run() -> Result<Report, String> {
     }
 
     // SAFETY: Phoenix's main thread has not reached its entry point, so no
-    // patched code is running.
+    // patched code is running. Keep trampoline pages writable for the batch
+    // and restore RX + flush icache once at the end.
+    let _hook_batch = unsafe { protoncord_hook::hook::begin_batch() };
     let gate = plans
         .gate
         .and_then(|site| unsafe { gate::remove(&image, site) });
@@ -522,6 +624,8 @@ fn run() -> Result<Report, String> {
         .and_then(|plan| unsafe { blocked_messages::install(&image, plan) });
     // SAFETY: as above.
     let backdrop = unsafe { crate::backdrop::install(&image) };
+    // SAFETY: as above.
+    let _ = unsafe { crate::fast_restart::install(&image) };
     // SAFETY: as above.
     unsafe { crate::tweaks::install(&image, plans.tweaks) };
     Ok(Report {

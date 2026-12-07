@@ -138,12 +138,21 @@ fn find(image: &Image) -> Vec<Site> {
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let (play, preview) = functions(image)?;
-    if [play, preview] != sites[..2] {
+    let &[play, preview, constant] = sites else {
+        return Err("notification volume needs three sites".into());
+    };
+    let loads_play = crate::code::loads_text(image, play, PLAYING).is_some();
+    let loads_preview = crate::code::function_loads(image, preview).is_some_and(|loads| {
+        loads.into_iter().any(|(_, target)| {
+            image.read(target, PREVIEW.len()) == Some(PREVIEW)
+                && image.read(target + PREVIEW.len(), PLAYING.len()) == Some(PLAYING)
+        })
+    });
+    if !loads_play || !loads_preview {
         return Err("the notification sound functions changed".into());
     }
     volume_offset(image, play)?;
-    if preview_constant(image, preview)? != sites[2] {
+    if preview_constant(image, preview)? != constant {
         return Err("the notification sound preview's volume changed".into());
     }
     Ok(())
