@@ -308,6 +308,13 @@ impl Line {
 }
 
 pub fn read_text(capture: &Capture) -> Result<Vec<Line>> {
+    Ok(read_words(capture)?.into_iter().map(|(line, _)| line).collect())
+}
+
+/// What [`read_text`] reads, each line with its words and where each is:
+/// buttons side by side are read as one line, and a word says where one of
+/// them is.
+pub fn read_words(capture: &Capture) -> Result<Vec<(Line, Vec<Line>)>> {
     // SAFETY: initializes WinRT for this thread; repeated calls are harmless.
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     let ocr = |e| error("OCR failed", e);
@@ -359,13 +366,23 @@ pub fn read_text(capture: &Capture) -> Result<Vec<Line>> {
         // as a first word, with a box that reaches into the next row.
         let (x, y) = place(first.X, last.Y);
         let (right, bottom) = place(last.X + last.Width, last.Y + last.Height);
-        lines.push(Line {
-            text: line.Text().map_err(ocr)?.to_string(),
-            x,
-            y,
-            right,
-            bottom,
-        });
+        let mut placed = Vec::with_capacity(words.len());
+        for word in &words {
+            let rect = word.BoundingRect().map_err(ocr)?;
+            let (x, y) = place(rect.X, rect.Y);
+            let (right, bottom) = place(rect.X + rect.Width, rect.Y + rect.Height);
+            placed.push(Line { text: word.Text().map_err(ocr)?.to_string(), x, y, right, bottom });
+        }
+        lines.push((
+            Line {
+                text: line.Text().map_err(ocr)?.to_string(),
+                x,
+                y,
+                right,
+                bottom,
+            },
+            placed,
+        ));
     }
     Ok(lines)
 }
@@ -499,6 +516,29 @@ fn click_times(window: HWND, x: i32, y: i32, times: usize) {
 /// Posts a left-button drag from one point of a capture to another, in a
 /// few steps, as a mouse selecting text would; the real cursor never moves.
 pub fn press_and_move(window: HWND, from: (i32, i32), to: (i32, i32)) {
+    press_and_hold(window, from, to);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    release(window, to);
+}
+
+/// Lets go of the left button at a point of a capture, after
+/// [`press_and_hold`].
+pub fn release(window: HWND, (x, y): (i32, i32)) {
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and a posted message to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+        let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff)));
+    }
+}
+
+/// Posts a left-button press at one point of a capture and moves to
+/// another in a few steps, with the button still held: [`release`] lets it
+/// go. The real cursor never moves.
+pub fn press_and_hold(window: HWND, from: (i32, i32), to: (i32, i32)) {
     let mut rect = RECT::default();
     let mut origin = POINT::default();
     // SAFETY: read-only queries and posted messages to a live window.
@@ -518,8 +558,6 @@ pub fn press_and_move(window: HWND, from: (i32, i32), to: (i32, i32)) {
             std::thread::sleep(std::time::Duration::from_millis(40));
             let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(1), at(x, y));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), at(to.0, to.1));
     }
 }
 
@@ -886,6 +924,63 @@ fn press_holding(held: &str, pid: u32, window: HWND, vk: usize, scan: isize) -> 
         let _ = CloseHandle(event);
     }
     Ok(())
+}
+
+/// Posts a press of the key `vk` while the window's own thread reads each
+/// key of `held` as down from Windows: its key state, which `GetKeyState`
+/// answers from, set through this thread's input attached to it. Nothing
+/// of the test's tells the host a key is held, as [`press_with_control`]
+/// does: what reads the key is what reads a keyboard's. The state is that
+/// of the test desktop's threads; the real keyboard is not used or changed.
+pub fn press_with_key_state(window: HWND, held: &[usize], vk: usize, scan: isize) -> Result {
+    use windows::Win32::{
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState},
+    };
+    // SAFETY: queries and settings of this thread's and the window's
+    // thread's shared key state, and posted messages to a live window.
+    unsafe {
+        let (ui, me) = (GetWindowThreadProcessId(window, None), GetCurrentThreadId());
+        if !AttachThreadInput(me, ui, true).as_bool() {
+            return Err("the test's input could not be attached to the window's thread".into());
+        }
+        let set = |down: bool| -> Result {
+            let mut state = [0u8; 256];
+            GetKeyboardState(&mut state).map_err(|error| format!("the key state cannot be read: {error}"))?;
+            for &key in held {
+                state[key & 0xff] = if down { 0x80 } else { 0 };
+            }
+            SetKeyboardState(&state).map_err(|error| format!("the key state cannot be set: {error}"))
+        };
+        let pressed = set(true).map(|()| {
+            thread::sleep(Duration::from_millis(100));
+            press_key(window, vk, scan);
+            thread::sleep(Duration::from_millis(500));
+        });
+        let _ = set(false);
+        let _ = AttachThreadInput(me, ui, false);
+        pressed
+    }
+}
+
+/// Has the test Phoenix's host do an input method's part with `text`, of
+/// at most eight UTF-16 units: it leaves the text in the window's input
+/// context as a finished composition and tells the window (see
+/// native/host/src/test_input.rs). The real keyboard is never used.
+pub fn compose(window: HWND, text: &str) -> Result {
+    use windows::{Win32::UI::WindowsAndMessaging::RegisterWindowMessageW, core::w};
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() || units.len() > 8 || units.contains(&0) {
+        return Err(format!("{text:?} is not one to eight UTF-16 units"));
+    }
+    let packed = |units: &[u16]| units.iter().enumerate().fold(0u64, |word, (at, &unit)| word | (u64::from(unit) << (16 * at)));
+    let (low, high) = (packed(&units[..units.len().min(4)]), packed(units.get(4..).unwrap_or_default()));
+    // SAFETY: a registered message posted to a live window.
+    unsafe {
+        let message = RegisterWindowMessageW(w!("ProtonCordTestCompose"));
+        PostMessageW(Some(window), message, WPARAM(low as usize), LPARAM(high as isize))
+            .map_err(|error| format!("the text to compose could not be posted: {error}"))
+    }
 }
 
 /// Holds Shift down, or lets it go, as Phoenix sees it: the host's test

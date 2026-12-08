@@ -117,6 +117,45 @@ pub(crate) fn installed(family: &str) -> bool {
     }
 }
 
+/// Every font family Windows has, by name.
+pub(crate) fn families() -> Vec<String> {
+    use windows::{
+        Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory},
+        core::{BOOL, HSTRING},
+    };
+    let mut names = Vec::new();
+    // SAFETY: plain DirectWrite calls on objects this function owns; each
+    // name is read into a buffer one longer than DirectWrite says it is.
+    unsafe {
+        let Ok(factory) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+            return names;
+        };
+        let mut collection = None;
+        if factory.GetSystemFontCollection(&mut collection, true).is_err() {
+            return names;
+        }
+        let Some(collection) = collection else { return names };
+        let english = HSTRING::from("en-us");
+        for index in 0..collection.GetFontFamilyCount() {
+            let Ok(family) = collection.GetFontFamily(index) else { continue };
+            let Ok(strings) = family.GetFamilyNames() else { continue };
+            // Its English name, which is the one a theme is written with.
+            let (mut at, mut exists) = (0, BOOL(0));
+            let found = strings.FindLocaleName(&english, &mut at, &mut exists).is_ok() && exists.as_bool();
+            let at = if found { at } else { 0 };
+            let Ok(length) = strings.GetStringLength(at) else { continue };
+            let mut name = vec![0u16; length as usize + 1];
+            if strings.GetString(at, &mut name).is_ok() {
+                names.push(String::from_utf16_lossy(&name[..length as usize]));
+            }
+        }
+    }
+    names.retain(|name| !name.trim().is_empty() && name.len() <= MAX_FAMILY);
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    names
+}
+
 /// `gpui::Font`: its family first (a `SharedString`, 24 bytes), then the
 /// features, fallbacks, weight and style, 48 bytes in all.
 #[repr(C)]

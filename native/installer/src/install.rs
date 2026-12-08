@@ -275,12 +275,23 @@ pub fn plugin(files: &[(&str, &[u8])], plugins: &Path, approve: bool) -> Result<
     Ok(destination)
 }
 
+/// The themes the user removed on the Themes page, which keeps their
+/// names in this file of the themes folder, one a line.
+const REMOVED_THEMES: &str = ".removed";
+
+/// Whether the user removed the theme `name`, going by the list `removed`.
+fn was_removed(removed: &str, name: &str) -> bool {
+    removed.lines().any(|line| line.trim() == name)
+}
+
 /// Adds the example themes that are not there. One the user has, and
-/// whatever they changed in it, is left as it is.
+/// whatever they changed in it, is left as it is; one they removed stays
+/// removed.
 fn themes(payload: &Payload, places: &Places) -> Result<(), String> {
+    let removed = fs::read_to_string(places.home.join("themes").join(REMOVED_THEMES)).unwrap_or_default();
     for (name, files) in payload.folders("themes") {
         let folder = places.home.join("themes").join(name);
-        if folder.exists() {
+        if folder.exists() || was_removed(&removed, name) {
             continue;
         }
         fs::create_dir_all(&folder).map_err(|error| told("create", &folder, error))?;
@@ -521,6 +532,26 @@ mod tests {
         remove(&places, Route::Leave, true, false).unwrap();
         assert!(!places.home.join("plugins").exists() && !places.home.join("themes").exists());
         assert!(places.home.join("vault.bin").is_file());
+        clean(&places);
+    }
+
+    #[test]
+    fn a_theme_the_user_removed_is_not_brought_back() {
+        let places = places("removed-theme");
+        apply(&payload("1.0.0"), &places, QUIETLY).unwrap();
+        let themes = places.home.join("themes");
+        assert!(themes.join("aurora").join("theme.json").is_file());
+        // Removed on the Themes page, which notes it.
+        fs::remove_dir_all(themes.join("aurora")).unwrap();
+        fs::write(themes.join(REMOVED_THEMES), "midnight-orchid\n aurora \n").unwrap();
+        apply(&payload("1.1.0"), &places, QUIETLY).unwrap();
+        assert!(!themes.join("aurora").exists());
+        // A name that is only part of a removed one's is not removed.
+        assert!(was_removed("aurora\n", "aurora") && !was_removed("aurora-2\n", "aurora") && !was_removed("", "aurora"));
+        // Made again, or the note gone, it is added as before.
+        fs::remove_file(themes.join(REMOVED_THEMES)).unwrap();
+        apply(&payload("1.2.0"), &places, QUIETLY).unwrap();
+        assert!(themes.join("aurora").join("theme.json").is_file());
         clean(&places);
     }
 

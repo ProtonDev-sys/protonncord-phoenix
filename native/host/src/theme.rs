@@ -81,6 +81,10 @@ impl Look {
             .or_else(|| theme.and_then(|theme| theme.base.as_deref()));
         let mut colors = base.and_then(palette::builtin).cloned().unwrap_or_default();
         if let Some(theme) = theme {
+            // What its palette makes, under the colours it names itself.
+            if let Some(recipe) = &theme.recipe {
+                colors.extend(crate::recipe::of(recipe).iter().map(|(token, &colour)| (token.clone(), colour)));
+            }
             colors.extend(theme.colors.iter().map(|(token, &colour)| (token.clone(), colour)));
         }
         let mut saturation = theme.and_then(|theme| theme.saturation).unwrap_or(1.0);
@@ -107,9 +111,8 @@ impl Look {
             focus: layers
                 .iter()
                 .rev()
-                .map(|layer| &layer.colors)
-                .chain(theme.map(|theme| &*theme.colors))
-                .find_map(|colors| colors.get(FOCUS).copied()),
+                .find_map(|layer| layer.colors.get(FOCUS).copied())
+                .or_else(|| theme.and_then(|theme| theme.colour(FOCUS))),
             shapes,
             text_size: text_size.unwrap_or(1.0),
         }
@@ -269,6 +272,9 @@ pub(crate) struct ThemeEntry {
     pub(crate) description: String,
     /// Token name to packed `0xRRGGBBAA` colour (matching Phoenix's `Colors`).
     pub(crate) colors: Arc<BTreeMap<String, u32>>,
+    /// The few colours every token it does not name is made from, where
+    /// it has a `palette`.
+    pub(crate) recipe: Option<crate::recipe::Recipe>,
     /// The image drawn behind Phoenix, if the theme has one.
     pub(crate) background: Option<backdrop::Spec>,
     /// Which of Phoenix's own themes the colours the theme does not set
@@ -291,12 +297,50 @@ pub(crate) struct ThemeEntry {
     pub(crate) error: Option<String>,
 }
 
+impl ThemeEntry {
+    /// The colour the theme gives `token`: the one it names, or the one
+    /// its palette makes.
+    pub(crate) fn colour(&self, token: &str) -> Option<u32> {
+        self.colors.get(token).copied().or_else(|| crate::recipe::of(self.recipe.as_ref()?).get(token).copied())
+    }
+}
+
+/// `palette`: the colours a whole theme is made from (see `recipe.rs`).
+#[derive(Deserialize)]
+struct PaletteManifest {
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    accent: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl PaletteManifest {
+    fn read(&self) -> Result<crate::recipe::Recipe, String> {
+        // A palette's colours are solid: what is seen through one is not
+        // a ground to work the others out from.
+        let colour = |name: &str, value: &Option<String>| {
+            let read = |text: &str| parse_color(text).map(|colour| colour | 0xff).ok_or_else(|| format!("palette.{name} is not a colour: {text}"));
+            value.as_deref().map(read).transpose()
+        };
+        let needs = || "palette needs a background and an accent".to_owned();
+        Ok(crate::recipe::Recipe {
+            background: colour("background", &self.background)?.ok_or_else(needs)?,
+            accent: colour("accent", &self.accent)?.ok_or_else(needs)?,
+            text: colour("text", &self.text)?,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     #[serde(default)]
     name: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    palette: Option<PaletteManifest>,
     #[serde(default)]
     colors: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -568,14 +612,28 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
     let Ok(source) = String::from_utf8(bytes) else {
         return Some(broken("theme.json is not saved as UTF-8 text".into()));
     };
-    let manifest: Manifest = match serde_json::from_str(plugins::without_bom(&source)) {
+    Some(parse_theme(folder, id, &source))
+}
+
+/// The theme whose `theme.json` reads `source`, in `folder`, or why it
+/// cannot be used: what the file on disk gives, and what the theme editor
+/// shows before it saves.
+pub(crate) fn parse_theme(folder: &Path, id: String, source: &str) -> ThemeEntry {
+    let broken = |error: String| ThemeEntry {
+        name: id.clone(),
+        id: id.clone(),
+        error: Some(error),
+        ..ThemeEntry::default()
+    };
+    let manifest: Manifest = match serde_json::from_str(plugins::without_bom(source)) {
         Ok(manifest) => manifest,
-        Err(error) => return Some(broken(format!("theme.json {}", json_error(&error)))),
+        Err(error) => return broken(format!("theme.json {}", json_error(&error))),
     };
     let name = manifest.name.trim();
     if name.is_empty() {
-        return Some(broken("theme.json has no name".into()));
+        return broken("theme.json has no name".into());
     }
+    let recipe = manifest.palette.as_ref().map(PaletteManifest::read).transpose();
     let mut colors = BTreeMap::new();
     let mut invalid = Vec::new();
     for (token, value) in manifest.colors.iter().take(MAX_COLORS) {
@@ -601,6 +659,7 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
     let shapes = read_shapes(manifest.radius.as_ref(), manifest.shadows.as_ref());
     let text_size = manifest.text_size.as_ref().map(read_text_size).transpose();
     let errors = [
+        recipe.as_ref().err().cloned(),
         fonts.as_ref().err().map(|error| format!("fonts: {error}")),
         background.as_ref().err().cloned(),
         panels.as_ref().err().cloned(),
@@ -615,11 +674,12 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
         text_size.as_ref().err().cloned(),
         (!invalid.is_empty()).then(|| unreadable(&invalid)),
     ];
-    Some(ThemeEntry {
+    ThemeEntry {
         id,
         name: name.to_owned(),
         description: manifest.description.trim().to_owned(),
         colors: Arc::new(colors),
+        recipe: recipe.ok().flatten(),
         background: background.ok().flatten(),
         base,
         saturation: manifest.saturation,
@@ -629,7 +689,7 @@ fn read_theme(folder: &Path, id: String) -> Option<ThemeEntry> {
         shapes: shapes.unwrap_or_default(),
         text_size: text_size.ok().flatten(),
         error: errors.into_iter().flatten().next(),
-    })
+    }
 }
 
 /// What `radius` says: a number scales every rounded corner, from 0

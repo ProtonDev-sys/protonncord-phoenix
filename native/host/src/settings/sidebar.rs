@@ -18,6 +18,8 @@ pub(super) enum Page {
     /// What ProtonnCord found in this Phoenix, and its own checks.
     Developer,
     Extension(&'static str),
+    /// The editor for the theme with this ID.
+    Theme(&'static str),
 }
 
 thread_local! {
@@ -804,6 +806,8 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
         // A plugin's page is reached from the Plugins page and is part of it.
         let here = match selected() {
             Some(Page::Extension(_)) => link.page == Page::Plugins,
+            // And a theme's editor from the Themes page.
+            Some(Page::Theme(_)) => link.page == Page::Themes,
             page => page == Some(link.page),
         };
         let mut row = NavRow::action(&link, here);

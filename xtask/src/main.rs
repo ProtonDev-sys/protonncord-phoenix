@@ -15,6 +15,7 @@ mod release;
 mod screen;
 mod setup;
 mod smoke;
+mod theme_editor;
 mod themes;
 
 use std::process::ExitCode;
@@ -46,6 +47,8 @@ Usage: cargo xtask <command>
   themes [theme...]    Capture every kind of surface under each bundled theme on a
                        separate Phoenix, for looking at; sends nothing
   themes keys          Check radius, shadows and text-size on a separate Phoenix
+  theme-editor         Make, change, copy, remove and import themes with the
+                       Themes page and its editor on a separate Phoenix
   live-messaging       Send, read back and decrypt an encrypted text and file
                        in the @Protonn test DM only
   live-image           Click a decrypted image in the @Protonn test DM and check
@@ -86,7 +89,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-soak" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-soak" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -129,6 +132,7 @@ fn main() -> ExitCode {
         ["backdrop"] => backdrop::run(),
         ["looks"] => looks::run(),
         ["themes", only @ ..] => themes::run(only),
+        ["theme-editor"] => theme_editor::run(),
         ["plugin-check", name] => catalogue::plugin_check(name),
         ["run", seconds, environment @ ..] => catalogue::run(seconds, environment),
         ["startup-time"] => smoke::startup_time(5),

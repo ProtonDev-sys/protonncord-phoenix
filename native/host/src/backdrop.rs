@@ -135,7 +135,9 @@ struct Frames {
 struct Active {
     id: u64,
     spec: Spec,
-    frames: Frames,
+    /// The file's size and when it was written, as it was decoded.
+    stamp: (u64, Option<SystemTime>),
+    frames: Arc<Frames>,
 }
 
 /// Largest file read, and largest decoded animation kept.
@@ -448,6 +450,21 @@ pub(crate) fn set(spec: Option<Spec>) {
         }
         *current = wanted.clone();
     }
+    // The picture that is showing, shown another way (dimmed, fitted,
+    // seen through more or less): there is nothing to decode, and an
+    // animation goes on from the frame it is at.
+    {
+        let mut active = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
+        let same = active.as_ref().filter(|shown| shown.spec.path == spec.path && shown.stamp == stamp);
+        if let Some(shown) = same {
+            let next = Active { id: shown.id, spec, stamp, frames: shown.frames.clone() };
+            *active = Some(Arc::new(next));
+            drop(active);
+            wake();
+            redraw_windows();
+            return;
+        }
+    }
     let _ = std::thread::Builder::new()
         .name("protoncord-backdrop".into())
         .spawn(move || {
@@ -506,7 +523,8 @@ pub(crate) fn set(spec: Option<Spec>) {
             *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Active {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 spec,
-                frames,
+                stamp,
+                frames: Arc::new(frames),
             }));
             SHOWING.store(true, Ordering::Release);
             if animated {
@@ -1198,6 +1216,12 @@ struct Stack {
 /// else in such a colour, a card or a layer over the panels such as User
 /// Settings, gets its opacity back: only the panels are see-through.
 ///
+/// A fade is not painted over a panel: a small gradient from nothing to a
+/// surface's colour, which hides what runs under a panel's edge (a
+/// channel's topic under its toolbar) by ending in the panel's own colour.
+/// On a see-through panel it would lie as a band of that colour. Inside a
+/// layer that stays solid it fades into that, as before.
+///
 /// `panels`, where a theme gives it, is the colour a stack with a gradient
 /// gets in place of its own: a gradient client theme's panels are in the
 /// colours of that theme, which no token changes.
@@ -1229,11 +1253,7 @@ fn fade_panels(
         [x, y, x + w, y + h]
     };
     let lowered = |alpha: f32| tokens.iter().any(|&token| token < 1.0 && (alpha - token).abs() < 0.002);
-    let mut layers: Vec<Fill> = Vec::new();
-    for (index, quad) in quads.chunks_exact_mut(QUAD_WORDS).enumerate() {
-        if quad[QUAD_ORDER] == QUAD_UNUSED || quad[QUAD_TAG] > 1 {
-            continue;
-        }
+    let covered = |quad: &[u32]| {
         let (bounds, mask) = (rect(quad, QUAD_BOUNDS), rect(quad, QUAD_MASK));
         let covers = [
             bounds[0].max(mask[0]).max(0.0),
@@ -1241,11 +1261,31 @@ fn fade_panels(
             bounds[2].min(mask[2]).min(width),
             bounds[3].min(mask[3]).min(height),
         ];
+        (bounds, covers)
+    };
+    // A NaN fails every comparison.
+    let sized = |w: f32, h: f32| {
+        w >= THICK && h >= THICK && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE)
+    };
+    // The layers over the panels that stay solid: what a fade inside one
+    // fades into.
+    let solid_layers: Vec<[f32; 4]> = quads
+        .chunks_exact(QUAD_WORDS)
+        .filter(|quad| quad[QUAD_ORDER] != QUAD_UNUSED && quad[QUAD_ORDER] > 1 && quad[QUAD_TAG] == 0)
+        .filter(|quad| {
+            let alpha = float(quad[QUAD_SOLID + 3]);
+            alpha >= OPAQUE || lowered(alpha)
+        })
+        .map(|quad| covered(quad).1)
+        .filter(|covers| sized(covers[2] - covers[0], covers[3] - covers[1]))
+        .collect();
+    let mut layers: Vec<Fill> = Vec::new();
+    for (index, quad) in quads.chunks_exact_mut(QUAD_WORDS).enumerate() {
+        if quad[QUAD_ORDER] == QUAD_UNUSED || quad[QUAD_TAG] > 1 {
+            continue;
+        }
+        let (bounds, covers) = covered(quad);
         let (w, h) = (covers[2] - covers[0], covers[3] - covers[1]);
-        // A NaN fails every comparison.
-        let sized = |w: f32, h: f32| {
-            w >= THICK && h >= THICK && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE)
-        };
         let gradient = quad[QUAD_TAG] == 1;
         // A piece of a panel is a panel's too. Since 2498 a gradient client
         // theme's fill of one panel comes as several quads with the
@@ -1267,6 +1307,20 @@ fn fade_panels(
             // the see-through panel under it, more opaque than the panels
             // around it and less than itself.
             let colours: &[usize] = if gradient { &QUAD_STOPS } else { &[QUAD_SOLID] };
+            // A fade into a panel's colour, over the panel: not painted.
+            // What is gone is black as well as clear.
+            let stops = QUAD_STOPS.map(|stop| float(quad[stop + 3]));
+            let fade = gradient && (0..2).any(|end| stops[end].abs() <= 0.002 && lowered(stops[1 - end]));
+            let within = |layer: &[f32; 4]| {
+                layer[0] <= covers[0] + 1.0 && layer[1] <= covers[1] + 1.0 && layer[2] >= covers[2] - 1.0 && layer[3] >= covers[3] - 1.0
+            };
+            if fade && !solid_layers.iter().any(within) {
+                for at in QUAD_STOPS {
+                    quad[at + 2] = 0.0f32.to_bits();
+                    quad[at + 3] = 0.0f32.to_bits();
+                }
+                continue;
+            }
             for at in colours.iter().map(|at| at + 3) {
                 if lowered(float(quad[at])) {
                     quad[at] = 1.0f32.to_bits();
@@ -2309,29 +2363,7 @@ unsafe extern "system" fn bind_detour(
         }
     };
     if let (Some(rect), Some(bound)) = (clear, bound) {
-        // A surface's texture may hold more than its draw: only that is
-        // cleared, and only all of it counts as the whole window.
-        let (rect, whole) = match bound.area {
-            Some(area) => {
-                let rect = rect.map_or(area, |rect| RECT {
-                    left: rect.left.max(area.left),
-                    top: rect.top.max(area.top),
-                    right: rect.right.min(area.right),
-                    bottom: rect.bottom.min(area.bottom),
-                });
-                let whole = rect == area;
-                (Some(rect), whole)
-            }
-            None => {
-                let whole = rect.is_none_or(|rect| {
-                    rect.left <= 0
-                        && rect.top <= 0
-                        && rect.right as f32 >= bound.size.0
-                        && rect.bottom as f32 >= bound.size.1
-                });
-                (rect, whole)
-            }
-        };
+        let (rect, whole) = drawn_part(rect, bound.area, bound.size);
         if showing && rect.is_none_or(|rect| rect.right > rect.left && rect.bottom > rect.top) {
             // SAFETY: clears the view GPUI just bound, outside the scissor
             // it keeps for its own draws.
@@ -2365,6 +2397,32 @@ fn shown_windows() -> Vec<(usize, usize)> {
         .map(|window| (window.hwnd, window.chain))
         .collect();
     windows.into_iter().filter(|&(hwnd, _)| underlaid(hwnd)).collect()
+}
+
+/// What of the texture bound a pass draws, given its scissor, and whether
+/// that is the whole window. A surface's texture may hold more than its
+/// draw (`area`): only that is cleared. And a surface is drawn in parts,
+/// each as large as what changed: a part is all of its own draw, and is the
+/// whole window only when it is as large as the window. A part counted as
+/// the whole would have a window that was to be drawn again, for a theme
+/// just chosen, taken as drawn when the mouse lit one button.
+fn drawn_part(scissor: Option<RECT>, area: Option<RECT>, size: (f32, f32)) -> (Option<RECT>, bool) {
+    match area {
+        Some(area) => {
+            let rect = scissor.map_or(area, |rect| RECT {
+                left: rect.left.max(area.left),
+                top: rect.top.max(area.top),
+                right: rect.right.min(area.right),
+                bottom: rect.bottom.min(area.bottom),
+            });
+            let all = (area.right - area.left) as f32 >= size.0 && (area.bottom - area.top) as f32 >= size.1;
+            (Some(rect), all && rect == area)
+        }
+        None => {
+            let whole = scissor.is_none_or(|rect| rect.left <= 0 && rect.top <= 0 && rect.right as f32 >= size.0 && rect.bottom as f32 >= size.1);
+            (scissor, whole)
+        }
+    }
 }
 
 /// Has Phoenix draw every window that shows a background again, all of it:
@@ -3934,6 +3992,52 @@ mod tests {
         assert_eq!(alphas, [1.0, 1.0, 1.0, 0.12]);
         let stops = QUAD_STOPS.map(|stop| word(&quads, 4, stop + 3));
         assert_eq!(stops, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn only_a_draw_as_large_as_the_window_is_the_whole_window() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let size = (1920.0, 1080.0);
+        // A swap chain's back buffer: all of it without a scissor, or with
+        // one that leaves nothing out.
+        assert_eq!(drawn_part(None, None, size), (None, true));
+        assert!(drawn_part(Some(rect(0, 0, 1920, 1080)), None, size).1);
+        assert!(!drawn_part(Some(rect(0, 0, 72, 1080)), None, size).1);
+        // A surface drawn whole, where its texture puts it.
+        let all = rect(8, 8, 1928, 1088);
+        assert_eq!(drawn_part(None, Some(all), size), (Some(all), true));
+        assert_eq!(drawn_part(Some(rect(0, 0, 4000, 4000)), Some(all), size), (Some(all), true));
+        // The part of a surface that changed is all of its own draw, and
+        // not the window: one button under the mouse.
+        let part = rect(8, 40, 80, 112);
+        assert_eq!(drawn_part(None, Some(part), size), (Some(part), false));
+        assert_eq!(drawn_part(Some(part), Some(part), size), (Some(part), false));
+        // And a scissor inside a whole draw is less than the window.
+        assert_eq!(drawn_part(Some(rect(8, 8, 80, 1088)), Some(all), size), (Some(rect(8, 8, 80, 1088)), false));
+    }
+
+    #[test]
+    fn a_fade_into_a_panels_colour_is_not_painted_over_the_panel() {
+        // The chat, the fade at the end of its header's text, and User
+        // Settings over them with a fade of its own inside it.
+        let tokens = [89.0 / 255.0, 91.0 / 255.0];
+        let settings = [200.0, 300.0, 1500.0, 700.0];
+        let mut quads: Vec<u32> = [
+            quad(1, CHAT, tokens[0]),
+            gradient([1700.0, 40.0, 8.0, 28.0], [0.0, tokens[0]]),
+            gradient([1300.0, 40.0, 8.0, 28.0], [tokens[1], 0.0]),
+            quad(2, settings, tokens[0]),
+            gradient([260.0, 340.0, 200.0, 16.0], [0.0, tokens[0]]),
+        ]
+        .concat();
+        fade_base_layer(&mut quads, 1904.0, 1064.0, 0.35, tokens);
+        let stops = |quad: usize| QUAD_STOPS.map(|stop| [word(&quads, quad, stop + 2), word(&quads, quad, stop + 3)]);
+        // Over the panel, whichever way it runs: clear, and black.
+        assert_eq!(stops(1), [[0.0, 0.0]; 2]);
+        assert_eq!(stops(2), [[0.0, 0.0]; 2]);
+        // In the layer that stays solid, it ends in the layer's colour.
+        assert_eq!(word(&quads, 3, QUAD_SOLID + 3), 1.0);
+        assert_eq!(stops(4).map(|[_, alpha]| alpha), [0.0, 1.0]);
     }
 
     #[test]

@@ -15,6 +15,8 @@ mod overlay;
 mod placed;
 mod remembered;
 mod sidebar;
+mod slider;
+mod theme_editor;
 
 use crate::plugins::{self, PluginReport};
 pub(crate) use locate::{
@@ -107,8 +109,10 @@ impl Catalog {
             .themes_folder
             .as_deref()
             .ok_or("The themes folder is unavailable.")?;
-        let themes = crate::theme::load(folder)
+        let mut themes = crate::theme::load(folder)
             .map_err(|error| format!("Could not refresh the themes folder: {error}"))?;
+        // The theme being edited is as its editor has it.
+        theme_editor::overlay(&mut themes, folder);
         let active = crate::theme::saved_active(folder)
             .map_err(|error| format!("Could not read the active theme choice: {error}"))?;
         self.themes = themes;
@@ -1074,6 +1078,22 @@ fn apply_look(catalog: &Catalog) -> bool {
     changed |= applied.as_ref().is_none_or(|before| before.colors != look.colors || before.background != look.background);
     *applied = Some(look);
     changed
+}
+
+/// Shows `theme` in place of the one with its ID: what the theme editor
+/// has, before the file says so.
+fn show_theme(theme: ThemeEntry) {
+    let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
+    match catalog.themes.iter_mut().find(|known| known.id == theme.id) {
+        Some(known) => *known = theme,
+        None => catalog.themes.push(theme),
+    }
+    let changed = apply_look(&catalog);
+    drop(catalog);
+    if changed && crate::startup::palette_status().is_ok() {
+        crate::theme::repaint(None);
+    }
+    crate::window::refresh();
 }
 
 /// Applies the theme switch to the running palette when available.

@@ -12,7 +12,10 @@
 //! procedure here takes, with the `WM_KEYDOWN` Phoenix is not to act on.
 //! What an input method makes of the keys it takes (a word composed from
 //! several, an emoji from Windows' panel) comes as a finished composition,
-//! which the window procedure reads and types as well.
+//! which the window procedure reads and types as well. Phoenix takes the
+//! input method from its window whenever none of its own text boxes has
+//! the keyboard, so a field here gives the window it back while it has the
+//! keyboard, and takes it away again after; a secret never gets one.
 //! A field loses focus to any mouse button pressed in the window outside
 //! it, to the window losing focus, and to Escape, Enter and Tab.
 //!
@@ -776,6 +779,7 @@ fn focus_as(key: &str, kind: Kind, clicked: bool) {
         return;
     }
     blur();
+    let mut composes = false;
     with(|state| {
         let text = state.texts.get(key).cloned().unwrap_or_default();
         let mut focused = Focused::new(key, kind, &text);
@@ -805,9 +809,11 @@ fn focus_as(key: &str, kind: Kind, clicked: bool) {
             }
             None => {}
         }
+        composes = !focused.kind.secret;
         state.focused = Some(focused);
         state.high = None;
     });
+    input_method(composes);
     crate::palette::refresh_windows_ui();
     crate::window::refresh();
 }
@@ -895,6 +901,7 @@ pub(crate) fn blur() {
         Some((focused.key, focused.kind.commit, focused.before, text))
     });
     let Some((key, commit, before, text)) = left else { return };
+    input_method(false);
     if let Some(commit) = commit
         && text != before
     {
@@ -919,6 +926,12 @@ pub(crate) fn ready() -> bool {
 pub(crate) fn room_below_click() -> Option<f32> {
     let room = ROOM_BELOW.load(Ordering::Acquire);
     (room != i32::MAX).then_some(room as f32)
+}
+
+/// Where in the window the left button was last let go, in the pixels
+/// pages are laid out in: where a click Phoenix has just told of landed.
+pub(crate) fn released_at() -> Option<(f32, f32)> {
+    with(|state| state.released)
 }
 
 /// The point of `window` a mouse message is about, in the pixels pages
@@ -1072,11 +1085,28 @@ fn type_unit(unit: u16) {
     }
 }
 
+/// `ImmAssociateContextEx`'s flag for the thread's own input context.
+const IACE_DEFAULT: u32 = 0x0010;
+
 #[link(name = "imm32")]
 unsafe extern "system" {
+    fn ImmAssociateContextEx(window: HWND, context: *mut core::ffi::c_void, flags: u32) -> i32;
     fn ImmGetContext(window: HWND) -> *mut core::ffi::c_void;
     fn ImmGetCompositionStringW(context: *mut core::ffi::c_void, index: u32, buffer: *mut core::ffi::c_void, bytes: u32) -> i32;
     fn ImmReleaseContext(window: HWND, context: *mut core::ffi::c_void) -> i32;
+}
+
+/// Gives Phoenix's window its input method, or takes it away as Phoenix
+/// does while none of its text boxes has the keyboard. On the window's own
+/// thread; from any other, Windows changes nothing.
+fn input_method(on: bool) {
+    let window = crate::window::handle();
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: the window's association with its thread's own input context,
+    // or with none.
+    unsafe { ImmAssociateContextEx(window, std::ptr::null_mut(), if on { IACE_DEFAULT } else { 0 }) };
 }
 
 /// The text an input method has finished composing in `window`, in UTF-16;
@@ -1122,17 +1152,35 @@ fn tell_mouse(window: HWND, message: u32, lparam: LPARAM) {
 }
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // A test has the host stand in for an input method.
+    if crate::test_input::composes(message) {
+        let _ = std::panic::catch_unwind(|| crate::test_input::compose(window, wparam, lparam));
+        return 0;
+    }
     let pressed = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN);
     match message {
-        WM_LBUTTONDOWN => note_press(window, lparam),
+        WM_LBUTTONDOWN => {
+            note_press(window, lparam);
+            if let Some((x, y)) = point(window, lparam) {
+                let _ = std::panic::catch_unwind(|| super::slider::pressed(x, y));
+            }
+        }
         WM_LBUTTONUP => {
             let at = point(window, lparam);
             with(|state| {
                 state.released = at;
                 state.dragging = false;
             });
+            if let Some((x, _)) = at {
+                let _ = std::panic::catch_unwind(|| super::slider::released(x));
+            }
         }
-        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL => tell_mouse(window, message, lparam),
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL => {
+            if let (WM_MOUSEMOVE, Some((x, _))) = (message, point(window, lparam)) {
+                let _ = std::panic::catch_unwind(|| super::slider::moved(x, wparam & MK_LBUTTON != 0));
+            }
+            tell_mouse(window, message, lparam);
+        }
         _ => {}
     }
     let list = with(|state| state.focused.as_ref().map(|focused| focused.kind.list.is_some()));

@@ -23,6 +23,8 @@ use std::{
     },
 };
 
+mod editor;
+
 /// `gpui::SharedString`: a tagged `&'static str` or `Arc<str>`.
 #[repr(C)]
 pub(crate) struct SharedString {
@@ -776,7 +778,29 @@ pub(super) fn allocate<T>() -> *mut T {
 enum Folder {
     Plugins,
     Themes,
+    /// One theme's own folder.
+    Theme(&'static str),
     Logs,
+}
+
+/// What the Themes page or the theme editor has asked before doing it:
+/// the answer is given in the row that asked.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Asked {
+    /// Whether to remove the theme with this ID.
+    Remove(String),
+    /// Whether to make the theme being edited from three colours.
+    Remake,
+}
+
+static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+fn asked() -> Option<Asked> {
+    ASKED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn ask(question: Option<Asked>) {
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = question;
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -857,6 +881,58 @@ enum Action {
         channel: u64,
         item: String,
     },
+    /// "New theme": one is made from the colours on screen, chosen, and
+    /// opened in the editor.
+    NewTheme,
+    /// "Import": asks for a theme's `.zip` or `theme.json`.
+    ImportTheme,
+    /// "Unpack" on a `.zip` that was dropped in the themes folder.
+    UnpackTheme {
+        file: String,
+    },
+    DuplicateTheme {
+        id: String,
+    },
+    /// "Export": the theme as a `.zip` in Downloads.
+    ExportTheme {
+        id: String,
+    },
+    /// Asks before something that takes things away is done.
+    Ask(Asked),
+    /// "Keep": the answer that it is not to be done.
+    Keep,
+    /// "Remove", once asked: the theme goes to the Recycle Bin.
+    RemoveTheme {
+        id: String,
+    },
+    /// "Replace", once asked: the theme being edited is made from three
+    /// colours.
+    RemakeTheme,
+    /// One of the theme editor's parts.
+    ThemeTab(u8),
+    /// A field of the theme editor, clicked: what is typed is the theme's
+    /// when the field is left.
+    ThemeField {
+        key: &'static str,
+    },
+    /// A slider's own button, clicked: the value is where it was let go.
+    Slide {
+        key: &'static str,
+    },
+    /// A colour's swatch: its sliders open under it, or close.
+    PickColour {
+        path: &'static str,
+    },
+    /// Sets the value at `path` of the theme being edited, given as JSON,
+    /// or takes it out: an option of a dropdown, and Reset.
+    ThemeSet {
+        path: &'static str,
+        value: Option<String>,
+    },
+    /// "Choose image" for the background of the theme being edited.
+    ChooseImage,
+    /// Which colours the editor lists.
+    TokenGroup(u8),
 }
 
 /// Click handlers hold an index into this registry. O(1) lookup avoids scanning
@@ -1027,6 +1103,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         Some(Action::Show(page)) => {
             super::field::blur();
             close_select();
+            ask(None);
             sidebar::open(page, app);
             return;
         }
@@ -1117,10 +1194,91 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 Err(error) => set_action_error(Some(error)),
             }
         }
+        Some(Action::NewTheme) => match super::theme_editor::create() {
+            Ok(id) => {
+                set_action_error(None);
+                super::field::blur();
+                sidebar::open(Page::Theme(intern(&id)), app);
+                return;
+            }
+            Err(error) => {
+                crate::log("theme", "ERROR", &format!("could not make a theme: {error}"));
+                set_action_error(Some(error));
+            }
+        },
+        Some(Action::ImportTheme) => super::theme_editor::import(),
+        Some(Action::UnpackTheme { file }) => super::theme_editor::unpack(file),
+        Some(Action::DuplicateTheme { id }) => super::theme_editor::duplicate(id),
+        Some(Action::ExportTheme { id }) => super::theme_editor::export(id),
+        Some(Action::Ask(question)) => {
+            super::field::blur();
+            close_select();
+            ask(Some(question));
+        }
+        Some(Action::Keep) => ask(None),
+        Some(Action::RemoveTheme { id }) => {
+            ask(None);
+            super::theme_editor::remove(id);
+            if matches!(sidebar::selected(), Some(Page::Theme(_))) {
+                sidebar::open(Page::Themes, app);
+                return;
+            }
+        }
+        Some(Action::RemakeTheme) => {
+            ask(None);
+            if let Some((background, accent, text)) = editor::main_colours() {
+                super::theme_editor::remake(background, accent, text);
+            }
+        }
+        Some(Action::ThemeTab(tab)) => {
+            super::field::blur();
+            close_select();
+            ask(None);
+            super::theme_editor::with(|editing| {
+                editing.tab = usize::from(tab);
+                editing.picker = None;
+            });
+        }
+        Some(Action::ThemeField { key }) => {
+            close_select();
+            let kind = super::field::Kind { commit: Some(super::theme_editor::commit as super::field::Commit), secret: false, list: None };
+            super::field::clicked(key, kind);
+            crate::palette::refresh_windows(app);
+            return;
+        }
+        Some(Action::Slide { key }) => {
+            // The field being typed in is left, and so is saved, first.
+            super::field::blur();
+            if let Some((x, _)) = super::field::released_at() {
+                super::slider::clicked(key, x);
+            }
+        }
+        Some(Action::PickColour { path }) => {
+            super::field::blur();
+            close_select();
+            let colour = editor::shown_colour(path).unwrap_or(0x8080_80ff);
+            super::theme_editor::with(|editing| {
+                editing.picker = match editing.picker {
+                    Some(picker) if picker.path == path => None,
+                    _ => Some(super::theme_editor::Picker::of(path, colour)),
+                };
+            });
+        }
+        Some(Action::ThemeSet { path, value }) => {
+            super::field::blur();
+            close_select();
+            super::theme_editor::set(path, value.as_deref());
+        }
+        Some(Action::ChooseImage) => super::theme_editor::choose_image(),
+        Some(Action::TokenGroup(group)) => {
+            close_select();
+            editor::set_group(usize::from(group));
+        }
         Some(Action::OpenFolder(folder)) => {
             let path = match folder {
                 Folder::Plugins => super::plugins_folder(),
                 Folder::Themes => super::themes_folder(),
+                Folder::Theme(id) => super::themes_folder().map(|themes| themes.join(id)),
                 Folder::Logs => crate::home_directory().ok().map(|home| home.join("logs")),
             };
             if let Some(path) = path {
@@ -1471,6 +1629,11 @@ mod tone {
     pub(super) fn chosen() -> [u32; 4] {
         token("background-brand", 0x5865_f2ff)
     }
+    /// What a slider is filled with up to its knob: the colour of
+    /// Phoenix's own primary buttons.
+    pub(super) fn control() -> [u32; 4] {
+        token("control-primary-background-default", 0x5865_f2ff)
+    }
     /// A field's caret: the colour of its text.
     pub(super) fn caret() -> [u32; 4] {
         token("text-default", 0xdfe0_e2ff)
@@ -1526,13 +1689,13 @@ impl Preview {
         // Discord's dark theme, until Phoenix has resolved its own.
         let colour = |token: &str, fallback: u32| {
             theme
-                .and_then(|theme| theme.colors.get(token).copied())
+                .and_then(|theme| theme.colour(token))
                 .or_else(|| crate::palette::base_color(token))
                 .unwrap_or(fallback)
         };
         // The accent is the colour of the theme's own controls: a theme
         // may keep `background-brand` for what light text sits on.
-        let own = |token: &str| theme.and_then(|theme| theme.colors.get(token).copied());
+        let own = |token: &str| theme.and_then(|theme| theme.colour(token));
         let accent = own("control-primary-background-default")
             .or_else(|| own("background-brand"))
             .unwrap_or_else(|| colour("background-brand", 0x5865_f2ff));
@@ -1626,6 +1789,11 @@ pub(super) fn close_select() {
 
 fn select_open(key: &str) -> bool {
     open_select_lock().as_ref().is_some_and(|open| open.key == key)
+}
+
+/// Whether any dropdown's list is open.
+pub(super) fn select_is_open() -> bool {
+    open_select_lock().is_some()
 }
 
 /// The search field of the dropdown that is open.
@@ -2189,6 +2357,11 @@ impl Builders {
     /// `secret`. `width` is about how wide the field is drawn, which
     /// decides how much of a long text is shown around the caret.
     fn field(&self, key: &'static str, placeholder: &str, secret: bool, input: bool, width: f32) -> Div {
+        self.field_with(key, placeholder, secret, width, Action::Focus { key, input, secret })
+    }
+
+    /// A text field whose click does `action`, which is to focus it.
+    fn field_with(&self, key: &'static str, placeholder: &str, secret: bool, width: f32, action: Action) -> Div {
         // Taffy's JustifyContent::FlexStart and AlignItems::Center.
         const START: u8 = 2;
         const CENTER: u8 = 4;
@@ -2209,7 +2382,7 @@ impl Builders {
             if view.focused { 1.5 } else { 1.0 },
             if view.focused { tone::chosen() } else { hsla(0.0, 0.0, 0.5, 0.28) },
         );
-        let mut button = self.button(&format!("protonncord-field-{key}"), " ", Action::Focus { key, input, secret });
+        let mut button = self.button(&format!("protonncord-field-{key}"), " ", action);
         if let Some(offset) = self.full_width {
             button.write(offset, 1u8);
         }
@@ -2936,6 +3109,8 @@ struct ThemeCard<'a> {
     broken: bool,
     /// What flipping the switch does.
     action: Action,
+    /// What can be done with it, under its line: buttons, or a question.
+    below: Option<Div>,
 }
 
 /// A theme: Phoenix in its colours, then its switch with a line about it.
@@ -2950,6 +3125,7 @@ fn theme_card(ui: &Builders, theme: ThemeCard) -> Div {
         active,
         broken,
         action,
+        below,
     } = theme;
     let card = ui.card();
     match (broken, active) {
@@ -2959,10 +3135,41 @@ fn theme_card(ui: &Builders, theme: ThemeCard) -> Div {
     }
     let card = ui.child(card, ui.preview(&colours));
     let card = ui.child(card, ui.card_head(name, line, ui.toggle(id, active, action)));
-    match note {
+    let card = match note {
         Some(note) => ui.child(card, ui.child(ui.row(8.0), ui.tag(note, soft(tone::waiting())))),
         None => card,
+    };
+    match below {
+        Some(below) => ui.child(card, below),
+        None => card,
     }
+}
+
+/// What can be done with the theme `id` from its card: small buttons, or
+/// the question one of them asked. `whole` is a theme that could be read,
+/// which is one that can be edited, copied and passed on.
+fn theme_actions(ui: &Builders, id: &str, whole: bool) -> Div {
+    let row = ui.map(ui.flex, ui.div());
+    ui.gap(&row, 8.0);
+    // Taffy's AlignItems::Center.
+    ui.align(&row, 4);
+    if asked() == Some(Asked::Remove(id.to_owned())) {
+        let words = ui.small("To the Recycle Bin?");
+        ui.fill(&words);
+        let row = ui.child(row, words);
+        let row = ui.child(row, ui.chip(&format!("protonncord-theme-keep-{id}"), "Keep", false, Action::Keep));
+        return ui.child(row, ui.chip(&format!("protonncord-theme-go-{id}"), "Remove", true, Action::RemoveTheme { id: id.to_owned() }));
+    }
+    let chip = |row: Div, key: &str, label: &str, action: Action| ui.child(row, ui.chip(&format!("protonncord-theme-{key}-{id}"), label, false, action));
+    let row = if whole {
+        let row = chip(row, "edit", "Edit", Action::Show(Page::Theme(intern(id))));
+        chip(row, "duplicate", "Duplicate", Action::DuplicateTheme { id: id.to_owned() })
+    } else if id.to_ascii_lowercase().ends_with(".zip") {
+        chip(row, "unpack", "Unpack", Action::UnpackTheme { file: id.to_owned() })
+    } else {
+        row
+    };
+    chip(row, "remove", "Remove", Action::Ask(Asked::Remove(id.to_owned())))
 }
 
 fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
@@ -2979,9 +3186,12 @@ fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
     let search = ui.field(THEME_SEARCH, "Search themes", false, false, SEARCH_WIDTH);
     ui.fill(&search);
     let top = ui.child(ui.row(12.0), search);
+    let top = ui.child_button(top, ui.primary("protonncord-themes-new", "New theme", Action::NewTheme));
+    let top = ui.child_button(top, ui.button("protonncord-themes-import", "Import", Action::ImportTheme));
     let folder = ui.button("protonncord-themes-folder", "Open folder", Action::OpenFolder(Folder::Themes));
     let root = root.with(ui.child_button(top, folder));
     let query = super::field::text(THEME_SEARCH);
+    let themes_folder = super::themes_folder();
     let mut cards = Vec::new();
     if found_in(&["Discord", "Default"], &query) {
         cards.push(theme_card(
@@ -2995,6 +3205,7 @@ fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
             active: selected.is_none(),
             broken: false,
             action: Action::DefaultTheme,
+            below: None,
         },
     ));
     }
@@ -3005,6 +3216,7 @@ fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
         // every card has the same two.
         let about = match (theme.description.is_empty(), theme.colors.len()) {
             (false, _) => theme.description.clone(),
+            (true, 0) if theme.recipe.is_some() => "Made from its main colours".to_owned(),
             (true, 1) => "1 colour".to_owned(),
             (true, count) => format!("{count} colours"),
         };
@@ -3039,6 +3251,8 @@ fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
                 action: Action::ToggleTheme {
                     id: theme.id.clone(),
                 },
+                // A file that is no theme has no `theme.json` to edit.
+                below: Some(theme_actions(ui, &theme.id, themes_folder.as_ref().is_some_and(|root| root.join(&theme.id).join("theme.json").is_file()))),
             },
         )
     }));
@@ -3478,10 +3692,16 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
         root = root.with(ui.text("Settings action failed", &error));
     }
 
-    root = match sidebar::selected().unwrap_or(Page::Plugins) {
+    let page = sidebar::selected().unwrap_or(Page::Plugins);
+    // The editor is open while its page is.
+    if !matches!(page, Page::Theme(_)) && super::theme_editor::editing().is_some() {
+        super::theme_editor::close();
+    }
+    root = match page {
         Page::Extension(id) => extension_page(ui, root, id),
         Page::Plugins => plugins_page(ui, root, catalog.plugins),
         Page::Themes => themes_page(ui, root, &catalog),
+        Page::Theme(id) => editor::page(ui, root, id, &catalog),
         Page::Developer => developer_page(ui, root),
     };
 

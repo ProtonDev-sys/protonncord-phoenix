@@ -9,6 +9,23 @@ themes\midnight-orchid\sky.gif
 
 Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there. One theme is active at a time. The folder is watched: adding a theme, editing its `theme.json` or replacing its image applies within about half a second, with no restart. **Open folder** on the page opens the themes folder.
 
+## Making a theme in the app
+
+**New theme** on the Themes page makes a theme from the colours Phoenix is showing, switches it on and opens its editor. **Edit** on any theme's card opens the same editor. Everything in it applies as it is changed and is saved to the theme's `theme.json`; there is nothing to save or reload.
+
+| Tab | What it changes |
+| --- | --- |
+| **Colours** | The three colours the whole theme is made from (background, accent, text), and the parts most worth setting by themselves: the sidebar, the chat, the message box, text, links, buttons, borders, the status colours. |
+| **Every colour** | Each of Phoenix's tokens, found by a search or by group. |
+| **Shape and text** | Corners, shadows, text size, saturation and the three fonts, chosen from the fonts installed. |
+| **Background** | An image behind the interface, how it fits, how strongly it shows, and how solid the panels over it stay. |
+
+A colour's swatch opens sliders for its hue, saturation and lightness; its field takes any colour written as in [Colours](#colours). **Reset** beside a value takes it out of the file, so it goes back to what the theme's main colours, or Phoenix, give it.
+
+A theme's card also has **Duplicate** and **Remove**. Remove asks first and sends the folder to the Recycle Bin. **Import** on the Themes page brings in a theme from a `.zip` or a `theme.json`; **Export** in the editor writes the theme as a `.zip` in Downloads.
+
+The themes that come with ProtonnCord can be edited and removed like any other. One that was removed is listed in `themes\.removed`, and an update does not bring it back; taking its line out of that file does.
+
 ## theme.json
 
 ```json
@@ -34,8 +51,9 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
 | `name` | Shown on the Themes page. | required |
 | `description` | Shown under the name. | the number of colours |
 | `version`, `authors` | For readers of the file; not shown. | |
+| `palette` | `background`, `accent` and, if wanted, `text`: three colours every token is made from. | none |
 | `base` | `dark`, `darker`, `midnight` or `light`: the Phoenix theme the colours the theme does not set come from. | the one the account uses |
-| `colors` | Token names to colours. | none |
+| `colors` | Token names to colours, over what `palette` or `base` gives. | none |
 | `saturation` | 0 to 1, how saturated Phoenix's colours are: 0 is grey. | 1 |
 | `panels` | One colour for the panels of a gradient client theme. | see below |
 | `fonts` | The fonts for text, code and headings. | Phoenix's |
@@ -49,6 +67,14 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
 `colors` overrides any of Phoenix's design tokens. A colour is `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, CSS's `rgb()`, `rgba()`, `hsl()` or `hsla()` (`rgb(88 101 242 / 50%)`, `hsl(235, 86%, 65%)`), or `transparent`. Tokens a theme does not name keep the colour of its `base`, or of the theme the account uses, so a theme can be two lines or all of them.
 
 Phoenix has about 750 tokens, named as in Discord's design system: `background-base-lowest`, `background-surface-high`, `text-default`, `border-subtle`, `interactive-text-hover`, `status-danger` and so on. Hover, selected and pressed states are tokens too (`background-modifier-hover`, `interactive-background-selected`, ...). The three themes that come with ProtonnCord each set every one, so any of them is the list to copy from: [themes/aurora/theme.json](../themes/aurora/theme.json), [themes/midnight-orchid/theme.json](../themes/midnight-orchid/theme.json), which also sets `radius`, `shadows` and `text-size`, and [themes/christmas-cat](../themes/christmas-cat), which has a photograph behind the interface.
+
+### A theme from three colours
+
+```json
+{ "name": "Dusk", "palette": { "background": "#141021", "accent": "#ff8800" } }
+```
+
+`palette` makes every one of Phoenix's tokens from a background and an accent: the six surfaces as steps of the background, borders and hover states tinted with it, text at four strengths that stay readable on each surface, and the controls, links and mentions from the accent. A light background makes a light theme. `text` sets the colour text is made from; without it text is near white or near black, tinted with the background. `colors` still overrides any token by name, so a theme can be three colours and two exceptions. The editor's **Colours** tab writes this key.
 
 ### A whole theme
 
@@ -131,10 +157,8 @@ Spacing. Phoenix sets each element's padding, gaps and height in its own code, i
 
 Corners and shadows a theme can only scale, cap or recolour; it cannot round a square corner or add a shadow Phoenix does not draw. `text-size` scales every font size alike; a theme cannot set one size for headings and another for messages.
 
-The voice panel, shown over the account panel during a call, has not been checked against themes: the theme checks never join voice.
-
 Plugins can lay colours, saturation, `panels`, fonts, `radius`, `shadows` and `text-size` over the active theme with [`protoncord.theme`](plugin-api.md#protoncordtheme-v1-theme-since-19). What a plugin sets wins over the theme.
 
 ## Sharing a theme
 
-A theme is its folder: zip it, and whoever gets it unzips it into their themes folder. A theme is data only. It cannot run code, and its image must be a file in its own folder.
+A theme is its folder: **Export** in its editor zips it, and **Import** on the Themes page takes that `.zip`; unzipping it into the themes folder by hand does the same. A theme is data only. It cannot run code, and its image must be a file in its own folder.

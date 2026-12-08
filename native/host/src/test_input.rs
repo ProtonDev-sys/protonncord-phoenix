@@ -15,20 +15,114 @@
 //! sets the event `Local\ProtonCordTestControl-<pid>`, Ctrl reads as held,
 //! so a posted V pastes and a posted A selects everything. Likewise Shift
 //! reads as held while `Local\ProtonCordTestShift-<pid>` is set.
+//!
+//! An input method (an emoji from Windows' panel, a word composed from
+//! several keys) leaves its finished text in the window's input context and
+//! says so with `WM_IME_COMPOSITION`. No test can type through one, so the
+//! message `ProtonCordTestCompose` has the host do an input method's part:
+//! the text the message carries is written into the window's own input
+//! context as a finished composition, and the window is told of it. What
+//! reads it then is what reads an input method's.
 
 use crate::log;
 use std::{
     ffi::c_void,
     sync::OnceLock,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::Threading::{CreateEventW, WaitForSingleObject},
+    UI::WindowsAndMessaging::{RegisterWindowMessageW, SendMessageW},
+};
 
 /// The events that say Ctrl and Shift are held, and `GetKeyState` as
 /// Phoenix imported it.
 static CONTROL: OnceLock<usize> = OnceLock::new();
 static SHIFT: OnceLock<usize> = OnceLock::new();
 static GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
+
+/// The message that has the host compose text, once a test runs.
+static COMPOSE: AtomicU32 = AtomicU32::new(0);
+
+const WM_IME_COMPOSITION: u32 = 0x010f;
+const GCS_RESULTSTR: isize = 0x0800;
+/// Where an `INPUTCONTEXT` keeps the handle of its composition string, and
+/// in a `COMPOSITIONSTRING`, its own size, the finished text's length in
+/// characters and where the text starts; the header is 25 `u32`s.
+const CONTEXT_COMPOSITION: usize = 0x120;
+const STRING_SIZE: usize = 0;
+const STRING_RESULT_LENGTH: usize = 84;
+const STRING_RESULT_AT: usize = 88;
+const STRING_HEADER: usize = 100;
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(window: HWND) -> *mut c_void;
+    fn ImmReleaseContext(window: HWND, context: *mut c_void) -> i32;
+    fn ImmLockIMC(context: *mut c_void) -> *mut u8;
+    fn ImmUnlockIMC(context: *mut c_void) -> i32;
+    fn ImmCreateIMCC(size: u32) -> *mut c_void;
+    fn ImmReSizeIMCC(part: *mut c_void, size: u32) -> *mut c_void;
+    fn ImmLockIMCC(part: *mut c_void) -> *mut u8;
+    fn ImmUnlockIMCC(part: *mut c_void) -> i32;
+}
+
+/// Whether `message` is the test's, asking for text to be composed.
+pub(crate) fn composes(message: u32) -> bool {
+    let compose = COMPOSE.load(Ordering::Relaxed);
+    compose != 0 && compose == message
+}
+
+/// Does an input method's part in `window`, on its thread: leaves the text
+/// packed in `low` and `high` (up to eight UTF-16 units, the first in the
+/// lowest bits, ended by a zero) in the window's input context as a
+/// finished composition, and tells the window.
+pub(crate) fn compose(window: HWND, low: usize, high: isize) {
+    let units: Vec<u16> =
+        [low as u64, high as u64].into_iter().flat_map(|word| (0..4).map(move |at| (word >> (16 * at)) as u16)).take_while(|&unit| unit != 0).collect();
+    let size = STRING_HEADER + (units.len() + 1) * 2;
+    // SAFETY: the window's own input context, locked while it is written;
+    // the composition string is made as large as what is written to it.
+    let written = unsafe {
+        let context = ImmGetContext(window);
+        if context.is_null() {
+            log("test-input", "ERROR", "the window has no input context to compose in");
+            return;
+        }
+        let input = ImmLockIMC(context);
+        let mut written = false;
+        if !input.is_null() {
+            let slot = input.add(CONTEXT_COMPOSITION).cast::<*mut c_void>();
+            let old = slot.read_unaligned();
+            let part = if old.is_null() { ImmCreateIMCC(size as u32) } else { ImmReSizeIMCC(old, size as u32) };
+            if !part.is_null() {
+                slot.write_unaligned(part);
+                let string = ImmLockIMCC(part);
+                if !string.is_null() {
+                    std::ptr::write_bytes(string, 0, size);
+                    let set = |at: usize, value: usize| string.add(at).cast::<u32>().write_unaligned(value as u32);
+                    set(STRING_SIZE, size);
+                    set(STRING_RESULT_LENGTH, units.len());
+                    set(STRING_RESULT_AT, STRING_HEADER);
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), string.add(STRING_HEADER).cast::<u16>(), units.len());
+                    ImmUnlockIMCC(part);
+                    written = true;
+                }
+            }
+            ImmUnlockIMC(context);
+        }
+        ImmReleaseContext(window, context);
+        written
+    };
+    if !written {
+        log("test-input", "ERROR", "the window's input context could not be written");
+        return;
+    }
+    log("test-input", "INFO", &format!("composed {} characters, as an input method leaves them", units.len()));
+    // SAFETY: a message to the thread's own window, as an input method's.
+    unsafe { SendMessageW(window, WM_IME_COMPOSITION, 0, GCS_RESULTSTR) };
+}
 
 /// What the event for `key` (`Control` or `Shift`) is called for the
 /// Phoenix of `pid`.
@@ -134,5 +228,8 @@ pub fn install() {
         }
     }
     hold_control(&image);
+    let name: Vec<u16> = "ProtonCordTestCompose".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name.
+    COMPOSE.store(unsafe { RegisterWindowMessageW(name.as_ptr()) }, Ordering::Relaxed);
     log("test-input", "INFO", "posted mouse input is taken as the mouse's own");
 }
