@@ -1,6 +1,7 @@
 //! What plugins do, or look up, as the signed-in account
 //! (`protoncord.actions`): post and pin messages, the members of a
-//! conversation, friend invites, and what Spotify is playing.
+//! conversation, friend invites, what Spotify is playing, and requests of
+//! their own to Discord's API.
 //!
 //! Every request goes through the session `session.rs` borrows from
 //! Phoenix, as Secure Messaging's do. A plugin never sees the account's
@@ -8,8 +9,8 @@
 
 use crate::{member_lists as members, net, policy, session};
 use protoncord_phoenix_api::{
-    FRIEND_INVITES_CREATE, FRIEND_INVITES_LIST, FRIEND_INVITES_REVOKE, MAX_POST_TEXT, PIN_ADD, PIN_REMOVE,
-    PIN_TOGGLE, POST_NO_PINGS,
+    FRIEND_INVITES_CREATE, FRIEND_INVITES_LIST, FRIEND_INVITES_REVOKE, MAX_API_BODY, MAX_API_PATH, MAX_POST_TEXT,
+    PIN_ADD, PIN_REMOVE, PIN_TOGGLE, POST_NO_PINGS,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -247,9 +248,218 @@ pub(crate) fn now_playing() -> Result<String, Error> {
     }
 }
 
+/// The methods a plugin's request may have.
+const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+/// What no plugin's request may name anywhere in its path. A plugin with
+/// `api: any` acts as the user wherever Discord lets the user act, but
+/// never here.
+const NEVER: [&str; 33] = [
+    // Signing in, and what keeps the account the user's.
+    "auth",
+    "mfa",
+    "remote-auth",
+    "sso",
+    "handoff",
+    "tokens",
+    "devices",
+    "phone",
+    "email",
+    "disable",
+    "delete",
+    "harvest",
+    "reset",
+    // What other programs may do with the account.
+    "oauth2",
+    "connections",
+    "authorize",
+    // Money.
+    "billing",
+    "payments",
+    "payment-sources",
+    "purchase",
+    "checkout",
+    "store",
+    "gifts",
+    "gift-codes",
+    "entitlements",
+    "promotions",
+    "outbound-promotions",
+    "virtual-currency",
+    "premium",
+    "orbs",
+    // Reports of what the user does.
+    "science",
+    "track",
+    "metrics",
+];
+
+/// What no body of a plugin's request may set: the words that prove who
+/// the user is, and where Discord writes to them.
+const NEVER_SET: [&str; 3] = ["password", "new_password", "email"];
+
+/// One part of a path as Discord will read it: percent-decoded, in lower
+/// case. `None` for one that is not a single plain part.
+fn segment(part: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(part.len());
+    let mut rest = part.bytes();
+    while let Some(byte) = rest.next() {
+        if byte == b'%' {
+            let digit = |byte: Option<u8>| byte.and_then(|byte| (byte as char).to_digit(16));
+            bytes.push((digit(rest.next())? * 16 + digit(rest.next())?) as u8);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    let text = String::from_utf8(bytes).ok()?.to_lowercase();
+    let plain = !text.is_empty()
+        && text != "."
+        && text != ".."
+        && !text.chars().any(|char| char.is_control() || matches!(char, '/' | '\\' | '%' | '?' | '#'));
+    plain.then_some(text)
+}
+
+/// The parts of the path a plugin's request names, if the request is one
+/// a plugin may make.
+fn checked(method: &str, path: &str, body: Option<&str>) -> Result<Vec<String>, Error> {
+    if !METHODS.contains(&method) || (method == "GET" && body.is_some()) {
+        return Err(Error::Invalid);
+    }
+    let printable = path.bytes().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'#' | b'\\' | b'"' | b'<' | b'>'));
+    if !path.starts_with('/') || path.len() > MAX_API_PATH || !printable {
+        return Err(Error::Invalid);
+    }
+    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let parts = route[1..].split('/').map(segment).collect::<Option<Vec<String>>>().ok_or(Error::Invalid)?;
+    if parts.iter().any(|part| NEVER.contains(&part.as_str())) {
+        return Err(Error::Denied);
+    }
+    if let Some(body) = body {
+        if body.len() > MAX_API_BODY {
+            return Err(Error::Invalid);
+        }
+        match serde_json::from_str::<Value>(body).map_err(|_| Error::Invalid)? {
+            Value::Object(set) if set.keys().any(|key| NEVER_SET.contains(&key.to_lowercase().as_str())) => {
+                return Err(Error::Denied);
+            }
+            Value::Object(_) | Value::Array(_) => {}
+            _ => return Err(Error::Invalid),
+        }
+    }
+    Ok(parts)
+}
+
+/// The conversation a request's path is about.
+fn conversation(parts: &[String]) -> Option<u64> {
+    match parts {
+        [channels, id, ..] if channels == "channels" => id.parse().ok(),
+        _ => None,
+    }
+}
+
+/// A request of a plugin's own to Discord's API as the user: Discord's
+/// HTTP status and its answer. Never one of [`NEVER`], and nothing is
+/// written to a conversation Secure Messaging protects: it would leave
+/// unencrypted.
+pub(crate) fn request(method: &str, path: &str, body: Option<&str>) -> Result<(u32, String), Error> {
+    let parts = checked(method, path, body)?;
+    let account = session::account().ok_or(Error::Session)?;
+    if body.is_some()
+        && let Some(channel) = conversation(&parts)
+        && (policy::is_protected(account, channel) || policy::channel_protected(channel))
+    {
+        return Err(Error::Denied);
+    }
+    let (status, answer) = session::api(method, path, body)?;
+    Ok((status, String::from_utf8_lossy(&session::without_token(answer)).into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_checked_before_it_is_made() {
+        assert_eq!(checked("GET", "/channels/5/messages?limit=50&around=7", None).unwrap(), ["channels", "5", "messages"]);
+        assert_eq!(conversation(&checked("POST", "/channels/5/messages", Some(r#"{"content":"hi"}"#)).unwrap()), Some(5));
+        assert_eq!(conversation(&checked("GET", "/guilds/5/channels", None).unwrap()), None);
+        // A reaction's emoji is percent-encoded.
+        assert!(checked("PUT", "/channels/5/messages/6/reactions/%F0%9F%91%8D/@me", None).is_ok());
+        assert!(checked("PUT", "/channels/5/messages/6/reactions/party:123/%40me", None).is_ok());
+        for (method, path, body) in [
+            ("HEAD", "/users/@me", None),
+            ("get", "/users/@me", None),
+            ("GET", "/users/@me", Some("{}")),
+            ("GET", "users/@me", None),
+            ("GET", "", None),
+            ("GET", "/users//@me", None),
+            ("GET", "/users/@me/", None),
+            ("GET", "/users/../auth/sessions", None),
+            ("GET", "/users/%2e%2e/auth", None),
+            ("GET", "/users/@me%2Fmfa", None),
+            ("GET", "/users/@me%", None),
+            ("GET", "/users/@me%zz", None),
+            ("GET", "/users/@me#x", None),
+            ("GET", "/users/@me?q=a b", None),
+            ("GET", "/users/\u{e9}", None),
+            ("POST", "/channels/5/messages", Some("\"text\"")),
+            ("POST", "/channels/5/messages", Some("{not json")),
+        ] {
+            assert_eq!(checked(method, path, body), Err(Error::Invalid), "{method} {path}");
+        }
+        assert_eq!(checked("GET", &format!("/{}", "a".repeat(MAX_API_PATH)), None), Err(Error::Invalid));
+        assert_eq!(checked("POST", "/channels/5/messages", Some(&format!("[\"{}\"]", "a".repeat(MAX_API_BODY)))), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn no_request_signs_in_secures_or_spends() {
+        for path in [
+            "/auth/login",
+            "/auth/sessions",
+            "/AUTH/logout",
+            "/%61uth/login",
+            "/users/@me/mfa/totp/enable",
+            "/mfa/finish",
+            "/users/@me/remote-auth",
+            "/users/@me/delete",
+            "/users/@me/disable",
+            "/users/@me/harvest",
+            "/users/@me/phone",
+            "/users/@me/email",
+            "/users/@me/devices",
+            "/guilds/5/delete",
+            "/applications/5/bot/reset",
+            "/oauth2/authorize?client_id=5",
+            "/users/@me/connections",
+            "/connections/spotify/authorize",
+            "/users/@me/billing/payment-sources",
+            "/users/@me/billing/subscriptions",
+            "/store/skus/5/purchase",
+            "/users/@me/entitlements/gift-codes",
+            "/guilds/5/premium/subscriptions",
+            "/science",
+        ] {
+            assert_eq!(checked("POST", path, None), Err(Error::Denied), "{path}");
+        }
+        for body in [r#"{"password":"x"}"#, r#"{"new_password":"x","avatar":null}"#, r#"{"Email":"a@b.c"}"#] {
+            assert_eq!(checked("PATCH", "/users/@me", Some(body)), Err(Error::Denied), "{body}");
+        }
+        // What an assistant is for stays allowed.
+        for (method, path) in [
+            ("GET", "/users/@me/guilds"),
+            ("GET", "/users/@me/channels"),
+            ("GET", "/users/@me/relationships"),
+            ("GET", "/users/@me/settings-proto/1"),
+            ("GET", "/guilds/5/messages/search?content=reset%20the%20store"),
+            ("POST", "/channels/5/messages/bulk-delete"),
+            ("DELETE", "/channels/5/messages/6"),
+            ("DELETE", "/guilds/5/members/6"),
+            ("GET", "/invites/abc"),
+        ] {
+            assert!(checked(method, path, None).is_ok(), "{method} {path}");
+        }
+        assert!(checked("PATCH", "/users/@me", Some(r#"{"bio":"my email is public"}"#)).is_ok());
+    }
 
     #[test]
     fn a_post_is_a_message_body() {

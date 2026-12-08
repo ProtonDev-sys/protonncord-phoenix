@@ -362,6 +362,27 @@ pub(crate) fn api(method: &str, path: &str, body: Option<&str>) -> Result<(u32, 
     unreachable!()
 }
 
+/// `answer` without the account's token, should Discord have written it
+/// there: an answer handed to a plugin never holds it.
+pub(crate) fn without_token(mut answer: Vec<u8>) -> Vec<u8> {
+    let store = store();
+    let Some(session) = store.session.as_ref() else { return answer };
+    strike(&mut answer, session.token.as_bytes());
+    answer
+}
+
+/// Writes `[removed]` over every `secret` in `text`.
+fn strike(text: &mut Vec<u8>, secret: &[u8]) {
+    if secret.is_empty() {
+        return;
+    }
+    let mut from = 0;
+    while let Some(at) = text[from..].windows(secret.len()).position(|window| window == secret) {
+        text.splice(from + at..from + at + secret.len(), *b"[removed]");
+        from += at + b"[removed]".len();
+    }
+}
+
 /// A successful JSON API call.
 pub(crate) fn json(method: &str, path: &str, body: Option<&str>) -> Result<Vec<u8>, String> {
     let (status, response) = api(method, path, body)?;
@@ -409,6 +430,17 @@ pub(crate) fn nonce() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_is_struck_from_an_answer_wherever_it_is() {
+        let mut answer = br#"{"token":"abc.def","other":"xabc.defx","id":"1"}"#.to_vec();
+        strike(&mut answer, b"abc.def");
+        assert_eq!(answer, br#"{"token":"[removed]","other":"x[removed]x","id":"1"}"#);
+        let mut none = b"nothing here".to_vec();
+        strike(&mut none, b"abc.def");
+        strike(&mut none, b"");
+        assert_eq!(none, b"nothing here");
+    }
 
     fn encode(text: &str) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

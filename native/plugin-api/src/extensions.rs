@@ -140,6 +140,7 @@ pub type SendSetHookFn = unsafe extern "C" fn(*mut c_void, Option<SendHookFn>, *
 /// `(context, channel, text)`: types one line of text into the message box
 /// of the conversation Phoenix shows. Since ABI 1.9.
 pub type SendInsertTextFn = unsafe extern "C" fn(*mut c_void, u64, PcStr) -> Status;
+pub type SendSetAheadFn = unsafe extern "C" fn(*mut c_void, u8) -> Status;
 pub type RequestsSetRulesFn = unsafe extern "C" fn(*mut c_void, *const RequestRuleV1, usize) -> Status;
 pub type RequestsSetFlagsFn = unsafe extern "C" fn(*mut c_void, u32) -> Status;
 pub type BlockedMessagesConfigureFn =
@@ -226,6 +227,10 @@ pub struct SendApiV1 {
     /// Types text into the message box. Hosts before ABI 1.9 end the table
     /// before it: check `struct_size`.
     pub insert_text: SendInsertTextFn,
+    /// Asks, with 1, that the send hook be called ahead of each new message
+    /// too, or with 0 no longer. Appended to the 1.9 table: check
+    /// `struct_size`.
+    pub set_ahead: SendSetAheadFn,
 }
 
 /// One rule for the requests Discord itself makes to its API.
@@ -635,7 +640,9 @@ impl SendHooks {
     /// Sets this plugin's send hook: given each message on its way out, it
     /// returns the JSON object to send instead, or `None` to leave it. The
     /// host keeps the message's `nonce` as Phoenix set it. It runs while
-    /// Phoenix waits to send, so it must be quick.
+    /// Phoenix waits to send, so it must be quick; a hook that cannot be,
+    /// since it asks the network, asks to be called ahead
+    /// ([`Self::ask_ahead`]).
     pub fn set(self, hook: impl Fn(&Outgoing<'_>) -> Option<String> + Send + Sync + 'static) -> Result<(), Status> {
         // The hook lives until the plugin unloads; replacing it keeps the
         // old one, which the host may still be calling.
@@ -661,11 +668,30 @@ impl SendHooks {
         // SAFETY: the validated table outlives the plugin; the field is read
         // only when the table holds it.
         unsafe {
-            if ((*self.table).struct_size as usize) < size_of::<SendApiV1>() {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(SendApiV1, set_ahead) {
                 return Err(UNSUPPORTED);
             }
             let table = &*self.table;
             status_result((table.insert_text)(table.context, channel, PcStr::from_borrowed(text)))
+        }
+    }
+
+    /// Asks that the hook be called ahead of each new message as well:
+    /// once more, before Phoenix starts to send it and on a thread nothing
+    /// waits for, with a body that holds only the message's `content`.
+    /// What the hook answers then is dropped. A hook that remembers what it
+    /// worked out for a text answers the call that counts at once, and
+    /// Discord is not kept waiting meanwhile. `UNSUPPORTED` on hosts
+    /// without it, where the hook works as it did.
+    pub fn ask_ahead(self, ahead: bool) -> Result<(), Status> {
+        // SAFETY: the validated table outlives the plugin; the field is read
+        // only when the table holds it.
+        unsafe {
+            if ((*self.table).struct_size as usize) < size_of::<SendApiV1>() {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            status_result((table.set_ahead)(table.context, u8::from(ahead)))
         }
     }
 }

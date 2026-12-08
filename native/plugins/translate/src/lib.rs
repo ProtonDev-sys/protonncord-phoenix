@@ -10,6 +10,7 @@ use protoncord_phoenix_api::{
 };
 use provider::{Config, Provider};
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
@@ -18,7 +19,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use zeroize::Zeroizing;
 
@@ -31,6 +32,20 @@ const CANNOT_SEND: &str = "Allow Outgoing messages for Translate first";
 /// The longest a message waits to be translated on its way out: it is
 /// sent as typed after that.
 const SEND_TIMEOUT: Duration = Duration::from_secs(8);
+/// How many translations of sent text are remembered, and for how long.
+/// The host asks for a message's translation ahead of the send, and then
+/// again as the message leaves: the second answer is the first, remembered.
+const SENT_KEPT: usize = 8;
+const SENT_FOR: Duration = Duration::from_secs(120);
+
+/// A translation of text the user sent.
+struct Sent {
+    /// The settings it was made with, as the settings file has them.
+    settings: String,
+    text: String,
+    translated: String,
+    at: Instant,
+}
 
 fn rewrite_content(body: &str, f: impl FnOnce(&str) -> Option<String>) -> Option<String> {
     let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -67,6 +82,8 @@ struct State {
     open_channel: Mutex<u64>,
     /// Whether the outgoing send hook was registered.
     can_send: AtomicBool,
+    /// The last translations of sent text, newest last.
+    sent: Mutex<VecDeque<Sent>>,
 }
 
 struct Translate(Arc<State>, Option<TaskHandle>);
@@ -84,6 +101,7 @@ impl Plugin for Translate {
             seen: Mutex::new(None),
             open_channel: Mutex::new(0),
             can_send: AtomicBool::new(false),
+            sent: Mutex::new(VecDeque::new()),
         }), None))
     }
 
@@ -108,6 +126,10 @@ impl Plugin for Translate {
                 let state = Arc::clone(&self.0);
                 if send_hooks.set(move |outgoing| state.on_send(outgoing)).is_ok() {
                     self.0.can_send.store(true, Ordering::Relaxed);
+                    // A translator takes its time: the host asks ahead of
+                    // the send, where Discord does not wait. An older host
+                    // cannot, and waits as it did.
+                    let _ = send_hooks.ask_ahead(true);
                 }
             }
             Err(_) => {
@@ -499,9 +521,13 @@ impl State {
         if !config.auto_translate {
             return None;
         }
+        let settings = serde_json::to_string(&config).unwrap_or_default();
         rewrite_content(outgoing.body, |content| {
             if !should_auto_translate(content) {
                 return None;
+            }
+            if let Some(translated) = self.sent_before(&settings, content) {
+                return Some(translated);
             }
             let credential = match self.credential(config.provider) {
                 Ok(credential) => credential,
@@ -520,7 +546,10 @@ impl State {
                 content,
                 SEND_TIMEOUT,
             ) {
-                Ok(translated) => Some(translated),
+                Ok(translated) => {
+                    self.remember_sent(settings, content, &translated);
+                    Some(translated)
+                }
                 Err(error) => {
                     self.host.log(LogLevel::WARN, &error);
                     self.report(error);
@@ -528,6 +557,21 @@ impl State {
                 }
             }
         })
+    }
+
+    /// What `text` was translated to with these settings, if lately.
+    fn sent_before(&self, settings: &str, text: &str) -> Option<String> {
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.retain(|sent| sent.at.elapsed() < SENT_FOR);
+        sent.iter().rev().find(|sent| sent.settings == settings && sent.text == text).map(|sent| sent.translated.clone())
+    }
+
+    fn remember_sent(&self, settings: String, text: &str, translated: &str) {
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        if sent.len() == SENT_KEPT {
+            sent.pop_front();
+        }
+        sent.push_back(Sent { settings, text: text.to_owned(), translated: translated.to_owned(), at: Instant::now() });
     }
 
     fn run(&self, request: PcOp, text: &str) {

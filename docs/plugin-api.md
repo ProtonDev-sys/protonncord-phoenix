@@ -66,6 +66,7 @@ The sandbox does not limit how much a plugin writes into its own data folder.
 | `account: expressions` | Favourites | See the account's favourite GIFs, emojis and stickers, and a server's own emojis and stickers. |
 | `account: sessions` | Sessions | See the devices signed in to the account: their system, app and rough place. Nothing can sign one out. |
 | `api: quests` | Discord API | Make requests as the user to the quest routes. |
+| `api: any` | Discord API | Make any request as the user, except the ones that sign in, change what keeps the account theirs, or spend money. |
 | `discord: interface` | Interface | Add to Discord's interface or take parts of it away. |
 | `discord: notifications` | Notifications | Show notifications and play sounds. |
 | `discord: connections` | Connections | Change how linked accounts work. |
@@ -348,11 +349,13 @@ Changes what the user sends or edits before it leaves.
 
 `set_hook(hook, user)` sets, or with `NULL` removes, the plugin's send hook. It is called with each message the user sends or edits: the account, the channel, the edited message's ID (0 for a new message) and the JSON object Phoenix is about to send (`content`, `flags`, `allowed_mentions`, `message_reference`, `tts` and the rest). It returns `PC_SEND_PASS`, or `PC_SEND_REPLACE` having written the JSON object to send instead, at most `PC_MAX_SEND_BODY` (256 KiB). The host keeps `nonce` and `enforce_nonce` as Phoenix set them, so the message on screen still matches Discord's answer. Hooks from several plugins run in the order they were set, each given what the one before it answered.
 
-Phoenix waits for the hook to send, so it must be quick: a plugin that keeps it waiting more than three seconds is ended, and the message leaves as it was. Conversations Secure Messaging protects are not given to hooks, and neither are messages sent with files. The hook ends when the plugin unloads. Needs `messages: rewrite`.
+Phoenix waits for the hook to send, so it must be quick: a plugin that keeps it waiting more than three seconds is ended, and the message leaves as it was. All of Discord's own work waits with it (events, other requests), since Phoenix does that on the one thread that builds the request.
+
+`set_ahead(1)` is for a hook that cannot be quick because it asks the network, as a translator does. The host then calls the hook once more for each new message, **ahead** of the send: before Phoenix starts on the request, on a thread nothing waits for, with the same account and channel, message 0 and a body that holds only the message's text, `{"content": "..."}`. What the hook answers to that call is dropped. A hook that remembers what it worked out for a text answers the call that counts, a moment later, from memory. The host holds the message back for up to eight seconds meanwhile; Discord goes on working. The call ahead is not made for edits, for messages with files, or where the host cannot tell a message's text before its request starts (the hook is then only called as before, so it must still do the work there when it remembers nothing). A hook with effects beyond its answer, such as one that sends further messages, should not ask for it. `set_ahead(0)` stops it, as does removing the hook. It was appended to the 1.9 table after `insert_text`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without it). Conversations Secure Messaging protects are not given to hooks, and neither are messages sent with files. The hook ends when the plugin unloads. Needs `messages: rewrite`.
 
 `insert_text(channel, text)` (since 1.9) types one line of text into the message box of `channel`, at its cursor, as the keyboard would, at most `PC_MAX_INSERT_TEXT` (4000 bytes) with no control characters (`PC_INVALID_ARGUMENT` otherwise). Like the clipboard, it works only within five seconds of the user clicking something of the plugin's, such as its composer button, a button of its window or the accept button of its `ask` (`PC_DENIED` otherwise). Phoenix must be showing that conversation (`PC_NOT_FOUND`). The message box gets the keyboard focus first, even when the click left it on the button; if the user is typing in another text field, such as the search box, the text goes there. It blocks for up to about a second and a half, so call it from the handler or a task. `PC_UNSUPPORTED` when this Phoenix cannot type, `PC_INVALID_STATE` when called on Phoenix's own thread. It is at the end of the table: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on older hosts). Also needs `messages: rewrite`.
 
-In Rust: `host.send_hooks()?.set(|outgoing| ...)` with `Outgoing { account, channel, message, body }`, returning `Option<String>`, and `.insert_text(channel, text)?`. The `protonncord-plugin-kit` crate in `native/plugins/kit` has `edit_content` and `edit_body` for changing the JSON.
+In Rust: `host.send_hooks()?.set(|outgoing| ...)` with `Outgoing { account, channel, message, body }`, returning `Option<String>`, `.ask_ahead(true)` and `.insert_text(channel, text)?`. The `protonncord-plugin-kit` crate in `native/plugins/kit` has `edit_content` and `edit_body` for changing the JSON.
 
 ### `protoncord.requests` v1 (`requests`, since 1.8)
 
@@ -434,9 +437,20 @@ Things a plugin does, or looks up, as the signed-in account through Discord's AP
 | `friend_invites(action, code, sink)` | `account: friends` | `PC_FRIEND_INVITES_LIST`, `_CREATE` or `_REVOKE` (all of them with `code` empty, else that one), then Discord's answer as JSON. |
 | `now_playing(sink)` | `account: activity` | The track Spotify is playing on the account Discord has linked, as JSON: `name`, `url`, `album` and `artists` (each with `name` and `url`), and `playing`. `PC_NOT_FOUND` when nothing is; `PC_INVALID_STATE` when no Spotify account is linked. |
 
+| `request(method, path, body, &http_status, sink)` | `api: any` | A request of the plugin's own to Discord's API as the user. `method` is `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. `path` starts after the API's version, as `/channels/{id}/messages?limit=50`, at most `PC_MAX_API_PATH` (2048) bytes. `body` is a JSON object or array, at most `PC_MAX_API_BODY` (1 MiB), or empty. It writes Discord's HTTP status and its answer and returns `PC_OK` whatever the status: 403 and 404 are answers. |
+
 All return `PC_INVALID_STATE` before Phoenix has signed in and `PC_ERROR` when Discord or Spotify refused; the host logs why, without what the request carried.
 
-In Rust: `host.actions()?` with `post(channel, text, reply_to, flags)`, `pin(channel, message, action)`, `members(channel)`, `friend_invites(action, code)` and `now_playing()`.
+`request` was appended to the table after `now_playing`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without it). It is the one function here that is not a single action, so what it will not do is fixed by the host rather than by its name:
+
+- A request whose path names signing in or the account's security (`auth`, `mfa`, `remote-auth`, `phone`, `email`, `devices`, `delete`, `disable`, `harvest`, `reset`), other programs' access to the account (`oauth2`, `connections`, `authorize`), money (`billing`, `payments`, `purchase`, `store`, `gifts`, `entitlements`, `premium`, and the like) or usage reports (`science`, `track`, `metrics`) is `PC_DENIED`, as is a body that sets `password`, `new_password` or `email`. The words are matched against each part of the path after percent-decoding, whatever their case.
+- A request with a body to a conversation Secure Messaging protects is `PC_DENIED`: what it wrote would leave unencrypted. Reading one gives what Discord stores, the envelopes.
+- The account's token is never in the answer: the host writes `[removed]` over it should Discord send it back.
+- A path with `..`, an empty part, an encoded slash or anything but printable ASCII is `PC_INVALID_ARGUMENT`.
+
+Discord's rate limits apply to the account as they do to Phoenix. The host waits once for a limit of up to five seconds and otherwise hands the 429 to the plugin.
+
+In Rust: `host.actions()?` with `post(channel, text, reply_to, flags)`, `pin(channel, message, action)`, `members(channel)`, `friend_invites(action, code)`, `now_playing()` and `request(method, path, body)`, which returns `(status, answer)`.
 
 ### `protoncord.account` v1 (`account`, since 1.9)
 

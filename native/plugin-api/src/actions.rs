@@ -1,8 +1,9 @@
 //! `protoncord.actions`: things a plugin does, or looks up, as the
 //! signed-in account through Discord's API: posting a message, pinning one,
-//! the members of a conversation, friend invites and what Spotify is
-//! playing. Each call waits for Discord's answer, so call them from a task
-//! or a handler of the plugin's own, never from a command's `run`.
+//! the members of a conversation, friend invites, what Spotify is playing,
+//! and requests of its own. Each call waits for Discord's answer, so call
+//! them from a task or a handler of the plugin's own, never from a
+//! command's `run`.
 
 use super::*;
 
@@ -27,6 +28,10 @@ pub const FRIEND_INVITES_CREATE: u32 = 1;
 /// of them when the code is empty.
 /// `NOT_FOUND` when the code is not one of the account's friend invites.
 pub const FRIEND_INVITES_REVOKE: u32 = 2;
+/// The longest path `request` takes, query included.
+pub const MAX_API_PATH: usize = 2048;
+/// The largest body `request` sends.
+pub const MAX_API_BODY: usize = 1 << 20;
 
 /// `(context, channel, text, reply_to, flags, message)`: posts `text` in
 /// `channel` as the user, as a reply to `reply_to` unless it is 0, and
@@ -45,6 +50,15 @@ pub type ActionsFriendInvitesFn = unsafe extern "C" fn(*mut c_void, u32, PcStr, 
 /// `(context, sink)`: the track Spotify is playing for the account, as JSON.
 /// Needs `account: activity`.
 pub type ActionsNowPlayingFn = unsafe extern "C" fn(*mut c_void, *const TextSinkV1) -> Status;
+/// `(context, method, path, body, http_status, sink)`: a request to
+/// Discord's API as the user. `path` starts after the API's version, as
+/// `/users/@me`, and may end in a query; `body` is JSON or empty. Writes
+/// Discord's HTTP status and its answer, whatever the status. Needs
+/// `api: any`. `DENIED` for a request that signs in, changes what keeps the
+/// account the user's or spends money, and for one that would write to a
+/// conversation Secure Messaging protects.
+pub type ActionsRequestFn =
+    unsafe extern "C" fn(*mut c_void, PcStr, PcStr, PcStr, *mut u32, *const TextSinkV1) -> Status;
 
 #[repr(C)]
 pub struct ActionsApiV1 {
@@ -56,6 +70,8 @@ pub struct ActionsApiV1 {
     pub members: ActionsMembersFn,
     pub friend_invites: ActionsFriendInvitesFn,
     pub now_playing: ActionsNowPlayingFn,
+    /// Appended after `now_playing`: check `struct_size`.
+    pub request: ActionsRequestFn,
 }
 
 impl Host {
@@ -63,7 +79,7 @@ impl Host {
         let table = self.lookup::<ActionsApiV1>(ACTIONS_INTERFACE_NAME, ACTIONS_INTERFACE_VERSION)?;
         // SAFETY: lookup grants access to the size/version prefix. The rest is size-checked.
         let valid = unsafe {
-            (*table).struct_size as usize >= size_of::<ActionsApiV1>()
+            (*table).struct_size as usize >= std::mem::offset_of!(ActionsApiV1, request)
                 && (*table).version >= ACTIONS_INTERFACE_VERSION
                 && (&raw const (*table).post).cast::<Option<ActionsPostFn>>().read().is_some()
                 && (&raw const (*table).pin).cast::<Option<ActionsPinFn>>().read().is_some()
@@ -141,6 +157,35 @@ impl Actions {
         status_result(unsafe { (table.now_playing)(table.context, &raw const sink) })?;
         Ok(text)
     }
+
+    /// A request to Discord's API as the user: `method` is `GET`, `POST`,
+    /// `PUT`, `PATCH` or `DELETE`; `path` starts after the API's version,
+    /// as `/users/@me`, and may end in a query; `body` is JSON. Returns
+    /// Discord's HTTP status and its answer, whatever the status: an error
+    /// is a call that was not made. `DENIED` for a request that signs in,
+    /// changes what keeps the account the user's or spends money, and for
+    /// one that would write to a conversation Secure Messaging protects.
+    /// `UNSUPPORTED` on a host from before it was added.
+    pub fn request(self, method: &str, path: &str, body: Option<&str>) -> Result<(u32, String), Status> {
+        let table = unsafe { &*self.table };
+        if (table.struct_size as usize) < size_of::<ActionsApiV1>() {
+            return Err(UNSUPPORTED);
+        }
+        let (mut answered, mut text) = (0, String::new());
+        let sink = text_sink(&mut text);
+        // SAFETY: the strings live for the call; the table was size-checked.
+        status_result(unsafe {
+            (table.request)(
+                table.context,
+                PcStr::from_borrowed(method),
+                PcStr::from_borrowed(path),
+                PcStr::from_borrowed(body.unwrap_or_default()),
+                &raw mut answered,
+                &raw const sink,
+            )
+        })?;
+        Ok((answered, text))
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +196,7 @@ mod tests {
     fn the_table_has_the_c_layout() {
         assert_eq!(std::mem::offset_of!(ActionsApiV1, post), 16);
         assert_eq!(std::mem::offset_of!(ActionsApiV1, now_playing), 48);
-        assert_eq!(size_of::<ActionsApiV1>(), 56);
+        assert_eq!(std::mem::offset_of!(ActionsApiV1, request), 56);
+        assert_eq!(size_of::<ActionsApiV1>(), 64);
     }
 }

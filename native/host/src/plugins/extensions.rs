@@ -260,6 +260,25 @@ pub(super) unsafe extern "C" fn set_send_hook(
     })
 }
 
+/// Whether the plugin's send hook is called ahead of each new message too.
+pub(super) unsafe extern "C" fn set_send_ahead(context: *mut c_void, ahead: u8) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "send", &["messages:rewrite"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if ahead > 1 {
+            return INVALID_ARGUMENT;
+        }
+        crate::send::set_send_ahead(context.generation.id(), ahead == 1);
+        if !context.generation.is_active() {
+            crate::send::set_send_ahead(context.generation.id(), false);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
 pub(super) unsafe extern "C" fn set_renderer(
     context: *mut c_void,
     renderer: Option<protoncord_phoenix_api::RenderFn>,

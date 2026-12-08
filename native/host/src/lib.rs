@@ -50,6 +50,7 @@ mod render;
 mod requests;
 mod reveal;
 mod send;
+mod send_wait;
 mod session;
 mod settings;
 mod shapes;

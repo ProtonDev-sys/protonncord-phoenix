@@ -612,6 +612,7 @@ impl PluginContext {
                 context: null_mut(),
                 set_hook: extensions::set_send_hook,
                 insert_text: extensions::insert_text,
+                set_ahead: extensions::set_send_ahead,
             },
             client: ClientApiV1 {
                 struct_size: size_of::<ClientApiV1>() as u32,
@@ -740,6 +741,7 @@ impl PluginContext {
                 members: actions::members,
                 friend_invites: actions::friend_invites,
                 now_playing: actions::now_playing,
+                request: actions::request,
             },
             audio: AudioApiV1 {
                 struct_size: size_of::<AudioApiV1>() as u32,

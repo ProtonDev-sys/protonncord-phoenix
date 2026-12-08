@@ -510,11 +510,36 @@ fn sealed_sends(name: &str, steps: fn(&Phoenix, &Path) -> Result) -> Result {
     result
 }
 
+/// What the host logs when a message waited for its plugins before its
+/// request was first polled, while Discord's thread went on.
+const WAITED: &str = "for its plugins, off Discord's thread";
+
+/// How many times Phoenix's own log says, in what it wrote past `from`,
+/// that a task kept Discord's thread for long.
+fn long_polls(from: u64) -> usize {
+    let Ok(log) = crate::phoenix::test_data().map(|data| data.join("logs").join("libdiscord.log")) else { return 0 };
+    let written = fs::read(log).unwrap_or_default();
+    // The log starts again when it is full.
+    String::from_utf8_lossy(written.get(from as usize..).unwrap_or(&written)).lines().filter(|line| line.contains("poll ran long")).count()
+}
+
+/// How much Phoenix's own log holds now.
+fn phoenix_log_size() -> u64 {
+    crate::phoenix::test_data().ok().and_then(|data| fs::metadata(data.join("logs").join("libdiscord.log")).ok()).map_or(0, |file| file.len())
+}
+
 fn attach_steps(phoenix: &Phoenix, captures: &Path) -> Result {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let before = phoenix_log_size();
     let (line, _) = crate::catalogue::send_a_line(phoenix, captures, "attach-text", "attach text check")?;
     wait_for_step(phoenix, &format!("attach: text envelope {line}"), Duration::from_secs(60))?;
     println!("A typed line left as an envelope: {line}");
+    // It was sealed before its request started, not in the request's poll,
+    // where all of Discord waits for the plugin.
+    if !phoenix.log().contains(WAITED) {
+        return Err("the typed line was sealed in its request's poll, with Discord's thread waiting".into());
+    }
+    println!("It was sealed off Discord's thread; Phoenix logged {} long polls meanwhile", long_polls(before));
 
     let text = format!("ProtonnCord attach check {stamp}\n").repeat(40).into_bytes();
     let name = format!("attach-{stamp}.txt");
@@ -773,6 +798,43 @@ pub fn open(plugins: &[&str]) -> Result {
         println!("  {entry}");
     }
     Ok(())
+}
+
+/// `live-mcp`: starts a test Phoenix with DiscordMCP on and runs
+/// `native/plugins/discord-mcp/live-check.mjs`, which starts the tool
+/// server the plugin wrote and uses it as an AI tool would: it lists, reads
+/// and searches, then sends, edits, reacts to and deletes a message of its
+/// own, with a file, in the test conversation it finds by name, and waits
+/// for its own message as an event. It prints counts, never names, IDs or
+/// what anyone wrote.
+pub fn mcp() -> Result {
+    files::build()?;
+    let home = files::test_home("live-mcp")?;
+    let source = files::root().join("native").join("plugins").join("discord-mcp");
+    let installed = install::install_plugin(&source, &home.join("plugins"))?;
+    protoncord_sandbox::grants::approve_manifest(&home.join("data"), &installed)?;
+    set_enabled(&installed, true)?;
+    let phoenix = Phoenix::launch(&home, &[])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    // The plugin writes the server into its own folder when it starts.
+    let folder = home.join("data").join("protonncord.discord-mcp");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !folder.join("config.json").exists() || !folder.join("server.mjs").exists() {
+        if Instant::now() > deadline {
+            return Err(format!("DiscordMCP did not write its server into {}", folder.display()));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let checked = std::process::Command::new("node")
+        .arg(source.join("live-check.mjs"))
+        .env("PROTONNCORD_DISCORD_MCP_DIR", &folder)
+        .env("PROTONCORD_LIVE_CONVERSATION", CONVERSATION)
+        .status()
+        .map_err(|error| format!("cannot run node (the check needs Node.js 18 or newer): {error}"))?;
+    for entry in phoenix.log().lines().filter(|entry| entry.contains("WARN") && (entry.contains("discord-mcp") || entry.contains("[actions]"))) {
+        println!("  {entry}");
+    }
+    checked.success().then_some(()).ok_or_else(|| "the tool server's live check failed".to_owned())
 }
 
 /// Sends `count` lines to the test conversation with no plugin on, and
@@ -1295,6 +1357,7 @@ pub fn translate() -> Result {
     }
     println!("Translate's menu picked both languages from dropdowns and turned sending on.");
     dialog.close(&close_btn, "translate-chatbar-closed.bmp")?;
+    let before = phoenix_log_size();
     // What is typed in English arrives in Spanish. Phoenix shows what was
     // typed at once, and what was sent in its place when the message has
     // gone: the translation takes a moment. A send Discord refuses stays
@@ -1330,9 +1393,19 @@ pub fn translate() -> Result {
         println!("{line:?} still reads {last:?}: not sent, or not translated. Sending one more.");
     };
     println!("Sent in Spanish: {line:?} arrived as {sent:?}");
-    for entry in phoenix.log().lines().filter(|entry| entry.contains("before it was sent")) {
+    let log = phoenix.log();
+    for entry in log.lines().filter(|entry| entry.contains("before it was sent") || entry.contains("[send]")) {
         println!("  {entry}");
     }
+    // The translator was asked before the request started: Discord's
+    // thread did not wait for it.
+    if !log.contains(WAITED) {
+        return Err("the message was translated in its request's poll, with Discord's thread waiting".into());
+    }
+    if log.contains("plugins kept a message for") {
+        return Err("Translate kept the request waiting although it was asked ahead".into());
+    }
+    println!("It was translated off Discord's thread; Phoenix logged {} long polls meanwhile", long_polls(before));
     let opened = screen::capture(window)?;
     let field = screen::read_text(&opened)?
         .into_iter()

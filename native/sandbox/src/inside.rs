@@ -1073,6 +1073,12 @@ unsafe extern "C" fn send_insert_text(_: *mut c_void, channel: u64, text_: PcStr
     })
 }
 
+unsafe extern "C" fn send_set_ahead(_: *mut c_void, ahead: u8) -> Status {
+    status(host::SEND_SET_AHEAD, |request| {
+        request.u8(ahead);
+    })
+}
+
 unsafe extern "C" fn render_set_renderer(_: *mut c_void, renderer: Option<RenderFn>, user: *mut c_void) -> Status {
     register(host::RENDER_SET_RENDERER, renderer.map(|call| call as usize), user)
 }
@@ -1197,6 +1203,37 @@ unsafe extern "C" fn actions_now_playing(_: *mut c_void, sink: *const TextSinkV1
     }
     // SAFETY: the sink was checked.
     unsafe { written(ask(host::ACTIONS_NOW_PLAYING, |_| {}), sink) }
+}
+
+unsafe extern "C" fn actions_request(
+    _: *mut c_void,
+    method: PcStr,
+    path: PcStr,
+    body: PcStr,
+    http_status: *mut u32,
+    sink: *const TextSinkV1,
+) -> Status {
+    if http_status.is_null() || sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the strings; both pointers were checked.
+    unsafe {
+        let (method, path, body) = (check!(text(method)), check!(text(path)), check!(text(body)));
+        let Ok(reply) = ask(host::ACTIONS_REQUEST, |request| {
+            request.str(method).str(path).str(body);
+        }) else {
+            return ERROR;
+        };
+        let mut reply = Reader::new(&reply);
+        let (Ok(status), Ok(answered), Ok(output)) = (reply.i32(), reply.u32(), reply.str()) else {
+            return ERROR;
+        };
+        *http_status = answered;
+        if !output.is_empty() {
+            ((*sink).write)((*sink).context, PcStr::from_borrowed(output));
+        }
+        status
+    }
 }
 
 unsafe extern "C" fn audio_set_sound(_: *mut c_void, name: PcStr, contents: PcBytes) -> Status {
@@ -2345,6 +2382,7 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set_hook: send_set_hook,
         insert_text: send_insert_text,
+        set_ahead: send_set_ahead,
     },
     client: ClientApiV1 {
         struct_size: size_of::<ClientApiV1>() as u32,
@@ -2467,6 +2505,7 @@ static TABLES: Tables = Tables {
         members: actions_members,
         friend_invites: actions_friend_invites,
         now_playing: actions_now_playing,
+        request: actions_request,
     },
     member_list: MemberListApiV1 {
         struct_size: size_of::<MemberListApiV1>() as u32,
