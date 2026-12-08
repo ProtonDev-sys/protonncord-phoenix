@@ -543,10 +543,14 @@ unsafe extern "C" fn text_detour(out: *mut usize, command: *const u8) -> *mut us
         // SAFETY: the `String` Phoenix just wrote, owned by the caller.
         let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
         let Ok(text) = std::str::from_utf8(bytes) else { return };
-        if let Some(changed) = rewrite(text)
+        // A test may keep the account out of voice (see `test_account.rs`).
+        let held = crate::test_account::held_back(text);
+        let voice = held.is_some();
+        if let Some(changed) = held.or_else(|| rewrite(text))
             && !crate::send::replace(address, &changed)
         {
-            log("presence", "WARN", "the changed presence could not be put in place");
+            let what = if voice { "a voice state update could not be held back" } else { "the changed presence could not be put in place" };
+            log("presence", if voice { "ERROR" } else { "WARN" }, what);
         }
     });
     result

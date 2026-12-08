@@ -12,7 +12,10 @@
 //! A place is where the thing was when Phoenix last laid it out. A page
 //! that is no longer drawn leaves its places behind, so a place is only
 //! asked about for a thing known to be on screen: a field that has the
-//! keyboard, or one Phoenix has just said was clicked.
+//! keyboard, or one Phoenix has just said was clicked. Each time a thing is
+//! laid out is counted as well, so a thing can be told to be on screen now:
+//! Phoenix lays its window out again when a mouse button goes down on one
+//! of its buttons, and what is laid out after the press is there.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -28,6 +31,8 @@ pub(crate) enum What<'a> {
     Options(&'a str),
     /// The first option drawn of that list, which scrolls with it.
     FirstOption(&'a str),
+    /// A slider's track, all of it.
+    Slider(&'a str),
 }
 
 /// Where a thing is in the window, in the pixels pages are laid out in.
@@ -62,11 +67,15 @@ const TAGS: usize = 0x100 - FIRST_TAG as usize;
 /// What each tag is on, and where that was last laid out.
 struct Tagged {
     slots: [Option<(What<'static>, Option<Place>)>; TAGS],
+    /// When each was last laid out, by [`clock`].
+    laid: [u64; TAGS],
     /// The slot given out next when a new thing is tagged.
     next: usize,
 }
 
-static TAGGED: Mutex<Tagged> = Mutex::new(Tagged { slots: [None; TAGS], next: 0 });
+static TAGGED: Mutex<Tagged> = Mutex::new(Tagged { slots: [None; TAGS], laid: [0; TAGS], next: 0 });
+/// How many times a tagged thing has been laid out.
+static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `Window::insert_hitbox(out, window, &bounds, behavior) -> out`.
 type InsertHitbox = unsafe extern "C" fn(*mut u8, *mut u8, *const [f32; 4], u8) -> *mut u8;
@@ -102,6 +111,7 @@ pub(crate) fn tag(what: What<'static>) -> Option<u8> {
             let slot = tagged.next;
             tagged.next = (slot + 1) % TAGS;
             tagged.slots[slot] = Some((what, None));
+            tagged.laid[slot] = 0;
             slot
         }
     };
@@ -111,6 +121,25 @@ pub(crate) fn tag(what: What<'static>) -> Option<u8> {
 /// Where `what` was last laid out.
 pub(crate) fn place(what: What<'_>) -> Option<Place> {
     tagged().slots.iter().flatten().find(|(held, _)| *held == what).and_then(|(_, place)| *place)
+}
+
+/// The count of things laid out so far: what [`laid_since`] is asked with.
+pub(crate) fn clock() -> u64 {
+    CLOCK.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether `what` has been laid out since `clock` read `since`.
+pub(crate) fn laid_since(what: What<'_>, since: u64) -> bool {
+    let tagged = tagged();
+    tagged.slots.iter().zip(tagged.laid).any(|(slot, laid)| slot.is_some_and(|(held, place)| held == what && place.is_some()) && laid > since)
+}
+
+/// The slider whose track, where it was last laid out, holds the point.
+pub(crate) fn slider_at(x: f32, y: f32) -> Option<&'static str> {
+    tagged().slots.iter().flatten().find_map(|&(what, place)| match what {
+        What::Slider(key) if place.is_some_and(|place| place.holds(x, y)) => Some(key),
+        _ => None,
+    })
 }
 
 /// Has `told` hear of every tagged thing laid out somewhere new. It runs
@@ -123,7 +152,9 @@ pub(crate) fn watch(told: fn(What<'static>)) {
 fn note(tag: u8, place: Place) {
     let moved = {
         let mut tagged = tagged();
-        let Some((what, held)) = tagged.slots[usize::from(tag - FIRST_TAG)].as_mut() else { return };
+        let slot = usize::from(tag - FIRST_TAG);
+        tagged.laid[slot] = CLOCK.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let Some((what, held)) = tagged.slots[slot].as_mut() else { return };
         let moved = *held != Some(place);
         *held = Some(place);
         moved.then_some(*what)
@@ -181,5 +212,20 @@ mod tests {
         assert!(!place.holds(120.0, 80.0));
         assert!(!place.holds(120.0, 55.0));
         assert!(!place.holds(260.0, 70.0));
+    }
+
+    #[test]
+    fn what_is_laid_out_after_a_moment_is_told_from_what_was_before() {
+        // A slot of this test's own, as a tag given out would be.
+        let what = What::Slider("placed-test-slider");
+        let slot = TAGS - 1;
+        tagged().slots[slot] = Some((what, None));
+        let before = clock();
+        assert!(!laid_since(what, before) && slider_at(20.0, 20.0) != Some("placed-test-slider"));
+        note(FIRST_TAG + slot as u8, Place { left: 10.0, top: 10.0, width: 100.0, height: 20.0, seen: [0.0, 0.0, 500.0, 500.0] });
+        assert!(laid_since(what, before) && !laid_since(what, clock()));
+        assert_eq!(slider_at(20.0, 20.0), Some("placed-test-slider"));
+        assert_eq!(slider_at(200.0, 20.0), None);
+        tagged().slots[slot] = None;
     }
 }

@@ -248,26 +248,36 @@ fn restored(window: HWND, area: Area, read: &dyn Fn(&str) -> Result<Capture>, ca
 /// With `surfaces` at its default, three quarters, Phoenix's surfaces are
 /// three parts their own colour (`plain`, captured without a theme) and one
 /// part the image, however many of them Phoenix paints over one another.
+/// The cards over them stay as they are: the Friends page lists what
+/// friends are doing as cards, as many as there are that day, so how much
+/// of the window is cards is not the test's to say.
 fn tinted(window: HWND, plain: &Capture, read: &dyn Fn(&str) -> Result<Capture>, captures: &Path) -> Result {
-    /// The share of the surfaces that may be off: the inside of an avatar or
-    /// an icon, a card over the panels, what changed between the captures.
-    const LIMIT: f32 = 0.1;
+    /// The share of the surfaces that may be neither: the inside of an
+    /// avatar or an icon, what changed between the captures.
+    const LIMIT: f32 = 0.05;
+    /// The least of the surfaces the image shows through: the panels.
+    const PANELS: f32 = 0.7;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         rest(window);
         let capture = read("tinted")?;
-        let even = veiled(plain, &capture);
-        if even >= 1.0 - LIMIT {
+        let [even, solid] = surfaces(plain, &capture, 0.75);
+        let neither = (1.0 - even - solid).max(0.0);
+        if even >= PANELS && neither <= LIMIT {
             println!(
-                "A theme with default surfaces shows the image evenly through the interface ({:.0}% of its surfaces a quarter image).",
-                even * 100.0
+                "A theme with default surfaces shows the image evenly through the interface ({:.0}% of its surfaces a quarter image, {:.0}% cards that stay solid, {:.1}% neither).",
+                even * 100.0,
+                solid * 100.0,
+                neither * 100.0
             );
             return Ok(());
         }
         if Instant::now() > deadline {
             return Err(format!(
-                "a theme with default surfaces did not show the image evenly: {:.0}% of the interface's surfaces are a quarter image. Captures: {} and {}",
+                "a theme with default surfaces did not show the image evenly: {:.0}% of the interface's surfaces are a quarter image, {:.0}% are as without a theme and {:.1}% are neither. Captures: {} and {}",
                 even * 100.0,
+                solid * 100.0,
+                neither * 100.0,
                 captures.join("plain.bmp").display(),
                 captures.join("tinted.bmp").display(),
             ));
@@ -324,14 +334,8 @@ fn cards(window: HWND, plain: &Capture, read: &dyn Fn(&str) -> Result<Capture>, 
 }
 
 /// Of `plain`'s flat pixels (a surface, not text or the edge of anything),
-/// the share that in `veiled` are three parts that colour and one part
-/// magenta.
-fn veiled(plain: &Capture, veiled: &Capture) -> f32 {
-    surfaces(plain, veiled, 0.75)[0]
-}
-
-/// Of `plain`'s flat pixels, the shares that in `veiled` are `opacity` of
-/// that colour over magenta, and that are that colour alone.
+/// the shares that in `veiled` are `opacity` of that colour over magenta,
+/// and that are that colour alone.
 fn surfaces(plain: &Capture, veiled: &Capture, opacity: f32) -> [f32; 2] {
     if (plain.width, plain.height) != (veiled.width, veiled.height) {
         return [0.0; 2];
@@ -442,7 +446,7 @@ fn activate(themes: &Path, id: Option<&str>) -> Result {
 }
 
 /// A 24-bit bottom-up BMP of one RGB colour.
-fn bmp(width: u32, height: u32, [red, green, blue]: [u8; 3]) -> Vec<u8> {
+pub(crate) fn bmp(width: u32, height: u32, [red, green, blue]: [u8; 3]) -> Vec<u8> {
     let row = (width * 3).next_multiple_of(4);
     let mut file = Vec::new();
     file.extend_from_slice(b"BM");

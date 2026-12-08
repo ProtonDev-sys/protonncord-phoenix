@@ -133,7 +133,7 @@ impl Ui<'_> {
         Ok((capture, lines))
     }
 
-    fn failure(&self, what: &str, name: &str, lines: &[Line]) -> String {
+    pub(crate) fn failure(&self, what: &str, name: &str, lines: &[Line]) -> String {
         let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         format!(
             "{what}. Capture: {}\n{}",
@@ -388,7 +388,7 @@ impl Ui<'_> {
     /// Types `text` into the search field that shows `shown`, its
     /// placeholder or what was typed in it before: a click on it, as many
     /// Backspaces as it holds, then the characters.
-    fn search(&self, shown: &str, text: &str, name: &str) -> Result {
+    pub(crate) fn search(&self, shown: &str, text: &str, name: &str) -> Result {
         let (x, y) = self.wait_for(|line| line == shown, &format!("the field that shows {shown}"), name)?.center();
         screen::click(self.window, x, y);
         thread::sleep(Duration::from_millis(400));
@@ -420,7 +420,7 @@ impl Ui<'_> {
     }
 
     /// Waits until no line reads `text`.
-    fn gone(&self, text: &str, what: &str, name: &str) -> Result {
+    pub(crate) fn gone(&self, text: &str, what: &str, name: &str) -> Result {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let (_, lines) = self.read(name)?;
@@ -678,10 +678,12 @@ impl Ui<'_> {
             // a letter in the reading of the whole window now and then.
             let (capture, mut lines) = self.read(&open)?;
             lines.extend(self.read_closely(&capture)?);
-            let listed = lines
-                .iter()
-                .filter(|line| line.y > dropdown.bottom && line.right > dropdown.x - 260 && loose(&line.text) == loose(option))
-                .min_by_key(|line| line.y);
+            let options = || lines.iter().filter(|line| line.right > dropdown.x - 260 && loose(&line.text) == loose(option));
+            // Under its button, or over it where there is no room under.
+            let listed = options()
+                .filter(|line| line.y > dropdown.bottom)
+                .min_by_key(|line| line.y)
+                .or_else(|| options().filter(|line| line.bottom < dropdown.y && dropdown.y - line.bottom < 420).max_by_key(|line| line.y));
             if let Some(listed) = listed {
                 let (x, y) = listed.center();
                 screen::click(self.window, x, y);
@@ -781,7 +783,7 @@ impl Ui<'_> {
 /// letter where the two differ only in size, and drops or adds spaces.
 /// Text as compared with what OCR reads: no spaces, any case, and an l the
 /// same as an I, which OCR mixes up in small type ("OpenAl").
-fn loose(text: &str) -> String {
+pub(crate) fn loose(text: &str) -> String {
     text.chars()
         .filter(|letter| !letter.is_whitespace())
         .map(|letter| match letter.to_ascii_lowercase() {
@@ -1395,6 +1397,28 @@ pub fn shots() -> Result {
     ui.wait_for(|text| text == "Translate", "what its letter keys typed into the search", "field-keys")?;
     ui.gone("Animalese", "letter keys typed after what was selected", "field-keys")?;
     println!("Letter keys pressed in a field type their letters, as a keyboard's do.");
+    // Ctrl and Shift held as Windows itself reports them to Phoenix's
+    // thread, where the steps above had the host told they were.
+    const VK_SHIFT: usize = 0x10;
+    const VK_CONTROL: usize = 0x11;
+    const VK_HOME: usize = 0x24;
+    const VK_LSHIFT: usize = 0xa0;
+    const VK_LCONTROL: usize = 0xa2;
+    screen::press_with_key_state(ui.window, &[VK_CONTROL, VK_LCONTROL], VK_A, 0x1e)?;
+    screen::type_keys(ui.window, "animal");
+    ui.wait_for(|text| text == "Animalese", "what was typed after Ctrl+A with Ctrl in Windows' key state", "field-key-state")?;
+    ui.gone("Translate", "Ctrl in Windows' key state did not select the search", "field-key-state")?;
+    screen::press_with_key_state(ui.window, &[VK_SHIFT, VK_LSHIFT], VK_HOME, 0x47)?;
+    ui.read("field-key-state-selected")?;
+    screen::press_key(ui.window, VK_DELETE, 0x53);
+    ui.wait_for(|text| text == "AlwaysTrust", "every plugin once Shift+Home and Delete emptied the search", "field-key-state-emptied")?;
+    println!("Ctrl and Shift select in a field when Windows' own key state says they are held.");
+    // What an input method finished composing, left in the window's input
+    // context as one leaves it.
+    screen::compose(ui.window, "transl")?;
+    ui.wait_for(|text| text == "Translate", "what an input method composed in the search", "field-composed")?;
+    ui.gone("AlwaysTrust", "an input method's text did not reach the search", "field-composed")?;
+    println!("Text an input method finished composing is typed into the focused field.");
     println!("A click puts a field's caret where it lands, Shift+click and a drag select, a double click takes a word and a third everything.");
     ui.open("Diagnostics")?;
     ui.wait_for(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;

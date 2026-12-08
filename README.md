@@ -34,7 +34,7 @@ logs\latest.log
 Both folders are watched: drop a folder in, replace a file or flip a switch, and it applies within about half a second. Nothing needs a restart. **Open folder** on each page opens the folder.
 
 - **[Plugin API](docs/plugin-api.md)**: write a plugin in Rust (`protoncord-phoenix-api`) or C and C++ ([protoncord_plugin.h](include/protoncord_plugin.h)).
-- **[Themes](docs/themes.md)**: the `theme.json` format, colours and background images.
+- **[Themes](docs/themes.md)**: make one in the app with **New theme** on the Themes page, or write its `theme.json`: colours, fonts and background images.
 - [Bundled plugins](docs/plugins.md): what ships with the setup program and how to set each up.
 
 Bundled plugins start switched off.

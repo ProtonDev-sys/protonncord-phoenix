@@ -46,6 +46,8 @@ mod profiles;
 mod projection;
 mod quests;
 mod reactions;
+mod recipe;
+mod theme_edit;
 mod render;
 mod requests;
 mod reveal;
@@ -61,6 +63,7 @@ mod sites;
 mod spotify;
 mod spotify_sync;
 mod startup;
+mod test_account;
 mod test_input;
 mod text_size;
 mod theme;
@@ -257,6 +260,7 @@ fn initialize_pre_entry() {
     startup::prepare();
     probe::install();
     test_input::install();
+    test_account::install();
     // SAFETY: starts the background worker thread; runs after pre-entry hooks
     // are in place and without holding the Windows loader lock.
     unsafe {
