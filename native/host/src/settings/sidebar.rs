@@ -529,13 +529,13 @@ pub(super) unsafe fn install_hooks(
 ) -> Result<(), String> {
     // SAFETY: the detours have the hooked functions' exact ABIs.
     unsafe {
-        let render = patches.hook(located.render, render_detour as *const () as usize)?;
+        let render = patches.hook(located.render, protoncord_hook::detour!(render_detour, 6))?;
         ORIGINAL_RENDER
             .set(std::mem::transmute::<usize, Render>(render))
             .map_err(|_| "settings renderer already installed")?;
         match located.nav {
             NavHook::Function(nav) => {
-                let nav = patches.hook(nav, nav_detour as *const () as usize)?;
+                let nav = patches.hook(nav, protoncord_hook::detour!(nav_detour, 6))?;
                 ORIGINAL_NAV
                     .set(std::mem::transmute::<usize, BuildNav>(nav))
                     .map_err(|_| "settings sidebar already installed")?;

@@ -106,12 +106,12 @@ pub(crate) fn find_home(anchors: &settings::Anchors) -> Site {
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     // SAFETY: the plan checked the two four-argument quest bar builders.
     unsafe {
-        let original = protoncord_hook::hook(image, plan.bar, render as *const () as usize)?;
+        let original = protoncord_hook::hook(image, plan.bar, protoncord_hook::detour!(render, 4))?;
         let _ = ORIGINAL.set(std::mem::transmute::<usize, Render>(original));
         let original =
-            protoncord_hook::hook(image, plan.bounty, render_bounty as *const () as usize)?;
+            protoncord_hook::hook(image, plan.bounty, protoncord_hook::detour!(render_bounty, 4))?;
         let _ = BOUNTY.set(std::mem::transmute::<usize, Render>(original));
-        let original = protoncord_hook::hook(image, plan.home, render_home as *const () as usize)?;
+        let original = protoncord_hook::hook(image, plan.home, protoncord_hook::detour!(render_home, 4))?;
         let _ = HOME.set(std::mem::transmute::<usize, Render>(original));
     }
     Ok(())

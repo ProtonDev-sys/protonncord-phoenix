@@ -1234,49 +1234,49 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         let build_timeline = protoncord_hook::hook(
             image,
             plan.build_timeline,
-            build_timeline_detour as *const () as usize,
+            protoncord_hook::detour!(build_timeline_detour, 7),
         )?;
         let spam_redaction = protoncord_hook::hook(
             image,
             plan.spam_redaction,
-            spam_redaction_detour as *const () as usize,
+            protoncord_hook::detour!(spam_redaction_detour, 2),
         )?;
         let as_slices = protoncord_hook::hook(
             image,
             plan.as_slices,
-            as_slices_detour as *const () as usize,
+            protoncord_hook::detour!(as_slices_detour, 2),
         )?;
         let timeline_tick = protoncord_hook::hook(
             image,
             plan.timeline_tick,
-            timeline_tick_detour as *const () as usize,
+            protoncord_hook::detour!(timeline_tick_detour, 3),
         )?;
         let update_read_state = protoncord_hook::hook(
             image,
             plan.update_read_state,
-            update_read_state_detour as *const () as usize,
+            protoncord_hook::detour!(update_read_state_detour, 3),
         )?;
         let update_last_msg = protoncord_hook::hook(
             image,
             plan.update_last_msg,
-            update_last_msg_detour as *const () as usize,
+            protoncord_hook::detour!(update_last_msg_detour, 2),
         )?;
         let update_dm_unread = protoncord_hook::hook(
             image,
             plan.update_dm_unread,
-            update_dm_unread_detour as *const () as usize,
+            protoncord_hook::detour!(update_dm_unread_detour, 2),
         )?;
         let should_notify = protoncord_hook::hook(
             image,
             plan.should_notify,
-            should_notify_detour as *const () as usize,
+            protoncord_hook::detour!(should_notify_detour, 2),
         )?;
         // `should_play_sound` has 13 movable prologue bytes and clobbers eax
         // immediately (`xor eax, eax`), so use the 12-byte scratch-RAX jump.
         let should_sound = protoncord_hook::hook::hook_with_scratch_rax(
             image,
             plan.should_sound,
-            should_sound_detour as *const () as usize,
+            protoncord_hook::detour!(should_sound_detour, 4),
         )?;
         Hooks {
             build_timeline: std::mem::transmute::<usize, BuildTimelineFn>(build_timeline),

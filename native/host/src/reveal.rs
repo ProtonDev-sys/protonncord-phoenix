@@ -208,9 +208,9 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     // SAFETY: forwarded from caller; both targets verified with identical 4-arg Win64 ABI.
     unsafe {
         let parse_tramp =
-            protoncord_hook::hook(image, plan.parse_md, parse_md_detour as *const () as usize)?;
+            protoncord_hook::hook(image, plan.parse_md, protoncord_hook::detour!(parse_md_detour, 4))?;
         let old_tramp =
-            protoncord_hook::hook(image, plan.old_md, old_md_detour as *const () as usize)?;
+            protoncord_hook::hook(image, plan.old_md, protoncord_hook::detour!(old_md_detour, 6))?;
         let _ = PARSE_MD_ORIG.set(std::mem::transmute::<usize, ParseMarkdownFn>(parse_tramp));
         let _ = OLD_MD_ORIG.set(std::mem::transmute::<usize, OldMarkdownFn>(old_tramp));
     }

@@ -214,7 +214,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the function; the detour
     // has its signature and passes every argument on.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], gif_pick_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(gif_pick_detour, 10))? };
     GIF_PICK.store(original, Ordering::Release);
     Ok(())
 }
@@ -303,7 +303,7 @@ fn check_stickers(image: &Image, sites: &[usize]) -> Result<(), String> {
 unsafe fn install_stickers(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the function; the detour
     // has its signature and passes every argument on.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], sticker_pick_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(sticker_pick_detour, 10))? };
     STICKER_PICK.store(original, Ordering::Release);
     Ok(())
 }

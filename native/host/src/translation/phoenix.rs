@@ -826,12 +826,12 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         let _ = ID.set(std::mem::transmute::<usize, IdFn>(plan.item_id));
         let _ = ICON_IDS.set(plan.icons);
         let _ = LAYOUT.set(plan.layout);
-        let orig = protoncord_hook::hook(image, plan.menu, menu as *const () as usize)?;
+        let orig = protoncord_hook::hook(image, plan.menu, protoncord_hook::detour!(menu, 8))?;
         let _ = MENU.set(std::mem::transmute::<usize, MenuFn>(orig));
-        let orig = protoncord_hook::hook(image, plan.append, append as *const () as usize)?;
+        let orig = protoncord_hook::hook(image, plan.append, protoncord_hook::detour!(append, 2))?;
         let _ = APPEND.set(std::mem::transmute::<usize, AppendFn>(orig));
         let translate = match plan.parse {
-            Ok((target, id)) => protoncord_hook::hook(image, target, parse as *const () as usize)
+            Ok((target, id)) => protoncord_hook::hook(image, target, protoncord_hook::detour!(parse, 5))
                 .map(|orig| {
                     let _ = KEY_ID.set(id);
                     let _ = PARSE.set(std::mem::transmute::<usize, ParseFn>(orig));
@@ -848,19 +848,19 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
                 let open_orig = protoncord_hook::hook(
                     image,
                     open_target,
-                    inlined_profile_role_open as *const () as usize,
+                    protoncord_hook::detour!(inlined_profile_role_open, 6),
                 )?;
                 let _ = PROFILE_ROLE_OPEN.set(std::mem::transmute::<usize, OpenMenuFn>(open_orig));
                 let orig = protoncord_hook::hook(
                     image,
                     site,
-                    inlined_profile_role_closure as *const () as usize,
+                    protoncord_hook::detour!(inlined_profile_role_closure, 10),
                 )?;
                 let _ = OTHER[index].set(std::mem::transmute::<usize, OtherFn>(orig));
                 menus::support(OTHER_MENUS[index]);
                 return Ok(());
             }
-            let orig = protoncord_hook::hook(image, site, OTHER_DETOURS[index] as usize)?;
+            let orig = protoncord_hook::hook(image, site, protoncord_hook::Detour::of(OTHER_DETOURS[index]))?;
             let _ = OTHER[index].set(std::mem::transmute::<usize, OtherFn>(orig));
             menus::support(OTHER_MENUS[index]);
             Ok(())

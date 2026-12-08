@@ -989,11 +989,11 @@ pub(crate) fn plan(
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     set_message_layout(plan.layout.is_v2);
     let (row_orig, equal_orig) = unsafe {
-        let row = protoncord_hook::hook(image, plan.row, row_detour as *const () as usize)?;
+        let row = protoncord_hook::hook(image, plan.row, protoncord_hook::detour!(row_detour, 11))?;
         let equal = protoncord_hook::hook::hook_with_scratch_rax(
             image,
             plan.equal,
-            equal_detour as *const () as usize,
+            protoncord_hook::detour!(equal_detour, 2),
         )?;
         (
             std::mem::transmute::<usize, RowFn>(row),
@@ -1053,7 +1053,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             // SAFETY: as for the row hook, nothing runs this function yet,
             // and `viewer_at` checked the function the trampoline continues.
             let orig = unsafe {
-                let orig = protoncord_hook::hook(image, site, viewer_detour as *const () as usize)?;
+                let orig = protoncord_hook::hook(image, site, protoncord_hook::detour!(viewer_detour, 5))?;
                 std::mem::transmute::<usize, ViewerFn>(orig)
             };
             VIEWER_ORIG

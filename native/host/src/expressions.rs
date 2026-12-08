@@ -432,9 +432,9 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs either function; each
     // detour has the function's signature and passes every argument on.
     unsafe {
-        let original = protoncord_hook::hook(image, sites[1], cut_detour as *const () as usize)?;
+        let original = protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(cut_detour, 2))?;
         LIMIT.store(original, Ordering::Release);
-        let original = protoncord_hook::hook(image, sites[0], search_detour as *const () as usize)?;
+        let original = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(search_detour, 12))?;
         SEARCH.store(original, Ordering::Release);
     }
     Ok(())

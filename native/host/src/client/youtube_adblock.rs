@@ -174,7 +174,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the function; the
     // detour has its ABI.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], add as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::Detour::of(add as unsafe extern "C-unwind" fn(_, _, _, _) -> _))? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
 }

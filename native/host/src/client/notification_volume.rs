@@ -164,7 +164,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // takes and passes on the function's two arguments; the preview's stub
     // keeps every register and stack argument for the original.
     unsafe {
-        PLAY_ORIGINAL.store(protoncord_hook::hook(image, sites[0], play as *const () as usize)?, Ordering::Release);
+        PLAY_ORIGINAL.store(protoncord_hook::hook(image, sites[0], protoncord_hook::Detour::of(play as unsafe extern "C-unwind" fn(_, _) -> _))?, Ordering::Release);
         PREVIEW_ORIGINAL.store(protoncord_hook::hook(image, sites[1], preview_stub as *const () as usize)?, Ordering::Release);
     }
     *PREVIEW_SITE.lock().unwrap_or_else(PoisonError::into_inner) = Some(sites[2]);

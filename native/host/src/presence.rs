@@ -729,9 +729,9 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the functions; each
     // detour has its function's signature and passes every argument on.
     unsafe {
-        let text = protoncord_hook::hook(image, sites[0], text_detour as *const () as usize)?;
+        let text = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(text_detour, 2))?;
         TEXT.store(text, Ordering::Release);
-        let send = protoncord_hook::hook(image, sites[1], send_detour as *const () as usize)?;
+        let send = protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(send_detour, 3))?;
         SEND.store(send, Ordering::Release);
         // The stub keeps every register and stack argument for the handler.
         let sessions = protoncord_hook::hook(image, sites[2], sessions_stub as *const () as usize)?;

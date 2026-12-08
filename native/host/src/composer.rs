@@ -920,12 +920,12 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         let render = protoncord_hook::hook(
             image,
             plan.render,
-            composer_render_detour as *const () as usize,
+            protoncord_hook::detour!(composer_render_detour, 6),
         )?;
         let when_apps = protoncord_hook::hook(
             image,
             plan.when_apps,
-            when_apps_detour as *const () as usize,
+            protoncord_hook::detour!(when_apps_detour, 4),
         )?;
         (render, when_apps)
     };

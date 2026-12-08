@@ -117,7 +117,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the loader; `load` takes
     // and passes on its three arguments.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], load as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::Detour::of(load as unsafe extern "C-unwind" fn(_, _, _) -> _))? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
 }

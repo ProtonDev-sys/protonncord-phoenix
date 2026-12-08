@@ -102,7 +102,7 @@ pub(crate) fn plan(image: &Image, site: &Site) -> Result<usize, String> {
 pub(crate) unsafe fn install(image: &Image, function: usize) -> Result<(), String> {
     // SAFETY: forwarded from the caller; the detour has the function's ABI.
     unsafe {
-        let original = protoncord_hook::hook(image, function, editable_text as *const () as usize)?;
+        let original = protoncord_hook::hook(image, function, protoncord_hook::detour!(editable_text, 4))?;
         let _ = ORIGINAL.set(std::mem::transmute::<usize, Function>(original));
     }
     Ok(())

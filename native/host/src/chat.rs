@@ -154,7 +154,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the render; the detour
     // has its signature.
-    let original = unsafe { protoncord_hook::hook(image, sites[1], render_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(render_detour, 4))? };
     RENDER.store(original, Ordering::Release);
     PANE_JUMP.store(sites[0], Ordering::Release);
     Ok(())

@@ -92,7 +92,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the function; the detour
     // has its signature.
     unsafe {
-        let original = protoncord_hook::hook(image, sites[0], length_check as *const () as usize)?;
+        let original = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(length_check, 4))?;
         let _ = ORIGINAL.set(std::mem::transmute::<usize, Check>(original));
     }
     Ok(())

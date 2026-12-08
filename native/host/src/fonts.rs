@@ -270,7 +270,7 @@ pub(crate) fn plan(image: &Image, site: &Site) -> Result<usize, String> {
 /// Must be called before Phoenix's entry point while no thread runs it.
 pub(crate) unsafe fn install(image: &Image, function: usize) -> Result<(), String> {
     // SAFETY: forwarded from the caller; the detour has resolve_font's ABI.
-    let original = unsafe { protoncord_hook::hook(image, function, resolve_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, function, protoncord_hook::detour!(resolve_detour, 2))? };
     // SAFETY: the trampoline calls the original with the same ABI.
     let original = unsafe { std::mem::transmute::<usize, ResolveFn>(original) };
     ORIGINAL.set(original).map_err(|_| "the font hook was installed twice".to_owned())

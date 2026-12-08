@@ -775,6 +775,49 @@ pub fn open(plugins: &[&str]) -> Result {
     Ok(())
 }
 
+/// Sends `count` lines to the test conversation with no plugin on, and
+/// fails if Discord answered any of Phoenix's requests 401 meanwhile, by
+/// Phoenix's own log. A request built without the account's authorization
+/// is answered so: the host's gate on the request builder once left the
+/// builder's fifth argument to chance (see `protoncord_hook::arguments`).
+pub fn soak(count: usize) -> Result {
+    files::build()?;
+    let home = files::test_home("live-soak")?;
+    let log = crate::phoenix::test_data()?.join("logs").join("libdiscord.log");
+    let before = fs::metadata(&log).map_or(0, |file| file.len());
+    let phoenix = Phoenix::launch(&home, &[])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    let captures = home.join("captures");
+    fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let (window, _) = open_conversation(&phoenix, &captures, "soak")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    crate::catalogue::send_in_the_open_dm(window, &captures, "soak-first", &format!("soak 1 of {count}"))?;
+    for index in 2..=count {
+        screen::type_text(window, &format!("soak {index} of {count} {stamp}"));
+        thread::sleep(Duration::from_millis(700));
+        screen::press_enter(window);
+        // Discord takes five messages in five seconds from one account.
+        thread::sleep(Duration::from_millis(1800));
+    }
+    thread::sleep(Duration::from_secs(4));
+    let shown = screen::capture(window)?;
+    shown.save(&captures.join("soak-sent.bmp"));
+    let lines = screen::read_text(&shown)?;
+    let last = format!("soak {count} of {count}");
+    if count > 1 && !lines.iter().any(|line| line.text.contains(&last)) {
+        return Err(format!("\"{last}\" is not shown; see soak-sent.bmp"));
+    }
+    let written = fs::read(&log).map_err(|error| format!("cannot read {}: {error}", log.display()))?;
+    // The log starts again when it is full.
+    let new = String::from_utf8_lossy(written.get(before as usize..).unwrap_or(&written)).into_owned();
+    let refused = new.lines().filter(|line| line.contains("401: Unauthorized")).count();
+    println!("Sent {count} lines; Discord answered {refused} of Phoenix's requests 401.");
+    if refused > 0 {
+        return Err(format!("Discord answered {refused} requests 401; see {}", log.display()));
+    }
+    Ok(())
+}
+
 /// The server a check that needs server roles reads: `PROTONCORD_LIVE_SERVER`,
 /// else the file `.protonncord\live-server` in the user's profile, else the
 /// first server in the server list that opens a text channel. Only its name

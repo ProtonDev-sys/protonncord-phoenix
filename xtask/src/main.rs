@@ -63,6 +63,8 @@ Usage: cargo xtask <command>
   live-translate       Pick languages in Translate's menu, send and translate in the @Protonn test DM
   live-open [plugin..] Open the @Protonn test DM with only those bundled plugins on, and
                        say whether its messages loaded; sends nothing
+  live-soak [lines]    Send lines (12) in the @Protonn test DM with no plugin on; fails
+                       if Discord answered any request 401
   startup-time [runs]  Compare Phoenix's window time with and without ProtonnCord
   plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
                        separate Phoenix and check its log
@@ -82,7 +84,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-open" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-open" | "live-soak" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -116,6 +118,8 @@ fn main() -> ExitCode {
         ["live-menu"] => live::menu(),
         ["live-translate"] => live::translate(),
         ["live-open", plugins @ ..] => live::open(plugins),
+        ["live-soak"] => live::soak(12),
+        ["live-soak", count] => count.parse().map_err(|_| "live-soak takes a number of lines".to_owned()).and_then(live::soak),
         ["e2e"] => e2e::run(),
         ["update-check"] => e2e::update(),
         ["shots"] => e2e::shots(),

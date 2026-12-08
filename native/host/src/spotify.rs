@@ -250,25 +250,25 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         let original = protoncord_hook::hook(
             image,
             plan.auto_pause,
-            auto_pause_detour as *const () as usize,
+            protoncord_hook::detour!(auto_pause_detour, 1),
         )?;
         let _ = AUTO_PAUSE.set(std::mem::transmute::<usize, AutoPauseFn>(original));
         match plan.shape {
             Shape::Block => {
                 let original =
-                    protoncord_hook::hook(image, plan.premium, block_detour as *const () as usize)?;
+                    protoncord_hook::hook(image, plan.premium, protoncord_hook::detour!(block_detour, 3))?;
                 let _ = BLOCK.set(std::mem::transmute::<usize, BlockFn>(original));
             }
             Shape::Split => {
                 let original =
-                    protoncord_hook::hook(image, plan.premium, split_detour as *const () as usize)?;
+                    protoncord_hook::hook(image, plan.premium, protoncord_hook::detour!(split_detour, 5))?;
                 let _ = SPLIT.set(std::mem::transmute::<usize, SplitFn>(original));
             }
             Shape::Stack5 => {
                 let original = protoncord_hook::hook(
                     image,
                     plan.premium,
-                    stack5_detour as *const () as usize,
+                    protoncord_hook::detour!(stack5_detour, 6),
                 )?;
                 let _ = STACK5.set(std::mem::transmute::<usize, Stack5Fn>(original));
             }

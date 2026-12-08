@@ -167,9 +167,9 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs either function; the
     // detours have their signatures.
     unsafe {
-        let style = protoncord_hook::hook(image, sites[0], text_style_detour as *const () as usize)?;
+        let style = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(text_style_detour, 2))?;
         let _ = TEXT_STYLE.set(std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8>(style));
-        let line = protoncord_hook::hook(image, sites[1], line_height_detour as *const () as usize)?;
+        let line = protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(line_height_detour, 1))?;
         let _ = LINE_HEIGHT.set(std::mem::transmute::<usize, unsafe extern "C" fn(*const u8) -> f32>(line));
     }
     Ok(())
