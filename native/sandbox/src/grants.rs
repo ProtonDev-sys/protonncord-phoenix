@@ -29,8 +29,9 @@ pub const MESSAGES: [&str; 8] = ["read", "read_selected", "send", "rewrite", "di
 /// What a plugin may learn of the account, each named under `account`.
 pub const ACCOUNT: [&str; 7] = ["identity", "conversations", "profiles", "friends", "activity", "expressions", "sessions"];
 /// The parts of Discord's API a plugin may use as the user, each named
-/// under `api`.
-pub const API: [&str; 1] = ["quests"];
+/// under `api`. `any` is every request but the ones that sign in, change
+/// what keeps the account the user's, or spend money.
+pub const API: [&str; 2] = ["quests", "any"];
 /// What a plugin may change of Discord itself, each named under `discord`.
 pub const DISCORD: [&str; 4] = ["interface", "notifications", "connections", "requests"];
 /// What a plugin may do with the desktop, each named under `desktop`.

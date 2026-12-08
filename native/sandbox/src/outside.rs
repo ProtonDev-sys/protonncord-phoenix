@@ -1204,10 +1204,19 @@ impl Inner {
             host::SEND_INSERT_TEXT => {
                 let (channel, text) = (call.u64()?, call.str()?);
                 reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {
-                    if (table.struct_size as usize) < size_of::<SendApiV1>() {
+                    if (table.struct_size as usize) < std::mem::offset_of!(SendApiV1, set_ahead) {
                         return UNSUPPORTED;
                     }
                     (table.insert_text)(table.context, channel, PcStr::from_borrowed(text))
+                }));
+            }
+            host::SEND_SET_AHEAD => {
+                let ahead = call.u8()?;
+                reply.i32(self.with(protocol::SEND, |table: &SendApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<SendApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.set_ahead)(table.context, ahead)
                 }));
             }
             host::RENDER_SET_RENDERER => {
@@ -1262,6 +1271,23 @@ impl Inner {
                     (table.now_playing)(table.context, &sink)
                 });
                 reply.i32(status).str(&output.0);
+            }
+            host::ACTIONS_REQUEST => {
+                let (verb, path, body) = (call.str()?, call.str()?, call.str()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let mut answered = 0u32;
+                let status = self.with(protocol::ACTIONS, |table: &ActionsApiV1| unsafe {
+                    (table.request)(
+                        table.context,
+                        PcStr::from_borrowed(verb),
+                        PcStr::from_borrowed(path),
+                        PcStr::from_borrowed(body),
+                        &mut answered,
+                        &sink,
+                    )
+                });
+                reply.i32(status).u32(answered).str(&output.0);
             }
             host::AUDIO_SET_SOUND => {
                 let (name, contents) = (call.str()?, call.bytes()?);

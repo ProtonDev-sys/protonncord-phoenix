@@ -144,6 +144,39 @@ pub(super) unsafe extern "C" fn friend_invites(
     })
 }
 
+pub(super) unsafe extern "C" fn request(
+    context: *mut c_void,
+    method: PcStr,
+    path: PcStr,
+    body: PcStr,
+    http_status: *mut u32,
+    sink: *const TextSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        if http_status.is_null() || sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let (context, _guard) = match enter(context, "api:any") {
+            Ok(entered) => entered,
+            Err(status) => return status,
+        };
+        let (Ok(method), Ok(path), Ok(body)) =
+            (pc_str(method, "request method"), pc_str(path, "request path"), pc_str(body, "request body"))
+        else {
+            return INVALID_ARGUMENT;
+        };
+        match actions::request(method, path, (!body.is_empty()).then_some(body)) {
+            Ok((answered, text)) => {
+                // SAFETY: checked non-null above.
+                unsafe { *http_status = answered };
+                write_text(sink, &text);
+                OK
+            }
+            Err(error) => status(context, "make a request", error),
+        }
+    })
+}
+
 pub(super) unsafe extern "C" fn now_playing(context: *mut c_void, sink: *const TextSinkV1) -> Status {
     catch_host_status(|| {
         if sink.is_null() {

@@ -587,6 +587,11 @@ typedef struct pc_send_api_v1 {
      * must be showing, within five seconds of the user clicking something
      * of the plugin's. Since ABI 1.9: check struct_size. */
     pc_status (PC_CALL *insert_text)(void *context, uint64_t channel, pc_str text);
+    /* With 1, the send hook is called ahead of each new message too, on a
+     * thread nothing waits for, with a body holding only its content; its
+     * answer then is dropped. With 0, no longer. Appended to the 1.9 table:
+     * check struct_size. */
+    pc_status (PC_CALL *set_ahead)(void *context, uint8_t ahead);
 } pc_send_api_v1;
 
 /* Lookup "protoncord.client" (since 1.9) with the "client" capability: small
@@ -767,7 +772,15 @@ typedef struct pc_commands_api_v1 {
  * writes Discord's answer.
  * now_playing (account: activity) writes the track Spotify is playing for
  * the account as JSON (name, url, album, artists); PC_NOT_FOUND when
- * nothing is, PC_INVALID_STATE when no Spotify account is linked. */
+ * nothing is, PC_INVALID_STATE when no Spotify account is linked.
+ * request (api: any; appended after now_playing, check struct_size) makes
+ * a request to Discord's API as the user: method is GET, POST, PUT, PATCH
+ * or DELETE; path starts after the API's version, as "/users/@me", and may
+ * end in a query (at most PC_MAX_API_PATH bytes); body is JSON (at most
+ * PC_MAX_API_BODY bytes) or empty. It writes Discord's HTTP status and its
+ * answer, whatever the status. PC_DENIED for a request that signs in,
+ * changes what keeps the account the user's or spends money, and for one
+ * that would write to a conversation Secure Messaging protects. */
 #define PC_POST_NO_PINGS 1u
 #define PC_MAX_POST_TEXT 4000u
 #define PC_PIN_REMOVE 0u
@@ -776,6 +789,8 @@ typedef struct pc_commands_api_v1 {
 #define PC_FRIEND_INVITES_LIST 0u
 #define PC_FRIEND_INVITES_CREATE 1u
 #define PC_FRIEND_INVITES_REVOKE 2u
+#define PC_MAX_API_PATH 2048u
+#define PC_MAX_API_BODY (1u << 20)
 typedef struct pc_actions_api_v1 {
     uint32_t struct_size;
     uint32_t version;
@@ -785,6 +800,7 @@ typedef struct pc_actions_api_v1 {
     pc_status (PC_CALL *members)(void *context, pc_id channel, const pc_text_sink_v1 *sink);
     pc_status (PC_CALL *friend_invites)(void *context, uint32_t action, pc_str code, const pc_text_sink_v1 *sink);
     pc_status (PC_CALL *now_playing)(void *context, const pc_text_sink_v1 *sink);
+    pc_status (PC_CALL *request)(void *context, pc_str method, pc_str path, pc_str body, uint32_t *http_status, const pc_text_sink_v1 *sink);
 } pc_actions_api_v1;
 
 /* Lookup "protoncord.audio" (since 1.9) with the "audio" capability:
@@ -1575,7 +1591,7 @@ static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v1
 static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
 static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
 static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
-static_assert(sizeof(pc_send_api_v1) == 32, "unexpected pc_send_api_v1 layout");
+static_assert(sizeof(pc_send_api_v1) == 40, "unexpected pc_send_api_v1 layout");
 static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
@@ -1593,7 +1609,7 @@ static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 l
 static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
-static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
+static_assert(sizeof(pc_actions_api_v1) == 64, "unexpected pc_actions_api_v1 layout");
 static_assert(sizeof(pc_audio_api_v1) == 40, "unexpected pc_audio_api_v1 layout");
 static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");
@@ -1636,7 +1652,7 @@ _Static_assert(sizeof(pc_usb_interface_v1) == 72, "unexpected pc_usb_interface_v
 _Static_assert(sizeof(pc_devices_api_v1) == 72, "unexpected pc_devices_api_v1 layout");
 _Static_assert(sizeof(pc_request_rule_v1) == 24, "unexpected pc_request_rule_v1 layout");
 _Static_assert(sizeof(pc_requests_api_v1) == 32, "unexpected pc_requests_api_v1 layout");
-_Static_assert(sizeof(pc_send_api_v1) == 32, "unexpected pc_send_api_v1 layout");
+_Static_assert(sizeof(pc_send_api_v1) == 40, "unexpected pc_send_api_v1 layout");
 _Static_assert(sizeof(pc_client_api_v1) == 32, "unexpected pc_client_api_v1 layout");
 _Static_assert(sizeof(pc_render_api_v1) == 32, "unexpected pc_render_api_v1 layout");
 _Static_assert(sizeof(pc_theme_api_v1) == 48, "unexpected pc_theme_api_v1 layout");
@@ -1654,7 +1670,7 @@ _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 
 _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
 _Static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
-_Static_assert(sizeof(pc_actions_api_v1) == 56, "unexpected pc_actions_api_v1 layout");
+_Static_assert(sizeof(pc_actions_api_v1) == 64, "unexpected pc_actions_api_v1 layout");
 _Static_assert(sizeof(pc_audio_api_v1) == 40, "unexpected pc_audio_api_v1 layout");
 _Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
 _Static_assert(sizeof(pc_channels_api_v1) == 48, "unexpected pc_channels_api_v1 layout");

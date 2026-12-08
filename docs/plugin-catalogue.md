@@ -396,7 +396,7 @@ Needs: `protoncord.presence`, `net`, and the companion-process bridges in `captu
 | GameActivityToggle | A button beside the message box turns showing your game on and off | done |
 | XSOverlay | Discord notifications in the XSOverlay VR overlay | planned: the events are there, but XSOverlay listens on a local UDP port and `net` only makes HTTPS requests |
 | OrbolayBridge | Connect to the Orbolay overlay | planned: Orbolay listens on a local WebSocket, and `net` only makes HTTPS requests to public hosts |
-| DiscordMCP | A local MCP server for AI tools to use your Discord | planned: a plugin cannot run a server; the sandbox has no sockets |
+| DiscordMCP | AI tools that speak MCP use your Discord through a tool server the plugin provides: 100 tools to read, search, send, react, organise, follow events and moderate, each kind of action behind its own switch. See [DiscordMCP](discord-mcp.md) | done |
 | TriviaAI | A plugin that helps you answer trivia questions using AI | planned: needs an AI service's API key, which a check does not have |
 
 ## Appearance

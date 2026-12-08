@@ -770,7 +770,7 @@ pub fn run() -> Result {
     // The Developer page: what was found in this Phoenix, and the host's
     // own checks of what it gives plugins.
     ui.open("Developer")?;
-    ui.expect(|text| text == "Phoenix hooks", "the Developer page", "developer")?;
+    ui.expect(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;
     let (_, lines) = ui.read("developer")?;
     if lines.iter().any(|line| loose(&line.text) == loose("unavailable")) {
         return Err(ui.failure("the Developer page reports a hook that is not installed", "developer", &lines));
@@ -1088,7 +1088,7 @@ pub fn shots() -> Result {
     ui.search("Search plugins", "transl", "plugins-reset")?;
     ui.wait_for(|text| text == "Translate", "Translate found by the search", "plugins-search")?;
     ui.open("Developer")?;
-    ui.wait_for(|text| text == "Phoenix hooks", "the Developer page", "developer")?;
+    ui.wait_for(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;
     ui.press("Run checks", "developer")?;
     ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
     ui.open("Plugins")?;
@@ -1189,9 +1189,26 @@ pub fn shots() -> Result {
     }
     ui.read("plugin-off-changed")?;
     ui.back("plugin-off")?;
-    // Nobody has approved Secure Messaging here: its switch asks first.
+    // DiscordMCP's page: what tools may do, each a switch, and once it
+    // runs how to connect one. Its Copy buttons are left alone: the
+    // clipboard is the user's.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
-    ui.search("questify", "secure", "plugins-back")?;
+    // Not its whole name: the search box would then read as the plugin's row.
+    ui.search("questify", "discordm", "plugins-back")?;
+    ui.wait_for(|text| loose(text) == loose("DiscordMCP"), "DiscordMCP found by the search", "plugins-mcp")?;
+    ui.toggle("DiscordMCP", "plugins-mcp")?;
+    ui.phoenix.wait_for_log("[protonncord.discord-mcp] active", 1, Duration::from_secs(20))?;
+    ui.plugin_settings("DiscordMCP", "plugins-mcp")?;
+    ui.wait_for(|text| loose(text) == loose("What tools may do"), "DiscordMCP's switches", "discord-mcp")?;
+    ui.scroll_to("Connect a tool", true, "discord-mcp-connect")?;
+    ui.wait_for(|text| loose(text) == loose("No tool is connected"), "whether a tool is connected", "discord-mcp-connect")?;
+    ui.scroll_to("Clipboard", true, "discord-mcp-permissions")?;
+    ui.back("discord-mcp")?;
+    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
+    ui.toggle("DiscordMCP", "plugins-mcp-off")?;
+    ui.phoenix.wait_for_log("[protonncord.discord-mcp] unloaded", 1, Duration::from_secs(15))?;
+    // Nobody has approved Secure Messaging here: its switch asks first.
+    ui.search("discordm", "secure", "plugins-back")?;
     ui.wait_for(|text| text == "Secure Messaging", "Secure Messaging found by the search", "plugins-secure")?;
     ui.toggle("Secure Messaging", "plugins-secure")?;
     ui.wait_for(|text| loose(text) == "turnon", "what Secure Messaging asks for", "plugin-review")?;

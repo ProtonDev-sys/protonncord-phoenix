@@ -61,6 +61,7 @@ Usage: cargo xtask <command>
                        test DM: a dialog over the dimmed window that keeps the
                        mouse from what is under it, and scrolls; sends nothing
   live-translate       Pick languages in Translate's menu, send and translate in the @Protonn test DM
+  live-mcp             Drive DiscordMCP's tool server as an AI tool would, in the @Protonn test DM (needs Node.js)
   live-open [plugin..] Open the @Protonn test DM with only those bundled plugins on, and
                        say whether its messages loaded; sends nothing
   live-soak [lines]    Send lines (12) in the @Protonn test DM with no plugin on; fails
@@ -84,7 +85,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-open" | "live-soak" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-soak" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -117,6 +118,7 @@ fn main() -> ExitCode {
         ["live-forward"] => live::forward(),
         ["live-menu"] => live::menu(),
         ["live-translate"] => live::translate(),
+        ["live-mcp"] => live::mcp(),
         ["live-open", plugins @ ..] => live::open(plugins),
         ["live-soak"] => live::soak(12),
         ["live-soak", count] => count.parse().map_err(|_| "live-soak takes a number of lines".to_owned()).and_then(live::soak),

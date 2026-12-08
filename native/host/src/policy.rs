@@ -111,6 +111,20 @@ pub(crate) fn channel_protected(channel: u64) -> bool {
     }
 }
 
+/// Every conversation protected for some account, or `None` while the
+/// list is not known.
+pub(crate) fn protected_channels() -> Option<Vec<u64>> {
+    match &POLICY.read().unwrap_or_else(PoisonError::into_inner).state {
+        State::Ready(protected) => {
+            let mut channels: Vec<u64> = protected.iter().map(|&(_, channel)| channel).collect();
+            channels.sort_unstable();
+            channels.dedup();
+            Some(channels)
+        }
+        State::Loading | State::Unreadable(_) => None,
+    }
+}
+
 /// Whether any conversation is protected. True while the list is not known.
 pub(crate) fn any_protected() -> bool {
     match &POLICY.read().unwrap_or_else(PoisonError::into_inner).state {

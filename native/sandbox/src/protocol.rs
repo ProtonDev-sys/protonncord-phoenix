@@ -157,6 +157,7 @@ pub mod host {
     pub const DESKTOP_OPEN_LINK: u16 = 264;
     pub const COMMANDS_SET: u16 = 350;
     pub const SEND_INSERT_TEXT: u16 = 352;
+    pub const SEND_SET_AHEAD: u16 = 353;
 
     pub const EXPRESSIONS_SET_RULES: u16 = 410;
     pub const HEADER_SET_DECORATOR: u16 = 380;
@@ -173,6 +174,7 @@ pub mod host {
     pub const ACTIONS_MEMBERS: u16 = 472;
     pub const ACTIONS_FRIEND_INVITES: u16 = 473;
     pub const ACTIONS_NOW_PLAYING: u16 = 474;
+    pub const ACTIONS_REQUEST: u16 = 475;
 
     pub const PROFILES_SET_HOOK: u16 = 530;
     pub const PROFILES_GET: u16 = 531;

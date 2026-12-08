@@ -14,6 +14,10 @@ Right-click a text message and select **Translate** to display its translation i
 
 Use **Edit settings file** to change the source language, target language, model, or provider. Defaults are automatic source detection, English output, and the OpenAI model from the original ProtonnCord plugin. Provider values are `openai`, `deepl-free`, `deepl-pro`, `kagi`, and `google`. Google uses your own Cloud Translation API key. Kagi uses a session token. Set `openai_reasoning_effort` to `null` to omit the parameter for models that do not accept it.
 
+## DiscordMCP
+
+AI tools that speak MCP (Claude, Codex, Cursor and the like) use your Discord as you: read and search, send and react, organise the server bar, follow conversations as they happen and, if you allow it, moderate. Each kind of action has its own switch on the plugin's page, pings are off until you turn them on, and nothing ever signs in, changes the account's security or spends money. Copy the entry for your tool from **Connect a tool** on the page; it needs Node.js. Setup, the switches and all the tools are in [DiscordMCP](discord-mcp.md).
+
 ## Questify
 
 **ProtonnCord → Plugins → Questify → Settings → Hide Quest Bar** hides the Quest and Bounty bars above the account panel. The preference is saved across launches. Quests remain accessible through Discord's Quest Home.

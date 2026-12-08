@@ -66,7 +66,7 @@ pub(crate) const SERIALIZER_ANCHOR: &[u8] = b"invalid Content-Type";
 /// 2498); set when the gates are installed.
 static CONTENT: AtomicUsize = AtomicUsize::new(0);
 
-fn content() -> usize {
+pub(crate) fn content() -> usize {
     CONTENT.load(Ordering::Acquire)
 }
 /// `CreateMessage.attachments`: a `Vec` of uploaded attachments. The message
@@ -646,7 +646,12 @@ pub(crate) fn revoke_generation(generation: u64) {
     crate::projection::revoke_generation(generation);
 }
 
-fn prepare(account: u64, channel: u64, text: &str) -> Option<(u64, String)> {
+/// Whether a plugin encrypts messages.
+pub(crate) fn has_preparer() -> bool {
+    PREPARER.read().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
+pub(crate) fn prepare(account: u64, channel: u64, text: &str) -> Option<(u64, String)> {
     let slot = PREPARER.read().unwrap_or_else(PoisonError::into_inner);
     let preparer = slot.as_ref()?;
     let mut output = String::new();
@@ -683,6 +688,9 @@ unsafe extern "C" fn body_gate(out: usize, message: usize, c: usize, d: usize) -
         let _ = std::panic::catch_unwind(|| (observers.body)(message));
     }
     let _ = std::panic::catch_unwind(|| guard_body(message));
+    // After the guard: what it made of a message with files is not text
+    // for anyone to work on.
+    let _ = std::panic::catch_unwind(|| crate::send_wait::typed(message));
     let original = BODY.get().expect("installed before use");
     // SAFETY: forwards the original arguments.
     unsafe { original(out, message, c, d) }
@@ -993,8 +1001,20 @@ pub(crate) fn polling_future() -> usize {
 /// Where each of [`request_paths`] is kept, with the path: the buffer the
 /// executor's future or the description points at.
 pub(crate) fn route_buffers(request: usize) -> Vec<(usize, String)> {
+    let mut found = future_routes(POLLING.try_with(Cell::get).unwrap_or(0));
+    if let (Some(pointer), Some(length)) = (
+        memory::read_usize(request + ROUTE + 8),
+        memory::read_usize(request + ROUTE + 16),
+    ) {
+        found.extend(path_at(pointer, length).map(|path| (pointer, path)));
+    }
+    found
+}
+
+/// The routes kept in the executor's future at `future`, with where each
+/// is kept.
+fn future_routes(future: usize) -> Vec<(usize, String)> {
     let mut found = Vec::new();
-    let future = POLLING.try_with(Cell::get).unwrap_or(0);
     if future != 0
         && let Some(bytes) = memory::read(future, FUTURE_WINDOW)
     {
@@ -1009,14 +1029,9 @@ pub(crate) fn route_buffers(request: usize) -> Vec<(usize, String)> {
             found.extend((0..=FUTURE_WINDOW - 16).step_by(8).filter_map(pair));
         }
     }
-    if let (Some(pointer), Some(length)) = (
-        memory::read_usize(request + ROUTE + 8),
-        memory::read_usize(request + ROUTE + 16),
-    ) {
-        found.extend(path_at(pointer, length).map(|path| (pointer, path)));
-    }
     found
 }
+
 
 /// The protected conversation a request sends content into, from any of
 /// its possible routes.
@@ -1650,7 +1665,13 @@ fn seal_text(
     if !policy::is_protected(account, channel) {
         return Err("the conversation is protected for another account".into());
     }
-    let (generation, envelope) = prepare(account, channel, text).ok_or("Secure Messaging refused the message")?;
+    // The envelope made while the request waited, if the plugin that made
+    // it still encrypts; one is made now otherwise.
+    let current = PREPARER.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|preparer| preparer.generation);
+    let (generation, envelope) = crate::send_wait::sealed(account, channel, text)
+        .filter(|(generation, _)| current == Some(*generation))
+        .or_else(|| prepare(account, channel, text))
+        .ok_or("Secure Messaging refused the message")?;
     if !looks_encrypted(&envelope) {
         return Err("Secure Messaging returned an invalid envelope".into());
     }
@@ -1819,6 +1840,9 @@ pub(crate) type SendHook = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + S
 
 static SEND_HOOKS: RwLock<Vec<(u64, SendHook)>> = RwLock::new(Vec::new());
 static SEND_HOOKS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The plugin generations whose hooks are called ahead of a new message.
+static SEND_AHEAD: RwLock<Vec<u64>> = RwLock::new(Vec::new());
+static SEND_AHEAD_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The plugin generations whose changes have been logged once.
 static SEND_HOOKS_LOGGED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 const MAX_SEND_BODY: usize = protoncord_phoenix_api::MAX_SEND_BODY;
@@ -1834,6 +1858,45 @@ pub(crate) fn set_send_hook(owner: u64, hook: Option<SendHook>) {
         (None, None) => {}
     }
     SEND_HOOKS_ANY.store(!hooks.is_empty(), Ordering::Release);
+    let hooked = hooks.iter().any(|(id, _)| *id == owner);
+    drop(hooks);
+    if !hooked {
+        set_send_ahead(owner, false);
+    }
+}
+
+/// Whether one plugin generation's send hook is called ahead of each new
+/// message too ([`ask_ahead`]).
+pub(crate) fn set_send_ahead(owner: u64, ahead: bool) {
+    let mut owners = SEND_AHEAD.write().unwrap_or_else(PoisonError::into_inner);
+    owners.retain(|id| *id != owner);
+    if ahead {
+        owners.push(owner);
+    }
+    SEND_AHEAD_ANY.store(!owners.is_empty(), Ordering::Release);
+}
+
+/// Whether any hook is called ahead.
+pub(crate) fn any_ahead() -> bool {
+    SEND_AHEAD_ANY.load(Ordering::Acquire) && SEND_HOOKS_ANY.load(Ordering::Acquire)
+}
+
+/// Calls the hooks that asked for it with the text of a new message that
+/// is about to be sent in `channel`, in a body of its own. What they answer
+/// is dropped: they are asked again with the message's real body, and
+/// answer then from what they worked out now. Not for a protected
+/// conversation, whose text no hook is given.
+pub(crate) fn ask_ahead(account: u64, channel: u64, text: &str) {
+    if policy::is_protected(account, channel) || policy::channel_protected(channel) {
+        return;
+    }
+    let body = serde_json::json!({ "content": text }).to_string();
+    let owners = SEND_AHEAD.read().unwrap_or_else(PoisonError::into_inner).clone();
+    for (owner, hook) in SEND_HOOKS.read().unwrap_or_else(PoisonError::into_inner).iter() {
+        if owners.contains(owner) {
+            let _ = hook(account, channel, 0, &body);
+        }
+    }
 }
 
 /// The serialized body Phoenix built for a request: the JSON message
@@ -2065,12 +2128,18 @@ fn guard_edit(value: usize, request: usize) {
 }
 
 unsafe extern "C" fn response_gate(out: usize, future: usize, context: usize, d: usize) -> usize {
+    // A new message its plugins are still working on is not polled yet:
+    // the request is pending, as one Discord has not answered.
+    if std::panic::catch_unwind(|| crate::send_wait::before_poll(out, future, context)).unwrap_or(false) {
+        return out;
+    }
     let original = EXECUTOR.get().expect("installed before use");
     let previous = POLLING.try_with(|polling| polling.replace(future)).unwrap_or(0);
     // SAFETY: forwards the original arguments.
     let result = unsafe { original(out, future, context, d) };
     let _ = POLLING.try_with(|polling| polling.set(previous));
     let _ = std::panic::catch_unwind(|| {
+        crate::send_wait::after_poll(out, future);
         if crate::drafts::awaiting() {
             redirect_answer(out);
         }

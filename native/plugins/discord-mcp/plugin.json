@@ -1,0 +1,37 @@
+{
+  "id": "protonncord.discord-mcp",
+  "name": "DiscordMCP",
+  "version": "0.4.0",
+  "library": "protonncord_discord_mcp_plugin.dll",
+  "abi_major": 1,
+  "min_abi_minor": 9,
+  "enabled": false,
+  "capabilities": ["actions", "events", "navigation", "chat", "desktop", "tasks", "settings", "storage"],
+  "permissions": {
+    "api": ["any"],
+    "messages": ["read"],
+    "account": ["conversations"],
+    "discord": ["interface", "notifications"],
+    "desktop": ["clipboard"]
+  },
+  "description": "Lets AI tools that speak MCP, such as Claude, Codex and Cursor, use your Discord: read, search, send, react, organise and more, each kind of action behind its own switch.",
+  "authors": ["ProtonnCord"],
+  "tags": ["Utility", "Developers"],
+  "settings": {
+    "title": "DiscordMCP",
+    "description": "AI tools use your Discord as you, through a local MCP server. They never see your token, and nothing signs in, changes your account's security or spends money.",
+    "items": [
+      {"kind": "section", "title": "What tools may do"},
+      {"kind": "switch", "id": "read", "title": "Read", "subtitle": "Servers, channels, messages, members and profiles", "checked": true},
+      {"kind": "switch", "id": "send", "title": "Send messages", "subtitle": "Messages, replies, files, threads and polls", "checked": true},
+      {"kind": "switch", "id": "pings", "title": "Ping people", "subtitle": "While off, nothing a tool sends mentions anyone", "checked": false},
+      {"kind": "switch", "id": "own", "title": "Your messages and reactions", "subtitle": "Edit, delete and pin; add and remove your reactions; vote in polls", "checked": true},
+      {"kind": "switch", "id": "organise", "title": "Organise", "subtitle": "Server folders, mutes, read marks, notes and your nickname", "checked": true},
+      {"kind": "switch", "id": "friends", "title": "Friends and DMs", "subtitle": "Friend requests, blocks, new DMs and group DMs", "checked": false},
+      {"kind": "switch", "id": "moderate", "title": "Moderate and manage servers", "subtitle": "Members, roles, channels, invites, webhooks and other people's messages", "checked": false},
+      {"kind": "switch", "id": "servers", "title": "Join and leave servers", "subtitle": "Accept invites, and leave servers you are in", "checked": false},
+      {"kind": "switch", "id": "other", "title": "Anything else", "subtitle": "Every other request, such as changing your profile or deleting a server you own", "checked": false},
+      {"kind": "section", "title": "Connect a tool", "subtitle": "Needs Node.js 18 or newer"}
+    ]
+  }
+}

@@ -2520,18 +2520,23 @@ fn lined(ui: &Builders, card: Div, rows: Vec<Div>) -> Div {
     })
 }
 
-/// One thing a plugin asks to be allowed, with its switch: what it is, and
-/// exactly what it is limited to where the plugin had to name that.
+/// One thing a plugin asks to be allowed, with its switch: what it is,
+/// what kind of thing it is in a tag, and exactly what it is limited to
+/// where the plugin had to name that.
 fn permission_row(ui: &Builders, plugin: &PluginReport, permission: &Permission) -> Div {
-    let row = ui.switch(
-        &format!("protonncord-permission-{}-{}", plugin.id, permission.key),
-        permission.title,
-        permission.detail,
-        permission.allowed,
-        Action::Permit {
-            id: plugin.id.clone(),
-            key: permission.key,
-        },
+    let words = ui.words(permission.title, permission.detail);
+    ui.fill(&words);
+    let row = ui.child(ui.child(ui.row(16.0), words), ui.tag(permission.group, hsla(0.0, 0.0, 0.5, 0.16)));
+    let row = ui.child(
+        row,
+        ui.toggle(
+            &format!("protonncord-permission-{}-{}", plugin.id, permission.key),
+            permission.allowed,
+            Action::Permit {
+                id: plugin.id.clone(),
+                key: permission.key,
+            },
+        ),
     );
     if permission.items.is_empty() {
         return row;
@@ -2662,18 +2667,11 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
     if plugin.permissions.is_empty() {
         return root;
     }
-    // Under one heading, a card for each group of them: what it may do with
-    // messages, with the account, with this PC.
-    root = ui.heading(root, "Permissions");
-    let mut groups: Vec<(&str, Vec<Div>)> = Vec::new();
-    for permission in &plugin.permissions {
-        let row = permission_row(ui, plugin, permission);
-        match groups.last_mut() {
-            Some((group, rows)) if *group == permission.group => rows.push(row),
-            _ => groups.push((permission.group, vec![row])),
-        }
-    }
-    groups.into_iter().fold(root, |root, (group, rows)| ui.child(root, section(ui, Some((group, "")), rows)))
+    // One section like the plugin's own, in one card: a card for each kind
+    // of permission was mostly cards of one row under a heading as large
+    // as the page's.
+    let rows = plugin.permissions.iter().map(|permission| permission_row(ui, plugin, permission)).collect();
+    ui.child(root, section(ui, Some(("Permissions", "What this plugin may do. Switch one off to take it away")), rows))
 }
 
 /// What "Run checks" last found, until Discord closes.
