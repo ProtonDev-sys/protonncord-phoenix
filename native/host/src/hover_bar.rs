@@ -233,7 +233,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the function; the detour
     // has its signature.
-    let original = unsafe { protoncord_hook::hook(image, sites[1], buttons_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(buttons_detour, 5))? };
     // SAFETY: the trampoline runs the original.
     let _ = BUTTONS.set(unsafe { std::mem::transmute::<usize, Buttons>(original) });
     Ok(())

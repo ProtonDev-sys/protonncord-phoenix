@@ -762,7 +762,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
             FIRST_BUILTIN.store(plan.table, Ordering::Release);
             // SAFETY: before Phoenix's entry point; the detour has the
             // matcher's signature.
-            let original = unsafe { protoncord_hook::hook(image, matcher, matches as *const () as usize)? };
+            let original = unsafe { protoncord_hook::hook(image, matcher, protoncord_hook::Detour::of(matches as unsafe extern "win64" fn(_, _, _, _) -> _))? };
             ORIGINAL_MATCH.store(original, Ordering::Release);
         }
     }
@@ -774,15 +774,15 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // signature. The name lookup has no unwind data, so its first two
     // instructions (14 bytes, checked) are replaced by hand.
     unsafe {
-        let available = protoncord_hook::hook(image, plan.available, available as *const () as usize)?;
+        let available = protoncord_hook::hook(image, plan.available, protoncord_hook::Detour::of(available as unsafe extern "win64" fn(_, _, _, _) -> _))?;
         ORIGINAL_AVAILABLE.store(available, Ordering::Release);
-        let required = protoncord_hook::hook(image, plan.option_required, option_required as *const () as usize)?;
+        let required = protoncord_hook::hook(image, plan.option_required, protoncord_hook::Detour::of(option_required as unsafe extern "win64" fn(_, _, _, _) -> _))?;
         ORIGINAL_OPTION_REQUIRED.store(required, Ordering::Release);
-        let execute = protoncord_hook::hook(image, plan.execute, execute as *const () as usize)?;
+        let execute = protoncord_hook::hook(image, plan.execute, protoncord_hook::Detour::of(execute as unsafe extern "win64" fn(_, _, _, _, _, _, _, _) -> _))?;
         ORIGINAL_EXECUTE.store(execute, Ordering::Release);
         match plan.options {
             Options::Parser(parser) => {
-                let options = protoncord_hook::hook(image, parser, parse_options as *const () as usize)?;
+                let options = protoncord_hook::hook(image, parser, protoncord_hook::Detour::of(parse_options as unsafe extern "win64" fn(_, _, _, _, _, _, _, _) -> _))?;
                 ORIGINAL_OPTIONS.store(options, Ordering::Release);
             }
             Options::Given => OPTIONS_GIVEN.store(true, Ordering::Release),

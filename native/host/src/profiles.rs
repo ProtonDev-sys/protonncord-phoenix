@@ -403,7 +403,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the function; the detour
     // has its signature and passes every argument on.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], parse_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(parse_detour, 3))? };
     PARSE.store(original, Ordering::Release);
     Ok(())
 }

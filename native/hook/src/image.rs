@@ -476,6 +476,16 @@ impl Image {
         (begin <= rva).then(|| (self.base + begin as usize, self.base + end as usize))
     }
 
+    /// Where the unwind data of the function starting at `address` is, in
+    /// an image with a PE32+ x64 exception directory.
+    pub fn unwind(&self, address: usize) -> Option<usize> {
+        let rva = u32::try_from(address.checked_sub(self.base)?).ok()?;
+        let functions = self.runtime_functions();
+        let function = functions.get(functions.partition_point(|function| function.end <= rva))?;
+        // An odd value points at another entry, not at unwind data.
+        (function.begin == rva && function.unwind & 1 == 0).then(|| self.base + function.unwind as usize)
+    }
+
     /// The code of the function starting at `address`.
     pub fn function_code(&self, address: usize) -> Option<&[u8]> {
         let (start, end) = self.function(address)?;

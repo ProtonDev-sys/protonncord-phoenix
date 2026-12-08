@@ -553,7 +553,7 @@ impl Patches<'_> {
     ///
     /// # Safety
     /// As for [`protoncord_hook::hook`].
-    pub(crate) unsafe fn hook(&mut self, function: usize, detour: usize) -> Result<usize, String> {
+    pub(crate) unsafe fn hook(&mut self, function: usize, detour: impl Into<protoncord_hook::Detour>) -> Result<usize, String> {
         // A hook only rewrites the first instructions, so restoring a fixed
         // prefix of the function restores all of it.
         let length = self
@@ -698,7 +698,7 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
             .and_then(|()| patches.apply(sidebar.old_row_count(), &1usize.to_le_bytes()))
             .and_then(|()| {
                 let trampoline =
-                    patches.hook(section.function, section_detour as *const () as usize)?;
+                    patches.hook(section.function, protoncord_hook::detour!(section_detour, 6))?;
                 ORIGINAL_SECTION
                     .set(std::mem::transmute::<usize, SectionFn>(trampoline))
                     .map_err(|_| "settings render hook was installed twice".to_owned())

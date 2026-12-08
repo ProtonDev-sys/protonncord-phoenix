@@ -504,12 +504,12 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<usize, String>
         let resolve = protoncord_hook::hook(
             image,
             plan.resolve_palettes,
-            resolve_palettes_detour as *const () as usize,
+            protoncord_hook::detour!(resolve_palettes_detour, 2),
         )?;
         let set_global = protoncord_hook::hook(
             image,
             plan.set_global,
-            set_global_detour as *const () as usize,
+            protoncord_hook::detour!(set_global_detour, 2),
         )?;
         (resolve, set_global)
     };

@@ -214,16 +214,494 @@ fn branches_into(code: &[u8], start: usize, moved: usize) -> bool {
     false
 }
 
+/// What a function is redirected to, and how many arguments it takes and
+/// passes on to the original.
+///
+/// [`detour!`](crate::detour) makes one of a function and its count, which
+/// the compiler checks. An address alone is a detour that passes on
+/// whatever it is given: an entry written in assembly, or one that never
+/// calls the original.
+#[derive(Clone, Copy, Debug)]
+pub struct Detour {
+    address: usize,
+    arguments: Option<usize>,
+}
+
+impl Detour {
+    pub fn of<F: Function>(function: F) -> Self {
+        Self { address: function.address(), arguments: Some(F::ARGUMENTS) }
+    }
+}
+
+impl Detour {
+    /// Refuses a detour that passes on fewer arguments than `function`
+    /// reads.
+    fn passes_on_all(self, image: &Image, function: usize) -> Result<(), String> {
+        match (self.arguments, crate::arguments::arguments(image, function)) {
+            (Some(passes), Some(takes)) if takes > passes => Err(format!(
+                "the function at {:#x} takes {takes} arguments and its hook passes on {passes}",
+                function.wrapping_sub(image.base())
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl From<usize> for Detour {
+    fn from(address: usize) -> Self {
+        Self { address, arguments: None }
+    }
+}
+
+/// A function pointer whose type says how many arguments it takes.
+pub trait Function: Copy {
+    const ARGUMENTS: usize;
+
+    fn address(self) -> usize;
+}
+
+impl<Returns> Function for unsafe extern "C" fn() -> Returns {
+    const ARGUMENTS: usize = 0;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns> Function for unsafe extern "C-unwind" fn() -> Returns {
+    const ARGUMENTS: usize = 0;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A> Function for unsafe extern "C" fn(A) -> Returns {
+    const ARGUMENTS: usize = 1;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A> Function for unsafe extern "C-unwind" fn(A) -> Returns {
+    const ARGUMENTS: usize = 1;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B> Function for unsafe extern "C" fn(A, B) -> Returns {
+    const ARGUMENTS: usize = 2;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B> Function for unsafe extern "C-unwind" fn(A, B) -> Returns {
+    const ARGUMENTS: usize = 2;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C> Function for unsafe extern "C" fn(A, B, C) -> Returns {
+    const ARGUMENTS: usize = 3;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C> Function for unsafe extern "C-unwind" fn(A, B, C) -> Returns {
+    const ARGUMENTS: usize = 3;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D> Function for unsafe extern "C" fn(A, B, C, D) -> Returns {
+    const ARGUMENTS: usize = 4;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D> Function for unsafe extern "C-unwind" fn(A, B, C, D) -> Returns {
+    const ARGUMENTS: usize = 4;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E> Function for unsafe extern "C" fn(A, B, C, D, E) -> Returns {
+    const ARGUMENTS: usize = 5;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E> Function for unsafe extern "C-unwind" fn(A, B, C, D, E) -> Returns {
+    const ARGUMENTS: usize = 5;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F> Function for unsafe extern "C" fn(A, B, C, D, E, F) -> Returns {
+    const ARGUMENTS: usize = 6;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F) -> Returns {
+    const ARGUMENTS: usize = 6;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G> Function for unsafe extern "C" fn(A, B, C, D, E, F, G) -> Returns {
+    const ARGUMENTS: usize = 7;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G) -> Returns {
+    const ARGUMENTS: usize = 7;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H> Function for unsafe extern "C" fn(A, B, C, D, E, F, G, H) -> Returns {
+    const ARGUMENTS: usize = 8;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G, H) -> Returns {
+    const ARGUMENTS: usize = 8;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I> Function for unsafe extern "C" fn(A, B, C, D, E, F, G, H, I) -> Returns {
+    const ARGUMENTS: usize = 9;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G, H, I) -> Returns {
+    const ARGUMENTS: usize = 9;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J> Function for unsafe extern "C" fn(A, B, C, D, E, F, G, H, I, J) -> Returns {
+    const ARGUMENTS: usize = 10;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G, H, I, J) -> Returns {
+    const ARGUMENTS: usize = 10;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K> Function for unsafe extern "C" fn(A, B, C, D, E, F, G, H, I, J, K) -> Returns {
+    const ARGUMENTS: usize = 11;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G, H, I, J, K) -> Returns {
+    const ARGUMENTS: usize = 11;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L> Function for unsafe extern "C" fn(A, B, C, D, E, F, G, H, I, J, K, L) -> Returns {
+    const ARGUMENTS: usize = 12;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G, H, I, J, K, L) -> Returns {
+    const ARGUMENTS: usize = 12;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L, M> Function for unsafe extern "C" fn(A, B, C, D, E, F, G, H, I, J, K, L, M) -> Returns {
+    const ARGUMENTS: usize = 13;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L, M> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G, H, I, J, K, L, M) -> Returns {
+    const ARGUMENTS: usize = 13;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L, M, N> Function for unsafe extern "C" fn(A, B, C, D, E, F, G, H, I, J, K, L, M, N) -> Returns {
+    const ARGUMENTS: usize = 14;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L, M, N> Function for unsafe extern "C-unwind" fn(A, B, C, D, E, F, G, H, I, J, K, L, M, N) -> Returns {
+    const ARGUMENTS: usize = 14;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns> Function for unsafe extern "win64" fn() -> Returns {
+    const ARGUMENTS: usize = 0;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A> Function for unsafe extern "win64" fn(A) -> Returns {
+    const ARGUMENTS: usize = 1;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B> Function for unsafe extern "win64" fn(A, B) -> Returns {
+    const ARGUMENTS: usize = 2;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C> Function for unsafe extern "win64" fn(A, B, C) -> Returns {
+    const ARGUMENTS: usize = 3;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D> Function for unsafe extern "win64" fn(A, B, C, D) -> Returns {
+    const ARGUMENTS: usize = 4;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E> Function for unsafe extern "win64" fn(A, B, C, D, E) -> Returns {
+    const ARGUMENTS: usize = 5;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F> Function for unsafe extern "win64" fn(A, B, C, D, E, F) -> Returns {
+    const ARGUMENTS: usize = 6;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G) -> Returns {
+    const ARGUMENTS: usize = 7;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G, H> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G, H) -> Returns {
+    const ARGUMENTS: usize = 8;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G, H, I> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G, H, I) -> Returns {
+    const ARGUMENTS: usize = 9;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G, H, I, J> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G, H, I, J) -> Returns {
+    const ARGUMENTS: usize = 10;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G, H, I, J, K) -> Returns {
+    const ARGUMENTS: usize = 11;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G, H, I, J, K, L) -> Returns {
+    const ARGUMENTS: usize = 12;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L, M> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G, H, I, J, K, L, M) -> Returns {
+    const ARGUMENTS: usize = 13;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<Returns, A, B, C, D, E, F, G, H, I, J, K, L, M, N> Function for unsafe extern "win64" fn(A, B, C, D, E, F, G, H, I, J, K, L, M, N) -> Returns {
+    const ARGUMENTS: usize = 14;
+
+    fn address(self) -> usize {
+        self as usize
+    }
+}
+
+/// The [`Detour`] that is `$function`, a function of the C ABI with that
+/// many arguments. A wrong count does not compile.
+#[macro_export]
+macro_rules! detour {
+    ($function:expr, 0) => {
+        $crate::Detour::of($function as unsafe extern "C" fn() -> _)
+    };
+    ($function:expr, 1) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_) -> _)
+    };
+    ($function:expr, 2) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _) -> _)
+    };
+    ($function:expr, 3) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _) -> _)
+    };
+    ($function:expr, 4) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _) -> _)
+    };
+    ($function:expr, 5) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _) -> _)
+    };
+    ($function:expr, 6) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 7) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 8) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 9) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 10) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 11) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 12) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 13) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _, _, _, _, _) -> _)
+    };
+    ($function:expr, 14) => {
+        $crate::Detour::of($function as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _, _, _, _, _, _) -> _)
+    };
+}
+
 /// Redirects the function at `function` to `detour` and returns a pointer
 /// that calls the original.
+///
+/// Refused when the function reads more arguments than the detour passes
+/// on (see [`crate::arguments`]): the original would be called with
+/// whatever the detour left where the others belong.
 ///
 /// # Safety
 /// No thread may run `function`, or any function hooked earlier, while this
 /// runs: trampoline pages are briefly made writable. `detour` must have the
 /// function's exact ABI.
-pub unsafe fn hook(image: &Image, function: usize, detour: usize) -> Result<usize, String> {
+pub unsafe fn hook(image: &Image, function: usize, detour: impl Into<Detour>) -> Result<usize, String> {
+    let detour = detour.into();
+    detour.passes_on_all(image, function)?;
     // SAFETY: this forwards the pre-entry and ABI requirements of `hook`.
-    unsafe { hook_entry(image, function, &absolute_jump(detour)) }
+    unsafe { hook_entry(image, function, &absolute_jump(detour.address)) }
 }
 
 /// Installs a shorter entry jump for a checked Win64 function with no input
@@ -232,9 +710,11 @@ pub unsafe fn hook(image: &Image, function: usize, detour: usize) -> Result<usiz
 /// # Safety
 /// The requirements of [`hook`] apply, and the original entry must allow RAX
 /// to be clobbered before its first instruction.
-pub unsafe fn hook_with_scratch_rax(image: &Image, function: usize, detour: usize) -> Result<usize, String> {
+pub unsafe fn hook_with_scratch_rax(image: &Image, function: usize, detour: impl Into<Detour>) -> Result<usize, String> {
+    let detour = detour.into();
+    detour.passes_on_all(image, function)?;
     let mut jump = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
-    jump[2..10].copy_from_slice(&detour.to_le_bytes());
+    jump[2..10].copy_from_slice(&detour.address.to_le_bytes());
     // SAFETY: caller checked the entry ABI and guaranteed exclusive access.
     unsafe { hook_entry(image, function, &jump) }
 }

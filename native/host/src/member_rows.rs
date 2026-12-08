@@ -319,7 +319,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     ROW_CONTEXT_IN_R8.store(layout.context_in_r8, Ordering::Release);
     // SAFETY: the site was checked to be the row builder, and no thread
     // runs it yet.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], row_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(row_detour, 12))? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
 }
@@ -528,7 +528,7 @@ unsafe fn install_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
         return Ok(());
     };
     let _ = ROWS.set(layout);
-    let detour = if layout.indirect { rows_detour_indirect as *const () as usize } else { rows_detour as *const () as usize };
+    let detour = if layout.indirect { protoncord_hook::detour!(rows_detour_indirect, 4) } else { protoncord_hook::detour!(rows_detour, 8) };
     // SAFETY: the site was checked to be the row function, and no thread
     // runs it yet.
     let original = unsafe { protoncord_hook::hook(image, sites[0], detour)? };

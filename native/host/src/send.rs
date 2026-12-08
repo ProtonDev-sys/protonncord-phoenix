@@ -118,6 +118,10 @@ const BODY_BLOCKS: usize = 4096;
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = crate::net::MAX_DOWNLOAD;
 
 type Function = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+/// The REST request builder. Its fifth argument, since Phoenix 2.0.100863,
+/// is whether the request leaves out the client's own headers, the
+/// account's authorization among them.
+type Builder = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize;
 
 /// Development observers (see `crate::probe`): called with a message before
 /// the body gate, with a request description before it is built, and with
@@ -134,7 +138,7 @@ pub(crate) struct Observers {
 pub(crate) static OBSERVERS: OnceLock<Observers> = OnceLock::new();
 
 static BODY: OnceLock<Function> = OnceLock::new();
-static REST: OnceLock<Function> = OnceLock::new();
+static REST: OnceLock<Builder> = OnceLock::new();
 static EXECUTOR: OnceLock<Function> = OnceLock::new();
 static SERIALIZER: OnceLock<Function> = OnceLock::new();
 
@@ -360,16 +364,16 @@ pub(crate) fn plan(
 /// No thread may run any of their functions: call it before Phoenix's entry
 /// point.
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
-    // SAFETY: forwarded from the caller; each detour has its target's
-    // four-register ABI.
+    // SAFETY: forwarded from the caller; each detour takes what its target
+    // takes, which `protoncord_hook::hook` checks.
     CONTENT.store(plan.content, Ordering::Release);
     unsafe {
-        let body = protoncord_hook::hook(image, plan.body, body_gate as *const () as usize)?;
-        let rest = protoncord_hook::hook(image, plan.rest, transport_gate as *const () as usize)?;
+        let body = protoncord_hook::hook(image, plan.body, protoncord_hook::detour!(body_gate, 4))?;
+        let rest = protoncord_hook::hook(image, plan.rest, protoncord_hook::detour!(transport_gate, 5))?;
         let _ = BODY.set(std::mem::transmute::<usize, Function>(body));
-        let _ = REST.set(std::mem::transmute::<usize, Function>(rest));
+        let _ = REST.set(std::mem::transmute::<usize, Builder>(rest));
         // Without it, drafts in protected conversations are refused.
-        match protoncord_hook::hook(image, plan.executor, response_gate as *const () as usize) {
+        match protoncord_hook::hook(image, plan.executor, protoncord_hook::detour!(response_gate, 4)) {
             Ok(executor) => {
                 let _ = EXECUTOR.set(std::mem::transmute::<usize, Function>(executor));
             }
@@ -379,7 +383,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         // conversations.
         match plan
             .serializer
-            .and_then(|site| protoncord_hook::hook(image, site, serializer_gate as *const () as usize))
+            .and_then(|site| protoncord_hook::hook(image, site, protoncord_hook::detour!(serializer_gate, 4)))
         {
             Ok(serializer) => {
                 let _ = SERIALIZER.set(std::mem::transmute::<usize, Function>(serializer));
@@ -1233,6 +1237,7 @@ unsafe extern "C" fn transport_gate(
     client: usize,
     request: usize,
     flag: usize,
+    bare: usize,
 ) -> usize {
     if let Some(observers) = OBSERVERS.get() {
         let _ = std::panic::catch_unwind(|| (observers.before_request)(request));
@@ -1242,8 +1247,10 @@ unsafe extern "C" fn transport_gate(
     // request is built with the names already changed.
     let held = std::panic::catch_unwind(|| hold_uploads(request, Stage::Description, 0)).unwrap_or(true);
     let original = REST.get().expect("installed before use");
-    // SAFETY: forwards the original arguments.
-    let result = unsafe { original(out, client, request, flag) };
+    // SAFETY: forwards the original arguments, all five: a builder left
+    // to find its fifth on the stack builds a request without the
+    // account's authorization now and then, which Discord answers 401.
+    let result = unsafe { original(out, client, request, flag, bare) };
     if let Some(changed) = changed {
         let _ = std::panic::catch_unwind(|| crate::requests::after(out, changed));
     }

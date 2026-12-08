@@ -196,7 +196,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
             None => {
                 // SAFETY: the caller guarantees nothing runs the function
                 // yet; the detour has its signature.
-                let original = unsafe { protoncord_hook::hook(image, site, DETOURS[slot] as usize)? };
+                let original = unsafe { protoncord_hook::hook(image, site, protoncord_hook::Detour::of(DETOURS[slot]))? };
                 hooked.push((site, original));
                 original
             }

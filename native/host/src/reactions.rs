@@ -244,7 +244,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     WITH_SELF.store(u8::from(shape == Shape::WithSelf), Ordering::Release);
     // SAFETY: the caller guarantees no thread runs the lookup; the detour
     // has its signature.
-    let original = unsafe { protoncord_hook::hook(image, sites[1], lookup_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(lookup_detour, 1))? };
     LOOKUP.store(original, Ordering::Release);
     TOGGLE.store(sites[0], Ordering::Release);
     Ok(())

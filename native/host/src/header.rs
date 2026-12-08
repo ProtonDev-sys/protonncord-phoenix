@@ -198,7 +198,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let _ = LAYOUT.set(layout);
     // SAFETY: the site was checked to be the author line closure, and no
     // thread runs it yet.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], closure_detour as *const () as usize)? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(closure_detour, 4))? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
 }

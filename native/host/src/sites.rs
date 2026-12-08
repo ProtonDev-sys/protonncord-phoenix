@@ -639,6 +639,30 @@ mod tests {
     use super::{NAMES, Sites};
     use protoncord_hook::Image;
 
+    /// The send gates call Phoenix's functions on with the arguments they
+    /// declare. One more in a new build, and the function reads it from
+    /// wherever the gate left the stack: 2.0.100863's request builder then
+    /// built requests without the account's authorization now and then.
+    #[test]
+    fn the_send_gates_pass_on_every_argument_of_the_installed_phoenix() {
+        let Some(path) = protoncord_hook::builds::installed() else { return };
+        let image = Image::open(&path, None).expect("the installed Phoenix");
+        let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
+        let sites = Sites::find(&image, ui);
+        for (name, site, passes) in [
+            ("message body builder", &sites.send_body, 4),
+            ("REST request builder", &sites.send_rest, 5),
+            ("REST executor", &sites.send_executor, 4),
+            ("request body serializer", &sites.send_serializer, 4),
+        ] {
+            let site = site.clone().unwrap_or_else(|why| panic!("{name}: {why}"));
+            let takes = protoncord_hook::arguments::arguments(&image, site)
+                .unwrap_or_else(|| panic!("the arguments of the {name} cannot be read"));
+            eprintln!("the {name} takes {takes} arguments; its gate passes on {passes}");
+            assert!(takes <= passes, "the {name} takes {takes} arguments and its gate passes on {passes}");
+        }
+    }
+
     /// Runs the whole search against the Phoenix of every target kept on disk
     /// (see `protoncord_hook::builds`), and the installed Phoenix, and prints
     /// which sites each finds and which features' checks pass. The installed
