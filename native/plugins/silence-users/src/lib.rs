@@ -83,7 +83,7 @@ export_plugin! {
     id: "protonncord.silence-users",
     name: "SilenceUsers",
     version: "0.1.0",
-    capabilities: ["events", "settings", "storage", "desktop"]
+    capabilities: ["events", "settings", "storage"]
 }
 
 #[cfg(test)]

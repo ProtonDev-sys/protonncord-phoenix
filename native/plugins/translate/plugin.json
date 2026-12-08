@@ -1,29 +1,31 @@
 {
   "id": "protonncord.translate",
   "name": "Translate",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "library": "protonncord_translate_plugin.dll",
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["translation", "settings", "storage", "secrets", "tasks", "net"],
+  "capabilities": ["translation", "send", "settings", "storage", "secrets", "tasks", "net"],
   "permissions": {
-    "messages": ["read_selected", "display"],
+    "messages": ["read_selected", "display", "rewrite"],
     "net": ["translate.googleapis.com", "api.openai.com", "api-free.deepl.com", "api.deepl.com", "translate.kagi.com", "translation.googleapis.com"],
     "environment": ["OPENAI_API_KEY", "DEEPL_API_KEY", "KAGI_SESSION_TOKEN", "GOOGLE_TRANSLATE_API_KEY"]
   },
-  "description": "Translates messages in place: free with Google Translate, or with your own OpenAI, DeepL, Kagi or Google Cloud key.",
+  "description": "Translates messages you right-click and, from a button beside the message box, what you send: free with Google Translate, or with your own OpenAI, DeepL, Kagi or Google Cloud key.",
   "authors": ["ProtonnCord", "Vencord contributors"],
   "tags": ["Chat", "Utility"],
   "settings": {
     "title": "Translate",
-    "description": "Right-click a message, then Translate.",
+    "description": "Right-click a message to translate it. The language button beside the message box translates what you send.",
     "items": [
       {"kind": "section", "title": "Service"},
-      {"kind": "choice", "id": "provider", "title": "Translate with", "subtitle": "Free, no key", "options": ["Google Translate", "OpenAI", "DeepL Free", "DeepL Pro", "Kagi", "Google Cloud Translation"], "chosen": 0},
-      {"kind": "section", "title": "Languages", "subtitle": "Codes such as en, de or pt-BR."},
-      {"kind": "input", "id": "source", "title": "From", "subtitle": "auto works out the message's own language.", "value": "auto"},
-      {"kind": "input", "id": "target", "title": "To", "value": "en"}
+      {"kind": "text", "title": "Translate with", "subtitle": "Google Translate: free, no key"},
+      {"kind": "section", "title": "Messages you read", "subtitle": "Right-click a message, then Translate"},
+      {"kind": "text", "title": "From", "subtitle": "Detect language"},
+      {"kind": "text", "title": "To", "subtitle": "English"},
+      {"kind": "section", "title": "Messages you send", "subtitle": "Also on the language button beside the message box"},
+      {"kind": "text", "title": "Translate what I send", "subtitle": "Off"}
     ]
   }
 }

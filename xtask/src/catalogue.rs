@@ -3899,6 +3899,20 @@ pub(crate) fn send_a_line(phoenix: &Phoenix, captures: &Path, name: &str, text: 
     send_another(window, captures, name, text)
 }
 
+/// Sends `text` and a stamp in the @Protonn DM that is open in `window`
+/// already, as [`send_a_line`] does: its message box is clicked, by its
+/// placeholder, and must show that placeholder once cleared.
+pub(crate) fn send_in_the_open_dm(window: HWND, captures: &Path, name: &str, text: &str) -> Result<(String, Vec<screen::Line>)> {
+    let (field, _) = crate::live::lock(&screen::capture(window)?)?;
+    let (x, y) = field.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(1));
+    if !message_box_empty(window, captures, &format!("{name}-cleared"))? {
+        return Err(format!("the open conversation is not @{}; nothing was typed", crate::live::CONVERSATION));
+    }
+    send_another(window, captures, name, text)
+}
+
 /// Sends `text` and a stamp in the conversation already open in `window`,
 /// whose message box has the focus, as [`send_a_line`] does.
 fn send_another(window: HWND, captures: &Path, name: &str, text: &str) -> Result<(String, Vec<screen::Line>)> {
@@ -4052,41 +4066,18 @@ fn account_id(phoenix: &Phoenix) -> Result<String> {
     if id.is_empty() { Err("the log names no account".into()) } else { Ok(id) }
 }
 
-/// Sets a text option from the plugin's page: presses the Change button
-/// beside `row`, types `text` in the window the plugin asks with, and
-/// saves it.
+/// Sets a text option on the plugin's page: types `text` in the field
+/// beside `row` and leaves the field, which sends it to the plugin.
 fn set_text_option(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, text: &str, name: &str) -> Result {
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    let lines = crate::e2e::plugin_page(phoenix, window, captures, plugin, |shown| shown == row, &format!("{name}-page"))?;
-    let title = lines.iter().find(|line| line.text == row).ok_or_else(|| format!("the page has no \"{row}\" row"))?;
-    let change = lines
-        .iter()
-        .filter(|line| line.text == "Change" && (line.center().1 - title.center().1).abs() < 30)
-        .max_by_key(|line| line.x)
-        .ok_or_else(|| format!("the \"{row}\" row has no Change button; see {name}-page.bmp"))?;
-    let (x, y) = change.center();
-    screen::click(window, x, y);
-    let (dialog, _) = plugin_window(phoenix, captures, row, &format!("{name}-ask"))?;
-    if !screen::type_in_dialog(dialog, text) {
-        return Err(format!("the \"{row}\" window has no text box"));
-    }
-    thread::sleep(Duration::from_secs(1));
-    screen::capture(dialog)?.save(&captures.join(format!("{name}-typed.bmp")));
-    press(phoenix, dialog, row, "Save")?;
-    // The page shows the saved value under the row, in place of "Not set".
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let capture = screen::capture(window)?;
-        capture.save(&captures.join(format!("{name}-saved.bmp")));
-        let shown = screen::read_text(&capture)?;
-        let under: Vec<&screen::Line> = shown.iter().filter(|line| line.y > title.y && line.y < title.bottom + 40).collect();
-        if !under.is_empty() && under.iter().all(|line| !line.text.contains("Not set")) {
-            break;
-        }
-        if Instant::now() > deadline {
-            return Err(format!("the page does not show the saved value; see {name}-saved.bmp"));
-        }
-        thread::sleep(Duration::from_millis(500));
+    crate::e2e::plugin_page(phoenix, window, captures, plugin, |shown| shown == row, &format!("{name}-page"))?;
+    crate::e2e::type_in_row(phoenix, window, captures, row, text, &format!("{name}-page"))?;
+    // The plugin publishes its page again with what it saved: the field
+    // holds that, where it showed its placeholder.
+    thread::sleep(Duration::from_secs(2));
+    let shown = crate::e2e::shown_in_row(phoenix, window, captures, row, &format!("{name}-saved"))?;
+    if shown == "Type here" {
+        return Err(format!("the \"{row}\" field is empty after typing; see {name}-saved.bmp"));
     }
     // Back to the conversations.
     screen::press_escape(window);

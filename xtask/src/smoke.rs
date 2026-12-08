@@ -100,6 +100,7 @@ pub fn startup_time(runs: usize) -> Result {
             let pid = if *mode == "Phoenix" {
                 Command::new(files::phoenix()?)
                     .args(["--multi-instance", "--no-tray"])
+                    .env(phoenix::DATA_DIR, phoenix::test_data()?)
                     .spawn()
                     .map_err(|error| error.to_string())?
                     .id()

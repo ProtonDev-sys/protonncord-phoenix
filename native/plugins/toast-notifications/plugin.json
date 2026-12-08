@@ -6,13 +6,12 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "overlay", "chat", "navigation", "net", "tasks", "settings", "storage", "desktop"],
+  "capabilities": ["events", "overlay", "chat", "navigation", "net", "tasks", "settings", "storage"],
   "permissions": {
     "messages": ["read"],
     "account": ["conversations"],
     "discord": ["interface"],
-    "net": ["cdn.discordapp.com"],
-    "desktop": ["dialogs"]
+    "net": ["cdn.discordapp.com"]
   },
   "description": "Shows messages for you in a corner of Phoenix's window.",
   "authors": ["ProtonnCord"],
@@ -31,7 +30,7 @@
       {"kind": "section", "title": "Cards"},
       {"kind": "switch", "id": "top", "title": "At the top", "subtitle": "Of Phoenix's window, not the bottom", "checked": false},
       {"kind": "switch", "id": "left", "title": "On the left", "subtitle": "Not the right", "checked": false},
-      {"kind": "button", "id": "seconds.change", "title": "Seconds shown", "subtitle": "From 1 to 30", "label": "Change"},
+      {"kind": "input", "id": "seconds", "title": "Seconds shown", "subtitle": "From 1 to 30", "value": "5"},
       {"kind": "button", "id": "example", "title": "Show an example", "subtitle": "A card as a message shows it", "label": "Show"}
     ]
   }

@@ -6,11 +6,10 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["overlay", "net", "tasks", "settings", "storage", "desktop"],
+  "capabilities": ["overlay", "net", "tasks", "settings", "storage"],
   "permissions": {
     "discord": ["interface"],
-    "net": ["raw.githubusercontent.com"],
-    "desktop": ["dialogs"]
+    "net": ["raw.githubusercontent.com"]
   },
   "description": "A pet that follows your mouse over Phoenix's window.",
   "authors": ["ProtonnCord"],
@@ -21,13 +20,13 @@
     "items": [
       {"kind": "section", "title": "Buddy"},
       {"kind": "switch", "id": "horse", "title": "Fatass Horse", "subtitle": "In place of Oneko the cat", "checked": false},
-      {"kind": "button", "id": "speed.change", "title": "Speed", "subtitle": "Pixels a step", "label": "Change"},
-      {"kind": "button", "id": "fps.change", "title": "Frame rate", "subtitle": "Steps a second, up to 60", "label": "Change"},
+      {"kind": "input", "id": "speed", "title": "Speed", "subtitle": "Pixels a step", "value": "10"},
+      {"kind": "input", "id": "fps", "title": "Frame rate", "subtitle": "Steps a second, up to 60", "value": "24"},
       {"kind": "section", "title": "Oneko"},
-      {"kind": "button", "id": "fur.change", "title": "Fur colour", "subtitle": "As #rrggbb", "label": "Change"},
-      {"kind": "button", "id": "outline.change", "title": "Outline colour", "subtitle": "As #rrggbb", "label": "Change"},
+      {"kind": "input", "id": "fur", "title": "Fur colour", "subtitle": "As #rrggbb", "value": "#FFFFFF"},
+      {"kind": "input", "id": "outline", "title": "Outline colour", "subtitle": "As #rrggbb", "value": "#000000"},
       {"kind": "section", "title": "Fatass Horse"},
-      {"kind": "button", "id": "size.change", "title": "Size", "subtitle": "In pixels", "label": "Change"},
+      {"kind": "input", "id": "size", "title": "Size", "subtitle": "In pixels", "value": "120"},
       {"kind": "switch", "id": "fade", "title": "Fade near the mouse", "checked": true},
       {"kind": "switch", "id": "roam", "title": "Roam when the mouse is still", "checked": true}
     ]

@@ -192,7 +192,7 @@ export_plugin! {
     id: "protonncord.client-theme",
     name: "ClientTheme",
     version: "0.1.0",
-    capabilities: ["theme", "settings", "storage", "desktop"]
+    capabilities: ["theme", "settings", "storage"]
 }
 
 #[cfg(test)]

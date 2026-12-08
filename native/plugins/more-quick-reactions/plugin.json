@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["client", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["interface"] },
   "description": "More quick reactions on a message's hover bar.",
   "authors": ["ProtonnCord"],
   "tags": ["Emotes", "Chat"],
@@ -15,7 +15,8 @@
     "title": "MoreQuickReactions",
     "description": "More quick reactions on a message's hover bar.",
     "items": [
-      {"kind": "section", "title": "Reactions"}
+      {"kind": "section", "title": "Reactions"},
+      {"kind": "input", "id": "count", "title": "Quick reactions", "subtitle": "How many the hover bar offers, from 1 to 20", "value": "5"}
     ]
   }
 }

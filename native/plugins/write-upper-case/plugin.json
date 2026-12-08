@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 8,
   "enabled": false,
-  "capabilities": ["send", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
+  "capabilities": ["send", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"] },
   "description": "Starts each sentence you send with a capital letter.",
   "authors": ["ProtonnCord"],
   "tags": ["Appearance", "Customisation", "Chat"],
@@ -16,7 +16,7 @@
     "description": "Starts each sentence you send with a capital letter.",
     "items": [
       {"kind": "section", "title": "Capitals"},
-      {"kind": "button", "id": "blocked.change", "title": "Left as they are", "subtitle": "Sentences starting with these, separated by commas", "label": "Change"}
+      {"kind": "input", "id": "blocked", "title": "Left as they are", "subtitle": "Sentences starting with these, separated by commas", "value": "http, https, ok"}
     ]
   }
 }

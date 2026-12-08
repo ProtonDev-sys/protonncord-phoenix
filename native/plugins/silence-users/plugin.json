@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["notifications"], "desktop": ["dialogs"] },
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "discord": ["notifications"] },
   "description": "Messages from these users never ping you.",
   "authors": ["ProtonnCord"],
   "tags": ["Notifications"],
@@ -16,7 +16,7 @@
     "description": "Messages from these users never ping you.",
     "items": [
       {"kind": "section", "title": "Silence"},
-      {"kind": "button", "id": "users.change", "title": "Users", "subtitle": "User IDs, separated by commas · Not set", "label": "Change"}
+      {"kind": "input", "id": "users", "title": "Users", "subtitle": "User IDs, separated by commas"}
     ]
   }
 }

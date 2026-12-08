@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["uploads", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["rewrite", "files"], "desktop": ["dialogs"] },
+  "capabilities": ["uploads", "settings", "storage"],
+  "permissions": { "messages": ["rewrite", "files"] },
   "description": "Gives the files you send random names.",
   "authors": ["ProtonnCord"],
   "tags": ["Privacy", "Utility"],
@@ -16,8 +16,8 @@
     "description": "Gives the files you send random names.",
     "items": [
       {"kind": "section", "title": "Names"},
-      {"kind": "button", "id": "length.change", "title": "Length", "subtitle": "How many random letters and digits a name has", "label": "Change"},
-      {"kind": "button", "id": "fixed.change", "title": "Same name", "subtitle": "Every file gets this name instead, such as image", "label": "Change"},
+      {"kind": "input", "id": "length", "title": "Length", "subtitle": "How many random letters and digits a name has", "value": "7"},
+      {"kind": "input", "id": "fixed", "title": "Same name", "subtitle": "Every file gets this name instead, such as image"},
       {"kind": "switch", "id": "time", "title": "Name by the time", "subtitle": "The time it is sent, in milliseconds, instead of random letters", "checked": false}
     ]
   }

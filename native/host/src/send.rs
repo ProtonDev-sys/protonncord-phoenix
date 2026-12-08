@@ -1863,6 +1863,7 @@ fn run_send_hooks(out: usize, request: usize) {
     let Some(original) = memory::read(pointer, length).and_then(|bytes| String::from_utf8(bytes).ok()) else { return };
     let mut body = original.clone();
     let mut changed_by = Vec::new();
+    let started = Instant::now();
     for (owner, hook) in SEND_HOOKS.read().unwrap_or_else(PoisonError::into_inner).iter() {
         if let Some(answer) = hook(account, channel, message.unwrap_or(0), &body)
             && let Some(answer) = keep_nonce(&original, &answer)
@@ -1871,6 +1872,7 @@ fn run_send_hooks(out: usize, request: usize) {
             changed_by.push(*owner);
         }
     }
+    note_slow_hooks(started.elapsed());
     if body == original {
         return;
     }
@@ -1886,6 +1888,30 @@ fn run_send_hooks(out: usize, request: usize) {
         }
         Err(why) => log("send", "WARN", &format!("cannot change a message as a plugin asked: {why}")),
     }
+}
+
+/// Logs, a few times, that the plugins' send hooks kept a message waiting,
+/// and whether the window waited with it: a hook that asks the network
+/// holds whichever of Phoenix's threads builds the request.
+fn note_slow_hooks(took: Duration) {
+    use std::sync::atomic::AtomicU32;
+    use windows_sys::Win32::{System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::GetWindowThreadProcessId};
+    static NOTED: AtomicU32 = AtomicU32::new(0);
+    if took < Duration::from_millis(100) || NOTED.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let window = crate::window::handle();
+    // SAFETY: a query about a window handle.
+    let frozen = !window.is_null() && unsafe { GetWindowThreadProcessId(window, std::ptr::null_mut()) == GetCurrentThreadId() };
+    log(
+        "send",
+        if frozen { "WARN" } else { "INFO" },
+        &format!(
+            "plugins kept a message for {} ms before it was sent, {}",
+            took.as_millis(),
+            if frozen { "and the window with it" } else { "off the window's thread" }
+        ),
+    );
 }
 
 /// A hook's answer, if it is a JSON object of a size that can be sent, with

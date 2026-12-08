@@ -185,7 +185,7 @@ export_plugin! {
     id: "protonncord.tone-indicators",
     name: "ToneIndicators",
     version: "0.1.0",
-    capabilities: ["render", "settings", "storage", "desktop"]
+    capabilities: ["render", "settings", "storage"]
 }
 
 #[cfg(test)]

@@ -357,6 +357,8 @@ pub(crate) fn toggle_composer_menu(plugin: &str, channel: u64) -> bool {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(&key);
+    // A dropdown left open in a menu is closed with it.
+    gpui::close_select();
     if shown && open.as_ref() == Some(&key) {
         *open = None;
         false
@@ -376,6 +378,7 @@ pub(crate) fn close_composer_menu(plugin: &str, channel: u64) {
         .is_some_and(|(p, ch)| p == plugin && *ch == channel)
     {
         *open = None;
+        gpui::close_select();
     }
 }
 
@@ -388,6 +391,7 @@ pub(crate) fn leave_composer_menu(channel: u64) {
         .unwrap_or_else(PoisonError::into_inner);
     if open.as_ref().is_some_and(|(_, ch)| *ch != channel) {
         *open = None;
+        gpui::close_select();
     }
 }
 
@@ -1299,7 +1303,10 @@ unsafe extern "C" fn section_detour(
     if PAGE_READY.get().is_some() && !host_state.is_null() && !sret.is_null() {
         // SAFETY: Phoenix supplies the live settings state. Consume navigation
         // here as well in case it renders the content before the sidebar.
-        let page = unsafe { sidebar::resolve_page(host_state.cast()) };
+        let (page, switched) = unsafe { sidebar::resolve_page(host_state.cast()) };
+        if switched {
+            crate::window::refresh();
+        }
         if page == PROTONNCORD_PAGE
             && std::panic::catch_unwind(|| gpui::render(sret)).unwrap_or(false)
         {

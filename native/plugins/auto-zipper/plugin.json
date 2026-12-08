@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["uploads", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["rewrite", "files"], "desktop": ["dialogs"] },
+  "capabilities": ["uploads", "settings", "storage"],
+  "permissions": { "messages": ["rewrite", "files"] },
   "description": "Sends files of the types you list inside a ZIP archive.",
   "authors": ["ProtonnCord"],
   "tags": ["Utility"],
@@ -16,7 +16,7 @@
     "description": "Sends files of the types you list inside a ZIP archive.",
     "items": [
       {"kind": "section", "title": "Files"},
-      {"kind": "button", "id": "extensions.change", "title": "Extensions", "subtitle": "Files of these types are sent zipped, separated by commas", "label": "Change"}
+      {"kind": "input", "id": "extensions", "title": "Extensions", "subtitle": "Files of these types are sent zipped, separated by commas", "value": ".psd,.blend,.exe,.dmg,.app,.apk,.iso"}
     ]
   }
 }

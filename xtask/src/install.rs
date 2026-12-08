@@ -78,14 +78,18 @@ pub fn version() -> &'static str {
 /// earlier build. What it stored in `data` stays.
 fn retire(plugins: &Path) {
     for folder in folders(plugins, "plugin.json") {
-        let id = fs::read_to_string(folder.join("plugin.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok())
-            .and_then(|manifest| manifest.get("id")?.as_str().map(str::to_owned));
-        if id.as_deref() == Some(RETIRED) && fs::remove_dir_all(&folder).is_ok() {
+        if is_retired(&folder) && fs::remove_dir_all(&folder).is_ok() {
             println!("Removed {}: the Developer page in settings replaces it", folder.display());
         }
     }
+}
+
+/// Whether the plugin in `folder` is [`RETIRED`].
+fn is_retired(folder: &Path) -> bool {
+    fs::read_to_string(folder.join("plugin.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok())
+        .is_some_and(|manifest| manifest.get("id").and_then(serde_json::Value::as_str) == Some(RETIRED))
 }
 
 /// What this build installs: the runtime, the bundled plugins and the
@@ -176,11 +180,20 @@ pub fn plugin(name: &str) -> Result {
 /// them. Existing files are left alone, so this is safe to repeat.
 fn migrate(home: &Path) -> Result {
     let legacy = files::legacy()?;
-    for folder in ["plugins", "themes", "data"] {
+    let moved = |source: &Path, destination: &Path| {
+        files::copy_tree(source, destination).map_err(|error| format!("cannot move {}: {error}", source.display()))
+    };
+    // A plugin at a time: the retired one is not brought along, or a
+    // running Discord would start it only for `retire` to take it away.
+    for plugin in folders(&legacy.join("plugins"), "plugin.json") {
+        if !is_retired(&plugin) {
+            moved(&plugin, &home.join("plugins").join(plugin.file_name().expect("a folder")))?;
+        }
+    }
+    for folder in ["themes", "data"] {
         let source = legacy.join(folder);
         if source.is_dir() {
-            files::copy_tree(&source, &home.join(folder))
-                .map_err(|error| format!("cannot move {}: {error}", source.display()))?;
+            moved(&source, &home.join(folder))?;
         }
     }
     Ok(())
@@ -233,12 +246,13 @@ pub fn uninstall() -> Result {
 mod tests {
     use super::*;
 
-    /// A text option is changed in a window the host shows, so a plugin with
-    /// one that cannot show windows has an option no one can change.
+    /// A text option is a field on the plugin's page, and its manifest
+    /// declares it as one: no plugin keeps the Change button that opened a
+    /// window for it, or asks to show windows it never shows.
     #[test]
-    fn every_plugin_with_a_text_option_may_show_the_window_that_changes_it() {
+    fn every_text_option_is_a_field_on_the_page() {
         let plugins = files::root().join("native").join("plugins");
-        let (mut checked, mut missing) = (0, Vec::new());
+        let (mut checked, mut wrong) = (0, Vec::new());
         for folder in folders(&plugins, "plugin.json") {
             let source = fs::read_to_string(folder.join("src").join("lib.rs")).unwrap_or_default();
             if !source.contains("Opt::text(") {
@@ -248,13 +262,16 @@ mod tests {
             let text = fs::read_to_string(folder.join("plugin.json")).expect("a readable manifest");
             let manifest: serde_json::Value =
                 serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).expect("a JSON manifest");
-            let capable = manifest["capabilities"].as_array().is_some_and(|all| all.iter().any(|one| one == "desktop"));
-            let allowed = manifest["permissions"]["desktop"].as_array().is_some_and(|all| all.iter().any(|one| one == "dialogs"));
-            if !(capable && allowed && source.contains("\"desktop\"")) {
-                missing.push(folder.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            let items = manifest["settings"]["items"].as_array().cloned().unwrap_or_default();
+            let changes = items.iter().any(|item| item["id"].as_str().is_some_and(|id| id.ends_with(".change")));
+            let fields = items.iter().any(|item| item["kind"] == "input");
+            let dialogs = manifest["permissions"]["desktop"].as_array().is_some_and(|all| all.iter().any(|one| one == "dialogs"));
+            let shows = [".ask(", ".show("].iter().any(|call| source.contains(call));
+            if changes || !fields || (dialogs && !shows) {
+                wrong.push(folder.file_name().unwrap_or_default().to_string_lossy().into_owned());
             }
         }
         assert!(checked > 5, "only {checked} plugins with text options found in {}", plugins.display());
-        assert!(missing.is_empty(), "text options no one can change in: {missing:?}");
+        assert!(wrong.is_empty(), "text options that are not fields, or windows asked for and never shown, in: {wrong:?}");
     }
 }

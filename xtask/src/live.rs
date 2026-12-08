@@ -592,8 +592,16 @@ fn composer_buttons(capture: &screen::Capture, from: i32, around: i32) -> Vec<(i
         let ground = capture.pixel(x, top);
         (top..=bottom).any(|y| differs(capture.pixel(x, y), ground))
     };
+    // The message box ends where its colour does, above the pictures: a
+    // wide window has the other person's profile right of it, which is
+    // not the composer's.
+    let above = (around - 2 * HALF).max(0);
+    let edge = |x: i32| x > 0 && capture.pixel(x, above).iter().zip(capture.pixel(x - 1, above)).any(|(a, b)| a.abs_diff(b) > 12);
     let mut buttons: Vec<(i32, i32)> = Vec::new();
     for x in from.max(0)..capture.width {
+        if edge(x) {
+            break;
+        }
         if !drawn(x) {
             continue;
         }
@@ -672,7 +680,14 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     let home_view = screen::capture(window)?;
     home_view.save(&captures.join(format!("{name}-home.bmp")));
     let lines = screen::read_text(&home_view)?;
-    let row = lines.iter().find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3).ok_or_else(|| {
+    // In the list: under the window's top bar, where an open
+    // conversation has its name as a heading, and over the account's own
+    // panel at the foot, whose name may read the same. A click on either
+    // opens a profile.
+    let listed = |line: &&screen::Line| {
+        names_the_conversation(&line.text) && line.x < home_view.width / 3 && line.y > 90 && line.bottom < home_view.height - 110
+    };
+    let row = lines.iter().filter(listed).min_by_key(|line| line.x).ok_or_else(|| {
         let list: Vec<&str> =
             lines.iter().filter(|line| line.x < home_view.width / 3).map(|line| line.text.as_str()).take(30).collect();
         format!("no \"{CONVERSATION}\" row in the DM list, which reads {list:?}")
@@ -680,9 +695,84 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     let (x, y) = row.center();
     screen::click(window, x, y);
     thread::sleep(Duration::from_secs(4));
-    let opened = screen::capture(window)?;
+    let mut opened = screen::capture(window)?;
+    // Phoenix's own notice over the message box when a page of the
+    // conversation did not arrive: its button asks for it again.
+    for attempt in 0..3 {
+        let lines = screen::read_text(&opened)?;
+        let Some(notice) = lines.iter().find(|line| line.text.contains("Failed to Load")) else { break };
+        println!("Phoenix says \"{}\" (attempt {attempt}); asking again.", notice.text);
+        opened.save(&captures.join(format!("{name}-failed-to-load-{attempt}.bmp")));
+        // The button ends the notice: read as its own line, or as the
+        // end of the notice's.
+        let again = if notice.text.contains("Try Again") {
+            (notice.right - 35, notice.center().1)
+        } else {
+            lines
+                .iter()
+                .find(|line| line.text.contains("Try Again") && (line.y - notice.y).abs() < 30)
+                .map_or((notice.right + 80, notice.center().1), screen::Line::center)
+        };
+        screen::click(window, again.0, again.1);
+        thread::sleep(Duration::from_secs(5));
+        opened = screen::capture(window)?;
+    }
+    // A check stopped between typing a line and sending it leaves the line
+    // in the message box, where the next check finds no placeholder. The
+    // window's title says whose conversation it is: the line is deleted.
+    let lines = screen::read_text(&opened)?;
+    let title = screen::title(window);
+    if !lines.iter().any(is_message_box) && title.starts_with(&format!("@{CONVERSATION} ")) {
+        let draft = lines
+            .iter()
+            .filter(|line| line.y > opened.height - 160 && line.x > opened.width / 6 && line.x < opened.width / 2)
+            .max_by_key(|line| line.y);
+        if let Some(draft) = draft {
+            println!("A line was left unsent in the message box of {title:?}; deleting it.");
+            let (x, y) = draft.center();
+            screen::click(window, x, y);
+            thread::sleep(Duration::from_millis(500));
+            // End, then back over all of it.
+            screen::press_key(window, 0x23, 0x4F);
+            screen::press_backspace(window, 400);
+            // The placeholder is back once the last of it is gone.
+            for _ in 0..10 {
+                thread::sleep(Duration::from_secs(1));
+                opened = screen::capture(window)?;
+                if screen::read_text(&opened)?.iter().any(is_message_box) {
+                    break;
+                }
+            }
+        }
+    }
     opened.save(&captures.join(format!("{name}-conversation.bmp")));
     Ok((window, opened))
+}
+
+/// `live-open [plugin ...]`: opens the @Protonn conversation in a test
+/// Phoenix with only those bundled plugins on, and says whether Phoenix
+/// loaded its messages. Nothing is typed or sent.
+pub fn open(plugins: &[&str]) -> Result {
+    files::build()?;
+    let home = files::test_home("live-open")?;
+    for plugin in plugins {
+        let source = files::root().join("native").join("plugins").join(plugin);
+        let installed = crate::install::install_plugin(&source, &home.join("plugins"))?;
+        protoncord_sandbox::grants::approve_manifest(&home.join("data"), &installed)?;
+        crate::phoenix::set_enabled(&installed, true)?;
+    }
+    let phoenix = Phoenix::launch(&home, &[])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    let captures = home.join("captures");
+    fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let (_, opened) = open_conversation(&phoenix, &captures, "open")?;
+    let lines = screen::read_text(&opened)?;
+    let failed = lines.iter().any(|line| line.text.contains("Failed to Load"));
+    println!("The conversation is open with {:?}; its messages {}.", plugins, if failed { "did not load" } else { "are loaded" });
+    for entry in phoenix.log().lines().filter(|entry| entry.contains("selected startup UI features")) {
+        println!("  {entry}");
+    }
+    Ok(())
 }
 
 /// The server a check that needs server roles reads: `PROTONCORD_LIVE_SERVER`,
@@ -1098,26 +1188,109 @@ fn scrolling() -> Result {
     Ok(())
 }
 
-/// `live-translate`: Translate, set to German, on a message in the @Protonn
-/// test DM: right-clicking a message offers Translate, and choosing it
-/// changes the message's words on screen. The menu is opened on the lines
-/// above the message box from the bottom up until one offers Translate (an
-/// encrypted message does not). Nothing is typed and nothing is sent.
+/// `live-translate`: Translate in the @Protonn test DM. Its button beside
+/// the message box opens a menu whose languages are dropdowns: Spanish is
+/// picked to send in and German to read in, each found by typing, and the
+/// switch turned on. A line typed in English then arrives in Spanish.
+/// Last, right-clicking a message offers Translate, choosing it changes
+/// the message's words on screen, and Untranslate puts them back. The
+/// menu for that is opened on the lines above the message box from the
+/// bottom up until one offers Translate (an encrypted message does not).
+/// One line is sent, to @Protonn.
 pub fn translate() -> Result {
     files::build()?;
     let home = files::test_home("live-translate")?;
     let plugin = install::install_plugin(&files::root().join("native").join("plugins").join("translate"), &home.join("plugins"))?;
     set_enabled(&plugin, true)?;
-    // To German, so an English message changes.
+    // To French: the menu changes both languages.
     let data = home.join("data").join("protonncord.translate");
     fs::create_dir_all(&data).map_err(|error| error.to_string())?;
-    fs::write(data.join("settings.json"), r#"{"provider": "google-free", "source_language": "auto", "target_language": "de"}"#)
+    let saved = data.join("settings.json");
+    fs::write(&saved, r#"{"provider": "google-free", "source_language": "auto", "target_language": "fr"}"#)
         .map_err(|error| error.to_string())?;
+    let saved_has = |wanted: &str, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = fs::read_to_string(&saved).unwrap_or_default();
+            if text.contains(wanted) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("Translate's menu did not save {what}: {text:?}"));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
     let phoenix = Phoenix::launch(&home, &[])?;
     println!("Started Phoenix PID {}", phoenix.pid);
     let captures = home.join("captures");
     fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
     let (window, opened) = open_conversation(&phoenix, &captures, "translate")?;
+    // The button beside the message box opens the menu.
+    let (composer_field, composer_btn) = lock(&opened)?;
+    let dialog = Dialog { window, captures: &captures, title: "Translate" };
+    let (_, menu_lines) = dialog.open(
+        (composer_btn, composer_field.center().1),
+        "translate-chatbar-menu.bmp",
+        &["Close", "Translate what I send", "Send in", "Read in"],
+    )?;
+    let (_, close_btn) = dialog.top(&menu_lines)?;
+    crate::e2e::choose_in_row(&phoenix, window, &captures, "Send in", "span", "Spanish", "translate-send-in")?;
+    saved_has("\"sent_target_language\": \"es\"", "Spanish to send in")?;
+    crate::e2e::choose_in_row(&phoenix, window, &captures, "Read in", "germ", "German", "translate-read-in")?;
+    saved_has("\"target_language\": \"de\"", "German to read in")?;
+    crate::e2e::toggle_row(&phoenix, window, &captures, "Translate what I send", "translate-switch")?;
+    saved_has("\"auto_translate\": true", "the switch turned on")?;
+    thread::sleep(Duration::from_secs(1));
+    let chosen = screen::capture(window)?;
+    chosen.save(&captures.join("translate-chatbar-chosen.bmp"));
+    let lines = screen::read_text(&chosen)?;
+    for language in ["Spanish", "German"] {
+        if !lines.iter().any(|line| line.text.starts_with(language)) {
+            return Err(format!("the menu does not show {language} as picked; see translate-chatbar-chosen.bmp"));
+        }
+    }
+    println!("Translate's menu picked both languages from dropdowns and turned sending on.");
+    dialog.close(&close_btn, "translate-chatbar-closed.bmp")?;
+    // What is typed in English arrives in Spanish. Phoenix shows what was
+    // typed at once, and what was sent in its place when the message has
+    // gone: the translation takes a moment. A send Discord refuses stays
+    // as typed, in red; one more is tried, as a person would.
+    let mut attempt = 0;
+    let (line, sent) = 'sent: loop {
+        let name = format!("translate-send-{attempt}");
+        let (line, mut lines) = crate::catalogue::send_in_the_open_dm(window, &captures, &name, "good morning my friend")?;
+        let stamp = line.rsplit(' ').next().unwrap_or_default().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let last = loop {
+            let sent = lines
+                .iter()
+                .filter(|shown| shown.text.contains(&stamp))
+                .max_by_key(|shown| shown.y)
+                .map(|shown| shown.text.to_lowercase())
+                .ok_or_else(|| format!("\"{line}\" is not shown as sent; see {name}-sent.bmp"))?;
+            if sent.contains("buenos") && !sent.contains("good morning") {
+                break 'sent (line, sent);
+            }
+            if Instant::now() > deadline {
+                break sent;
+            }
+            thread::sleep(Duration::from_secs(1));
+            let shown = screen::capture(window)?;
+            shown.save(&captures.join(format!("{name}-arrived.bmp")));
+            lines = screen::read_text(&shown)?;
+        };
+        attempt += 1;
+        if attempt == 2 {
+            return Err(format!("the line sent reads {last:?}, not Spanish; see {name}-arrived.bmp"));
+        }
+        println!("{line:?} still reads {last:?}: not sent, or not translated. Sending one more.");
+    };
+    println!("Sent in Spanish: {line:?} arrived as {sent:?}");
+    for entry in phoenix.log().lines().filter(|entry| entry.contains("before it was sent")) {
+        println!("  {entry}");
+    }
+    let opened = screen::capture(window)?;
     let field = screen::read_text(&opened)?
         .into_iter()
         .find(is_message_box)

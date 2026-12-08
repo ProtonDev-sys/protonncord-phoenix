@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["presence", "settings", "storage", "desktop", "tasks"],
-  "permissions": { "discord": ["requests"], "desktop": ["dialogs"] },
+  "capabilities": ["presence", "settings", "storage", "tasks"],
+  "permissions": { "discord": ["requests"] },
   "description": "Hides chosen games and activities from your status.",
   "authors": ["ProtonnCord"],
   "tags": ["Activity", "Privacy", "Customisation"],
@@ -22,7 +22,7 @@
       {"kind": "switch", "id": "watching", "title": "Watching", "checked": false},
       {"kind": "switch", "id": "competing", "title": "Competing", "checked": false},
       {"kind": "section", "title": "Hide by name"},
-      {"kind": "button", "id": "names.change", "title": "Hidden activities", "subtitle": "Names or application IDs, separated by commas · Not set", "label": "Change"}
+      {"kind": "input", "id": "names", "title": "Hidden activities", "subtitle": "Names or application IDs, separated by commas"}
     ]
   }
 }

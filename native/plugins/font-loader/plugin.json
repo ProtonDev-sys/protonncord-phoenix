@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["theme", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
+  "capabilities": ["theme", "settings", "storage"],
+  "permissions": { "discord": ["interface"] },
   "description": "Draws Phoenix's text in fonts installed on your PC.",
   "authors": ["ProtonnCord"],
   "tags": ["Appearance", "Customisation"],
@@ -16,8 +16,8 @@
     "description": "Draws Phoenix's text in fonts installed on your PC.",
     "items": [
       {"kind": "section", "title": "Fonts", "subtitle": "Installed in Windows, named as Settings > Fonts shows them. Not set keeps Phoenix's."},
-      {"kind": "button", "id": "text.change", "title": "Text", "subtitle": "Not set", "label": "Change"},
-      {"kind": "button", "id": "code.change", "title": "Code", "subtitle": "Not set", "label": "Change"},
+      {"kind": "input", "id": "text", "title": "Text"},
+      {"kind": "input", "id": "code", "title": "Code"},
       {"kind": "switch", "id": "headings", "title": "Headings in the text font", "subtitle": "Otherwise they keep Phoenix's", "checked": true}
     ]
   }

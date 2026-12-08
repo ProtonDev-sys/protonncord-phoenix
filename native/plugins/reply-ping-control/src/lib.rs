@@ -128,7 +128,7 @@ export_plugin! {
     id: "protonncord.reply-ping-control",
     name: "ReplyPingControl",
     version: "0.1.0",
-    capabilities: ["events", "settings", "storage", "desktop"]
+    capabilities: ["events", "settings", "storage"]
 }
 
 #[cfg(test)]

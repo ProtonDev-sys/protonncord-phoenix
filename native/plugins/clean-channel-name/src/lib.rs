@@ -240,7 +240,7 @@ export_plugin! {
     id: "protonncord.clean-channel-name",
     name: "CleanChannelName",
     version: "0.1.0",
-    capabilities: ["lists", "menus", "settings", "storage", "desktop"]
+    capabilities: ["lists", "menus", "settings", "storage"]
 }
 
 #[cfg(test)]

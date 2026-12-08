@@ -67,5 +67,5 @@ export_plugin! {
     id: "protonncord.title",
     name: "Title",
     version: "0.1.0",
-    capabilities: ["client", "settings", "storage", "desktop"]
+    capabilities: ["client", "settings", "storage"]
 }

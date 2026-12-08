@@ -37,11 +37,43 @@ pub(crate) fn plugin_page(
 ) -> Result<Vec<Line>> {
     let ui = Ui { window, captures: captures.to_path_buf(), phoenix };
     ui.open_settings()?;
-    ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", &format!("{name}-settings"))?;
+    ui.group_in_view(&format!("{name}-settings"))?;
     ui.open("Plugins")?;
     ui.plugin_settings(title, &format!("{name}-plugins"))?;
     ui.wait_for(shown, &format!("{title}'s page"), name)?;
     Ok(ui.read(name)?.1)
+}
+
+/// On the plugin page that is open, types `text` in the text field of
+/// the row titled `row`, in place of what it holds, and leaves the field.
+pub(crate) fn type_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, row: &str, text: &str, name: &str) -> Result {
+    Ui { window, captures: captures.to_path_buf(), phoenix }.type_beside(row, text, name)
+}
+
+/// What the text field or dropdown of the row titled `row` shows, on the
+/// plugin page that is open.
+pub(crate) fn shown_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, row: &str, name: &str) -> Result<String> {
+    Ok(Ui { window, captures: captures.to_path_buf(), phoenix }.beside(row, name)?.text)
+}
+
+/// Chooses `option` in the dropdown of the row titled `row`, on the page
+/// or in the menu that is open, typing `typed` in its search field first.
+pub(crate) fn choose_in_row(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &std::path::Path,
+    row: &str,
+    typed: &str,
+    option: &str,
+    name: &str,
+) -> Result {
+    Ui { window, captures: captures.to_path_buf(), phoenix }.choose(row, typed, option, name)
+}
+
+/// Clicks the switch of the row titled `row`, on the page or in the menu
+/// that is open.
+pub(crate) fn toggle_row(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, row: &str, name: &str) -> Result {
+    Ui { window, captures: captures.to_path_buf(), phoenix }.toggle(row, name)
 }
 
 /// Opens one of Phoenix's own pages in User Settings, by the sidebar row
@@ -329,30 +361,146 @@ impl Ui<'_> {
         Ok(())
     }
 
-    /// Types `text` into the field titled `title`, a row with no line
-    /// under its title, in place of the `erase` characters it holds: for
-    /// text too short for OCR to read in the field itself.
-    fn type_under(&self, title: &str, erase: usize, text: &str, name: &str) -> Result {
-        let title = self.wait_for(|line| line == title, &format!("the field titled {title}"), name)?;
-        // The field's middle is 42 pixels below its title's.
-        let (x, y) = title.center();
-        screen::click(self.window, x, y + 42);
-        thread::sleep(Duration::from_millis(400));
-        screen::press_backspace(self.window, erase);
-        screen::type_text(self.window, text);
+    /// Scrolls the page until a line reads `title` clear of its edges:
+    /// down the page, or back up it. A page of rows may be longer than
+    /// the window.
+    pub(crate) fn scroll_to(&self, title: &str, down: bool, name: &str) -> Result<Line> {
+        let mut last = Vec::new();
+        for _ in 0..24 {
+            let (capture, lines) = self.read(name)?;
+            let found = lines
+                .iter()
+                .find(|line| loose(&line.text) == loose(title) && line.y > 120 && line.bottom < capture.height - 90);
+            if let Some(line) = found {
+                return Ok(line.clone());
+            }
+            // Over the page, right of the settings sidebar.
+            screen::scroll(self.window, capture.width / 2 + 100, capture.height / 2, if down { -3 } else { 3 });
+            thread::sleep(Duration::from_millis(700));
+            last = lines;
+        }
+        Err(self.failure(&format!("scrolling the page did not bring up {title}"), name, &last))
+    }
+
+    /// Leaves a plugin's page by its Back button, at the page's top:
+    /// scrolled back to, where the page was scrolled down.
+    pub(crate) fn back(&self, name: &str) -> Result {
+        let (x, y) = self.scroll_to("Back", false, name)?.center();
+        screen::click(self.window, x, y);
         Ok(())
     }
 
-    /// Clicks Settings on the plugin titled `title`: the button on its
-    /// row, right of its name and the line about it.
+    /// What stands at the end of the row titled `title`, the first of
+    /// that title down the page: the words in its text field or on its
+    /// dropdown, right of the title and level with the row.
+    pub(crate) fn beside(&self, title: &str, name: &str) -> Result<Line> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, lines) = self.read(name)?;
+            let row = lines.iter().filter(|line| loose(&line.text) == loose(title)).min_by_key(|line| line.y);
+            let control = row.and_then(|row| {
+                lines
+                    .iter()
+                    .filter(|line| {
+                        let middle = line.center().1;
+                        line.x > row.right + 40 && middle > row.y - 12 && middle < row.bottom + 36
+                    })
+                    // The nearest: a menu has the conversation behind it,
+                    // further right on the same line.
+                    .min_by_key(|line| line.x)
+            });
+            if let Some(control) = control {
+                return Ok(control.clone());
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(&format!("nothing to set on the {title} row"), name, &lines));
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Types `text` in the text field of the row titled `title`, in place
+    /// of what it holds, and leaves the field with Enter, which sends it
+    /// to the plugin.
+    pub(crate) fn type_beside(&self, title: &str, text: &str, name: &str) -> Result {
+        let field = self.beside(title, name)?;
+        let (x, y) = field.center();
+        screen::click(self.window, x, y);
+        thread::sleep(Duration::from_millis(400));
+        // A placeholder is not text: an empty field has nothing to erase.
+        if !matches!(field.text.as_str(), "Type here" | "Paste it here") {
+            screen::press_backspace(self.window, field.text.chars().count() + 4);
+        }
+        screen::type_text(self.window, text);
+        thread::sleep(Duration::from_millis(300));
+        screen::press_enter(self.window);
+        Ok(())
+    }
+
+    /// Chooses `option` in the dropdown of the row titled `title`: opens
+    /// its list, types `typed` in the search field a long list has, and
+    /// clicks the option, which is under the dropdown.
+    pub(crate) fn choose(&self, title: &str, typed: &str, option: &str, name: &str) -> Result {
+        let dropdown = self.beside(title, name)?;
+        self.choose_from(&dropdown, title, typed, option, name)
+    }
+
+    /// The line reading `text` where `was` stood: a dropdown's label once
+    /// another of its options is chosen.
+    fn label_at(&self, was: &Line, text: &str, name: &str) -> Result<Line> {
+        let (_, lines) = self.read(name)?;
+        lines
+            .iter()
+            .find(|line| loose(&line.text) == loose(text) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12)
+            .cloned()
+            .ok_or_else(|| self.failure(&format!("the dropdown does not show {text}"), name, &lines))
+    }
+
+    /// Chooses `option` in the dropdown that shows `dropdown`.
+    fn choose_from(&self, dropdown: &Line, title: &str, typed: &str, option: &str, name: &str) -> Result {
+        let (x, y) = dropdown.center();
+        screen::click(self.window, x, y);
+        thread::sleep(Duration::from_millis(500));
+        if !typed.is_empty() {
+            screen::type_text(self.window, typed);
+            thread::sleep(Duration::from_millis(500));
+        }
+        let open = format!("{name}-open");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, lines) = self.read(&open)?;
+            let listed = lines
+                .iter()
+                .filter(|line| line.y > dropdown.bottom && line.right > dropdown.x - 260 && loose(&line.text) == loose(option))
+                .min_by_key(|line| line.y);
+            if let Some(listed) = listed {
+                let (x, y) = listed.center();
+                screen::click(self.window, x, y);
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(&format!("the {title} dropdown does not list {option}"), &open, &lines));
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Clicks Settings on the plugin titled `title`: the button in its card's
+    /// footer, below and to the right of its title.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
         // OCR reads a capital I as l now and then, as in "SaveFavoriteGlFs".
         let title = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
         let (_, lines) = self.read(name)?;
         let (x, y) = lines
             .iter()
-            .filter(|line| line.text == "Settings" && line.x > title.x && (line.y - title.y).abs() < 40)
-            .min_by_key(|line| line.x)
+            .filter(|line| {
+                loose(&line.text) == "settings"
+                    && line.x > title.x
+                    && line.x - title.x < 420
+                    && line.y >= title.y - 16
+                    && line.y - title.y < 180
+            })
+            .min_by_key(|line| (line.y - title.y).abs() + (line.x - title.x))
             .ok_or_else(|| self.failure(&format!("no Settings button under {}", title.text), name, &lines))?
             .center();
         screen::click(self.window, x, y);
@@ -361,6 +509,34 @@ impl Ui<'_> {
 
     /// Opens User Settings by clicking the gear in the user panel, at the
     /// window's bottom left.
+    /// Waits for User Settings to show the ProtonnCord group of its
+    /// sidebar, scrolling the sidebar down to it in a window too short to
+    /// show it at once. `name` names the capture.
+    pub(crate) fn group_in_view(&self, name: &str) -> Result {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (_, lines) = self.read(name)?;
+            if lines.iter().any(|line| line.text == "ProtonnCord") {
+                return Ok(());
+            }
+            // The sidebar's own search box, under the profile's link.
+            let profile = lines.iter().find(|line| line.text.eq_ignore_ascii_case("Edit Profiles"));
+            let search = profile.and_then(|profile| {
+                lines.iter().find(|line| {
+                    line.text == "Search" && line.y > profile.y && line.y < profile.y + 120 && (line.x - profile.x).abs() < 120
+                })
+            });
+            if let Some(search) = search {
+                // To the sidebar's end: the group is the last but Log Out.
+                screen::scroll(self.window, search.x + 20, search.y + 300, -40);
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure("timed out waiting for the ProtonnCord heading", name, &lines));
+            }
+            thread::sleep(Duration::from_millis(700));
+        }
+    }
+
     pub(crate) fn open_settings(&self) -> Result {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -510,11 +686,7 @@ pub fn run() -> Result {
     };
 
     ui.open_settings()?;
-    ui.wait_for(
-        |text| text == "ProtonnCord",
-        "the ProtonnCord heading",
-        "settings",
-    )?;
+    ui.group_in_view("settings")?;
     ui.sidebar_row("Themes")?;
     println!("Sidebar shows the ProtonnCord heading with Plugins and Themes, above Log Out.");
 
@@ -536,6 +708,17 @@ pub fn run() -> Result {
     ui.open("Plugins")?;
     ui.expect(plugins_page, "the Plugins page again", "plugins-again")?;
     println!("Switching back to Plugins rendered immediately.");
+
+    // Close settings via its X button, reopen settings, and verify one click
+    // on Plugins STILL renders immediately on the very first click.
+    let (settings_cap, _) = ui.read("before-reopen")?;
+    screen::click(ui.window, settings_cap.width - 32, 64);
+    thread::sleep(Duration::from_millis(800));
+    ui.open_settings()?;
+    ui.group_in_view("settings-reopened")?;
+    ui.open("Plugins")?;
+    ui.expect(plugins_page, "the Plugins page on first click after reopening settings", "plugins-reopened")?;
+    println!("Closing and reopening settings still rendered Plugins on one click.");
 
     // OCR may read a leading 0 as O and a 1 as l.
     let count = |enabled: &[char]| {
@@ -567,7 +750,7 @@ pub fn run() -> Result {
     if ui.phoenix.log().contains("settings: example switched") {
         return Err("a plugin that is off was told of a switch".into());
     }
-    ui.press("Back", "settings-switched")?;
+    ui.back("settings-switched")?;
     ui.expect(count(&['0', 'O']), "0 of 1 on", "back-from-settings")?;
     ui.toggle(title, "toggle-off")?;
     ui.expect(count(&['1', 'l', 'I']), "1 of 1 on", "enabled")?;
@@ -856,11 +1039,53 @@ pub fn shots() -> Result {
     };
     fs::create_dir_all(&ui.captures).map_err(|error| error.to_string())?;
     ui.open_settings()?;
-    ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", "settings")?;
+    ui.group_in_view("settings")?;
     ui.open("Plugins")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins")?;
+    // The categories are a dropdown under the search; picking one lists
+    // its plugins, and its first option lists them all again.
+    let all = |text: &str| loose(text).starts_with(&loose("All categories"));
+    let categories = ui.wait_for(all, "the categories dropdown", "plugins-all")?;
+    ui.choose_from(&categories, "categories", "", "Appearance", "plugins-categories")?;
+    // The dropdown shows the category in place of "All categories".
+    let picked = |line: &Line| line.text == "Appearance" && (line.y - categories.y).abs() < 12 && (line.x - categories.x).abs() < 12;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, lines) = ui.read("plugins-category")?;
+        if lines.iter().any(picked) && !lines.iter().any(|line| all(&line.text)) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(ui.failure("the dropdown does not show the category picked", "plugins-category", &lines));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    let shown = ui.label_at(&categories, "Appearance", "plugins-category")?;
+    ui.choose_from(&shown, "categories", "", "All categories", "plugins-every-category")?;
+    ui.wait_for(all, "every category again", "plugins-reset")?;
+    // The dropdown beside it lists the plugins that are on, or off: only
+    // Translate is on here.
+    let every = |text: &str| loose(text) == loose("All plugins");
+    let states = ui.wait_for(every, "the dropdown of plugins on and off", "plugins-reset")?;
+    ui.choose_from(&states, "on and off", "", "Turned on", "plugins-on")?;
+    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins-on")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, lines) = ui.read("plugins-on")?;
+        let has = |name: &str| lines.iter().any(|line| line.text == name);
+        if has("Translate") && !has("AlwaysTrust") && !lines.iter().any(|line| every(&line.text)) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(ui.failure("Turned on does not list only the plugins that are on", "plugins-on", &lines));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    let shown = ui.label_at(&states, "Turned on", "plugins-on")?;
+    ui.choose_from(&shown, "on and off", "", "All plugins", "plugins-on-and-off")?;
+    ui.wait_for(|text| text == "AlwaysTrust", "every plugin again", "plugins-reset")?;
     // Most plugins are further down: the search brings Translate up.
-    ui.search("Search plugins", "transl", "plugins")?;
+    ui.search("Search plugins", "transl", "plugins-reset")?;
     ui.wait_for(|text| text == "Translate", "Translate found by the search", "plugins-search")?;
     ui.open("Developer")?;
     ui.wait_for(|text| text == "Phoenix hooks", "the Developer page", "developer")?;
@@ -872,11 +1097,22 @@ pub fn shots() -> Result {
     // Taking a permission away restarts the plugin. Its page stays as it
     // is the whole time: the settings it published are not taken down and
     // put back.
+    // The permissions are under the settings, further down the page:
+    // the rows of its settings in view beside them are the ones watched.
+    ui.scroll_to("Environment", true, "translate-settings")?;
+    let (_, lines) = ui.read("translate-settings")?;
+    let watched: Vec<&str> = ["Translate with", "Messages you read", "Messages you send", "Translate what I send"]
+        .into_iter()
+        .filter(|row| lines.iter().any(|line| line.text == *row))
+        .collect();
+    if watched.is_empty() {
+        return Err(ui.failure("none of Translate's settings is in view beside its permissions", "translate-settings", &lines));
+    }
     ui.toggle("Environment", "translate-settings")?;
     for frame in 0..8 {
         let name = format!("translate-restarting-{frame}");
         let (_, lines) = ui.read(&name)?;
-        for row in ["Translate with", "Languages", "Permissions"] {
+        for row in watched.iter().copied().chain(["Permissions"]) {
             if !lines.iter().any(|line| line.text == row) {
                 return Err(ui.failure(&format!("{row} left Translate's page while the plugin restarted"), &name, &lines));
             }
@@ -885,9 +1121,10 @@ pub fn shots() -> Result {
     ui.phoenix.wait_for_log("[protonncord.translate] active", 2, Duration::from_secs(20))?;
     ui.toggle("Environment", "translate-restarted")?;
     ui.phoenix.wait_for_log("[protonncord.translate] active", 3, Duration::from_secs(20))?;
+    ui.scroll_to("Translate with", false, "translate-top")?;
     println!("Translate's settings stayed on its page while a permission change restarted it.");
-    // Its settings are chosen and typed on its page: a provider's key
-    // field comes with it, and a language is sent when Enter leaves it.
+    // Its settings are chosen on its page, from dropdowns: a provider's
+    // key field comes with it, and a language is found by typing.
     let saved = home.join("data").join("protonncord.translate").join("settings.json");
     let saved_has = |wanted: &str, what: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -902,24 +1139,31 @@ pub fn shots() -> Result {
             thread::sleep(Duration::from_millis(200));
         }
     };
-    ui.press("OpenAI", "translate-restarted")?;
+    ui.choose("Translate with", "", "OpenAI", "translate-service")?;
     ui.wait_for(|text| loose(text) == loose("OpenAI key"), "the key field OpenAI asks for", "translate-openai")?;
     saved_has("\"provider\": \"openai\"", "the provider chosen")?;
-    ui.type_under("To", 2, "de", "translate-openai")?;
-    screen::press_enter(ui.window);
-    saved_has("\"target_language\": \"de\"", "the language typed")?;
-    ui.read("translate-typed")?;
-    ui.press("Google Translate", "translate-typed")?;
+    // The list closed as OpenAI was picked: no other service is on the page.
+    let (_, lines) = ui.read("translate-openai")?;
+    if lines.iter().any(|line| loose(&line.text) == loose("DeepL Free")) {
+        return Err(ui.failure("the dropdown stayed open after an option was picked", "translate-openai", &lines));
+    }
+    ui.choose("To", "germ", "German", "translate-language")?;
+    saved_has("\"target_language\": \"de\"", "the language picked")?;
+    let shown = ui.beside("To", "translate-picked")?;
+    if !loose(&shown.text).starts_with(&loose("German")) {
+        return Err(format!("the To dropdown shows {:?} after German was picked", shown.text));
+    }
+    ui.choose("Translate with", "", "Google Translate", "translate-service-back")?;
     saved_has("\"provider\": \"google-free\"", "Google Translate chosen again")?;
-    println!("Translate's provider is chosen and its language typed on its page.");
-    ui.press("Back", "translate-settings")?;
+    println!("Translate's provider and language are picked from dropdowns on its page.");
+    ui.back("translate-settings")?;
     // Switched off, its page is the same: its settings stay where they were.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     ui.toggle("Translate", "plugins-back")?;
     ui.phoenix.wait_for_log("[protonncord.translate] unloaded", 3, Duration::from_secs(15))?;
     ui.plugin_settings("Translate", "plugins-translate-off")?;
     ui.wait_for(|text| text == "Permissions", "Translate's page while it is off", "translate-off")?;
-    ui.press("Back", "translate-off")?;
+    ui.back("translate-off")?;
     ui.search("transl", "questify", "plugins-back")?;
     ui.plugin_settings("Questify", "plugins-questify")?;
     // Questify has never run here: its page is the one its manifest
@@ -944,7 +1188,7 @@ pub fn shots() -> Result {
         thread::sleep(Duration::from_millis(200));
     }
     ui.read("plugin-off-changed")?;
-    ui.press("Back", "plugin-off")?;
+    ui.back("plugin-off")?;
     // Nobody has approved Secure Messaging here: its switch asks first.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     ui.search("questify", "secure", "plugins-back")?;
@@ -1001,7 +1245,7 @@ pub fn update() -> Result {
     println!("A newer signed release was fetched and left for the launcher.");
 
     ui.open_settings()?;
-    ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", "settings")?;
+    ui.group_in_view("settings")?;
     ui.open("Plugins")?;
     ui.wait_for(|text| loose(text).contains("isready") && text.contains("99"), "the update in settings", "update")?;
     // OCR drops a letter of white on the button's colour now and then.

@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["render", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Spells out tone indicators such as /j under the message.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Utility"],
@@ -16,8 +16,8 @@
     "description": "Spells out tone indicators such as /j under the message.",
     "items": [
       {"kind": "section", "title": "Tone indicators"},
-      {"kind": "button", "id": "prefix.change", "title": "Prefix", "subtitle": "What starts an indicator · “/”", "label": "Change"},
-      {"kind": "button", "id": "custom.change", "title": "Your own", "subtitle": "Such as jk=Joking; srs=Serious · Not set", "label": "Change"}
+      {"kind": "input", "id": "prefix", "title": "Prefix", "subtitle": "What starts an indicator", "value": "/"},
+      {"kind": "input", "id": "custom", "title": "Your own", "subtitle": "Such as jk=Joking; srs=Serious"}
     ]
   }
 }

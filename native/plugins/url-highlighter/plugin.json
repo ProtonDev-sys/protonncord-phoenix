@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["render", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Highlights links that match your patterns.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Appearance"],
@@ -15,7 +15,9 @@
     "title": "UrlHighlighter",
     "description": "Highlights links that match your patterns.",
     "items": [
-      {"kind": "section", "title": "Links"}
+      {"kind": "section", "title": "Links"},
+      {"kind": "input", "id": "patterns", "title": "Patterns", "subtitle": "Separated by commas, such as *github.com/*"},
+      {"kind": "input", "id": "colour", "title": "Highlight", "subtitle": "A colour such as #faa61a; its alpha, if given, sets how strong", "value": "#faa61a"}
     ]
   }
 }

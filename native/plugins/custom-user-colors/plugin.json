@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["header", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Draws the names of users you list in colours you pick.",
   "tags": ["Appearance", "Customisation", "Chat"],
   "authors": ["ProtonnCord"],
@@ -16,6 +16,7 @@
     "description": "Draws the names of users you list in colours you pick.",
     "items": [
       {"kind": "section", "title": "Colours"},
+      {"kind": "input", "id": "colors", "title": "Users and colours", "subtitle": "User ID, username or display name, then = and a colour, e.g. 123456789012345678=#ff8800. Separate them with commas"},
       {"kind": "switch", "id": "over_roles", "title": "Over role colours", "subtitle": "Also recolour names that have a role colour", "checked": true}
     ]
   }

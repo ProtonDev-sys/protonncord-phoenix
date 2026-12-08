@@ -69,6 +69,8 @@ type SetGlobalFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type DropSlotFn = unsafe extern "C" fn(*mut ResolvedColorsSlot);
 type TryGlobalFn = unsafe extern "C" fn(*const c_void) -> *const u8;
 type UpdateSatFn = unsafe extern "C" fn(*mut c_void, *const f32);
+type RefreshWindowsFn = unsafe extern "C" fn(*mut c_void);
+type FinishUpdateFn = unsafe extern "C" fn(*mut c_void);
 type RustAllocFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
 
 struct State {
@@ -77,6 +79,8 @@ struct State {
     drop_slot: DropSlotFn,
     try_global: TryGlobalFn,
     update_sat: UpdateSatFn,
+    refresh_windows: Option<RefreshWindowsFn>,
+    finish_update: Option<(FinishUpdateFn, usize)>,
     rust_alloc: RustAllocFn,
     colors_size: usize,
     arc_inner_size: usize,
@@ -109,6 +113,7 @@ struct WrappedRecord {
 static STATE: OnceLock<State> = OnceLock::new();
 static ACTIVE: RwLock<Option<ActivePalette>> = RwLock::new(None);
 static REAPPLYING: AtomicBool = AtomicBool::new(false);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// Maps each `ArcInner<Colors>` pointer we allocated with theme overrides to
 /// `(themed_digest, pristine_base)` so `update_saturation_inner` /
 /// `WindowThemes::sync_with_global` / scoped themes always switch cleanly and
@@ -201,6 +206,8 @@ pub(crate) struct Plan {
     drop_slot: usize,
     try_global: usize,
     update_sat: usize,
+    refresh_windows: Option<usize>,
+    finish_update: Option<(usize, usize)>,
     rust_alloc: usize,
     colors_size: usize,
     arc_inner_size: usize,
@@ -284,18 +291,101 @@ pub(crate) fn plan(
     //    so a future Discord token-layout change can never corrupt memory.
     verify_arc_inner_size(image, drop_slot, arc_inner_size)?;
 
+    // 5. Locate `gpui::App::refresh_windows(&mut App)` from the app-wide redraw
+    //    call right after `WindowThemes::sync_with_global`, and its sibling
+    //    `gpui::App::finish_update(&mut App)` + `flushing_depth` offset.
+    let refresh_windows = find_refresh_windows(image, &calls[sync_idx + 1..]);
+    let finish_update = refresh_windows.and_then(|addr| find_finish_update(image, addr));
+
     Ok(Plan {
         resolve_palettes,
         set_global,
         drop_slot,
         try_global,
         update_sat,
+        refresh_windows,
+        finish_update,
         rust_alloc,
         colors_size,
         arc_inner_size,
         token_offsets,
         builtins,
     })
+}
+
+/// Locates `gpui::App::finish_update(&mut App)` and its `flushing_depth`
+/// field offset near `refresh_windows` in the `gpui::app` compilation unit:
+/// `push rsi; sub rsp, 0x20; mov rsi, rcx; mov rax, [rcx + off]; cmp rax, 1;
+/// jne +disp8; mov rcx, rsi; call flush_effects`.
+fn find_finish_update(image: &Image, refresh_windows: usize) -> Option<(usize, usize)> {
+    const WINDOW: usize = 0x40000;
+    const PREFIX: &[u8] = &[0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x81];
+    let start = refresh_windows.saturating_sub(WINDOW);
+    let mut found = Vec::new();
+    let mut cursor = start;
+    let end = refresh_windows.saturating_add(WINDOW);
+    while cursor < end {
+        let len = (end - cursor).min(0x4000);
+        let Some(bytes) = image.read(cursor, len) else {
+            cursor += 0x1000;
+            continue;
+        };
+        let mut i = 0;
+        while i + 26 <= bytes.len() {
+            if bytes[i..].starts_with(PREFIX)
+                && bytes[i + 15..i + 20] == [0x48, 0x83, 0xf8, 0x01, 0x75]
+                && bytes[i + 21..i + 25] == [0x48, 0x89, 0xf1, 0xe8]
+            {
+                let depth_offset = u32::from_le_bytes(bytes[i + 11..i + 15].try_into().unwrap()) as usize;
+                let func = cursor + i;
+                if image.function(func).is_some_and(|(fn_start, _)| fn_start == func) {
+                    found.push((func, depth_offset));
+                }
+            }
+            i += 1;
+        }
+        cursor += len.saturating_sub(32).max(1);
+    }
+    found.sort_unstable();
+    found.dedup();
+    (found.len() == 1).then(|| found[0])
+}
+
+/// Whether `target` is `gpui::App::refresh_windows(&mut App)`: pushes the
+/// 64-byte `Effect::RefreshWindows` (discriminant `2`) onto `cx.pending_effects`.
+fn is_app_refresh_windows(image: &Image, target: usize) -> bool {
+    let Some(body) = code::function(image, target) else {
+        return false;
+    };
+    if body.len() > 80 {
+        return false;
+    }
+    let writes_effect_tag = body.iter().any(|ins| {
+        ins.code() == Code::Mov_rm16_imm16
+            && ins.op0_kind() == OpKind::Memory
+            && ins.memory_base() == Register::RBP
+            && ins.immediate16() == 2
+    });
+    let scales_effect_slot = body.iter().any(|ins| {
+        ins.mnemonic() == Mnemonic::Shl && ins.op_count() >= 2 && ins.immediate(1) == 6
+    });
+    writes_effect_tag && scales_effect_slot
+}
+
+fn find_refresh_windows(image: &Image, after_sync: &[code::Call]) -> Option<usize> {
+    for call in after_sync.iter().take(4) {
+        if is_app_refresh_windows(image, call.target) {
+            return Some(call.target);
+        }
+        if let Some(helper_body) = code::function(image, call.target) {
+            for inner in code::calls(&helper_body) {
+                if is_app_refresh_windows(image, inner.target) {
+                    return Some(inner.target);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Each token's byte offset in `Colors`, and the colours of each of
@@ -431,6 +521,10 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<usize, String>
             drop_slot: f::<usize, DropSlotFn>(plan.drop_slot),
             try_global: f::<usize, TryGlobalFn>(plan.try_global),
             update_sat: f::<usize, UpdateSatFn>(plan.update_sat),
+            refresh_windows: plan.refresh_windows.map(|addr| f::<usize, RefreshWindowsFn>(addr)),
+            finish_update: plan
+                .finish_update
+                .map(|(addr, offset)| (f::<usize, FinishUpdateFn>(addr), offset)),
             rust_alloc: f::<usize, RustAllocFn>(plan.rust_alloc),
             colors_size: plan.colors_size,
             arc_inner_size: plan.arc_inner_size,
@@ -667,9 +761,48 @@ fn current_overrides() -> Option<Arc<Vec<(usize, u32)>>> {
 /// Phoenix's `App`, recorded from its own `set_global::<ManaTheme>` call;
 /// it lives for the whole process.
 static APP: AtomicUsize = AtomicUsize::new(0);
-/// Phoenix's main window procedure, while a reapply message is wired in.
+/// Phoenix's main window procedure, while our UI-thread messages are wired in.
 static WINDOW_PROC: AtomicUsize = AtomicUsize::new(0);
 static REAPPLY_MESSAGE: OnceLock<u32> = OnceLock::new();
+static REFRESH_MESSAGE: OnceLock<u32> = OnceLock::new();
+
+fn ensure_wndproc(window: HWND) -> bool {
+    if WINDOW_PROC.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    // SAFETY: subclasses Phoenix's window; `reapply_proc` forwards every
+    // other message to the procedure it replaced.
+    let previous = unsafe {
+        SetWindowLongPtrW(window, GWLP_WNDPROC, reapply_proc as *const () as isize)
+    };
+    if previous == 0 {
+        return false;
+    }
+    WINDOW_PROC.store(previous as usize, Ordering::Release);
+    true
+}
+
+/// Requests a GPUI `App::refresh_windows` + `flush_effects` on Phoenix's UI
+/// thread from any thread so background updates (translations, composer menus,
+/// decryption, plugin reloads, settings page transitions) invalidate cached
+/// `AnyView`s immediately.
+pub(crate) fn request_refresh_windows() -> bool {
+    let window = crate::window::handle();
+    let app = APP.load(Ordering::Acquire);
+    if window.is_null() || app == 0 || STATE.get().and_then(|s| s.refresh_windows).is_none() {
+        return false;
+    }
+    let message = *REFRESH_MESSAGE.get_or_init(|| {
+        let name: Vec<u16> = "ProtonnCordRefreshWindows\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated name.
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    });
+    if message == 0 || !ensure_wndproc(window) {
+        return false;
+    }
+    // SAFETY: posting to a live window of this process.
+    unsafe { PostMessageW(window, message, 0, 0) != 0 }
+}
 
 /// Re-resolves Phoenix's palette soon, from any thread: a private message to
 /// its main window runs the reapply on the UI thread, between events and
@@ -686,25 +819,20 @@ pub(crate) fn request_reapply() {
         // SAFETY: a NUL-terminated name.
         unsafe { RegisterWindowMessageW(name.as_ptr()) }
     });
-    if message == 0 {
+    if message == 0 || !ensure_wndproc(window) {
         return crate::window::refresh();
-    }
-    if WINDOW_PROC.load(Ordering::Acquire) == 0 {
-        // SAFETY: subclasses Phoenix's window; `reapply_proc` forwards every
-        // other message to the procedure it replaced.
-        let previous = unsafe {
-            SetWindowLongPtrW(window, GWLP_WNDPROC, reapply_proc as *const () as isize)
-        };
-        if previous == 0 {
-            return crate::window::refresh();
-        }
-        WINDOW_PROC.store(previous as usize, Ordering::Release);
     }
     // SAFETY: posting to a live window of this process.
     unsafe { PostMessageW(window, message, 0, 0) };
 }
 
 unsafe extern "system" fn reapply_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if REFRESH_MESSAGE.get() == Some(&message) {
+        let _ = std::panic::catch_unwind(|| {
+            refresh_windows_ui();
+        });
+        return 0;
+    }
     if REAPPLY_MESSAGE.get() == Some(&message) {
         let app = APP.load(Ordering::Acquire) as *mut c_void;
         let _ = std::panic::catch_unwind(|| {
@@ -725,6 +853,53 @@ unsafe extern "system" fn reapply_proc(window: HWND, message: u32, wparam: WPARA
             lparam,
         )
     }
+}
+
+/// Queues GPUI's `Effect::RefreshWindows` on `cx` (`&mut gpui::App`) so every
+/// window and cached `AnyView` re-renders immediately. When called outside an
+/// active `App::update` (`flushing_depth == 0`, e.g., from `WndProc`), flushes
+/// pending effects immediately via `App::finish_update`.
+pub(crate) fn refresh_windows(cx: *mut c_void) -> bool {
+    let Some(state) = STATE.get() else {
+        return false;
+    };
+    let Some(refresh) = state.refresh_windows else {
+        return false;
+    };
+    if cx.is_null() {
+        return false;
+    }
+    if REFRESHING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REFRESHING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    // SAFETY: called on the GPUI UI thread with a live `&mut App`.
+    unsafe {
+        if let Some((finish_update, depth_offset)) = state.finish_update {
+            let depth_ptr = cx.cast::<u8>().add(depth_offset).cast::<usize>();
+            if depth_ptr.read_unaligned() == 0 {
+                depth_ptr.write_unaligned(1);
+                refresh(cx);
+                finish_update(cx);
+                return true;
+            }
+        }
+        refresh(cx);
+    }
+    true
+}
+
+/// Queues `Effect::RefreshWindows` using the captured `App` pointer on the UI
+/// thread (for example, from `field::window_proc`).
+pub(crate) fn refresh_windows_ui() -> bool {
+    let app = APP.load(Ordering::Acquire) as *mut c_void;
+    refresh_windows(app)
 }
 
 /// Triggers Phoenix's native theme-update pipeline on the GPUI main thread so
@@ -1047,5 +1222,25 @@ mod tests {
         let mut full = [true; 256];
         full[10] = false;
         assert_eq!(lowered_alphas([1.0, 0.99], &full)[0], 10);
+    }
+
+    #[test]
+    fn finds_refresh_windows_on_installed_phoenix() {
+        let Some(exe) = protoncord_hook::builds::installed() else {
+            return;
+        };
+        let image = Image::open(&exe, None).unwrap();
+        let anchors = Anchors::new(
+            &image,
+            crate::startup::UiFeatures {
+                messaging: false,
+                translation: false,
+                theme: true,
+            },
+        );
+        let found = find_sites(&anchors);
+        let plan = plan(&image, &found.init, &found.sync, &found.update_sat).unwrap();
+        assert!(plan.refresh_windows.is_some(), "App::refresh_windows was not located");
+        assert!(plan.finish_update.is_some(), "App::finish_update was not located");
     }
 }

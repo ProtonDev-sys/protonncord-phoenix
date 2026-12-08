@@ -187,7 +187,7 @@ fn settings(ui: &Ui, theme: &str) {
     let window = ui.window;
     let steps = || -> Result {
         ui.open_settings()?;
-        ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", &format!("{theme}-settings"))?;
+        ui.group_in_view(&format!("{theme}-settings"))?;
         ui.open("Themes")?;
         ui.wait_for(|text| text == "Christmas Cat", "the Themes page", &format!("{theme}-themes-page"))?;
         thread::sleep(Duration::from_millis(800));
@@ -378,7 +378,7 @@ fn keys(ui: &Ui, themes: &Path) -> Result {
     fs::write(&path, with(&[("text-size", serde_json::json!(5))])?).map_err(|error| error.to_string())?;
     let card = (|| -> Result {
         ui.open_settings()?;
-        ui.wait_for(|text| text == "ProtonnCord", "the ProtonnCord heading", "keys-invalid")?;
+        ui.group_in_view("keys-invalid")?;
         ui.open("Themes")?;
         ui.wait_for(|text| text.contains("text-size must be"), "text-size's error on the card", "keys-invalid")?;
         Ok(())

@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["header", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Shows what time it was for the author of a message.",
   "tags": ["Appearance", "Chat", "Utility"],
   "authors": ["ProtonnCord"],
@@ -16,6 +16,7 @@
     "description": "Shows what time it was for the author of a message.",
     "items": [
       {"kind": "section", "title": "Time zones"},
+      {"kind": "input", "id": "zones", "title": "Users and time zones", "subtitle": "User ID, username or display name, then = and an offset from UTC, e.g. 123456789012345678=UTC+5:30. Separate them with commas"},
       {"kind": "switch", "id": "twelve_hour", "title": "12-hour clock", "subtitle": "Write their time as 3:04 PM", "checked": false}
     ]
   }

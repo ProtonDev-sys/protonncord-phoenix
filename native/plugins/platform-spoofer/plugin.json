@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["client", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["requests"], "desktop": ["dialogs"] },
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["requests"] },
   "description": "Others see you on the platform you choose: mobile, the web or a console.",
   "authors": ["ProtonnCord"],
   "tags": ["Utility"],
@@ -15,7 +15,8 @@
     "title": "PlatformSpoofer",
     "description": "Others see you on the platform you choose.",
     "items": [
-      {"kind": "section", "title": "Platform", "subtitle": "Shows from Discord's next connection"}
+      {"kind": "section", "title": "Platform", "subtitle": "Shows from Discord's next connection"},
+      {"kind": "choice", "id": "platform", "title": "Show me on", "options": ["Android", "iOS", "Web", "Xbox", "PlayStation", "VR"], "chosen": 0}
     ]
   }
 }

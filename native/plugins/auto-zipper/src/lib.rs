@@ -75,7 +75,7 @@ export_plugin! {
     id: "protonncord.auto-zipper",
     name: "AutoZipper",
     version: "0.1.0",
-    capabilities: ["uploads", "settings", "storage", "desktop"]
+    capabilities: ["uploads", "settings", "storage"]
 }
 
 #[cfg(test)]

@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["commands", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["interface"], "messages": ["send"], "desktop": ["dialogs"] },
+  "capabilities": ["commands", "settings", "storage"],
+  "permissions": { "discord": ["interface"], "messages": ["send"] },
   "description": "Adds /googlethat, which sends a search link for what you type.",
   "authors": ["ProtonnCord"],
   "tags": ["Commands", "Utility"],
@@ -16,7 +16,7 @@
     "description": "Adds /googlethat, which sends a search link for what you type.",
     "items": [
       {"kind": "section", "title": "Search"},
-      {"kind": "button", "id": "engine.change", "title": "Search engine", "subtitle": "Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage", "label": "Change"},
+      {"kind": "choice", "id": "engine", "title": "Search engine", "options": ["Google", "Bing", "DuckDuckGo", "Brave", "Ecosia", "Startpage"], "chosen": 0},
       {"kind": "switch", "id": "hyperlink", "title": "Link text", "subtitle": "Show what you searched for instead of the address", "checked": true}
     ]
   }

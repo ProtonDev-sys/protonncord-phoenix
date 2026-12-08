@@ -236,6 +236,7 @@ fn refresh_now() {
         }
     };
     if !window.is_null() {
+        crate::palette::request_refresh_windows();
         redraw(window);
     }
 }

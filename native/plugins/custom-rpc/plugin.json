@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["presence", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["requests"], "desktop": ["dialogs"] },
+  "capabilities": ["presence", "settings", "storage"],
+  "permissions": { "discord": ["requests"] },
   "description": "Adds an activity of your own to your profile.",
   "authors": ["ProtonnCord"],
   "tags": ["Activity", "Customisation"],
@@ -17,20 +17,20 @@
     "items": [
       {"kind": "section", "title": "Activity"},
       {"kind": "switch", "id": "on", "title": "Show the activity", "subtitle": "Others see it while Activity Privacy shares your activity", "checked": true},
-      {"kind": "button", "id": "name.change", "title": "Name", "subtitle": "What you are playing, listening to or watching", "label": "Change"},
-      {"kind": "button", "id": "type.change", "title": "Type", "subtitle": "Playing, Listening, Watching, Competing or Streaming", "label": "Change"},
-      {"kind": "button", "id": "details.change", "title": "Details", "subtitle": "The first line under the name", "label": "Change"},
-      {"kind": "button", "id": "state.change", "title": "State", "subtitle": "The line under the details", "label": "Change"},
+      {"kind": "input", "id": "name", "title": "Name", "subtitle": "What you are playing, listening to or watching", "value": "ProtonnCord"},
+      {"kind": "choice", "id": "type", "title": "Type", "options": ["Playing", "Listening", "Watching", "Competing", "Streaming"], "chosen": 0},
+      {"kind": "input", "id": "details", "title": "Details", "subtitle": "The first line under the name"},
+      {"kind": "input", "id": "state", "title": "State", "subtitle": "The line under the details"},
       {"kind": "switch", "id": "elapsed", "title": "Time elapsed", "subtitle": "How long since the activity started", "checked": true},
-      {"kind": "button", "id": "stream.change", "title": "Stream link", "subtitle": "For Streaming: a Twitch or YouTube link", "label": "Change"},
+      {"kind": "input", "id": "stream", "title": "Stream link", "subtitle": "For Streaming: a Twitch or YouTube link"},
       {"kind": "section", "title": "Images and buttons", "subtitle": "Images need an application of your own"},
-      {"kind": "button", "id": "app.change", "title": "Application ID", "subtitle": "The Discord application the images belong to", "label": "Change"},
-      {"kind": "button", "id": "large.change", "title": "Large image", "subtitle": "One of the application's images by name", "label": "Change"},
-      {"kind": "button", "id": "large_text.change", "title": "Large image text", "subtitle": "Shown over the large image", "label": "Change"},
-      {"kind": "button", "id": "small.change", "title": "Small image", "subtitle": "One of the application's images by name", "label": "Change"},
-      {"kind": "button", "id": "small_text.change", "title": "Small image text", "subtitle": "Shown over the small image", "label": "Change"},
-      {"kind": "button", "id": "button1.change", "title": "First button", "subtitle": "Its text, a space, then its link", "label": "Change"},
-      {"kind": "button", "id": "button2.change", "title": "Second button", "subtitle": "Its text, a space, then its link", "label": "Change"}
+      {"kind": "input", "id": "app", "title": "Application ID", "subtitle": "The Discord application the images belong to"},
+      {"kind": "input", "id": "large", "title": "Large image", "subtitle": "One of the application's images by name"},
+      {"kind": "input", "id": "large_text", "title": "Large image text", "subtitle": "Shown over the large image"},
+      {"kind": "input", "id": "small", "title": "Small image", "subtitle": "One of the application's images by name"},
+      {"kind": "input", "id": "small_text", "title": "Small image text", "subtitle": "Shown over the small image"},
+      {"kind": "input", "id": "button1", "title": "First button", "subtitle": "Its text, a space, then its link"},
+      {"kind": "input", "id": "button2", "title": "Second button", "subtitle": "Its text, a space, then its link"}
     ]
   }
 }

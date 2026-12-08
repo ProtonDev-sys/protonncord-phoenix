@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["client", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["interface"], "desktop": ["dialogs"] },
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["interface"] },
   "description": "Choose when Discord shows you as idle, or never.",
   "authors": ["ProtonnCord"],
   "tags": ["Activity", "Customisation"],
@@ -15,7 +15,9 @@
     "title": "CustomIdle",
     "description": "Choose when Discord shows you as idle, or never.",
     "items": [
-      {"kind": "section", "title": "Idle"}
+      {"kind": "section", "title": "Idle"},
+      {"kind": "switch", "id": "never", "title": "Never go idle", "subtitle": "Discord never shows you as idle on its own", "checked": false},
+      {"kind": "input", "id": "minutes", "title": "Minutes", "subtitle": "Without input before you show as idle, from 10 to 1440", "value": "10"}
     ]
   }
 }

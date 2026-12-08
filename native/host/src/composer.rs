@@ -30,7 +30,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     ffi::c_void,
     sync::{
-        Mutex, OnceLock, PoisonError,
+        LazyLock, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -724,10 +724,11 @@ fn verify_icons(image: &Image, table: usize, required: &[&str]) -> Result<(), St
 }
 
 /// Every icon's name in Phoenix's icon table: `Lock` for `icons/Lock.svg`.
+/// In the table's order, which is the icons' IDs': none is left out.
 fn icon_names(image: &Image, table: usize) -> Vec<String> {
     icon_paths(image, table)
         .into_iter()
-        .filter_map(|path| Some(path.strip_prefix("icons/")?.strip_suffix(".svg")?.to_owned()))
+        .map(|path| path.strip_prefix("icons/").and_then(|name| name.strip_suffix(".svg")).unwrap_or(&path).to_owned())
         .collect()
 }
 
@@ -767,6 +768,19 @@ static ICONS: OnceLock<BTreeMap<String, &'static str>> = OnceLock::new();
 /// `None` when Phoenix has no such icon or the button is not installed.
 pub(crate) fn icon_path(name: &str) -> Option<&'static str> {
     ICONS.get()?.get(name).copied()
+}
+
+/// Phoenix's icons' names by ID: `Icon::path` reads the table by it.
+static ICON_ORDER: OnceLock<Vec<String>> = OnceLock::new();
+
+/// The ID of Phoenix's icon named `name`, as a native menu item takes it.
+pub(crate) fn icon_id(name: &str) -> Option<u16> {
+    ICON_ORDER.get()?.iter().position(|own| own == name).and_then(|id| u16::try_from(id).ok())
+}
+
+/// The name of Phoenix's icon with this ID.
+pub(crate) fn icon_name(id: u16) -> Option<&'static str> {
+    ICON_ORDER.get()?.get(usize::from(id)).map(String::as_str)
 }
 
 fn is_svg_hsla_color(
@@ -943,10 +957,14 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             clickable_on_click: plan.clickable_on_click,
         }
     };
+    let _ = ICON_ORDER.set(plan.icons.clone());
     // Phoenix keeps the path an icon is drawn from, so it must live forever.
     let _ = ICONS.set(
         plan.icons
             .into_iter()
+            // One that is not `icons/<name>.svg` keeps its place in the
+            // order above, and is no icon a plugin can name.
+            .filter(|name| !name.contains('/'))
             .map(|name| {
                 let path = intern(&format!("icons/{name}.svg"));
                 (name, path)
@@ -961,30 +979,40 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Click handler (`Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>`).
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ClickAction {
     plugin: String,
     channel: u64,
 }
 
-static CLICKS: Mutex<Vec<ClickAction>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct ClickRegistry {
+    list: Vec<ClickAction>,
+    index: std::collections::HashMap<ClickAction, u64>,
+}
+
+static CLICKS: LazyLock<Mutex<ClickRegistry>> = LazyLock::new(|| Mutex::new(ClickRegistry::default()));
 
 fn register_click(plugin: &str, channel: u64) -> u64 {
     let action = ClickAction {
         plugin: plugin.to_owned(),
         channel,
     };
-    let mut list = CLICKS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(index) = list.iter().position(|entry| *entry == action) {
-        return index as u64;
+    let mut reg = CLICKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&idx) = reg.index.get(&action) {
+        return idx;
     }
-    if list.len() >= 1024 {
-        // Keep bounded; reuse last slot rather than growing unboundedly.
-        list[0] = action;
+    if reg.list.len() >= 1024 {
+        // Keep bounded; reuse slot 0 rather than growing unboundedly.
+        let evicted = std::mem::replace(&mut reg.list[0], action.clone());
+        reg.index.remove(&evicted);
+        reg.index.insert(action, 0);
         return 0;
     }
-    list.push(action);
-    (list.len() - 1) as u64
+    let idx = reg.list.len() as u64;
+    reg.list.push(action.clone());
+    reg.index.insert(action, idx);
+    idx
 }
 
 #[repr(C)]
@@ -1008,7 +1036,7 @@ unsafe extern "C" fn on_composer_click(
     index_ptr: *const u64,
     _event: *const c_void,
     _window: *mut c_void,
-    _app: *mut c_void,
+    app: *mut c_void,
 ) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: Phoenix passes the `u64` inside our `RcHandler`.
@@ -1016,6 +1044,7 @@ unsafe extern "C" fn on_composer_click(
         let action = CLICKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .list
             .get(index)
             .cloned();
         if let Some(action) = action {
@@ -1023,6 +1052,7 @@ unsafe extern "C" fn on_composer_click(
             if opened {
                 settings::dispatch(&action.plugin, COMPOSER_EVENT_ID, action.channel, 1);
             }
+            crate::palette::refresh_windows(app);
             crate::window::refresh();
         }
     });
@@ -1067,7 +1097,7 @@ fn build_button(
     let icon_path = settings::composer_icon(plugin).unwrap_or(icon_path);
     let id = intern(&format!("protonncord-composer-{plugin}"));
     let aria = if tooltip.is_empty() {
-        "Secure Messaging"
+        plugin
     } else {
         tooltip
     };

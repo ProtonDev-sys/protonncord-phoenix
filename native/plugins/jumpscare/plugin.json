@@ -6,12 +6,11 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["overlay", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"],
+  "capabilities": ["overlay", "navigation", "sound", "net", "tasks", "settings", "storage"],
   "permissions": {
     "account": ["conversations"],
     "discord": ["interface", "notifications"],
-    "net": ["raw.githubusercontent.com"],
-    "desktop": ["dialogs"]
+    "net": ["raw.githubusercontent.com"]
   },
   "description": "A small chance of a jumpscare whenever you open a channel.",
   "authors": ["ProtonnCord"],
@@ -21,8 +20,8 @@
     "description": "A small chance of a jumpscare whenever you open a channel.",
     "items": [
       {"kind": "section", "title": "Scare"},
-      {"kind": "button", "id": "chance.change", "title": "Chance", "subtitle": "1 in this many channels opened", "label": "Change"},
-      {"kind": "button", "id": "volume.change", "title": "Volume", "subtitle": "From 0 to 100", "label": "Change"},
+      {"kind": "input", "id": "chance", "title": "Chance", "subtitle": "1 in this many channels opened", "value": "1000"},
+      {"kind": "input", "id": "volume", "title": "Volume", "subtitle": "From 0 to 100", "value": "100"},
       {"kind": "button", "id": "try", "title": "Try it", "subtitle": "The scare, now", "label": "Show"}
     ]
   }

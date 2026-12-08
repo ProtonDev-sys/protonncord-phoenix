@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["presence", "events", "settings", "storage", "tasks", "desktop"],
-  "permissions": { "discord": ["requests"], "messages": ["read"], "desktop": ["dialogs"] },
+  "capabilities": ["presence", "events", "settings", "storage", "tasks"],
+  "permissions": { "discord": ["requests"], "messages": ["read"] },
   "description": "Adds an activity to your profile counting the messages you send.",
   "authors": ["ProtonnCord"],
   "tags": ["Utility"],
@@ -17,7 +17,7 @@
     "items": [
       {"kind": "section", "title": "Stats"},
       {"kind": "switch", "id": "on", "title": "Show the activity", "subtitle": "Others see it while Activity Privacy shares your activity", "checked": true},
-      {"kind": "button", "id": "title.change", "title": "Title", "subtitle": "The activity's name", "label": "Change"},
+      {"kind": "input", "id": "title", "title": "Title", "subtitle": "The activity's name", "value": "RPCStats"},
       {"kind": "switch", "id": "all_time", "title": "All time", "subtitle": "Count every message sent since the plugin started, not only today's", "checked": false}
     ]
   }

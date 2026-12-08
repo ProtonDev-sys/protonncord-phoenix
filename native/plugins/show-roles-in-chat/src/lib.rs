@@ -83,7 +83,7 @@ export_plugin! {
     id: "protonncord.show-roles-in-chat",
     name: "ShowRolesInChat",
     version: "0.1.0",
-    capabilities: ["header", "settings", "storage", "desktop"]
+    capabilities: ["header", "settings", "storage"]
 }
 
 #[cfg(test)]

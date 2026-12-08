@@ -122,7 +122,7 @@ export_plugin! {
     id: "protonncord.anonymise-file-names",
     name: "AnonymiseFileNames",
     version: "0.1.0",
-    capabilities: ["uploads", "settings", "storage", "desktop"]
+    capabilities: ["uploads", "settings", "storage"]
 }
 
 #[cfg(test)]

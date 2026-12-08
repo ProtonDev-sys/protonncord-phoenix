@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["notifications"], "desktop": ["dialogs"] },
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "discord": ["notifications"] },
   "description": "Calls from these people or conversations never ring.",
   "authors": ["ProtonnCord"],
   "tags": ["Notifications", "Voice"],
@@ -16,7 +16,7 @@
     "description": "Calls from these people or conversations never ring.",
     "items": [
       {"kind": "section", "title": "Ignore"},
-      {"kind": "button", "id": "ids.change", "title": "Calls from", "subtitle": "User IDs, or DM and group DM channel IDs, separated by commas · Not set", "label": "Change"}
+      {"kind": "input", "id": "ids", "title": "Calls from", "subtitle": "User IDs, or DM and group DM channel IDs, separated by commas"}
     ]
   }
 }

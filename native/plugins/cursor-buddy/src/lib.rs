@@ -511,7 +511,7 @@ export_plugin! {
     id: "protonncord.cursor-buddy",
     name: "CursorBuddy",
     version: "0.1.0",
-    capabilities: ["overlay", "net", "tasks", "settings", "storage", "desktop"]
+    capabilities: ["overlay", "net", "tasks", "settings", "storage"]
 }
 
 #[cfg(test)]

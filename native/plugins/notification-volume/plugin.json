@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["client", "settings", "storage", "desktop"],
-  "permissions": { "discord": ["notifications"], "desktop": ["dialogs"] },
+  "capabilities": ["client", "settings", "storage"],
+  "permissions": { "discord": ["notifications"] },
   "description": "Notification sounds play quieter.",
   "authors": ["ProtonnCord"],
   "tags": ["Notifications"],
@@ -15,7 +15,8 @@
     "title": "NotificationVolume",
     "description": "Notification sounds play quieter.",
     "items": [
-      {"kind": "section", "title": "Volume"}
+      {"kind": "section", "title": "Volume"},
+      {"kind": "input", "id": "volume", "title": "Volume", "subtitle": "Of notification sounds, from 0 to 100 percent", "value": "100"}
     ]
   }
 }

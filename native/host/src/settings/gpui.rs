@@ -12,10 +12,14 @@ use super::{action_error, catalog, set_action_error, set_plugin_enabled};
 use crate::plugins::PluginReport;
 use protoncord_sandbox::grants::Permission;
 use std::{
-    collections::{BTreeSet, HashSet},
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::c_void,
     ptr,
-    sync::{LazyLock, Mutex, OnceLock, PoisonError},
+    sync::{
+        LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
 };
 
 /// `gpui::SharedString`: a tagged `&'static str` or `Arc<str>`.
@@ -62,12 +66,19 @@ impl SharedString {
     }
 }
 
-static INTERNED: LazyLock<Mutex<HashSet<&'static str>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static INTERNED: LazyLock<RwLock<HashSet<&'static str>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// A `'static` copy of `value`, shared by equal strings.
 pub(crate) fn intern(value: &str) -> &'static str {
-    let mut strings = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&existing) = INTERNED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(value)
+    {
+        return existing;
+    }
+    let mut strings = INTERNED.write().unwrap_or_else(PoisonError::into_inner);
     if let Some(&existing) = strings.get(value) {
         return existing;
     }
@@ -740,14 +751,14 @@ pub(super) fn allocate<T>() -> *mut T {
         .cast()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Folder {
     Plugins,
     Themes,
     Logs,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Action {
     /// A plugin switch; enabled or disabled as the switch says.
     TogglePlugin {
@@ -802,9 +813,19 @@ enum Action {
     },
     /// One of All, On and Off above the plugins.
     ShowPlugins(Shown),
-    /// A tag above the plugins: only those with it are listed, until it is
-    /// clicked again.
-    Tag(&'static str),
+    /// A dropdown, clicked: its list opens, or closes when it was open.
+    /// One whose list can be searched takes the keyboard as it opens.
+    ToggleSelect {
+        key: &'static str,
+        search: bool,
+    },
+    /// Clears all active filters and search on the Plugins page.
+    ClearFilters,
+    /// Expands or collapses the full Phoenix hooks list on the Developer page.
+    ToggleHooks,
+    /// The category picked above the plugins: only those tagged with it
+    /// are listed, or all of them for `None`.
+    Category(Option<&'static str>),
     /// A row on a plugin's settings page or composer menu: sent to the plugin.
     PluginItem {
         plugin: &'static str,
@@ -813,20 +834,26 @@ enum Action {
     },
 }
 
-/// Click handlers hold an index into this list. It stays small: one entry
-/// per plugin and state.
-static ACTIONS: Mutex<Vec<Action>> = Mutex::new(Vec::new());
+/// Click handlers hold an index into this registry. O(1) lookup avoids scanning
+/// hundreds of actions on every settings redraw.
+#[derive(Default)]
+struct ActionRegistry {
+    list: Vec<Action>,
+    index: HashMap<Action, u64>,
+}
+
+static ACTIONS: LazyLock<Mutex<ActionRegistry>> =
+    LazyLock::new(|| Mutex::new(ActionRegistry::default()));
 
 fn register(action: Action) -> u64 {
-    let mut actions = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    let index = actions
-        .iter()
-        .position(|entry| *entry == action)
-        .unwrap_or_else(|| {
-            actions.push(action);
-            actions.len() - 1
-        });
-    index as u64
+    let mut registry = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&index) = registry.index.get(&action) {
+        return index;
+    }
+    let index = registry.list.len() as u64;
+    registry.list.push(action.clone());
+    registry.index.insert(action, index);
+    index
 }
 
 /// `RcBox<u64>`: what an `Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>`
@@ -877,6 +904,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
     let action = ACTIONS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .list
         .get(index)
         .cloned();
     match action {
@@ -896,8 +924,11 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             set_action_error(result.err());
         }
         Some(Action::CloseMenu { plugin, channel }) => {
+            close_select();
             super::close_composer_menu(plugin, channel);
+            crate::palette::refresh_windows(app);
             crate::window::refresh();
+            return;
         }
         Some(Action::Permit { id, key }) => {
             let Some(allow) = checked else { return };
@@ -914,7 +945,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             // Nothing is allowed by a switch: what the plugin asks for is
             // put in front of the user first.
             if enabled && catalog().plugins.iter().any(|plugin| plugin.id == id && asks(plugin)) {
-                sidebar::open(Page::Extension(intern(&id)));
+                sidebar::open(Page::Extension(intern(&id)), app);
                 return;
             }
             let result = set_plugin_enabled(&id, enabled, None);
@@ -970,22 +1001,56 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         }
         Some(Action::Show(page)) => {
             super::field::blur();
-            sidebar::open(page);
+            close_select();
+            sidebar::open(page, app);
             return;
+        }
+        Some(Action::ToggleSelect { key, search }) => {
+            let opening = {
+                let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
+                let opening = *open != Some(key);
+                *open = opening.then_some(key);
+                opening
+            };
+            // A list starts unfiltered each time it opens.
+            let field = select_search(key);
+            super::field::blur();
+            super::field::clear(field);
+            if opening && search {
+                super::field::focus(field, None);
+            }
         }
         Some(Action::Focus { key, input }) => {
             super::field::focus(key, input.then_some(super::commit_input as super::field::Commit));
+            crate::palette::refresh_windows(app);
             return;
         }
         Some(Action::PluginChoice { plugin, channel, item, index }) => {
+            close_select();
             if !super::dispatch(plugin, &item, channel, index) {
                 set_action_error(Some("The plugin is not responding to its settings.".into()));
             }
         }
-        Some(Action::ShowPlugins(shown)) => FILTER.lock().unwrap_or_else(PoisonError::into_inner).shown = shown,
-        Some(Action::Tag(tag)) => {
+        Some(Action::ShowPlugins(shown)) => {
+            close_select();
+            FILTER.lock().unwrap_or_else(PoisonError::into_inner).shown = shown;
+        }
+        Some(Action::ClearFilters) => {
             let mut filter = FILTER.lock().unwrap_or_else(PoisonError::into_inner);
-            filter.tag = (filter.tag != Some(tag)).then_some(tag);
+            filter.shown = Shown::All;
+            filter.tag = None;
+            drop(filter);
+            close_select();
+            super::field::blur();
+            super::field::clear(PLUGIN_SEARCH);
+        }
+        Some(Action::ToggleHooks) => {
+            let prev = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
+            SHOW_HOOKS.store(!prev, AtomicOrdering::Relaxed);
+        }
+        Some(Action::Category(tag)) => {
+            close_select();
+            FILTER.lock().unwrap_or_else(PoisonError::into_inner).tag = tag;
         }
         Some(Action::DefaultTheme) => {
             // Switching the default off has nothing to fall back to: the
@@ -1043,6 +1108,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         None => return,
     }
     // The clicked control's own view is not invalidated by these changes.
+    crate::palette::refresh_windows(app);
     crate::window::refresh();
 }
 
@@ -1080,8 +1146,19 @@ fn join(names: &[&str]) -> String {
     }
 }
 
+fn plugin_name_str(plugin: &PluginReport) -> &str {
+    plugin.name.as_deref().unwrap_or(plugin.id.as_str())
+}
+
 fn plugin_name(plugin: &PluginReport) -> String {
-    plugin.name.clone().unwrap_or_else(|| plugin.id.clone())
+    plugin_name_str(plugin).to_owned()
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+        .then_with(|| a.cmp(b))
 }
 
 fn restart_notice(catalog: &super::Catalog, palette_deferred: bool) -> Option<String> {
@@ -1172,6 +1249,32 @@ mod tests {
             [(None, 1), (Some("One"), 2), (Some("Two"), 0), (Some("Three"), 1)]
         );
         assert!(groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_dropdown_lists_what_was_typed_with_the_chosen_option_in_view() {
+        let options: Vec<String> = ["Bengali", "English", "French", "Greenlandic", "Spanish"].map(String::from).into();
+        // A short list keeps its order; a searched one starts with the
+        // chosen option.
+        assert_eq!(select_matches(&options, Some(2), "", false), [0, 1, 2, 3, 4]);
+        assert_eq!(select_matches(&options, Some(2), " ", true), [2, 0, 1, 3, 4]);
+        assert_eq!(select_matches(&options, None, "", true), [0, 1, 2, 3, 4]);
+        assert_eq!(select_matches(&options, Some(9), "", true), [0, 1, 2, 3, 4]);
+        // What starts with the text comes before what only holds it.
+        assert_eq!(select_matches(&options, Some(0), "EN", true), [1, 0, 2, 3]);
+        assert_eq!(select_matches(&options, None, "span", true), [4]);
+        assert!(select_matches(&options, None, "klingon", true).is_empty());
+        assert_eq!(shortened("Google Translate", 16), "Google Translate");
+        assert_eq!(shortened("Google Cloud Translation", 16), "Google Cloud Tr…");
+    }
+
+    #[test]
+    fn a_few_short_options_are_buttons_and_the_rest_a_dropdown() {
+        let options = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        assert!(few_options(&options(&["Light", "Dark"])));
+        assert!(few_options(&options(&["Small", "Medium", "Large"])));
+        assert!(!few_options(&options(&["One", "Two", "Three", "Four"])));
+        assert!(!few_options(&options(&["Google Translate", "Google Cloud Translation"])));
     }
 
     #[test]
@@ -1335,7 +1438,177 @@ fn faded(rgba: u32, alpha: f32) -> [u32; 4] {
     [hue, saturation, lightness, (f32::from_bits(own) * alpha).to_bits()]
 }
 
+/// The key of the dropdown whose list is open: one at a time.
+static OPEN_SELECT: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Closes the open dropdown, if one is, and forgets what was typed in it.
+pub(super) fn close_select() {
+    let open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(key) = open {
+        super::field::clear(select_search(key));
+    }
+}
+
+fn select_open(key: &str) -> bool {
+    OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|open| open == key)
+}
+
+/// The text field a dropdown's list is searched with.
+fn select_search(key: &str) -> &'static str {
+    intern(&format!("select-search:{key}"))
+}
+
+/// A dropdown: its options, the one chosen and how wide it is.
+struct Select<'a> {
+    /// Its name among the page's dropdowns, text fields and element IDs.
+    key: &'static str,
+    options: &'a [String],
+    chosen: Option<usize>,
+    width: f32,
+}
+
+impl Select<'_> {
+    /// Whether the list is long enough to be searched by typing.
+    fn searched(&self) -> bool {
+        self.options.len() >= SEARCHED_FROM
+    }
+}
+
+/// A list this long gets a search field.
+const SEARCHED_FROM: usize = 10;
+/// How tall a dropdown's options get before they scroll.
+const LIST_HEIGHT: f32 = 238.0;
+
+/// The options a dropdown lists for what was typed, by their numbers. A
+/// searched list starts with the chosen option, so it is in view as the
+/// list opens; typing lists the options that start with it before those
+/// that only contain it.
+fn select_matches(options: &[String], chosen: Option<usize>, query: &str, searched: bool) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let all = 0..options.len();
+    if query.is_empty() {
+        let first = chosen.filter(|&chosen| searched && chosen < options.len());
+        return first.into_iter().chain(all.filter(|&index| Some(index) != first)).collect();
+    }
+    let lower: Vec<String> = options.iter().map(|option| option.to_lowercase()).collect();
+    let starts = all.clone().filter(|&index| lower[index].starts_with(&query));
+    let holds = all.filter(|&index| !lower[index].starts_with(&query) && found_in(&[lower[index].as_str()], &query));
+    starts.chain(holds).collect()
+}
+
+/// `text` in at most `room` characters, the last a mark that it was cut.
+fn shortened(text: &str, room: usize) -> String {
+    if text.chars().count() <= room {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(room.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
 impl Builders {
+    /// Keeps `div` `width` pixels wide, in a row short of room too.
+    fn fixed(&self, div: &Div, width: f32) {
+        self.size(div, Some(width), None);
+        // Some(0.0): it does not shrink.
+        self.set_style(div, self.found.flex_shrink, 1u64);
+    }
+
+    /// A dropdown, closed: the chosen option and a mark that it opens, on
+    /// a button as wide as the dropdown. `None` where Phoenix's buttons
+    /// cannot be made that wide; the options are then laid out as buttons.
+    fn select_button(&self, select: &Select) -> Option<Div> {
+        const POSITION_ABSOLUTE: u8 = 1;
+        let full_width = self.full_width?;
+        let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
+        let open = select_open(select.key);
+        let holder = self.column(0.0);
+        self.fixed(&holder, select.width);
+        self.set_edges(&holder, self.found.corner_radii, 8.0);
+        self.outline(
+            &holder,
+            if open { 1.5 } else { 1.0 },
+            if open { tone::chosen() } else { hsla(0.0, 0.0, 0.5, 0.28) },
+        );
+        let action = Action::ToggleSelect { key: select.key, search: select.searched() };
+        let mut button = self.button(&format!("protonncord-select-{}", select.key), " ", action);
+        button.write(full_width, 1u8);
+        let holder = self.child_button(holder, button);
+        // Over the button, with no hitbox of its own, as a field's text is.
+        let layer = self.row(8.0);
+        self.set_style(&layer, self.found.position, POSITION_ABSOLUTE);
+        // Top, right, bottom, left.
+        self.set_style(&layer, self.found.inset, [px(0.0), px(12.0), px(0.0), px(14.0)]);
+        // About how many of Phoenix's letters fit beside the mark.
+        let room = ((select.width - 52.0) / 7.6) as usize;
+        let layer = match select.chosen.and_then(|chosen| select.options.get(chosen)) {
+            Some(label) => self.child(layer, self.words(&shortened(label, room), "")),
+            None => self.child(layer, self.small("Choose")),
+        };
+        Some(self.child(holder, self.child(layer, self.small(if open { "▴" } else { "▾" }))))
+    }
+
+    /// A dropdown's list, while it is open: a search field over a long
+    /// one, then its options, the chosen one in the accent. `action` is
+    /// what clicking each option does. As tall as a few options, it
+    /// scrolls.
+    fn select_list(&self, select: &Select, action: impl Fn(usize) -> Action) -> Option<Div> {
+        if self.full_width.is_none() || !select_open(select.key) {
+            return None;
+        }
+        let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
+        let list = self.column(6.0);
+        self.fixed(&list, select.width);
+        self.set_edges(&list, self.found.padding, 6.0);
+        self.set_edges(&list, self.found.corner_radii, 8.0);
+        self.paint(&list, hsla(0.0, 0.0, 0.0, 0.2));
+        self.outline(&list, 1.0, hsla(0.0, 0.0, 0.5, 0.28));
+        let (list, query) = if select.searched() {
+            let field = select_search(select.key);
+            (self.child(list, self.field(field, "Search", false, false)), super::field::text(field))
+        } else {
+            (list, String::new())
+        };
+        let matches = select_matches(select.options, select.chosen, &query, select.searched());
+        if matches.is_empty() {
+            return Some(self.child(list, self.small("Nothing matches")));
+        }
+        let rows = self.column(2.0);
+        if self.scroll(&rows, &format!("protonncord-select-list-{}", select.key)) {
+            // A `SizeRefinement` is width, then height.
+            self.set_style(&rows, self.found.max_size + 8, px(LIST_HEIGHT));
+        }
+        let rows = matches.into_iter().fold(rows, |rows, index| {
+            let id = format!("protonncord-option-{}-{index}", select.key);
+            let row = self.option_row(&id, &select.options[index], select.chosen == Some(index), action(index));
+            self.child(rows, row)
+        });
+        Some(self.child(list, rows))
+    }
+
+    /// An option in a dropdown's list: a button across the list with the
+    /// option's name at its start, in the accent when it is the chosen one.
+    fn option_row(&self, id: &str, label: &str, chosen: bool, action: Action) -> Div {
+        // Mana's ButtonSize::Small.
+        const SMALL: u8 = 1;
+        const POSITION_ABSOLUTE: u8 = 1;
+        let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
+        let mut button = if chosen { self.primary(id, " ", action) } else { self.button(id, " ", action) };
+        if let Some(offset) = self.full_width {
+            button.write(offset, 1u8);
+        }
+        if let Some(offset) = self.size {
+            button.write(offset, SMALL);
+        }
+        let holder = self.child_button(self.column(0.0), button);
+        let layer = self.row(8.0);
+        self.set_style(&layer, self.found.position, POSITION_ABSOLUTE);
+        // Top, right, bottom, left.
+        self.set_style(&layer, self.found.inset, [px(0.0), px(10.0), px(0.0), px(10.0)]);
+        let layer = self.child(layer, self.words(&shortened(label, 40), ""));
+        let layer = if chosen { self.child(layer, self.small("✓")) } else { layer };
+        self.child(holder, layer)
+    }
+
     /// A line or two beside a button: a page's first row under its heading,
     /// saying what the page holds, or a row of a card.
     fn header(&self, title: &str, detail: &str, button: Button) -> Div {
@@ -1374,7 +1647,11 @@ impl Builders {
         let text = super::field::text(key);
         let holder = self.column(0.0);
         self.set_edges(&holder, self.found.corner_radii, 8.0);
-        self.outline(&holder, 1.0, if focused { tone::chosen() } else { hsla(0.0, 0.0, 0.5, 0.0) });
+        self.outline(
+            &holder,
+            if focused { 1.5 } else { 1.0 },
+            if focused { tone::chosen() } else { hsla(0.0, 0.0, 0.5, 0.28) },
+        );
         let mut button = self.button(&format!("protonncord-field-{key}"), " ", Action::Focus { key, input });
         if let Some(offset) = self.full_width {
             button.write(offset, 1u8);
@@ -1621,31 +1898,41 @@ fn plugin_problem(plugin: &PluginReport) -> Option<(&'static str, String, [u32; 
 /// The width a card's rows have for tags under their text.
 const TAGS_WIDTH: f32 = 600.0;
 
-/// A plugin in the list: its name and a line about it, then a word if it
-/// is waiting or stopped, the way to its page and its switch.
-fn plugin_row(ui: &Builders, plugin: &PluginReport) -> Div {
+/// A plugin card in the 2-column Plugins grid: top-aligned name, wrapping
+/// description and toggle switch, with status/category badges and a compact
+/// Settings button pinned cleanly to the bottom footer.
+fn plugin_card(ui: &Builders, plugin: &PluginReport) -> Div {
+    // Taffy's AlignItems::FlexStart.
+    const START: u8 = 2;
     let title = plugin_name(plugin);
+    let card = ui.card();
     let Some(_) = &plugin.name else {
+        ui.outline(&card, 1.0, tone::problem());
         let error = plugin.error.as_deref().unwrap_or("unknown error");
-        let text = ui.words(&title, &format!("plugin.json: {error}"));
+        let text = ui.text(&title, &format!("plugin.json: {error}"));
         ui.fill(&text);
-        return ui.child(ui.child(ui.row(12.0), text), ui.tag("Broken", soft(tone::problem())));
+        let head = ui.row(12.0);
+        ui.align(&head, START);
+        let head = ui.child(head, text);
+        let head = ui.child(head, ui.tag("Broken", soft(tone::problem())));
+        return ui.child(card, head);
     };
-    let text = ui.words(&title, &plugin_line(plugin));
+    let flag = plugin_flag(plugin);
+    if matches!(plugin.state, "faulted" | "failed") {
+        ui.outline(&card, 1.0, tone::problem());
+    } else if flag.is_some() {
+        ui.outline(&card, 1.0, tone::waiting());
+    } else if plugin.enabled {
+        let accent = tone::chosen();
+        ui.outline(&card, 1.0, [accent[0], accent[1], accent[2], 0.45f32.to_bits()]);
+    }
+    let text = ui.text(&title, &plugin_line(plugin));
     ui.fill(&text);
-    let row = ui.child(ui.row(12.0), text);
-    let row = match plugin_flag(plugin) {
-        Some((label, colour)) => ui.child(row, ui.tag(label, soft(colour))),
-        None => row,
-    };
-    let button = ui.button(
-        &format!("protonncord-plugin-settings-{}", plugin.id),
-        "Settings",
-        Action::Show(Page::Extension(intern(&plugin.id))),
-    );
-    let row = ui.child_button(row, button);
-    ui.child(
-        row,
+    let head = ui.row(12.0);
+    ui.align(&head, START);
+    let head = ui.child(head, text);
+    let head = ui.child(
+        head,
         ui.toggle(
             &format!("protonncord-plugin-{}", plugin.id),
             plugin.enabled,
@@ -1653,7 +1940,42 @@ fn plugin_row(ui: &Builders, plugin: &PluginReport) -> Div {
                 id: plugin.id.clone(),
             },
         ),
-    )
+    );
+    let card = ui.child(card, head);
+
+    // Push the footer cleanly to the bottom so cards in a row stay aligned.
+    let spacer = ui.div();
+    ui.grow(&spacer);
+    let card = ui.child(card, spacer);
+
+    let mut badges = ui.map(ui.flex, ui.div());
+    // Taffy's AlignItems::Center.
+    ui.align(&badges, 4);
+    ui.gap(&badges, 6.0);
+    if let Some((label, colour)) = flag {
+        badges = ui.child(badges, ui.tag(label, soft(colour)));
+    } else {
+        // Show up to two short category tags, or one longer tag, so the footer
+        // never crowds the Settings button in a two-column card.
+        let mut shown_chars = 0usize;
+        for tag in plugin.tags.iter().take(2) {
+            let len = tag.chars().count();
+            if shown_chars > 0 && shown_chars + len > 18 {
+                break;
+            }
+            badges = ui.child(badges, ui.tag(tag, hsla(0.0, 0.0, 0.5, 0.12)));
+            shown_chars += len;
+        }
+    }
+    let footer = ui.child(ui.row(8.0), badges);
+    let settings = ui.chip(
+        &format!("protonncord-plugin-settings-{}", plugin.id),
+        "Settings",
+        false,
+        Action::Show(Page::Extension(intern(&plugin.id))),
+    );
+    let card = ui.child(card, ui.divider());
+    ui.child(card, ui.child(footer, settings))
 }
 
 /// `colour` as a background for words.
@@ -1712,27 +2034,76 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
         PageItem::Choice { title, options, chosen, .. } if !running => {
             ui.words(title, options.get(*chosen).map_or("", String::as_str))
         }
+        // A field and a dropdown stand beside their words, as a switch does.
         PageItem::Input { id, title, subtitle, secret, .. } => {
             let key = intern(&super::input_key(plugin, channel, id));
-            let field = ui.field(key, if *secret { "Paste it here" } else { "" }, *secret, true);
-            ui.child(ui.child(ui.column(8.0), ui.words(title, subtitle)), field)
+            let field = ui.field(key, if *secret { "Paste it here" } else { "Type here" }, *secret, true);
+            ui.fixed(&field, control_width(channel));
+            let words = ui.words(title, subtitle);
+            ui.fill(&words);
+            ui.child(ui.child(ui.row(16.0), words), field)
         }
         PageItem::Choice { id, title, subtitle, options, chosen } => {
-            let chips = options
-                .iter()
-                .enumerate()
-                .map(|(index, option)| {
-                    let action = Action::PluginChoice { plugin, channel, item: id.clone(), index: index as u8 };
-                    (option.clone(), ui.chip(&format!("{prefix}-{id}-{index}"), option, index == *chosen, action))
-                })
-                .collect();
-            ui.child(ui.child(ui.column(10.0), ui.words(title, subtitle)), ui.chip_lines(chips, TAGS_WIDTH))
+            // Taffy's JustifyContent::FlexEnd.
+            const END: u8 = 3;
+            let choose = |index: usize| Action::PluginChoice { plugin, channel, item: id.clone(), index: index as u8 };
+            let select = Select {
+                key: intern(&format!("{prefix}-{id}")),
+                options,
+                chosen: Some(*chosen),
+                width: control_width(channel),
+            };
+            let button = if few_options(options) { None } else { ui.select_button(&select) };
+            let words = ui.words(title, subtitle);
+            let Some(button) = button else {
+                // Two or three short options, each a button; and every
+                // choice where there are no dropdowns.
+                let chips = options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        (option.clone(), ui.chip(&format!("{prefix}-{id}-{index}"), option, index == *chosen, choose(index)))
+                    })
+                    .collect::<Vec<_>>();
+                if few_options(options) {
+                    ui.fill(&words);
+                    let line = ui.map(ui.flex, ui.div());
+                    ui.gap(&line, 8.0);
+                    let line = chips.into_iter().fold(line, |line, (_, chip)| ui.child(line, chip));
+                    return ui.child(ui.child(ui.row(16.0), words), line);
+                }
+                let width = if channel == 0 { TAGS_WIDTH } else { MENU_WIDTH - 76.0 };
+                return ui.child(ui.child(ui.column(10.0), words), ui.chip_lines(chips, width));
+            };
+            ui.fill(&words);
+            let row = ui.child(ui.child(ui.row(16.0), words), button);
+            match ui.select_list(&select, choose) {
+                // Under its button, at the row's end.
+                Some(list) => {
+                    let line = ui.map(ui.flex, ui.div());
+                    ui.set_style(&line, ui.found.justify_content, END);
+                    ui.child(ui.child(ui.column(8.0), row), ui.child(line, list))
+                }
+                None => row,
+            }
         }
     }
 }
 
+/// How wide a field or a dropdown is beside its words: on a plugin's page
+/// (`channel` 0), and in the narrower dialog of a composer menu.
+fn control_width(channel: u64) -> f32 {
+    if channel == 0 { 280.0 } else { 210.0 }
+}
+
+/// Whether a choice's options are few and short enough to be buttons
+/// beside its words; more of them go in a dropdown.
+fn few_options(options: &[String]) -> bool {
+    options.len() <= 3 && options.iter().map(|option| option.chars().count()).sum::<usize>() <= 24
+}
+
 /// Which plugins the Plugins page lists, by their switch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Shown {
     #[default]
     All,
@@ -1749,17 +2120,26 @@ struct Filter {
 
 static FILTER: Mutex<Filter> = Mutex::new(Filter { shown: Shown::All, tag: None });
 
+/// The category dropdown's first option, which lists every plugin.
+const ALL_CATEGORIES: &str = "All categories";
+/// The first option of the dropdown beside it: on or off alike.
+const ALL_PLUGINS: &str = "All plugins";
+
 /// The text fields of the Plugins and Themes pages.
 const PLUGIN_SEARCH: &str = "plugins-search";
 const THEME_SEARCH: &str = "themes-search";
 
-/// The width of a page's content, for what is laid out in lines by hand.
-const PAGE_WIDTH: f32 = 680.0;
-
 /// Whether every word of `query` is in one of `texts`, ignoring case.
 fn found_in(texts: &[&str], query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let query_lower = query.to_lowercase();
     let texts: Vec<String> = texts.iter().map(|text| text.to_lowercase()).collect();
-    query.to_lowercase().split_whitespace().all(|word| texts.iter().any(|text| text.contains(word)))
+    query_lower
+        .split_whitespace()
+        .all(|word| texts.iter().any(|text| text.contains(word)))
 }
 
 /// Whether the Plugins page lists `plugin`: it is what the filter shows,
@@ -1770,10 +2150,22 @@ fn listed(plugin: &PluginReport, query: &str, filter: &Filter) -> bool {
         Shown::On => plugin.enabled,
         Shown::Off => !plugin.enabled,
     };
-    let tagged = filter.tag.is_none_or(|tag| plugin.tags.iter().any(|own| own == tag));
-    let mut texts = vec![plugin.name.as_deref().unwrap_or(&plugin.id), plugin.description.as_str(), plugin.id.as_str()];
+    if !switch {
+        return false;
+    }
+    if filter.tag.is_some_and(|tag| !plugin.tags.iter().any(|own| own == tag)) {
+        return false;
+    }
+    if query.trim().is_empty() {
+        return true;
+    }
+    let mut texts = vec![
+        plugin.name.as_deref().unwrap_or(&plugin.id),
+        plugin.description.as_str(),
+        plugin.id.as_str(),
+    ];
     texts.extend(plugin.tags.iter().map(String::as_str));
-    switch && tagged && found_in(&texts, query)
+    found_in(&texts, query)
 }
 
 /// The tags the plugins have, in Equicord's order.
@@ -1785,10 +2177,28 @@ fn tags_in_use(plugins: &[PluginReport]) -> Vec<&'static str> {
         .collect()
 }
 
+/// A group of plugin cards under a clean section label.
+fn plugin_group(ui: &Builders, title: &str, cards: Vec<Div>) -> Div {
+    let block = ui.column(10.0);
+    let block = ui.child(block, ui.words(title, ""));
+    ui.child(block, ui.grid(COLUMNS, 12.0, cards))
+}
+
 fn plugins_page(ui: &Builders, root: Div, mut plugins: Vec<PluginReport>) -> Div {
-    let root = ui.heading(root, "Plugins");
-    // A stable order, so rows never trade places.
-    plugins.sort_by_key(|plugin| plugin_name(plugin).to_lowercase());
+    // A stable order, so cards never trade places.
+    plugins.sort_by(|a, b| cmp_ascii_ci(plugin_name_str(a), plugin_name_str(b)));
+    let readable = plugins.iter().filter(|plugin| plugin.name.is_some());
+    let on = readable.clone().filter(|plugin| plugin.enabled).count();
+    let count = readable.count();
+
+    let heading_row = ui.heading(ui.row(12.0), "Plugins");
+    let heading_row = if plugins.is_empty() {
+        heading_row
+    } else {
+        ui.child(heading_row, ui.words(&format!("{on} of {count} on"), ""))
+    };
+    let root = ui.child(root, heading_row);
+
     let search = ui.field(PLUGIN_SEARCH, "Search plugins", false, false);
     ui.fill(&search);
     let top = ui.child(ui.row(12.0), search);
@@ -1804,38 +2214,123 @@ fn plugins_page(ui: &Builders, root: Div, mut plugins: Vec<PluginReport>) -> Div
     };
     let filter = Filter { shown, tag };
     let query = super::field::text(PLUGIN_SEARCH);
-    let readable = plugins.iter().filter(|plugin| plugin.name.is_some());
-    let on = readable.clone().filter(|plugin| plugin.enabled).count();
-    let count = readable.count();
-    let switches = [(Shown::All, "All"), (Shown::On, "On"), (Shown::Off, "Off")].into_iter().fold(
-        ui.map(ui.flex, ui.div()),
-        |line, (choice, label)| {
-            ui.gap(&line, 8.0);
-            let id = format!("protonncord-plugins-{choice:?}");
-            ui.child(line, ui.chip(&id, label, choice == shown, Action::ShowPlugins(choice)))
-        },
-    );
-    let line = ui.child(ui.row(12.0), switches);
-    let root = ui.child(root, ui.child(line, ui.words(&format!("{on} of {count} on"), "")));
-    let tags = tags_in_use(&plugins)
-        .into_iter()
-        .map(|name| {
-            let chip = ui.chip(&format!("protonncord-tag-{name}"), name, tag == Some(name), Action::Tag(name));
-            (name.to_owned(), chip)
-        })
-        .collect();
-    let root = ui.child(root, ui.chip_lines(tags, PAGE_WIDTH));
 
-    let rows: Vec<Div> = plugins.iter().filter(|plugin| listed(plugin, &query, &filter)).map(|plugin| plugin_row(ui, plugin)).collect();
-    if rows.is_empty() {
-        let line = match (query.trim().is_empty(), tag) {
-            (true, None) => "Change the filter above to see them.".to_owned(),
-            (true, Some(tag)) => format!("None of them is tagged {tag} here."),
-            (false, _) => format!("Nothing matches “{}”.", query.trim()),
-        };
-        return ui.child(root, ui.words("No plugins", &line));
+    // Which plugins are listed: all of them, those on or those off, and
+    // of which category. Two dropdowns side by side, each with its list
+    // under it while it is open; the first option of each lists them all.
+    // Taffy's AlignItems::FlexStart: beside an open list, the other
+    // dropdown stays where it was.
+    const START: u8 = 2;
+    const STATES: [(Shown, &str); 3] = [(Shown::All, ALL_PLUGINS), (Shown::On, "Turned on"), (Shown::Off, "Turned off")];
+    let states: Vec<String> = STATES.iter().map(|(_, label)| (*label).to_owned()).collect();
+    let state = Select {
+        key: "plugins-shown",
+        options: &states,
+        chosen: STATES.iter().position(|(choice, _)| *choice == shown),
+        width: 150.0,
+    };
+    let tags = tags_in_use(&plugins);
+    let categories: Vec<String> = std::iter::once(ALL_CATEGORIES).chain(tags.iter().copied()).map(str::to_owned).collect();
+    let category = Select {
+        key: "plugins-category",
+        options: &categories,
+        chosen: Some(tag.and_then(|tag| tags.iter().position(|own| *own == tag)).map_or(0, |at| at + 1)),
+        width: 220.0,
+    };
+    let pick_state = |index: usize| Action::ShowPlugins(STATES.get(index).map_or(Shown::All, |(choice, _)| *choice));
+    let pick_category = |index: usize| Action::Category(index.checked_sub(1).and_then(|at| tags.get(at).copied()));
+    // A dropdown over its list.
+    let stacked = |button: Div, list: Option<Div>| {
+        let stack = ui.child(ui.column(8.0), button);
+        match list {
+            Some(list) => ui.child(stack, list),
+            None => stack,
+        }
+    };
+    let mut controls = ui.map(ui.flex, ui.div());
+    ui.gap(&controls, 8.0);
+    ui.align(&controls, START);
+    let dropdowns = ui.select_button(&state).zip(if tags.is_empty() { None } else { ui.select_button(&category) });
+    let has_dropdowns = dropdowns.is_some();
+    let mut root = root;
+    match dropdowns {
+        Some((state_button, category_button)) => {
+            controls = ui.child(controls, stacked(state_button, ui.select_list(&state, pick_state)));
+            controls = ui.child(controls, stacked(category_button, ui.select_list(&category, pick_category)));
+            root = ui.child(root, controls);
+        }
+        None => {
+            // Without dropdowns (or with no category to pick), buttons.
+            for (choice, label) in STATES {
+                let id = format!("protonncord-plugins-{choice:?}");
+                controls = ui.child(controls, ui.chip(&id, label, choice == shown, Action::ShowPlugins(choice)));
+            }
+            root = ui.child(root, controls);
+        }
     }
-    ui.child(root, lined(ui, ui.card(), rows))
+    if !has_dropdowns && !tags.is_empty() {
+        // The chosen category's button clears it.
+        let chips = tags
+            .iter()
+            .map(|&name| {
+                let action = Action::Category((tag != Some(name)).then_some(name));
+                (name.to_owned(), ui.chip(&format!("protonncord-tag-{name}"), name, tag == Some(name), action))
+            })
+            .collect();
+        root = ui.child(root, ui.chip_lines(chips, TAGS_WIDTH));
+    }
+
+    let matching: Vec<&PluginReport> = plugins.iter().filter(|plugin| listed(plugin, &query, &filter)).collect();
+    if matching.is_empty() {
+        // What narrowed the list to nothing, and one button that undoes it.
+        let line = match (query.trim().is_empty(), tag, shown) {
+            (false, _, _) => format!("Nothing matches “{}”.", query.trim()),
+            (true, Some(tag), Shown::All) => format!("None is tagged {tag}."),
+            (true, Some(tag), Shown::On) => format!("None of those tagged {tag} is on."),
+            (true, Some(tag), Shown::Off) => format!("All of those tagged {tag} are on."),
+            (true, None, Shown::On) => "None is on.".to_owned(),
+            (true, None, _) => "All of them are on.".to_owned(),
+        };
+        let clear = ui.button("protonncord-plugins-clear", "Show all plugins", Action::ClearFilters);
+        return ui.child(root, ui.header("No plugins", &line, clear));
+    }
+
+    let broken: Vec<Div> = matching
+        .iter()
+        .filter(|plugin| plugin.name.is_none())
+        .map(|plugin| plugin_card(ui, plugin))
+        .collect();
+    let enabled_cards: Vec<Div> = matching
+        .iter()
+        .filter(|plugin| plugin.name.is_some() && plugin.enabled)
+        .map(|plugin| plugin_card(ui, plugin))
+        .collect();
+    let disabled_cards: Vec<Div> = matching
+        .iter()
+        .filter(|plugin| plugin.name.is_some() && !plugin.enabled)
+        .map(|plugin| plugin_card(ui, plugin))
+        .collect();
+
+    if !broken.is_empty() {
+        let label = format!("Broken ({})", broken.len());
+        root = ui.child(root, plugin_group(ui, &label, broken));
+    }
+
+    let split_sections = shown == Shown::All && !enabled_cards.is_empty() && !disabled_cards.is_empty();
+    if split_sections {
+        let on_label = format!("Enabled ({})", enabled_cards.len());
+        let off_label = format!("Available ({})", disabled_cards.len());
+        root = ui.child(root, plugin_group(ui, &on_label, enabled_cards));
+        root = ui.child(root, plugin_group(ui, &off_label, disabled_cards));
+        return root;
+    }
+
+    let mut cards = enabled_cards;
+    cards.extend(disabled_cards);
+    if !cards.is_empty() {
+        root = ui.child(root, ui.grid(COLUMNS, 12.0, cards));
+    }
+    root
 }
 
 /// What a theme's card shows.
@@ -1892,7 +2387,6 @@ fn theme_card(ui: &Builders, theme: ThemeCard) -> Div {
 }
 
 fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
-    let root = ui.heading(root, "Themes");
     let selected = catalog.selected_theme();
     let title = match selected {
         None => "Using Discord's own colours".to_owned(),
@@ -1901,12 +2395,13 @@ fn themes_page(ui: &Builders, root: Div, catalog: &super::Catalog) -> Div {
             Err(reason) => format!("{} selected. {reason}", theme.name),
         },
     };
+    let heading_row = ui.heading(ui.row(12.0), "Themes");
+    let root = ui.child(root, ui.child(heading_row, ui.words(&title, "")));
     let search = ui.field(THEME_SEARCH, "Search themes", false, false);
     ui.fill(&search);
     let top = ui.child(ui.row(12.0), search);
     let folder = ui.button("protonncord-themes-folder", "Open folder", Action::OpenFolder(Folder::Themes));
     let root = ui.child(root, ui.child_button(top, folder));
-    let root = ui.child(root, ui.words(&title, ""));
     let query = super::field::text(THEME_SEARCH);
     let mut cards = Vec::new();
     if found_in(&["Discord", "Default"], &query) {
@@ -2105,7 +2600,16 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
     // The way back above everything, small, as a crumb.
     let back = ui.chip("protonncord-plugin-settings-back", "Back", false, Action::Show(Page::Plugins));
     let root = ui.child(root, ui.child(ui.map(ui.flex, ui.div()), back));
-    // The name beside the plugin's own switch.
+
+    // Compact header card combining title, toggle, description, version/author, and category tags.
+    let header_card = ui.card();
+    if let Some(plugin) = plugin
+        && plugin.enabled
+        && !matches!(plugin.state, "faulted" | "failed")
+    {
+        let accent = tone::chosen();
+        ui.outline(&header_card, 1.0, [accent[0], accent[1], accent[2], 0.45f32.to_bits()]);
+    }
     let top = ui.heading(ui.row(16.0), &title);
     let top = match plugin {
         Some(plugin) => ui.child(
@@ -2118,15 +2622,20 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
         ),
         None => top,
     };
-    let root = ui.child(root, top);
-    let about = ui.words(&description, &about.unwrap_or_default());
-    let mut root = ui.child(root, about);
+    let mut header_card = ui.child(header_card, top);
+    let about_text = about.unwrap_or_default();
+    if !description.is_empty() || !about_text.is_empty() {
+        header_card = ui.child(header_card, ui.words(&description, &about_text));
+    }
+    if let Some(plugin) = plugin
+        && !plugin.tags.is_empty()
+    {
+        header_card = ui.child(header_card, ui.tags(&plugin.tags, TAGS_WIDTH));
+    }
+    let mut root = ui.child(root, header_card);
     let Some(plugin) = plugin else {
         return root;
     };
-    if !plugin.tags.is_empty() {
-        root = ui.child(root, ui.tags(&plugin.tags, TAGS_WIDTH));
-    }
     if asks(plugin) {
         root = ui.child(root, review_card(ui, plugin));
     } else if let Some(problem) = plugin_problem(plugin) {
@@ -2169,6 +2678,8 @@ fn extension_page(ui: &Builders, root: Div, id: &'static str) -> Div {
 
 /// What "Run checks" last found, until Discord closes.
 static CHECKS: Mutex<Option<Vec<crate::plugins::Check>>> = Mutex::new(None);
+/// Whether the Developer page expands the full list of installed Phoenix hooks.
+static SHOW_HOOKS: AtomicBool = AtomicBool::new(false);
 
 /// A row of the Developer page: what was tried over what was found, beside
 /// how it went in a word. A word for something wrong is in a tag.
@@ -2202,7 +2713,11 @@ fn developer_page(ui: &Builders, root: Div) -> Div {
         Err(_) => api,
     };
     let logs = ui.button("protonncord-developer-logs", "Open logs", Action::OpenFolder(Folder::Logs));
-    let mut root = ui.child(root, ui.header(&format!("ProtonnCord {}", env!("CARGO_PKG_VERSION")), &detail, logs));
+    let build_card = ui.child(
+        ui.card(),
+        ui.header(&format!("ProtonnCord {}", env!("CARGO_PKG_VERSION")), &detail, logs),
+    );
+    let mut root = ui.child(root, build_card);
 
     match hooks {
         Ok(found) => {
@@ -2217,7 +2732,7 @@ fn developer_page(ui: &Builders, root: Div) -> Div {
             let named = |wanted: fn(&Option<Result<(), String>>) -> bool| -> Vec<String> {
                 found.hooks.iter().filter(|(_, state)| wanted(state)).map(|(name, _)| (*name).to_owned()).collect()
             };
-            // What went wrong first, each with its reason; the rest by name.
+            // What went wrong first, each with its reason.
             let mut rows: Vec<Div> = found
                 .hooks
                 .iter()
@@ -2226,12 +2741,32 @@ fn developer_page(ui: &Builders, root: Div) -> Div {
                     _ => None,
                 })
                 .collect();
-            for (what, names) in [
-                ("installed", named(|state| matches!(state, Some(Ok(()))))),
-                ("not asked for at startup", named(Option::is_none)),
-            ] {
-                if !names.is_empty() {
-                    rows.push(hooks_row(ui, what, &names));
+            let installed = named(|state| matches!(state, Some(Ok(()))));
+            let skipped = named(Option::is_none);
+            let show_all = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
+            let count_title = format!("{} installed", installed.len());
+            let count_sub = if !skipped.is_empty() {
+                format!("{} not asked for at startup", skipped.len())
+            } else if missing == 0 {
+                "All hooks active".to_owned()
+            } else {
+                String::new()
+            };
+            let words = ui.words(&count_title, &count_sub);
+            ui.fill(&words);
+            let toggle = ui.chip(
+                "protonncord-developer-toggle-hooks",
+                if show_all { "Hide hooks" } else { "Show hooks" },
+                show_all,
+                Action::ToggleHooks,
+            );
+            rows.push(ui.child(ui.child(ui.row(16.0), words), toggle));
+            if show_all {
+                if !installed.is_empty() {
+                    rows.push(hooks_row(ui, "installed", &installed));
+                }
+                if !skipped.is_empty() {
+                    rows.push(hooks_row(ui, "not asked for at startup", &skipped));
                 }
             }
             root = ui.child(root, section(ui, Some(("Phoenix hooks", &summary)), rows));
@@ -2357,7 +2892,7 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
 
 
 /// How wide a composer menu's dialog is.
-const MENU_WIDTH: f32 = 440.0;
+const MENU_WIDTH: f32 = 480.0;
 
 /// About how tall `items` come out as a composer menu's dialog: where it
 /// cannot scroll, this decides where the dialog goes.
@@ -2385,9 +2920,10 @@ fn menu_height(items: &[super::PageItem]) -> f32 {
                 | PageItem::Switch { subtitle, .. } => {
                     ROW + if subtitle.chars().count() > LINE { WRAPPED } else { 0.0 }
                 }
-                // A field or a line of buttons under the words.
+                // A field or a dropdown beside the words, shorter than a
+                // switch's.
                 PageItem::Input { subtitle, .. } | PageItem::Choice { subtitle, .. } => {
-                    ROW + 48.0 + if subtitle.chars().count() > LINE { WRAPPED } else { 0.0 }
+                    ROW + if subtitle.chars().count() > LINE / 2 { WRAPPED } else { 0.0 }
                 }
             })
             .sum::<f32>();
@@ -2436,6 +2972,10 @@ pub(crate) fn wrap_composer_panel(
     let (right, bottom, left) = (ui.found.inset + 8, ui.found.inset + 16, ui.found.inset + 24);
 
     let height = crate::window::client_height().unwrap_or(720.0);
+    // Where the dialog starts: with its rows as they are while no dropdown
+    // is open, it is in the window's middle. An open dropdown's list makes
+    // it longer downwards, so the dropdown stays under the mouse.
+    let top = ((height - menu_height(items)) / 2.0).max(MARGIN);
     let panel = ui.column(16.0);
     ui.size(&panel, Some(MENU_WIDTH), None);
     // The heading and Close stay; the rows under them scroll in what the
@@ -2444,7 +2984,7 @@ pub(crate) fn wrap_composer_panel(
     let scrolls = ui.scroll(&rows, &format!("protonncord-composer-menu-{plugin}"));
     if scrolls {
         // A `SizeRefinement` is width, then height.
-        ui.set_style(&panel, ui.found.max_size + 8, px((height - 2.0 * MARGIN).max(SHORTEST)));
+        ui.set_style(&panel, ui.found.max_size + 8, px((height - top - MARGIN).max(SHORTEST)));
     }
     ui.set_edges(&panel, ui.found.padding, 20.0);
     ui.set_edges(&panel, ui.found.corner_radii, 12.0);
@@ -2480,12 +3020,8 @@ pub(crate) fn wrap_composer_panel(
     ui.set_style(&holder, bottom, px(0.0));
     ui.size(&holder, None, Some(height));
     ui.align(&holder, CENTER);
-    if scrolls || menu_height(items) + 2.0 * MARGIN <= height {
-        ui.set_style(&holder, ui.found.justify_content, CENTER);
-    } else {
-        ui.set_style(&holder, ui.found.justify_content, START);
-        ui.set_style(&holder, ui.found.padding, [px(MARGIN), px(0.0), px(0.0), px(0.0)]);
-    }
+    ui.set_style(&holder, ui.found.justify_content, START);
+    ui.set_style(&holder, ui.found.padding, [px(top), px(0.0), px(0.0), px(0.0)]);
     // Under the dialog, the mouse is kept from the window: all of it but
     // Phoenix's title bar, which goes on moving the window.
     let guard = ui.div();

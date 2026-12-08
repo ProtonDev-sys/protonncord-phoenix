@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read"], "account": ["conversations"], "discord": ["notifications"], "desktop": ["dialogs"] },
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "messages": ["read"], "account": ["conversations"], "discord": ["notifications"] },
   "description": "Notifies you when the users you list send a message.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Notifications"],
@@ -16,7 +16,7 @@
     "description": "Notifies you when the users you list send a message.",
     "items": [
       {"kind": "section", "title": "Notify for"},
-      {"kind": "button", "id": "users.change", "title": "Users", "subtitle": "User IDs, separated by commas · Not set", "label": "Change"}
+      {"kind": "input", "id": "users", "title": "Users", "subtitle": "User IDs, separated by commas"}
     ]
   }
 }

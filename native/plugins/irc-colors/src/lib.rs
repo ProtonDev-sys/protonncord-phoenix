@@ -90,7 +90,7 @@ export_plugin! {
     id: "protonncord.irc-colors",
     name: "IrcColors",
     version: "0.1.0",
-    capabilities: ["header", "settings", "storage", "desktop"]
+    capabilities: ["header", "settings", "storage"]
 }
 
 #[cfg(test)]

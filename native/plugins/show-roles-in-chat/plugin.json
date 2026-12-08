@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["header", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Shows the author's highest server role on their messages.",
   "tags": ["Chat", "Roles", "Servers"],
   "authors": ["ProtonnCord"],
@@ -16,7 +16,8 @@
     "description": "Shows the author's highest server role on their messages.",
     "items": [
       {"kind": "section", "title": "Roles"},
-      {"kind": "switch", "id": "bots", "title": "Bots", "subtitle": "Show the highest role of bots too", "checked": false}
+      {"kind": "switch", "id": "bots", "title": "Bots", "subtitle": "Show the highest role of bots too", "checked": false},
+      {"kind": "input", "id": "hidden", "title": "Hidden roles", "subtitle": "Role names or IDs never to show, separated by commas"}
     ]
   }
 }

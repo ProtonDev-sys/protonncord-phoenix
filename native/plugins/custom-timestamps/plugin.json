@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["header", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Writes message times in a format you choose.",
   "tags": ["Appearance", "Customisation"],
   "authors": ["ProtonnCord"],
@@ -15,7 +15,8 @@
     "title": "CustomTimestamps",
     "description": "Writes message times in a format you choose.",
     "items": [
-      {"kind": "section", "title": "Format"}
+      {"kind": "section", "title": "Format"},
+      {"kind": "input", "id": "format", "title": "Author line time", "subtitle": "YYYY year, MM month, DD day, ddd weekday, HH or hh hour, mm minute, ss second, A AM or PM; [text] is kept as it is", "value": "YYYY-MM-DD HH:mm:ss"}
     ]
   }
 }

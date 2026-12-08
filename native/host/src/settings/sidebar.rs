@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicU16, Ordering},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Page {
     Plugins,
     Themes,
@@ -31,9 +31,12 @@ pub(super) fn selected() -> Option<Page> {
 
 /// Shows `page` on the next frame. Runs on the UI thread, like the sidebar's
 /// own clicks.
-pub(super) fn open(page: Page) {
+pub(super) fn open(page: Page, app: *mut c_void) {
     super::set_action_error(super::refresh_catalog_on_open(page).err());
+    // A dropdown left open on the page before is not open on this one.
+    super::gpui::close_select();
     REQUESTED.set(Some(page));
+    crate::palette::refresh_windows(app);
     crate::window::refresh();
 }
 
@@ -166,7 +169,7 @@ static CLICK_VTABLE: CallbackVtable = CallbackVtable {
 /// Page is Copy, so the boxed row data needs no cleanup beyond its free.
 unsafe extern "C" fn drop_page(_: *mut Page) {}
 
-unsafe extern "C" fn click(data: *const Page, _window: *mut c_void, _app: *mut c_void) {
+unsafe extern "C" fn click(data: *const Page, _window: *mut c_void, app: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: Phoenix passes the boxed page payload from NavRow::action.
         let page = unsafe { data.read() };
@@ -175,7 +178,7 @@ unsafe extern "C" fn click(data: *const Page, _window: *mut c_void, _app: *mut c
             "INFO",
             &format!("opened ProtonnCord page {page:?}"),
         );
-        open(page);
+        open(page, app);
     });
 }
 
@@ -695,10 +698,11 @@ fn direct_target(image: &Image, call: usize) -> Result<usize, String> {
     Ok(target)
 }
 
-pub(super) unsafe fn resolve_page(state: *mut u8) -> u8 {
+pub(super) unsafe fn resolve_page(state: *mut u8) -> (u8, bool) {
     // SAFETY: both render hooks receive a live HostState from Phoenix.
     let slot = unsafe { state.add(PAGE_OFFSET.load(Ordering::Acquire)) };
-    let mut page = unsafe { slot.read() };
+    let old_page = unsafe { slot.read() };
+    let mut page = old_page;
     if let Some(requested) = REQUESTED.take() {
         SELECTED.set(Some(requested));
         page = PROTONNCORD_PAGE;
@@ -708,7 +712,7 @@ pub(super) unsafe fn resolve_page(state: *mut u8) -> u8 {
     } else if SELECTED.get().is_none() {
         SELECTED.set(Some(Page::Plugins));
     }
-    page
+    (page, old_page != PROTONNCORD_PAGE && page == PROTONNCORD_PAGE)
 }
 
 unsafe extern "C" fn render_detour(
@@ -721,7 +725,13 @@ unsafe extern "C" fn render_detour(
 ) -> *mut gpui::RawAnyElement {
     if PAGE_READY.get().is_some() && !state.is_null() {
         // SAFETY: Phoenix supplies its live settings state.
-        let _ = std::panic::catch_unwind(|| unsafe { resolve_page(state) });
+        let switched = std::panic::catch_unwind(|| unsafe { resolve_page(state).1 }).unwrap_or(false);
+        if switched {
+            // UserSettingsModal reads `state[page]` before SidebarView renders;
+            // schedule a follow-up refresh now that `state[page]` is 24 so the
+            // content pane switches immediately without needing a second click.
+            crate::window::refresh();
+        }
     }
     let original = ORIGINAL_RENDER
         .get()
