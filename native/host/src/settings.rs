@@ -12,6 +12,7 @@ pub(crate) use gpui::{
 pub(crate) use gpui::{empty_element, quest_home};
 pub(crate) mod locate;
 mod overlay;
+mod placed;
 mod remembered;
 mod sidebar;
 
@@ -680,6 +681,8 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
         overlay,
         sidebar,
     } = plan;
+    // Taken before the builders are: they place things only with it.
+    let insert_hitbox = overlay.insert_hitbox.clone();
     gpui::install(found, overlay)?;
     PAGE_OFFSET.store(section.page_offset, Ordering::Release);
     let mut patches = Patches {
@@ -714,6 +717,13 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
     if let Err(error) = result {
         patches.undo();
         return Err(error);
+    }
+    // By itself, after the journal's last chance to undo: the pages work
+    // without it, with fields that take a click as a whole.
+    // SAFETY: as above; the locator checked the function and its hitbox.
+    let placing = insert_hitbox.and_then(|function| unsafe { placed::install(&mut patches, function) });
+    if let Err(error) = placing {
+        crate::log("settings", "WARN", &format!("pages do not know where their fields are: {error}"));
     }
     let _ = PAGE_READY.set(());
     Ok(())

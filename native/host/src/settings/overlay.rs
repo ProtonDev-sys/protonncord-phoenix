@@ -38,6 +38,9 @@ pub(crate) struct Overlay {
     pub(crate) deferred: Result<usize, String>,
     /// `Interactivity::hitbox_behavior`, a byte: 1 blocks the mouse.
     pub(crate) hitbox_behavior: Result<usize, String>,
+    /// `Window::insert_hitbox(out, window, &bounds, behavior)`, which is
+    /// given that byte with where the element was laid out.
+    pub(crate) insert_hitbox: Result<usize, String>,
     /// `Interactivity::element_id`, an `Option<ElementId>`.
     pub(crate) element_id: Result<usize, String>,
     /// Mana `Button`'s `full_width` flag, a byte: 1 has the button fill
@@ -143,6 +146,11 @@ fn deferred_at(image: &Image, site: usize) -> Result<usize, String> {
 /// `should_insert_hitbox` answers in `al`, and on yes that byte is the
 /// fourth argument of `insert_hitbox`.
 fn hitbox_byte(body: &[Instruction], size: usize) -> Option<usize> {
+    hitbox_pass(body, size).map(|(offset, _)| offset)
+}
+
+/// That byte, and which instruction of `body` loads it for the call.
+fn hitbox_pass(body: &[Instruction], size: usize) -> Option<(usize, usize)> {
     body.iter().enumerate().find_map(|(index, instruction)| {
         (instruction.code() == Code::Movzx_r32_rm8
             && instruction.op0_register() == Register::R9D
@@ -156,8 +164,73 @@ fn hitbox_byte(body: &[Instruction], size: usize) -> Option<usize> {
                 && before.op1_register() == Register::AL
         });
         let passed = body[index + 1..].iter().take(6).any(|after| after.mnemonic() == Mnemonic::Call);
-        (asked && passed).then_some(offset)
+        (asked && passed).then_some((offset, index))
     })
+}
+
+/// Where a `Hitbox` keeps its bounds and its behaviour. What the element's
+/// parents leave to be seen of it lies between the two, which is where
+/// `placed.rs` reads it.
+const HITBOX_BOUNDS: usize = 8;
+const HITBOX_BEHAVIOR: usize = 0x28;
+
+/// Whether `body` is `Window::insert_hitbox(out, window, &bounds,
+/// behavior)`: it copies the sixteen bytes `r8` points at into the
+/// hitbox's bounds, and the byte in `r9` into its behaviour.
+fn inserts_hitbox(body: &[Instruction]) -> bool {
+    // Each argument is kept in another register as the function starts.
+    let kept = |argument: Register| {
+        body.iter().take(16).find_map(|instruction| {
+            (instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register().full_register() == argument)
+                .then(|| instruction.op0_register().full_register())
+        })
+    };
+    let (Some(out), Some(behavior)) = (kept(Register::RCX), kept(Register::R9)) else {
+        return false;
+    };
+    let bounds = body.iter().find_map(|instruction| {
+        (is_vector_move(instruction)
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Memory
+            && code::displacement(instruction, Register::R8) == Some(0))
+        .then(|| instruction.op0_register())
+    });
+    let Some(bounds) = bounds else { return false };
+    let stores_bounds = body.iter().any(|instruction| {
+        is_vector_move(instruction)
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register() == bounds
+            && code::displacement(instruction, out) == Some(HITBOX_BOUNDS)
+    });
+    let stores_behavior = body.iter().any(|instruction| {
+        instruction.code() == Code::Mov_rm8_r8
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.op1_register().full_register() == behavior
+            && code::displacement(instruction, out) == Some(HITBOX_BEHAVIOR)
+    });
+    stores_bounds && stores_behavior
+}
+
+/// `Window::insert_hitbox`: what the hitbox insertion at `site` calls with
+/// the element's behaviour.
+fn insert_hitbox_at(image: &Image, site: usize, div_new: usize) -> Result<usize, String> {
+    let (_, size) = interactivity(image, div_new)?;
+    let body = code::function(image, site).ok_or("the hitbox insertion is unmapped")?;
+    let (_, index) = hitbox_pass(&body, size).ok_or("hitbox insertion changed")?;
+    let target = body[index + 1..]
+        .iter()
+        .take(6)
+        .find(|after| after.mnemonic() == Mnemonic::Call && after.op0_kind() == OpKind::NearBranch64)
+        .map(|call| through_jump(image, call.near_branch64() as usize))
+        .ok_or("the hitbox insertion calls nothing Phoenix names")?;
+    code::function(image, target)
+        .is_some_and(|body| inserts_hitbox(&body))
+        .then_some(target)
+        .ok_or_else(|| "Window::insert_hitbox changed".to_owned())
 }
 
 /// How far below `Div`'s `prepaint` its hitbox is inserted, with room to
@@ -413,6 +486,7 @@ pub(crate) fn overlay_at(
     Overlay {
         deferred: deferred.clone().and_then(|site| deferred_at(image, site)),
         hitbox_behavior: hitbox.clone().and_then(|site| hitbox_at(image, site, gpui.div_new)),
+        insert_hitbox: hitbox.clone().and_then(|site| insert_hitbox_at(image, site, gpui.div_new)),
         element_id: element_id(image, gpui.into_any, gpui.div_new),
         full_width: render.clone().and_then(|site| {
             let body = code::function(image, site).ok_or("the button render is unmapped")?;
@@ -532,6 +606,26 @@ mod tests {
         // Without the question before it, or the call after it, it is not.
         assert_eq!(hitbox_byte(&body[2..], 0x4e8), None);
         assert_eq!(hitbox_byte(&body[..4], 0x4e8), None);
+    }
+
+    #[test]
+    fn insert_hitbox_is_known_by_what_it_copies_into_the_hitbox() {
+        // mov ebx,r9d; mov rsi,rcx; movups xmm9,[r8]; movups [rsi+8],xmm9;
+        // mov byte [rsi+0x28],bl; mov rax,rsi; ret
+        let code = [
+            0x44, 0x89, 0xcb, 0x48, 0x89, 0xce, 0x45, 0x0f, 0x10, 0x08, 0x44, 0x0f, 0x11, 0x4e, 0x08, 0x88, 0x5e, 0x28,
+            0x48, 0x89, 0xf0, 0xc3,
+        ];
+        let body: Vec<_> = code::instructions(&code, 0x1000).collect();
+        assert!(inserts_hitbox(&body));
+        // The behaviour stored somewhere else is another layout.
+        let mut moved = code;
+        moved[17] = 0x30;
+        let body: Vec<_> = code::instructions(&moved, 0x1000).collect();
+        assert!(!inserts_hitbox(&body));
+        // Without the bounds it is another function.
+        let body: Vec<_> = code::instructions(&code[..6], 0x1000).chain(code::instructions(&code[15..], 0x1000)).collect();
+        assert!(!inserts_hitbox(&body));
     }
 
     #[test]

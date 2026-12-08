@@ -50,7 +50,10 @@ use windows_sys::Win32::{
 };
 
 mod faces;
+mod measure;
 mod paint;
+
+pub(crate) use measure::edges as text_edges;
 
 /// What a plugin's handler is given: the event's kind, the surface's name
 /// (a shortcut's ID for `protoncord.shortcuts`) and its JSON.

@@ -10,9 +10,21 @@
 //! takes them from its queue (`key_hook`). A key that types is left: the
 //! message loop makes its character, a `WM_CHAR`, which the window
 //! procedure here takes, with the `WM_KEYDOWN` Phoenix is not to act on.
-//! A field loses focus to any mouse button
-//! pressed in the window, to the window losing focus, and to Escape, Enter
-//! and Tab. Its own click, on the button's release, focuses it again.
+//! What an input method makes of the keys it takes (a word composed from
+//! several, an emoji from Windows' panel) comes as a finished composition,
+//! which the window procedure reads and types as well.
+//! A field loses focus to any mouse button pressed in the window outside
+//! it, to the window losing focus, and to Escape, Enter and Tab.
+//!
+//! The mouse works in a field as in any other. Phoenix says where it laid
+//! the field and its text out ([`super::placed`]), and the text is measured
+//! in Phoenix's font, so a click puts the caret between the characters it
+//! landed between, a second selects the word there and a third everything,
+//! and the button held and moved selects from where it went down. A field
+//! that does not have the keyboard gets it from its button's click, when
+//! the button is let go: the caret, or what was dragged over, is placed
+//! then. Where Phoenix's layout cannot be asked, a click focuses the field
+//! with the caret at its end, and a second selects all of it.
 //!
 //! A dropdown's list borrows the keyboard the same way: its search field
 //! is focused with a [`List`], which gets the keys that move through a
@@ -27,6 +39,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use super::placed::{self, What};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     System::Threading::GetCurrentThreadId,
@@ -45,17 +58,33 @@ const MAX_LENGTH: usize = 4000;
 const MAX_UNDO: usize = 200;
 /// A second click on a field this soon after the first selects all of it.
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+/// How far apart two presses can be and still be one double click, and how
+/// far the mouse moves with the button down before it is a drag, in the
+/// pixels pages are laid out in.
+const NEAR: f32 = 4.0;
+/// How wide the caret is drawn, which is how far it pushes the text after
+/// it along.
+pub(crate) const BAR: f32 = 2.0;
 
 const WM_NULL: u32 = 0x0000;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
+const WM_IME_COMPOSITION: u32 = 0x010f;
+/// The flag of a `WM_IME_COMPOSITION` that has finished text, and the
+/// index that text is read with.
+const GCS_RESULTSTR: u32 = 0x0800;
 const WM_NCLBUTTONDOWN: u32 = 0x00a1;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MOUSEWHEEL: u32 = 0x020a;
 const WM_XBUTTONDOWN: u32 = 0x020b;
+const WM_MOUSELEAVE: u32 = 0x02a3;
+/// The left button, among the buttons a mouse message says are down.
+const MK_LBUTTON: usize = 0x0001;
 
 const VK_BACK: usize = 0x08;
 const VK_TAB: usize = 0x09;
@@ -223,6 +252,16 @@ impl Line {
     fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.chars.len();
+    }
+
+    /// The word the character at `at` is in: the run of its kind around it.
+    fn word_at(&self, at: usize) -> Range<usize> {
+        let Some(last) = self.chars.len().checked_sub(1) else { return 0..0 };
+        let at = at.min(last);
+        let kind = class(self.chars[at]);
+        let start = (0..at).rev().find(|&before| class(self.chars[before]) != kind).map_or(0, |before| before + 1);
+        let end = (at..self.chars.len()).find(|&after| class(self.chars[after]) != kind).unwrap_or(self.chars.len());
+        start..end
     }
 
     /// Removes what is selected. Whether anything was.
@@ -475,6 +514,17 @@ impl Focused {
     }
 }
 
+/// What was last drawn of a field's text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Drawn {
+    /// Which character of the text is the first drawn.
+    first: usize,
+    /// The text drawn from there, as it is drawn.
+    text: String,
+    /// How many characters are drawn before the caret, where one is.
+    bar: Option<usize>,
+}
+
 #[derive(Default)]
 struct State {
     focused: Option<Focused>,
@@ -482,8 +532,22 @@ struct State {
     /// The first half of a character outside the Basic Multilingual Plane,
     /// waiting for its second.
     high: Option<u16>,
-    /// The field last clicked, and when: a second click selects its text.
+    /// The field last clicked, and when: a second click selects its text,
+    /// where a click cannot be placed in it.
     clicked: Option<(String, Instant)>,
+    /// What each field last drew, for placing the mouse in it.
+    drawn: HashMap<String, Drawn>,
+    /// Where the left button last went down, and where it was let go
+    /// since, in the pixels pages are laid out in.
+    pressed: Option<(f32, f32)>,
+    released: Option<(f32, f32)>,
+    /// The press before, and which of a run of quick ones it was.
+    clicks: Option<(Instant, f32, f32, u8)>,
+    /// The focused field took the last press: its click, when the button
+    /// is let go, is not a new focus.
+    took: bool,
+    /// The button is still down from that press: moving it selects.
+    dragging: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -493,6 +557,20 @@ static WINDOW_PROC: AtomicUsize = AtomicUsize::new(0);
 /// with whether the left button was let go; for a list that closes when a
 /// click lands outside it.
 static CLICKS: Mutex<Option<fn(bool)>> = Mutex::new(None);
+
+/// What the mouse did in Phoenix's window, besides its buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mouse {
+    /// It is at this point, in the pixels pages are laid out in.
+    Moved(f32, f32),
+    /// It left the window.
+    Left,
+    /// Its wheel turned.
+    Wheeled,
+}
+
+/// What is told of the mouse; for a list that marks the option under it.
+static MOUSE: Mutex<Option<fn(Mouse)>> = Mutex::new(None);
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -589,33 +667,110 @@ pub(crate) fn view(key: &str, room: f32, secret: bool) -> View {
     let shown = |chars: &[char]| -> String {
         if secret { "•".repeat(chars.len()) } else { chars.iter().collect() }
     };
-    with(|state| match state.focused.as_mut().filter(|focused| focused.key == key) {
-        Some(focused) => {
-            let line = &focused.line;
-            focused.first = scrolled(&line.chars, line.caret, focused.first, room, secret);
-            let selection = line.selection();
-            // A selection that began before what is shown is shown from there.
-            let from = selection.start.max(focused.first);
-            let end = (selection.end + SHOWN_AFTER).min(line.chars.len());
-            View {
-                focused: true,
-                empty: line.chars.is_empty(),
-                before: shown(&line.chars[focused.first..from]),
-                selected: shown(&line.chars[from..selection.end]),
-                after: shown(&line.chars[selection.end..end]),
+    with(|state| {
+        let (view, first, bar) = match state.focused.as_mut().filter(|focused| focused.key == key) {
+            Some(focused) => {
+                let line = &focused.line;
+                focused.first = scrolled(&line.chars, line.caret, focused.first, room, secret);
+                let selection = line.selection();
+                // A selection that began before what is shown is shown from there.
+                let from = selection.start.max(focused.first);
+                let end = (selection.end + SHOWN_AFTER).min(line.chars.len());
+                let view = View {
+                    focused: true,
+                    empty: line.chars.is_empty(),
+                    before: shown(&line.chars[focused.first..from]),
+                    selected: shown(&line.chars[from..selection.end]),
+                    after: shown(&line.chars[selection.end..end]),
+                };
+                // The caret is drawn where nothing is selected.
+                (view, focused.first, selection.is_empty().then(|| line.caret - focused.first))
             }
+            None => {
+                let chars: Vec<char> = state.texts.get(key).map(|text| text.chars().take(SHOWN_AFTER).collect()).unwrap_or_default();
+                (View { focused: false, empty: chars.is_empty(), before: shown(&chars), ..View::default() }, 0, None)
+            }
+        };
+        let drawn = Drawn { first, text: [view.before.as_str(), &view.selected, &view.after].concat(), bar };
+        if state.drawn.get(key) != Some(&drawn) {
+            state.drawn.insert(key.to_owned(), drawn);
         }
-        None => {
-            let chars: Vec<char> = state.texts.get(key).map(|text| text.chars().take(SHOWN_AFTER).collect()).unwrap_or_default();
-            View { focused: false, empty: chars.is_empty(), before: shown(&chars), ..View::default() }
-        }
+        view
     })
 }
 
-/// Focuses the field, leaving any other. Runs on Phoenix's UI thread, from
-/// the field's click: a second click soon after the first selects all of
-/// its text.
+/// Where each character of `text` starts when Phoenix draws it on a line,
+/// and where the last ends: measured in Phoenix's font, or guessed.
+fn edges(text: &str) -> Vec<f32> {
+    let count = text.chars().count();
+    // Drawn with no-break spaces, as `gpui.rs` draws a field's text.
+    crate::overlay::text_edges(&text.replace(' ', "\u{a0}")).filter(|edges| edges.len() == count + 1).unwrap_or_else(|| {
+        std::iter::once(0.0)
+            .chain(text.chars().scan(0.0, |at, character| {
+                *at += advance(character);
+                Some(*at)
+            }))
+            .collect()
+    })
+}
+
+/// Which of the characters a text was drawn in a point is at: the place
+/// between two of them nearest it, and the character it is on. `edges` is
+/// where each starts at some size, `width` how wide the text was drawn,
+/// its caret with it when there is one after `bar` characters, and `x` how
+/// far the point is from where the text starts.
+fn pointed(edges: &[f32], bar: Option<usize>, width: f32, x: f32) -> (usize, usize) {
+    let count = edges.len().saturating_sub(1);
+    let natural = edges.last().copied().unwrap_or(0.0);
+    if count == 0 || natural <= 0.0 {
+        return (0, 0);
+    }
+    let caret = if bar.is_some() { BAR } else { 0.0 };
+    let scale = (width - caret).max(1.0) / natural;
+    // The caret pushes what is after it along.
+    let edge = |index: usize| edges[index] * scale + if bar.is_some_and(|bar| index > bar) { BAR } else { 0.0 };
+    let nearest = (0..=count).min_by(|&a, &b| (edge(a) - x).abs().total_cmp(&(edge(b) - x).abs())).unwrap_or(0);
+    let on = (0..count).rev().find(|&index| edge(index) <= x).unwrap_or(0);
+    (nearest, on)
+}
+
+/// Where in `key`'s text the point `x` pixels across the window is: the
+/// place between two characters nearest it, and the character it is on,
+/// both counted in the whole text. `None` where the text's place is not
+/// known. With `past`, a point before the first character drawn is at the
+/// character before that one, so a drag past the field's edge brings the
+/// text along.
+fn pointed_in(state: &State, key: &str, x: f32, past: bool) -> Option<(usize, usize)> {
+    let drawn = state.drawn.get(key)?;
+    if drawn.text.is_empty() {
+        return placed::available().then_some((drawn.first, drawn.first));
+    }
+    let place = placed::place(What::Text(key))?;
+    if past && x < place.left - 1.0 && drawn.first > 0 {
+        return Some((drawn.first - 1, drawn.first - 1));
+    }
+    let (nearest, on) = pointed(&edges(&drawn.text), drawn.bar, place.width, x - place.left);
+    Some((drawn.first + nearest, drawn.first + on))
+}
+
+/// Focuses the field, leaving any other, with the caret at the end of its
+/// text. Runs on Phoenix's UI thread.
 pub(crate) fn focus(key: &str, kind: Kind) {
+    focus_as(key, kind, false);
+}
+
+/// The field's click: Phoenix's button under it was pressed and let go.
+/// A field the press already put the caret in keeps it; any other is
+/// focused, with the caret where it was pressed, and what lies between
+/// there and where the button was let go selected.
+pub(crate) fn clicked(key: &str, kind: Kind) {
+    let took = with(|state| std::mem::take(&mut state.took) && state.focused.as_ref().is_some_and(|focused| focused.key == key));
+    if !took {
+        focus_as(key, kind, true);
+    }
+}
+
+fn focus_as(key: &str, kind: Kind, clicked: bool) {
     if !wire() {
         crate::log("settings", "WARN", "a text field cannot take the keyboard");
         return;
@@ -624,11 +779,31 @@ pub(crate) fn focus(key: &str, kind: Kind) {
     with(|state| {
         let text = state.texts.get(key).cloned().unwrap_or_default();
         let mut focused = Focused::new(key, kind, &text);
-        let again = state.clicked.take().is_some_and(|(clicked, at)| clicked == key && at.elapsed() < DOUBLE_CLICK);
-        if again {
-            focused.line.select_all();
-        } else {
-            state.clicked = Some((key.to_owned(), Instant::now()));
+        let end = focused.line.chars.len();
+        let pressed = state.pressed.filter(|_| clicked);
+        match pressed.and_then(|(x, _)| pointed_in(state, key, x, false)) {
+            Some((nearest, _)) => {
+                focused.line.anchor = nearest.min(end);
+                focused.line.caret = match state.released.zip(pressed) {
+                    Some(((to, _), (from, _))) if (to - from).abs() > NEAR => {
+                        pointed_in(state, key, to, false).map_or(nearest, |(nearest, _)| nearest).min(end)
+                    }
+                    _ => focused.line.anchor,
+                };
+                // The first of a run of quick clicks.
+                state.clicks = pressed.map(|(x, y)| (Instant::now(), x, y, 1));
+                state.clicked = None;
+            }
+            // Its text cannot be placed: a second click selects all of it.
+            None if clicked => {
+                let again = state.clicked.take().is_some_and(|(clicked, at)| clicked == key && at.elapsed() < DOUBLE_CLICK);
+                if again {
+                    focused.line.select_all();
+                } else {
+                    state.clicked = Some((key.to_owned(), Instant::now()));
+                }
+            }
+            None => {}
         }
         state.focused = Some(focused);
         state.high = None;
@@ -637,9 +812,83 @@ pub(crate) fn focus(key: &str, kind: Kind) {
     crate::window::refresh();
 }
 
+/// The left button pressed at a point of the window. `true` when the
+/// field that has the keyboard took it: it keeps the keyboard, with the
+/// caret where the press was, or with Shift what lies between the two
+/// selected; a second quick press there selects the word, a third all.
+fn press(x: f32, y: f32, shift: bool) -> bool {
+    let took = with(|state| {
+        let key = state.focused.as_ref()?.key.clone();
+        placed::place(What::Field(&key)).filter(|field| field.holds(x, y))?;
+        let (nearest, on) = pointed_in(state, &key, x, false)?;
+        let count = match state.clicks {
+            Some((at, before_x, before_y, count))
+                if at.elapsed() < DOUBLE_CLICK && (before_x - x).abs() < NEAR && (before_y - y).abs() < NEAR =>
+            {
+                count % 3 + 1
+            }
+            _ => 1,
+        };
+        state.clicks = Some((Instant::now(), x, y, count));
+        let focused = state.focused.as_mut()?;
+        let line = &mut focused.line;
+        match count {
+            1 => {
+                line.caret = nearest.min(line.chars.len());
+                if !shift {
+                    line.anchor = line.caret;
+                }
+            }
+            // A secret has no words to tell apart.
+            2 if !focused.kind.secret => {
+                let word = line.word_at(on);
+                (line.anchor, line.caret) = (word.start, word.end);
+            }
+            _ => line.select_all(),
+        }
+        focused.typing = false;
+        state.took = true;
+        state.dragging = count == 1;
+        Some(())
+    });
+    if took.is_some() {
+        crate::palette::refresh_windows_ui();
+        crate::window::refresh();
+    }
+    took.is_some()
+}
+
+/// The mouse moved to `x` pixels across the window with the left button
+/// still down from a press the focused field took: the selection reaches
+/// from where it was pressed to there.
+fn drag(x: f32) {
+    let moved = with(|state| {
+        if !state.dragging {
+            return false;
+        }
+        let Some(key) = state.focused.as_ref().map(|focused| focused.key.clone()) else {
+            state.dragging = false;
+            return false;
+        };
+        let Some((nearest, _)) = pointed_in(state, &key, x, true) else { return false };
+        let Some(focused) = state.focused.as_mut() else { return false };
+        let to = nearest.min(focused.line.chars.len());
+        let moved = focused.line.caret != to;
+        focused.line.caret = to;
+        focused.typing = false;
+        moved
+    });
+    if moved {
+        crate::palette::refresh_windows_ui();
+        crate::window::refresh();
+    }
+}
+
 /// Leaves the focused field, if one is, committing its text if it changed.
 pub(crate) fn blur() {
     let left = with(|state| {
+        state.took = false;
+        state.dragging = false;
         let focused = state.focused.take()?;
         let text = focused.line.text();
         state.texts.insert(focused.key.clone(), text.clone());
@@ -672,8 +921,34 @@ pub(crate) fn room_below_click() -> Option<f32> {
     (room != i32::MAX).then_some(room as f32)
 }
 
+/// The point of `window` a mouse message is about, in the pixels pages
+/// are laid out in.
+fn point(window: HWND, lparam: LPARAM) -> Option<(f32, f32)> {
+    let (x, y) = (f32::from(lparam as i16), f32::from((lparam >> 16) as i16));
+    // SAFETY: reads the scale of the window whose message this is.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    (dpi != 0).then(|| (x * 96.0 / dpi as f32, y * 96.0 / dpi as f32))
+}
+
+/// Has `told` hear of the mouse moving in Phoenix's window, leaving it and
+/// turning its wheel. `false` where the window cannot be listened to.
+pub(crate) fn watch_mouse(told: fn(Mouse)) -> bool {
+    if !wire() {
+        return false;
+    }
+    *MOUSE.lock().unwrap_or_else(PoisonError::into_inner) = Some(told);
+    true
+}
+
 /// Notes where in `window` the left button went down.
 fn note_press(window: HWND, lparam: LPARAM) {
+    let at = point(window, lparam);
+    with(|state| {
+        state.pressed = at;
+        state.released = None;
+        state.took = false;
+        state.dragging = false;
+    });
     // The pointer's place down the window, in the high word.
     let y = i32::from((lparam >> 16) as i16);
     let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -797,16 +1072,68 @@ fn type_unit(unit: u16) {
     }
 }
 
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(window: HWND) -> *mut core::ffi::c_void;
+    fn ImmGetCompositionStringW(context: *mut core::ffi::c_void, index: u32, buffer: *mut core::ffi::c_void, bytes: u32) -> i32;
+    fn ImmReleaseContext(window: HWND, context: *mut core::ffi::c_void) -> i32;
+}
+
+/// The text an input method has finished composing in `window`, in UTF-16;
+/// empty where there is none.
+fn composed(window: HWND) -> Vec<u16> {
+    // SAFETY: the window's own input context, on its thread; the buffer is
+    // as long as the length given with it, and the context is given back.
+    unsafe {
+        let context = ImmGetContext(window);
+        if context.is_null() {
+            return Vec::new();
+        }
+        // The length comes in bytes; an error is negative.
+        let bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, std::ptr::null_mut(), 0);
+        let mut units = vec![0u16; usize::try_from(bytes).unwrap_or(0) / 2];
+        if !units.is_empty() {
+            let copied = ImmGetCompositionStringW(context, GCS_RESULTSTR, units.as_mut_ptr().cast(), (units.len() * 2) as u32);
+            units.truncate(usize::try_from(copied).unwrap_or(0) / 2);
+        }
+        ImmReleaseContext(window, context);
+        units
+    }
+}
+
 /// Whether `key` is held, on the thread whose messages these are; under
 /// a test, as the test says.
 fn held(key: usize) -> bool {
     crate::shortcuts::held(key as u16)
 }
 
+/// Tells whoever watches the mouse what a message says of it.
+fn tell_mouse(window: HWND, message: u32, lparam: LPARAM) {
+    let did = match message {
+        WM_MOUSEMOVE => point(window, lparam).map(|(x, y)| Mouse::Moved(x, y)),
+        WM_MOUSELEAVE => Some(Mouse::Left),
+        WM_MOUSEWHEEL => Some(Mouse::Wheeled),
+        _ => None,
+    };
+    let told = did.and_then(|_| *MOUSE.lock().unwrap_or_else(PoisonError::into_inner));
+    if let (Some(did), Some(told)) = (did, told) {
+        let _ = std::panic::catch_unwind(|| told(did));
+    }
+}
+
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let pressed = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN);
-    if message == WM_LBUTTONDOWN {
-        note_press(window, lparam);
+    match message {
+        WM_LBUTTONDOWN => note_press(window, lparam),
+        WM_LBUTTONUP => {
+            let at = point(window, lparam);
+            with(|state| {
+                state.released = at;
+                state.dragging = false;
+            });
+        }
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL => tell_mouse(window, message, lparam),
+        _ => {}
     }
     let list = with(|state| state.focused.as_ref().map(|focused| focused.kind.list.is_some()));
     if let Some(list) = list {
@@ -822,12 +1149,34 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 type_unit(wparam as u16);
                 true
             }
+            // Phoenix would give the text to whatever of its own last
+            // had the keyboard.
+            WM_IME_COMPOSITION if lparam as u32 & GCS_RESULTSTR != 0 => {
+                composed(window).into_iter().for_each(type_unit);
+                true
+            }
             WM_KILLFOCUS => {
                 blur();
                 false
             }
+            // In the focused field it moves the caret; anywhere else the
+            // field is left.
+            WM_LBUTTONDOWN => {
+                if !point(window, lparam).is_some_and(|(x, y)| press(x, y, held(VK_SHIFT))) {
+                    blur();
+                }
+                false
+            }
             _ if pressed => {
                 blur();
+                false
+            }
+            WM_MOUSEMOVE => {
+                match point(window, lparam).filter(|_| wparam & MK_LBUTTON != 0) {
+                    Some((x, _)) => drag(x),
+                    // The button was let go where the window did not see.
+                    None => with(|state| state.dragging = false),
+                }
                 false
             }
             _ => false,
@@ -1045,5 +1394,51 @@ mod tests {
         assert_eq!(scrolled(&chars[..5], 5, 3, room, false), 0);
         // Dots are all as wide as each other.
         assert_eq!(scrolled(&chars, 100, 0, 10.0 * advance('•'), true), 90);
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_under_it() {
+        let line = Line::new("copy that,  over");
+        assert_eq!(line.word_at(0), 0..4);
+        assert_eq!(line.word_at(3), 0..4);
+        // The space between two words, the mark after one, a run of spaces.
+        assert_eq!(line.word_at(4), 4..5);
+        assert_eq!(line.word_at(9), 9..10);
+        assert_eq!(line.word_at(10), 10..12);
+        // Past the end it is the last word.
+        assert_eq!(line.word_at(99), 12..16);
+        assert_eq!(Line::new("").word_at(3), 0..0);
+    }
+
+    #[test]
+    fn a_point_in_a_drawn_text_is_between_two_characters() {
+        // Four characters, each ten wide as measured and drawn twice that.
+        let edges = [0.0, 10.0, 20.0, 30.0, 40.0];
+        assert_eq!(pointed(&edges, None, 80.0, -5.0), (0, 0));
+        assert_eq!(pointed(&edges, None, 80.0, 9.0), (0, 0));
+        assert_eq!(pointed(&edges, None, 80.0, 11.0), (1, 0));
+        assert_eq!(pointed(&edges, None, 80.0, 29.0), (1, 1));
+        assert_eq!(pointed(&edges, None, 80.0, 71.0), (4, 3));
+        assert_eq!(pointed(&edges, None, 80.0, 500.0), (4, 3));
+        // A caret after the second pushes the rest along by its width.
+        assert_eq!(pointed(&edges, Some(2), 82.0, 41.0), (2, 2));
+        assert_eq!(pointed(&edges, Some(2), 82.0, 52.0), (3, 2));
+        assert_eq!(pointed(&edges, Some(2), 82.0, 81.0), (4, 3));
+        // No text: the caret alone.
+        assert_eq!(pointed(&[0.0], Some(0), BAR, 5.0), (0, 0));
+    }
+
+    #[test]
+    fn what_a_field_draws_is_kept_for_placing_the_mouse_in_it() {
+        const KEY: &str = "test-what-a-field-draws";
+        set_text(KEY, "two words");
+        let view = view(KEY, 300.0, false);
+        assert_eq!(view.before, "two words");
+        let drawn = with(|state| state.drawn.get(KEY).cloned());
+        assert_eq!(drawn, Some(Drawn { first: 0, text: "two words".into(), bar: None }));
+        // Measured or guessed, every character has its edges, left to right.
+        let edges = edges("two words");
+        assert_eq!(edges.len(), 10);
+        assert!(edges.windows(2).all(|pair| pair[1] > pair[0]), "{edges:?}");
     }
 }

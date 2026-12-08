@@ -59,7 +59,7 @@ fn target(factory: &ID2D1Factory) -> Result<ID2D1DCRenderTarget, String> {
 }
 
 /// Phoenix's fonts as a DirectWrite collection of their own.
-fn phoenix_fonts(write: &IDWriteFactory) -> Result<IDWriteFontCollection, String> {
+pub(super) fn phoenix_fonts(write: &IDWriteFactory) -> Result<IDWriteFontCollection, String> {
     let faces = super::faces::phoenix();
     if faces.is_empty() {
         return Err("Phoenix's fonts were not found".into());

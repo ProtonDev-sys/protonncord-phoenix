@@ -466,6 +466,36 @@ pub fn click(window: HWND, x: i32, y: i32) {
     }
 }
 
+/// Posts two left clicks at a point of a capture, one soon after the
+/// other, as a double click is; the real cursor never moves.
+pub fn double_click(window: HWND, x: i32, y: i32) {
+    click_times(window, x, y, 2);
+}
+
+/// As [`double_click`], with a third click: a triple click.
+pub fn triple_click(window: HWND, x: i32, y: i32) {
+    click_times(window, x, y, 3);
+}
+
+fn click_times(window: HWND, x: i32, y: i32, times: usize) {
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and posted messages to a live window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+        let position = LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff));
+        let _ = PostMessageW(Some(window), WM_MOUSEMOVE, WPARAM(0), position);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        for _ in 0..times {
+            let _ = PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(1), position);
+            let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), position);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+}
+
 /// Posts a left-button drag from one point of a capture to another, in a
 /// few steps, as a mouse selecting text would; the real cursor never moves.
 pub fn press_and_move(window: HWND, from: (i32, i32), to: (i32, i32)) {
@@ -737,6 +767,22 @@ pub fn type_text(window: HWND, text: &str) {
     }
 }
 
+/// Posts `text`, of lower-case letters and digits, as the presses of its
+/// keys. Unlike [`type_text`], which posts the characters themselves, the
+/// window's own message loop makes the characters of these, as it does of
+/// the keys of a keyboard. The real keyboard is never used.
+pub fn type_keys(window: HWND, text: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+    for character in text.chars().filter(|character| character.is_ascii_lowercase() || character.is_ascii_digit()) {
+        // A letter's key is named by its capital, a digit's by the digit.
+        let vk = u32::from(character.to_ascii_uppercase());
+        // SAFETY: a lookup in the keyboard layout.
+        let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) };
+        press_key(window, vk as usize, scan as isize);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 /// Posts `count` Backspace presses, to clear a leftover draft.
 pub fn press_backspace(window: HWND, count: usize) {
     const VK_BACK: usize = 0x08;
@@ -805,6 +851,17 @@ pub fn press_key(window: HWND, vk: usize, scan: isize) {
 /// host's test input reads Ctrl as down while its event is set (see
 /// native/host/src/test_input.rs). The real keyboard is never used.
 pub fn press_with_control(pid: u32, window: HWND, vk: usize, scan: isize) -> Result {
+    press_holding("Control", pid, window, vk, scan)
+}
+
+/// As [`press_with_control`], with Shift held.
+pub fn press_with_shift(pid: u32, window: HWND, vk: usize, scan: isize) -> Result {
+    press_holding("Shift", pid, window, vk, scan)
+}
+
+/// Posts a press of the key `vk` while the test Phoenix reads `held`
+/// (`Control` or `Shift`) as down.
+fn press_holding(held: &str, pid: u32, window: HWND, vk: usize, scan: isize) -> Result {
     use windows::{
         Win32::{
             Foundation::CloseHandle,
@@ -812,10 +869,10 @@ pub fn press_with_control(pid: u32, window: HWND, vk: usize, scan: isize) -> Res
         },
         core::HSTRING,
     };
-    let name = HSTRING::from(format!("Local\\ProtonCordTestControl-{pid}"));
+    let name = HSTRING::from(format!("Local\\ProtonCordTest{held}-{pid}"));
     // SAFETY: opens a named event of the test Phoenix for setting.
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) }
-        .map_err(|error| format!("the test Phoenix cannot be told Ctrl is held: {error}"))?;
+        .map_err(|error| format!("the test Phoenix cannot be told {held} is held: {error}"))?;
     // SAFETY: the event was opened above and is closed below.
     unsafe {
         let _ = SetEvent(event);
