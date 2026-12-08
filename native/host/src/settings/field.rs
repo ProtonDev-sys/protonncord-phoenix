@@ -5,9 +5,12 @@
 //! into Phoenix's window before Phoenix sees them: a caret that moves, a
 //! selection, the clipboard, undo.
 //!
-//! Phoenix's message loop translates keys into characters before it
-//! dispatches them, so a `WM_CHAR` follows a key whether or not its
-//! `WM_KEYDOWN` reaches Phoenix. A field loses focus to any mouse button
+//! Phoenix asks its own key bindings about a key press before its window
+//! is given it, so the keys a field acts on are taken as the UI thread
+//! takes them from its queue (`key_hook`). A key that types is left: the
+//! message loop makes its character, a `WM_CHAR`, which the window
+//! procedure here takes, with the `WM_KEYDOWN` Phoenix is not to act on.
+//! A field loses focus to any mouse button
 //! pressed in the window, to the window losing focus, and to Escape, Enter
 //! and Tab. Its own click, on the button's release, focuses it again.
 //!
@@ -26,10 +29,13 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    System::Threading::GetCurrentThreadId,
     UI::{
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::GetKeyState,
-        WindowsAndMessaging::{CallWindowProcW, GWLP_WNDPROC, GetClientRect, SetWindowLongPtrW, WNDPROC},
+        WindowsAndMessaging::{
+            CallNextHookEx, CallWindowProcW, GWLP_WNDPROC, GetClientRect, MSG, PM_REMOVE, SetWindowLongPtrW, SetWindowsHookExW,
+            WH_GETMESSAGE, WNDPROC,
+        },
     },
 };
 
@@ -40,6 +46,7 @@ const MAX_UNDO: usize = 200;
 /// A second click on a field this soon after the first selects all of it.
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 
+const WM_NULL: u32 = 0x0000;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
@@ -704,7 +711,50 @@ fn wire() -> bool {
         return false;
     }
     WINDOW_PROC.store(previous as usize, Ordering::Release);
+    // SAFETY: a hook on this thread's own messages; `key_hook` passes on
+    // every message the focused field does not take.
+    let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(key_hook), std::ptr::null_mut(), GetCurrentThreadId()) };
+    if hook.is_null() {
+        crate::log("settings", "WARN", "a text field gets only the keys Phoenix has no use for");
+    }
     true
+}
+
+/// What the focused field does with a key press, done: `false` when no
+/// field is focused, and for a key that types, which is left to become
+/// its character.
+fn key_down(key: usize) -> bool {
+    let Some(list) = with(|state| state.focused.as_ref().map(|focused| focused.kind.list.is_some())) else {
+        return false;
+    };
+    // AltGr is Ctrl and Alt together, and types a character.
+    let control = held(VK_CONTROL) && !held(VK_MENU);
+    match key_edit(key, Held { control, shift: held(VK_SHIFT) }, list) {
+        None | Some(Edit::Nothing) => false,
+        Some(edit) => {
+            edit_focused(edit);
+            true
+        }
+    }
+}
+
+/// A message Phoenix's UI thread takes from its queue. Phoenix asks its
+/// own key bindings about a key press before its window is given it, and
+/// one that is bound (Ctrl+A, Ctrl+V, Escape) never reaches the window:
+/// so the focused field's keys are taken here, ahead of Phoenix, which
+/// does not see them.
+unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Only a message taken from the queue, not one only looked at.
+    if code >= 0 && wparam == PM_REMOVE as usize && lparam != 0 {
+        // SAFETY: for WH_GETMESSAGE, `lparam` is the message taken, which
+        // the hook may change.
+        let message = unsafe { &mut *(lparam as *mut MSG) };
+        if message.message == WM_KEYDOWN && std::panic::catch_unwind(|| key_down(message.wParam)).unwrap_or(false) {
+            message.message = WM_NULL;
+        }
+    }
+    // SAFETY: passes the message on to any other hook.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 /// Applies `edit` to the focused field.
@@ -747,10 +797,10 @@ fn type_unit(unit: u16) {
     }
 }
 
-/// Whether `key` is held, on the thread whose messages these are.
+/// Whether `key` is held, on the thread whose messages these are; under
+/// a test, as the test says.
 fn held(key: usize) -> bool {
-    // SAFETY: reads the calling thread's keyboard state.
-    (unsafe { GetKeyState(key as i32) }) < 0
+    crate::shortcuts::held(key as u16)
 }
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -761,6 +811,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     let list = with(|state| state.focused.as_ref().map(|focused| focused.kind.list.is_some()));
     if let Some(list) = list {
         let taken = std::panic::catch_unwind(|| match message {
+            // What `key_hook` left: a key that types, which Phoenix is
+            // not to act on, or any key where the hook could not be set.
             WM_KEYDOWN => {
                 // AltGr is Ctrl and Alt together, and types a character.
                 let control = held(VK_CONTROL) && !held(VK_MENU);

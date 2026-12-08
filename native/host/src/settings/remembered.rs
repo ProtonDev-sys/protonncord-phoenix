@@ -69,9 +69,11 @@ impl Remembered {
                         *checked = value;
                     }
                 }
-                PageItem::Choice { id, options, chosen, .. } => {
+                PageItem::Choice { id, options, chosen, subtitle, .. } => {
                     if let Some(&index) = self.chosen.get(id).filter(|&&index| usize::from(index) < options.len()) {
                         *chosen = usize::from(index);
+                        // The line under it was about the option it had.
+                        subtitle.clear();
                     }
                 }
                 _ => {}

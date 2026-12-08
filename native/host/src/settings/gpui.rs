@@ -1450,11 +1450,10 @@ mod tone {
 
 /// A theme's colours for its preview, each `0xRRGGBBAA`.
 struct Preview {
-    /// The server list, the sidebar, the chat and a raised surface.
+    /// The server list, the sidebar and the chat.
     rail: u32,
     sidebar: u32,
     chat: u32,
-    raised: u32,
     accent: u32,
     text: u32,
     muted: u32,
@@ -1471,12 +1470,19 @@ impl Preview {
                 .or_else(|| crate::palette::base_color(token))
                 .unwrap_or(fallback)
         };
+        // The accent is the colour of the theme's own controls: a theme
+        // may keep `background-brand` for what light text sits on.
+        let own = |token: &str| theme.and_then(|theme| theme.colors.get(token).copied());
+        let accent = own("control-primary-background-default")
+            .or_else(|| own("background-brand"))
+            .unwrap_or_else(|| colour("background-brand", 0x5865_f2ff));
+        // Phoenix has its server list and its sidebar on the lowest
+        // surface, and the chat on the one above.
         Self {
             rail: colour("background-base-lowest", 0x1213_17ff),
-            sidebar: colour("background-base-lower", 0x1a1b_1eff),
-            chat: colour("background-base-low", 0x2021_24ff),
-            raised: colour("background-surface-high", 0x2c2d_32ff),
-            accent: colour("background-brand", 0x5865_f2ff),
+            sidebar: colour("background-base-lowest", 0x1213_17ff),
+            chat: colour("background-base-lower", 0x1a1b_1eff),
+            accent,
             text: colour("text-default", 0xdfe0_e2ff),
             muted: colour("text-muted", 0x9495_9cff),
         }
@@ -1498,6 +1504,9 @@ struct OpenSelect {
     /// The option the keyboard has marked, counted down the list as it is
     /// shown; `None` until a key moves it, when it is the chosen option.
     marked: Option<usize>,
+    /// Where the chosen option is in the list as it is shown, which is
+    /// where the first key moves the mark from.
+    resting: usize,
     /// The first option drawn: the list follows the marked one down.
     first: usize,
     /// What each option listed does, as its registered action.
@@ -1554,7 +1563,7 @@ fn select_opens_up() -> bool {
 /// that move in a list.
 fn open_select(key: &'static str, height: f32) {
     let up = super::field::room_below_click().is_some_and(|room| room < height + ROOM_UNDER);
-    *open_select_lock() = Some(OpenSelect { key, query: String::new(), marked: None, first: 0, actions: Vec::new(), up });
+    *open_select_lock() = Some(OpenSelect { key, query: String::new(), marked: None, resting: 0, first: 0, actions: Vec::new(), up });
     CLICKED_SELECT.store(true, AtomicOrdering::Release);
     super::field::watch_clicks(select_click);
     let search = select_search(key);
@@ -1601,7 +1610,7 @@ fn select_key(key: super::field::ListKey) {
     let take = {
         let mut guard = open_select_lock();
         let Some(open) = guard.as_mut() else { return };
-        let marked = open.marked.unwrap_or(0);
+        let marked = open.marked.unwrap_or(open.resting);
         match key {
             ListKey::Take => open.actions.get(marked).copied().map(Some),
             ListKey::Close => Some(None),
@@ -1808,6 +1817,19 @@ impl Builders {
         Some((self.child(button, self.child(float, list)), None))
     }
 
+    /// `toggle` level with a line of text `line` pixels tall: its
+    /// 40-pixel slot hangs out of a holder as tall as the line, as far
+    /// above it as below, and takes only the line's room in its row.
+    fn level(&self, toggle: Div, line: f32) -> Div {
+        const SLOT: f32 = 40.0;
+        let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
+        let holder = self.div();
+        self.size(&holder, None, Some(line));
+        self.set_style(&toggle, self.found.position, 0u8);
+        self.set_style(&toggle, self.found.inset, px((line - SLOT) / 2.0));
+        self.child(holder, toggle)
+    }
+
     /// A card's name beside its switch, and `line` under both across the
     /// card: beside the switch, a description was squeezed into a column
     /// two thirds as wide.
@@ -1826,13 +1848,7 @@ impl Builders {
         };
         let title = self.words(name, "");
         self.fill(&title);
-        // The switch level with the name: its 40-pixel slot hangs out of
-        // a holder as tall as the name's line, 9 pixels above and below.
-        let holder = self.div();
-        self.size(&holder, None, Some(TITLE_LINE));
-        self.set_style(&toggle, self.found.position, 0u8);
-        self.set_style(&toggle, self.found.inset, px(-9.0));
-        let head = self.child(self.child(head, title), self.child(holder, toggle));
+        let head = self.child(self.child(head, title), self.level(toggle, TITLE_LINE));
         // The description starts where its block's empty title line is.
         let about = self.text("", line);
         self.set_style(&about, margin, px(4.0 - TITLE_LINE));
@@ -1873,8 +1889,8 @@ impl Builders {
             }
             open.actions = matches.iter().map(|&index| register(action(index))).collect();
             // Until a key moves it, the mark is on the chosen option.
-            let marked = open.marked.or_else(|| matches.iter().position(|&index| select.chosen == Some(index)));
-            let marked = marked.unwrap_or(0).min(matches.len().saturating_sub(1));
+            open.resting = matches.iter().position(|&index| select.chosen == Some(index)).unwrap_or(0);
+            let marked = open.marked.unwrap_or(open.resting).min(matches.len().saturating_sub(1));
             if open.marked.is_some() {
                 open.first = first_shown(open.first, marked);
             }
@@ -2156,9 +2172,12 @@ impl Builders {
         self.set_edges(&rail, self.found.padding, 8.0);
         self.paint(&rail, faded(colours.rail, 1.0));
         self.set_style(&rail, self.found.corner_radii, [px(RADIUS - 1.0), px(0.0), px(0.0), px(RADIUS - 1.0)]);
-        let rail = [colours.accent, colours.raised, colours.raised]
+        // A raised surface does not show on every theme's lowest one: the
+        // quiet shapes are the muted text's colour, seen through.
+        let quiet = faded(colours.muted, 0.32);
+        let rail = [faded(colours.accent, 1.0), quiet, quiet]
             .into_iter()
-            .fold(rail, |rail, colour| self.child(rail, self.bar(14.0, 14.0, faded(colour, 1.0))));
+            .fold(rail, |rail, colour| self.child(rail, self.bar(14.0, 14.0, colour)));
 
         let sidebar = self.column(8.0);
         self.set_edges(&sidebar, self.found.padding, 10.0);
@@ -2173,7 +2192,7 @@ impl Builders {
         let message = |name: f32, line: f32| {
             let row = self.map(self.flex, self.div());
             self.gap(&row, 8.0);
-            let row = self.child(row, self.bar(18.0, 18.0, faded(colours.raised, 1.0)));
+            let row = self.child(row, self.bar(18.0, 18.0, quiet));
             let text = self.column(5.0);
             let text = self.child(text, self.bar(name, 6.0, faded(colours.text, 0.95)));
             self.child(row, self.child(text, self.bar(line, 6.0, faded(colours.muted, 0.7))))
@@ -2975,14 +2994,23 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str) -> Rows {
         let accent = tone::chosen();
         ui.outline(&header_card, 1.0, [accent[0], accent[1], accent[2], 0.45f32.to_bits()]);
     }
-    let top = ui.heading(ui.row(16.0), &title);
+    // Taffy's AlignItems::FlexStart: a heading keeps room under its text,
+    // and the switch is level with the text, not with the middle of both.
+    const START: u8 = 2;
+    let top = ui.row(16.0);
+    ui.align(&top, START);
+    let top = ui.heading(top, &title);
     let top = match plugin {
+        // Level with the title, and taking no more room than its line.
         Some(plugin) => ui.child(
             top,
-            ui.toggle(
-                &format!("protonncord-plugin-page-{}", plugin.id),
-                plugin.enabled,
-                Action::TogglePlugin { id: plugin.id.clone() },
+            ui.level(
+                ui.toggle(
+                    &format!("protonncord-plugin-page-{}", plugin.id),
+                    plugin.enabled,
+                    Action::TogglePlugin { id: plugin.id.clone() },
+                ),
+                28.0,
             ),
         ),
         None => top,
@@ -2990,7 +3018,12 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str) -> Rows {
     let mut header_card = ui.child(header_card, top);
     let about_text = about.unwrap_or_default();
     if !description.is_empty() || !about_text.is_empty() {
-        header_card = ui.child(header_card, ui.words(&description, &about_text));
+        let words = ui.words(&description, &about_text);
+        // Up into the room a heading keeps under its text.
+        if let Some(margin) = ui.found.margin {
+            ui.set_style(&words, margin, u64::from((-16.0f32).to_bits()) << 32);
+        }
+        header_card = ui.child(header_card, words);
     }
     if let Some(plugin) = plugin
         && !plugin.tags.is_empty()
@@ -3112,13 +3145,9 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
             };
             let words = ui.words(&count_title, &count_sub);
             ui.fill(&words);
-            let toggle = ui.chip(
-                "protonncord-developer-toggle-hooks",
-                if show_all { "Hide hooks" } else { "Show hooks" },
-                show_all,
-                Action::ToggleHooks,
-            );
-            rows.push(ui.child(ui.child(ui.row(16.0), words), toggle));
+            let label = if show_all { "Hide hooks" } else { "Show hooks" };
+            let toggle = ui.button("protonncord-developer-toggle-hooks", label, Action::ToggleHooks);
+            rows.push(ui.child(ui.child(ui.row(16.0), words), ui.child_button(ui.map(ui.flex, ui.div()), toggle)));
             if show_all {
                 if !installed.is_empty() {
                     rows.push(hooks_row(ui, "installed", &installed));
