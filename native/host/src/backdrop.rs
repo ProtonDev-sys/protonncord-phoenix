@@ -400,8 +400,8 @@ pub(crate) fn set_recolour(recolour: Option<Recolour>) {
     // Where the last theme's surfaces were says nothing of this one's.
     {
         let mut client = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
-        client.surfaces.clear();
-        client.themed.clear();
+        client.tokens.clear();
+        client.painted.clear();
     }
     redraw_windows();
 }
@@ -1243,9 +1243,23 @@ fn fade_panels(
         ];
         let (w, h) = (covers[2] - covers[0], covers[3] - covers[1]);
         // A NaN fails every comparison.
-        let thick = w >= THICK && h >= THICK;
-        let panel = thick && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE);
+        let sized = |w: f32, h: f32| {
+            w >= THICK && h >= THICK && (w >= width * SPAN || h >= height * SPAN || w * h >= width * height * SHARE)
+        };
         let gradient = quad[QUAD_TAG] == 1;
+        // A piece of a panel is a panel's too. Since 2498 a gradient client
+        // theme's fill of one panel comes as several quads with the
+        // panel's bounds, each clipped to a part of it: the Friends page's
+        // toolbar is a block under its tabs, the rest of the row, and a
+        // strip a few pixels high above and below. Left opaque, those lie
+        // solid in a see-through panel.
+        let solid = float(quad[QUAD_SOLID + 3]);
+        let piece = !gradient
+            && (solid >= OPAQUE || lowered(solid))
+            && w >= 1.0
+            && h >= 1.0
+            && sized(bounds[2].min(width) - bounds[0].max(0.0), bounds[3].min(height) - bounds[1].max(0.0));
+        let panel = sized(w, h) || piece;
         if quad[QUAD_ORDER] > 1 || !panel {
             // Not a panel: a card, a control or a layer over the panels, in
             // a surface colour the palette lowered for the panels' sake. It
@@ -1575,17 +1589,77 @@ fn panel_stacks(quads: &[u32], width: f32, height: f32) -> Vec<([f32; 4], Vec<us
 /// The hues and saturations of a gradient client theme's fills, as last
 /// seen in the panels: its opaque colours and its gradients.
 static CLIENT: Mutex<ClientColours> =
-    Mutex::new(ClientColours { solids: Vec::new(), gradients: Vec::new(), surfaces: Vec::new(), themed: Vec::new() });
+    Mutex::new(ClientColours { solids: Vec::new(), gradients: Vec::new(), tokens: Vec::new(), painted: Vec::new() });
 
 struct ClientColours {
     solids: Vec<[f32; 2]>,
     gradients: Vec<[f32; 2]>,
-    /// The panels in the theme's own surface colours, as last seen: what
-    /// each covers, and the colour it shows (hue, saturation, lightness).
-    surfaces: Vec<([f32; 4], [u32; 3])>,
-    /// Of those, the token surfaces: what the client theme's fills over
-    /// them hide to show.
-    themed: Vec<[f32; 4]>,
+    /// The token surfaces of the panels, as last seen in each window: what
+    /// the client theme's fills over them are painted as. Phoenix does not
+    /// send a surface with every frame it sends the fills over it.
+    tokens: Vec<Shown>,
+    /// The panels the client theme's fills were painted as, as last seen:
+    /// what its fills outside the panels, over them, are painted as.
+    painted: Vec<Shown>,
+}
+
+/// A panel in one of the theme's colours.
+#[derive(Clone, Copy)]
+struct Shown {
+    /// The size of the window it is in.
+    window: [f32; 2],
+    /// What it covers: left, top, right, bottom.
+    rect: [f32; 4],
+    /// The bounds of its element, of which a content mask may leave less.
+    bounds: [f32; 4],
+    /// Its hue, saturation and lightness, as a quad holds them.
+    colour: [u32; 3],
+}
+
+/// How many of each `CLIENT` remembers: a window has a few panels, and a
+/// panel is sent in a few pieces.
+const SHOWN_KEPT: usize = 48;
+
+/// Whether two elements' bounds are the same, to the two pixels a stack's
+/// fills differ by.
+fn alike(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 2.0)
+}
+
+/// Whether `outer` covers `inner`, to a pixel.
+fn covers(outer: &[f32; 4], inner: &[f32; 4]) -> bool {
+    outer[0] <= inner[0] + 1.0 && outer[1] <= inner[1] + 1.0 && outer[2] >= inner[2] - 1.0 && outer[3] >= inner[3] - 1.0
+}
+
+fn area(rect: &[f32; 4]) -> f32 {
+    (rect[2] - rect[0]).max(0.0) * (rect[3] - rect[1]).max(0.0)
+}
+
+/// Remembers `shown`, in place of what was known of where it lies: the
+/// same panel, or panels of a layout the window no longer has.
+fn remember(known: &mut Vec<Shown>, shown: Shown) {
+    let apart = |a: &[f32; 4], b: &[f32; 4]| a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+    known.retain(|other| {
+        // One inside the other is a panel within a panel: both are kept.
+        let nested = covers(&other.rect, &shown.rect) || covers(&shown.rect, &other.rect);
+        let same = other.rect.iter().zip(&shown.rect).all(|(a, b)| (a - b).abs() <= 2.0);
+        other.window != shown.window || apart(&other.rect, &shown.rect) || (nested && !same)
+    });
+    if known.len() >= SHOWN_KEPT {
+        known.remove(0);
+    }
+    known.push(shown);
+}
+
+/// The smallest of `known` in a window of this size that `wanted` picks.
+fn smallest(known: &[Shown], window: [f32; 2], wanted: impl Fn(&Shown) -> bool) -> Option<Shown> {
+    // Of two with the same bounds, the later is painted over the earlier.
+    known
+        .iter()
+        .rev()
+        .filter(|shown| shown.window == window && wanted(shown))
+        .min_by(|a, b| area(&a.rect).total_cmp(&area(&b.rect)))
+        .copied()
 }
 
 /// How many of each `CLIENT` keeps: a client theme has a few.
@@ -1614,8 +1688,19 @@ fn learn(known: &mut Vec<[f32; 2]>, colour: [f32; 2]) {
 /// Phoenix paints such a panel as one or two surfaces in token colours,
 /// then an opaque colour and a gradient from it, sometimes twice: the part
 /// from the opaque fill under the first gradient up is the client theme's.
-/// A panel that is only the client theme's, such as the server list, lies
-/// over one painted before it; without its fills that one shows.
+/// Its opaque fill is painted in the colour of the token surface under it
+/// and its gradient goes. The fill is painted, not taken away to show the
+/// surface: Phoenix does not send a surface with every frame it sends the
+/// fills over it, and what would show then is whatever the window was
+/// cleared to. A surface seen in one frame is remembered for the frames
+/// without it, so a panel is one colour whichever way it is sent.
+///
+/// A panel that is only the client theme's, and the window's own fills,
+/// take the theme's base colours: `background-base-lowest` at the window's
+/// left and top edges (the title bar, the server list),
+/// `background-base-lower` elsewhere (the chat). The window's token
+/// surface, under all of them, colours them only where the theme has no
+/// base colour and the frame has that surface.
 ///
 /// The account panel in the corner is a card over the sidebar, too small
 /// to count as a panel, painted only in the client theme's opaque colour
@@ -1663,11 +1748,9 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
     // Since 2498 the order of the fills in the buffer is not the order they
     // are painted in, so each stack is taken as a whole: its gradients and
     // its opaque fills in the client theme's colour are the client
-    // theme's; any other opaque fill is a token surface it covers. Where a
-    // stack has one, or lies over a stack that has, the theme's surfaces
-    // show once the client theme's fills go. Phoenix paints some panels,
-    // such as the chat, in the client theme's fills alone; those take the
-    // theme's own base colour.
+    // theme's; any other opaque fill is a token surface it covers. Phoenix
+    // paints some panels, such as the chat, in the client theme's fills
+    // alone; those take the theme's own base colour.
     let theirs = |quad: &[u32]| quad[QUAD_TAG] == 1 || (opaque(quad) && near_any(&client.solids, hue(quad, QUAD_SOLID)));
     let clipped = |quad: &[u32]| {
         let [x, y, w, h] = [0, 1, 2, 3].map(|at| f32::from_bits(quad[QUAD_BOUNDS + at]));
@@ -1681,22 +1764,22 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
         let alpha = alpha(quad, QUAD_SOLID);
         quad[QUAD_TAG] == 0 && (alpha >= 0.9 || lowered.iter().any(|&lowered| (alpha - lowered).abs() < 1e-3)) && !theirs(quad)
     };
-    let mut themed: Vec<([f32; 4], [u32; 3])> = Vec::new();
+    let window = [width, height];
+    let whole = |rect: &[f32; 4]| rect[0] <= 0.5 && rect[1] <= 0.5 && rect[2] >= width - 1.0 && rect[3] >= height - 1.0;
+    let bounds = |quad: &[u32]| {
+        let [x, y, w, h] = [0, 1, 2, 3].map(|at| f32::from_bits(quad[QUAD_BOUNDS + at]));
+        [x, y, x + w, y + h]
+    };
+    let mut here: Vec<Shown> = Vec::new();
     for (_, fills) in &stacks {
         for &start in fills {
             let quad = &quads[start..start + QUAD_WORDS];
             if token(quad) {
-                themed.push((clipped(quad), [0, 1, 2].map(|at| quad[QUAD_SOLID + at])));
+                let colour = [0, 1, 2].map(|at| quad[QUAD_SOLID + at]);
+                here.push(Shown { window, rect: clipped(quad), bounds: bounds(quad), colour });
             }
         }
     }
-    let covered = |rect: [f32; 4], themed: &[[f32; 4]]| {
-        themed.iter().any(|known| {
-            known[0] <= rect[0] + 1.0 && known[1] <= rect[1] + 1.0 && known[2] >= rect[2] - 1.0 && known[3] >= rect[3] - 1.0
-        })
-    };
-    let mut surfaces = themed.clone();
-    let themed: Vec<[f32; 4]> = themed.into_iter().map(|(rect, _)| rect).collect();
     // The client theme's fills of each stack, by what they cover: since
     // 2498 one stack can hold several panels' fills, each clipped to its
     // own.
@@ -1711,33 +1794,60 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
             }
         }
     }
+    let mut painted: Vec<Shown> = Vec::new();
     for (rect, mine) in groups {
-        let under = covered(rect, &themed) || covered(rect, &client.themed);
+        // The window's own fills, however little of the window is left of
+        // them: the title bar, a pixel between two panels.
+        let element = bounds(&quads[mine[0]..]);
+        let windows = whole(&element);
+        // The panel's own token surface under them: the smallest that
+        // covers them, in this frame or remembered from another, or the
+        // one of their own element, which may be clipped to less than they
+        // are (the message box's is, by its border). The window's, under
+        // everything, is no panel's own.
+        let under = |known: &[Shown], windows: bool| {
+            smallest(known, window, |shown| {
+                whole(&shown.rect) == windows && (covers(&shown.rect, &rect) || (!windows && alike(&shown.bounds, &element)))
+            })
+        };
+        let token = under(&here, false)
+            .or_else(|| under(&client.tokens, false))
+            .filter(|_| recolour.surfaces && !windows);
+        let frame = under(&here, true);
         // A panel the theme's surfaces do not reach: the window's edges
         // (the title bar, the server list) in its lowest base colour, the
         // rest in the one above.
-        let bare = recolour.bare[usize::from(rect[0] > 1.0 && rect[1] > 1.0)].filter(|_| recolour.surfaces && !under);
+        let edge = windows || !(rect[0] > 1.0 && rect[1] > 1.0);
+        let bare = recolour.bare[usize::from(!edge)].filter(|_| recolour.surfaces);
+        let theme = |[hue, saturation, lightness]: [f32; 3]| [hue, saturation * recolour.saturation, lightness].map(f32::to_bits);
         let colour = recolour
             .panels
-            .or(bare)
-            .map(|[hue, saturation, lightness]| [hue, saturation * recolour.saturation, lightness]);
+            .map(theme)
+            // A token colour is as the palette gave it, saturation and all.
+            .or(token.map(|token| token.colour))
+            .or(bare.map(theme))
+            // No base colour of the theme's for it: the window's surface,
+            // where this frame has it under them.
+            .or(frame.filter(|_| recolour.surfaces).map(|frame| frame.colour));
         let carrier = mine.iter().copied().find(|&start| quads[start + QUAD_TAG] == 0).unwrap_or(mine[0]);
         for &start in &mine {
             let quad = &mut quads[start..start + QUAD_WORDS];
             match colour {
                 Some(colour) if start == carrier => paint(quad, colour),
-                _ => recolour_fill(quad, colour.is_some() || (recolour.surfaces && under), recolour.saturation),
+                _ => recolour_fill(quad, colour.is_some(), recolour.saturation),
             }
         }
         if let Some(colour) = colour {
-            surfaces.push((rect, colour.map(f32::to_bits)));
+            painted.push(Shown { window, rect, bounds: element, colour });
         }
     }
-    if !themed.is_empty() {
-        client.themed = themed;
+    // A surface over the whole window is the window's, or a layer over all
+    // of it such as User Settings: neither is a panel's.
+    for shown in here.into_iter().filter(|shown| !whole(&shown.rect)) {
+        remember(&mut client.tokens, shown);
     }
-    if !surfaces.is_empty() {
-        client.surfaces = surfaces;
+    for &shown in &painted {
+        remember(&mut client.painted, shown);
     }
     if client.solids.is_empty() && client.gradients.is_empty() {
         return;
@@ -1759,16 +1869,17 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
         if !theirs {
             continue;
         }
-        // The colour of the theme's panel under the fill's middle: the last
-        // painted of those that cover it.
+        // The colour of the theme's panel under the fill's middle: the
+        // smallest of those it lies in, a surface or a panel painted as
+        // one.
         let [x, y, w, h] = [0, 1, 2, 3].map(|at| f32::from_bits(quad[QUAD_BOUNDS + at]));
         let (x, y) = (x + w / 2.0, y + h / 2.0);
-        let over = client
-            .surfaces
-            .iter()
-            .rev()
-            .find(|(rect, _)| x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3])
-            .map(|&(_, colour)| colour);
+        let holds = |shown: &Shown| x >= shown.rect[0] && x < shown.rect[2] && y >= shown.rect[1] && y < shown.rect[3];
+        let over = [smallest(&client.tokens, window, holds), smallest(&client.painted, window, holds)]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| area(&a.rect).total_cmp(&area(&b.rect)))
+            .map(|shown| shown.colour);
         let colour = match (recolour.panels, over) {
             (Some([hue, saturation, lightness]), _) => Some([hue, saturation * recolour.saturation, lightness].map(f32::to_bits)),
             (None, Some(over)) if recolour.surfaces => Some(over),
@@ -1782,6 +1893,7 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
             }
             Some(_) => {
                 for at in colours {
+                    quad[at + 2] = 0;
                     quad[at + 3] = 0;
                 }
             }
@@ -1798,11 +1910,12 @@ fn recolour_panels(quads: &mut [u32], width: f32, height: f32, recolour: Recolou
     }
 }
 
-/// Paints one of a client theme's fills opaque in `colour`.
-fn paint(quad: &mut [u32], colour: [f32; 3]) {
+/// Paints one of a client theme's fills opaque in `colour`: hue, saturation
+/// and lightness as a quad holds them.
+fn paint(quad: &mut [u32], colour: [u32; 3]) {
     quad[QUAD_TAG] = 0;
     for at in [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]] {
-        quad[at..at + 3].copy_from_slice(&colour.map(f32::to_bits));
+        quad[at..at + 3].copy_from_slice(&colour);
         quad[at + 3] = 1.0f32.to_bits();
     }
 }
@@ -1812,7 +1925,11 @@ fn paint(quad: &mut [u32], colour: [f32; 3]) {
 fn recolour_fill(quad: &mut [u32], hide: bool, saturation: f32) {
     let colours = [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]];
     if hide {
+        // Black as well as clear: Phoenix blends some frames' fills as
+        // already multiplied by their alpha, and a clear fill that kept its
+        // colour is added to what is under it there.
         for at in colours {
+            quad[at + 2] = 0;
             quad[at + 3] = 0;
         }
     } else if saturation < 1.0 {
@@ -1857,11 +1974,38 @@ fn probing() -> bool {
     *WANTED.get_or_init(|| std::env::var_os("PROTONCORD_PROBE_PANELS").is_some())
 }
 
-/// Logs each new set of the base layer's fills under four points of the
-/// window (the chat, the server list, the title bar and the sidebar),
-/// `before` and `after` the recolour, under `PROTONCORD_PROBE_PANELS`.
+/// The points `PROTONCORD_PROBE_PANELS` names, as `x,y;x,y`, or else four
+/// of a 2576 by 1408 window: the chat, the server list, the title bar and
+/// the sidebar.
+fn probe_points() -> &'static [[f32; 2]] {
+    static POINTS: OnceLock<Vec<[f32; 2]>> = OnceLock::new();
+    POINTS.get_or_init(|| {
+        let named: Vec<[f32; 2]> = std::env::var("PROTONCORD_PROBE_PANELS")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|point| {
+                let (x, y) = point.split_once(',')?;
+                Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+            })
+            .collect();
+        if named.is_empty() {
+            vec![[800.0, 1000.0], [30.0, 1000.0], [800.0, 15.0], [250.0, 1000.0]]
+        } else {
+            named
+        }
+    })
+}
+
+/// How many frames a window's surface has ended, for the probes to tell one
+/// frame's uploads from the next's.
+static PROBED_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// Logs each new set of the base layer's fills under the probe's points,
+/// `before` and `after` the recolour, under `PROTONCORD_PROBE_PANELS`, and
+/// for the first uploads which set each was and in which frame.
 fn probe_panels(quads: &[u32], width: f32, height: f32, label: &str) {
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static UPLOADS: AtomicUsize = AtomicUsize::new(0);
     if !probing() {
         return;
     }
@@ -1876,7 +2020,7 @@ fn probe_panels(quads: &[u32], width: f32, height: f32, label: &str) {
         let inside = |[x, y]: [f32; 2]| {
             [bounds, mask].iter().all(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
         };
-        let hits: Vec<usize> = [[800.0, 1000.0], [30.0, 1000.0], [800.0, 15.0], [250.0, 1000.0]]
+        let hits: Vec<usize> = probe_points()
             .iter()
             .enumerate()
             .filter(|&(_, point)| inside(*point))
@@ -1902,9 +2046,19 @@ fn probe_panels(quads: &[u32], width: f32, height: f32, label: &str) {
     // Each new set of fills once, by what they are, not where they sit.
     let key: String = lines[1..].iter().map(|line| line.split_once(" order ").map_or("", |(_, rest)| rest)).collect();
     let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    if lines.len() < 2 || seen.len() >= 80 || seen.iter().any(|known| *known == format!("{label}{key}")) {
+    let known = seen.iter().position(|known| *known == format!("{label}{key}"));
+    if label == "before" && lines.len() >= 2 {
+        let upload = UPLOADS.fetch_add(1, Ordering::Relaxed);
+        if upload < 6000 {
+            let set = known.map_or_else(|| format!("new {}", seen.len()), |known| known.to_string());
+            let frame = PROBED_FRAMES.load(Ordering::Relaxed);
+            crate::log("theme", "INFO", &format!("upload {upload} in frame {frame}: set {set}"));
+        }
+    }
+    if lines.len() < 2 || seen.len() >= 400 || known.is_some() {
         return;
     }
+    lines[0] = format!("set {}: {}", seen.len(), lines[0]);
     seen.push(format!("{label}{key}"));
     drop(seen);
     crate::log("theme", "INFO", &lines.join("
@@ -2858,6 +3012,7 @@ unsafe extern "system" fn end_draw_detour(surface: *mut c_void) -> i32 {
     };
     // SAFETY: the slot held this function, and the argument is the caller's.
     let result = unsafe { std::mem::transmute::<usize, EndDrawFn>(original)(surface) };
+    PROBED_FRAMES.fetch_add(1, Ordering::Relaxed);
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the caller's live surface, borrowed for this call.
         let Some(surface) = (unsafe { IUnknown::from_raw_borrowed(&surface) }).and_then(identity) else {
@@ -3969,6 +4124,31 @@ mod tests {
     }
 
     #[test]
+    fn a_panels_pieces_are_as_see_through_as_the_panel() {
+        // The Friends page's toolbar under a gradient client theme, once
+        // its fills are in the theme's colour: one panel's bounds, clipped
+        // to the block under the tabs, the rest of the row, and a strip
+        // above it. A card of its own size stays solid.
+        let toolbar = [73.0, 33.0, 1007.0, 48.0];
+        let piece = |mask: [f32; 4]| {
+            let mut quad = quad(1, toolbar, 1.0);
+            quad[QUAD_MASK..QUAD_MASK + 4].copy_from_slice(&mask.map(f32::to_bits));
+            quad
+        };
+        let mut quads: Vec<u32> = [
+            piece([73.0, 42.0, 200.0, 30.0]),
+            piece([273.0, 42.0, 807.0, 30.0]),
+            piece([73.0, 33.0, 1007.0, 9.0]),
+            quad(1, [100.0, 300.0, 200.0, 30.0], 1.0),
+        ]
+        .concat();
+        fade_base_layer(&mut quads, 1080.0, 1872.0, 0.75, NO_TOKENS);
+        for (quad, alpha) in [0.75f32, 0.75, 0.75, 1.0].into_iter().enumerate() {
+            assert!((word(&quads, quad, QUAD_SOLID + 3) - alpha).abs() < 1e-6, "fill {quad}");
+        }
+    }
+
+    #[test]
     fn uncovered_rectangles_do_not_overlap() {
         let rect = [0.0, 0.0, 100.0, 100.0];
         assert_eq!(uncovered(rect, &[rect]), Vec::<[f32; 4]>::new());
@@ -4116,7 +4296,7 @@ mod tests {
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let mut client = CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
-        *client = ClientColours { solids: Vec::new(), gradients: Vec::new(), surfaces: Vec::new(), themed: Vec::new() };
+        *client = ClientColours { solids: Vec::new(), gradients: Vec::new(), tokens: Vec::new(), painted: Vec::new() };
         turn
     }
 
@@ -4136,9 +4316,22 @@ mod tests {
         let _turn = fresh_client();
         let mut quads = client_theme();
         recolour_panels(&mut quads, 1080.0, 1872.0, Recolour { surfaces: true, ..RECOLOUR_NONE });
-        // The token surfaces stay; the client theme's fills, the server
-        // list's too as it lies over the window, are gone.
-        assert_eq!(alphas(&quads), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        // The token surfaces stay. Of the client theme's fills, one opaque
+        // fill of each panel is painted as the surface under it (the server
+        // list's as the window's, which this theme gives no base colour
+        // in place of) and the rest are gone.
+        assert_eq!(alphas(&quads), [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let colour = |quad: usize| [0, 1, 2].map(|at| word(&quads, quad, QUAD_SOLID + at));
+        for quad in [1, 3, 7] {
+            assert_eq!(colour(quad), colour(0), "{quad}");
+        }
+        // What is gone is black as well as clear: it adds no colour where
+        // Phoenix blends it as already multiplied by its alpha.
+        for quad in [2, 4, 8, 9, 10] {
+            for at in [QUAD_SOLID, QUAD_STOPS[0], QUAD_STOPS[1]] {
+                assert_eq!([word(&quads, quad, at + 2), word(&quads, quad, at + 3)], [0.0, 0.0], "{quad}");
+            }
+        }
         // A theme that colours no surfaces leaves them.
         let mut quads = client_theme();
         recolour_panels(&mut quads, 1080.0, 1872.0, RECOLOUR_NONE);
@@ -4185,13 +4378,119 @@ mod tests {
         let recolour = Recolour { surfaces: true, bare: [Some(lowest), Some(lower)], own, ..RECOLOUR_NONE };
         let mut quads = client_theme_2498();
         recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
-        // The sidebar's token surface shows; the server list at the
-        // window's edge and the chat take the theme's base colours.
-        assert_eq!(alphas(&quads), [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        // The sidebar's fills are painted as its token surface (its
+        // gradient too, clipped to less of it than its opaque fill is); the
+        // server list at the window's edge and the chat take the theme's
+        // base colours.
+        assert_eq!(alphas(&quads), [0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
         let colour = |quad: usize| [0, 1, 2].map(|at| word(&quads, quad, QUAD_SOLID + at));
-        assert_eq!(colour(4), [0.33, 1.0, 0.1]);
+        for quad in [1, 3, 4] {
+            assert_eq!(colour(quad), [0.33, 1.0, 0.1], "{quad}");
+        }
         assert_eq!(colour(5), lowest);
         assert_eq!(colour(6), lower);
+    }
+
+    /// Phoenix 2498 leaves out of a frame what an opaque fill hides, and a
+    /// frame may be only what changed: the sidebar comes without its token
+    /// surface, the window's surface with or without the panels over it.
+    /// Each panel is the same colour however it is sent, and never a hole.
+    #[test]
+    fn a_panel_is_one_colour_however_its_frame_is_sent() {
+        let _turn = fresh_client();
+        let lowest = [0.33, 1.0, 0.1];
+        let lower = [0.33, 1.0, 0.13];
+        let mut own = [None; OWN_KEPT];
+        own[0] = Some([0.33, 1.0]);
+        let recolour = Recolour { surfaces: true, bare: [Some(lowest), Some(lower)], own, ..RECOLOUR_NONE };
+        let colour = |quads: &[u32], quad: usize| [0, 1, 2].map(|at| word(quads, quad, QUAD_SOLID + at));
+        let mut quads = client_theme_2498();
+        recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
+        // A frame with the window's surface under the window's own fills
+        // (the title bar's part of them) and under the chat's.
+        let window = [0.0, 0.0, 1080.0, 1872.0];
+        let chat = [375.0, 33.0, 705.0, 1839.0];
+        let client = |bounds, lightness: f32, mask: [f32; 4]| {
+            let mut quad = quad(1, bounds, 1.0);
+            quad[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&[0.65f32, 0.68, lightness].map(f32::to_bits));
+            quad[QUAD_MASK..QUAD_MASK + 4].copy_from_slice(&mask.map(f32::to_bits));
+            quad
+        };
+        let clip = |mut quad: [u32; QUAD_WORDS], mask: [f32; 4]| {
+            quad[QUAD_MASK..QUAD_MASK + 4].copy_from_slice(&mask.map(f32::to_bits));
+            quad
+        };
+        let mut surface = quad(1, window, 1.0);
+        surface[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&[0.33f32, 1.0, 0.07].map(f32::to_bits));
+        let title = [0.0, 0.0, 1080.0, 32.0];
+        let mut quads = [
+            surface,
+            client(window, 0.16, title),
+            clip(gradient(window, [0.0, 1.0]), title),
+            client(chat, 0.11, chat),
+            clip(gradient(chat, [0.0, 1.0]), chat),
+        ]
+        .concat();
+        recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
+        assert_eq!(alphas(&quads), [1.0, 1.0, 0.0, 1.0, 0.0]);
+        // The title bar and the chat in the theme's base colours, not in
+        // the colour of the surface under the whole window.
+        assert_eq!(colour(&quads, 1), lowest);
+        assert_eq!(colour(&quads, 3), lower);
+        // Then the same panels with no surface at all: the sidebar's fills
+        // without its own, and a card over it in the client theme's colour
+        // (the account panel).
+        let sidebar = [73.0, 33.0, 302.0, 1839.0];
+        let card = [81.0, 1780.0, 286.0, 56.0];
+        let mut quads = [
+            client(window, 0.16, title),
+            client(sidebar, 0.13, sidebar),
+            clip(gradient(sidebar, [0.0, 1.0]), [73.0, 69.0, 302.0, 1591.0]),
+            client(chat, 0.11, chat),
+            client(card, 0.13, card),
+        ]
+        .concat();
+        recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
+        assert_eq!(alphas(&quads), [1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(colour(&quads, 0), lowest);
+        // As its token surface, seen two frames before.
+        assert_eq!(colour(&quads, 1), [0.33, 1.0, 0.1]);
+        assert_eq!(colour(&quads, 2), [0.33, 1.0, 0.1]);
+        assert_eq!(colour(&quads, 3), lower);
+        assert_eq!(colour(&quads, 4), [0.33, 1.0, 0.1]);
+    }
+
+    #[test]
+    fn a_panel_takes_the_surface_of_its_own_element() {
+        let _turn = fresh_client();
+        let lower = [0.33, 1.0, 0.13];
+        let mut own = [None; OWN_KEPT];
+        own[0] = Some([0.33, 1.0]);
+        let recolour = Recolour { surfaces: true, bare: [Some([0.33, 1.0, 0.1]), Some(lower)], own, ..RECOLOUR_NONE };
+        let colour = |quads: &[u32], quad: usize| [0, 1, 2].map(|at| word(quads, quad, QUAD_SOLID + at));
+        let mut quads = client_theme_2498();
+        recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
+        // The message box: its token surface is clipped inside its border,
+        // so it covers less than the client theme's fills over it.
+        let message_box = [384.0, 1700.0, 640.0, 56.0];
+        let raised = [0.33, 1.0, 0.2];
+        let mut surface = quad(1, message_box, 1.0);
+        surface[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&raised.map(f32::to_bits));
+        surface[QUAD_MASK..QUAD_MASK + 4].copy_from_slice(&[393.0f32, 1701.0, 622.0, 54.0].map(f32::to_bits));
+        let mut client = quad(1, message_box, 1.0);
+        client[QUAD_SOLID..QUAD_SOLID + 3].copy_from_slice(&[0.65f32, 0.68, 0.19].map(f32::to_bits));
+        client[QUAD_MASK..QUAD_MASK + 4].copy_from_slice(&message_box.map(f32::to_bits));
+        let mut over = gradient(message_box, [0.0, 1.0]);
+        over[QUAD_MASK..QUAD_MASK + 4].copy_from_slice(&message_box.map(f32::to_bits));
+        let mut quads = [surface, client, over].concat();
+        recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
+        assert_eq!(alphas(&quads), [1.0, 1.0, 0.0]);
+        assert_eq!(colour(&quads, 1), raised);
+        // Most frames bring the fills without the surface.
+        let mut quads = [client, over].concat();
+        recolour_panels(&mut quads, 1080.0, 1872.0, recolour);
+        assert_eq!(alphas(&quads), [1.0, 0.0]);
+        assert_eq!(colour(&quads, 0), raised);
     }
 
     #[test]

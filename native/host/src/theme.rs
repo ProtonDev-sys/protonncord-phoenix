@@ -124,11 +124,20 @@ impl Look {
         let surfaces = self.colors.keys().any(|token| palette::is_surface(token));
         let base = |token: &str| self.colors.get(token).map(|&colour| hsl_of(colour));
         let [lowest, lower] = [base("background-base-lowest"), base("background-base-lower")];
+        // Each hue and saturation once: a theme that sets every surface
+        // has more surfaces than there are slots, many of them alike.
         let mut own = [None; backdrop::OWN_KEPT];
-        let surface_colours = self.colors.iter().filter(|(token, _)| palette::is_surface(token));
-        for (slot, (_, &colour)) in own.iter_mut().zip(surface_colours) {
+        let mut kept = 0;
+        for (_, &colour) in self.colors.iter().filter(|(token, _)| palette::is_surface(token)) {
             let [hue, saturation, _] = hsl_of(colour);
-            *slot = Some([hue, saturation]);
+            let known = own[..kept]
+                .iter()
+                .flatten()
+                .any(|[h, s]: &[f32; 2]| (h - hue).abs() <= 0.002 && (s - saturation).abs() <= 0.002);
+            if !known && kept < own.len() {
+                own[kept] = Some([hue, saturation]);
+                kept += 1;
+            }
         }
         self.recolour = (surfaces || panels.is_some() || self.saturation < 1.0).then(|| backdrop::Recolour {
             panels: panels.map(hsl_of),
@@ -788,6 +797,55 @@ pub(crate) fn repaint(cx: Option<*mut c_void>) {
 mod tests {
     use super::*;
 
+    /// The themes in the repository's `themes` folder each load, set every
+    /// surface, and keep their text readable on all of them: 4.5 to 1 for
+    /// body and muted text, as WCAG AA asks.
+    #[test]
+    fn the_themes_that_come_with_it_are_whole_and_readable() {
+        fn luminance(rgba: u32) -> f32 {
+            let channel = |shift: u32| {
+                let value = ((rgba >> shift) & 0xff) as f32 / 255.0;
+                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(24) + 0.7152 * channel(16) + 0.0722 * channel(8)
+        }
+        let contrast = |a: u32, b: u32| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("themes");
+        let themes = load(&root).unwrap();
+        for id in ["aurora", "christmas-cat", "midnight-orchid"] {
+            let theme = themes.iter().find(|theme| theme.id == id).unwrap_or_else(|| panic!("no {id}"));
+            assert_eq!(theme.error, None, "{id}");
+            assert_eq!(theme.base.as_deref(), Some("dark"), "{id}");
+            assert!(theme.colors.len() >= 700, "{id} sets {} colours", theme.colors.len());
+            let colour = |token: &str| *theme.colors.get(token).unwrap_or_else(|| panic!("{id} has no {token}"));
+            let surfaces = [
+                "background-base-lowest",
+                "background-base-lower",
+                "background-base-low",
+                "background-surface-high",
+                "background-surface-higher",
+                "background-surface-highest",
+            ]
+            .map(colour);
+            for (lower, higher) in surfaces.iter().zip(&surfaces[1..]) {
+                assert!(luminance(*higher) > luminance(*lower), "{id}: its surfaces do not rise");
+            }
+            for text in ["text-default", "text-strong", "text-subtle", "text-muted", "text-link", "channels-default"] {
+                for surface in surfaces {
+                    let ratio = contrast(colour(text), surface);
+                    assert!(ratio >= 4.5, "{id}: {text} is {ratio:.2} to 1 on {surface:08x}");
+                }
+            }
+            // A primary button's label on the button, and the interface's
+            // own light text on the fills painted under it.
+            assert!(contrast(colour("control-primary-text-default"), colour("control-primary-background-default")) >= 4.5, "{id}");
+            assert!(contrast(colour("white"), colour("background-brand")) >= 4.5, "{id}");
+        }
+    }
+
     #[test]
     fn parses_hex_colours() {
         assert_eq!(parse_color("#fff"), Some(0xffff_ffff));
@@ -909,6 +967,16 @@ mod tests {
         let panels = Look::of(Some(&theme(&[], None, Some(0xff00_00ff))), &[]).recolour.unwrap();
         assert_eq!(panels.panels, Some([0.0, 1.0, 0.5]));
         assert_eq!(surfaces.surfaces(), 1.0);
+        // Surfaces of one hue and saturation take one slot between them,
+        // so a theme that sets every surface still names each of its own.
+        let alike: Vec<(String, u32)> = (0..20)
+            .map(|index| (format!("background-surface-{index:02}"), 0x0055_00ff))
+            .chain([("chat-background".to_owned(), 0x5500_00ff)])
+            .collect();
+        let alike: Vec<(&str, u32)> = alike.iter().map(|(token, colour)| (token.as_str(), *colour)).collect();
+        let own = Look::of(Some(&theme(&alike, None, None)), &[]).recolour.unwrap().own;
+        assert_eq!(own.iter().flatten().count(), 2);
+        assert!(own.iter().flatten().any(|[hue, _]| hue.abs() < 1e-4));
     }
 
     #[test]

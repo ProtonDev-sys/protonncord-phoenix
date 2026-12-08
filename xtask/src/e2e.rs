@@ -263,7 +263,8 @@ impl Ui<'_> {
         Ok(())
     }
 
-    /// The switch on the row titled `title`: drawn in Phoenix's blurple when
+    /// The switch on the row titled `title`: drawn in Phoenix's blurple, or
+    /// the colour of the theme that is on, when
     /// on, with a white knob when off. It is the first one right of the
     /// title, level with it or its description, so the scan covers a band
     /// from the title down. Other things share that band: a button's
@@ -276,6 +277,10 @@ impl Ui<'_> {
             y: i32,
             hits: i32,
             on: bool,
+            blurple: bool,
+            /// The white pixels it ends in, and the most it has in a row.
+            white: i32,
+            knob: i32,
         }
         impl Run {
             fn width(&self) -> i32 {
@@ -286,6 +291,12 @@ impl Ui<'_> {
             fn solid(&self) -> bool {
                 (12..=64).contains(&self.width()) && self.hits * 100 >= self.width() * 85
             }
+            /// A tag or a badge is a strong colour too. Only a switch is
+            /// Phoenix's blurple or has a knob, which is wider than a
+            /// letter's stroke.
+            fn switch(&self) -> bool {
+                self.solid() && (self.blurple || self.knob >= 12)
+            }
         }
         let (capture, lines) = self.read(name)?;
         // OCR reads a capital as its small letter where the two differ
@@ -295,8 +306,9 @@ impl Ui<'_> {
             .find(|line| line.text.eq_ignore_ascii_case(title))
             .ok_or_else(|| self.failure(&format!("no {title} row"), name, &lines))?;
         // Posted clicks on the knob itself do not reach the switch, so aim
-        // at the track: its middle when on (blurple), and right of the knob
-        // when off (only the white knob shows).
+        // at the track: its middle when on (blurple, or the active theme's
+        // colour), and right of the knob when off (only the white knob
+        // shows).
         const KNOB_TO_TRACK: i32 = 26;
         // The knob's soft edge inside the track is neither colour.
         const GAP: i32 = 3;
@@ -305,29 +317,40 @@ impl Ui<'_> {
             let mut open: Option<Run> = None;
             for x in line.right + 60..capture.width - 40 {
                 let [r, g, b] = capture.pixel(x, y);
+                let knob = r > 225 && g > 225 && b > 225;
                 let blurple = b > 200 && r < 140 && g < 150;
-                if !blurple && !(r > 225 && g > 225 && b > 225) {
+                // A theme gives the track of a switch that is on a strong
+                // colour of its own.
+                let most = r.max(g).max(b);
+                let track = blurple || (!knob && most >= 170 && most - r.min(g).min(b) >= 100);
+                if !track && !knob {
                     continue;
                 }
                 match &mut open {
                     Some(run) if x - run.last <= GAP => {
-                        run.last = x;
                         run.hits += 1;
-                        run.on |= blurple;
+                        run.on |= track;
+                        run.blurple |= blurple;
+                        run.white = if knob && x == run.last + 1 { run.white + 1 } else { i32::from(knob) };
+                        run.knob = run.knob.max(run.white);
+                        run.last = x;
                     }
                     _ => {
-                        found.extend(open.take().filter(Run::solid));
+                        found.extend(open.take().filter(Run::switch));
                         open = Some(Run {
                             first: x,
                             last: x,
                             y,
                             hits: 1,
-                            on: blurple,
+                            on: track,
+                            blurple,
+                            white: i32::from(knob),
+                            knob: i32::from(knob),
                         });
                     }
                 }
             }
-            found.extend(open.filter(Run::solid));
+            found.extend(open.filter(Run::switch));
         }
         // The title's own switch is the nearest, and its widest row crosses
         // its middle.
