@@ -1,8 +1,9 @@
 //! `themes`: captures every kind of surface Phoenix draws under each bundled
-//! theme, for looking at: the home view with its title bar, server list,
-//! unread pills and account panel, a tooltip, a scrollbar, a dialog, the
-//! account's pop-out, the @Protonn DM with a message menu, the reply bar,
-//! a selection and focus rings, and User Settings with the Themes page.
+//! theme, for looking at: the Friends page with its title bar, server list,
+//! unread pills, buttons and account panel, a tooltip, a scrollbar, a
+//! dialog, the account's pop-out, the @Protonn DM with a message menu and
+//! a row of it under the pointer, the reply bar, a selection and focus
+//! rings, and User Settings with the Themes and Plugins pages.
 //! Nothing is sent and no setting changes; each step that cannot find what
 //! it looks for says so and goes on. The captures are under
 //! `target\protoncord-test\themes\captures`.
@@ -84,9 +85,17 @@ fn tour(ui: &Ui, theme: &str) {
     };
     let skip = |surface: &str, why: &str| println!("{theme}-{surface}: not captured, {why}");
     // Home: the Friends page, the DM list, the server list's pills and the
-    // account panel.
+    // account panel. The home button opens the conversation last shown, so
+    // the Friends row is pressed as well.
     screen::click(window, 44, 60);
     thread::sleep(Duration::from_secs(2));
+    if let Ok((_, lines)) = ui.read(&format!("{theme}-home")) {
+        if let Some(friends) = lines.iter().find(|line| line.text.starts_with("Friends") && line.x < 360) {
+            let (x, y) = friends.center();
+            screen::click(window, x, y);
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
     screen::hover(window, 700, 1400);
     thread::sleep(Duration::from_millis(700));
     let Some((home, lines)) = shot("home") else { return };
@@ -113,12 +122,14 @@ fn tour(ui: &Ui, theme: &str) {
         }
         None => skip("dialog", "no Find or start a conversation button"),
     }
-    // The account's pop-out, from its avatar in the account panel.
+    // The account's pop-out, from its avatar in the account panel. It is
+    // gone before anything else is pressed: a press meant for the DM list
+    // would land in it.
     screen::click(window, 44, home.height - 45);
     thread::sleep(Duration::from_millis(1500));
     shot("account-popout");
     screen::press_escape(window);
-    thread::sleep(Duration::from_millis(800));
+    thread::sleep(Duration::from_millis(1500));
     // The @Protonn DM.
     let Some(row) = lines.iter().find(|line| crate::live::names_the_conversation(&line.text) && line.x < home.width / 3) else {
         skip("dm", "no Protonn row in the DM list");
@@ -147,6 +158,13 @@ fn tour(ui: &Ui, theme: &str) {
             match shot("message-menu") {
                 Some((_, menu)) => match menu.iter().find(|line| line.text == "Reply") {
                     Some(reply) => {
+                        // A row of the menu under the pointer.
+                        if let Some(row) = menu.iter().find(|line| line.text == "Copy Text") {
+                            let (hx, hy) = row.center();
+                            screen::hover(window, hx, hy);
+                            thread::sleep(Duration::from_millis(700));
+                            shot("menu-hover");
+                        }
                         let (rx, ry) = reply.center();
                         screen::click(window, rx, ry);
                         thread::sleep(Duration::from_millis(1500));
@@ -182,7 +200,7 @@ fn tour(ui: &Ui, theme: &str) {
     settings(ui, theme);
 }
 
-/// User Settings, and ProtonnCord's Themes page in it.
+/// User Settings, and ProtonnCord's Themes and Plugins pages in it.
 fn settings(ui: &Ui, theme: &str) {
     let window = ui.window;
     let steps = || -> Result {
@@ -192,6 +210,9 @@ fn settings(ui: &Ui, theme: &str) {
         ui.wait_for(|text| text == "Christmas Cat", "the Themes page", &format!("{theme}-themes-page"))?;
         thread::sleep(Duration::from_millis(800));
         ui.read(&format!("{theme}-themes-page"))?;
+        ui.open("Plugins")?;
+        thread::sleep(Duration::from_millis(1500));
+        ui.read(&format!("{theme}-plugins-page"))?;
         Ok(())
     };
     if let Err(error) = steps() {

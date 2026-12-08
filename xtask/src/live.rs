@@ -408,7 +408,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// An uncompressed PNG of one colour.
-fn solid_png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+pub(crate) fn solid_png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
     fn crc(bytes: &[u8]) -> u32 {
         let mut crc = !0u32;
         for &byte in bytes {
@@ -800,13 +800,13 @@ pub fn open(plugins: &[&str]) -> Result {
     Ok(())
 }
 
-/// `live-mcp`: starts a test Phoenix with DiscordMCP on and runs
-/// `native/plugins/discord-mcp/live-check.mjs`, which starts the tool
-/// server the plugin wrote and uses it as an AI tool would: it lists, reads
-/// and searches, then sends, edits, reacts to and deletes a message of its
-/// own, with a file, in the test conversation it finds by name, and waits
-/// for its own message as an event. It prints counts, never names, IDs or
-/// what anyone wrote.
+/// `live-mcp`: starts a test Phoenix with DiscordMCP on, then starts the
+/// tool server as it was installed beside the plugin and uses it as an AI
+/// tool would (see [`crate::mcp`]): it lists, reads and searches, then
+/// sends, edits, reacts to and deletes a message of its own, with a file,
+/// in the test conversation it finds by name, and waits for its own
+/// message as an event. It prints counts, never names, IDs or what anyone
+/// wrote.
 pub fn mcp() -> Result {
     files::build()?;
     let home = files::test_home("live-mcp")?;
@@ -816,25 +816,22 @@ pub fn mcp() -> Result {
     set_enabled(&installed, true)?;
     let phoenix = Phoenix::launch(&home, &[])?;
     println!("Started Phoenix PID {}", phoenix.pid);
-    // The plugin writes the server into its own folder when it starts.
+    // The plugin makes the folder the two talk through when it starts.
     let folder = home.join("data").join("protonncord.discord-mcp");
     let deadline = Instant::now() + Duration::from_secs(90);
-    while !folder.join("config.json").exists() || !folder.join("server.mjs").exists() {
+    while !folder.join("config.json").exists() {
         if Instant::now() > deadline {
-            return Err(format!("DiscordMCP did not write its server into {}", folder.display()));
+            return Err(format!("DiscordMCP did not make its folder ready: {}", folder.display()));
         }
         thread::sleep(Duration::from_millis(250));
     }
-    let checked = std::process::Command::new("node")
-        .arg(source.join("live-check.mjs"))
-        .env("PROTONNCORD_DISCORD_MCP_DIR", &folder)
-        .env("PROTONCORD_LIVE_CONVERSATION", CONVERSATION)
-        .status()
-        .map_err(|error| format!("cannot run node (the check needs Node.js 18 or newer): {error}"))?;
+    // The program as installed, with nothing telling it where that folder
+    // is: it finds it from where it is, as it does for a user.
+    let checked = crate::mcp::check(&installed.join("protonncord-discord-mcp.exe"), CONVERSATION, &home.join("mcp-scratch"));
     for entry in phoenix.log().lines().filter(|entry| entry.contains("WARN") && (entry.contains("discord-mcp") || entry.contains("[actions]"))) {
         println!("  {entry}");
     }
-    checked.success().then_some(()).ok_or_else(|| "the tool server's live check failed".to_owned())
+    checked
 }
 
 /// Sends `count` lines to the test conversation with no plugin on, and

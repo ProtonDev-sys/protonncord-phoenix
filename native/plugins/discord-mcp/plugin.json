@@ -1,8 +1,9 @@
 {
   "id": "protonncord.discord-mcp",
   "name": "DiscordMCP",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "library": "protonncord_discord_mcp_plugin.dll",
+  "programs": ["protonncord-discord-mcp.exe"],
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
@@ -31,7 +32,7 @@
       {"kind": "switch", "id": "moderate", "title": "Moderate and manage servers", "subtitle": "Members, roles, channels, invites, webhooks and other people's messages", "checked": false},
       {"kind": "switch", "id": "servers", "title": "Join and leave servers", "subtitle": "Accept invites, and leave servers you are in", "checked": false},
       {"kind": "switch", "id": "other", "title": "Anything else", "subtitle": "Every other request, such as changing your profile or deleting a server you own", "checked": false},
-      {"kind": "section", "title": "Connect a tool", "subtitle": "Needs Node.js 18 or newer"}
+      {"kind": "section", "title": "Connect a tool"}
     ]
   }
 }

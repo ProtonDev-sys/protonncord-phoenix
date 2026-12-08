@@ -170,6 +170,10 @@ struct Manifest {
     name: String,
     version: String,
     library: String,
+    /// Programs installed beside the library for something else to run,
+    /// such as the server an AI tool starts. The host never runs them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    programs: Vec<String>,
     abi_major: u16,
     min_abi_minor: u16,
     #[serde(default = "enabled_by_default")]
@@ -5237,6 +5241,7 @@ mod tests {
             permissions: Scopes::default(),
             settings: None,
             tags: vec![],
+            programs: vec![],
         };
         assert!(validate_manifest(&manifest).is_err());
         manifest.library = "test.dll".into();
@@ -5533,6 +5538,7 @@ mod tests {
             permissions: Scopes::default(),
             settings: None,
             tags: vec![],
+            programs: vec![],
         };
 
         // 8-byte prefix-only descriptor must be rejected without reading past 8 bytes.

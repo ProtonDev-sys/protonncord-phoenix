@@ -779,7 +779,8 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
         },
         Link {
             id: "protonncord-sidebar-developer",
-            title: "Developer".into(),
+            // Not "Developer": Phoenix has a row of that name under this group.
+            title: "Diagnostics".into(),
             page: Page::Developer,
             icon: match DEVELOPER_ICON.load(Ordering::Acquire) {
                 0 => backend.plugin_icon,
@@ -800,7 +801,12 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
         (backend.push)(rows, &raw mut heading)
     };
     for link in links {
-        let mut row = NavRow::action(&link, selected() == Some(link.page));
+        // A plugin's page is reached from the Plugins page and is part of it.
+        let here = match selected() {
+            Some(Page::Extension(_)) => link.page == Page::Plugins,
+            page => page == Some(link.page),
+        };
+        let mut row = NavRow::action(&link, here);
         unsafe { (backend.push)(rows, &raw mut row) };
     }
     if let Some(start) = last_group {
@@ -833,7 +839,7 @@ pub(super) fn verify_entries() -> bool {
                 && heading.tag() == HEADING && heading.string_eq(8, SIDEBAR_TITLE)
                 && plugins.tag() == 0 && plugins.string_eq(0x20, "Plugins")
                 && themes.tag() == 0 && themes.string_eq(0x20, "Themes")
-                && developer.tag() == 0 && developer.string_eq(0x20, "Developer"));
+                && developer.tag() == 0 && developer.string_eq(0x20, "Diagnostics"));
         (backend.drop_list)(&raw mut rows);
         ok
     }

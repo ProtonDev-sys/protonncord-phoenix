@@ -116,7 +116,7 @@ mod tests {
     fn repaints_only_the_ring() {
         let [hue, saturation, lightness] = rgb_to_hsl(RING.map(|channel| f32::from(channel) / 255.0));
         let ring = [hue, saturation, lightness, 1.0];
-        // Aurora's border-focus, #4fe3c1.
+        // A theme's `border-focus`: a teal.
         let focus = super::ring(Some(0x4fe3_c1ff), 1.0).unwrap();
         let mut quads = quad(ring, 2.0);
         // The same colour as a fill, with no border, is not a ring.

@@ -1,8 +1,9 @@
 //! DiscordMCP: lets AI tools that speak MCP use the user's Discord.
 //!
-//! The MCP server is `server.mjs`, a script the AI tool starts; the plugin
-//! writes it into its data folder and answers what it asks through files
-//! there (see [`queue`]). Everything a tool does to Discord is a request
+//! The MCP server is `protonncord-discord-mcp.exe`, a program installed
+//! beside this plugin that the AI tool starts (`server/` in this folder);
+//! the plugin answers what it asks through files in its data folder (see
+//! [`queue`]). Everything a tool does to Discord is a request
 //! the host makes as the user (`actions.request`), which never signs in,
 //! touches the account's security or spends money, and which the user
 //! allows kind by kind with the switches on this plugin's page (see
@@ -33,8 +34,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: &str = "0.4.0";
-const SERVER: &str = include_str!("../server.mjs");
+const VERSION: &str = "0.4.1";
+/// This plugin's ID, which names its folders.
+const ID: &str = "protonncord.discord-mcp";
+/// The tool server: the program an AI tool starts, installed beside this
+/// plugin's library.
+const PROGRAM: &str = "protonncord-discord-mcp.exe";
 
 const OPTIONS: &[Opt] = &[
     Opt::section("What tools may do", ""),
@@ -155,6 +160,14 @@ fn plain(path: &Path) -> String {
         Some(share) => format!(r"\\{share}"),
         None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
     }
+}
+
+/// Where the tool server is installed, from this plugin's data `folder`:
+/// that is `data\<id>` in ProtonnCord's folder, and the plugin with what
+/// comes with it is `plugins\<id>` there.
+fn program(folder: &Path) -> String {
+    let home = folder.parent().and_then(Path::parent).unwrap_or(folder);
+    plain(&home.join("plugins").join(ID).join(PROGRAM))
 }
 
 fn now() -> u64 {
@@ -581,7 +594,7 @@ impl Shared {
                 Ok(()) => return None,
                 Err(error) => Err(error),
             },
-            other => Err(format!("DiscordMCP has no \"{other}\": the server script is newer than the plugin. Update ProtonnCord.")),
+            other => Err(format!("DiscordMCP has no \"{other}\": the tool server is newer than the plugin. Update ProtonnCord.")),
         })
     }
 
@@ -600,9 +613,9 @@ impl Shared {
             label: if copied.as_deref() == Some(id) { "Copied" } else { "Copy" }.into(),
         };
         vec![
-            Row::Section { title: "Connect a tool".into(), subtitle: "Needs Node.js 18 or newer".into() },
+            Row::Section { title: "Connect a tool".into(), subtitle: String::new() },
             Row::Text { title: state.into(), subtitle: next.into() },
-            copy("copy.command", "Command", format!("node \"{}\"", plain(&self.folder.join("server.mjs")))),
+            copy("copy.command", "Command", program(&self.folder)),
             copy("copy.json", "JSON entry", "For a tool with an mcpServers file, such as Claude or Cursor".into()),
             copy("copy.toml", "TOML entry", "For Codex's config.toml".into()),
         ]
@@ -610,12 +623,13 @@ impl Shared {
 
     /// What the Copy buttons copy.
     fn entry(&self, kind: &str) -> Option<String> {
-        let script = plain(&self.folder.join("server.mjs"));
+        let program = program(&self.folder);
         match kind {
-            "copy.command" => Some(format!("node \"{script}\"")),
-            "copy.json" => serde_json::to_string_pretty(&json!({ "mcpServers": { "discord": { "command": "node", "args": [script] } } })).ok(),
+            // In quotes: the path has a space in it for most users.
+            "copy.command" => Some(format!("\"{program}\"")),
+            "copy.json" => serde_json::to_string_pretty(&json!({ "mcpServers": { "discord": { "command": program, "args": [] } } })).ok(),
             // A TOML literal string takes a Windows path as it is.
-            "copy.toml" => Some(format!("[mcp_servers.discord]\ncommand = \"node\"\nargs = ['{script}']\n")),
+            "copy.toml" => Some(format!("[mcp_servers.discord]\ncommand = '{program}'\n")),
             _ => None,
         }
     }
@@ -679,7 +693,7 @@ struct DiscordMcp {
 impl Plugin for DiscordMcp {
     fn new(host: Host) -> Result<Self, Status> {
         let folder = host.data_dir()?;
-        let secret = queue::prepare(&folder, SERVER, secret).map_err(|error| {
+        let secret = queue::prepare(&folder, secret).map_err(|error| {
             host.log(LogLevel::WARN, &format!("could not make the folder tools talk through: {error}"));
             protoncord_phoenix_api::ERROR
         })?;
@@ -751,7 +765,7 @@ export_plugin! {
     type: DiscordMcp,
     id: "protonncord.discord-mcp",
     name: "DiscordMCP",
-    version: "0.4.0",
+    version: "0.4.1",
     capabilities: ["actions", "events", "navigation", "chat", "desktop", "tasks", "settings", "storage"]
 }
 
@@ -761,9 +775,17 @@ mod tests {
 
     #[test]
     fn a_path_is_shown_without_the_long_path_prefix() {
-        assert_eq!(plain(Path::new(r"\\?\C:\Users\a b\server.mjs")), r"C:\Users\a b\server.mjs");
-        assert_eq!(plain(Path::new(r"\\?\UNC\pc\share\server.mjs")), r"\\pc\share\server.mjs");
-        assert_eq!(plain(Path::new(r"C:\data\server.mjs")), r"C:\data\server.mjs");
+        assert_eq!(plain(Path::new(r"\\?\C:\Users\a b\server.exe")), r"C:\Users\a b\server.exe");
+        assert_eq!(plain(Path::new(r"\\?\UNC\pc\share\server.exe")), r"\\pc\share\server.exe");
+        assert_eq!(plain(Path::new(r"C:\data\server.exe")), r"C:\data\server.exe");
+    }
+
+    #[test]
+    fn the_tool_server_is_beside_the_plugin() {
+        assert_eq!(
+            program(Path::new(r"\\?\C:\Users\a b\AppData\Roaming\ProtonnCord\data\protonncord.discord-mcp")),
+            r"C:\Users\a b\AppData\Roaming\ProtonnCord\plugins\protonncord.discord-mcp\protonncord-discord-mcp.exe"
+        );
     }
 
     #[test]

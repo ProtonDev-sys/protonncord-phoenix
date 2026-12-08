@@ -396,6 +396,11 @@ pub(crate) struct Gpui {
     pub(crate) flex_grow: usize,
     pub(crate) flex_shrink: usize,
     pub(crate) min_size: usize,
+    /// An `Option<FlexDirection>`, Taffy's enum, in a byte.
+    pub(crate) flex_direction: usize,
+    /// An `EdgesRefinement` of lengths, as `inset` is. Only a card's
+    /// description under its name needs it.
+    pub(crate) margin: Option<usize>,
     pub(crate) position: usize,
     pub(crate) inset: usize,
     pub(crate) size: usize,
@@ -656,6 +661,7 @@ pub(crate) struct StyleFields {
     pub(crate) min_size: usize,
     pub(crate) flex_basis: usize,
     pub(crate) padding: usize,
+    pub(crate) margin: Option<usize>,
     pub(crate) border_widths: usize,
     pub(crate) corner_radii: usize,
     pub(crate) background: usize,
@@ -715,6 +721,7 @@ pub(crate) fn style_fields(image: &Image, function: usize) -> Result<StyleFields
         inset: sized("inset", 0x20)?,
         flex_basis: sized("flex_basis", 8)?,
         padding: sized("padding", 0x20)?,
+        margin: sized("margin", 0x20).ok(),
         border_widths: sized("border_widths", 0x20)?,
         corner_radii: sized("corner_radii", 0x20)?,
         background: sized("background", 0x48)?,
@@ -1015,6 +1022,8 @@ pub(crate) fn gpui_at(
         flex_grow: style.flex_grow,
         flex_shrink: style.flex_shrink,
         min_size: style.min_size,
+        flex_direction: style.flex_direction,
+        margin: style.margin,
         position: style.position,
         inset: style.inset,
         size: style.size,

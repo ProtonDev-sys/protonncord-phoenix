@@ -139,12 +139,24 @@ impl Ui<'_> {
         )
     }
 
+    /// The settings page of `capture` read once more, enlarged. Reading the
+    /// whole window drops a word now and then, a card's title or the label
+    /// of its button, that is read once the page is cut out and drawn
+    /// twice the size.
+    fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
+        // Right of the settings sidebar, as far as the page's rows reach.
+        screen::read_text_in(capture, (capture.width * 2 / 5, 0, capture.width * 3 / 4, capture.height), 2)
+    }
+
     pub(crate) fn wait_for(&self, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let (_, lines) = self.read(name)?;
+            let (capture, lines) = self.read(name)?;
             if let Some(line) = lines.iter().find(|line| test(&line.text)) {
                 return Ok(line.clone());
+            }
+            if let Some(line) = self.read_closely(&capture)?.into_iter().find(|line| test(&line.text)) {
+                return Ok(line);
             }
             if Instant::now() > deadline {
                 return Err(self.failure(&format!("timed out waiting for {what}"), name, &lines));
@@ -251,7 +263,8 @@ impl Ui<'_> {
         Ok(())
     }
 
-    /// The switch on the row titled `title`: drawn in Phoenix's blurple when
+    /// The switch on the row titled `title`: drawn in Phoenix's blurple, or
+    /// the colour of the theme that is on, when
     /// on, with a white knob when off. It is the first one right of the
     /// title, level with it or its description, so the scan covers a band
     /// from the title down. Other things share that band: a button's
@@ -264,6 +277,10 @@ impl Ui<'_> {
             y: i32,
             hits: i32,
             on: bool,
+            blurple: bool,
+            /// The white pixels it ends in, and the most it has in a row.
+            white: i32,
+            knob: i32,
         }
         impl Run {
             fn width(&self) -> i32 {
@@ -274,6 +291,12 @@ impl Ui<'_> {
             fn solid(&self) -> bool {
                 (12..=64).contains(&self.width()) && self.hits * 100 >= self.width() * 85
             }
+            /// A tag or a badge is a strong colour too. Only a switch is
+            /// Phoenix's blurple or has a knob, which is wider than a
+            /// letter's stroke.
+            fn switch(&self) -> bool {
+                self.solid() && (self.blurple || self.knob >= 12)
+            }
         }
         let (capture, lines) = self.read(name)?;
         // OCR reads a capital as its small letter where the two differ
@@ -283,8 +306,9 @@ impl Ui<'_> {
             .find(|line| line.text.eq_ignore_ascii_case(title))
             .ok_or_else(|| self.failure(&format!("no {title} row"), name, &lines))?;
         // Posted clicks on the knob itself do not reach the switch, so aim
-        // at the track: its middle when on (blurple), and right of the knob
-        // when off (only the white knob shows).
+        // at the track: its middle when on (blurple, or the active theme's
+        // colour), and right of the knob when off (only the white knob
+        // shows).
         const KNOB_TO_TRACK: i32 = 26;
         // The knob's soft edge inside the track is neither colour.
         const GAP: i32 = 3;
@@ -293,29 +317,40 @@ impl Ui<'_> {
             let mut open: Option<Run> = None;
             for x in line.right + 60..capture.width - 40 {
                 let [r, g, b] = capture.pixel(x, y);
+                let knob = r > 225 && g > 225 && b > 225;
                 let blurple = b > 200 && r < 140 && g < 150;
-                if !blurple && !(r > 225 && g > 225 && b > 225) {
+                // A theme gives the track of a switch that is on a strong
+                // colour of its own.
+                let most = r.max(g).max(b);
+                let track = blurple || (!knob && most >= 170 && most - r.min(g).min(b) >= 100);
+                if !track && !knob {
                     continue;
                 }
                 match &mut open {
                     Some(run) if x - run.last <= GAP => {
-                        run.last = x;
                         run.hits += 1;
-                        run.on |= blurple;
+                        run.on |= track;
+                        run.blurple |= blurple;
+                        run.white = if knob && x == run.last + 1 { run.white + 1 } else { i32::from(knob) };
+                        run.knob = run.knob.max(run.white);
+                        run.last = x;
                     }
                     _ => {
-                        found.extend(open.take().filter(Run::solid));
+                        found.extend(open.take().filter(Run::switch));
                         open = Some(Run {
                             first: x,
                             last: x,
                             y,
                             hits: 1,
-                            on: blurple,
+                            on: track,
+                            blurple,
+                            white: i32::from(knob),
+                            knob: i32::from(knob),
                         });
                     }
                 }
             }
-            found.extend(open.filter(Run::solid));
+            found.extend(open.filter(Run::switch));
         }
         // The title's own switch is the nearest, and its widest row crosses
         // its middle.
@@ -490,7 +525,8 @@ impl Ui<'_> {
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
         // OCR reads a capital I as l now and then, as in "SaveFavoriteGlFs".
         let title = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
-        let (_, lines) = self.read(name)?;
+        let (capture, mut lines) = self.read(name)?;
+        lines.extend(self.read_closely(&capture)?);
         let (x, y) = lines
             .iter()
             .filter(|line| {
@@ -769,7 +805,7 @@ pub fn run() -> Result {
 
     // The Developer page: what was found in this Phoenix, and the host's
     // own checks of what it gives plugins.
-    ui.open("Developer")?;
+    ui.open("Diagnostics")?;
     ui.expect(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;
     let (_, lines) = ui.read("developer")?;
     if lines.iter().any(|line| loose(&line.text) == loose("unavailable")) {
@@ -1087,7 +1123,22 @@ pub fn shots() -> Result {
     // Most plugins are further down: the search brings Translate up.
     ui.search("Search plugins", "transl", "plugins-reset")?;
     ui.wait_for(|text| text == "Translate", "Translate found by the search", "plugins-search")?;
-    ui.open("Developer")?;
+    // The search is a text field as any other: Ctrl+A selects what is in
+    // it, and what is typed next takes its place.
+    const VK_A: usize = 0x41;
+    screen::press_with_control(ui.phoenix.pid, ui.window, VK_A, 0x1e)?;
+    ui.read("plugins-search-selected")?;
+    screen::type_text(ui.window, "animal");
+    ui.wait_for(|text| text == "Animalese", "what was typed over the selected search", "plugins-search-replaced")?;
+    let (_, lines) = ui.read("plugins-search-replaced")?;
+    if lines.iter().any(|line| line.text == "Translate") {
+        return Err(ui.failure("typing over a selected search added to it", "plugins-search-replaced", &lines));
+    }
+    screen::press_with_control(ui.phoenix.pid, ui.window, VK_A, 0x1e)?;
+    screen::type_text(ui.window, "transl");
+    ui.wait_for(|text| text == "Translate", "Translate found by the search again", "plugins-search")?;
+    println!("Ctrl+A selects a field's text, and typing replaces it.");
+    ui.open("Diagnostics")?;
     ui.wait_for(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;
     ui.press("Run checks", "developer")?;
     ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
@@ -1163,6 +1214,44 @@ pub fn shots() -> Result {
     ui.phoenix.wait_for_log("[protonncord.translate] unloaded", 3, Duration::from_secs(15))?;
     ui.plugin_settings("Translate", "plugins-translate-off")?;
     ui.wait_for(|text| text == "Permissions", "Translate's page while it is off", "translate-off")?;
+    // A choice made while it is off is kept: its dropdown shows it at
+    // once, and Translate is told of it as it next starts.
+    let kept = home.join("data").join(".pages").join("protonncord.translate.json");
+    let kept_is = |index: u64, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = fs::read_to_string(&kept).unwrap_or_default();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            if value["chosen"]["provider"] == index {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("{what} was not kept: {text:?}"));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    ui.choose("Translate with", "", "Kagi", "translate-off-service")?;
+    kept_is(4, "the service chosen while Translate was off")?;
+    let dropdown = ui.beside("Translate with", "translate-off-chosen")?;
+    if !loose(&dropdown.text).starts_with("kagi") {
+        return Err(format!("the dropdown of a plugin that is off shows {:?} after Kagi was chosen", dropdown.text));
+    }
+    // The keyboard moves through an open list: one up from Kagi is DeepL
+    // Pro, and Enter chooses it.
+    let (x, y) = dropdown.center();
+    screen::click(ui.window, x, y);
+    thread::sleep(Duration::from_millis(600));
+    screen::press_up(ui.window);
+    thread::sleep(Duration::from_millis(400));
+    ui.read("translate-off-keys")?;
+    screen::press_enter(ui.window);
+    kept_is(3, "the service chosen with the keyboard")?;
+    // Switched on from its page, it starts with what was chosen.
+    ui.toggle("Translate", "translate-off-chosen")?;
+    ui.phoenix.wait_for_log("[protonncord.translate] active", 4, Duration::from_secs(20))?;
+    saved_has("\"provider\": \"deepl-pro\"", "the service chosen while it was off")?;
+    println!("A choice made on a switched-off plugin's page is kept, and the keyboard chooses from an open list.");
     ui.back("translate-off")?;
     ui.search("transl", "questify", "plugins-back")?;
     ui.plugin_settings("Questify", "plugins-questify")?;
@@ -1202,7 +1291,8 @@ pub fn shots() -> Result {
     ui.wait_for(|text| loose(text) == loose("What tools may do"), "DiscordMCP's switches", "discord-mcp")?;
     ui.scroll_to("Connect a tool", true, "discord-mcp-connect")?;
     ui.wait_for(|text| loose(text) == loose("No tool is connected"), "whether a tool is connected", "discord-mcp-connect")?;
-    ui.scroll_to("Clipboard", true, "discord-mcp-permissions")?;
+    // Not its last row, Clipboard: the reader takes that word for another.
+    ui.scroll_to("Interface", true, "discord-mcp-permissions")?;
     ui.back("discord-mcp")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     ui.toggle("DiscordMCP", "plugins-mcp-off")?;

@@ -715,15 +715,32 @@ pub(crate) fn settle_surfaces() {
     }
 }
 
-/// Phoenix's own colours as it last resolved them, before any theme: what
-/// the Themes page draws its previews over.
-static BASE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Phoenix's own colours for the whole interface as it last resolved
+/// them, before any theme: what the Themes page draws its previews over.
+static BASE: Mutex<Base> = Mutex::new(Base { colours: Vec::new(), interface: false });
 
-fn remember_base(colors: &[u8]) {
-    let mut base = BASE.lock().unwrap_or_else(PoisonError::into_inner);
-    if base.as_slice() != colors {
-        *base = colors.to_vec();
+/// Phoenix resolves more palettes than the interface's: a profile with
+/// theme colours of its own gets one mixed with those. Only the palette of
+/// the theme Phoenix sets for the whole application is the interface's.
+struct Base {
+    colours: Vec<u8>,
+    /// Whether `colours` are the interface's, not just the first resolved.
+    interface: bool,
+}
+
+impl Base {
+    /// Takes `colours` if they are the `interface`'s, or if nothing is
+    /// known of the interface's yet.
+    fn note(&mut self, colours: &[u8], interface: bool) {
+        if (interface || !self.interface) && (self.colours != colours || interface != self.interface) {
+            self.colours = colours.to_vec();
+            self.interface = interface;
+        }
     }
+}
+
+fn remember_base(colors: &[u8], interface: bool) {
+    BASE.lock().unwrap_or_else(PoisonError::into_inner).note(colors, interface);
 }
 
 /// Phoenix's own colour for `token` as `0xRRGGBBAA`, once it has resolved
@@ -731,7 +748,7 @@ fn remember_base(colors: &[u8]) {
 pub(crate) fn base_color(token: &str) -> Option<u32> {
     let offset = *STATE.get()?.token_offsets.get(token)?;
     let base = BASE.lock().unwrap_or_else(PoisonError::into_inner);
-    let bytes = base.get(offset..offset + 4)?;
+    let bytes = base.colours.get(offset..offset + 4)?;
     Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
@@ -1009,13 +1026,13 @@ unsafe fn wrap_slot(slot: *mut ResolvedColorsSlot, input_pristine: Option<Vec<u8
             let base = unsafe { std::slice::from_raw_parts(src, state.colors_size) }.to_vec();
             if overrides.is_none() && !see_through && !desaturated {
                 // Already a pristine native palette and no custom theme is active.
-                remember_base(&base);
+                remember_base(&base, false);
                 return;
             }
             (false, base)
         }
     };
-    remember_base(&pristine);
+    remember_base(&pristine, false);
 
     // SAFETY: Phoenix's `__rust_alloc` returns an 8-byte aligned block of
     // `arc_inner_size` bytes that Phoenix's `Arc::<Colors>::drop_slow` frees.
@@ -1166,6 +1183,23 @@ unsafe extern "C" fn set_global_detour(cx: *mut c_void, theme: *mut c_void) {
             if (*slot).active_tag == 0 && (*slot).base_opt_tag == -1 {
                 wrap_slot(slot, None);
             }
+            // The theme of the whole application: its colours before any
+            // theme of ours are the interface's own.
+            let slot = &*slot;
+            let own = find_wrapped_in_slot(slot, state.colors_size).or_else(|| {
+                let colours = match slot.active_tag {
+                    _ if slot.active_ptr == 0 => return None,
+                    0 => slot.active_ptr,
+                    1 => slot.active_ptr + BUILTIN_ARC_COLORS_OFFSET,
+                    2 => slot.active_ptr + ARC_HEADER_SIZE,
+                    _ => return None,
+                };
+                // SAFETY: a valid `Colors` of `colors_size` bytes, as in `wrap_slot`.
+                Some(std::slice::from_raw_parts(colours as *const u8, state.colors_size).to_vec())
+            });
+            if let Some(own) = own {
+                remember_base(&own, true);
+            }
         });
     }
     // SAFETY: forwards exact ABI arguments to Phoenix's `App::set_global::<ManaTheme>`.
@@ -1196,6 +1230,22 @@ mod tests {
         assert_eq!(offsets["token-002"], 8);
         assert_eq!(builtins.keys().collect::<Vec<_>>(), ["dark", "light"]);
         assert_eq!(builtins["light"]["token-010"], 0x020a_00ff);
+    }
+
+    #[test]
+    fn the_previews_base_is_the_interfaces_palette_not_a_profiles() {
+        let mut base = Base { colours: Vec::new(), interface: false };
+        // Until the application's theme is seen, the first palette resolved.
+        base.note(&[1, 1, 1, 1], false);
+        assert_eq!(base.colours, [1, 1, 1, 1]);
+        base.note(&[2, 2, 2, 2], true);
+        assert_eq!(base.colours, [2, 2, 2, 2]);
+        // A profile's palette, resolved later, is not the interface's.
+        base.note(&[3, 3, 3, 3], false);
+        assert_eq!(base.colours, [2, 2, 2, 2]);
+        // The account changes its theme.
+        base.note(&[4, 4, 4, 4], true);
+        assert_eq!(base.colours, [4, 4, 4, 4]);
     }
 
     #[test]

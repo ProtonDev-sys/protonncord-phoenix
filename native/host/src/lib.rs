@@ -375,7 +375,7 @@ fn run() -> io::Result<()> {
             logger.line(
                 "settings",
                 "INFO",
-                "verified native sidebar entries: ProtonnCord / Plugins / Themes / Developer",
+                "verified native sidebar entries: ProtonnCord / Plugins / Themes / Diagnostics",
             );
         } else {
             logger.line(

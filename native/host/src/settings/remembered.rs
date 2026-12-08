@@ -2,9 +2,9 @@
 //!
 //! A plugin publishes its page while it runs. Kept here, the page is the
 //! same when the plugin is off, starting or being reloaded: its rows stay
-//! where they were, and its switches can be changed. What was switched
-//! while the plugin was not there to hear of it waits here and is handed to
-//! the plugin when it next publishes its page.
+//! where they were, and its switches and choices can be changed. What was
+//! changed while the plugin was not there to hear of it waits here and is
+//! handed to the plugin when it next publishes its page.
 //!
 //! Pages are kept in `data\.pages\<plugin id>.json`, beside the plugins'
 //! own folders and out of every plugin's reach. Only what is a setting is
@@ -33,6 +33,10 @@ struct Remembered {
     /// Switches changed while the plugin was away, by row ID.
     #[serde(default)]
     pending: BTreeMap<String, bool>,
+    /// Choices made while the plugin was away, by row ID: the place of the
+    /// option chosen.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chosen: BTreeMap<String, u8>,
 }
 
 impl Remembered {
@@ -51,20 +55,49 @@ impl Remembered {
                 other => Some(other.clone()),
             })
             .collect();
-        Self { page: ExtensionPage { items, ..self.page.clone() }, pending: self.pending.clone() }
+        Self { page: ExtensionPage { items, ..self.page.clone() }, pending: self.pending.clone(), chosen: self.chosen.clone() }
     }
 
-    /// The page as it is to be shown: what was switched since is switched.
+    /// The page as it is to be shown: what was switched or chosen since is
+    /// switched and chosen.
     fn shown(&self) -> ExtensionPage {
         let mut page = self.page.clone();
         for item in &mut page.items {
-            if let PageItem::Switch { id, checked, .. } = item
-                && let Some(&value) = self.pending.get(id)
-            {
-                *checked = value;
+            match item {
+                PageItem::Switch { id, checked, .. } => {
+                    if let Some(&value) = self.pending.get(id) {
+                        *checked = value;
+                    }
+                }
+                PageItem::Choice { id, options, chosen, subtitle, .. } => {
+                    if let Some(&index) = self.chosen.get(id).filter(|&&index| usize::from(index) < options.len()) {
+                        *chosen = usize::from(index);
+                        // The line under it was about the option it had.
+                        subtitle.clear();
+                    }
+                }
+                _ => {}
             }
         }
         page
+    }
+
+    /// Notes that option `index` of the choice `item` was chosen. `false`
+    /// if the page has no such choice, or the choice no such option.
+    fn choose(&mut self, item: &str, index: u8) -> bool {
+        let Some(published) = self.page.items.iter().find_map(|row| match row {
+            PageItem::Choice { id, options, chosen, .. } if id == item && usize::from(index) < options.len() => Some(*chosen),
+            _ => None,
+        }) else {
+            return false;
+        };
+        // Back as the plugin has it, there is nothing to tell it.
+        if published == usize::from(index) {
+            self.chosen.remove(item);
+        } else {
+            self.chosen.insert(item.to_owned(), index);
+        }
+        true
     }
 
     /// Notes that the switch `item` was set to `value`. `false` if the page
@@ -86,17 +119,29 @@ impl Remembered {
     }
 
     /// What is still to be told to a plugin that has just published `page`:
-    /// the switches that are not yet as they were left.
-    fn due(&self, page: &ExtensionPage) -> Vec<(String, bool)> {
-        self.pending
+    /// the switches and choices that are not yet as they were left, each
+    /// with the value a plugin is told a row was set to.
+    fn due(&self, page: &ExtensionPage) -> Vec<(String, u8)> {
+        let switches = self
+            .pending
             .iter()
             .filter(|&(item, &value)| {
                 page.items.iter().any(
                     |row| matches!(row, PageItem::Switch { id, checked, .. } if id == item && *checked != value),
                 )
             })
-            .map(|(item, &value)| (item.clone(), value))
-            .collect()
+            .map(|(item, &value)| (item.clone(), u8::from(value)));
+        let choices = self
+            .chosen
+            .iter()
+            .filter(|&(item, &index)| {
+                page.items.iter().any(|row| {
+                    matches!(row, PageItem::Choice { id, options, chosen, .. }
+                        if id == item && *chosen != usize::from(index) && usize::from(index) < options.len())
+                })
+            })
+            .map(|(item, &index)| (item.clone(), index));
+        switches.chain(choices).collect()
     }
 }
 
@@ -152,13 +197,13 @@ fn update<T>(id: &str, change: impl FnOnce(&mut Option<Remembered>) -> T) -> T {
 }
 
 /// Remembers the `page` that plugin `id` has just published, and returns
-/// the switches to tell it of: the ones changed while it was away that it
-/// does not yet have that way. `heard` is whether the plugin can be told
-/// now; until it can, they go on waiting.
-pub(super) fn published(id: &str, page: &ExtensionPage, heard: bool) -> Vec<(String, bool)> {
+/// the switches and choices to tell it of: the ones changed while it was
+/// away that it does not yet have that way. `heard` is whether the plugin
+/// can be told now; until it can, they go on waiting.
+pub(super) fn published(id: &str, page: &ExtensionPage, heard: bool) -> Vec<(String, u8)> {
     update(id, |entry| {
-        let pending = entry.take().map(|earlier| earlier.pending).unwrap_or_default();
-        let mut remembered = Remembered { page: page.clone(), pending };
+        let (pending, chosen) = entry.take().map(|earlier| (earlier.pending, earlier.chosen)).unwrap_or_default();
+        let mut remembered = Remembered { page: page.clone(), pending, chosen };
         // What the plugin already has as it was left waits no longer. A
         // switch the page does not have may yet come: a plugin publishes
         // its page before its rows.
@@ -168,9 +213,16 @@ pub(super) fn published(id: &str, page: &ExtensionPage, heard: bool) -> Vec<(Str
                 .iter()
                 .any(|row| matches!(row, PageItem::Switch { id, checked, .. } if id == item && checked == value))
         });
+        remembered.chosen.retain(|item, index| {
+            !page
+                .items
+                .iter()
+                .any(|row| matches!(row, PageItem::Choice { id, chosen, .. } if id == item && *chosen == usize::from(*index)))
+        });
         let due = if heard { remembered.due(page) } else { Vec::new() };
         for (item, _) in &due {
             remembered.pending.remove(item);
+            remembered.chosen.remove(item);
         }
         *entry = Some(remembered);
         due
@@ -183,16 +235,16 @@ pub(super) fn page(id: &str) -> Option<ExtensionPage> {
     update(id, |entry| entry.as_ref().map(Remembered::shown))
 }
 
-/// Notes that the switch `item` of plugin `id`'s remembered page was set to
-/// `value` while the plugin was away. `declared` is the page its manifest
-/// declares, which is what is remembered of a plugin that has not run.
-/// `false` if there is no such switch to remember it for.
-pub(super) fn switched(id: &str, declared: Option<&ExtensionPage>, item: &str, value: bool) -> bool {
+/// Makes `change` to what is remembered of plugin `id`'s page while the
+/// plugin is away. `declared` is the page its manifest declares, which is
+/// what is remembered of a plugin that has not run. `false` if the page
+/// has no row the change is for.
+fn changed(id: &str, declared: Option<&ExtensionPage>, change: impl Fn(&mut Remembered) -> bool) -> bool {
     update(id, |entry| match (entry.as_mut(), declared) {
-        (Some(remembered), _) => remembered.switch(item, value),
+        (Some(remembered), _) => change(remembered),
         (None, Some(page)) => {
-            let mut remembered = Remembered { page: page.clone(), pending: BTreeMap::new() };
-            let known = remembered.switch(item, value);
+            let mut remembered = Remembered { page: page.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
+            let known = change(&mut remembered);
             if known {
                 *entry = Some(remembered);
             }
@@ -200,6 +252,20 @@ pub(super) fn switched(id: &str, declared: Option<&ExtensionPage>, item: &str, v
         }
         (None, None) => false,
     })
+}
+
+/// Notes that the switch `item` of plugin `id`'s remembered page was set to
+/// `value` while the plugin was away. `false` if there is no such switch
+/// to remember it for.
+pub(super) fn switched(id: &str, declared: Option<&ExtensionPage>, item: &str, value: bool) -> bool {
+    changed(id, declared, |remembered| remembered.switch(item, value))
+}
+
+/// Notes that option `index` of the choice `item` of plugin `id`'s
+/// remembered page was chosen while the plugin was away. `false` if there
+/// is no such choice, or it has no such option.
+pub(super) fn chose(id: &str, declared: Option<&ExtensionPage>, item: &str, index: u8) -> bool {
+    changed(id, declared, |remembered| remembered.choose(item, index))
 }
 
 #[cfg(test)]
@@ -222,7 +288,7 @@ mod tests {
             switch("b", true),
             PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: String::new(), label: "Go".into() },
         ]);
-        let mut remembered = Remembered { page: published.clone(), pending: BTreeMap::new() };
+        let mut remembered = Remembered { page: published.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
         // A switch can be changed; a button, or a row that is not there, cannot.
         assert!(remembered.switch("a", true));
         assert!(!remembered.switch("go", true));
@@ -230,13 +296,47 @@ mod tests {
         assert_eq!(remembered.shown().items[1], switch("a", true));
         assert_eq!(remembered.shown().items[2], switch("b", true));
         // The plugin is told of what it does not have that way.
-        assert_eq!(remembered.due(&published), [("a".to_owned(), true)]);
+        assert_eq!(remembered.due(&published), [("a".to_owned(), 1)]);
         // Once it has it that way, or no longer has the switch, of nothing.
         assert!(remembered.due(&page(vec![switch("a", true), switch("b", true)])).is_empty());
         assert!(remembered.due(&page(vec![switch("b", true)])).is_empty());
         // Switched back before the plugin came, there is nothing to tell.
         assert!(remembered.switch("a", false));
         assert!(remembered.pending.is_empty());
+    }
+
+    #[test]
+    fn a_choice_made_while_away_shows_chosen_and_is_told_once() {
+        let choice = |chosen: usize| PageItem::Choice {
+            id: "tone".into(),
+            title: "Tone".into(),
+            subtitle: String::new(),
+            options: vec!["Low".into(), "Middle".into(), "High".into()],
+            chosen,
+        };
+        let published = page(vec![switch("a", false), choice(0)]);
+        let mut remembered = Remembered { page: published.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
+        // An option the choice has can be chosen; nothing else can.
+        assert!(remembered.choose("tone", 2));
+        assert!(!remembered.choose("tone", 3));
+        assert!(!remembered.choose("a", 1));
+        assert!(!remembered.choose("missing", 0));
+        assert_eq!(remembered.shown().items[1], choice(2));
+        assert_eq!(remembered.due(&published), [("tone".to_owned(), 2)]);
+        // With a switch waiting too, both are told, each with its value.
+        assert!(remembered.switch("a", true));
+        assert_eq!(remembered.due(&published), [("a".to_owned(), 1), ("tone".to_owned(), 2)]);
+        // It is written and read back with the rest.
+        let text = serde_json::to_string(&remembered).unwrap();
+        assert_eq!(serde_json::from_str::<Remembered>(&text).unwrap(), remembered);
+        // A plugin that comes back with fewer options is not told of one it does not have.
+        let fewer = page(vec![PageItem::Choice { id: "tone".into(), title: "Tone".into(), subtitle: String::new(), options: vec!["Low".into()], chosen: 0 }]);
+        assert!(remembered.due(&fewer).is_empty());
+        let mut shown = Remembered { page: fewer, pending: BTreeMap::new(), chosen: remembered.chosen.clone() }.shown();
+        assert!(matches!(shown.items.remove(0), PageItem::Choice { chosen: 0, .. }));
+        // Chosen back before the plugin came, there is nothing to tell.
+        assert!(remembered.choose("tone", 0));
+        assert!(remembered.chosen.is_empty());
     }
 
     #[test]
@@ -249,6 +349,7 @@ mod tests {
                 PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: "Does it".into(), label: "Go".into() },
             ]),
             pending: BTreeMap::from([("a".to_owned(), false)]),
+            chosen: BTreeMap::new(),
         };
         let text = serde_json::to_string(&remembered).unwrap();
         assert_eq!(serde_json::from_str::<Remembered>(&text).unwrap(), remembered);

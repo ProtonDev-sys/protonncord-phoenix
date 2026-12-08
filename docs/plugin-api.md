@@ -120,6 +120,8 @@ Every registration a plugin makes (tasks, timers, open transactions, settings pa
 
 `tags` is optional too: one to three of Equicord's plugin tags, such as `["Chat", "Utility"]`, for filtering the Plugins page; they are also shown on the plugin's settings page. A ported plugin keeps the tags it had. The allowed tags are Accessibility, Activity, Appearance, Chat, Commands, Console, Customisation, Developers, Emotes, Friends, Fun, Media, Notifications, Organisation, Privacy, Reactions, Roles, Servers, Shortcuts, Utility and Voice; a manifest with any other is refused.
 
+`programs` is optional: the names of programs that are installed beside the library for something other than ProtonnCord to run, as DiscordMCP's `["protonncord-discord-mcp.exe"]` is by an AI tool. The host never runs them, and they get nothing of the plugin's sandbox or permissions: they are ordinary programs of the user's. `cargo xtask plugin <name>` also builds the crate in the plugin's `server` folder, if it has one.
+
 ### Declared settings
 
 A manifest may also declare the plugin's settings page, so it is there, with its switches changeable, before the plugin has ever run:
@@ -163,14 +165,14 @@ A plugin's settings page and its composer button. Available when the native Phoe
 
 - `publish_page(title, description)` publishes the page. It is not listed in the sidebar: the plugin's row on the **Plugins** page gets a **Settings** button that opens it.
 - `set_items(items, count)` replaces the rows below the description (at most 64): text, buttons, switches, section headings, and since 1.9 text fields and choices (`pc_settings_item_v1`). A section heading (`PC_SETTINGS_ITEM_SECTION`, since 1.6) starts a group: its title and optional subtitle are shown above a card holding the rows up to the next heading. Rows before the first heading are grouped by the host, controls and information apart. Call it again whenever their state changes; the page redraws when they differ. The host adds the plugin's permissions to the page itself; the plugin's own switch is on the **Plugins** page.
-- A text field (`PC_SETTINGS_ITEM_INPUT`, since 1.9) shows `label` as its text, or nothing when `checked` is set: a secret, such as a key, is never shown or published back. Clicking it lets the user type one line of up to 4000 characters; Enter, Tab, Escape or a click elsewhere leaves it, and when its text changed the handler gets its ID with value 0. `input_text(id, channel, sink)` then reads what was typed (`PC_NOT_FOUND` for an ID that is not a field on the page or menu). It is the only way the text reaches the plugin, so a secret field's text is read once and kept by the plugin, not the page.
-- A choice (`PC_SETTINGS_ITEM_CHOICE`, since 1.9) shows 2 to 250 options (`PC_MAX_CHOICES`; the first 1.9 hosts took 16), the lines of `label` (each 1 to 60 characters), with the one numbered `checked` (from 0) chosen. Two or three short options are buttons beside the row's title; more are a dropdown, which opens a list under the row and, from ten options, a search field that takes the keyboard as it opens. Picking another sends its ID with the option's number. Publish the rows again with the new choice, as for a switch.
+- A text field (`PC_SETTINGS_ITEM_INPUT`, since 1.9) shows `label` as its text, or nothing when `checked` is set: a secret, such as a key, is never shown or published back. Clicking it lets the user type one line of up to 4000 characters, with a caret, a selection, the clipboard and undo as in any text field (a secret is never copied out); Enter, Tab or a click elsewhere leaves it, Escape leaves it as it was, and when its text changed the handler gets its ID with value 0. `input_text(id, channel, sink)` then reads what was typed (`PC_NOT_FOUND` for an ID that is not a field on the page or menu). It is the only way the text reaches the plugin, so a secret field's text is read once and kept by the plugin, not the page.
+- A choice (`PC_SETTINGS_ITEM_CHOICE`, since 1.9) shows 2 to 250 options (`PC_MAX_CHOICES`; the first 1.9 hosts took 16), the lines of `label` (each 1 to 60 characters), with the one numbered `checked` (from 0) chosen. Two or three short options are buttons beside the row's title; more are a dropdown, whose list opens over the page under it (over it, near the window's foot), is moved through with the arrow keys, Page Up and Down and Enter, closes on Escape or a click elsewhere, and from eight options has a search field that takes what is typed. Picking another sends its ID with the option's number. Publish the rows again with the new choice, as for a switch.
 - `set_handler(handler, user)` receives events: a button's ID with value 0, a switch's ID with its new state, and `"composer"` with the conversation's channel ID when the plugin's composer button is clicked. Events run on a host worker thread, never Phoenix's UI thread, so the handler may block (for example on a hardware key); none are delivered once the plugin is draining.
 - `set_composer(channel, state, tooltip)` shows the plugin's button in the message composer of `channel`, or of every DM and group DM without a state of its own when `channel` is 0: `PC_COMPOSER_NEUTRAL`, `ACTIVE`, `WARNING` or `DANGER`, or `HIDDEN` to remove it.
 - `set_composer_icon(icon)` (since 1.8) gives the plugin's composer buttons one of Phoenix's own icons by name, such as `Keyboard` or `EyeSlash`; an empty name restores the lock. `PC_NOT_FOUND` when this Phoenix has no icon of that name. The table ends before it on older hosts: check `struct_size` (the Rust SDK returns `UNSUPPORTED`). The state still sets the colour.
 - `set_composer_menu(channel, title, subtitle, items, count)` sets what the button opens in `channel`: a dialog with the title and subtitle beside **Close**, then the rows, grouped as on the settings page. It is drawn over the window, which is dimmed behind it and does not take the mouse while it is open, except for the title bar. The button opens it; **Close** closes it, and so does leaving the conversation. A plugin that sets no menu hears of every click of its button. Its buttons and switches send their IDs with the channel. Rows that do not fit the window scroll under the title and **Close**; there is no scrollbar, so keep the rows that matter most first.
 
-The handler and composer buttons are removed when the plugin unloads. The page is not: the host remembers the page and rows a plugin last published (in `data\.pages`), and shows them while the plugin is off, starting or being restarted, so the page is the same whether or not the plugin runs. While it does not run, its switches can still be changed and its buttons, which only the plugin can answer, are left out. A switch changed then is delivered as an ordinary switch event once the plugin has published its rows and set its handler again, unless the plugin already publishes it that way. So publish the page and its rows in `start`, with each switch as the plugin has it saved, and handle switch events as at any other time. A plugin that has never run shows the page its manifest declares (see [Declared settings](#declared-settings)), or none if it declares none. In Rust: `host.settings()?.publish_page(title, description)?`, `.set_items(&[SettingsItem::Section { .. }, SettingsItem::Button { .. }])?`, `unsafe { .set_handler(Some(on_event), user) }?` and `.set_composer(channel, COMPOSER_ACTIVE, "Encrypted")?`.
+The handler and composer buttons are removed when the plugin unloads. The page is not: the host remembers the page and rows a plugin last published (in `data\.pages`), and shows them while the plugin is off, starting or being restarted, so the page is the same whether or not the plugin runs. While it does not run, its switches and dropdowns can still be changed; its text fields show what they held, and its buttons, which only the plugin can answer, are left out. A switch or a choice changed then is delivered as an ordinary event once the plugin has published its rows and set its handler again, unless the plugin already publishes it that way. So publish the page and its rows in `start`, with each switch and choice as the plugin has it saved, and handle their events as at any other time. A plugin that has never run shows the page its manifest declares (see [Declared settings](#declared-settings)), or none if it declares none. In Rust: `host.settings()?.publish_page(title, description)?`, `.set_items(&[SettingsItem::Section { .. }, SettingsItem::Button { .. }])?`, `unsafe { .set_handler(Some(on_event), user) }?` and `.set_composer(channel, COMPOSER_ACTIVE, "Encrypted")?`.
 
 ### `protoncord.features` v1 (`features`)
 
@@ -333,7 +335,7 @@ Emoji items go in the message's menu the same way, only when it was opened on a 
 
 `PC_MENU_ROLE` (8) is new too: hosts before it return `PC_INVALID_ARGUMENT` for it. Phoenix's own menu of a role in a profile has only Copy Role ID; the role mention menu also has Open in Server Settings when you can manage roles. `guild_id` is `null` when Phoenix has not loaded the role: a profile's role is clicked without its server, which the host looks up. With `messages: read_selected` a role's object also has `name` and `color` (`#rrggbb`, `null` for none). Both are `null` when Phoenix has not loaded the role.
 
-IDs are strings. `set_items` with a kind whose place this build could not find returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Developer** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
+IDs are strings. `set_items` with a kind whose place this build could not find returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Diagnostics** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
 
 With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type`, `flags`, `stickers` and `attachments`, and the image, link or emoji is given. A sticker is `{"id", "name"}`. An attachment is `{"id", "filename", "url", "content_type", "size"}`; `content_type` is `null` when Discord gave none, and at most 10 are listed. Without the permission there is no `media`, `link`, `emoji`, `stickers` or `attachments`. Conversations Secure Messaging protects never give their `content`, attachments, image, link or emoji.
 
@@ -362,7 +364,7 @@ In Rust: `host.send_hooks()?.set(|outgoing| ...)` with `Outgoing { account, chan
 Changes what Phoenix sends to Discord's API before it leaves.
 
 - `set_rules(rules, count)` replaces the plugin's rules (at most 64). A rule (`pc_request_rule_v1`) is a route and an action. The route is a path on Discord's API without the `/api/v9` prefix, such as `/science` or `/channels/*/typing`: a segment that is a lone asterisk matches any one segment, and the query is ignored. `PC_REQUEST_EMPTY` sends the request with every list in its JSON body emptied, so Discord still gets a well-formed request with nothing in it. `PC_REQUEST_STOP` keeps the request from reaching Discord: it goes to a route that does not exist and fails there. When rules from several plugins match, stopping wins. An empty list removes the plugin's rules.
-- `set_flags(flags)` switches on changes that are not about one route. `PC_REQUESTS_NO_METRICS` stops Phoenix recording performance metrics, so its reports to `/metrics/v2` stop. `PC_UNSUPPORTED` when this Phoenix build has no place to make the change: **ProtonnCord → Developer** says why.
+- `set_flags(flags)` switches on changes that are not about one route. `PC_REQUESTS_NO_METRICS` stops Phoenix recording performance metrics, so its reports to `/metrics/v2` stop. `PC_UNSUPPORTED` when this Phoenix build has no place to make the change: **ProtonnCord → Diagnostics** says why.
 
 Rules and flags end when the plugin unloads. Needs `discord: requests`.
 
@@ -375,7 +377,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 - `set(tweak, value)` turns the tweak on for the plugin, or changes its value: at most `PC_MAX_TWEAK_VALUE` (256) bytes, and `""` for a tweak that takes none. When several plugins ask for the same tweak, the latest value is used.
 - `clear(tweak)` turns it off for the plugin.
 
-`PC_NOT_FOUND` for a name the host does not know, `PC_UNSUPPORTED` when this Phoenix build has no place to make the change (**ProtonnCord → Developer** says why, and `protoncord.features` reports each tweak as the site `client.<name>`), `PC_DENIED` without the tweak's permission, `PC_INVALID_ARGUMENT` for a value it does not take.
+`PC_NOT_FOUND` for a name the host does not know, `PC_UNSUPPORTED` when this Phoenix build has no place to make the change (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports each tweak as the site `client.<name>`), `PC_DENIED` without the tweak's permission, `PC_INVALID_ARGUMENT` for a value it does not take.
 
 | Tweak | Value | Needs | What it does |
 |---|---|---|---|
@@ -411,7 +413,7 @@ Slash commands of the plugin's own, listed in Phoenix's slash-command list besid
 - a description: 1 to 100 characters on one line;
 - up to 25 options (`pc_command_option_v1`), each with a name and description like the command's, a type (`PC_COMMAND_OPTION_STRING` or `PC_COMMAND_OPTION_INTEGER`) and whether it is required. Required options come first.
 
-A count of 0 or a `NULL` `run` removes the commands. `PC_CONFLICT` when a built-in command or another plugin's has one of the names, `PC_UNSUPPORTED` when this Phoenix build has no place for them (**ProtonnCord → Developer** says why).
+A count of 0 or a `NULL` `run` removes the commands. `PC_CONFLICT` when a built-in command or another plugin's has one of the names, `PC_UNSUPPORTED` when this Phoenix build has no place for them (**ProtonnCord → Diagnostics** says why).
 
 When the user sends one, `run` gets the conversation's ID, the command's name, and the options the user gave as a JSON object by name: text as strings, whole numbers as numbers. It returns one of:
 
@@ -584,7 +586,7 @@ Events arrive in the order Phoenix applied them, one at a time, on a thread of t
 
 `set_notification_rules(rules)` replaces the plugin's rules for Phoenix's own notifications, as JSON: `{"silence": ["user id", ...], "once": {"dms": true, "groups": false}, "ignore_calls": ["id", ...]}`. Messages from a silenced user show no notification, play no sound and do not count toward unread or mention badges; they still show in chat. A DM or group DM under `once` notifies for its first message, and stays quiet until the account reads it (Phoenix sends a read receipt, or another device's arrives) or writes in it. A call in a DM or group DM whose channel ID is under `ignore_calls`, or in a DM with a user listed there, does not ring the account: the host takes the account out of the call's `ringing` before Phoenix applies `CALL_CREATE` or `CALL_UPDATE`, so Phoenix shows no incoming call and plays no ring. Nothing is sent; the others see it ring unanswered. Phoenix is asked first: the rules only take away what it would have shown. The rules of every plugin add up. `{}` clears them, and so does unloading. Needs `discord: notifications`; `PC_INVALID_ARGUMENT` for anything else in the JSON, and `PC_UNSUPPORTED` when this Phoenix build's notification hooks were not found.
 
-`PC_UNSUPPORTED` when this Phoenix build has no place to read events from: **ProtonnCord → Developer** says why.
+`PC_UNSUPPORTED` when this Phoenix build has no place to read events from: **ProtonnCord → Diagnostics** says why.
 
 In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, `.notify(title, body, sound, volume)`, `.lookup(NAMED_USER, id)` and `.list(NAMED_GUILD)`, which return the JSON as a `String`, and `.set_notification_rules(json)`.
 
@@ -601,7 +603,7 @@ How Phoenix offers emojis, stickers and GIFs, changed by rules. The host applies
 | `gif_picker` | `{"pick": "insert"}` | Picking a GIF puts its link in the message box at the cursor, and nothing is sent. Phoenix puts it in itself. `"send"` is Phoenix's own way. |
 | `sticker_picker` | `{"pick": "insert"}` | Picking a sticker, in the picker or from the suggestions while typing, closes the picker, sends nothing and types the sticker's link (`https://media.discordapp.net/stickers/<id>.<png, gif or json>`) into the message box a moment later. The pick is the user's click: the plugin needs neither `messages: rewrite` nor a click of its own, as `insert_text` does. `"send"` is Phoenix's own way. |
 
-When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for text that is not such an object, such as an unknown key; `PC_UNSUPPORTED` when this Phoenix build has no place for a rule (**ProtonnCord → Developer** says why, and `protoncord.features` reports the sites `expressions.emoji_autocomplete`, `expressions.gif_pick` and `expressions.sticker_pick`). Needs `discord: interface`.
+When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for text that is not such an object, such as an unknown key; `PC_UNSUPPORTED` when this Phoenix build has no place for a rule (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports the sites `expressions.emoji_autocomplete`, `expressions.gif_pick` and `expressions.sticker_pick`). Needs `discord: interface`.
 
 In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "none"}, "gif_picker": {"pick": "insert"}}"#)?` and `.clear()?`.
 
@@ -652,7 +654,7 @@ The channel open in Phoenix's main view, and the channel Phoenix opens when it s
 - `watch(handler, user)` sets, or with `NULL` removes, the plugin's watcher. It is called with the channel open now, then with each channel the user opens, on a host thread of the plugin's own; Phoenix never waits for it. A channel opened beside the main view does not count. The return value is ignored. The watch ends when the plugin unloads. Needs `account: conversations`.
 - `set_start_channel(channel)` names the channel Phoenix opens when it next starts, as a `discord://-/channels/@me/<channel>` link would; 0 clears it. It stays until changed and is used only while the plugin is switched on. A start with a link or a share of its own (`discord://...`, `--url`, `--share-...`) keeps it. Needs `discord: interface`.
 
-A plugin cannot yet move the running window to a channel: Phoenix opens one only from inside its own interface code, and links it is handed go to whichever Phoenix owns the shared data folder. `PC_UNSUPPORTED` when this Phoenix build has no channel operation (**ProtonnCord → Developer** says why).
+A plugin cannot yet move the running window to a channel: Phoenix opens one only from inside its own interface code, and links it is handed go to whichever Phoenix owns the shared data folder. `PC_UNSUPPORTED` when this Phoenix build has no channel operation (**ProtonnCord → Diagnostics** says why).
 
 In Rust: `host.navigation()?` with `current()` (`Option<u64>`), `watch(|channel| ...)`, `unwatch()` and `set_start_channel(channel)`.
 
@@ -666,7 +668,7 @@ Setting or removing a hook sends the presence again, so the change shows within 
 
 `get(sink)` writes the last presence sent, with the hooks' changes, or returns `PC_NOT_FOUND` before Phoenix has sent one. Needs `discord: requests`.
 
-Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. `PC_UNSUPPORTED` when this Phoenix build has no gateway presence (**ProtonnCord → Developer** says why). `protoncord.features` reports the site `presence.gateway`.
+Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. `PC_UNSUPPORTED` when this Phoenix build has no gateway presence (**ProtonnCord → Diagnostics** says why). `protoncord.features` reports the site `presence.gateway`.
 
 In Rust: `host.presence()?.set(|presence| ...)` with `Presence { account, json }`, returning `Option<String>`; `.clear()`, `.refresh()` and `.get()`. The kit's `presence` module edits the list (`presence::edit(json, |activities| ...)`), names the types, leaves activities out (`presence::without(json, is_spotify)`), and has `Toggle`, a plugin whose composer button hides some activities, which GameActivityToggle and SpotifyActivityToggle are.
 
@@ -705,7 +707,7 @@ Phoenix shows the edit when Discord tells it, as it does an edit made on another
 - `PC_NOT_FOUND` when Discord has no such message; `PC_INVALID_STATE` before Phoenix has signed in.
 - The call waits for Discord's answer, so a plugin calls it from a menu click or a task, not while it must answer quickly.
 
-`jump(channel, message)` moves Phoenix's main view to `message` in `channel` and marks it, as a click on a reply's quote does. For a channel that is not open, Phoenix's client is asked to open it, but the window does not follow yet: it stays on the channel it shows (see [Navigation](phoenix-internals.md#navigation-implemented-nativehostsrcnavigationrs)). 0 shows the channel's newest messages. Phoenix shows the messages around any ID, so the channel's own ID shows its first messages. It returns once Phoenix has been asked. Needs `discord: interface`. `PC_UNSUPPORTED` when this Phoenix build cannot move chat (**ProtonnCord → Developer**, site `chat.jump`); `PC_INVALID_STATE` before Phoenix has a window.
+`jump(channel, message)` moves Phoenix's main view to `message` in `channel` and marks it, as a click on a reply's quote does. For a channel that is not open, Phoenix's client is asked to open it, but the window does not follow yet: it stays on the channel it shows (see [Navigation](phoenix-internals.md#navigation-implemented-nativehostsrcnavigationrs)). 0 shows the channel's newest messages. Phoenix shows the messages around any ID, so the channel's own ID shows its first messages. It returns once Phoenix has been asked. Needs `discord: interface`. `PC_UNSUPPORTED` when this Phoenix build cannot move chat (**ProtonnCord → Diagnostics**, site `chat.jump`); `PC_INVALID_STATE` before Phoenix has a window.
 
 `history(channel, query, sink)` writes up to `PC_MAX_CHAT_HISTORY` (50) of a channel's messages as Discord's JSON array, newest first. `query` is a JSON object with at most one of `before`, `after` or `around` (a message ID, as a string or a number) and a `limit` from 1 to 50; `{}` gives the newest 50.
 
@@ -725,7 +727,7 @@ Phoenix's sounds: notifications, ringing, voice and the rest.
 - `use_sound(name, other)` makes Phoenix play its own sound `other` wherever it plays the sound `name`, such as `call_ringing_beat` for `call_ringing`, until the plugin gives an empty `other` or unloads. Both are sound names as above; a name Phoenix has no sound for plays nothing. When two plugins set one sound, the later one plays, whether a file or another sound. It was appended to the table in 1.9: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on an older host). Needs `discord: notifications`.
 - `choose_file(name, bytes)` shows the Windows Open dialog for a sound file and writes its name and contents to the two sinks. The user picks the file; the plugin sees only that one. `PC_CANCELLED` when the user closes it, `PC_INVALID_ARGUMENT` for a file that is not a sound or is too large, `PC_CONFLICT` with two of the plugin's dialogs open. It waits for the user, so call it from a button, not while Phoenix waits. Needs `discord: notifications` and `desktop: dialogs`, as every window of the host's a plugin opens.
 
-The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). `PC_UNSUPPORTED` when this Phoenix build's sound loader was not found (**ProtonnCord → Developer** says why).
+The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). `PC_UNSUPPORTED` when this Phoenix build's sound loader was not found (**ProtonnCord → Diagnostics** says why).
 
 In Rust: `host.audio()?` with `set_sound(name, bytes)`, `use_sound(name, other)` and `choose_file()` (`Option<ChosenFile>`); `sound_kind(bytes)` names a file's kind.
 
@@ -740,7 +742,7 @@ The files the user attaches to a message, before they are uploaded.
 - Phoenix may have changed a file before the hook sees it: it converts some images to WebP and keeps their name.
 - The message waits for the hook: a plugin that keeps it waiting more than 20 seconds is ended, and the file goes as it was.
 
-The hook ends when the plugin unloads. Needs `messages: rewrite` and `messages: files`. The interface is `PC_UNSUPPORTED` when this Phoenix build's send path was not found (**ProtonnCord → Developer** says why).
+The hook ends when the plugin unloads. Needs `messages: rewrite` and `messages: files`. The interface is `PC_UNSUPPORTED` when this Phoenix build's send path was not found (**ProtonnCord → Diagnostics** says why).
 
 In Rust: `host.uploads()?.set(|file| ...)` with `Upload { account, channel, name, mime, bytes, spoiler }`, returning `Option<Replacement { name, bytes }>`, and `.clear()`. `is_upload_name` and `file_extension` help with names.
 
@@ -753,7 +755,7 @@ Servers, their roles, and the roles of their members, as Phoenix holds them. Not
 - `guilds(sink)`: every server Phoenix holds, `[{"id", "name"}]` by name.
 - `channel(channel, sink)`: `id`, `guild_id` (`null` for a DM), `name` and `type`, Discord's channel type. `PC_NOT_FOUND` for a channel the host has not seen.
 
-`PC_UNSUPPORTED` when this Phoenix build's client state cannot be read (**ProtonnCord → Developer** says why). Needs `account: conversations`.
+`PC_UNSUPPORTED` when this Phoenix build's client state cannot be read (**ProtonnCord → Diagnostics** says why). Needs `account: conversations`.
 
 It is a new table, not added to an older one, at interface index 31.
 
@@ -792,7 +794,7 @@ It returns `PC_MEMBER_LIST_PASS`, or `PC_MEMBER_LIST_CHANGE` having written a JS
 
 Decorators from several plugins run in the order they were set, each given the name the one before it left; a later colour wins, tags are drawn in order, and the last `subtitle` given wins. Tags are part of the name: they take its colour and its display name font, and a row too narrow for both cuts them off with an ellipsis, as Phoenix cuts long names. A name Phoenix draws with a role's gradient keeps the gradient whatever colour is answered.
 
-The list never waits for a decorator. It is asked on the host's own threads once for each revision of a member (the name, colour, status, roles, presence, timeout and channel), and the row is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every row: call it when the plugin's options change, or as a time it shows moves on. A plugin that keeps a decorator waiting more than three seconds is ended. The headings of the list (a role's, **Online**, **Offline**) are not decorated. The decorator ends when the plugin unloads. Needs `account: conversations` and `discord: interface`; `refresh` needs `discord: interface`. Without the member list in this Phoenix build the interface is not offered (**ProtonnCord → Developer** says why). The line under the name is a separate part, **Member list lines**: without it in a build, `subtitle` is ignored and the rest still works.
+The list never waits for a decorator. It is asked on the host's own threads once for each revision of a member (the name, colour, status, roles, presence, timeout and channel), and the row is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every row: call it when the plugin's options change, or as a time it shows moves on. A plugin that keeps a decorator waiting more than three seconds is ended. The headings of the list (a role's, **Online**, **Offline**) are not decorated. The decorator ends when the plugin unloads. Needs `account: conversations` and `discord: interface`; `refresh` needs `discord: interface`. Without the member list in this Phoenix build the interface is not offered (**ProtonnCord → Diagnostics** says why). The line under the name is a separate part, **Member list lines**: without it in a build, `subtitle` is ignored and the rest still works.
 
 In Rust: `host.member_list()?.set(|row| ...)` with `Listed { guild, member, channel, json }`, returning `Option<String>`, and `host.member_list()?.refresh()`. The `member_list` module of `protonncord-plugin-kit` reads the JSON into a `Listed` (with `Presence` and `Role`s) and `iso_millis` reads a time such as `communication_disabled_until`; answers are written with the `header` module's `Decoration`, whose `time` is ignored here, and whose `subtitle` is used only here.
 
@@ -805,7 +807,7 @@ The channel list of a server: a plugin can show its channels under other names. 
 
 Phoenix builds the list on its own threads whenever something in it changes: a message, someone joining a voice channel, the channel opened. Answers are kept, so a namer is asked about a channel once per name. A channel not asked about yet waits for its answer a short while (150 ms); when a namer is slower, the list is built with Phoenix's name and shows the answer from its next build. The same goes for `refresh()` and for removing the namer: the list shows the new names, or Phoenix's own, the next time Phoenix builds it, which in a busy server is within seconds. The namer runs on a host thread; a plugin that keeps it waiting more than three seconds is ended. It ends when the plugin unloads. `set_channel_namer` needs `discord: interface` and `account: conversations`.
 
-`PC_UNSUPPORTED` when this Phoenix build's channel list was not found (**ProtonnCord → Developer** says why, and `protoncord.features` reports the interface).
+`PC_UNSUPPORTED` when this Phoenix build's channel list was not found (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports the interface).
 
 It is a new table, not added to an older one, at interface index 41.
 

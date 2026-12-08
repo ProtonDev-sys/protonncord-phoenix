@@ -448,7 +448,7 @@ pub(crate) fn page_changed(id: &str) {
     };
     let heard = HANDLERS.read().unwrap_or_else(PoisonError::into_inner).contains_key(id);
     for (item, value) in remembered::published(id, &page, heard) {
-        dispatch(id, &item, 0, u8::from(value));
+        dispatch(id, &item, 0, value);
     }
 }
 
@@ -472,6 +472,12 @@ fn shown_page(id: &str) -> Option<(ExtensionPage, bool)> {
 /// when it next runs. `false` if the page has no such switch.
 fn switch_later(id: &str, item: &str, value: bool) -> bool {
     remembered::switched(id, declared_page(id).as_ref(), item, value)
+}
+
+/// Chooses an option of a page whose plugin is not running: the plugin is
+/// told when it next runs. `false` if the page has no such choice.
+fn choose_later(id: &str, item: &str, index: u8) -> bool {
+    remembered::chose(id, declared_page(id).as_ref(), item, index)
 }
 
 /// Removes an unloaded plugin's settings page, UI handler and composer

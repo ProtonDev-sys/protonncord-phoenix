@@ -7,18 +7,17 @@ Everything a tool does, it does as you, through the Discord running on your comp
 ## Set it up
 
 1. In Discord, open **ProtonnCord > Plugins > DiscordMCP**, switch it on and allow its permissions.
-2. Under **Connect a tool** on that page, copy the entry for your tool and add it to the tool's MCP configuration. It runs `node` with the `server.mjs` the plugin keeps in its data folder, so [Node.js](https://nodejs.org) 18 or newer must be installed.
+2. Under **Connect a tool** on that page, copy the entry for your tool and add it to the tool's MCP configuration. It runs `protonncord-discord-mcp.exe`, a small program installed beside the plugin; nothing else needs installing.
 
 The entries look like this, with your own path:
 
 ```json
-{ "mcpServers": { "discord": { "command": "node", "args": ["C:\\Users\\you\\AppData\\Roaming\\ProtonnCord\\data\\protonncord.discord-mcp\\server.mjs"] } } }
+{ "mcpServers": { "discord": { "command": "C:\\Users\\you\\AppData\\Roaming\\ProtonnCord\\plugins\\protonncord.discord-mcp\\protonncord-discord-mcp.exe", "args": [] } } }
 ```
 
 ```toml
 [mcp_servers.discord]
-command = "node"
-args = ['C:\Users\you\AppData\Roaming\ProtonnCord\data\protonncord.discord-mcp\server.mjs']
+command = 'C:\Users\you\AppData\Roaming\ProtonnCord\plugins\protonncord.discord-mcp\protonncord-discord-mcp.exe'
 ```
 
 Discord must be running for the tools to work. The page says whether a tool is connected.
@@ -62,11 +61,13 @@ Requests are paced: about five reads a second and one change a second after a sh
 
 ## How it works
 
-A plugin runs in a sandbox with no sockets, so it cannot be a server. The MCP server is `server.mjs`, a script with no dependencies that your AI tool starts and talks to over standard input and output. The plugin writes it into its data folder (`%APPDATA%\ProtonnCord\data\protonncord.discord-mcp`) and keeps it up to date. The two pass files in that folder: the script writes a request into `requests`, the plugin answers in `responses`. Each request carries the secret in `config.json`, and one older than 30 seconds is never acted on, so nothing asked while Discord was closed happens later.
+A plugin runs in a sandbox with no sockets, so it cannot be a server. The MCP server is `protonncord-discord-mcp.exe` (`native/plugins/discord-mcp/server`), a program your AI tool starts and talks to over standard input and output. ProtonnCord installs it beside the plugin and updates it with it. The two pass files in the plugin's data folder (`%APPDATA%\ProtonnCord\data\protonncord.discord-mcp`): the server writes a request into `requests`, the plugin answers in `responses`. Each request carries the secret in `config.json`, and one older than 30 seconds is never acted on, so nothing asked while Discord was closed happens later.
 
-The plugin sorts each request by what it does (`native/plugins/discord-mcp/src/rules.rs`), checks the switch, and hands it to the host's `actions.request`, which makes it with the session it borrows from Discord. Events come from `protoncord.events`. Files are uploaded and downloaded by the script itself, straight to and from Discord's file servers with the links Discord hands out; downloads go to `downloads` in the same folder.
+The plugin sorts each request by what it does (`native/plugins/discord-mcp/src/rules.rs`), checks the switch, and hands it to the host's `actions.request`, which makes it with the session it borrows from Discord. Events come from `protoncord.events`. Files are uploaded and downloaded by the server itself, straight to and from Discord's file servers with the links Discord hands out; downloads go to `downloads` in the same folder. Those are the only requests it makes, and neither carries anything of your account.
 
-Set `PROTONNCORD_DISCORD_MCP_DIR` to point the script at another folder.
+What a tool sends is checked against the tool's schema before anything is asked: an ID is 15 to 20 digits, a number is within its range, and an argument the tool does not have is refused, with the reason for the tool to read.
+
+Set `PROTONNCORD_DISCORD_MCP_DIR` to point the server at another folder.
 
 ## Tools
 
