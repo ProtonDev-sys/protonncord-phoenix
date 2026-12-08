@@ -751,7 +751,7 @@ pub(crate) fn log(logger: &Logger) {
         Ok(()) => logger.line(
             "settings",
             "INFO",
-            "native ProtonnCord settings page installed with Plugins, Themes and Developer sidebar group",
+            "native ProtonnCord settings page installed with Plugins, Themes and Diagnostics sidebar group",
         ),
         Err(error) => logger.line("settings", "ERROR", error),
     }

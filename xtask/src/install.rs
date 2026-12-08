@@ -102,9 +102,9 @@ fn payload() -> Result<Payload> {
     }
     for plugin in folders(&files::root().join("native").join("plugins"), "plugin.json") {
         let folder = plugin.file_name().expect("a folder").to_string_lossy().into_owned();
-        let (manifest, library, bytes) = built_plugin(&plugin)?;
-        payload.files.push((format!("plugins/{folder}/plugin.json"), manifest));
-        payload.files.push((format!("plugins/{folder}/{library}"), bytes));
+        for (name, bytes) in built_plugin(&plugin)? {
+            payload.files.push((format!("plugins/{folder}/{name}"), bytes));
+        }
     }
     for theme in folders(&files::root().join("themes"), "theme.json") {
         let folder = theme.file_name().expect("a folder").to_string_lossy().into_owned();
@@ -143,18 +143,23 @@ fn folders(root: &Path, marker: &str) -> Vec<PathBuf> {
     folders
 }
 
-/// The manifest of the plugin in `source`, and its library as built.
-fn built_plugin(source: &Path) -> Result<(Vec<u8>, String, Vec<u8>)> {
+/// The files of the plugin in `source` by name: its manifest, and as
+/// built its library and the programs its manifest says come with it.
+fn built_plugin(source: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let path = source.join("plugin.json");
     let manifest = fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let text = String::from_utf8_lossy(&manifest);
-    let library = serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
-        .ok()
-        .and_then(|manifest| manifest.get("library")?.as_str().map(str::to_owned))
-        .ok_or_else(|| format!("{} has no library", path.display()))?;
-    let built = files::release().join(&library);
-    let bytes = fs::read(&built).map_err(|error| format!("cannot read {}: {error}", built.display()))?;
-    Ok((manifest, library, bytes))
+    let named = serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
+        .map_err(|error| format!("{} is not a manifest: {error}", path.display()))?;
+    let library = named.get("library").and_then(|library| library.as_str()).ok_or_else(|| format!("{} has no library", path.display()))?;
+    let programs = named.get("programs").and_then(|programs| programs.as_array()).into_iter().flatten().filter_map(|name| name.as_str());
+    let mut files = Vec::new();
+    for name in std::iter::once(library).chain(programs) {
+        let built = files::release().join(name);
+        files.push((name.to_owned(), fs::read(&built).map_err(|error| format!("cannot read {}: {error}", built.display()))?));
+    }
+    files.insert(0, ("plugin.json".to_owned(), manifest));
+    Ok(files)
 }
 
 /// Builds `native/plugins/<name>` into the plugins folder. A running
@@ -164,13 +169,12 @@ pub fn plugin(name: &str) -> Result {
     if !source.join("plugin.json").is_file() {
         return Err(format!("{} has no plugin.json", source.display()));
     }
-    let manifest = source.join("Cargo.toml");
-    files::cargo(&[
-        "build",
-        "--release",
-        "--manifest-path",
-        &manifest.to_string_lossy(),
-    ])?;
+    // The plugin, and the programs that come with it if it has any.
+    for manifest in [source.join("Cargo.toml"), source.join("server").join("Cargo.toml")] {
+        if manifest.is_file() {
+            files::cargo(&["build", "--release", "--manifest-path", &manifest.to_string_lossy()])?;
+        }
+    }
     let installed = install_plugin(&source, &files::home()?.join("plugins"))?;
     println!("Installed {}", installed.display());
     Ok(())
@@ -206,8 +210,9 @@ fn migrate(home: &Path) -> Result {
 /// it is approved here, as switching it on in settings would, so it runs
 /// without being asked about again.
 pub fn install_plugin(source: &Path, plugins: &Path) -> Result<PathBuf> {
-    let (manifest, library, bytes) = built_plugin(source)?;
-    installer::plugin(&[("plugin.json", &manifest), (&library, &bytes)], plugins, true)
+    let files = built_plugin(source)?;
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    installer::plugin(&files, plugins, true)
 }
 
 /// A runtime's console tool from before the runtime in use was named in a

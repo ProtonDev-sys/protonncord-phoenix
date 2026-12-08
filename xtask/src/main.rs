@@ -9,6 +9,7 @@ mod headless;
 mod install;
 mod live;
 mod looks;
+mod mcp;
 mod phoenix;
 mod release;
 mod screen;
@@ -61,7 +62,7 @@ Usage: cargo xtask <command>
                        test DM: a dialog over the dimmed window that keeps the
                        mouse from what is under it, and scrolls; sends nothing
   live-translate       Pick languages in Translate's menu, send and translate in the @Protonn test DM
-  live-mcp             Drive DiscordMCP's tool server as an AI tool would, in the @Protonn test DM (needs Node.js)
+  live-mcp             Drive DiscordMCP's tool server as an AI tool would, in the @Protonn test DM
   live-open [plugin..] Open the @Protonn test DM with only those bundled plugins on, and
                        say whether its messages loaded; sends nothing
   live-soak [lines]    Send lines (12) in the @Protonn test DM with no plugin on; fails

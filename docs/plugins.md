@@ -16,7 +16,7 @@ Use **Edit settings file** to change the source language, target language, model
 
 ## DiscordMCP
 
-AI tools that speak MCP (Claude, Codex, Cursor and the like) use your Discord as you: read and search, send and react, organise the server bar, follow conversations as they happen and, if you allow it, moderate. Each kind of action has its own switch on the plugin's page, pings are off until you turn them on, and nothing ever signs in, changes the account's security or spends money. Copy the entry for your tool from **Connect a tool** on the page; it needs Node.js. Setup, the switches and all the tools are in [DiscordMCP](discord-mcp.md).
+AI tools that speak MCP (Claude, Codex, Cursor and the like) use your Discord as you: read and search, send and react, organise the server bar, follow conversations as they happen and, if you allow it, moderate. Each kind of action has its own switch on the plugin's page, pings are off until you turn them on, and nothing ever signs in, changes the account's security or spends money. Copy the entry for your tool from **Connect a tool** on the page; the server it starts is installed with the plugin. Setup, the switches and all the tools are in [DiscordMCP](discord-mcp.md).
 
 ## Questify
 
@@ -652,6 +652,6 @@ Links matching your patterns get a background colour. Patterns are separated by 
 
 ## Checking the runtime
 
-**ProtonnCord → Developer** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
+**ProtonnCord → Diagnostics** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
 
 It replaces the Diagnostics plugin of earlier builds, which `cargo xtask install` removes from the plugins folder.

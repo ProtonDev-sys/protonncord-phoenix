@@ -28,8 +28,8 @@ pub fn run() -> Result {
     println!("Started Phoenix PID {}", phoenix.pid);
     for line in [
         "removed the Phoenix account access gate",
-        "Plugins, Themes and Developer sidebar group",
-        "verified native sidebar entries: ProtonnCord / Plugins / Themes / Developer",
+        "Plugins, Themes and Diagnostics sidebar group",
+        "verified native sidebar entries: ProtonnCord / Plugins / Themes / Diagnostics",
         // A wrench, found by name in Phoenix's own table of icons.
         "found the Developer page's icon",
         "[protoncord.diagnostics] published settings page",

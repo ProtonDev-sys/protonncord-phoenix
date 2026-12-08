@@ -209,10 +209,11 @@ fn object(text: &[u8], what: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// Installs one plugin into `plugins\<id>`: its manifest and library, as
-/// `files` has them by name. Whether the user had it switched on is kept.
-/// The library is written before the manifest, so a running host never
-/// sees a manifest that names a library that is not there.
+/// Installs one plugin into `plugins\<id>`: its manifest, its library and
+/// the programs its manifest says come with it, as `files` has them by
+/// name. Whether the user had it switched on is kept. The library is
+/// written before the manifest, so a running host never sees a manifest
+/// that names a library that is not there.
 pub fn plugin(files: &[(&str, &[u8])], plugins: &Path, approve: bool) -> Result<PathBuf, String> {
     let file = |name: &str| files.iter().find(|(file, _)| *file == name).map(|(_, bytes)| *bytes);
     let manifest_bytes = file("plugin.json").ok_or("a plugin has no plugin.json")?;
@@ -247,6 +248,17 @@ pub fn plugin(files: &[(&str, &[u8])], plugins: &Path, approve: bool) -> Result<
     let target = destination.join(&library);
     if fs::read(&target).ok().as_deref() != Some(bytes) {
         replace(&target, bytes).map_err(|error| told("write", &target, error))?;
+    }
+    // What comes with it for something else to run, which may be running.
+    let programs: Vec<String> =
+        manifest.get("programs").and_then(Value::as_array).into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect();
+    for program in &programs {
+        if !plain(program) || *program == library || program == "plugin.json" {
+            return Err(format!("the plugin {id} names a program {program:?} that is not named as one is"));
+        }
+        let bytes = file(program).ok_or_else(|| format!("the plugin {id} came without {program}"))?;
+        let target = destination.join(program);
+        replace_program(&target, bytes).map_err(|error| told("write", &target, error))?;
     }
     if approve {
         let data = plugins.parent().ok_or("the plugins folder has no parent")?.join("data");
@@ -545,6 +557,31 @@ mod tests {
             assert!(plugin(&[("plugin.json", manifest.as_bytes()), ("x.dll", b"x")], &plugins, false).is_err(), "{id}");
         }
         assert!(plugin(&[("plugin.json", br#"{"id":"a.b","library":"..\\x.dll"}"#)], &plugins, false).is_err());
+        clean(&places);
+    }
+
+    #[test]
+    fn the_programs_a_plugin_names_are_installed_beside_it() {
+        let places = places("programs");
+        let plugins = places.home.join("plugins");
+        let manifest = br#"{"id":"with.tool","library":"x.dll","programs":["tool.exe"]}"#;
+        let folder = plugin(&[("plugin.json", manifest), ("x.dll", b"x"), ("tool.exe", b"one")], &plugins, false).unwrap();
+        assert_eq!(fs::read(folder.join("tool.exe")).unwrap(), b"one");
+        // A newer one takes its place, and the same one again is left as it is.
+        plugin(&[("plugin.json", manifest), ("x.dll", b"x"), ("tool.exe", b"two")], &plugins, false).unwrap();
+        plugin(&[("plugin.json", manifest), ("x.dll", b"x"), ("tool.exe", b"two")], &plugins, false).unwrap();
+        assert_eq!(fs::read(folder.join("tool.exe")).unwrap(), b"two");
+        let left: Vec<String> = fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+        // It comes whole or not at all, and names only files of its own folder.
+        let error = plugin(&[("plugin.json", manifest), ("x.dll", b"x")], &plugins, false).unwrap_err();
+        assert!(error.contains("came without tool.exe"), "{error}");
+        for name in ["..\\\\tool.exe", "a/tool.exe", "", "x.dll", "plugin.json"] {
+            let manifest = format!(r#"{{"id":"with.tool","library":"x.dll","programs":["{name}"]}}"#);
+            let files: [(&str, &[u8]); 3] = [("plugin.json", manifest.as_bytes()), ("x.dll", b"x"), ("tool.exe", b"three")];
+            assert!(plugin(&files, &plugins, false).unwrap_err().contains("not named as one is"), "{name}");
+        }
+        assert_eq!(fs::read(folder.join("tool.exe")).unwrap(), b"two");
         clean(&places);
     }
 
