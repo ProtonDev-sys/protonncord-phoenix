@@ -7,6 +7,7 @@
 
 use super::locate::Gpui;
 use super::overlay::{ELEMENT_NAME, ELEMENT_NAME_STRING, Overlay};
+use super::placed::What;
 use super::sidebar::{self, Page};
 use super::{action_error, catalog, set_action_error, set_plugin_enabled};
 use crate::plugins::PluginReport;
@@ -351,6 +352,26 @@ impl Builders {
         // SAFETY: the locator checked the byte lies in the Interactivity.
         unsafe { interactivity.add(offset).write(BLOCK_MOUSE) };
         true
+    }
+
+    /// Has Phoenix say where it lays `div` out, as `what` (see
+    /// [`super::placed`]). The `Div` gets a hitbox, which takes nothing
+    /// from what is under it; it cannot also [`Builders::occlude`].
+    /// `false` where Phoenix cannot be asked.
+    fn place(&self, div: &Div, what: What<'static>) -> bool {
+        let (Some(offset), Some(interactivity)) = (self.hitbox_behavior, self.interactivity(div)) else {
+            return false;
+        };
+        let Some(tag) = super::placed::tag(what) else { return false };
+        // SAFETY: the locator checked the byte lies in the Interactivity;
+        // the hook on `insert_hitbox` takes the tag out again.
+        unsafe { interactivity.add(offset).write(tag) };
+        true
+    }
+
+    /// Whether [`Builders::place`] places anything.
+    fn places(&self) -> bool {
+        self.hitbox_behavior.is_some() && super::placed::available()
     }
 
     /// Lets `div` scroll what does not fit in it, keeping its place from
@@ -1029,7 +1050,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 secret,
                 list: list.then_some(select_key as super::field::List),
             };
-            super::field::focus(key, kind);
+            super::field::clicked(key, kind);
             crate::palette::refresh_windows(app);
             return;
         }
@@ -1302,6 +1323,28 @@ mod tests {
     }
 
     #[test]
+    fn the_option_under_the_mouse_is_counted_from_the_first_drawn() {
+        // The fourth option is the first drawn, at 200 down; each is 32
+        // tall with a pixel under it.
+        assert_eq!(option_at(200.0, 32.0, 3, 20, 200.0), Some(3));
+        assert_eq!(option_at(200.0, 32.0, 3, 20, 232.9), Some(3));
+        assert_eq!(option_at(200.0, 32.0, 3, 20, 233.0), Some(4));
+        // Scrolled by the wheel, the first drawn is above what is seen.
+        assert_eq!(option_at(101.0, 32.0, 3, 20, 200.0), Some(6));
+        // Above the list, and past its last option.
+        assert_eq!(option_at(200.0, 32.0, 3, 20, 199.0), None);
+        assert_eq!(option_at(200.0, 32.0, 3, 5, 270.0), None);
+        assert_eq!(option_at(200.0, 0.0, 3, 20, 210.0), None);
+    }
+
+    #[test]
+    fn a_colour_laid_on_another_is_solid_and_between_the_two() {
+        assert_eq!(laid(0x0000_00ff, 0xffff_ffff, 0.0), 0x0000_00ff);
+        assert_eq!(laid(0x0000_00ff, 0xffff_ffff, 1.0), 0xffff_ffff);
+        assert_eq!(laid(0x2020_2000, 0x6040_2080, 0.5), 0x4030_20ff);
+    }
+
+    #[test]
     fn a_few_short_options_are_buttons_and_the_rest_a_dropdown() {
         let options = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
         assert!(few_options(&options(&["Light", "Dark"])));
@@ -1446,6 +1489,23 @@ mod tone {
         let [hue, saturation, lightness, _] = colour;
         [hue, saturation, lightness, alpha.to_bits()]
     }
+    /// The token `over` laid on the menu's own colour, `share` of it
+    /// seen: one solid colour.
+    fn on_floating(over: &str, fallback: u32, share: f32) -> [u32; 4] {
+        let solid = |name: &str, fallback: u32| crate::settings::colour(name).unwrap_or(fallback) | 0xff;
+        rgba_to_hsla(super::laid(solid("background-surface-high", 0x2c2d_32ff), solid(over, fallback), share))
+    }
+    /// A menu's option under the mouse, or the one the keyboard is on.
+    pub(super) fn lit() -> [u32; 4] {
+        on_floating("text-default", 0xdfe0_e2ff, 0.1)
+    }
+    /// The option that is chosen, and the same under the mouse.
+    pub(super) fn picked() -> [u32; 4] {
+        on_floating("background-brand", 0x5865_f2ff, 0.3)
+    }
+    pub(super) fn picked_lit() -> [u32; 4] {
+        on_floating("background-brand", 0x5865_f2ff, 0.44)
+    }
 }
 
 /// A theme's colours for its preview, each `0xRRGGBBAA`.
@@ -1489,6 +1549,16 @@ impl Preview {
     }
 }
 
+/// The colour `over` laid on `under`, `share` of it seen, each
+/// `0xRRGGBBAA`: solid.
+fn laid(under: u32, over: u32, share: f32) -> u32 {
+    let mixed = |shift: u32| {
+        let (under, over) = (((under >> shift) & 0xff) as f32, ((over >> shift) & 0xff) as f32);
+        ((under + (over - under) * share).round() as u32).min(0xff) << shift
+    };
+    mixed(24) | mixed(16) | mixed(8) | 0xff
+}
+
 /// `rgba` with its alpha scaled by `alpha`, as GPUI's `Hsla` bits.
 fn faded(rgba: u32, alpha: f32) -> [u32; 4] {
     let [hue, saturation, lightness, own] = rgba_to_hsla(rgba);
@@ -1509,6 +1579,16 @@ struct OpenSelect {
     resting: usize,
     /// The first option drawn: the list follows the marked one down.
     first: usize,
+    /// The option the mouse is on, counted as `marked` is, until a key
+    /// moves the mark: it is the one lit, and the one Enter takes.
+    hovered: Option<usize>,
+    /// Where the mouse last was, in the pixels pages are laid out in.
+    pointer: Option<(f32, f32)>,
+    /// The wheel has moved the list since a key last did.
+    wheeled: bool,
+    /// How often the list was put back where the keys have it: each time
+    /// it scrolls afresh, from its top.
+    scrolls: u8,
     /// What each option listed does, as its registered action.
     actions: Vec<u64>,
     /// Whether the list is over its dropdown, not under it: the click
@@ -1563,9 +1643,23 @@ fn select_opens_up() -> bool {
 /// that move in a list.
 fn open_select(key: &'static str, height: f32) {
     let up = super::field::room_below_click().is_some_and(|room| room < height + ROOM_UNDER);
-    *open_select_lock() = Some(OpenSelect { key, query: String::new(), marked: None, resting: 0, first: 0, actions: Vec::new(), up });
+    *open_select_lock() = Some(OpenSelect {
+        key,
+        query: String::new(),
+        marked: None,
+        resting: 0,
+        first: 0,
+        hovered: None,
+        pointer: None,
+        wheeled: false,
+        scrolls: 0,
+        actions: Vec::new(),
+        up,
+    });
     CLICKED_SELECT.store(true, AtomicOrdering::Release);
     super::field::watch_clicks(select_click);
+    super::field::watch_mouse(select_mouse);
+    super::placed::watch(select_moved);
     let search = select_search(key);
     super::field::clear(search);
     super::field::focus(search, super::field::Kind { commit: None, secret: false, list: Some(select_key) });
@@ -1581,6 +1675,81 @@ fn select_click(released: bool) {
     if !CLICKED_SELECT.swap(true, AtomicOrdering::AcqRel) && open_select_lock().is_some() {
         close_select();
         crate::palette::refresh_windows_ui();
+        crate::window::refresh();
+    }
+}
+
+/// The option of the open list `open` that the point is on, counted down
+/// the list as it is shown. The options are one height and scroll
+/// together, so where the first one drawn is says where each is.
+fn option_under(open: &OpenSelect, x: f32, y: f32) -> Option<usize> {
+    super::placed::place(What::Options(open.key)).filter(|shown| shown.holds(x, y))?;
+    let top = super::placed::place(What::FirstOption(open.key))?;
+    option_at(top.top, top.height, open.first, open.actions.len(), y)
+}
+
+/// Which of `count` options a point `y` down the window is on, when the
+/// one numbered `first` has its top at `top` and each is `height` tall
+/// with [`OPTION_GAP`] under it.
+fn option_at(top: f32, height: f32, first: usize, count: usize, y: f32) -> Option<usize> {
+    let down = y - top;
+    if down < 0.0 || height <= 0.0 {
+        return None;
+    }
+    let under = first + (down / (height + OPTION_GAP)) as usize;
+    (under < count).then_some(under)
+}
+
+/// Lights the option under the mouse. Whether the list is to be drawn
+/// again.
+fn hover(open: &mut OpenSelect) -> bool {
+    let Some(under) = open.pointer.and_then(|(x, y)| option_under(open, x, y)) else {
+        return false;
+    };
+    let lit = open.hovered.or(open.marked).unwrap_or(open.resting);
+    open.hovered = Some(under);
+    under != lit
+}
+
+/// The mouse in Phoenix's window while a list is open.
+fn select_mouse(did: super::field::Mouse) {
+    use super::field::Mouse;
+    let changed = {
+        let mut guard = open_select_lock();
+        let Some(open) = guard.as_mut() else { return };
+        match did {
+            Mouse::Wheeled => {
+                open.wheeled = true;
+                false
+            }
+            Mouse::Left => {
+                open.pointer = None;
+                false
+            }
+            // Windows also says the mouse moved when it has not.
+            Mouse::Moved(x, y) if open.pointer == Some((x, y)) => false,
+            Mouse::Moved(x, y) => {
+                open.pointer = Some((x, y));
+                hover(open)
+            }
+        }
+    };
+    if changed {
+        crate::palette::refresh_windows_ui();
+        crate::window::refresh();
+    }
+}
+
+/// Phoenix laid something out somewhere new: when that is the open list's
+/// options, moved by the wheel, another one is under the mouse. This runs
+/// while Phoenix draws, so the redraw is only asked for.
+fn select_moved(what: What<'static>) {
+    let changed = {
+        let mut guard = open_select_lock();
+        let Some(open) = guard.as_mut() else { return };
+        open.wheeled && what == What::FirstOption(open.key) && hover(open)
+    };
+    if changed {
         crate::window::refresh();
     }
 }
@@ -1610,7 +1779,8 @@ fn select_key(key: super::field::ListKey) {
     let take = {
         let mut guard = open_select_lock();
         let Some(open) = guard.as_mut() else { return };
-        let marked = open.marked.unwrap_or(open.resting);
+        // From the option that is lit: the mouse's, while it is on one.
+        let marked = open.hovered.take().or(open.marked).unwrap_or(open.resting);
         match key {
             ListKey::Take => open.actions.get(marked).copied().map(Some),
             ListKey::Close => Some(None),
@@ -1618,6 +1788,11 @@ fn select_key(key: super::field::ListKey) {
                 let marked = moved(marked, open.actions.len(), key);
                 open.marked = Some(marked);
                 open.first = first_shown(open.first, marked);
+                // Where the wheel left the list, the marked option may be
+                // out of view: the list starts again from `first`.
+                if std::mem::take(&mut open.wheeled) {
+                    open.scrolls = open.scrolls.wrapping_add(1);
+                }
                 None
             }
         }
@@ -1878,36 +2053,50 @@ impl Builders {
             (list, String::new())
         };
         let matches = select_matches(select.options, select.chosen, &query, select.searched());
-        // What the keyboard marks, and from where the list is drawn.
-        let (marked, first) = {
+        // The option that is lit, from where the list is drawn, and which
+        // of its scrolls this is.
+        let (lit, first, scrolls) = {
             let mut guard = open_select_lock();
             let Some(open) = guard.as_mut().filter(|open| open.key == select.key) else { return None };
             if open.query != query {
                 open.query = query.clone();
                 open.marked = None;
+                open.hovered = None;
                 open.first = 0;
+                open.wheeled = false;
+                open.scrolls = open.scrolls.wrapping_add(1);
             }
             open.actions = matches.iter().map(|&index| register(action(index))).collect();
             // Until a key moves it, the mark is on the chosen option.
             open.resting = matches.iter().position(|&index| select.chosen == Some(index)).unwrap_or(0);
-            let marked = open.marked.unwrap_or(open.resting).min(matches.len().saturating_sub(1));
+            let last = matches.len().saturating_sub(1);
+            let marked = open.marked.unwrap_or(open.resting).min(last);
             if open.marked.is_some() {
                 open.first = first_shown(open.first, marked);
             }
-            (marked, open.first.min(matches.len().saturating_sub(1)))
+            // The mouse's option while it is on one, else the keyboard's.
+            let lit = open.hovered.filter(|&hovered| hovered <= last).unwrap_or(marked);
+            (lit, open.first.min(last), open.scrolls % 8)
         };
         if matches.is_empty() {
             return Some(self.child(list, self.small("Nothing matches")));
         }
         let rows = self.column(OPTION_GAP);
-        if self.scroll(&rows, &format!("protonncord-select-list-{}", select.key)) {
+        // A list put back where the keys have it scrolls under another
+        // name, from its top; a few names, used in turn.
+        if self.scroll(&rows, &format!("protonncord-select-list-{}-{scrolls}", select.key)) {
             // A `SizeRefinement` is width, then height.
             let height = OPTIONS_SHOWN as f32 * (OPTION_HEIGHT + OPTION_GAP) - OPTION_GAP;
             self.set_style(&rows, self.found.max_size + 8, px(height));
         }
+        // Where the options are says which one the mouse is on.
+        self.place(&rows, What::Options(select.key));
         let rows = matches.iter().enumerate().skip(first).fold(rows, |rows, (place, &index)| {
             let id = format!("protonncord-option-{}-{index}", select.key);
-            let row = self.option_row(&id, &select.options[index], select.chosen == Some(index), place == marked, action(index));
+            let row = self.option_row(&id, &select.options[index], select.chosen == Some(index), place == lit, action(index));
+            if place == first {
+                self.place(&row, What::FirstOption(select.key));
+            }
             self.child(rows, row)
         });
         Some(self.child(list, rows))
@@ -1915,14 +2104,16 @@ impl Builders {
 
     /// An option in a dropdown's list: a row of the list with the option's
     /// name at its start and a tick at its end when it is the chosen one.
-    /// A row rests flat in the list, lightens under the mouse, and is
-    /// outlined when the keyboard is on it.
+    /// A row rests flat in the list, and is `lit` under the mouse or when
+    /// the keyboard is on it.
     ///
     /// Phoenix has no button without a face, so the click is taken by one
-    /// of its quiet buttons under a cover in the list's own colour: enough
-    /// of the cover is seen through for the button's lightening under the
-    /// mouse to show, and too little for the button to look like one.
-    fn option_row(&self, id: &str, label: &str, chosen: bool, marked: bool, action: Action) -> Div {
+    /// of its quiet buttons under a cover that hides it: the list's own
+    /// colour, or the colour of a lit or chosen row. Where Phoenix cannot
+    /// say which option the mouse is on, the cover is seen through instead,
+    /// enough for the button's own lightening under the mouse to show, and
+    /// the keyboard's option is outlined.
+    fn option_row(&self, id: &str, label: &str, chosen: bool, lit: bool, action: Action) -> Div {
         // Mana's ButtonSize::Small.
         const SMALL: u8 = 1;
         const POSITION_ABSOLUTE: u8 = 1;
@@ -1934,20 +2125,29 @@ impl Builders {
         if let Some(offset) = self.size {
             button.write(offset, SMALL);
         }
+        let placed = self.places();
         let holder = self.column(0.0);
         self.set_edges(&holder, self.found.corner_radii, 8.0);
-        if marked {
+        if lit && !placed {
             self.outline(&holder, 1.0, tone::chosen());
         }
         let holder = self.child_button(holder, button);
-        // The cover: over the button, with no hitbox of its own.
+        // The cover: over the button, with no hitbox of its own. Its
+        // corners are tighter than the button's, so none of it shows.
         let cover = self.div();
         self.set_style(&cover, self.found.position, POSITION_ABSOLUTE);
         self.set_style(&cover, self.found.inset, [px(0.0); 4]);
-        self.set_edges(&cover, self.found.corner_radii, 8.0);
+        self.set_edges(&cover, self.found.corner_radii, if placed { 6.0 } else { 8.0 });
         self.paint(
             &cover,
-            if chosen { tone::seen_through(tone::chosen(), 0.22) } else { tone::seen_through(tone::floating(), 0.6) },
+            match (placed, chosen, lit) {
+                (true, false, false) => tone::floating(),
+                (true, false, true) => tone::lit(),
+                (true, true, false) => tone::picked(),
+                (true, true, true) => tone::picked_lit(),
+                (false, true, _) => tone::seen_through(tone::chosen(), 0.22),
+                (false, false, _) => tone::seen_through(tone::floating(), 0.6),
+            },
         );
         let holder = self.child(holder, cover);
         let layer = self.row(8.0);
@@ -2000,6 +2200,9 @@ impl Builders {
         let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
         let view = super::field::view(key, width - 2.0 * INSET - 6.0, secret);
         let holder = self.column(0.0);
+        // Where the field and its text are says where in the text a click
+        // is.
+        self.place(&holder, What::Field(key));
         self.set_edges(&holder, self.found.corner_radii, 8.0);
         self.outline(
             &holder,
@@ -2023,25 +2226,32 @@ impl Builders {
         if let Some((_, overflow)) = self.scroll {
             self.set_style(&layer, overflow, [HIDDEN; 2]);
         }
-        let caret = || self.bar(2.0, 20.0, tone::caret());
+        let caret = || self.bar(super::field::BAR, 20.0, tone::caret());
         let layer = if view.empty {
             // The caret stands where the first character will.
             let layer = if view.focused { self.child(layer, caret()) } else { layer };
             self.child(layer, self.small(placeholder))
         } else {
-            let layer = if view.before.is_empty() { layer } else { self.child(layer, self.piece(&view.before)) };
-            let layer = if !view.selected.is_empty() {
+            // The text by itself, as wide as it is drawn.
+            let text = self.row(0.0);
+            self.set_style(&text, self.found.justify_content, START);
+            // Some(0.0): it does not shrink.
+            self.set_style(&text, self.found.flex_shrink, 1u64);
+            self.place(&text, What::Text(key));
+            let text = if view.before.is_empty() { text } else { self.child(text, self.piece(&view.before)) };
+            let text = if !view.selected.is_empty() {
                 let selected = self.column(0.0);
                 self.set_edges(&selected, self.found.corner_radii, 3.0);
                 self.paint(&selected, tone::selection());
                 self.set_style(&selected, self.found.flex_shrink, 1u64);
-                self.child(layer, self.child(selected, self.piece(&view.selected)))
+                self.child(text, self.child(selected, self.piece(&view.selected)))
             } else if view.focused {
-                self.child(layer, caret())
+                self.child(text, caret())
             } else {
-                layer
+                text
             };
-            if view.after.is_empty() { layer } else { self.child(layer, self.piece(&view.after)) }
+            let text = if view.after.is_empty() { text } else { self.child(text, self.piece(&view.after)) };
+            self.child(layer, text)
         };
         self.child(holder, layer)
     }

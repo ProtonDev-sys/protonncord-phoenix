@@ -5675,8 +5675,15 @@ const TEST_CHANNEL: &str = "alerts";
 /// name heads its list of channels. Nothing but the test server is opened.
 fn open_the_test_server(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, (i32, i32))> {
     let (window, opened) = crate::live::open_conversation(phoenix, captures, name)?;
+    Ok((window, switch_to_the_test_server(window, &opened, captures, name)?))
+}
+
+/// Opens the test server's channel from a window that shows the list of
+/// direct messages, as `opened` is of it. Returns where the server's name
+/// heads its list of channels.
+pub(crate) fn switch_to_the_test_server(window: HWND, opened: &screen::Capture, captures: &Path, name: &str) -> Result<(i32, i32)> {
     let server = squeezed(TEST_SERVER);
-    let find = screen::read_text(&opened)?
+    let find = screen::read_text(opened)?
         .into_iter()
         .find(|line| line.x < opened.width / 3 && squeezed(&line.text).contains("findorstart"))
         .ok_or("no \"Find or start a conversation\" button")?;
@@ -5728,7 +5735,7 @@ fn open_the_test_server(phoenix: &Phoenix, captures: &Path, name: &str) -> Resul
         .into_iter()
         .find(|line| line.x < shown.width / 3 && line.y < shown.height / 6 && squeezed(&line.text).contains(&server))
         .ok_or_else(|| format!("\"{TEST_SERVER}\" did not open; see {name}-server.bmp"))?;
-    Ok((window, header.center()))
+    Ok(header.center())
 }
 
 fn copy_a_channel_mention(phoenix: &Phoenix, captures: &Path) -> Result {

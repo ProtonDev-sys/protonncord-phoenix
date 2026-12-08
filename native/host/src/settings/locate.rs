@@ -1181,9 +1181,10 @@ mod tests {
         // What a dialog over the window is made with.
         let overlay = &settings_plan.overlay;
         eprintln!(
-            "dialog: deferred {:#x} hitbox behavior {:#x} element id {:#x} overflow {:#x}",
+            "dialog: deferred {:#x} hitbox behavior {:#x} insert_hitbox {:#x} element id {:#x} overflow {:#x}",
             rva(overlay.deferred.clone().unwrap()),
             overlay.hitbox_behavior.clone().unwrap(),
+            rva(overlay.insert_hitbox.clone().unwrap()),
             overlay.element_id.clone().unwrap(),
             gpui.overflow.unwrap(),
         );

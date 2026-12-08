@@ -121,6 +121,9 @@ pub(crate) fn phoenix_settings_page(
     ui.read(name)
 }
 
+/// The End key.
+const VK_END: usize = 0x23;
+
 impl Ui<'_> {
     /// Captures the window, saves the capture under `name`, and reads it.
     pub(crate) fn read(&self, name: &str) -> Result<(Capture, Vec<Line>)> {
@@ -390,9 +393,175 @@ impl Ui<'_> {
         screen::click(self.window, x, y);
         thread::sleep(Duration::from_millis(400));
         if !shown.starts_with("Search") {
+            // The click put the caret where it landed in the text.
+            screen::press_key(self.window, VK_END, 0x4f);
             screen::press_backspace(self.window, shown.chars().count());
         }
         screen::type_text(self.window, text);
+        Ok(())
+    }
+
+    /// The text now in the field that showed `was`: the line that starts
+    /// where that one did, once it reads something `test` passes.
+    fn field_at(&self, was: &Line, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (capture, mut lines) = self.read(name)?;
+            lines.extend(self.read_closely(&capture)?);
+            let found = lines.iter().find(|line| (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12 && test(&line.text));
+            if let Some(found) = found {
+                return Ok(found.clone());
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(&format!("the field does not show {what}"), name, &lines));
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
+
+    /// Waits until no line reads `text`.
+    fn gone(&self, text: &str, what: &str, name: &str) -> Result {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, lines) = self.read(name)?;
+            if !lines.iter().any(|line| line.text == text) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(what, name, &lines));
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
+
+    /// Opens the dropdown that shows `dropdown`, whose list is longer than
+    /// what is seen of it, and checks the light stays under a mouse that
+    /// does not move while the wheel turns the list under it. Told from
+    /// the colours alone: one row's height of the list is lit, where the
+    /// mouse is, before the wheel turns and after.
+    fn wheel_keeps_light(&self, dropdown: &Line, name: &str) -> Result {
+        let (x, y) = dropdown.center();
+        screen::click(self.window, x, y);
+        // The options are under the list's search field, in the dropdown's
+        // column; what the page shows under the list is further apart.
+        let options = |lines: &[Line]| {
+            let mut options: Vec<Line> =
+                lines.iter().filter(|line| line.y > dropdown.bottom + 60 && (line.x - dropdown.x).abs() < 30).cloned().collect();
+            options.sort_by_key(|line| line.y);
+            if options.len() > 2 {
+                let step = options[1].center().1 - options[0].center().1;
+                let apart = |pair: &[Line]| {
+                    let gap = pair[1].center().1 - pair[0].center().1;
+                    gap * 10 > step * 13 || gap * 10 < step * 7
+                };
+                let end = options.windows(2).position(apart).map_or(options.len(), |at| at + 1);
+                options.truncate(end);
+            }
+            options
+        };
+        let open = format!("{name}-open");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let listed = loop {
+            let (_, lines) = self.read(&open)?;
+            let listed = options(&lines);
+            if listed.len() >= 5 {
+                break listed;
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure("the dropdown lists fewer than five options", &open, &lines));
+            }
+            thread::sleep(Duration::from_millis(400));
+        };
+        let step = listed[1].center().1 - listed[0].center().1;
+        let (top, bottom) = (listed[0].y - 4, listed[listed.len() - 1].bottom + 4);
+        // Right of the options' names, where nothing is written.
+        let column = dropdown.x + 200;
+        let differs = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(&a, b)| (i32::from(a) - i32::from(b)).abs()).sum::<i32>() > 12;
+        let (px, py) = listed[2].center();
+        screen::hover(self.window, px, py);
+        thread::sleep(Duration::from_millis(700));
+        let (held, _) = self.read(&format!("{name}-held"))?;
+        let lit = held.pixel(column, py);
+        let rest = held.pixel(column, listed[4].center().1);
+        let lit_rows = |capture: &Capture| (top..bottom).filter(|&y| !differs(capture.pixel(column, y), lit)).count() as i32;
+        let one_row = |rows: i32| rows * 10 >= step * 6 && rows * 10 <= step * 14;
+        screen::scroll(self.window, px, py, -1);
+        thread::sleep(Duration::from_millis(900));
+        let (turned, _) = self.read(&format!("{name}-turned"))?;
+        screen::press_escape(self.window);
+        thread::sleep(Duration::from_millis(500));
+        if !differs(lit, rest) || !one_row(lit_rows(&held)) {
+            return Err(format!(
+                "the option under the mouse is not the one lit: {lit:?} under it, {rest:?} two below, {} lit rows of pixels where an option is {step} high; see {name}-held.bmp",
+                lit_rows(&held)
+            ));
+        }
+        // The names moved: the list did turn.
+        let moved = (top..bottom)
+            .flat_map(|y| (dropdown.x..dropdown.x + 120).step_by(2).map(move |x| (x, y)))
+            .filter(|&(x, y)| differs(held.pixel(x, y), turned.pixel(x, y)))
+            .count();
+        if moved < 200 {
+            return Err(format!("the wheel did not turn the dropdown's list; see {name}-held.bmp and {name}-turned.bmp"));
+        }
+        if differs(turned.pixel(column, py), lit) || !one_row(lit_rows(&turned)) {
+            return Err(format!(
+                "the light left the mouse when the wheel turned the list: {:?} under it, where {lit:?} is lit, and {} lit rows of pixels where an option is {step} high; see {name}-turned.bmp",
+                turned.pixel(column, py),
+                lit_rows(&turned)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Opens the dropdown that shows `dropdown` and checks its list marks
+    /// the option under the mouse: `first` is lit while the mouse is on
+    /// it and `second` is not, and the other way round once it moves.
+    /// Leaves the list closed.
+    fn hover_lights(&self, dropdown: &Line, first: &str, second: &str, name: &str) -> Result {
+        let (x, y) = dropdown.center();
+        screen::click(self.window, x, y);
+        let find = |lines: &[Line], text: &str| {
+            lines
+                .iter()
+                .filter(|line| line.y > dropdown.bottom && loose(&line.text) == loose(text))
+                .min_by_key(|line| line.y)
+                .cloned()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (one, two) = loop {
+            let (_, lines) = self.read(&format!("{name}-open"))?;
+            if let (Some(one), Some(two)) = (find(&lines, first), find(&lines, second)) {
+                break (one, two);
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(&format!("the dropdown does not list {first} and {second}"), &format!("{name}-open"), &lines));
+            }
+            thread::sleep(Duration::from_millis(400));
+        };
+        // A point of each option's row right of its name, where nothing
+        // is written.
+        let beside = |line: &Line| (line.x + 150, line.center().1);
+        let colours = |capture: &Capture| (capture.pixel(beside(&one).0, beside(&one).1), capture.pixel(beside(&two).0, beside(&two).1));
+        let differs = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(&a, b)| (i32::from(a) - i32::from(b)).abs()).sum::<i32>() > 12;
+        let over = |line: &Line, name: &str| -> Result<([u8; 3], [u8; 3])> {
+            let (x, y) = line.center();
+            screen::hover(self.window, x, y);
+            thread::sleep(Duration::from_millis(700));
+            Ok(colours(&self.read(name)?.0))
+        };
+        let (lit_one, rest_two) = over(&one, &format!("{name}-first"))?;
+        let (rest_one, lit_two) = over(&two, &format!("{name}-second"))?;
+        screen::press_escape(self.window);
+        thread::sleep(Duration::from_millis(500));
+        if !differs(lit_one, rest_one) || !differs(lit_two, rest_two) {
+            return Err(format!(
+                "the option under the mouse is not lit: {first} is {lit_one:?} under it and {rest_one:?} beside it, {second} {lit_two:?} and {rest_two:?}; see {name}-first.bmp and {name}-second.bmp"
+            ));
+        }
+        if differs(rest_one, rest_two) {
+            return Err(format!("two options that are not under the mouse differ: {rest_one:?} and {rest_two:?}; see {name}-second.bmp"));
+        }
         Ok(())
     }
 
@@ -464,6 +633,8 @@ impl Ui<'_> {
         thread::sleep(Duration::from_millis(400));
         // A placeholder is not text: an empty field has nothing to erase.
         if !matches!(field.text.as_str(), "Type here" | "Paste it here") {
+            // The click put the caret where it landed in the text.
+            screen::press_key(self.window, VK_END, 0x4f);
             screen::press_backspace(self.window, field.text.chars().count() + 4);
         }
         screen::type_text(self.window, text);
@@ -503,7 +674,10 @@ impl Ui<'_> {
         let open = format!("{name}-open");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let (_, lines) = self.read(&open)?;
+            // Read again enlarged: a short option, such as "OpenAI", loses
+            // a letter in the reading of the whole window now and then.
+            let (capture, mut lines) = self.read(&open)?;
+            lines.extend(self.read_closely(&capture)?);
             let listed = lines
                 .iter()
                 .filter(|line| line.y > dropdown.bottom && line.right > dropdown.x - 260 && loose(&line.text) == loose(option))
@@ -1103,6 +1277,9 @@ pub fn shots() -> Result {
     // Translate is on here.
     let every = |text: &str| loose(text) == loose("All plugins");
     let states = ui.wait_for(every, "the dropdown of plugins on and off", "plugins-reset")?;
+    // An open list lights the option the mouse is on.
+    ui.hover_lights(&states, "Turned on", "Turned off", "plugins-hover")?;
+    println!("A dropdown's list lights the option under the mouse.");
     ui.choose_from(&states, "on and off", "", "Turned on", "plugins-on")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins-on")?;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1138,6 +1315,87 @@ pub fn shots() -> Result {
     screen::type_text(ui.window, "transl");
     ui.wait_for(|text| text == "Translate", "Translate found by the search again", "plugins-search")?;
     println!("Ctrl+A selects a field's text, and typing replaces it.");
+    // The mouse works in a field as in any other. With the same word in
+    // it twice, the middle of what is drawn is between the two: a press
+    // there puts the caret after the first, and nowhere else leaves one
+    // "transl" when half the text is taken out.
+    const VK_DELETE: usize = 0x2e;
+    // The field has the keyboard, and its caret may be read as a letter.
+    let typed = |text: &str| text.starts_with("transl") && text.chars().count() <= 8;
+    let field = ui.wait_for(typed, "the search with what was typed", "field-mouse")?;
+    let twice = |name: &str| -> Result<Line> {
+        screen::press_with_control(ui.phoenix.pid, ui.window, VK_A, 0x1e)?;
+        screen::type_text(ui.window, "transltransl");
+        ui.gone("Translate", "the search for one word twice still finds Translate", name)?;
+        ui.field_at(&field, |text| text.chars().count() >= 10, "the word twice", name)
+    };
+    let found = |what: &str, name: &str| {
+        ui.wait_for(|text| text == "Translate", what, name).map_err(|error| format!("{what} did not leave \"transl\": {error}"))
+    };
+    // Dragged from the middle past the end, the second half is selected.
+    let text = twice("field-drag-right")?;
+    let (middle, level) = text.center();
+    screen::press_and_move(ui.window, (middle, level), (text.right + 40, level));
+    thread::sleep(Duration::from_millis(400));
+    ui.read("field-dragged-right")?;
+    screen::press_key(ui.window, VK_DELETE, 0x53);
+    found("deleting what a drag from the middle to the end selected", "field-drag-right-deleted")?;
+    // Dragged from the middle back past the start, the first half is.
+    let text = twice("field-drag-left")?;
+    let (middle, level) = text.center();
+    screen::press_and_move(ui.window, (middle, level), (text.x - 10, level));
+    thread::sleep(Duration::from_millis(400));
+    ui.read("field-dragged-left")?;
+    screen::press_key(ui.window, VK_DELETE, 0x53);
+    found("deleting what a drag from the middle to the start selected", "field-drag-left-deleted")?;
+    // A field without the keyboard takes it with a click, the caret where
+    // the click was: Shift+End selects from there to the end.
+    let text = twice("field-click")?;
+    screen::press_enter(ui.window);
+    thread::sleep(Duration::from_millis(400));
+    let (middle, level) = text.center();
+    screen::click(ui.window, middle, level);
+    thread::sleep(Duration::from_millis(600));
+    screen::press_with_shift(ui.phoenix.pid, ui.window, VK_END, 0x4f)?;
+    ui.read("field-clicked")?;
+    screen::press_key(ui.window, VK_DELETE, 0x53);
+    found("deleting from where a click put the caret to the end", "field-click-deleted")?;
+    // Shift and a click select from the caret, at the end of what was
+    // typed, back to the click.
+    let text = twice("field-shift-click")?;
+    let (middle, level) = text.center();
+    screen::hold_shift(ui.phoenix.pid, ui.window, true)?;
+    screen::click(ui.window, middle, level);
+    thread::sleep(Duration::from_millis(400));
+    screen::hold_shift(ui.phoenix.pid, ui.window, false)?;
+    ui.read("field-shift-clicked")?;
+    screen::press_key(ui.window, VK_DELETE, 0x53);
+    found("deleting from a Shift+click back from the caret", "field-shift-click-deleted")?;
+    // A double click selects the word under it.
+    screen::press_with_control(ui.phoenix.pid, ui.window, VK_A, 0x1e)?;
+    screen::type_text(ui.window, "zzzz transl");
+    ui.gone("Translate", "the search for two words still finds Translate", "field-word")?;
+    let text = ui.field_at(&field, |text| loose(text).starts_with("zzzz"), "the two words", "field-word")?;
+    screen::double_click(ui.window, text.x + (text.right - text.x) / 8, text.center().1);
+    thread::sleep(Duration::from_millis(400));
+    ui.read("field-word-selected")?;
+    screen::press_key(ui.window, VK_DELETE, 0x53);
+    found("deleting the word a double click selected", "field-word-deleted")?;
+    // A third click takes everything: what is typed next replaces it.
+    screen::triple_click(ui.window, field.x + 24, field.center().1);
+    thread::sleep(Duration::from_millis(400));
+    ui.read("field-all-selected")?;
+    screen::type_text(ui.window, "animal");
+    ui.wait_for(|text| text == "Animalese", "what was typed over a triple click", "field-all-replaced")?;
+    ui.gone("Translate", "typing after a triple click added to the search", "field-all-replaced")?;
+    // Keys pressed, where the steps above posted characters: Phoenix's own
+    // loop makes the characters of them, as it does of a keyboard's keys.
+    screen::press_with_control(ui.phoenix.pid, ui.window, VK_A, 0x1e)?;
+    screen::type_keys(ui.window, "transl");
+    ui.wait_for(|text| text == "Translate", "what its letter keys typed into the search", "field-keys")?;
+    ui.gone("Animalese", "letter keys typed after what was selected", "field-keys")?;
+    println!("Letter keys pressed in a field type their letters, as a keyboard's do.");
+    println!("A click puts a field's caret where it lands, Shift+click and a drag select, a double click takes a word and a third everything.");
     ui.open("Diagnostics")?;
     ui.wait_for(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;
     ui.press("Run checks", "developer")?;
@@ -1204,6 +1462,9 @@ pub fn shots() -> Result {
     if !loose(&shown.text).starts_with(&loose("German")) {
         return Err(format!("the To dropdown shows {:?} after German was picked", shown.text));
     }
+    let from = ui.beside("From", "translate-wheel")?;
+    ui.wheel_keeps_light(&from, "translate-wheel")?;
+    println!("The light in a dropdown's list stays under the mouse while the wheel turns the list.");
     ui.choose("Translate with", "", "Google Translate", "translate-service-back")?;
     saved_has("\"provider\": \"google-free\"", "Google Translate chosen again")?;
     println!("Translate's provider and language are picked from dropdowns on its page.");

@@ -186,6 +186,11 @@ pub(crate) fn set(fonts: &Fonts) -> bool {
     true
 }
 
+/// The family chosen in place of Phoenix's for text, if one is.
+pub(crate) fn chosen_text() -> Option<&'static str> {
+    CHOSEN.read().unwrap_or_else(PoisonError::into_inner)[TEXT]
+}
+
 /// The family to draw `font` in instead, if one is chosen for its slot.
 fn replacement(font: &Font) -> Option<&'static str> {
     // SAFETY: GPUI passes a live font.

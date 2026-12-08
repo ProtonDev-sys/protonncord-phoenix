@@ -197,7 +197,77 @@ fn tour(ui: &Ui, theme: &str) {
     shot("focus");
     screen::press_escape(window);
     thread::sleep(Duration::from_millis(500));
+    // A server: its channel list, a channel and the member list. Only the
+    // test server is opened, through the quick switcher.
+    match shot("before-server") {
+        Some((shown, _)) => match crate::catalogue::switch_to_the_test_server(window, &shown, &ui.captures, &format!("{theme}-switch")) {
+            Ok((x, y)) => {
+                screen::hover(window, shown.width / 2, shown.height / 2);
+                thread::sleep(Duration::from_millis(900));
+                let server = shot("server");
+                // A channel's row under the pointer, below the server's name.
+                screen::hover(window, x, y + 120);
+                thread::sleep(Duration::from_millis(900));
+                shot("server-hover");
+                if let Some((server, lines)) = server {
+                    members(ui, theme, &server, &lines);
+                }
+            }
+            Err(error) => skip("server", &error),
+        },
+        None => skip("server", "the window could not be read"),
+    }
     settings(ui, theme);
+}
+
+/// The member list of the server shown, in `server` with its `lines`. The
+/// button left of the channel's search shows and hides it: it is shown for
+/// its captures, and left as it was found.
+fn members(ui: &Ui, theme: &str, server: &Capture, lines: &[Line]) {
+    let window = ui.window;
+    let name = format!("{theme}-server-members");
+    let Some(search) = lines.iter().find(|line| line.y < 110 && line.x > server.width / 2 && line.text.starts_with("Search")) else {
+        return println!("{name}: not captured, no search box in the channel's header");
+    };
+    let (x, y) = (search.x - 38, search.center().1);
+    // Nothing else is written down the window's right edge.
+    let listed = |capture: &Capture, lines: &[Line]| -> Vec<Line> {
+        lines.iter().filter(|line| line.x > capture.width - 300 && line.y > 110 && line.y < capture.height - 110).cloned().collect()
+    };
+    let press = || {
+        screen::click(window, x, y);
+        thread::sleep(Duration::from_millis(1500));
+        // Away from the button, whose tooltip goes.
+        screen::hover(window, server.width / 2, server.height / 2);
+        thread::sleep(Duration::from_millis(800));
+    };
+    let was = listed(server, lines).len();
+    press();
+    let Ok((mut capture, mut read)) = ui.read(&name) else { return };
+    if listed(&capture, &read).len() < was {
+        // It was shown, and the press hid it.
+        press();
+        match ui.read(&name) {
+            Ok(again) => (capture, read) = again,
+            Err(_) => return,
+        }
+    }
+    let rows = listed(&capture, &read);
+    if rows.is_empty() {
+        // Whatever the press opened instead goes.
+        screen::press_escape(window);
+        return println!("{name}: the button left of the channel's search shows no member list");
+    }
+    // A member under the pointer: under the list's first heading.
+    if let Some(member) = rows.get(1) {
+        let (mx, my) = member.center();
+        screen::hover(window, mx, my);
+        thread::sleep(Duration::from_millis(900));
+        let _ = ui.read(&format!("{theme}-server-member-hover"));
+    }
+    if was == 0 {
+        press();
+    }
 }
 
 /// User Settings, and ProtonnCord's Themes and Plugins pages in it.
