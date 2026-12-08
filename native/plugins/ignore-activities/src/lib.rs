@@ -237,7 +237,7 @@ export_plugin! {
     id: "protonncord.ignore-activities",
     name: "IgnoreActivities",
     version: "0.1.0",
-    capabilities: ["presence", "settings", "storage", "desktop", "tasks"]
+    capabilities: ["presence", "settings", "storage", "tasks"]
 }
 
 #[cfg(test)]
@@ -273,7 +273,7 @@ mod tests {
         for (index, (id, _)) in TYPES.iter().enumerate() {
             assert_eq!(items[index + 1]["id"], *id);
         }
-        assert_eq!(items[7]["id"], "names.change");
-        assert_eq!(manifest["capabilities"], json!(["presence", "settings", "storage", "desktop", "tasks"]));
+        assert_eq!(items[7]["id"], NAMES);
+        assert_eq!(manifest["capabilities"], json!(["presence", "settings", "storage", "tasks"]));
     }
 }

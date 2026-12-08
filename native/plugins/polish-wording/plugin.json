@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 8,
   "enabled": false,
-  "capabilities": ["send", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
+  "capabilities": ["send", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"] },
   "description": "Fixes apostrophes, capitals and full stops in the messages you send.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat"],
@@ -20,8 +20,10 @@
       {"kind": "switch", "id": "expandContractions", "title": "Expand contractions", "subtitle": "don't becomes do not", "checked": false},
       {"kind": "section", "title": "Capitals"},
       {"kind": "switch", "id": "fixCapitalization", "title": "Capitalize sentences", "subtitle": "And i becomes I", "checked": false},
+      {"kind": "input", "id": "blockedWords", "title": "Blocked words", "subtitle": "Never capitalized, comma separated"},
       {"kind": "section", "title": "Full stops"},
-      {"kind": "switch", "id": "fixPunctuation", "title": "Add full stops", "subtitle": "At the end of each line", "checked": false}
+      {"kind": "switch", "id": "fixPunctuation", "title": "Add full stops", "subtitle": "At the end of each line", "checked": false},
+      {"kind": "input", "id": "fixPunctuationFrequency", "title": "Full stop frequency", "subtitle": "Percent of messages, 0 to 100", "value": "100"}
     ]
   }
 }

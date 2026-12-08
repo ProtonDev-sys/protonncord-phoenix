@@ -10,16 +10,14 @@
 //! if options.handle(id, value)? { /* apply the new values */ }
 //! ```
 //!
-//! A text option is changed with a button that asks for a new line in a
-//! window of the host's, which needs the `desktop` capability and the
-//! `desktop: dialogs` permission.
+//! A text option is a text field on the page: the user types in it, and
+//! the handler is told when they leave it having changed it. A choice is
+//! one of a few names, picked from buttons or a dropdown and read as text.
 
 use super::*;
 use std::sync::{Mutex, PoisonError};
 
 const NAMESPACE: &str = "options";
-/// What the button that changes a text option is called, after its ID.
-const CHANGE_SUFFIX: &str = ".change";
 /// The longest text option kept.
 const MAX_TEXT: usize = 4000;
 
@@ -28,6 +26,15 @@ const MAX_TEXT: usize = 4000;
 pub enum Opt {
     Switch { id: &'static str, title: &'static str, subtitle: &'static str, default: bool },
     Text { id: &'static str, title: &'static str, subtitle: &'static str, default: &'static str },
+    /// One of `options` by name, kept and read as text: [`Options::text`]
+    /// gives the name chosen.
+    Choice {
+        id: &'static str,
+        title: &'static str,
+        subtitle: &'static str,
+        options: &'static [&'static str],
+        default: &'static str,
+    },
     /// A heading for the options after it.
     Section { title: &'static str, subtitle: &'static str },
 }
@@ -41,13 +48,25 @@ impl Opt {
         Self::Text { id, title, subtitle, default }
     }
 
+    /// One of `options`, 2 to [`MAX_CHOICES`] names, `default` being one
+    /// of them.
+    pub const fn choice(
+        id: &'static str,
+        title: &'static str,
+        subtitle: &'static str,
+        options: &'static [&'static str],
+        default: &'static str,
+    ) -> Self {
+        Self::Choice { id, title, subtitle, options, default }
+    }
+
     pub const fn section(title: &'static str, subtitle: &'static str) -> Self {
         Self::Section { title, subtitle }
     }
 
     fn id(&self) -> Option<&'static str> {
         match *self {
-            Self::Switch { id, .. } | Self::Text { id, .. } => Some(id),
+            Self::Switch { id, .. } | Self::Text { id, .. } | Self::Choice { id, .. } => Some(id),
             Self::Section { .. } => None,
         }
     }
@@ -57,6 +76,22 @@ impl Opt {
 enum Value {
     Switch(bool),
     Text(String),
+}
+
+/// The one of `options` that `text` names: whatever its capitals, or its
+/// first letters, as a value typed before the option was a choice may
+/// be; `default` for anything else.
+fn named(options: &[&'static str], text: &str, default: &'static str) -> &'static str {
+    let text = text.trim();
+    let starts = |option: &&&str| {
+        !text.is_empty() && option.get(..text.len()).is_some_and(|start| start.eq_ignore_ascii_case(text))
+    };
+    options
+        .iter()
+        .find(|option| option.eq_ignore_ascii_case(text))
+        .or_else(|| options.iter().find(starts))
+        .copied()
+        .unwrap_or(default)
 }
 
 /// A plugin's options and their values.
@@ -106,6 +141,10 @@ impl Options {
                 Opt::Text { default, .. } => Value::Text(
                     saved.and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_else(|| default.to_owned()),
                 ),
+                Opt::Choice { options, default, .. } => {
+                    let saved = saved.and_then(|bytes| String::from_utf8(bytes).ok());
+                    Value::Text(named(options, saved.as_deref().unwrap_or(default), default).to_owned())
+                }
                 Opt::Section { .. } => Value::Switch(false),
             });
         }
@@ -129,7 +168,8 @@ impl Options {
         self.index(id).is_some_and(|at| values[at] == Value::Switch(true))
     }
 
-    /// A text option's value; empty for an ID that is not one.
+    /// A text option's value, or the name chosen of a choice; empty for an
+    /// ID that is neither.
     pub fn text(&self, id: &str) -> String {
         let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
         match self.index(id).map(|at| &values[at]) {
@@ -161,15 +201,6 @@ impl Options {
         let extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let values = self.values.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let shown: Vec<String> = values
-            .iter()
-            .zip(self.options)
-            .map(|(value, option)| match (value, option) {
-                (Value::Text(text), Opt::Text { subtitle, .. }) => shown_text(text, subtitle),
-                _ => String::new(),
-            })
-            .collect();
-        let ids: Vec<String> = self.options.iter().map(|option| format!("{}{CHANGE_SUFFIX}", option.id().unwrap_or(""))).collect();
         let mut items = Vec::with_capacity(self.options.len() + extra.len() + 1);
         for (index, option) in self.options.iter().enumerate() {
             items.push(match *option {
@@ -177,8 +208,19 @@ impl Options {
                 Opt::Switch { id, title, subtitle, .. } => {
                     SettingsItem::Switch { id, title, subtitle, checked: values[index] == Value::Switch(true) }
                 }
-                Opt::Text { title, .. } => {
-                    SettingsItem::Button { id: &ids[index], title, subtitle: &shown[index], label: "Change" }
+                Opt::Text { id, title, subtitle, .. } => {
+                    let value = match &values[index] {
+                        Value::Text(text) => text.as_str(),
+                        Value::Switch(_) => "",
+                    };
+                    SettingsItem::Input { id, title, subtitle, value, secret: false }
+                }
+                Opt::Choice { id, title, subtitle, options, .. } => {
+                    let chosen = match &values[index] {
+                        Value::Text(text) => options.iter().position(|option| *option == text.as_str()),
+                        Value::Switch(_) => None,
+                    };
+                    SettingsItem::Choice { id, title, subtitle, options, chosen: chosen.unwrap_or(0) }
                 }
             });
         }
@@ -193,24 +235,23 @@ impl Options {
     /// value and publishes the page again. Returns whether a value changed.
     /// Call it from the settings handler, which may block.
     pub fn handle(&self, id: &str, value: u8) -> Result<bool, Status> {
-        if let Some(at) = self.index(id)
-            && matches!(self.options[at], Opt::Switch { .. })
-        {
-            return self.set(at, Value::Switch(value != 0));
-        }
-        let Some(at) = id.strip_suffix(CHANGE_SUFFIX).and_then(|id| self.index(id)) else { return Ok(false) };
-        let Opt::Text { title, .. } = self.options[at] else { return Ok(false) };
-        let asked = self.host.desktop().and_then(|desktop| desktop.ask(title, "Save", None));
-        match asked {
-            Ok(Some(text)) => {
-                let text: String = text.trim().chars().take(MAX_TEXT).collect();
-                self.set(at, Value::Text(text))
+        let Some(at) = self.index(id) else { return Ok(false) };
+        match self.options[at] {
+            Opt::Switch { .. } => self.set(at, Value::Switch(value != 0)),
+            // The field was left with other text in it: what was typed is
+            // read from the page.
+            Opt::Text { .. } => {
+                let typed = self.settings.input_text(id, 0).inspect_err(|_| {
+                    self.set_notice("What you typed could not be read.");
+                })?;
+                self.set(at, Value::Text(typed.trim().chars().take(MAX_TEXT).collect()))
             }
-            Ok(None) => Ok(false),
-            Err(status) => {
-                self.set_notice("This plugin cannot ask for text: allow it to show windows.");
-                Err(status)
-            }
+            // The number of the option picked.
+            Opt::Choice { options, .. } => match options.get(usize::from(value)) {
+                Some(option) => self.set(at, Value::Text((*option).to_owned())),
+                None => Ok(false),
+            },
+            Opt::Section { .. } => Ok(false),
         }
     }
 
@@ -259,15 +300,4 @@ impl Options {
         self.republish()?;
         Ok(true)
     }
-}
-
-/// A text option's row subtitle: what it does, then its value.
-fn shown_text(text: &str, subtitle: &str) -> String {
-    let value = if text.is_empty() {
-        "Not set".to_owned()
-    } else {
-        let short: String = text.chars().take(80).collect();
-        if short.len() < text.len() { format!("“{short}…”") } else { format!("“{short}”") }
-    };
-    if subtitle.is_empty() { value } else { format!("{subtitle} · {value}") }
 }

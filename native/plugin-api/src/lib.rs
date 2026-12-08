@@ -284,13 +284,15 @@ pub const SETTINGS_ITEM_SECTION: u32 = 3;
 /// changed the text, it sends the item's ID with value 0; read the text
 /// with [`Settings::input_text`]. Since ABI 1.9.
 pub const SETTINGS_ITEM_INPUT: u32 = 4;
-/// A row with a few options, one of them chosen: `label` is their names,
-/// one per line ([`MAX_CHOICES`] at most), and `checked` the index of the
-/// chosen one. Choosing one sends the item's ID with its index. Since ABI
-/// 1.9.
+/// A row with options, one of them chosen: `label` is their names, one per
+/// line ([`MAX_CHOICES`] at most), and `checked` the index of the chosen
+/// one. Choosing one sends the item's ID with its index. Two or three short
+/// options are buttons; more are a dropdown, searched by typing when it is
+/// long. Since ABI 1.9.
 pub const SETTINGS_ITEM_CHOICE: u32 = 5;
-/// The most options a choice row has.
-pub const MAX_CHOICES: usize = 16;
+/// The most options a choice row has. The first hosts of ABI 1.9 took 16:
+/// they refuse a page with more.
+pub const MAX_CHOICES: usize = 250;
 
 /// One row of a plugin's settings page, below its description.
 #[repr(C)]
@@ -1261,8 +1263,8 @@ pub enum SettingsItem<'a> {
         value: &'a str,
         secret: bool,
     },
-    /// A few options, one chosen; see [`SETTINGS_ITEM_CHOICE`]. Hosts before
-    /// ABI 1.9 refuse a page with one.
+    /// Options, one chosen; see [`SETTINGS_ITEM_CHOICE`]. Hosts before ABI
+    /// 1.9 refuse a page with one.
     Choice {
         id: &'a str,
         title: &'a str,

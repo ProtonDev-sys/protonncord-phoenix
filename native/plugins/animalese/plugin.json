@@ -6,13 +6,12 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"],
+  "capabilities": ["events", "navigation", "sound", "net", "tasks", "settings", "storage"],
   "permissions": {
     "messages": ["read"],
     "account": ["conversations"],
     "discord": ["notifications"],
-    "net": ["raw.githubusercontent.com"],
-    "desktop": ["dialogs"]
+    "net": ["raw.githubusercontent.com"]
   },
   "description": "Reads short messages out in Animal Crossing voices.",
   "authors": ["ProtonnCord"],
@@ -22,12 +21,12 @@
     "description": "Reads short messages out in Animal Crossing voices.",
     "items": [
       {"kind": "section", "title": "Voice"},
-      {"kind": "button", "id": "volume.change", "title": "Volume", "subtitle": "From 0 to 100", "label": "Change"},
-      {"kind": "button", "id": "speed.change", "title": "Speed", "subtitle": "From 0.5 to 1.5", "label": "Change"},
-      {"kind": "button", "id": "pitch.change", "title": "Pitch", "subtitle": "From 0.75 to 1.5", "label": "Change"},
-      {"kind": "button", "id": "voice.change", "title": "Voice", "subtitle": "high, med, low or lowest", "label": "Change"},
+      {"kind": "input", "id": "volume", "title": "Volume", "subtitle": "From 0 to 100", "value": "50"},
+      {"kind": "input", "id": "speed", "title": "Speed", "subtitle": "From 0.5 to 1.5", "value": "1"},
+      {"kind": "input", "id": "pitch", "title": "Pitch", "subtitle": "From 0.75 to 1.5", "value": "1"},
+      {"kind": "choice", "id": "voice", "title": "Voice", "options": ["High", "Medium", "Low", "Lowest"], "chosen": 0},
       {"kind": "section", "title": "Messages"},
-      {"kind": "button", "id": "length.change", "title": "Longest message", "subtitle": "In characters", "label": "Change"},
+      {"kind": "input", "id": "length", "title": "Longest message", "subtitle": "In characters", "value": "50"},
       {"kind": "switch", "id": "own", "title": "Your own messages", "checked": true}
     ]
   }

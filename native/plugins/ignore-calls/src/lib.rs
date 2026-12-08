@@ -86,7 +86,7 @@ export_plugin! {
     id: "protonncord.ignore-calls",
     name: "IgnoreCalls",
     version: "0.1.0",
-    capabilities: ["events", "settings", "storage", "desktop"]
+    capabilities: ["events", "settings", "storage"]
 }
 
 #[cfg(test)]

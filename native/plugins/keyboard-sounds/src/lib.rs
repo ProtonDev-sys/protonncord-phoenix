@@ -141,7 +141,7 @@ export_plugin! {
     id: "protonncord.keyboard-sounds",
     name: "KeyboardSounds",
     version: "0.1.0",
-    capabilities: ["sound", "net", "tasks", "settings", "storage", "desktop"]
+    capabilities: ["sound", "net", "tasks", "settings", "storage"]
 }
 
 #[cfg(test)]

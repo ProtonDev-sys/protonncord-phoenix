@@ -68,5 +68,5 @@ export_plugin! {
     id: "protonncord.custom-idle",
     name: "CustomIdle",
     version: "0.1.0",
-    capabilities: ["client", "settings", "storage", "desktop"]
+    capabilities: ["client", "settings", "storage"]
 }

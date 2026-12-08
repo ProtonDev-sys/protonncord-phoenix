@@ -349,7 +349,7 @@ export_plugin! {
     id: "protonncord.message-logger",
     name: "MessageLogger",
     version: "0.1.0",
-    capabilities: ["events", "settings", "storage", "desktop", "tasks"]
+    capabilities: ["events", "settings", "storage", "tasks"]
 }
 
 #[cfg(test)]

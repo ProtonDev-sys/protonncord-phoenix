@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["header", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["header", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Gives every user's name a colour of its own.",
   "tags": ["Appearance", "Customisation"],
   "authors": ["ProtonnCord"],
@@ -16,6 +16,7 @@
     "description": "Gives every user's name a colour of its own.",
     "items": [
       {"kind": "section", "title": "Colours"},
+      {"kind": "input", "id": "lightness", "title": "Lightness", "subtitle": "How light the colours are, from 10 to 90 percent", "value": "70"},
       {"kind": "switch", "id": "over_roles", "title": "Over role colours", "subtitle": "Also recolour names that have a role colour", "checked": false}
     ]
   }

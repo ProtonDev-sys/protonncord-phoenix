@@ -13,7 +13,7 @@ const DESCRIPTION: &str = "Adds /googlethat, which sends a search link for what 
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Search", ""),
-    Opt::text("engine", "Search engine", "Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage", "Google"),
+    Opt::choice("engine", "Search engine", "", &["Google", "Bing", "DuckDuckGo", "Brave", "Ecosia", "Startpage"], "Google"),
     Opt::switch("hyperlink", "Link text", "Show what you searched for instead of the address", true),
 ];
 
@@ -105,7 +105,7 @@ export_plugin! {
     id: "protonncord.google-that",
     name: "GoogleThat",
     version: "0.1.0",
-    capabilities: ["commands", "settings", "storage", "desktop"]
+    capabilities: ["commands", "settings", "storage"]
 }
 
 #[cfg(test)]

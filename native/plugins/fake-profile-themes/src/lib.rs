@@ -204,8 +204,8 @@ mod tests {
         let items = manifest["settings"]["items"].as_array().unwrap();
         assert_eq!(items[1]["id"], NITRO_FIRST);
         assert_eq!(items[2]["subtitle"], "Primary and accent, such as #5865f2,#eb459e");
-        assert_eq!(items[3]["id"], "colours.change");
-        assert_eq!(items[3]["subtitle"], "“#5865f2,#eb459e”");
+        assert_eq!(items[3]["id"], COLOURS);
+        assert_eq!(items[3]["value"], "#5865f2,#eb459e");
         assert_eq!(items[4]["id"], COPY);
         assert_eq!(manifest["capabilities"], serde_json::json!(["profiles", "settings", "storage", "desktop"]));
         assert_eq!(manifest["tags"], serde_json::json!(["Appearance", "Customisation"]));

@@ -10,7 +10,7 @@
   "permissions": {
     "account": ["conversations"],
     "discord": ["interface"],
-    "desktop": ["clipboard", "dialogs"]
+    "desktop": ["clipboard"]
   },
   "description": "Search and run actions from a palette over Phoenix's window.",
   "authors": ["ProtonnCord"],
@@ -20,7 +20,7 @@
     "description": "Search and run actions from a palette over Phoenix's window.",
     "items": [
       {"kind": "section", "title": "Palette"},
-      {"kind": "button", "id": "keys.change", "title": "Shortcut", "subtitle": "Opens the palette", "label": "Change"},
+      {"kind": "input", "id": "keys", "title": "Shortcut", "subtitle": "Opens the palette", "value": "Ctrl+Shift+P"},
       {"kind": "switch", "id": "themes", "title": "Themes", "subtitle": "To switch to", "checked": true}
     ]
   }

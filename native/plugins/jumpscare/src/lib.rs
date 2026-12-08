@@ -313,7 +313,7 @@ export_plugin! {
     id: "protonncord.jumpscare",
     name: "Jumpscare",
     version: "0.1.0",
-    capabilities: ["overlay", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"]
+    capabilities: ["overlay", "navigation", "sound", "net", "tasks", "settings", "storage"]
 }
 
 #[cfg(test)]

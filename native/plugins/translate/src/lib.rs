@@ -1,10 +1,12 @@
 #![cfg(windows)]
 
+mod languages;
 mod provider;
 
 use protoncord_phoenix_api::{
-    ERROR, Host, INVALID_ARGUMENT, LogLevel, Net, OK, PLUGIN_PANICKED, PcOp, PcStr, Plugin, Settings,
-    SettingsItem, Status, TaskHandle, TimerAction, Translation, export_plugin,
+    COMPOSER_ACTIVE, COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, ERROR, Host, INVALID_ARGUMENT, LogLevel,
+    Net, OK, Outgoing, PLUGIN_PANICKED, PcOp, PcStr, Plugin, Settings, SettingsItem, Status,
+    TaskHandle, TimerAction, Translation, export_plugin,
 };
 use provider::{Config, Provider};
 use std::{
@@ -12,7 +14,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
@@ -21,6 +26,31 @@ const NAMESPACE: &str = "credentials";
 /// The settings file, by its name in the plugin's data folder.
 const CONFIG: &str = "settings.json";
 const CONFIG_LIMIT: u64 = 8192;
+/// Said where Translate was not allowed to change what the user sends.
+const CANNOT_SEND: &str = "Allow Outgoing messages for Translate first";
+/// The longest a message waits to be translated on its way out: it is
+/// sent as typed after that.
+const SEND_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn rewrite_content(body: &str, f: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = value.as_object_mut()?;
+    let content = object.get("content")?.as_str()?;
+    let translated = f(content)?;
+    if translated == content {
+        return None;
+    }
+    object.insert("content".to_owned(), serde_json::Value::String(translated));
+    serde_json::to_string(&value).ok()
+}
+
+fn should_auto_translate(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("PCEM")
+        && !trimmed.starts_with("PCEK")
+}
 
 struct State {
     host: Host,
@@ -33,6 +63,10 @@ struct State {
     shown: Mutex<String>,
     /// The settings file's size and time when the timer last looked.
     seen: Mutex<Option<Stamp>>,
+    /// The channel whose composer menu was last opened, if any.
+    open_channel: Mutex<u64>,
+    /// Whether the outgoing send hook was registered.
+    can_send: AtomicBool,
 }
 
 struct Translate(Arc<State>, Option<TaskHandle>);
@@ -48,6 +82,8 @@ impl Plugin for Translate {
             status: Mutex::new(String::new()),
             shown: Mutex::new(String::new()),
             seen: Mutex::new(None),
+            open_channel: Mutex::new(0),
+            can_send: AtomicBool::new(false),
         }), None))
     }
 
@@ -56,13 +92,36 @@ impl Plugin for Translate {
             return Err(ERROR);
         }
         self.0.migrate();
-        self.0.settings.publish_page("Translate", "Right-click a message, then Translate.")?;
-        self.0.refresh()?;
+        self.0.settings.publish_page(
+            "Translate",
+            "Right-click a message to translate it. The language button beside the message box translates what you send.",
+        )?;
+        let _ = self.0.settings.set_composer_icon("Language");
         let user = (&raw const self.0).cast_mut().cast();
         // SAFETY: the instance owns this Arc until after all UI callbacks are drained.
         unsafe {
             self.0.settings.set_handler(Some(on_settings), user)?;
             self.0.translation.set_raw_handler(Some(on_translate), user)?;
+        }
+        match self.0.host.send_hooks() {
+            Ok(send_hooks) => {
+                let state = Arc::clone(&self.0);
+                if send_hooks.set(move |outgoing| state.on_send(outgoing)).is_ok() {
+                    self.0.can_send.store(true, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                self.0
+                    .host
+                    .log(LogLevel::INFO, "outgoing auto-translate disabled: send hook unavailable");
+            }
+        }
+        // A host that will not show the page (one from before the language
+        // lists were dropdowns, until Phoenix is restarted with the one this
+        // came with) still translates: the timer below tries again.
+        if let Err(status) = self.0.refresh() {
+            self.0.host.log(LogLevel::WARN, &format!("the settings page could not be shown yet ({status:?})"));
+            self.0.forget_config();
         }
         // Follows edits to the settings file without a reload button.
         let state = Arc::clone(&self.0);
@@ -153,26 +212,82 @@ impl State {
         fs::rename(&temporary, &self.config).map_err(|_| failed)
     }
 
-    fn set_provider(&self, provider: Provider) -> Result<String, String> {
-        let mut config = self.load()?;
-        config.provider = provider;
-        self.store(&config)?;
-        Ok(String::new())
+    /// The chatbar button: lit while what the user sends is translated.
+    fn refresh_composer_button(&self, config: Option<&Config>) {
+        let (state, tooltip) = match config {
+            Some(config) if config.auto_translate && self.can_send.load(Ordering::Relaxed) => {
+                (COMPOSER_ACTIVE, format!("Translate: sending in {}", languages::name(&config.sent_target_language)))
+            }
+            _ => (COMPOSER_NEUTRAL, "Translate".to_owned()),
+        };
+        let _ = self.settings.set_composer(0, state, &tooltip);
     }
 
+    /// The chatbar button's menu: what is changed while talking. The
+    /// service and its key are on the plugin's page.
+    fn publish_composer_menu(&self, channel: u64, config: &Result<Config, &'static str>) {
+        if channel == 0 {
+            return;
+        }
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let can_send = self.can_send.load(Ordering::Relaxed);
+        let default = Config::default();
+        let shown = config.as_ref().unwrap_or(&default);
+        let sending = shown.auto_translate && can_send;
+        let send = languages::Menu::new(false, &shown.sent_target_language);
+        let read = languages::Menu::new(false, &shown.target_language);
+        let mut items = vec![
+            SettingsItem::Switch {
+                id: "auto_translate",
+                title: "Translate what I send",
+                subtitle: if can_send { "" } else { CANNOT_SEND },
+                checked: sending,
+            },
+            SettingsItem::Choice {
+                id: "sent_target",
+                title: "Send in",
+                subtitle: "",
+                options: &send.labels,
+                chosen: send.chosen,
+            },
+            SettingsItem::Choice {
+                id: "target",
+                title: "Read in",
+                subtitle: "For messages you translate",
+                options: &read.labels,
+                chosen: read.chosen,
+            },
+        ];
+        let problem = config.as_ref().err().map(|error| (*error).to_owned()).unwrap_or(status);
+        if !problem.is_empty() {
+            items.push(SettingsItem::Text { title: "Could not do that", subtitle: &problem });
+        }
+        let subtitle = format!("With {}", shown.provider.label());
+        let _ = self.settings.set_composer_menu(channel, "Translate", &subtitle, &items);
+    }
+
+    /// Shows the settings as they are now: on the chatbar button, in its
+    /// menu where one was opened, and on the plugin's page.
     fn refresh(&self) -> Result<(), Status> {
         let config = self.load();
+        self.refresh_composer_button(config.as_ref().ok());
+        let open_channel = *self.open_channel.lock().unwrap_or_else(PoisonError::into_inner);
+        self.publish_composer_menu(open_channel, &config);
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let (provider, credential) = match &config {
-            Ok(config) => (config.provider, self.credential_status(config.provider)),
-            Err(_) => (Provider::default(), ""),
-        };
+        let default = Config::default();
+        let shown_config = config.as_ref().unwrap_or(&default);
+        let provider = shown_config.provider;
+        let credential = if config.is_ok() { self.credential_status(provider) } else { "" };
+        let has_key = provider.needs_credential() && matches!(self.saved(provider), Ok(Some(_)));
         let key = format!(
-            "{:?}|{credential}|{status}",
+            "{:?}|{credential}|{has_key}|{status}",
             config.as_ref().map(|config| (
                 config.provider.id(),
                 &config.source_language,
                 &config.target_language,
+                config.auto_translate,
+                &config.sent_source_language,
+                &config.sent_target_language,
                 &config.openai_model,
                 &config.openai_reasoning_effort
             ))
@@ -181,8 +296,9 @@ impl State {
         if *shown == key {
             return Ok(());
         }
-        let labels: Vec<&str> = Provider::ALL.iter().map(|provider| provider.label()).collect();
-        let chosen = Provider::ALL.iter().position(|each| each.id() == provider.id()).unwrap_or(0);
+        let can_send = self.can_send.load(Ordering::Relaxed);
+        let services: Vec<&str> = Provider::ALL.iter().map(|provider| provider.label()).collect();
+        let service = Provider::ALL.iter().position(|each| each.id() == provider.id()).unwrap_or(0);
         let key_title = format!("{} key", provider.label());
         let mut items = vec![
             SettingsItem::Section { title: "Service", subtitle: "" },
@@ -190,63 +306,88 @@ impl State {
                 id: "provider",
                 title: "Translate with",
                 subtitle: provider.about(),
-                options: &labels,
-                chosen,
+                options: &services,
+                chosen: service,
             },
         ];
         if provider.needs_credential() {
-            items.push(SettingsItem::Input {
-                id: "key",
-                title: &key_title,
-                subtitle: credential,
-                value: "",
-                secret: true,
-            });
-            if matches!(self.saved(provider), Ok(Some(_))) {
+            items.push(SettingsItem::Input { id: "key", title: &key_title, subtitle: credential, value: "", secret: true });
+            if has_key {
                 items.push(SettingsItem::Button {
                     id: "remove",
-                    title: "Forget the saved key",
-                    subtitle: "",
+                    title: "Saved key",
+                    subtitle: "Kept encrypted on this computer",
                     label: "Forget",
                 });
             }
         }
-        let (source, target, model, effort) = match &config {
-            Ok(config) => (
-                config.source_language.as_str(),
-                config.target_language.as_str(),
-                config.openai_model.as_str(),
-                config.openai_reasoning_effort.as_deref(),
-            ),
-            Err(_) => ("auto", "en", "", None),
-        };
-        items.extend([
-            SettingsItem::Section { title: "Languages", subtitle: "Codes such as en, de or pt-BR." },
-            SettingsItem::Input {
-                id: "source",
-                title: "From",
-                subtitle: "auto works out the message's own language.",
-                value: source,
-                secret: false,
-            },
-            SettingsItem::Input { id: "target", title: "To", subtitle: "", value: target, secret: false },
-        ]);
         if matches!(provider, Provider::OpenAi) {
+            let effort = shown_config.openai_reasoning_effort.as_deref();
             items.extend([
-                SettingsItem::Section { title: "OpenAI", subtitle: "" },
-                SettingsItem::Input { id: "model", title: "Model", subtitle: "", value: model, secret: false },
+                SettingsItem::Input {
+                    id: "model",
+                    title: "Model",
+                    subtitle: "",
+                    value: &shown_config.openai_model,
+                    secret: false,
+                },
                 SettingsItem::Choice {
                     id: "effort",
                     title: "Reasoning",
-                    subtitle: "Less is quicker.",
+                    subtitle: "Less is quicker",
                     options: &EFFORT_LABELS,
                     chosen: EFFORTS.iter().position(|each| *each == effort).unwrap_or(0),
                 },
             ]);
         }
+        let read_from = languages::Menu::new(true, &shown_config.source_language);
+        let read_to = languages::Menu::new(false, &shown_config.target_language);
+        let sent_from = languages::Menu::new(true, &shown_config.sent_source_language);
+        let sent_to = languages::Menu::new(false, &shown_config.sent_target_language);
+        items.extend([
+            SettingsItem::Section { title: "Messages you read", subtitle: "Right-click a message, then Translate" },
+            SettingsItem::Choice {
+                id: "source",
+                title: "From",
+                subtitle: "",
+                options: &read_from.labels,
+                chosen: read_from.chosen,
+            },
+            SettingsItem::Choice {
+                id: "target",
+                title: "To",
+                subtitle: "",
+                options: &read_to.labels,
+                chosen: read_to.chosen,
+            },
+            SettingsItem::Section {
+                title: "Messages you send",
+                subtitle: "Also on the language button beside the message box",
+            },
+            SettingsItem::Switch {
+                id: "auto_translate",
+                title: "Translate what I send",
+                subtitle: if can_send { "" } else { CANNOT_SEND },
+                checked: shown_config.auto_translate && can_send,
+            },
+            SettingsItem::Choice {
+                id: "sent_source",
+                title: "From",
+                subtitle: "",
+                options: &sent_from.labels,
+                chosen: sent_from.chosen,
+            },
+            SettingsItem::Choice {
+                id: "sent_target",
+                title: "To",
+                subtitle: "",
+                options: &sent_to.labels,
+                chosen: sent_to.chosen,
+            },
+        ]);
         let problem = config.as_ref().err().map(|error| (*error).to_owned()).unwrap_or(status);
         if !problem.is_empty() {
-            items.push(SettingsItem::Text { title: "", subtitle: &problem });
+            items.push(SettingsItem::Text { title: "Could not do that", subtitle: &problem });
         }
         let result = self.settings.set_items(&items);
         if result.is_ok() {
@@ -255,13 +396,13 @@ impl State {
         result
     }
 
-    /// Changes the settings file with `change`, then says what it did.
-    fn change(&self, change: impl FnOnce(&mut Config), done: &str) -> Result<String, String> {
+    /// Changes the settings file with `change`.
+    fn change(&self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
         let mut config = self.load()?;
         change(&mut config);
         config.validate()?;
         self.store(&config)?;
-        Ok(done.to_owned())
+        Ok(())
     }
 
     fn saved(&self, provider: Provider) -> Result<Option<Vec<u8>>, Status> {
@@ -276,11 +417,11 @@ impl State {
             return "No key needed";
         }
         match self.saved(provider) {
-            Ok(Some(_)) => "Saved. Paste another to replace it.",
+            Ok(Some(_)) => "Saved. Paste another to replace it",
             Ok(None) if std::env::var_os(provider.environment()).is_some() => {
-                "Read from the environment. Paste one to use it instead."
+                "Read from the environment. Paste one to use it instead"
             }
-            Ok(None) => "Not set: paste yours here.",
+            Ok(None) => "Not set",
             Err(_) => "The saved key could not be read.",
         }
     }
@@ -350,6 +491,45 @@ impl State {
         let _ = self.refresh();
     }
 
+    fn on_send(&self, outgoing: &Outgoing<'_>) -> Option<String> {
+        if outgoing.message != 0 {
+            return None;
+        }
+        let config = self.load().ok()?;
+        if !config.auto_translate {
+            return None;
+        }
+        rewrite_content(outgoing.body, |content| {
+            if !should_auto_translate(content) {
+                return None;
+            }
+            let credential = match self.credential(config.provider) {
+                Ok(credential) => credential,
+                Err(error) => {
+                    self.host.log(LogLevel::WARN, &error);
+                    self.report(error);
+                    return None;
+                }
+            };
+            match provider::translate_with(
+                self.net,
+                &config,
+                credential.trim(),
+                &config.sent_source_language,
+                &config.sent_target_language,
+                content,
+                SEND_TIMEOUT,
+            ) {
+                Ok(translated) => Some(translated),
+                Err(error) => {
+                    self.host.log(LogLevel::WARN, &error);
+                    self.report(error);
+                    None
+                }
+            }
+        })
+    }
+
     fn run(&self, request: PcOp, text: &str) {
         if !self.translation.is_active(request) {
             return;
@@ -406,56 +586,72 @@ const EFFORTS: [Option<&str>; 7] =
     [None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh")];
 const EFFORT_LABELS: [&str; 7] = ["Default", "None", "Minimal", "Low", "Medium", "High", "Highest"];
 
-unsafe extern "C" fn on_settings(user: *mut c_void, id: PcStr, _: u64, value: u8) {
+unsafe extern "C" fn on_settings(user: *mut c_void, id: PcStr, channel: u64, value: u8) {
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: the lifecycle keeps the state and borrowed input alive.
         let state = unsafe { &*user.cast::<Arc<State>>() };
         let Ok(id) = (unsafe { id.as_str() }) else {
             return;
         };
+        if channel != 0 {
+            *state.open_channel.lock().unwrap_or_else(PoisonError::into_inner) = channel;
+        }
+        if id == COMPOSER_EVENT_ID {
+            state.publish_composer_menu(channel, &state.load());
+            return;
+        }
         let typed = || {
             state
                 .settings
-                .input_text(id, 0)
+                .input_text(id, channel)
                 .map(|text| Zeroizing::new(text.trim().to_owned()))
                 .map_err(|_| "Could not read what you typed.".to_owned())
         };
+        // A dropdown's option, as the language it stands for. The option
+        // past the list is the code already set: nothing to change.
+        let language = |detect: bool| languages::picked(detect, usize::from(value)).map(str::to_owned);
         let result = match id {
+            "auto_translate" if !state.can_send.load(Ordering::Relaxed) => Err(CANNOT_SEND.to_owned()),
+            "auto_translate" => state.change(|config| config.auto_translate = value != 0),
+            "source" | "sent_source" | "target" | "sent_target" => {
+                let Some(code) = language(id.ends_with("source")) else { return };
+                state.change(|config| match id {
+                    "source" => config.source_language = code,
+                    "sent_source" => config.sent_source_language = code,
+                    "target" => config.target_language = code,
+                    _ => config.sent_target_language = code,
+                })
+            }
             "provider" => match Provider::ALL.get(usize::from(value)) {
-                Some(&provider) => state.set_provider(provider),
+                Some(&provider) => state.change(|config| {
+                    config.provider = provider;
+                    // A model name that was never needed until now.
+                    if config.validate().is_err() {
+                        let default = Config::default();
+                        config.openai_model = default.openai_model;
+                        config.openai_reasoning_effort = default.openai_reasoning_effort;
+                    }
+                }),
                 None => return,
             },
             "key" => state.load().map_err(str::to_owned).and_then(|config| {
                 let text = typed()?;
                 if text.is_empty() {
-                    return Ok(String::new());
+                    return Ok(());
                 }
-                state.save(config.provider, &text)?;
-                Ok(format!("Saved your {} key.", config.provider.label()))
+                state.save(config.provider, &text)
             }),
-            "remove" => state
-                .load()
-                .map_err(str::to_owned)
-                .and_then(|config| state.remove(config.provider))
-                .map(|()| String::new()),
-            "source" | "target" | "model" => typed().and_then(|text| {
-                let text = text.to_string();
-                state.change(
-                    |config| match id {
-                        "source" => config.source_language = text,
-                        "target" => config.target_language = text,
-                        _ => config.openai_model = text,
-                    },
-                    "",
-                )
-            }),
+            "remove" => state.load().map_err(str::to_owned).and_then(|config| state.remove(config.provider)),
+            "model" => typed().and_then(|text| state.change(|config| config.openai_model = text.to_string())),
             "effort" => match EFFORTS.get(usize::from(value)) {
-                Some(effort) => state.change(|config| config.openai_reasoning_effort = effort.map(str::to_owned), ""),
+                Some(effort) => state.change(|config| config.openai_reasoning_effort = effort.map(str::to_owned)),
                 None => return,
             },
             _ => return,
         };
-        state.report(result.unwrap_or_else(|error| error));
+        // What went wrong stays on the page and in the menu until the
+        // next change; a change that worked shows as itself.
+        state.report(result.err().unwrap_or_default());
     });
 }
 
@@ -463,6 +659,27 @@ export_plugin! {
     type: Translate,
     id: "protonncord.translate",
     name: "Translate",
-    version: "0.3.0",
-    capabilities: ["translation", "settings", "storage", "secrets", "tasks", "net"]
+    version: "0.4.0",
+    capabilities: ["translation", "send", "settings", "storage", "secrets", "tasks", "net"]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_message_content_and_skips_commands_and_pcem() {
+        let out = rewrite_content(r#"{"content":"hello","flags":0}"#, |c| Some(format!("{c}!"))).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["content"], "hello!");
+        assert_eq!(val["flags"], 0);
+        assert!(rewrite_content(r#"{"content":"same"}"#, |c| Some(c.to_owned())).is_none());
+
+        assert!(should_auto_translate("bonjour"));
+        assert!(!should_auto_translate("   "));
+        assert!(!should_auto_translate("/giphy cat"));
+        assert!(!should_auto_translate("PCEM1:abc123"));
+        assert!(!should_auto_translate("PCEM3:[\"abc\"]"));
+        assert!(!should_auto_translate("PCEK1:{\"v\":1}"));
+    }
 }

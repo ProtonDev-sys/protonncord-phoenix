@@ -505,7 +505,7 @@ export_plugin! {
     id: "protonncord.toast-notifications",
     name: "ToastNotifications",
     version: "0.1.0",
-    capabilities: ["events", "overlay", "chat", "navigation", "net", "tasks", "settings", "storage", "desktop"]
+    capabilities: ["events", "overlay", "chat", "navigation", "net", "tasks", "settings", "storage"]
 }
 
 #[cfg(test)]

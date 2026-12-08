@@ -1039,6 +1039,10 @@ struct Manager {
     /// Plugins whose process ended on its own, with what they were loaded
     /// from and why: each stays off until it changes or is turned off and on.
     ended: BTreeMap<String, (u64, String)>,
+    /// Plugins that did not start, with what they were loaded from: each is
+    /// tried a few more times, further and further apart, and then stays
+    /// off until it changes or is turned off and on.
+    failed_starts: BTreeMap<String, FailedStart>,
     last_reports: Vec<PluginReport>,
     drain_timeout: Duration,
     lifecycle_timeout: Duration,
@@ -1234,6 +1238,30 @@ struct Code {
 /// each one as. Its "module" is that process: no plugin's code is ever
 /// loaded into the host.
 static SANDBOXES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+/// A plugin that did not start.
+struct FailedStart {
+    /// What it was loaded from: a change to it is a new plugin to try.
+    stamp: u64,
+    /// What its card says.
+    error: String,
+    tries: u32,
+    /// When it may be tried again, while tries are left.
+    again: Instant,
+}
+
+impl FailedStart {
+    /// Whether it is to be started again now.
+    fn due(&self, now: Instant) -> bool {
+        self.tries < START_TRIES && now >= self.again
+    }
+}
+
+/// How often a plugin that does not start is started, in all.
+const START_TRIES: u32 = 3;
+/// How long after the first failure the second try waits; each later one
+/// waits twice as long as the one before.
+const START_RETRY: Duration = Duration::from_secs(1);
+
 /// Wakes the manager when a plugin's process has ended.
 static RECONCILE: Mutex<Option<Arc<ReconcileSignal>>> = Mutex::new(None);
 /// The folder that holds every plugin's data folder, and the host's own.
@@ -1804,6 +1832,7 @@ impl Manager {
             loaded: Vec::new(),
             pinned: BTreeMap::new(),
             ended: BTreeMap::new(),
+            failed_starts: BTreeMap::new(),
             last_reports: Vec::new(),
             drain_timeout: DRAIN_TIMEOUT,
             lifecycle_timeout: LIFECYCLE_TIMEOUT,
@@ -1841,6 +1870,21 @@ impl Manager {
             return context.generation.wait_drained(self.drain_timeout);
         }
         waited
+    }
+
+    /// Notes that the plugin `id`, loaded from `stamp`, did not start, and
+    /// gives what its card says: the error, and after the last try how to
+    /// have it tried again.
+    fn failed_start(&mut self, id: &str, stamp: u64, error: String) -> String {
+        let tries = self.failed_starts.get(id).filter(|failed| failed.stamp == stamp).map_or(0, |failed| failed.tries) + 1;
+        let error = if tries >= START_TRIES {
+            format!("{}. Turn it off and on to try again.", error.trim_end_matches('.'))
+        } else {
+            error
+        };
+        let again = Instant::now() + START_RETRY * 2u32.pow(tries.min(8));
+        self.failed_starts.insert(id.to_owned(), FailedStart { stamp, error: error.clone(), tries, again });
+        error
     }
 
     fn reconcile(&mut self) -> Vec<PluginReport> {
@@ -2041,6 +2085,7 @@ impl Manager {
             }
             let Some(stamp) = stamp else {
                 self.ended.remove(&manifest.id);
+                self.failed_starts.remove(&manifest.id);
                 reports.push(PluginReport::from_manifest(
                     &directory, &manifest, "disabled",
                 ));
@@ -2059,6 +2104,21 @@ impl Manager {
                     self.ended.remove(&manifest.id);
                 }
                 None => {}
+            }
+            // One that did not start is not started again at once, nor for
+            // ever: every try is a process of its own.
+            match self.failed_starts.get(&manifest.id) {
+                Some(failed) if failed.stamp == stamp && !failed.due(Instant::now()) => {
+                    let mut report = PluginReport::from_manifest(&directory, &manifest, "failed");
+                    report.error = Some(failed.error.clone());
+                    reports.push(report);
+                    decided_by_report.push(Some(decided));
+                    continue;
+                }
+                Some(failed) if failed.stamp != stamp => {
+                    self.failed_starts.remove(&manifest.id);
+                }
+                _ => {}
             }
             if self.loaded.iter().any(|plugin| plugin.id == manifest.id) {
                 reports.push(PluginReport::from_manifest(&directory, &manifest, "active"));
@@ -2136,6 +2196,7 @@ impl Manager {
                             "INFO",
                             &format!("active v{}", item.manifest.version),
                         );
+                        self.failed_starts.remove(&plugin.id);
                         self.loaded.push(plugin);
                         reports[report_index].state = "active";
                     }
@@ -2147,11 +2208,12 @@ impl Manager {
                             .filter(|permission| !item.decided.allows(permission))
                             .map(|permission| permission.title)
                             .collect();
-                        reports[report_index].state = "failed";
-                        reports[report_index].error = Some(match off.as_slice() {
+                        let error = match off.as_slice() {
                             [] => error,
                             off => format!("It did not start. Switched off: {}.", off.join(", ")),
-                        });
+                        };
+                        reports[report_index].state = "failed";
+                        reports[report_index].error = Some(self.failed_start(&item.manifest.id, item.stamp, error));
                     }
                     Err(LoadError::Faulted(pinned)) => {
                         let reason = pinned.reason.clone();
@@ -2183,6 +2245,7 @@ impl Manager {
                             "INFO",
                             &format!("active v{}", item.manifest.version),
                         );
+                        self.failed_starts.remove(&plugin.id);
                         self.loaded.push(plugin);
                         reports[report_index].state = "active";
                     }
@@ -2194,11 +2257,12 @@ impl Manager {
                             .filter(|permission| !item.decided.allows(permission))
                             .map(|permission| permission.title)
                             .collect();
-                        reports[report_index].state = "failed";
-                        reports[report_index].error = Some(match off.as_slice() {
+                        let error = match off.as_slice() {
                             [] => error,
                             off => format!("It did not start. Switched off: {}.", off.join(", ")),
-                        });
+                        };
+                        reports[report_index].state = "failed";
+                        reports[report_index].error = Some(self.failed_start(&item.manifest.id, item.stamp, error));
                     }
                     Err(LoadError::Faulted(pinned)) => {
                         let reason = pinned.reason.clone();
@@ -2961,6 +3025,7 @@ fn load_plugin_parallel(
         loaded: Vec::new(),
         pinned: BTreeMap::new(),
         ended: BTreeMap::new(),
+        failed_starts: BTreeMap::new(),
         last_reports: Vec::new(),
         drain_timeout: env.drain_timeout,
         lifecycle_timeout: env.lifecycle_timeout,
@@ -4606,6 +4671,49 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join("targets.txt"), targets).unwrap();
         (folder, one)
+    }
+
+    #[test]
+    fn a_plugin_that_does_not_start_is_tried_a_few_times_and_no_more() {
+        let (root, paths, logger) = temp_workspace("start-fails");
+        let (folder, _one) = fixture_plugin(&paths, "");
+        // Not a library: every start of it fails.
+        fs::write(folder.join("escape.dll"), b"not a library").unwrap();
+        let mut manager = Manager::new(paths, null_mut(), logger);
+        let tries = |manager: &Manager| manager.failed_starts.get("protoncord.test.escape").map(|failed| failed.tries);
+        let wait_over = |manager: &mut Manager| manager.failed_starts.values_mut().for_each(|failed| failed.again = Instant::now());
+
+        let first = manager.reconcile().remove(0);
+        assert_eq!(first.state, "failed");
+        assert_eq!(tries(&manager), Some(1));
+        // Looked at again at once, it is not started again: each start is
+        // a process of its own.
+        let again = manager.reconcile().remove(0);
+        assert_eq!((again.state, again.error.as_deref()), ("failed", first.error.as_deref()));
+        assert_eq!(tries(&manager), Some(1), "it was started again at once");
+        // Once it has waited it is, a few times in all.
+        for tried in 2..=START_TRIES {
+            wait_over(&mut manager);
+            assert_eq!(manager.reconcile()[0].state, "failed");
+            assert_eq!(tries(&manager), Some(tried));
+        }
+        wait_over(&mut manager);
+        let last = manager.reconcile().remove(0);
+        assert_eq!(tries(&manager), Some(START_TRIES), "it is still being started");
+        assert!(last.error.as_deref().unwrap().ends_with("Turn it off and on to try again."), "{:?}", last.error);
+        assert!(manager.loaded.is_empty() && manager.pinned.is_empty());
+
+        // Off and on, it is tried anew.
+        set_enabled(&folder, false).unwrap();
+        assert_eq!(manager.reconcile()[0].state, "disabled");
+        assert!(manager.failed_starts.is_empty());
+        set_enabled(&folder, true).unwrap();
+        assert_eq!(manager.reconcile()[0].state, "failed");
+        assert_eq!(tries(&manager), Some(1));
+
+        drop(manager);
+        protoncord_sandbox::launch::Container::forget(&grants::container_name("protoncord.test.escape"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

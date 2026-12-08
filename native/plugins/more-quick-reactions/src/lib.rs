@@ -69,5 +69,5 @@ export_plugin! {
     id: "protonncord.more-quick-reactions",
     name: "MoreQuickReactions",
     version: "0.1.0",
-    capabilities: ["client", "settings", "storage", "desktop"]
+    capabilities: ["client", "settings", "storage"]
 }

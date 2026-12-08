@@ -194,7 +194,7 @@ export_plugin! {
     id: "protonncord.moyai",
     name: "Moyai",
     version: "0.1.0",
-    capabilities: ["events", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"]
+    capabilities: ["events", "navigation", "sound", "net", "tasks", "settings", "storage"]
 }
 
 #[cfg(test)]

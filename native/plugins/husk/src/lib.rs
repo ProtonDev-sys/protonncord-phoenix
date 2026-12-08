@@ -81,7 +81,7 @@ export_plugin! {
     id: "protonncord.husk",
     name: "Husk",
     version: "0.1.0",
-    capabilities: ["menus", "expressions", "desktop", "settings", "storage"]
+    capabilities: ["menus", "expressions", "settings", "storage"]
 }
 
 #[cfg(test)]

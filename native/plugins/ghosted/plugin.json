@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read"], "account": ["conversations"], "desktop": ["dialogs"] },
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "messages": ["read"], "account": ["conversations"] },
   "description": "Counts the DMs you have left unanswered.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Utility"],
@@ -19,7 +19,7 @@
       {"kind": "switch", "id": "groups", "title": "Group DMs", "checked": false},
       {"kind": "switch", "id": "bots", "title": "DMs from bots", "checked": false},
       {"kind": "section", "title": "Never count"},
-      {"kind": "button", "id": "exempt.change", "title": "These users", "subtitle": "User IDs, separated by commas · Not set", "label": "Change"}
+      {"kind": "input", "id": "exempt", "title": "These users", "subtitle": "User IDs, separated by commas"}
     ]
   }
 }

@@ -24,6 +24,7 @@ impl Phoenix {
     /// Starts Phoenix with ProtonnCord, keeping everything in `home`.
     pub fn launch(home: &Path, environment: &[(&str, &str)]) -> Result<Self> {
         let launcher = files::release().join("protoncord.exe");
+        let data = test_data()?;
         let output = Command::new(&launcher)
             .args([
                 "--home",
@@ -34,6 +35,7 @@ impl Phoenix {
             ])
             // Posted mouse input counts as the mouse's own.
             .env("PROTONCORD_TEST_INPUT", "1")
+            .env(DATA_DIR, &data)
             .envs(environment.iter().copied())
             .output()
             .map_err(|error| format!("cannot run {}: {error}", launcher.display()))?;
@@ -72,6 +74,77 @@ impl Phoenix {
         }
     }
 }
+
+/// Phoenix's own variable for where it keeps its data.
+pub const DATA_DIR: &str = "LIBDISCORD_DATA_DIR";
+
+/// A data folder of the test Phoenix's own, under `target`. Phoenix opens an
+/// account's store in one process only ("account … is open in another
+/// process"), so a test Phoenix sharing the user's folder never gets past
+/// loading while their Discord runs. The sign-in itself is in the system's
+/// keychain, not in the folder: the list of accounts, and which of them is
+/// the active one, is all a new folder needs to come up signed in. The
+/// folder is kept between tests, as a cache.
+///
+/// `LIBDISCORD_DATA_DIR`, when already set, is used as it is.
+pub fn test_data() -> Result<PathBuf> {
+    if let Some(given) = std::env::var_os(DATA_DIR) {
+        return Ok(given.into());
+    }
+    let data = files::root().join("target").join("protoncord-test").join("phoenix-data");
+    fs::create_dir_all(&data).map_err(|error| format!("cannot create {}: {error}", data.display()))?;
+    // `<data>\app\<executable>` is the installed Phoenix.
+    let installed = files::phoenix()?
+        .ancestors()
+        .nth(2)
+        .ok_or("the installed Phoenix has no data folder")?
+        .join("accounts.json");
+    let accounts = data.join("accounts.json");
+    // Copied each time: the user may have signed in to another account.
+    match fs::read(&installed) {
+        Ok(bytes) => files::replace(&accounts, &bytes)
+            .map_err(|error| format!("cannot write {}: {error}", accounts.display()))?,
+        Err(error) if accounts.is_file() => {
+            eprintln!("keeping the test Phoenix's accounts: cannot read {}: {error}", installed.display());
+        }
+        Err(error) => {
+            return Err(format!(
+                "Phoenix has no signed-in account to test with: cannot read {}: {error}",
+                installed.display()
+            ));
+        }
+    }
+    // Which of the accounts the window opens on: without it Phoenix signs
+    // the account in in the background and shows "Choose an account".
+    let active = fs::read(installed.with_file_name("session.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|session| session["user_id"].as_str().map(str::to_owned))
+        .or_else(|| {
+            let listed: Value = serde_json::from_slice(&fs::read(&accounts).ok()?).ok()?;
+            listed[0]["id"].as_str().map(str::to_owned)
+        });
+    if let Some(active) = active {
+        let session = data.join("session.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({ "user_id": active })).map_err(|error| error.to_string())?;
+        files::replace(&session, &bytes).map_err(|error| format!("cannot write {}: {error}", session.display()))?;
+    }
+    // A window as large as the screen, as the checks were written for: a
+    // new folder's is small, and less of each page fits in it.
+    let prefs = data.join("device_prefs.json");
+    let mut saved: Value =
+        fs::read(&prefs).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_else(|| serde_json::json!({}));
+    if saved.is_object() && saved[WINDOW_STATE] != WINDOW_MAXIMIZED {
+        saved[WINDOW_STATE] = Value::String(WINDOW_MAXIMIZED.to_owned());
+        let bytes = serde_json::to_vec(&saved).map_err(|error| error.to_string())?;
+        files::replace(&prefs, &bytes).map_err(|error| format!("cannot write {}: {error}", prefs.display()))?;
+    }
+    Ok(data)
+}
+
+/// Where Phoenix keeps its window's place, and the place the tests give it.
+const WINDOW_STATE: &str = "desktop.window_state";
+const WINDOW_MAXIMIZED: &str = r#"{"x":0.0,"y":0.0,"width":1296.0,"height":808.0,"maximized":true,"minimized":false}"#;
 
 impl Drop for Phoenix {
     fn drop(&mut self) {

@@ -20,7 +20,7 @@
     "description": "Hides an encrypted message inside an ordinary-looking one.",
     "items": [
       {"kind": "section", "title": "Passwords", "subtitle": "Each opens hidden messages; the first hides yours"},
-      {"kind": "button", "id": "passwords.change", "title": "Passwords", "subtitle": "Separated by commas · “password, Password”", "label": "Change"}
+      {"kind": "input", "id": "passwords", "title": "Passwords", "subtitle": "Separated by commas", "value": "password, Password"}
     ]
   }
 }

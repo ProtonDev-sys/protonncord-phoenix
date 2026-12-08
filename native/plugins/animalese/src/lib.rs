@@ -23,7 +23,7 @@ const OPTIONS: &[Opt] = &[
     Opt::text("volume", "Volume", "From 0 to 100", "50"),
     Opt::text("speed", "Speed", "From 0.5 to 1.5", "1"),
     Opt::text("pitch", "Pitch", "From 0.75 to 1.5", "1"),
-    Opt::text("voice", "Voice", "high, med, low or lowest", "high"),
+    Opt::choice("voice", "Voice", "", &["High", "Medium", "Low", "Lowest"], "High"),
     Opt::section("Messages", ""),
     Opt::text("length", "Longest message", "In characters", "50"),
     Opt::switch("own", "Your own messages", "", true),
@@ -272,7 +272,7 @@ export_plugin! {
     id: "protonncord.animalese",
     name: "Animalese",
     version: "0.1.0",
-    capabilities: ["events", "navigation", "sound", "net", "tasks", "settings", "storage", "desktop"]
+    capabilities: ["events", "navigation", "sound", "net", "tasks", "settings", "storage"]
 }
 
 #[cfg(test)]

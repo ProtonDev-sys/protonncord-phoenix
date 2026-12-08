@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["render", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["read", "display"], "desktop": ["dialogs"] },
+  "capabilities": ["render", "settings", "storage"],
+  "permissions": { "messages": ["read", "display"] },
   "description": "Hides messages holding your trigger words behind a spoiler.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Accessibility"],
@@ -16,6 +16,7 @@
     "description": "Hides messages holding your trigger words behind a spoiler.",
     "items": [
       {"kind": "section", "title": "Warnings"},
+      {"kind": "input", "id": "words", "title": "Trigger words", "subtitle": "Separated by commas"},
       {"kind": "switch", "id": "name", "title": "Name the words", "subtitle": "Say under the message which words it holds", "checked": true}
     ]
   }

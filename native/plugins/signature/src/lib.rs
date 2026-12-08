@@ -92,7 +92,7 @@ export_plugin! {
     id: "protonncord.signature",
     name: "Signature",
     version: "0.1.0",
-    capabilities: ["send", "settings", "storage", "desktop"]
+    capabilities: ["send", "settings", "storage"]
 }
 
 #[cfg(test)]

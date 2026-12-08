@@ -205,7 +205,7 @@ export_plugin! {
     id: "protonncord.rpc-stats",
     name: "RpcStats",
     version: "0.1.0",
-    capabilities: ["presence", "events", "settings", "storage", "tasks", "desktop"]
+    capabilities: ["presence", "events", "settings", "storage", "tasks"]
 }
 
 #[cfg(test)]

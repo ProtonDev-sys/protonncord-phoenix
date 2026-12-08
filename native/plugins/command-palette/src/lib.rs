@@ -169,7 +169,7 @@ unsafe extern "C" fn on_setting(user: *mut c_void, id: PcStr, _channel: u64, val
         let shared = unsafe { &*user.cast::<Arc<Shared>>() };
         let Ok(id) = (unsafe { id.as_str() }) else { return };
         if let Ok(true) = shared.options.handle(id, value)
-            && id == "keys.change"
+            && id == "keys"
         {
             shared.chord();
         }

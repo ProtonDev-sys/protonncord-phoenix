@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["events", "settings", "storage", "desktop"],
-  "permissions": { "account": ["conversations"], "discord": ["notifications"], "desktop": ["dialogs"] },
+  "capabilities": ["events", "settings", "storage"],
+  "permissions": { "account": ["conversations"], "discord": ["notifications"] },
   "description": "Tells you when a friend joins or leaves a voice channel.",
   "authors": ["ProtonnCord"],
   "tags": ["Servers", "Utility", "Voice"],
@@ -21,8 +21,8 @@
       {"kind": "switch", "id": "same", "title": "When you are there too", "checked": false},
       {"kind": "switch", "id": "leaves", "title": "When they leave", "checked": true},
       {"kind": "section", "title": "Friends"},
-      {"kind": "button", "id": "allowed.change", "title": "Only these", "subtitle": "User IDs, separated by commas; empty for all friends · Not set", "label": "Change"},
-      {"kind": "button", "id": "ignored.change", "title": "Never these", "subtitle": "User IDs, separated by commas · Not set", "label": "Change"}
+      {"kind": "input", "id": "allowed", "title": "Only these", "subtitle": "User IDs, separated by commas; empty for all friends"},
+      {"kind": "input", "id": "ignored", "title": "Never these", "subtitle": "User IDs, separated by commas"}
     ]
   }
 }

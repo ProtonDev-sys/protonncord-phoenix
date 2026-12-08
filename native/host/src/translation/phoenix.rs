@@ -389,7 +389,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         .filter(|&offset| offset + 0x15 < size)
         .ok_or("menu item icon ABI changed")?;
     // The disabled flag follows the icon by 0x15 bytes in both builds.
-    let layout = Layout { size, icon: icon_offset, disabled: icon_offset + 0x15 };
+    let layout = Layout { size, icon: icon_offset, disabled: icon_offset + 0x15, copy_text_pushed: expect_copy_icon };
     let copy_builder = code::loads_text(image, menu, b"COPY_TEXT")
         .or_else(|| code::loads_text(image, menu, b"COPY_IMAGE_MENU_ITEM"))
         .ok_or("Copy Text label is missing")?;
@@ -571,7 +571,16 @@ struct Layout {
     icon: usize,
     /// The disabled flag's byte.
     disabled: usize,
+    /// Whether the menu's builder pushes Copy Text with the hooked push,
+    /// where Translate is added as it goes by. In 2.0.100863 a helper
+    /// builds a message's own items another way, and the hooked push only
+    /// takes those for a link or an image: Translate is put under Copy
+    /// Text once the menu is built.
+    copy_text_pushed: bool,
 }
+
+/// Copy Text's icon in every build so far.
+const COPY_TEXT_ICON: u16 = 0x99;
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
 
@@ -881,17 +890,37 @@ thread_local! {
     static MENU_MESSAGE: RefCell<Option<MenuMessage>> = const { RefCell::new(None) };
 }
 
+/// Says, a few times a run, why a message's menu got no Translate while
+/// a plugin translates: the menu is the only way to it.
+fn note_no_translate(why: &str) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+        crate::log("translation", "INFO", &format!("a message's menu has no Translate: {why}"));
+    }
+}
+
 unsafe fn menu_message(options: Ptr) -> Option<MenuMessage> {
     if !registered() {
         return None;
     }
-    let account = send::account()?;
+    let found = unsafe { menu_message_or_why(options) };
+    if let Err(Some(why)) = &found {
+        note_no_translate(why);
+    }
+    found.ok()
+}
+
+/// The message a menu was opened on, if Translate is offered for it. The
+/// error says why not, where that is worth a line in the log: a message
+/// without text, or one in a protected conversation, is no surprise.
+unsafe fn menu_message_or_why(options: Ptr) -> Result<MenuMessage, Option<String>> {
+    let account = send::account().ok_or_else(|| Some("no account is signed in".to_owned()))?;
     let layout = crate::projection::message_layout();
     // SAFETY: menu construction owns these populated options and keeps the
     // source Message alive until the builder returns.
     let message = unsafe { options.cast::<u8>().add(0x70).cast::<*const u8>().read() };
     if message.is_null() {
-        return None;
+        return Err(Some("the menu was opened on no message".into()));
     }
     let key = unsafe {
         Message {
@@ -902,14 +931,14 @@ unsafe fn menu_message(options: Ptr) -> Option<MenuMessage> {
     };
     let [arc, len] = unsafe { message.add(layout.content).cast::<[usize; 2]>().read() };
     if arc == 0 || !(1..=MAX_TEXT).contains(&len) {
-        return None;
+        return Err((len > MAX_TEXT).then(|| format!("its text is {len} bytes long")));
     }
     let source =
         std::str::from_utf8(unsafe { std::slice::from_raw_parts((arc + 16) as *const u8, len) })
-            .ok()?;
-    Some(MenuMessage {
+            .map_err(|_| Some("its text is not text".to_owned()))?;
+    Ok(MenuMessage {
         key,
-        action: action(key, source)?,
+        action: action(key, source).ok_or(None)?,
         source: Arc::from(source),
     })
 }
@@ -930,14 +959,17 @@ unsafe extern "C" fn menu(
     let target = std::panic::catch_unwind(|| unsafe { plugin_target(options) })
         .ok()
         .flatten();
-    let result = MENU_MESSAGE.with(|slot| {
+    let (result, left) = MENU_MESSAGE.with(|slot| {
         let previous = slot.replace(message);
         let result = unsafe {
             MENU.get().expect("menu original")(out, options, source, cx, rem, a, b, window)
         };
-        slot.replace(previous);
-        result
+        (result, slot.replace(previous))
     });
+    // Not added as Copy Text went by: put under it in the finished menu.
+    if let Some(message) = left {
+        let _ = std::panic::catch_unwind(|| unsafe { place_translate_item(out, message) });
+    }
     if let Some(target) = target {
         let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, &MESSAGE_MENU_KINDS, target) });
     }
@@ -1050,22 +1082,9 @@ unsafe fn add_plugin_items(list: Ptr, kinds: &[u32], target: menus::Target) {
     if shown.is_empty() {
         return;
     }
-    // SAFETY: the checked builder returns its items as a `Vec` (capacity,
-    // pointer, length) in `out`; each item starts with its variant. Items
-    // are a multiple of eight bytes, so eight-byte aligned.
-    let size = layout().size;
-    let [capacity, pointer, length] = unsafe { list.cast::<[usize; 3]>().read() };
-    if length > capacity
-        || capacity > MAX_MENU_LENGTH
-        || pointer == 0
-        || pointer % 8 != 0
-        || (0..length).any(|index| unsafe { ((pointer + index * size) as *const usize).read() } > 8)
-    {
-        crate::log(
-            "menus",
-            "WARN",
-            &format!("menu {kinds:?} is not a list of items (capacity {capacity}, length {length}); nothing was added"),
-        );
+    // SAFETY: the checked builder returns its items in `out`.
+    if unsafe { item_list(list) }.is_none() {
+        crate::log("menus", "WARN", &format!("menu {kinds:?} is not a list of items; nothing was added"));
         return;
     }
     let orig = *APPEND.get().expect("append original");
@@ -1159,7 +1178,22 @@ unsafe fn add_translate_item(orig: AppendFn, list: Ptr, message: MenuMessage) {
         }
     });
     // SAFETY: passed on from the caller.
-    unsafe { add_item(orig, list, SharedString::from_static(label), id, Look { disabled, icon: None }, on_click) };
+    unsafe { add_item(orig, list, SharedString::from_static(label), id, Look { disabled, icon: translate_icon() }, on_click) };
+}
+
+/// Phoenix's own icon for languages, beside Translate as every item of the
+/// menu has one: by its name in the icon table, where that table is the
+/// one the menu's icons are numbered by. Copy Text's says so.
+fn translate_icon() -> Option<u16> {
+    static ICON: OnceLock<Option<u16>> = OnceLock::new();
+    *ICON.get_or_init(|| {
+        let copy = crate::composer::icon_name(COPY_TEXT_ICON);
+        let icon = copy.filter(|name| name.starts_with("Copy")).and_then(|_| crate::composer::icon_id("Language"));
+        if icon.is_none() {
+            crate::log("translation", "INFO", &format!("Translate has no icon in its menu: icon {COPY_TEXT_ICON:#x} is {copy:?}"));
+        }
+        icon
+    })
 }
 
 /// How an added item looks: greyed out or not, and Phoenix's icon beside it.
@@ -1207,19 +1241,87 @@ unsafe fn add_item(orig: AppendFn, list: Ptr, mut label: SharedString, id: &'sta
     }
 }
 
+/// Whether the native item at `item` is Copy Text: an action item with
+/// its icon.
+///
+/// # Safety
+/// `item` must be a built native menu item.
+unsafe fn is_copy_text(item: *const u8, layout: Layout) -> bool {
+    // SAFETY: an item starts with its variant, and an action item (2) has
+    // its icon where the plan found it.
+    unsafe { item.cast::<usize>().read() == 2 && item.add(layout.icon).cast::<u16>().read_unaligned() == COPY_TEXT_ICON }
+}
+
+/// The `Vec` of native items at `list`, as (pointer, length), if it is
+/// one: each item starts with its variant.
+///
+/// # Safety
+/// `list` must be readable for three pointers.
+unsafe fn item_list(list: Ptr) -> Option<(usize, usize)> {
+    let size = layout().size;
+    // SAFETY: the checked builder returns its items as a `Vec` (capacity,
+    // pointer, length); items are a multiple of eight bytes, so
+    // eight-byte aligned.
+    let [capacity, pointer, length] = unsafe { list.cast::<[usize; 3]>().read() };
+    let listed = length <= capacity
+        && capacity <= MAX_MENU_LENGTH
+        && pointer != 0
+        && pointer % 8 == 0
+        && (0..length).all(|index| unsafe { ((pointer + index * size) as *const usize).read() } <= 8);
+    listed.then_some((pointer, length))
+}
+
+/// Adds Translate to the finished menu in `list`: pushed last, then moved
+/// up to stand under Copy Text, where the menu has one.
+///
+/// # Safety
+/// `list` must be the `Vec` of native items a menu's builder returned.
+unsafe fn place_translate_item(list: Ptr, message: MenuMessage) {
+    let layout = layout();
+    // SAFETY: passed on from the caller.
+    let Some((_, before)) = (unsafe { item_list(list) }) else {
+        return note_no_translate("the menu is not a list of items");
+    };
+    let orig = *APPEND.get().expect("append original");
+    // SAFETY: `list` is the menu's item list, as checked above.
+    unsafe { add_translate_item(orig, list, message) };
+    // The push may have moved the items.
+    let Some((pointer, length)) = (unsafe { item_list(list) }) else { return };
+    if length != before + 1 {
+        return;
+    }
+    let item = |index: usize| (pointer + index * layout.size) as *mut u8;
+    // SAFETY: every index is below the length just read. The last item
+    // with the icon: Copy, for text selected in the message, has it too,
+    // further up the menu.
+    let Some(copy) = (0..before).rev().find(|&index| unsafe { is_copy_text(item(index), layout) }) else {
+        return;
+    };
+    if copy + 1 == before {
+        return;
+    }
+    // SAFETY: a native item is moved by copying its bytes, as the push
+    // does: the last one is lifted out, those after Copy Text move down by
+    // one, and it goes in the place that leaves. All of it is inside the
+    // list's `length` items.
+    unsafe {
+        let mut lifted = Item([0; MAX_ITEM]);
+        std::ptr::copy_nonoverlapping(item(before), lifted.0.as_mut_ptr(), layout.size);
+        std::ptr::copy(item(copy + 1), item(copy + 2), (before - copy - 1) * layout.size);
+        std::ptr::copy_nonoverlapping(lifted.0.as_ptr(), item(copy + 1), layout.size);
+    }
+}
+
 unsafe extern "C" fn append(list: Ptr, item: Ptr) {
     let orig = *APPEND.get().expect("append original");
     let message = std::panic::catch_unwind(|| {
         MENU_MESSAGE.with(|slot| {
             let mut slot = slot.borrow_mut();
             // SAFETY: append receives a fully built menu item. The Copy Text
-            // item is the only plain item with this icon in this builder.
-            if slot.is_some()
-                && unsafe {
-                    item.cast::<usize>().read() == 2
-                        && item.cast::<u8>().add(layout().icon).cast::<u16>().read_unaligned() == 0x99
-                }
-            {
+            // item is the only plain item with this icon in a builder that
+            // pushes it here.
+            let layout = layout();
+            if slot.is_some() && layout.copy_text_pushed && unsafe { is_copy_text(item.cast(), layout) } {
                 slot.take()
             } else {
                 None
@@ -1387,7 +1489,7 @@ mod tests {
             // An action item's base is 0x20 in; the icon and the disabled
             // flag lie inside the item.
             assert!(plan.layout.icon > 0x20 && plan.layout.disabled < plan.layout.size);
-            assert_eq!(plan.icons[0], Some(0x99), "Copy Text's icon");
+            assert_eq!(plan.icons[0], Some(COPY_TEXT_ICON), "Copy Text's icon");
             assert!(plan.icons.iter().all(Option::is_some), "{}: {:x?}", path.display(), plan.icons);
         }
     }

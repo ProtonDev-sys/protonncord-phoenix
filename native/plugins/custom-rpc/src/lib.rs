@@ -19,7 +19,7 @@ const OPTIONS: &[Opt] = &[
     Opt::section("Activity", ""),
     Opt::switch("on", "Show the activity", "Others see it while Activity Privacy shares your activity", true),
     Opt::text("name", "Name", "What you are playing, listening to or watching", "ProtonnCord"),
-    Opt::text("type", "Type", "Playing, Listening, Watching, Competing or Streaming", "Playing"),
+    Opt::choice("type", "Type", "", &["Playing", "Listening", "Watching", "Competing", "Streaming"], "Playing"),
     Opt::text("details", "Details", "The first line under the name", ""),
     Opt::text("state", "State", "The line under the details", ""),
     Opt::switch("elapsed", "Time elapsed", "How long since the activity started", true),
@@ -193,7 +193,7 @@ export_plugin! {
     id: "protonncord.custom-rpc",
     name: "CustomRPC",
     version: "0.1.0",
-    capabilities: ["presence", "settings", "storage", "desktop"]
+    capabilities: ["presence", "settings", "storage"]
 }
 
 #[cfg(test)]

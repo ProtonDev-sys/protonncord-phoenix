@@ -189,7 +189,7 @@ export_plugin! {
     id: "protonncord.more-user-tags",
     name: "MoreUserTags",
     version: "0.1.0",
-    capabilities: ["header", "member_list", "settings", "storage", "desktop"]
+    capabilities: ["header", "member_list", "settings", "storage"]
 }
 
 #[cfg(test)]

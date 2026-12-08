@@ -78,6 +78,13 @@ pub(crate) fn text(key: &str) -> String {
     with(|state| state.texts.get(key).cloned().unwrap_or_default())
 }
 
+/// Clears `key`'s text (whether or not it is focused).
+pub(crate) fn clear(key: &str) {
+    with(|state| {
+        state.texts.remove(key);
+    });
+}
+
 /// Sets the field's text, as a plugin's page publishes it. A focused field
 /// keeps what is being typed.
 pub(crate) fn set_text(key: &str, text: &str) {
@@ -107,6 +114,7 @@ pub(crate) fn focus(key: &str, commit: Option<Commit>) {
         state.focused = Some((key.to_owned(), commit, text));
         state.high = None;
     });
+    crate::palette::refresh_windows_ui();
     crate::window::refresh();
 }
 
@@ -123,6 +131,7 @@ pub(crate) fn blur() {
     {
         commit(&key, &text);
     }
+    crate::palette::refresh_windows_ui();
     crate::window::refresh();
 }
 
@@ -214,6 +223,7 @@ fn edit_focused(edit: Edit) {
         let leave = matches!(edit, Edit::Leave) || (edit == Edit::Escape && text.is_empty());
         let changed = apply(text, &edit, || crate::desktop::clipboard_text().map(|text| text.to_string()));
         if changed {
+            crate::palette::refresh_windows_ui();
             crate::window::refresh();
         }
         leave

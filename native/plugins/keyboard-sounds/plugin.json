@@ -6,11 +6,10 @@
   "abi_major": 1,
   "min_abi_minor": 9,
   "enabled": false,
-  "capabilities": ["sound", "net", "tasks", "settings", "storage", "desktop"],
+  "capabilities": ["sound", "net", "tasks", "settings", "storage"],
   "permissions": {
     "discord": ["notifications"],
-    "net": ["raw.githubusercontent.com"],
-    "desktop": ["dialogs"]
+    "net": ["raw.githubusercontent.com"]
   },
   "description": "Plays Opera GX or osu! sounds as you type.",
   "authors": ["ProtonnCord"],
@@ -20,7 +19,7 @@
     "description": "Plays Opera GX or osu! sounds as you type.",
     "items": [
       {"kind": "section", "title": "Sounds"},
-      {"kind": "button", "id": "volume.change", "title": "Volume", "subtitle": "From 0 to 100", "label": "Change"},
+      {"kind": "input", "id": "volume", "title": "Volume", "subtitle": "From 0 to 100", "value": "100"},
       {"kind": "switch", "id": "osu", "title": "osu! sounds", "subtitle": "In place of Opera GX's", "checked": false}
     ]
   }

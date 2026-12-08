@@ -6,8 +6,8 @@
   "abi_major": 1,
   "min_abi_minor": 8,
   "enabled": false,
-  "capabilities": ["send", "settings", "storage", "desktop"],
-  "permissions": { "messages": ["rewrite"], "desktop": ["dialogs"] },
+  "capabilities": ["send", "settings", "storage"],
+  "permissions": { "messages": ["rewrite"] },
   "description": "Ends each message you send with your signature.",
   "authors": ["ProtonnCord"],
   "tags": ["Appearance", "Chat"],
@@ -17,6 +17,8 @@
     "items": [
       {"kind": "section", "title": "Signature"},
       {"kind": "switch", "id": "on", "title": "Add a signature", "subtitle": "At the end of each message you send", "checked": true},
+      {"kind": "input", "id": "name", "title": "Signature", "subtitle": "The line added", "value": "a chronic discord user"},
+      {"kind": "input", "id": "header", "title": "Header", "subtitle": "Before the signature: > quotes it", "value": ">"},
       {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns the signature on and off", "checked": true}
     ]
   }

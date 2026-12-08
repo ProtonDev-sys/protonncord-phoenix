@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Platform", "Shows from Discord's next connection"),
-    Opt::text("platform", "Platform", "android, ios, web, xbox, playstation or vr", "android"),
+    Opt::choice("platform", "Show me on", "", &["Android", "iOS", "Web", "Xbox", "PlayStation", "VR"], "Android"),
 ];
 
 struct PlatformSpoofer {
@@ -22,7 +22,7 @@ impl PlatformSpoofer {
         let platform = self.options.text("platform").trim().to_ascii_lowercase();
         let result = self.client.set(TWEAK_PLATFORM, &platform);
         match result {
-            Err(INVALID_ARGUMENT) => self.options.set_notice("Choose android, ios, web, xbox, playstation or vr."),
+            Err(INVALID_ARGUMENT) => self.options.set_notice("This Phoenix build does not know that platform."),
             Err(UNSUPPORTED) => self.options.set_notice("This Phoenix build cannot change its platform."),
             Err(_) => self.options.set_notice("Could not change the platform."),
             Ok(()) => self.options.set_notice(""),
@@ -66,5 +66,5 @@ export_plugin! {
     id: "protonncord.platform-spoofer",
     name: "PlatformSpoofer",
     version: "0.1.0",
-    capabilities: ["client", "settings", "storage", "desktop"]
+    capabilities: ["client", "settings", "storage"]
 }
