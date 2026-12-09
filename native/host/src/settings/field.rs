@@ -892,6 +892,8 @@ fn drag(x: f32) {
 
 /// Leaves the focused field, if one is, committing its text if it changed.
 pub(crate) fn blur() {
+    // What was typed in one of Discord's own fields is committed too.
+    super::native::commit_typed();
     let left = with(|state| {
         state.took = false;
         state.dragging = false;
@@ -983,6 +985,12 @@ pub(crate) fn watch_clicks(told: fn(bool)) -> bool {
     true
 }
 
+/// Has Phoenix's own controls on ProtonnCord's pages hear of what the user
+/// does in the window. Called on Phoenix's UI thread.
+pub(super) fn listen() {
+    wire();
+}
+
 /// Puts this module's procedure in front of Phoenix's window, once.
 fn wire() -> bool {
     if WINDOW_PROC.load(Ordering::Acquire) != 0 {
@@ -1037,6 +1045,14 @@ unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         // SAFETY: for WH_GETMESSAGE, `lparam` is the message taken, which
         // the hook may change.
         let message = unsafe { &mut *(lparam as *mut MSG) };
+        // A key may change what one of Phoenix's own controls holds.
+        if matches!(message.message, WM_KEYDOWN | WM_CHAR | WM_IME_COMPOSITION) {
+            let _ = std::panic::catch_unwind(|| super::native::input(false));
+        }
+        // Tab takes the keyboard out of a dropdown, and Escape shuts it.
+        if message.message == WM_KEYDOWN && matches!(message.wParam, VK_TAB | VK_ESCAPE) {
+            let _ = std::panic::catch_unwind(super::native::left_by_key);
+        }
         if message.message == WM_KEYDOWN && std::panic::catch_unwind(|| key_down(message.wParam)).unwrap_or(false) {
             message.message = WM_NULL;
         }
@@ -1158,6 +1174,18 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
         return 0;
     }
     let pressed = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN);
+    // So may the mouse: dragged, let go, or its wheel turned.
+    match message {
+        WM_LBUTTONDOWN => super::native::pressed(point(window, lparam).and_then(|(x, y)| placed::dropdown_at(x, y))),
+        WM_LBUTTONUP => super::native::let_go(),
+        WM_MOUSEMOVE if wparam & MK_LBUTTON != 0 => super::native::input(false),
+        WM_MOUSEMOVE => super::native::hovered(point(window, lparam).and_then(|(x, y)| placed::dropdown_at(x, y))),
+        WM_MOUSELEAVE => super::native::mouse_over(None),
+        // Another window has the keyboard: the user is in no dropdown.
+        WM_KILLFOCUS => super::native::shut(),
+        WM_MOUSEWHEEL | WM_CHAR => super::native::input(false),
+        _ => {}
+    }
     match message {
         WM_LBUTTONDOWN => {
             note_press(window, lparam);

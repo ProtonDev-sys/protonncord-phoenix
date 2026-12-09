@@ -89,12 +89,27 @@ pub(crate) struct Sites {
     /// code.
     pub(crate) button_size: Site,
     pub(crate) font_resolve: Site,
+    /// Discord's own dropdown and text field, as its pages build them, and
+    /// what makes and fills a field's state.
+    pub(crate) native_select_row: Site,
+    pub(crate) native_long_select_row: Site,
+    pub(crate) native_long_hint_row: Site,
+    pub(crate) native_field_row: Site,
+    pub(crate) native_state_new: Site,
+    pub(crate) native_state_insert: Site,
+    pub(crate) native_state_hint: Site,
+    pub(crate) native_text_row: Site,
+    pub(crate) native_hint_row: Site,
+    pub(crate) native_picker_row: Site,
+    pub(crate) native_picker_new: Site,
+    pub(crate) native_slider_row: Site,
+    pub(crate) native_slider_new: Site,
     /// Every tweak's sites, in the order of `tweaks::names`.
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 25";
-const NAMES: [&str; 66] = [
+const FORMAT: &str = "protoncord-sites 30";
+const NAMES: [&str; 79] = [
     "gate",
     "label",
     "visibility",
@@ -161,6 +176,19 @@ const NAMES: [&str; 66] = [
     "button_render",
     "button_size",
     "font_resolve",
+    "native_select_row",
+    "native_long_select_row",
+    "native_long_hint_row",
+    "native_field_row",
+    "native_state_new",
+    "native_state_insert",
+    "native_state_hint",
+    "native_text_row",
+    "native_hint_row",
+    "native_picker_row",
+    "native_picker_new",
+    "native_slider_row",
+    "native_slider_new",
 ];
 
 /// The names of the sites every build has a line for, before the tweaks'.
@@ -188,6 +216,7 @@ impl Sites {
             settings::VISIBILITY_SWITCH_R9,
             settings::SIDEBAR_GROUP_LOAD,
             window::CHECK,
+            settings::native::NEW_ENTITY,
         ];
         if ui.messaging {
             patterns.push(editing::COMPONENTS_TEST);
@@ -197,6 +226,12 @@ impl Sites {
 
         let mut needles = settings::all_needles(ui);
         needles.extend(crate::tweaks::search_needles());
+        needles.extend([
+            settings::native::STATE_NAME,
+            settings::native::STATE_SOURCE,
+            settings::native::PICKER_STATE,
+            settings::native::SLIDER_STATE,
+        ]);
 
         let _calls = image.index_search(&patterns, &needles);
         let anchors = settings::Anchors::new(image, ui);
@@ -399,8 +434,25 @@ impl Sites {
             button_render,
             button_size: Err("not searched for".into()),
             font_resolve,
+            native_select_row: settings::native::find_select_row(&anchors),
+            native_long_select_row: settings::native::find_long_select_row(&anchors),
+            native_long_hint_row: settings::native::find_long_hint_row(&anchors),
+            native_field_row: settings::native::find_field_row(&anchors),
+            native_state_new: Err("not searched for".into()),
+            native_state_insert: Err("not searched for".into()),
+            native_state_hint: Err("not searched for".into()),
+            native_text_row: settings::native::find_text_row(&anchors),
+            native_hint_row: settings::native::find_hint_row(&anchors),
+            native_picker_row: settings::native::find_picker_row(&anchors),
+            native_picker_new: Err("not searched for".into()),
+            native_slider_row: settings::native::find_slider_row(&anchors),
+            native_slider_new: Err("not searched for".into()),
             tweaks,
         };
+        (sites.native_state_new, sites.native_state_insert) = settings::native::find_state(image);
+        sites.native_state_hint = sites.native_state_new.clone().and_then(|made| settings::native::find_state_hint(image, made));
+        sites.native_picker_new = settings::native::find_picker_new(image);
+        sites.native_slider_new = settings::native::find_slider_new(image);
         // These start from the page builders, which the sites above place.
         (sites.deferred_any, sites.hitbox_insert) = settings::find_overlay(image, &sites);
         sites.button_size = settings::find_button_size(image, &sites);
@@ -475,6 +527,19 @@ impl Sites {
             &self.button_render,
             &self.button_size,
             &self.font_resolve,
+            &self.native_select_row,
+            &self.native_long_select_row,
+            &self.native_long_hint_row,
+            &self.native_field_row,
+            &self.native_state_new,
+            &self.native_state_insert,
+            &self.native_state_hint,
+            &self.native_text_row,
+            &self.native_hint_row,
+            &self.native_picker_row,
+            &self.native_picker_new,
+            &self.native_slider_row,
+            &self.native_slider_new,
         ]
     }
 
@@ -547,6 +612,19 @@ impl Sites {
             button_render: next()?,
             button_size: next()?,
             font_resolve: next()?,
+            native_select_row: next()?,
+            native_long_select_row: next()?,
+            native_long_hint_row: next()?,
+            native_field_row: next()?,
+            native_state_new: next()?,
+            native_state_insert: next()?,
+            native_state_hint: next()?,
+            native_text_row: next()?,
+            native_hint_row: next()?,
+            native_picker_row: next()?,
+            native_picker_new: next()?,
+            native_slider_row: next()?,
+            native_slider_new: next()?,
             tweaks: fields.collect(),
         })
     }
@@ -666,14 +744,18 @@ mod tests {
     /// Runs the whole search against the Phoenix of every target kept on disk
     /// (see `protoncord_hook::builds`), and the installed Phoenix, and prints
     /// which sites each finds and which features' checks pass. The installed
-    /// Phoenix, which is what runs, and the Windows x64 build kept offline
-    /// must find every site and pass every check; the other offline builds
-    /// are reported, and docs/platforms.md says what each lacks. Reading the
-    /// newest offline must find what the Windows loader's mapping does.
+    /// Phoenix, which is what runs, must find every site and pass every
+    /// check, and where none is installed the Windows x64 build kept
+    /// offline must; the other offline builds are reported, and
+    /// docs/platforms.md says what each lacks. The builds kept offline are
+    /// older than what is installed, and have none of the controls Discord
+    /// has made since. Reading the newest offline must find what the
+    /// Windows loader's mapping does.
     #[test]
     fn locates_every_target_build() {
         let mut builds = protoncord_hook::builds::all();
         let installed = protoncord_hook::builds::installed();
+        let runs = if installed.is_some() { "installed" } else { "win-x64" };
         builds.extend(installed.map(|path| ("installed".to_owned(), path)));
         let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
         let mut rows: Vec<(String, Vec<Result<usize, String>>)> = Vec::new();
@@ -694,7 +776,7 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
-            let required = target == "installed" || target == "win-x64";
+            let required = target == runs;
             for (feature, result) in crate::startup::plan_results(&image, &sites, ui) {
                 if let Err(why) = result {
                     eprintln!("{target}: {feature} check fails: {why}");
@@ -756,6 +838,6 @@ mod tests {
                 );
             }
         }
-        assert!(failures.is_empty(), "a Windows x64 Phoenix is not fully supported:\n{}", failures.join("\n"));
+        assert!(failures.is_empty(), "the Windows x64 Phoenix that runs is not fully supported:\n{}", failures.join("\n"));
     }
 }

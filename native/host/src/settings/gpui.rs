@@ -1263,6 +1263,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                     _ => Some(super::theme_editor::Picker::of(path, colour)),
                 };
             });
+            super::native::redraw_once_made();
         }
         Some(Action::ThemeSet { path, value }) => {
             super::field::blur();
@@ -1304,6 +1305,12 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         crate::palette::refresh_windows(app);
     }
     crate::window::refresh();
+}
+
+/// Does the registered action `id`, as a control Phoenix drew asks: one
+/// of its dropdowns, whose option was taken.
+pub(super) fn run_registered(id: u64, app: *mut c_void) {
+    run_action(&raw const id, None, app);
 }
 
 unsafe extern "C" fn on_switch(
@@ -2131,6 +2138,43 @@ impl Builders {
         rows.into_iter().rev().fold(column, |column, row| self.child(column, row))
     }
 
+    /// Discord's own dropdown, `select.width` wide: Phoenix opens its
+    /// list over the page, searches it, moves through it with the keyboard
+    /// and closes it. `None` where it was not found in this Phoenix.
+    fn discord_select(&self, select: &Select, action: &impl Fn(usize) -> Action) -> Option<Div> {
+        let controls = super::native::controls()?;
+        let child_any = controls.child_any()?;
+        let actions = (0..select.options.len()).map(|index| register(action(index))).collect();
+        let id = intern(&format!("protonncord-select-{}", select.key));
+        let mut dropdown = controls.select(id, select.options, select.chosen, actions)?;
+        let holder = self.column(0.0);
+        self.fixed(&holder, select.width);
+        // Where one with a search is, so the mouse is known to be on it.
+        if controls.searches(select.options.len()) {
+            self.place(&holder, What::Dropdown(id));
+        }
+        Some(self.child_any(child_any, holder, &mut dropdown))
+    }
+
+    /// Discord's own text field for `key`, as wide as what it is put in.
+    /// `None` where it was not found in this Phoenix, or cannot be made
+    /// where this is drawn.
+    fn discord_field(&self, key: &'static str, placeholder: &str, action: &Action) -> Option<Div> {
+        let controls = super::native::controls()?;
+        let child_any = controls.child_any()?;
+        // What the host's own field does with its text when it is left.
+        let commit = match action {
+            Action::Focus { input: true, .. } => Some(super::commit_input as super::field::Commit),
+            Action::ThemeField { .. } => Some(super::theme_editor::commit as super::field::Commit),
+            _ => None,
+        };
+        // A field that only narrows a list is a search; one whose text is
+        // kept is a line of text.
+        let search = matches!(action, Action::Focus { input: false, .. });
+        let mut field = controls.field(key, placeholder, commit, search)?;
+        Some(self.child_any(child_any, self.column(0.0), &mut field))
+    }
+
     /// A dropdown: its button, and while it is open its list. The list
     /// floats under the button (or over it, near the window's bottom
     /// edge), over the page and taking no room in it; where it cannot (in
@@ -2139,6 +2183,9 @@ impl Builders {
     /// option does. `None` where there are no dropdowns.
     fn select(&self, select: &Select, action: impl Fn(usize) -> Action) -> Option<(Div, Option<Div>)> {
         const POSITION_ABSOLUTE: u8 = 1;
+        if let Some(dropdown) = self.discord_select(select, &action) {
+            return Some((dropdown, None));
+        }
         let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
         let button = self.select_button(select)?;
         let Some(list) = self.select_list(select, action) else {
@@ -2370,6 +2417,11 @@ impl Builders {
         const HIDDEN: u8 = 2;
         /// What the field keeps clear at each side of its text.
         const INSET: f32 = 14.0;
+        // Discord's own field, wherever it can be made. It shows what is
+        // typed, so a secret keeps the host's, which shows dots.
+        if !secret && let Some(field) = self.discord_field(key, placeholder, &action) {
+            return field;
+        }
         let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
         let view = super::field::view(key, width - 2.0 * INSET - 6.0, secret);
         let holder = self.column(0.0);

@@ -175,6 +175,9 @@ unsafe extern "C" fn click(data: *const Page, _window: *mut c_void, app: *mut c_
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: Phoenix passes the boxed page payload from NavRow::action.
         let page = unsafe { data.read() };
+        // What the pages draw of their own, and why, is said by now.
+        super::native::say_unsaid();
+        super::native::shut();
         crate::log(
             "settings",
             "INFO",

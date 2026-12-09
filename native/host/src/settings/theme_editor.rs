@@ -32,6 +32,10 @@ pub(crate) const HEX: &str = "theme-hex:";
 /// much of it is seen.
 pub(crate) const PICKER: [&str; 4] = ["theme-hue", "theme-saturation-of", "theme-lightness", "theme-opacity"];
 
+/// What Discord's colour picker is called for the colour at a path: the
+/// path follows.
+pub(crate) const PICKED: &str = "theme-picked:";
+
 /// How often a slider being dragged changes what Phoenix is drawn with.
 const SHOWN_EVERY: Duration = Duration::from_millis(30);
 
@@ -77,7 +81,7 @@ pub(crate) struct Number {
     pub(crate) path: &'static str,
     pub(crate) low: f32,
     pub(crate) high: f32,
-    step: f32,
+    pub(crate) step: f32,
     /// What it is when the theme does not say: set to this, it is left out.
     pub(crate) usual: f32,
 }
@@ -103,11 +107,6 @@ impl Number {
     pub(crate) fn value(&self, manifest: &Map<String, Value>) -> f32 {
         let own = theme_edit::value(manifest, self.path).and_then(Value::as_f64);
         own.map_or(self.usual, |value| (value as f32).clamp(self.low, self.high))
-    }
-
-    /// How far along its slider that is, 0 to 1.
-    pub(crate) fn along(&self, manifest: &Map<String, Value>) -> f32 {
-        (self.value(manifest) - self.low) / (self.high - self.low)
     }
 
     /// The value `along` its slider, in whole steps.
@@ -246,11 +245,38 @@ fn slid(key: &'static str, along: f32, done: bool) {
                 3 => picker.alpha = along,
                 part => picker.hsl[part] = along,
             }
-            let (path, colour) = (picker.path, picker.colour());
+            let (path, mut colour) = (picker.path, picker.colour());
+            // How much of a colour is seen says nothing of the colour: it
+            // stays as it was picked, to the last bit.
+            if let (3, Some(held)) = (part, colour_at(&editing.manifest, path)) {
+                colour = (held & !0xff) | (colour & 0xff);
+            }
             theme_edit::set(&mut editing.manifest, path, Some(Value::String(theme_edit::hex(colour))));
         } else if let Some(number) = NUMBERS.iter().find(|number| number.key == key) {
             number.set(&mut editing.manifest, number.at(along));
         }
+    });
+    crate::palette::refresh_windows_ui();
+    crate::window::refresh();
+}
+
+/// One of Discord's own sliders in the editor was moved to `value`, and
+/// let go or not. Runs on Phoenix's UI thread.
+pub(crate) fn slid_to(key: &'static str, value: f32, done: bool) {
+    let along = NUMBERS.iter().find(|number| number.key == key).map_or(value, |number| (value - number.low) / (number.high - number.low));
+    slid(key, along, done);
+}
+
+/// Discord's own colour picker, named `key`, was moved to `colour`
+/// (`0xRRGGBB`), and let go or not. Runs on Phoenix's UI thread.
+pub(crate) fn picked(key: &'static str, colour: u32, done: bool) {
+    change(done, |editing| {
+        let Some(picker) = editing.picker.as_mut().filter(|picker| key.strip_prefix(PICKED) == Some(picker.path)) else { return };
+        let alpha = if solid(picker.path) { 0xff } else { (picker.alpha.clamp(0.0, 1.0) * 255.0).round() as u32 };
+        let colour = (colour << 8) | alpha;
+        picker.hsl = theme::hsl_of(colour);
+        let path = picker.path;
+        theme_edit::set(&mut editing.manifest, path, Some(Value::String(theme_edit::hex(colour))));
     });
     crate::palette::refresh_windows_ui();
     crate::window::refresh();
@@ -456,7 +482,6 @@ mod tests {
         let size = &NUMBERS[TEXT_SIZE];
         let mut manifest = Map::new();
         assert_eq!(size.value(&manifest), 1.0);
-        assert!((size.along(&manifest) - 1.0 / 3.0).abs() < 1e-6);
         size.set(&mut manifest, size.at(1.0));
         assert_eq!(manifest["text-size"], Value::from(1.5));
         size.set(&mut manifest, size.at(0.47));
@@ -466,7 +491,7 @@ mod tests {
         assert!(manifest.is_empty());
         // A value from outside the slider is shown at its end.
         manifest.insert("text-size".into(), Value::from(2.0));
-        assert_eq!(size.along(&manifest), 1.0);
+        assert_eq!(size.value(&manifest), 1.5);
         let dim = &NUMBERS[IMAGE_DIM];
         dim.set(&mut manifest, dim.at(0.333));
         assert_eq!(manifest["background"]["dim"], Value::from(0.33));

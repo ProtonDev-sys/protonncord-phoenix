@@ -33,6 +33,8 @@ pub(crate) enum What<'a> {
     FirstOption(&'a str),
     /// A slider's track, all of it.
     Slider(&'a str),
+    /// One of Discord's dropdowns with a search, all of it.
+    Dropdown(&'a str),
 }
 
 /// Where a thing is in the window, in the pixels pages are laid out in.
@@ -138,6 +140,15 @@ pub(crate) fn laid_since(what: What<'_>, since: u64) -> bool {
 pub(crate) fn slider_at(x: f32, y: f32) -> Option<&'static str> {
     tagged().slots.iter().flatten().find_map(|&(what, place)| match what {
         What::Slider(key) if place.is_some_and(|place| place.holds(x, y)) => Some(key),
+        _ => None,
+    })
+}
+
+/// The dropdown with a search that, where it was last laid out, holds the
+/// point.
+pub(crate) fn dropdown_at(x: f32, y: f32) -> Option<&'static str> {
+    tagged().slots.iter().flatten().find_map(|&(what, place)| match what {
+        What::Dropdown(key) if place.is_some_and(|place| place.holds(x, y)) => Some(key),
         _ => None,
     })
 }

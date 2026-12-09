@@ -1,7 +1,7 @@
 {
   "id": "protonncord.translate",
   "name": "Translate",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "library": "protonncord_translate_plugin.dll",
   "abi_major": 1,
   "min_abi_minor": 9,

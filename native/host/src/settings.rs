@@ -6,6 +6,7 @@
 
 mod field;
 mod gpui;
+pub(crate) mod native;
 pub(crate) use gpui::{
     DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel,
 };
@@ -600,9 +601,16 @@ pub(crate) struct Plan {
     gpui: locate::Gpui,
     overlay: overlay::Overlay,
     sidebar: sidebar::Located,
+    native: native::Located,
 }
 
 impl Plan {
+    /// Discord's own dropdown and text field, as far as they were found.
+    #[cfg(test)]
+    pub(crate) fn native(&self) -> &native::Located {
+        &self.native
+    }
+
     /// The Developer link's icon in `image`: a wrench.
     #[cfg(test)]
     pub(crate) fn developer_icon(&self, image: &Image) -> Result<u16, String> {
@@ -668,6 +676,25 @@ pub(crate) fn plan(image: &Image, sites: &Sites) -> Result<Plan, String> {
             &sites.hitbox_insert,
             (&sites.button_render, &sites.button_size),
         ),
+        native: native::locate_at(
+            image,
+            gpui.div_size,
+            &native::Rows {
+                select: &sites.native_select_row,
+                long_select: &sites.native_long_select_row,
+                long_hint: &sites.native_long_hint_row,
+                field: &sites.native_field_row,
+                state_new: &sites.native_state_new,
+                state_insert: &sites.native_state_insert,
+                state_hint: &sites.native_state_hint,
+                text: &sites.native_text_row,
+                hint: &sites.native_hint_row,
+                picker: &sites.native_picker_row,
+                picker_new: &sites.native_picker_new,
+                slider: &sites.native_slider_row,
+                slider_new: &sites.native_slider_new,
+            },
+        ),
         gpui,
         sidebar: sidebar::locate_at(image, sites.sidebar_call.clone()?)?,
         section,
@@ -684,10 +711,12 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
         gpui: found,
         overlay,
         sidebar,
+        native: controls,
     } = plan;
     // Taken before the builders are: they place things only with it.
     let insert_hitbox = overlay.insert_hitbox.clone();
     gpui::install(found, overlay)?;
+    native::install(controls);
     PAGE_OFFSET.store(section.page_offset, Ordering::Release);
     let mut patches = Patches {
         image,
@@ -1343,10 +1372,13 @@ unsafe extern "C" fn section_detour(
         if switched {
             crate::window::refresh();
         }
-        if page == PROTONNCORD_PAGE
-            && std::panic::catch_unwind(|| gpui::render(sret)).unwrap_or(false)
-        {
-            return sret;
+        if page == PROTONNCORD_PAGE {
+            // Discord's own fields are made with the window and `App` of
+            // the page being drawn.
+            let _frame = native::frame(window, cx);
+            if std::panic::catch_unwind(|| gpui::render(sret)).unwrap_or(false) {
+                return sret;
+            }
         }
     }
     let Some(original) = ORIGINAL_SECTION.get().copied() else {

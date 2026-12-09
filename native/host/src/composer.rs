@@ -1198,6 +1198,7 @@ unsafe extern "C" fn composer_render_detour(
                 cx,
             );
         }
+        let _frame = settings::native::frame(window, cx);
         let wrapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             settings::wrap_composer_panel(
                 &plugin,
