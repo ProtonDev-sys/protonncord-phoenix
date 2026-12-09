@@ -912,6 +912,12 @@ pub(crate) fn refresh_windows(cx: *mut c_void) -> bool {
     true
 }
 
+/// Phoenix's `App`, once it has set its theme on it.
+pub(crate) fn app() -> Option<*mut c_void> {
+    let app = APP.load(Ordering::Acquire) as *mut c_void;
+    (!app.is_null()).then_some(app)
+}
+
 /// Queues `Effect::RefreshWindows` using the captured `App` pointer on the UI
 /// thread (for example, from `field::window_proc`).
 pub(crate) fn refresh_windows_ui() -> bool {

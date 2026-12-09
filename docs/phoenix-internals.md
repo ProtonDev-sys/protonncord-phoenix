@@ -221,9 +221,28 @@ A composer menu is a dialog: drawn over the whole window, the mouse kept from wh
 - There is no window-relative position in a `Div`'s layout. The dialog stands on the composer, whose foot is the window's: a box as tall as the window's client area standing on the composer is the window, top to bottom. It is as wide as the composer, so the dialog is centred on the conversation.
 - Checked with `cargo xtask live-menu`: the dimming of the DM list and title bar, a click and the wheel under the shade changing nothing, the title bar's hit tests with and without the dialog, and a long menu in the smallest window scrolling to its end under a heading that stays.
 
+## Discord's own controls on the pages (implemented: native/host/src/settings/native.rs)
+
+The pages and menus the host draws use the controls Discord's own pages do: its text field, search bar, dropdown, dropdown with a search, slider and colour picker. Each is a builder struct in `leyline::hosted`, made by a chain of by-value builders, `fn(out, self, args…)`, and turned into an `AnyElement` the host hands to `Div::child`. The host finds each chain in a function of Discord's that builds one, anchored on a text that function loads, and reads the builders from the calls around it in order.
+
+| Control | Read from | What is read |
+| --- | --- | --- |
+| `Select` | the developer options' dropdown | `new(id)`, `options` over (value, label) pairs, `selected`, `on_change` slot, into `AnyElement` |
+| `SearchableSelect` | the panel that tries toasts out (`devtools-toasts-type`), and an overlay bug report's dropdown of games for `placeholder` and `aria_label` | `new(id)`, `options` over names, `selected`, `on_change` slot |
+| search bar (`Field`) | the analytics search | `new(&Entity<FieldState>)`, `id`, `on_change` slot |
+| `TextInput` | the test-mode dialog, and a new poll's answer for `placeholder` | `new(&Entity<FieldState>)`, `placeholder` |
+| `ColorPicker` | a server folder's colour | `new(id, &Entity<ColorPickerState>)`; a width of 220 at the end of the struct |
+| `Slider` | the noise suppression tester | `new(id, &Entity<SliderState>)` |
+
+- A handler is an `Rc<dyn Fn>`: a box of two counts and the captures, and a vtable of drop, size, align and three calls. The host writes its own box and vtable into the builder's `on_change` slot.
+- State. A field, a picker and a slider keep their state in an entity, made by one of Phoenix's `App::new::<T, _>` monomorphs: those are found by the type's `TypeId`, the sixteen bytes stored before a copy of the type's name. The host makes one entity per control and keeps it for the life of the process. `FieldState` holds its text as a `SharedString` and what it shows while empty (`FieldState::placeholder`, a by-value builder called on the live state); a search bar shows only that, and its own `placeholder` setter is not what is drawn.
+- Reading the state. Nothing calls the host when a picker or a slider moves, so the host reads the states when the user does something: on each mouse and key message of the window, once more 80 ms after the last (Phoenix applies some of it a frame later), and a change is saved once the mouse is let go. A picker's colour is three `f32`s (hue, saturation, value) in its state; the bytes of the colour it was made with do not change. Where they are is found by making a state from a known colour.
+- A dropdown with a search keeps its chosen option as the text of its search, so typing in one adds to the option's name and finds nothing, and one that is open keeps its text whatever it is given next. So the dropdown the mouse is over, or was last pressed on, is given no chosen option and shows the choice as its `placeholder`; the others show it as chosen, with the tick in their list. The mouse is on one when the point is in its holder's place (below).
+- What a build lacks is drawn by the host instead (next section), and the log says which and why when a ProtonnCord page is first opened.
+
 ## Fields, sliders and gradients on the pages (implemented: native/host/src/settings/placed.rs, field.rs, slider.rs, gpui/editor.rs)
 
-The host's pages have text fields, dropdowns and sliders Phoenix does not give them: each is drawn from `Div`s and one of Phoenix's buttons, and worked from the window's own mouse and keyboard messages.
+Where a control of Discord's is not found, and for a field whose text is hidden, the host's pages have text fields, dropdowns and sliders of their own: each is drawn from `Div`s and one of Phoenix's buttons, and worked from the window's own mouse and keyboard messages.
 
 - Where an element is. Nothing tells the host where Phoenix laid an element out, but an element's hitbox is inserted with its bounds and a behaviour byte the host can write (see above). An element to be placed carries a tag there that no behaviour has; the hook on `insert_hitbox` notes the bounds and passes on the usual behaviour. Each insertion is counted, so a thing can be told to have been laid out after some moment.
 - What is on screen. Places outlive their page. Phoenix lays the window out again when a mouse button goes down on one of its buttons, so a press is a slider's only if its button was laid out again after the press; a press where a slider used to be moves nothing. A slider is therefore a button with a line and a knob drawn over it: the button makes the window lay out, and says it was clicked when a press that did not move is let go.

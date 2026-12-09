@@ -43,6 +43,8 @@ const LISTED: usize = 12;
 /// How wide a slider is beside its words, and under a colour.
 const SLIDER: f32 = 220.0;
 const PICKER_SLIDER: f32 = 300.0;
+/// How wide Discord's colour picker is.
+const PICKER_WIDTH: f32 = 220.0;
 /// How wide what a slider is at is written, and the room for Reset.
 const VALUE: f32 = 64.0;
 const RESET: f32 = 72.0;
@@ -266,6 +268,32 @@ impl Builders {
         self.child(holder, layer(slider::INSET + along * (span - KNOB), knob))
     }
 
+    /// A slider for `key` at `value` between the ends of `range`, which
+    /// ends with its step: Discord's own, or where that was not found the
+    /// one drawn here.
+    fn scale(&self, key: &'static str, value: f32, range: (f32, f32, f32), width: f32, track: &Track) -> Div {
+        let native = || {
+            let controls = crate::settings::native::controls()?;
+            let child_any = controls.child_any()?;
+            let mut slider = controls.slider(key, value, range, theme_editor::slid_to)?;
+            let holder = self.column(0.0);
+            self.fixed(&holder, width);
+            Some(self.child_any(child_any, holder, &mut slider))
+        };
+        let (low, high, _) = range;
+        native().unwrap_or_else(|| self.slider(key, (value - low) / (high - low), width, track))
+    }
+
+    /// Discord's own colour picker for the colour at `path`, which is
+    /// `colour` now. `None` where it was not found in this Phoenix.
+    fn colour_picker(&self, path: &'static str, colour: u32) -> Option<Div> {
+        let controls = crate::settings::native::controls()?;
+        let child_any = controls.child_any()?;
+        let key = intern(&format!("{}{path}", theme_editor::PICKED));
+        let mut picker = controls.picker(key, colour >> 8, theme_editor::picked)?;
+        Some(self.child_any(child_any, self.column(0.0), &mut picker))
+    }
+
     /// A few words `width` wide: what a slider is at, beside it.
     fn value(&self, text: &str, width: f32) -> Div {
         let holder = self.map(self.flex, self.div());
@@ -334,14 +362,41 @@ fn picker_row(ui: &Builders, name: &str, at: &str, slider: Div) -> Div {
     ui.child(ui.child(row, slider), ui.value(at, VALUE))
 }
 
-/// The sliders a colour is picked with.
-fn picker(ui: &Builders, picker: &Picker) -> Div {
+/// What a colour is picked with: Discord's own colour picker, with a
+/// slider under it for how much of the colour is seen; where Phoenix has
+/// none to give, a slider each for its hue, saturation and lightness.
+/// `shown` is the colour to the last bit, where the theme has one.
+fn picker(ui: &Builders, picker: &Picker, shown: Option<u32>) -> Div {
     let [hue, saturation, lightness] = picker.hsl;
     let block = ui.column(10.0);
     ui.set_edges(&block, ui.found.padding, 12.0);
     ui.set_edges(&block, ui.found.corner_radii, 8.0);
     ui.paint(&block, hsla(0.0, 0.0, 0.5, 0.08));
     let percent = |value: f32| format!("{:.0}%", value * 100.0);
+    let seen = Track::Stops(vec![hsla(hue, saturation, lightness, 0.0), hsla(hue, saturation, lightness, 1.0)]);
+    let opacity = || {
+        let slider = ui.scale(theme_editor::PICKER[3], picker.alpha, (0.0, 1.0, 0.01), PICKER_SLIDER, &seen);
+        picker_row(ui, "Opacity", &percent(picker.alpha), slider)
+    };
+    if let Some(own) = ui.colour_picker(picker.path, shown.unwrap_or_else(|| picker.colour())) {
+        // Taffy's JustifyContent::FlexEnd.
+        const END: u8 = 3;
+        let block = ui.child(block, own);
+        let block = if theme_editor::solid(picker.path) {
+            block
+        } else {
+            // Its name and what it is at, over a slider as wide as the
+            // picker.
+            let head = ui.child(ui.child(ui.row(8.0), ui.small("Opacity")), ui.small(&percent(picker.alpha)));
+            let slider = ui.scale(theme_editor::PICKER[3], picker.alpha, (0.0, 1.0, 0.01), PICKER_WIDTH, &seen);
+            ui.child(ui.child(block, head), slider)
+        };
+        // The card is as wide as the picker, under the swatch that opened
+        // it.
+        let line = ui.map(ui.flex, ui.div());
+        ui.set_style(&line, ui.found.justify_content, END);
+        return ui.child(line, block);
+    }
     let hues = Track::Stops((0..=6).map(|step| hsla(step as f32 / 6.0, 1.0, 0.5, 1.0)).collect());
     let block = ui.child(
         block,
@@ -360,11 +415,7 @@ fn picker(ui: &Builders, picker: &Picker) -> Div {
     if theme_editor::solid(picker.path) {
         return block;
     }
-    let seen = Track::Stops(vec![hsla(hue, saturation, lightness, 0.0), hsla(hue, saturation, lightness, 1.0)]);
-    ui.child(
-        block,
-        picker_row(ui, "Opacity", &percent(picker.alpha), ui.slider(theme_editor::PICKER[3], picker.alpha, PICKER_SLIDER, &seen)),
-    )
+    ui.child(block, opacity())
 }
 
 /// A colour of the theme: what it is for, its swatch and its field, and
@@ -383,7 +434,7 @@ fn colour_row(ui: &Builders, view: &View, theme: &ThemeEntry, title: &str, detai
     let row = ui.child(row, ui.swatch(path, shown, picked.is_some()));
     let row = ui.child(row, ui.theme_field(key, "#rrggbb", HEX_FIELD));
     match picked {
-        Some(picked) => ui.child(ui.child(ui.column(12.0), row), picker(ui, &picked)),
+        Some(picked) => ui.child(ui.child(ui.column(12.0), row), picker(ui, &picked, shown)),
         None => row,
     }
 }
@@ -395,7 +446,8 @@ fn number_row(ui: &Builders, view: &View, number: &Number, title: &str, detail: 
     let row = ui.child(ui.row(10.0), words);
     let set = crate::theme_edit::value(&view.manifest, number.path).is_some();
     let row = ui.child(row, ui.reset(number.path, set));
-    let row = ui.child(row, ui.slider(number.key, number.along(&view.manifest), SLIDER, &Track::Level));
+    let range = (number.low, number.high, number.step);
+    let row = ui.child(row, ui.scale(number.key, number.value(&view.manifest), range, SLIDER, &Track::Level));
     ui.child(row, ui.value(at, VALUE))
 }
 

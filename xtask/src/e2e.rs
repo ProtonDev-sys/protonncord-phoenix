@@ -124,6 +124,43 @@ pub(crate) fn phoenix_settings_page(
 /// The End key.
 const VK_END: usize = 0x23;
 
+/// Whether a search field read as `line` shows `shown`: OCR may read the
+/// magnifier before its words as a letter or two.
+fn shows(line: &str, shown: &str) -> bool {
+    line.strip_suffix(shown).is_some_and(|before| before.is_empty() || (before.ends_with(' ') && before.trim().chars().count() <= 2))
+}
+
+/// What a search field read as `line` holds: the line without the letter
+/// its magnifier may be read as.
+fn past_icon(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((icon, text)) if icon.chars().count() == 1 => text.trim_start(),
+        _ => line,
+    }
+}
+
+/// The line `line` of a search field without its magnifier, where the
+/// magnifier was read as its first letter: from where the text is drawn,
+/// found by the gap between the two, far wider than one between letters.
+fn text_of(capture: &Capture, line: &Line) -> Line {
+    /// The magnifier is no wider, and the text no nearer to it.
+    const ICON: i32 = 28;
+    const GAP: i32 = 6;
+    let text = past_icon(&line.text);
+    if text.len() == line.text.len() {
+        return line.clone();
+    }
+    let differs = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(&a, b)| (i32::from(a) - i32::from(b)).abs()).sum::<i32>() > 60;
+    let ground = capture.pixel((line.x - 5).max(0), line.center().1);
+    let inked = |x: i32| (line.y..line.bottom).any(|y| differs(capture.pixel(x, y), ground));
+    let first = (line.x - 2..line.right).find(|&x| inked(x)).unwrap_or(line.x);
+    // The end of the magnifier, then the start of what follows the gap.
+    let start = (first..(first + ICON).min(line.right))
+        .find(|&x| (x..x + GAP).all(|x| !inked(x)))
+        .and_then(|gap| (gap + GAP..line.right).find(|&x| inked(x)));
+    Line { text: text.to_owned(), x: start.unwrap_or(line.x), ..line.clone() }
+}
+
 impl Ui<'_> {
     /// Captures the window, saves the capture under `name`, and reads it.
     pub(crate) fn read(&self, name: &str) -> Result<(Capture, Vec<Line>)> {
@@ -223,7 +260,7 @@ impl Ui<'_> {
                     .find(|line| line.text.eq_ignore_ascii_case("Edit Profiles"));
                 let search = profile.and_then(|profile| {
                     lines.iter().find(|line| {
-                        line.text == "Search"
+                        shows(&line.text, "Search")
                             && line.y > profile.y
                             && line.y < profile.y + 120
                             && (line.x - profile.x).abs() < 120
@@ -389,7 +426,7 @@ impl Ui<'_> {
     /// placeholder or what was typed in it before: a click on it, as many
     /// Backspaces as it holds, then the characters.
     pub(crate) fn search(&self, shown: &str, text: &str, name: &str) -> Result {
-        let (x, y) = self.wait_for(|line| line == shown, &format!("the field that shows {shown}"), name)?.center();
+        let (x, y) = self.wait_for(|line| shows(line, shown), &format!("the field that shows {shown}"), name)?.center();
         screen::click(self.window, x, y);
         thread::sleep(Duration::from_millis(400));
         if !shown.starts_with("Search") {
@@ -402,15 +439,18 @@ impl Ui<'_> {
     }
 
     /// The text now in the field that showed `was`: the line that starts
-    /// where that one did, once it reads something `test` passes.
+    /// where that one did, once it reads something `test` passes. A search
+    /// field's line is its text alone, without its magnifier.
     fn field_at(&self, was: &Line, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let (capture, mut lines) = self.read(name)?;
             lines.extend(self.read_closely(&capture)?);
-            let found = lines.iter().find(|line| (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12 && test(&line.text));
+            // The magnifier is read with one line and not with another:
+            // the line starts where `was` did, or a magnifier away.
+            let found = lines.iter().find(|line| (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 48 && test(past_icon(&line.text)));
             if let Some(found) = found {
-                return Ok(found.clone());
+                return Ok(text_of(&capture, found));
             }
             if Instant::now() > deadline {
                 return Err(self.failure(&format!("the field does not show {what}"), name, &lines));
@@ -442,11 +482,11 @@ impl Ui<'_> {
     fn wheel_keeps_light(&self, dropdown: &Line, name: &str) -> Result {
         let (x, y) = dropdown.center();
         screen::click(self.window, x, y);
-        // The options are under the list's search field, in the dropdown's
-        // column; what the page shows under the list is further apart.
+        // The options are under the dropdown, in its column; what the
+        // page shows under the list is further apart.
         let options = |lines: &[Line]| {
             let mut options: Vec<Line> =
-                lines.iter().filter(|line| line.y > dropdown.bottom + 60 && (line.x - dropdown.x).abs() < 30).cloned().collect();
+                lines.iter().filter(|line| line.y > dropdown.bottom + 4 && (line.x - dropdown.x).abs() < 30).cloned().collect();
             options.sort_by_key(|line| line.y);
             if options.len() > 2 {
                 let step = options[1].center().1 - options[0].center().1;
@@ -539,9 +579,9 @@ impl Ui<'_> {
             }
             thread::sleep(Duration::from_millis(400));
         };
-        // A point of each option's row right of its name, where nothing
-        // is written.
-        let beside = |line: &Line| (line.x + 150, line.center().1);
+        // A point of each option's row over the start of its name, where
+        // nothing is written: a short list is hardly wider than its names.
+        let beside = |line: &Line| (line.x + 2, line.y - 7);
         let colours = |capture: &Capture| (capture.pixel(beside(&one).0, beside(&one).1), capture.pixel(beside(&two).0, beside(&two).1));
         let differs = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(&a, b)| (i32::from(a) - i32::from(b)).abs()).sum::<i32>() > 12;
         let over = |line: &Line, name: &str| -> Result<([u8; 3], [u8; 3])> {
@@ -571,15 +611,23 @@ impl Ui<'_> {
     pub(crate) fn scroll_to(&self, title: &str, down: bool, name: &str) -> Result<Line> {
         let mut last = Vec::new();
         for _ in 0..24 {
-            let (capture, lines) = self.read(name)?;
+            // Read again enlarged: a short title, such as "Back", is lost
+            // in the reading of the whole window now and then.
+            let (capture, mut lines) = self.read(name)?;
+            lines.extend(self.read_closely(&capture)?);
             let found = lines
                 .iter()
                 .find(|line| loose(&line.text) == loose(title) && line.y > 120 && line.bottom < capture.height - 90);
             if let Some(line) = found {
                 return Ok(line.clone());
             }
-            // Over the page, right of the settings sidebar.
-            screen::scroll(self.window, capture.width / 2 + 100, capture.height / 2, if down { -3 } else { 3 });
+            // Over the page, right of the settings sidebar: the mouse is
+            // there when its wheel turns, and Phoenix scrolls what it
+            // believes the mouse is over.
+            let (x, y) = (capture.width / 2 + 100, capture.height / 2);
+            screen::hover(self.window, x, y);
+            thread::sleep(Duration::from_millis(150));
+            screen::scroll(self.window, x, y, if down { -3 } else { 3 });
             thread::sleep(Duration::from_millis(700));
             last = lines;
         }
@@ -654,12 +702,25 @@ impl Ui<'_> {
     /// The line reading `text` where `was` stood: a dropdown's label once
     /// another of its options is chosen.
     fn label_at(&self, was: &Line, text: &str, name: &str) -> Result<Line> {
-        let (_, lines) = self.read(name)?;
-        lines
-            .iter()
-            .find(|line| loose(&line.text) == loose(text) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12)
-            .cloned()
-            .ok_or_else(|| self.failure(&format!("the dropdown does not show {text}"), name, &lines))
+        // A dropdown with a search that has the keyboard has a caret after
+        // its option, which blinks: it may be read as one more letter, or
+        // as part of the last one, and is not there in the next reading.
+        let shows = |line: &Line| {
+            let (read, wanted) = (loose(&line.text), loose(text));
+            read == wanted || (read.starts_with(&wanted) && read.len() == wanted.len() + 1)
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let (_, lines) = self.read(name)?;
+            let found = lines.iter().find(|line| shows(line) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12);
+            if let Some(found) = found {
+                return Ok(found.clone());
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(&format!("the dropdown does not show {text}"), name, &lines));
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
     }
 
     /// Chooses `option` in the dropdown that shows `dropdown`.
@@ -668,7 +729,9 @@ impl Ui<'_> {
         screen::click(self.window, x, y);
         thread::sleep(Duration::from_millis(500));
         if !typed.is_empty() {
-            screen::type_text(self.window, typed);
+            // The keys of a keyboard, as a dropdown with a search is typed
+            // in: it starts over at the first key pressed in it.
+            screen::type_keys(self.window, typed);
             thread::sleep(Duration::from_millis(500));
         }
         let open = format!("{name}-open");
@@ -735,7 +798,7 @@ impl Ui<'_> {
             let profile = lines.iter().find(|line| line.text.eq_ignore_ascii_case("Edit Profiles"));
             let search = profile.and_then(|profile| {
                 lines.iter().find(|line| {
-                    line.text == "Search" && line.y > profile.y && line.y < profile.y + 120 && (line.x - profile.x).abs() < 120
+                    shows(&line.text, "Search") && line.y > profile.y && line.y < profile.y + 120 && (line.x - profile.x).abs() < 120
                 })
             });
             if let Some(search) = search {
@@ -1323,7 +1386,7 @@ pub fn shots() -> Result {
     // "transl" when half the text is taken out.
     const VK_DELETE: usize = 0x2e;
     // The field has the keyboard, and its caret may be read as a letter.
-    let typed = |text: &str| text.starts_with("transl") && text.chars().count() <= 8;
+    let typed = |text: &str| past_icon(text).starts_with("transl") && past_icon(text).chars().count() <= 8;
     let field = ui.wait_for(typed, "the search with what was typed", "field-mouse")?;
     let twice = |name: &str| -> Result<Line> {
         screen::press_with_control(ui.phoenix.pid, ui.window, VK_A, 0x1e)?;
@@ -1384,7 +1447,10 @@ pub fn shots() -> Result {
     screen::press_key(ui.window, VK_DELETE, 0x53);
     found("deleting the word a double click selected", "field-word-deleted")?;
     // A third click takes everything: what is typed next replaces it.
-    screen::triple_click(ui.window, field.x + 24, field.center().1);
+    // The caret, where the first word was, may be read as a letter.
+    let text = ui.field_at(&field, |text| loose(text).ends_with(&loose("transl")) && loose(text).len() <= 7, "the word left", "field-word-deleted")?;
+    let (middle, level) = text.center();
+    screen::triple_click(ui.window, middle, level);
     thread::sleep(Duration::from_millis(400));
     ui.read("field-all-selected")?;
     screen::type_text(ui.window, "animal");
@@ -1482,9 +1548,18 @@ pub fn shots() -> Result {
     }
     ui.choose("To", "germ", "German", "translate-language")?;
     saved_has("\"target_language\": \"de\"", "the language picked")?;
-    let shown = ui.beside("To", "translate-picked")?;
-    if !loose(&shown.text).starts_with(&loose("German")) {
-        return Err(format!("the To dropdown shows {:?} after German was picked", shown.text));
+    // The dropdown has the keyboard still, and a caret after its option
+    // that blinks: read with the last letter now and then.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let shown = ui.beside("To", "translate-picked")?;
+        if loose(&shown.text).starts_with(&loose("German")) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the To dropdown shows {:?} after German was picked", shown.text));
+        }
+        thread::sleep(Duration::from_millis(300));
     }
     let from = ui.beside("From", "translate-wheel")?;
     ui.wheel_keeps_light(&from, "translate-wheel")?;

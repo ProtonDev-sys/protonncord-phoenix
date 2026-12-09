@@ -20,7 +20,7 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
 | **Shape and text** | Corners, shadows, text size, saturation and the three fonts, chosen from the fonts installed. |
 | **Background** | An image behind the interface, how it fits, how strongly it shows, and how solid the panels over it stay. |
 
-A colour's swatch opens sliders for its hue, saturation and lightness; its field takes any colour written as in [Colours](#colours). **Reset** beside a value takes it out of the file, so it goes back to what the theme's main colours, or Phoenix, give it.
+A colour's swatch opens Discord's colour picker under it: a square of the colour's shades, a strip of hues and a field for its hex. A colour that lets what is behind it show through has a slider for how much. The row's own field takes any colour written as in [Colours](#colours). **Reset** beside a value takes it out of the file, so it goes back to what the theme's main colours, or Phoenix, give it.
 
 A theme's card also has **Duplicate** and **Remove**. Remove asks first and sends the folder to the Recycle Bin. **Import** on the Themes page brings in a theme from a `.zip` or a `theme.json`; **Export** in the editor writes the theme as a `.zip` in Downloads.
 

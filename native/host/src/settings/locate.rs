@@ -29,6 +29,14 @@ const COMMON: &[&[u8]] = &[
     b"accessibility-loading",
     b"phoenix-upload-logs",
     BUTTON_RENDER,
+    super::native::FIELD_ANCHOR,
+    super::native::SELECT_ANCHOR,
+    super::native::LONG_SELECT_ANCHOR,
+    super::native::LONG_HINT_ANCHOR,
+    super::native::TEXT_ANCHOR,
+    super::native::HINT_ANCHOR,
+    super::native::PICKER_ANCHOR,
+    super::native::SLIDER_ANCHOR,
     b"StyleRefinement",
     b"SizeRefinement",
     crate::send::BODY_ANCHOR,
@@ -1189,6 +1197,76 @@ mod tests {
             gpui.overflow.unwrap(),
         );
         assert!(!settings_plan.overlay_changed(&sites));
+        // Discord's own dropdown and text field.
+        let native = settings_plan.native();
+        let select = native.select.clone().unwrap();
+        eprintln!(
+            "select: new {:#x} options {:#x} selected {:#x} into_any {:#x} size {:#x} on_change {:#x} child_any {:#x}",
+            rva(select.new),
+            rva(select.options),
+            rva(select.selected),
+            rva(select.into_any),
+            select.size,
+            select.on_change,
+            rva(select.child_any),
+        );
+        let (field, made, insert, get) = native.field.clone().unwrap();
+        eprintln!(
+            "field: new {:#x} id {:#x} placeholder {:#x} into_any {:#x} size {:#x} on_change {:#x}; state new {:#x} map {:#x} size {:#x} insert {:#x} get {:#x}",
+            rva(field.new),
+            rva(field.id),
+            rva(field.placeholder),
+            rva(field.into_any),
+            field.size,
+            field.on_change,
+            rva(made.function),
+            made.map,
+            made.size,
+            rva(insert),
+            rva(get),
+        );
+        let long = native.long_select.clone().unwrap();
+        eprintln!(
+            "searchable select: new {:#x} options {:#x} selected {:#x} hints {:#x} {:#x} into_any {:#x} size {:#x} on_change {:#x}",
+            rva(long.new),
+            rva(long.options),
+            rva(long.selected),
+            rva(long.hints[0]),
+            rva(long.hints[1]),
+            rva(long.into_any),
+            long.size,
+            long.on_change
+        );
+        eprintln!("field state placeholder: {:#x}", rva(native.hint.clone().unwrap()));
+        let text = native.text.clone().unwrap();
+        eprintln!(
+            "text input: new {:#x} placeholder {:#x} into_any {:#x} size {:#x}",
+            rva(text.new),
+            rva(text.placeholder),
+            rva(text.into_any),
+            text.size
+        );
+        let (picker, made) = native.picker.clone().unwrap();
+        eprintln!(
+            "colour picker: new {:#x} into_any {:#x}; state new {:#x} map {:#x} size {:#x}",
+            rva(picker.new),
+            rva(picker.into_any),
+            rva(made.function),
+            made.map,
+            made.size
+        );
+        let (slider, made) = native.slider.clone().unwrap();
+        eprintln!(
+            "slider: new {:#x} into_any {:#x}; state new {:#x} map {:#x} value {:#x} low {:#x} high {:#x} step {:#x}",
+            rva(slider.new),
+            rva(slider.into_any),
+            rva(made.function),
+            made.map,
+            made.value,
+            made.low,
+            made.high,
+            made.step
+        );
         crate::composer::plan(
             &image,
             &sites.composer_render,

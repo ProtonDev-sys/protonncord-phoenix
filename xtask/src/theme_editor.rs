@@ -76,38 +76,138 @@ struct Track {
 }
 
 impl Track {
-    /// The point `along` the line where a press sets it to `along`: the
-    /// knob's middle follows the mouse, half a knob inside the line's ends.
-    fn at(&self, along: f32) -> (i32, i32) {
-        let knob = self.width as f32 * 16.0 / PICKER_LINE;
-        (self.left + (knob / 2.0 + along * (self.width as f32 - knob)).round() as i32, self.y)
+    /// The middle of the line, where a press sets it half way.
+    fn middle(&self) -> (i32, i32) {
+        (self.left + self.width / 2, self.y)
     }
 }
 
-/// How long the line of a colour's slider and of a number's is, in
-/// Phoenix's own pixels, and how far inside its button a line starts.
-const PICKER_LINE: f32 = 280.0;
-const NUMBER_LINE: f32 = 200.0;
-const INSET: f32 = 10.0;
+/// Discord's slider before what it is at, `value` as it was read: going
+/// left from the end of those words, the first long run of pixels that are
+/// not the card's own. The words may be read with the slider's knob as a
+/// letter before them, so where they start says nothing.
+fn slider_before(capture: &Capture, value: &Line, scale: f32) -> Option<Track> {
+    track_before(capture, value.right, value.center().1, scale)
+}
 
-/// The hue slider's line, right of its name: the run of strong colours
-/// on its row.
-fn hue_track(capture: &Capture, name: &Line) -> Option<Track> {
-    let from = name.right + 8;
-    let to = (from + 900).min(capture.width - 1);
-    // The line is a few pixels tall, about the middle of its name's.
-    let middle = name.center().1;
-    (middle - 8..=middle + 8)
-        .filter_map(|y| {
-            let strong = |x: i32| {
-                let [red, green, blue] = capture.pixel(x, y);
-                i32::from(red.max(green).max(blue)) - i32::from(red.min(green).min(blue)) > 150
-            };
-            let left = (from..to).find(|&x| strong(x))?;
-            let right = (left..to).rev().find(|&x| strong(x))?;
-            (right - left > 120).then_some(Track { left, width: right - left + 1, y })
-        })
-        .max_by_key(|track| track.width)
+/// How far right of where a row's title starts its slider and what that is
+/// at have both ended, with the card still under the point.
+const PAST_SLIDER: f32 = 640.0;
+
+/// Discord's slider on the row with this title, found without reading what
+/// it is at: two characters by themselves are not always read. The line is
+/// looked for level with the title and a little under it, where a row with
+/// a line of help has it.
+fn slider_beside(capture: &Capture, title: &Line, scale: f32) -> Option<Track> {
+    let right = (title.x + (PAST_SLIDER * scale) as i32).min(capture.width - 1);
+    let step = (4.0 * scale) as i32;
+    let level = title.center().1;
+    let track = (0..8).find_map(|down| track_before(capture, right, level + down * step, scale))?;
+    // The rows of pixels the line is drawn on, at a point no knob is: the
+    // press goes on the middle of them.
+    let ground = capture.pixel((right + (8.0 * scale) as i32).min(capture.width - 1), track.y);
+    let differs = |x: i32, y: i32| capture.pixel(x, y).iter().zip(ground).any(|(part, ground)| (i32::from(*part) - i32::from(ground)).abs() > 24);
+    let at = [track.left + track.width / 4, track.left + track.width * 3 / 4];
+    let rows: Vec<i32> = (track.y - 2 * step..=track.y + 2 * step).filter(|&y| at.iter().all(|&x| differs(x, y))).collect();
+    let y = match (rows.first(), rows.last()) {
+        (Some(first), Some(last)) => (first + last) / 2,
+        _ => track.y,
+    };
+    Some(Track { y, ..track })
+}
+
+/// The first long run of pixels that are not the card's own, going left
+/// from `right` on the row `y`.
+fn track_before(capture: &Capture, right: i32, y: i32, scale: f32) -> Option<Track> {
+    let value = Line { text: String::new(), x: right, y, right, bottom: y };
+    let ground = capture.pixel((value.right + (8.0 * scale) as i32).min(capture.width - 1), y);
+    // The line is a few pixels thick, and may not be level with the
+    // middle of the words to the pixel.
+    let reach = (4.0 * scale) as i32;
+    let drawn = |x: i32| {
+        (y - reach..=y + reach).any(|y| capture.pixel(x, y).iter().zip(ground).any(|(part, ground)| (i32::from(*part) - i32::from(ground)).abs() > 24))
+    };
+    // A run ends where this much of the card shows through.
+    let apart = (6.0 * scale) as i32;
+    let (mut right, mut left, mut clear) = (None, 0, 0);
+    for x in (value.right - (400.0 * scale) as i32..=value.right).rev() {
+        if drawn(x) {
+            right.get_or_insert(x);
+            (left, clear) = (x, 0);
+            continue;
+        }
+        clear += 1;
+        if clear == apart
+            && let Some(end) = right.take()
+            && end - left > (150.0 * scale) as i32
+        {
+            return Some(Track { left, width: end - left + 1, y });
+        }
+    }
+    None
+}
+
+/// How wide Discord's colour picker is, in Phoenix's own pixels.
+const PICKER_WIDTH: f32 = 220.0;
+
+/// Discord's colour picker in a capture: its strip of hues, and over that
+/// the square a colour's saturation and brightness are picked in.
+#[derive(Clone, Copy)]
+struct Picker {
+    hues: Track,
+    top: i32,
+    bottom: i32,
+}
+
+impl Picker {
+    /// The point of the square for a colour this saturated and this
+    /// bright, each 0 to 1.
+    fn at(&self, saturation: f32, brightness: f32) -> (i32, i32) {
+        let x = self.hues.left + (saturation * (self.hues.width - 1) as f32).round() as i32;
+        (x, self.top + ((1.0 - brightness) * (self.bottom - self.top) as f32).round() as i32)
+    }
+
+    /// The point of the strip for a hue this far along it, 0 to 1.
+    fn hue(&self, along: f32) -> (i32, i32) {
+        (self.hues.left + (along * (self.hues.width - 1) as f32).round() as i32, self.hues.y)
+    }
+}
+
+/// Discord's colour picker under row `below` of a capture, right of
+/// `from`: the strip is the rows that run from red through green to blue,
+/// and the square is over it, black at its foot and white at its head on
+/// the side where colours have no saturation.
+fn picker_under(capture: &Capture, below: i32, from: i32) -> Option<Picker> {
+    let strong = |x: i32, y: i32| {
+        let [red, green, blue] = capture.pixel(x, y);
+        i32::from(red.max(green).max(blue)) - i32::from(red.min(green).min(blue)) > 150
+    };
+    let strip = |y: i32| {
+        let left = (from..capture.width - 1).find(|&x| strong(x, y))?;
+        let right = (left..(left + 900).min(capture.width - 1)).rev().find(|&x| strong(x, y))?;
+        let width = right - left + 1;
+        // A third of the way along the hues are green, two thirds blue;
+        // the knob may stand on either, so each is looked for nearby.
+        let near = |along: f32, like: fn([u8; 3]) -> bool| {
+            (-12..=12).step_by(6).any(|aside| like(capture.pixel(left + (along * width as f32) as i32 + aside, y)))
+        };
+        let green = |[red, green, blue]: [u8; 3]| green > 200 && red < 120 && blue < 120;
+        let blue = |[red, green, blue]: [u8; 3]| blue > 200 && red < 120 && green < 120;
+        (width > 120 && near(1.0 / 3.0, green) && near(2.0 / 3.0, blue)).then_some((left, width))
+    };
+    let first = (below..capture.height - 1).find(|&y| strip(y).is_some())?;
+    let last = (first..capture.height - 1).take_while(|&y| strip(y).is_some()).last()?;
+    let (left, width) = strip((first + last) / 2)?;
+    // Up the side without saturation: past the gap, black, then lighter
+    // and lighter to white, and then whatever the picker lies on.
+    let x = left + (width / 40).max(3);
+    let light = |y: i32| i32::from(capture.pixel(x, y).into_iter().max().unwrap_or(0));
+    let bottom = (first - 60..first).rev().find(|&y| light(y) < 14)?;
+    let mut top = bottom;
+    while top > bottom - 600 && light(top - 1) >= light(top) - 60 {
+        top -= 1;
+    }
+    (bottom - top > 60 && light(top) > 200).then_some(Picker { hues: Track { left, width, y: (first + last) / 2 }, top, bottom })
 }
 
 /// The run of pixels on row `y` whose colour `like` passes, right of `from`.
@@ -279,40 +379,39 @@ fn tour(ui: &Ui, themes: &Path, elsewhere: &Path) -> Result {
     })?;
     println!("A colour typed is saved, shown on its swatch, and drawn by Phoenix at once.");
 
-    // Its swatch opens the sliders under it.
+    // Its swatch opens Discord's colour picker under it.
     let background = until("the Background row", || {
         let (_, lines) = ui.read("editor-rows").ok()?;
         reading(&lines, "Background").filter(|line| (line.x - accent_row.x).abs() < 12).min_by_key(|line| line.y).cloned()
     })?;
     screen::click(ui.window, (swatch.0 + swatch.1) / 2, background.center().1);
-    let hue_name = ui.wait_for(is("Hue"), "the sliders under the colour", "editor-picker")?;
-    let (hue, saturation, lightness) = until("the three sliders", || {
-        let (capture, lines) = ui.read("editor-picker").ok()?;
-        let hue = hue_track(&capture, reading(&lines, "Hue").next()?)?;
-        let row = |name: &str| reading(&lines, name).next().map(|line| Track { y: line.center().1, ..hue });
-        Some((hue, row("Saturation")?, row("Lightness")?))
+    let picker = until("the colour picker under the colour; see editor-picker.bmp", || {
+        let (capture, _) = ui.read("editor-picker").ok()?;
+        picker_under(&capture, background.bottom, accent_row.x - 20)
     })?;
-    let _ = hue_name;
-    let ground = || manifest(themes, id).and_then(|made| colour(&made, "/palette/background")).map(hsl);
-    // A click on a track sets the value there.
-    let (x, y) = saturation.at(0.8);
+    let ground = || manifest(themes, id).and_then(|made| colour(&made, "/palette/background"));
+    // A click in the square picks the colour there: that saturated, and
+    // that bright.
+    let (x, y) = picker.at(0.8, 0.7);
     screen::click(ui.window, x, y);
-    until("the saturation clicked", || ground().filter(|[_, saturation, _]| (saturation - 0.8).abs() < 0.06))?;
-    let (x, y) = lightness.at(0.3);
-    screen::click(ui.window, x, y);
-    until("the lightness clicked", || ground().filter(|[_, _, lightness]| (lightness - 0.3).abs() < 0.05))?;
-    // A drag shows where it is while the button is held, without saving,
-    // and saves where it is let go.
-    let before = ground().ok_or("the theme has no background")?;
-    screen::press_and_hold(ui.window, hue.at(0.15), hue.at(0.5));
+    until("the colour clicked in the square; see editor-picked.bmp", || {
+        let _ = ui.read("editor-picked");
+        let [red, green, blue] = ground()?.map(f32::from);
+        let (most, least) = (red.max(green).max(blue), red.min(green).min(blue));
+        ((most / 255.0 - 0.7).abs() < 0.07 && most > 0.0 && ((most - least) / most - 0.8).abs() < 0.07).then_some(())
+    })?;
+    // A drag along the hues shows where it is while the button is held,
+    // without saving, and saves where it is let go.
+    let before = ground().map(hsl).ok_or("the theme has no background")?;
+    screen::press_and_hold(ui.window, picker.hue(0.15), picker.hue(0.5));
     thread::sleep(Duration::from_millis(900));
     let (held, lines) = ui.read("editor-dragging")?;
     let shown = reading(&lines, "Background")
         .filter(|line| (line.x - accent_row.x).abs() < 12)
         .min_by_key(|line| line.y)
         .map(|row| held.pixel((swatch.0 + swatch.1) / 2, row.center().1));
-    let saved = ground().ok_or("the theme has no background")?;
-    screen::release(ui.window, hue.at(0.5));
+    let saved = ground().map(hsl).ok_or("the theme has no background")?;
+    screen::release(ui.window, picker.hue(0.5));
     let cyan = |[red, green, blue]: [u8; 3]| i32::from(green) - i32::from(red) > 20 && i32::from(blue) - i32::from(red) > 20;
     if !shown.is_some_and(cyan) {
         return Err(format!("while the hue was dragged its swatch read {shown:?}, not a cyan; see editor-dragging.bmp"));
@@ -320,8 +419,8 @@ fn tour(ui: &Ui, themes: &Path, elsewhere: &Path) -> Result {
     if (saved[0] - before[0]).abs() > 1.0 {
         return Err(format!("a drag was saved before it was let go: hue {} became {}", before[0], saved[0]));
     }
-    until("the hue dragged to", || ground().filter(|[hue, _, _]| (hue - 180.0).abs() < 14.0))?;
-    println!("A colour's sliders set it where they are clicked, follow a drag, and save when let go.");
+    until("the hue dragged to", || ground().map(hsl).filter(|[hue, _, _]| (hue - 180.0).abs() < 14.0))?;
+    println!("Discord's colour picker sets a colour where it is clicked, follows a drag, and saves when let go.");
 
     // Every colour is found by the search, set, and given back.
     ui.press("Every colour", "editor-tabs")?;
@@ -337,30 +436,23 @@ fn tour(ui: &Ui, themes: &Path, elsewhere: &Path) -> Result {
     // A number's slider, and its Reset; a font from a dropdown.
     ui.press("Shape and text", "editor-tabs")?;
     ui.wait_for(is("Corners"), "the shape and text", "editor-shape")?;
-    let scale = hue.width as f32 / PICKER_LINE;
+    let scale = picker.hues.width as f32 / PICKER_WIDTH;
     let number = |title: &str, name: &str| -> Result<Track> {
         ui.wait_for(|text| loose(text) == loose(title), &format!("the {title} row"), name)?;
-        until(&format!("the {title} slider"), || {
-            let (_, lines) = ui.read(name).ok()?;
+        until(&format!("the {title} slider; see {name}.bmp"), || {
+            let (capture, lines) = ui.read(name).ok()?;
             let row = reading(&lines, title).min_by_key(|line| line.y)?;
-            // What a slider is at is written after it, every one from the
-            // same place across the page: the nearest that was read says
-            // where this one's is. A value as short as "0%" may not be.
+            // What a slider is at is written after it, level with it.
             let at = lines
                 .iter()
                 .filter(|line| line.text.ends_with('%') && line.x > row.right)
-                .min_by_key(|line| (line.center().1 - row.center().1).abs())?;
-            // The slider is level with the gap between the row's title
-            // and the line under it.
-            let y = if (at.center().1 - row.center().1).abs() < 26 { at.center().1 } else { row.bottom + (3.0 * scale) as i32 };
-            // The line ends inside its button, which the gap before the
-            // value comes after.
-            let width = (NUMBER_LINE * scale) as i32;
-            Some(Track { left: at.x - ((10.0 + INSET) * scale) as i32 - width, width, y })
+                .min_by_key(|line| (line.center().1 - row.center().1).abs())
+                .filter(|at| (at.center().1 - row.center().1).abs() < 26);
+            at.and_then(|at| slider_before(&capture, at, scale)).or_else(|| slider_beside(&capture, row, scale))
         })
     };
     let strength = number("Saturation", "editor-shape")?;
-    let (x, y) = strength.at(0.5);
+    let (x, y) = strength.middle();
     screen::click(ui.window, x, y);
     let half = |made: &Value| made["saturation"].as_f64().is_some_and(|saturation| (saturation - 0.5).abs() < 0.05);
     until("the saturation in the file", || manifest(themes, id).filter(half))?;
@@ -381,7 +473,7 @@ fn tour(ui: &Ui, themes: &Path, elsewhere: &Path) -> Result {
     })?;
     ui.wait_for(is("Fit"), "how the image is shown", "editor-image")?;
     let dim = number("Dim", "editor-image")?;
-    let (x, y) = dim.at(0.5);
+    let (x, y) = dim.middle();
     screen::click(ui.window, x, y);
     let dimmed = |made: &Value| made.pointer("/background/dim").and_then(Value::as_f64).is_some_and(|dim| (dim - 0.5).abs() < 0.05);
     until("the dim in the file", || manifest(themes, id).filter(dimmed))?;
