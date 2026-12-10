@@ -6,6 +6,7 @@
 //! functions; a full search happens once per Phoenix build.
 
 use crate::{
+    crash_guard,
     Logger, blocked_messages, composer, editing, palette, projection, quests, reveal, send,
     settings,
     sites::{self, Sites},
@@ -529,6 +530,37 @@ fn install_ui<T, U>(
     plan.map(|plan| plan.and_then(install))
 }
 
+/// Decides, from how Discord last ended with ProtonnCord running, whether
+/// ProtonnCord installs anything in this process (see [`crash_guard`]).
+pub(crate) fn guard() -> crash_guard::Mode {
+    match Image::main_module() {
+        Ok(image) => crash_guard::begin(&image, &sites::build_key(&image)),
+        Err(_) => crash_guard::Mode::On,
+    }
+}
+
+/// Installs the feature `name` wholly or not at all, unless the crash guard
+/// has it off, and notes what it changed for the guard.
+///
+/// # Safety
+/// Phoenix's main thread has not reached its entry point: nothing runs the
+/// code `install` patches.
+pub(crate) unsafe fn guarded<T>(
+    image: &Image,
+    name: &str,
+    install: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if let Some(why) = crash_guard::refused(name) {
+        return Err(why);
+    }
+    // SAFETY: the caller's guarantee, passed on.
+    let (result, footprint) = unsafe { protoncord_hook::hook::transaction(install) };
+    if result.is_ok() {
+        crash_guard::installed(image, name, &footprint);
+    }
+    result
+}
+
 fn run() -> Result<Report, String> {
     let start = Instant::now();
     let ui = UiFeatures::ALL;
@@ -566,54 +598,63 @@ fn run() -> Result<Report, String> {
         *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, formatted));
     }
 
+    // Every feature reading messages uses the layout the row renderer
+    // showed, whether or not the projection hook itself goes in.
+    if let Some(Ok(plan)) = &plans.projection {
+        projection::set_message_layout(plan.layout.is_v2);
+    }
+
     // SAFETY: Phoenix's main thread has not reached its entry point, so no
     // patched code is running. Keep trampoline pages writable for the batch
     // and restore RX + flush icache once at the end.
     let _hook_batch = unsafe { protoncord_hook::hook::begin_batch() };
+    // Each feature goes in wholly or not at all (see `guarded`), so one
+    // that fails part way leaves nothing of itself in Phoenix.
+    // SAFETY: as above, Phoenix is not running yet.
     let settings = plans
         .settings
-        .and_then(|plan| settings::install(&image, plan));
+        .and_then(|plan| unsafe { guarded(&image, "Settings pages", || settings::install(&image, plan)) });
     let redraw = plans.redraw.map(window::set_refresh_token_offset);
     // SAFETY: as above, Phoenix is not running yet.
     let send = plans
         .send
-        .and_then(|plan| unsafe { send::install(&image, plan) });
+        .and_then(|plan| unsafe { guarded(&image, "Message sending", || send::install(&image, plan)) });
     let palette = install_ui(plans.palette, |plan| unsafe {
-        palette::install(&image, plan)
+        guarded(&image, "Theme colours", || palette::install(&image, plan))
     });
     let fonts = install_ui(plans.fonts, |function| unsafe {
-        crate::fonts::install(&image, function)
+        guarded(&image, "Theme fonts", || crate::fonts::install(&image, function))
     });
     let composer = install_ui(plans.composer, |plan| unsafe {
-        composer::install(&image, plan)
+        guarded(&image, "Composer button", || composer::install(&image, plan))
     });
     let reveal = install_ui(plans.reveal, |plan| unsafe {
-        reveal::install(&image, plan)
+        guarded(&image, "Message decryption", || reveal::install(&image, plan))
     });
     let projection = install_ui(plans.projection, |plan| unsafe {
-        projection::install(&image, plan)
+        guarded(&image, "Attachments and embeds", || projection::install(&image, plan))
     });
     let editing = install_ui(plans.editing, |function| unsafe {
-        editing::install(&image, function)
+        guarded(&image, "Message editor", || editing::install(&image, function))
     });
     let quests = plans
         .quests
-        .and_then(|site| unsafe { quests::install(&image, site) });
+        .and_then(|site| unsafe { guarded(&image, "Quests", || quests::install(&image, site)) });
     let translation = install_ui(plans.translation, |plan| unsafe {
-        translation::install(&image, plan)
+        guarded(&image, "Translation", || translation::install(&image, plan))
     });
     // SAFETY: as above, Phoenix is not running yet.
     let spotify = plans
         .spotify
-        .and_then(|plan| unsafe { spotify::install(&image, plan) });
+        .and_then(|plan| unsafe { guarded(&image, "Spotify", || spotify::install(&image, plan)) });
     // SAFETY: as above, Phoenix is not running yet.
     let blocked_messages = plans
         .blocked_messages
-        .and_then(|plan| unsafe { blocked_messages::install(&image, plan) });
+        .and_then(|plan| unsafe { guarded(&image, "Blocked messages", || blocked_messages::install(&image, plan)) });
     // SAFETY: as above.
-    let backdrop = unsafe { crate::backdrop::install(&image) };
+    let backdrop = unsafe { guarded(&image, "Theme backgrounds", || crate::backdrop::install(&image)) };
     // SAFETY: as above.
-    let _ = unsafe { crate::fast_restart::install(&image) };
+    let _ = unsafe { guarded(&image, "Fast restart", || crate::fast_restart::install(&image)) };
     // SAFETY: as above.
     unsafe { crate::tweaks::install(&image, plans.tweaks) };
     Ok(Report {

@@ -246,7 +246,11 @@ pub(crate) unsafe fn install(image: &Image, plans: Vec<Result<Vec<usize>, String
         .iter()
         .zip(plans)
         // SAFETY: the caller's guarantee, passed on.
-        .map(|(tweak, plan)| plan.and_then(|sites| unsafe { (tweak.install)(image, &sites) }))
+        .map(|(tweak, plan)| {
+            plan.and_then(|sites| unsafe {
+                crate::startup::guarded(image, tweak.title, || (tweak.install)(image, &sites))
+            })
+        })
         .collect();
     let _ = REPORT.set(report);
 }
