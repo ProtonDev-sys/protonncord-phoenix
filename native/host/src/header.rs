@@ -403,10 +403,9 @@ fn row_message(id: u64) -> Option<*const u8> {
         return None;
     }
     let layout = crate::projection::message_layout();
-    let arc = memory::read_usize(row + layout.row_arc)?;
-    let msg = arc.checked_add(16)?;
-    let shown = memory::read_usize(msg + layout.message_id)? as u64;
-    (arc >= 0x10000 && shown == id).then_some(msg as *const u8)
+    let msg = crate::projection::row_message(row as *const c_void)?;
+    let shown = memory::read_usize(msg as usize + layout.message_id)? as u64;
+    (shown == id).then_some(msg)
 }
 
 /// Whether the row of `this` must draw again though its message is
@@ -416,9 +415,8 @@ pub(crate) fn should_force_row(this: *const c_void) -> bool {
         return false;
     }
     let layout = crate::projection::message_layout();
-    let Some(id) = memory::read_usize(this as usize + layout.row_arc)
-        .filter(|&arc| arc >= 0x10000)
-        .and_then(|arc| memory::read_usize(arc + 16 + layout.message_id))
+    let Some(id) = crate::projection::row_message(this)
+        .and_then(|msg| memory::read_usize(msg as usize + layout.message_id))
     else {
         return false;
     };

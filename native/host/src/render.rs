@@ -715,12 +715,7 @@ pub(crate) fn should_force_row(this: *const c_void) -> bool {
 }
 
 fn row_message(this: *const c_void) -> Option<*const u8> {
-    if (this as usize) < 0x10000 {
-        return None;
-    }
-    let layout = projection::message_layout();
-    let arc = unsafe { this.cast::<u8>().add(layout.row_arc).cast::<usize>().read() };
-    (arc >= 0x10000).then_some((arc + 16) as *const u8)
+    projection::row_message(this)
 }
 
 /// Gives the row of `this` the message as renderers would have it drawn,
@@ -780,7 +775,7 @@ pub(crate) unsafe fn prepare_row(
             built
         }
     };
-    Some(unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) })
+    unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) }
 }
 
 #[cfg(test)]

@@ -1394,12 +1394,7 @@ pub(crate) unsafe fn prepare_row(
     if !TOUCHED.load(Ordering::Acquire) || (prepared as usize) < 0x10000 {
         return None;
     }
-    // SAFETY: the checked row builder reads this Arc field from `this`.
-    let arc = unsafe { this.cast::<u8>().add(crate::projection::message_layout().row_arc).cast::<usize>().read() };
-    if arc < 0x10000 {
-        return None;
-    }
-    let msg = (arc + 16) as *const u8;
+    let msg = crate::projection::row_message(this.cast())?;
     let (channel, id, author, text) = unsafe { crate::projection::message_text(msg)? };
     let source = std::str::from_utf8(text).ok()?;
     let (translation, built) = row_translation(id, channel, source)?;
@@ -1416,7 +1411,7 @@ pub(crate) unsafe fn prepare_row(
             built
         }
     };
-    Some(unsafe { crate::projection::SwapGuard::swap(this, prepared, message, prepared_message) })
+    unsafe { crate::projection::SwapGuard::swap(this, prepared, message, prepared_message) }
 }
 
 pub(crate) fn should_force_row(this: Ptr) -> bool {
@@ -1424,10 +1419,10 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
         return false;
     }
     std::panic::catch_unwind(|| {
-        // SAFETY: the checked row builder reads this Arc field from `this`.
         let layout = crate::projection::message_layout();
-        let message = unsafe { this.cast::<u8>().add(layout.row_arc).cast::<*const u8>().read() };
-        !message.is_null() && rebuild(unsafe { message.add(16 + layout.message_id).cast::<u64>().read() })
+        // SAFETY: `row_message` checked the whole message is readable.
+        crate::projection::row_message(this.cast())
+            .is_some_and(|message| rebuild(unsafe { message.add(layout.message_id).cast::<u64>().read() }))
     })
     .unwrap_or(false)
 }
@@ -1455,6 +1450,7 @@ mod tests {
             let others = [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role];
             let plan = plan(&image, &sites.translation_menu, &sites.translation_content, &sites.translation_row, others)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            eprintln!("{}: Markdown cache {:x?}", path.display(), plan.parse.as_ref().map(|&(target, id)| (target - image.base(), id)));
             // The user, channel, server and both role menus each plan too,
             // on builders of their own.
             let builders: Vec<usize> = plan
@@ -1483,7 +1479,7 @@ mod tests {
                 path.display(),
                 plan.layout,
                 plan.icons,
-                plan.parse.as_ref().map(|&(_, id)| id)
+                plan.parse.as_ref().map(|&(target, id)| (target - image.base(), id))
             );
             plan.translate().unwrap_or_else(|error| panic!("{}: Translate: {error}", path.display()));
             // An action item's base is 0x20 in; the icon and the disabled

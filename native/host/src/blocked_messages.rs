@@ -84,7 +84,6 @@ struct MessageLayout {
     msg_id: usize,
     msg_channel: usize,
     /// `Arc<Message>` inside the message row's `this` (see projection.rs).
-    row_message: usize,
     arc_user_id: usize,
     interaction_user_id: usize,
 }
@@ -101,7 +100,6 @@ const LAYOUT_V1: MessageLayout = MessageLayout {
     msg_kind: 0x29d,
     msg_id: 0x1d8,
     msg_channel: 0x1e0,
-    row_message: 0x7c0,
     arc_user_id: 0x50,
     interaction_user_id: 0x40,
 };
@@ -118,7 +116,6 @@ const LAYOUT_V2: MessageLayout = MessageLayout {
     msg_kind: 0x2ab,
     msg_id: 0x1e8,
     msg_channel: 0x1f0,
-    row_message: 0x7d0,
     arc_user_id: 0x38,
     interaction_user_id: 0x28,
 };
@@ -1989,12 +1986,10 @@ pub(crate) fn should_force_row(this: *const c_void) -> bool {
     };
     let layout = hooks.layout;
     std::panic::catch_unwind(|| {
-        // SAFETY: the checked row builder reads this Arc<Message> from `this`.
-        let arc = unsafe { this.cast::<u8>().add(layout.row_message).cast::<*const u8>().read() };
-        if arc.is_null() {
+        // Found by what the row holds, and all of it readable.
+        let Some(msg) = crate::projection::row_message(this) else {
             return false;
-        }
-        let msg = unsafe { arc.add(ARC_INNER_HEADER) };
+        };
         if unsafe { msg.add(layout.msg_kind).read() } != MSG_TYPE_REPLY {
             return false;
         }
