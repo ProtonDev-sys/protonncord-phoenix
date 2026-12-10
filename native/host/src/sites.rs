@@ -212,12 +212,11 @@ impl Sites {
         // read-only data.
         let mut patterns = vec![
             gate::SELECTOR,
-            settings::VISIBILITY_SWITCH,
-            settings::VISIBILITY_SWITCH_R9,
             settings::SIDEBAR_GROUP_LOAD,
             window::CHECK,
             settings::native::NEW_ENTITY,
         ];
+        patterns.extend(settings::visibility_patterns());
         if ui.messaging {
             patterns.push(editing::COMPONENTS_TEST);
             patterns.push(editing::COMPONENTS_TEST_V2);

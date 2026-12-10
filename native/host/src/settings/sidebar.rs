@@ -1,6 +1,6 @@
 //! Adapts ProtonnCord pages to Phoenix's native settings sidebar items.
 
-use super::{PAGE_OFFSET, PAGE_READY, PROTONNCORD_PAGE, SIDEBAR_TITLE, gpui};
+use super::{PAGE_OFFSET, PAGE_READY, Pages, SIDEBAR_TITLE, gpui, protonncord_page};
 use protoncord_hook::{Image, Pattern};
 use std::{
     cell::Cell,
@@ -295,9 +295,16 @@ pub(crate) const GROUP_LOAD: Pattern =
     Pattern::new("48 8D 0D ?? ?? ?? ?? 48 8B 44 0E 30 48 8B 4C 0E 38 48 01 C1");
 const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D 18 E8 ?? ?? ?? ??");
 /// Inlined `BuildNav` indirect call site inside `render` (2.0.100863):
-/// `mov [rsp+0x20], rsi; lea rcx, [rbp+disp32]; call [__guard_dispatch_icall_fptr]`.
+/// `mov [rsp+0x20], reg; lea rcx, [rbp+disp32]; call [__guard_dispatch_icall_fptr]`,
+/// the register being rsi in 2.0.100863 and r14 in 2.0.101321
+/// ([`is_stack_store`] checks the first five bytes).
 const INLINED_NAV_CALL: Pattern =
-    Pattern::new("48 89 74 24 20 48 8D 8D ?? ?? 00 00 FF 15 ?? ?? ?? ??");
+    Pattern::new("?? 89 ?? 24 20 48 8D 8D ?? ?? 00 00 FF 15 ?? ?? ?? ??");
+
+/// `mov [rsp+0x20], r64`, which the stub replays as it is.
+fn is_stack_store(code: &[u8]) -> bool {
+    matches!(code, [0x48 | 0x4c, 0x89, modrm, 0x24, 0x20, ..] if modrm & 0xc7 == 0x44)
+}
 /// Empty-branch `drop_list` call inside inlined `BuildNav`: `lea rcx, [rbp+disp32]; call rel32; nop`.
 const INLINED_DROP_CALL: Pattern = Pattern::new("48 8D 8D ?? ?? 00 00 E8 ?? ?? ?? ?? 90");
 /// A sidebar row's size, which the row list's push copies.
@@ -376,7 +383,7 @@ fn inlined_nav_site(image: &Image, render: usize) -> Result<(usize, usize), Stri
     }
     let code = function_code(image, render)?;
     let mut matches = Vec::new();
-    for offset in INLINED_NAV_CALL.find_in(code) {
+    for offset in INLINED_NAV_CALL.find_in(code).into_iter().filter(|&offset| is_stack_store(&code[offset..])) {
         let window_start = offset.saturating_sub(0x140);
         let drops: Vec<usize> = INLINED_DROP_CALL
             .find_in(&code[window_start..offset])
@@ -398,6 +405,28 @@ fn find_icons_table(image: &Image, render: usize, code: &[u8], body: &[iced_x86:
     let direct = ICONS.find_in(code);
     if direct.len() == 1 {
         return relative(image, render + direct[0] + 3);
+    }
+    // Inlined with other registers (2.0.101321: `lea rcx, [icons];
+    // mov si, [rcx + rax*2]`): a table of words read by the page.
+    let mut inlined: Vec<usize> = body
+        .windows(2)
+        .filter_map(|pair| {
+            let [lea, read] = pair else { return None };
+            (lea.code() == iced_x86::Code::Lea_r64_m
+                && lea.is_ip_rel_memory_operand()
+                && read.op_count() == 2
+                && read.op1_kind() == iced_x86::OpKind::Memory
+                && read.memory_base() == lea.op0_register()
+                && read.memory_index_scale() == 2
+                && read.memory_displacement64() == 0
+                && read.memory_size().size() == 2)
+                .then(|| lea.ip_rel_memory_address() as usize)
+        })
+        .collect();
+    inlined.sort_unstable();
+    inlined.dedup();
+    if let [table] = inlined[..] {
+        return Ok(table);
     }
     let mut helpers: Vec<usize> = crate::code::calls(body)
         .into_iter()
@@ -428,7 +457,7 @@ fn is_row_push(image: &Image, target: usize) -> bool {
         })
 }
 
-pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, String> {
+pub(super) fn locate_at(image: &Image, nav_site: usize, pages: Pages) -> Result<Located, String> {
     let (render, _) = image
         .function(nav_site)
         .ok_or("missing settings host function")?;
@@ -469,7 +498,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
     let code = function_code(image, render)?;
     let group_load = unique(GROUP_LOAD.find_in(code), "settings sidebar group table")?;
     let table = relative(image, render + group_load + 3)?;
-    let count = old_phoenix_group_count(image, table)?;
+    let count = old_phoenix_group_count(image, table, pages)?;
     let body = crate::code::function(image, render).ok_or("missing settings host function")?;
     let mut pushes: Vec<usize> = crate::code::calls(&body)
         .into_iter()
@@ -498,9 +527,9 @@ pub(super) fn locate_at(image: &Image, nav_site: usize) -> Result<Located, Strin
         Backend {
             push: std::mem::transmute::<usize, Push>(push),
             drop_list: std::mem::transmute::<usize, DropList>(drop_list),
-            plugin_icon: icon(16)?,
-            theme_icon: icon(11)?,
-            accessibility_icon: icon(12)?,
+            plugin_icon: icon(pages.developer.into())?,
+            theme_icon: icon(pages.appearance.into())?,
+            accessibility_icon: icon(pages.accessibility.into())?,
         }
     };
     Ok(Located {
@@ -648,7 +677,7 @@ unsafe extern "C" fn inlined_nav_detour(rows: *mut NavRows) {
     }
 }
 
-fn old_phoenix_group_count(image: &Image, table: usize) -> Result<usize, String> {
+fn old_phoenix_group_count(image: &Image, table: usize, pages: Pages) -> Result<usize, String> {
     let mut found = Vec::new();
     for index in 0..6 {
         let group = table + index * 64;
@@ -661,11 +690,11 @@ fn old_phoenix_group_count(image: &Image, table: usize) -> Result<usize, String>
         {
             continue;
         }
-        let pages = image
+        let listed = image
             .read_usize(group + 48)
             .ok_or("missing Other sidebar pages")?;
         if image.read_usize(group + 56) == Some(2)
-            && image.read(pages, 2) == Some(&[16, PROTONNCORD_PAGE])
+            && image.read(listed, 2) == Some(&[pages.developer, pages.protonncord])
         {
             found.push(group + 56);
         }
@@ -708,16 +737,17 @@ pub(super) unsafe fn resolve_page(state: *mut u8) -> (u8, bool) {
     let slot = unsafe { state.add(PAGE_OFFSET.load(Ordering::Acquire)) };
     let old_page = unsafe { slot.read() };
     let mut page = old_page;
+    let protonncord = protonncord_page();
     if let Some(requested) = REQUESTED.take() {
         SELECTED.set(Some(requested));
-        page = PROTONNCORD_PAGE;
+        page = protonncord;
         unsafe { slot.write(page) };
-    } else if page != PROTONNCORD_PAGE {
+    } else if page != protonncord {
         SELECTED.set(None);
     } else if SELECTED.get().is_none() {
         SELECTED.set(Some(Page::Plugins));
     }
-    (page, old_page != PROTONNCORD_PAGE && page == PROTONNCORD_PAGE)
+    (page, old_page != protonncord && page == protonncord)
 }
 
 unsafe extern "C" fn render_detour(

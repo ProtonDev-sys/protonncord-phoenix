@@ -10,9 +10,6 @@ use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use std::collections::HashSet;
 
-/// The ProtonnCord page: Phoenix's internal "Phoenix" debug page.
-pub(crate) const PAGE: u8 = 24;
-
 pub(super) fn unique<T: PartialEq + std::fmt::Debug>(mut found: Vec<T>, what: &str) -> Result<T, String> {
     found.dedup();
     match found.len() {
@@ -308,72 +305,131 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
     })
 }
 
-/// The jump-table entry `is_page_visible` uses for [`PAGE`], and the value
-/// that sends it to the function's always-visible path.
+/// The jump-table entry `is_page_visible` uses for the ProtonnCord page, and
+/// the value that sends it to the function's always-visible path.
 pub(crate) struct Visibility {
     pub(crate) entry: usize,
     pub(crate) value: i32,
 }
 
-/// `is_page_visible` switches on pages 9 to 24 and returns true for any
-/// other non-zero page. Pointing page 24's case at that default path shows
-/// the page without changing any other page's rule.
-// movzx ecx, cl; mov al, 1; lea r8d/r9d, [rcx-9]; cmp r8d/r9d, 15; ja default;
-// lea rcx, [rip+table]; movsxd r8/r9, [rcx+r8/r9*4]; add r8/r9, rcx; jmp r8/r9
-pub(crate) const SWITCH: Pattern = Pattern::new(
-    "0F B6 C9 B0 01 44 8D 41 F7 41 83 F8 0F 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 04 81 49 01 C8 41 FF E0",
-);
-pub(crate) const SWITCH_R9: Pattern = Pattern::new(
-    "0F B6 C9 B0 01 44 8D 49 F7 41 83 F9 0F 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 0C 89 49 01 C9 41 FF E1",
-);
+/// How one build lays out `is_page_visible`'s switch: it switches on pages 9
+/// to `9 + last` and returns `page != 0` for any other page. Pointing the
+/// ProtonnCord page's case at that default path shows the page without
+/// changing any other page's rule.
+struct Switch {
+    pattern: Pattern,
+    /// Offsets of the `cmp`'s immediate, the `ja`'s rel8 and the table's rel32.
+    last: usize,
+    jump: usize,
+    table: usize,
+}
 
-fn matches_visibility_switch(code: &[u8]) -> bool {
-    SWITCH.matches(code) || SWITCH_R9.matches(code)
+const SWITCHES: [Switch; 3] = [
+    // movzx ecx, cl; mov al, 1; lea r8d, [rcx-9]; cmp r8d, last; ja default;
+    // lea rcx, [rip+table]; movsxd r8, [rcx+r8*4]; add r8, rcx; jmp r8
+    Switch {
+        pattern: Pattern::new("0F B6 C9 B0 01 44 8D 41 F7 41 83 F8 ?? 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 04 81 49 01 C8 41 FF E0"),
+        last: 12,
+        jump: 14,
+        table: 18,
+    },
+    // The same with r9.
+    Switch {
+        pattern: Pattern::new("0F B6 C9 B0 01 44 8D 49 F7 41 83 F9 ?? 77 ?? 48 8D 0D ?? ?? ?? ?? 4E 63 0C 89 49 01 C9 41 FF E1"),
+        last: 12,
+        jump: 14,
+        table: 18,
+    },
+    // 2.0.101321: movzx r9d, cl; lea ecx, [r9-9]; cmp ecx, last; ja default;
+    // lea r9, [rip+table]; movsxd rcx, [r9+rcx*4]; add rcx, r9; jmp rcx
+    Switch {
+        pattern: Pattern::new("44 0F B6 C9 41 8D 49 F7 83 F9 ?? 77 ?? 4C 8D 0D ?? ?? ?? ?? 49 63 0C 89 4C 01 C9 FF E1"),
+        last: 10,
+        jump: 12,
+        table: 16,
+    },
+];
+
+/// The default path, `return page != 0`, with the page in ecx or r9d.
+const VISIBLE_DEFAULTS: [Pattern; 2] = [Pattern::new("85 C9 75 ?? 31 C0"), Pattern::new("45 85 C9 75 ?? 31 C0")];
+
+/// The switch's layouts, for the one pass over the code that finds sites.
+pub(crate) fn visibility_patterns() -> impl Iterator<Item = Pattern> {
+    SWITCHES.iter().map(|switch| switch.pattern)
+}
+
+fn switch_at(code: &[u8]) -> Option<&'static Switch> {
+    SWITCHES.iter().find(|switch| switch.pattern.matches(code))
 }
 
 pub(crate) fn find_visibility(image: &Image) -> Result<usize, String> {
-    let mut found = image.scan(SWITCH);
-    found.extend(image.scan(SWITCH_R9));
+    let mut found: Vec<usize> = SWITCHES.iter().flat_map(|switch| image.scan(switch.pattern)).collect();
     found.sort_unstable();
     unique(found, "settings page visibility switch")
 }
 
-pub(crate) fn visibility_at(image: &Image, site: usize) -> Result<Visibility, String> {
-    if !image.is_code(site)
-        || !image
-            .read(site, SWITCH.span())
-            .is_some_and(matches_visibility_switch)
-    {
-        return Err("settings page visibility switch changed".into());
+/// `is_page_visible`'s jump table, as one build lays it out.
+pub(crate) struct SwitchTable {
+    /// The table: one rel32 from its own start per page from 9.
+    pub(crate) table: usize,
+    /// The last page it switches on.
+    pub(crate) last: u8,
+    /// The path that returns `page != 0`.
+    pub(crate) default: usize,
+}
+
+impl SwitchTable {
+    /// The table entry for `page`, and the case it sends `page` to.
+    pub(crate) fn case(&self, image: &Image, page: u8) -> Result<(usize, usize), String> {
+        if !(9..=self.last).contains(&page) {
+            return Err(format!("the settings page visibility switch stops at page {}, before page {page}", self.last));
+        }
+        let entry = self.table + usize::from(page - 9) * 4;
+        let case = self
+            .table
+            .checked_add_signed(image.read_u32(entry).ok_or("visibility entry is unmapped")? as i32 as isize)
+            .filter(|&target| image.is_code(target))
+            .ok_or("settings page visibility table changed")?;
+        Ok((entry, case))
     }
+
+    /// The entry value that sends a page to the default path.
+    pub(crate) fn default_value(&self) -> Result<i32, String> {
+        i32::try_from(self.default as isize - self.table as isize).map_err(|_| "visibility default is out of range".to_owned())
+    }
+}
+
+pub(crate) fn switch_table(image: &Image, site: usize) -> Result<SwitchTable, String> {
+    let switch = image
+        .read(site, SWITCHES.iter().map(|switch| switch.pattern.span()).max().unwrap_or(0))
+        .and_then(switch_at)
+        .filter(|_| image.is_code(site))
+        .ok_or("settings page visibility switch changed")?;
+    let last = 9u8.saturating_add(image.read(site + switch.last, 1).ok_or("visibility switch is unmapped")?[0]);
     let jump = image
-        .read(site + 14, 1)
+        .read(site + switch.jump, 1)
         .ok_or("visibility switch is unmapped")?[0] as i8;
-    let default = (site + 15)
+    let default = (site + switch.jump + 1)
         .checked_add_signed(jump.into())
+        .filter(|&default| image.is_code(default))
         .ok_or("visibility default is out of range")?;
     let table = image
-        .rel32(site + 18)
+        .rel32(site + switch.table)
         .ok_or("visibility table is unmapped")?;
-    let entry = table + usize::from(PAGE - 9) * 4;
-    let current = table.checked_add_signed(
-        image
-            .read_u32(entry)
-            .ok_or("visibility entry is unmapped")? as i32 as isize,
-    );
-    if !current.is_some_and(|target| image.is_code(target)) || !image.is_code(default) {
-        return Err("settings page visibility table changed".into());
-    }
     // The default path returns `page != 0`.
     let tail = image
-        .read(default, 6)
+        .read(default, 7)
         .ok_or("visibility default is unmapped")?;
-    if !Pattern::new("85 C9 75 ?? 31 C0").matches(tail) {
+    if !VISIBLE_DEFAULTS.iter().any(|pattern| pattern.matches(tail)) {
         return Err("settings page visibility default changed".into());
     }
-    let value = i32::try_from(default as isize - table as isize)
-        .map_err(|_| "visibility default is out of range")?;
-    Ok(Visibility { entry, value })
+    Ok(SwitchTable { table, last, default })
+}
+
+pub(crate) fn visibility_at(image: &Image, site: usize, page: u8) -> Result<Visibility, String> {
+    let switch = switch_table(image, site)?;
+    let (entry, _) = switch.case(image, page)?;
+    Ok(Visibility { entry, value: switch.default_value()? })
 }
 
 /// Discord's GPUI and Mana builders, and the layouts the page writes by hand.
@@ -1164,7 +1220,8 @@ mod tests {
         assert!(scanned.len() > 3, "the sample of functions has few callers");
         assert_eq!(scanned, indexed);
         let section = section_at(&image, sites.section.clone().unwrap()).unwrap();
-        let visibility = visibility_at(&image, sites.visibility.clone().unwrap()).unwrap();
+        let page = crate::settings::page_of(&image, sites.label.clone().unwrap()).unwrap();
+        let visibility = visibility_at(&image, sites.visibility.clone().unwrap(), page).unwrap();
         let gpui = gpui_at(
             &image,
             &section,
