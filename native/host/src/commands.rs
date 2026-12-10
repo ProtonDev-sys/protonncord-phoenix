@@ -1372,8 +1372,7 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
         let path = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from).or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|local| std::path::PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
+            protoncord_hook::location::installed()
         });
         let path = path.filter(|path| path.is_file())?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();

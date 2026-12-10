@@ -264,8 +264,7 @@ mod tests {
     #[test]
     fn finds_the_hover_bar_on_every_windows_build() {
         let builds = protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").chain(
-            std::env::var_os("LOCALAPPDATA")
-                .map(|local| std::path::PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
+            protoncord_hook::location::installed()
                 .filter(|path| path.is_file())
                 .map(|path| ("installed".to_owned(), path)),
         );

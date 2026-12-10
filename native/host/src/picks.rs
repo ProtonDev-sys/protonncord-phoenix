@@ -393,9 +393,7 @@ mod tests {
     fn finds_the_picks_in_every_build() {
         let mut paths: Vec<std::path::PathBuf> =
             protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(std::path::Path::new(&local).join("DiscordPhoenix").join("app").join("Discord.exe"));
-        }
+        paths.extend(protoncord_hook::location::installed());
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|why| panic!("{}: {why}", path.display()));

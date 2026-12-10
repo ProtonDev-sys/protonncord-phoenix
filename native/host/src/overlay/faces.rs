@@ -198,8 +198,7 @@ mod tests {
 
     #[test]
     fn finds_phoenixs_fonts_in_the_installed_phoenix() {
-        let Some(path) = std::env::var_os("LOCALAPPDATA")
-            .map(|local| std::path::PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
+        let Some(path) = protoncord_hook::location::installed()
             .filter(|path| path.is_file())
         else {
             return;

@@ -123,13 +123,19 @@ pub fn is_phoenix_image(image: &Path) -> bool {
 /// (`<root>\phoenix-<version>\Discord.exe` gives `<root>\Discord.exe`), if
 /// it is one and the launcher is there.
 pub fn launcher_for(image: &Path) -> Option<PathBuf> {
+    launcher_path_for(image).filter(|path| path.is_file())
+}
+
+/// Where the launcher of the integrated install a Phoenix image belongs to
+/// is, or was: [`launcher_for`] without asking whether it is there.
+pub fn launcher_path_for(image: &Path) -> Option<PathBuf> {
     if !is_phoenix_image(image) {
         return None;
     }
     let root = image.parent()?.parent()?;
     let name = root.file_name()?.to_str()?;
     let (_, launcher) = INTEGRATED.iter().find(|(folder, _)| folder.eq_ignore_ascii_case(name))?;
-    Some(root.join(launcher)).filter(|path| path.is_file())
+    Some(root.join(launcher))
 }
 
 /// Whether `image` is the launcher at the root of an integrated install.
@@ -229,5 +235,10 @@ mod tests {
         assert!(is_launcher_image(&local.join(r"DiscordCanary\DiscordCanary.exe")));
         assert!(!is_launcher_image(&local.join(r"Discord\phoenix-2.0.1\Discord.exe")));
         assert!(!is_launcher_image(&local.join(r"DiscordPhoenix\app\Discord.exe")));
+        assert_eq!(
+            launcher_path_for(&local.join(r"DiscordPTB\phoenix-2.0.1\DiscordPTB.exe")),
+            Some(local.join(r"DiscordPTB\DiscordPTB.exe"))
+        );
+        assert_eq!(launcher_path_for(&local.join(r"DiscordPhoenix\app\DiscordDevelopment.exe")), None);
     }
 }

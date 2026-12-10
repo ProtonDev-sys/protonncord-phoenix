@@ -748,6 +748,7 @@ name = "protoncord-installer"
 version = "0.4.4"
 dependencies = [
  "ed25519-dalek",
+ "protoncord-hook",
  "protoncord-sandbox",
  "serde",
  "serde_json",
@@ -759,6 +760,7 @@ dependencies = [
 name = "protoncord-launcher"
 version = "0.4.4"
 dependencies = [
+ "protoncord-hook",
  "serde_json",
  "windows-sys 0.61.2",
 ]

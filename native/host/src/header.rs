@@ -1288,9 +1288,7 @@ mod tests {
             .filter(|(target, _)| target == "win-x64")
             .map(|(_, path)| path)
             .collect();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"));
-        }
+        paths.extend(protoncord_hook::location::installed());
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let site = find_closure(&image);

@@ -379,8 +379,7 @@ mod tests {
     /// position, and each can be hooked. Opened offline, nothing runs.
     #[test]
     fn finds_and_hooks_the_installed_request_polls() {
-        let Some(path) = std::env::var_os("LOCALAPPDATA")
-            .map(|local| std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"))
+        let Some(path) = protoncord_hook::location::installed()
             .filter(|path| path.is_file())
         else {
             return;
