@@ -2,7 +2,7 @@
 
 Plugins and themes for the native Windows Discord Phoenix client.
 
-It adds a **ProtonnCord** section to User Settings with **Plugins**, **Themes** and **Diagnostics** pages, drawn with Phoenix's own components, and removes the "This app isn't available to you" account access gate.
+It adds a **ProtonnCord** section to User Settings with **Plugins**, **Themes** and **Diagnostics** pages, drawn with Phoenix's own components.
 
 ## Install
 

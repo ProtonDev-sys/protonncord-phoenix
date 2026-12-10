@@ -19,7 +19,6 @@ mod favorites;
 mod focus;
 mod fonts;
 mod events;
-mod gate;
 mod header;
 mod hover_bar;
 mod quick_reactions;

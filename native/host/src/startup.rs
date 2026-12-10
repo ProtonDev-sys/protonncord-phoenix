@@ -1,12 +1,12 @@
-//! Changes Phoenix while it is still in the loader: the access gate, the
-//! ProtonnCord settings page, and the forced-redraw token.
+//! Changes Phoenix while it is still in the loader: the ProtonnCord
+//! settings page, the forced-redraw token and the other features' hooks.
 //!
 //! This runs on Phoenix's main thread before its entry point, so it adds
 //! directly to startup time. With cached sites it only decodes a handful of
 //! functions; a full search happens once per Phoenix build.
 
 use crate::{
-    Logger, blocked_messages, composer, editing, gate, palette, projection, quests, reveal, send,
+    Logger, blocked_messages, composer, editing, palette, projection, quests, reveal, send,
     settings,
     sites::{self, Sites},
     spotify, translation, window,
@@ -84,7 +84,6 @@ pub(crate) fn palette_status() -> Result<(), &'static str> {
 struct Report {
     elapsed: Duration,
     cached: bool,
-    gate: Result<(), String>,
     settings: Result<(), String>,
     redraw: Result<(), String>,
     send: Result<(), String>,
@@ -109,7 +108,6 @@ static PENDING_CACHE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SiteKind {
-    AccessGate,
     SettingsUi,
     WindowRedraw,
     SendGuard,
@@ -127,7 +125,6 @@ pub(crate) enum SiteKind {
 pub(crate) fn site_status(site: SiteKind) -> Result<(), String> {
     match REPORT.get() {
         Some(Ok(report)) => match site {
-            SiteKind::AccessGate => report.gate.clone(),
             SiteKind::SettingsUi => report.settings.clone(),
             SiteKind::WindowRedraw => report.redraw.clone(),
             SiteKind::SendGuard => report.send.clone(),
@@ -209,7 +206,6 @@ pub(crate) fn save_developer_icon(icon: u16) {
 
 /// The per-feature plans for one set of sites.
 struct Plans {
-    gate: Result<usize, String>,
     settings: Result<settings::Plan, String>,
     redraw: Result<usize, String>,
     send: Result<send::Plan, String>,
@@ -286,7 +282,6 @@ impl Plans {
             )
         };
         let plan_core = || {
-            let gate = sites.gate.clone().and_then(|site| gate::check(image, site));
             let redraw = sites
                 .refresh_check
                 .clone()
@@ -330,7 +325,6 @@ impl Plans {
             });
             let spotify = spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium);
             (
-                gate,
                 redraw,
                 send,
                 palette,
@@ -347,7 +341,7 @@ impl Plans {
             (settings, composer),
             projection,
             blocked_messages,
-            (gate, redraw, send, palette, fonts, reveal, editing, quests, translation, spotify),
+            (redraw, send, palette, fonts, reveal, editing, quests, translation, spotify),
             tweaks,
         ) = if protoncord_hook::image::parallel_enabled() {
             std::thread::scope(|scope| {
@@ -374,7 +368,6 @@ impl Plans {
             )
         };
         Self {
-            gate,
             settings,
             redraw,
             send,
@@ -402,7 +395,6 @@ pub(crate) fn plan_results(image: &Image, sites: &Sites, ui: UiFeatures) -> Vec<
     }
     let plans = Plans::new(image, sites, ui);
     let mut results = vec![
-        ("gate".to_owned(), done(&plans.gate)),
         ("settings".to_owned(), done(&plans.settings)),
         ("redraw".to_owned(), done(&plans.redraw)),
         ("send".to_owned(), done(&plans.send)),
@@ -466,8 +458,7 @@ fn stale(sites: &Sites, plans: &Plans) -> bool {
         &sites.composer_send_closure,
         &sites.composer_reply_mention,
     ];
-    (plans.gate.is_err() && found(&sites.gate))
-        || (plans.redraw.is_err() && found(&sites.refresh_check))
+    (plans.redraw.is_err() && found(&sites.refresh_check))
         || (plans.send.is_err()
             && found(&sites.send_body)
             && found(&sites.send_rest)
@@ -579,9 +570,6 @@ fn run() -> Result<Report, String> {
     // patched code is running. Keep trampoline pages writable for the batch
     // and restore RX + flush icache once at the end.
     let _hook_batch = unsafe { protoncord_hook::hook::begin_batch() };
-    let gate = plans
-        .gate
-        .and_then(|site| unsafe { gate::remove(&image, site) });
     let settings = plans
         .settings
         .and_then(|plan| settings::install(&image, plan));
@@ -631,7 +619,6 @@ fn run() -> Result<Report, String> {
     Ok(Report {
         elapsed: start.elapsed(),
         cached: from_cache,
-        gate,
         settings,
         redraw,
         send,
@@ -688,7 +675,6 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
         elapsed: report.elapsed,
         cached: report.cached,
         hooks: vec![
-            ("Account access gate", always(&report.gate)),
             ("Settings pages", always(&report.settings)),
             ("Settings redraw", always(&report.redraw)),
             ("Message sending", always(&report.send)),
@@ -743,10 +729,6 @@ pub(crate) fn log(logger: &Logger) {
             }
         ),
     );
-    match &report.gate {
-        Ok(()) => logger.line("startup", "INFO", "removed the Phoenix account access gate"),
-        Err(error) => logger.line("startup", "ERROR", &format!("access gate: {error}")),
-    }
     match &report.settings {
         Ok(()) => logger.line(
             "settings",

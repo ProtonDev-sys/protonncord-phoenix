@@ -1337,7 +1337,6 @@ mod tests {
             div_size,
         )
         .unwrap();
-        crate::gate::check(&image, sites.gate.clone().unwrap()).unwrap();
         crate::window::refresh_token_offset(&image, sites.refresh_check.clone().unwrap()).unwrap();
         let send = crate::send::plan(
             &image,

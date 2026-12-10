@@ -27,7 +27,6 @@ pub fn run() -> Result {
     let phoenix = Phoenix::launch(&home, &[("PROTONCORD_VERIFY_SIDEBAR", "1")])?;
     println!("Started Phoenix PID {}", phoenix.pid);
     for line in [
-        "removed the Phoenix account access gate",
         "Plugins, Themes and Diagnostics sidebar group",
         "verified native sidebar entries: ProtonnCord / Plugins / Themes / Diagnostics",
         // A wrench, found by name in Phoenix's own table of icons.
@@ -47,7 +46,7 @@ pub fn run() -> Result {
     {
         println!("{}", prepared.split("] ").nth(1).unwrap_or(prepared));
     }
-    println!("Startup: gate removed, settings page and sidebar verified, plugin active.");
+    println!("Startup: settings page and sidebar verified, plugin active.");
 
     let loads = "[protoncord.diagnostics] active";
     let unloads = "[protoncord.diagnostics] unloaded";
