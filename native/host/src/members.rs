@@ -134,8 +134,7 @@ static LAYOUT: OnceLock<Layout> = OnceLock::new();
 
 fn find(image: &Image) -> Vec<Site> {
     let (roles, guilds) = find_serializers(image);
-    let hash = find_hash(image);
-    let channels = hash.clone().and_then(|hash| find_channel_servers(image, hash));
+    let (hash, channels) = find_hash_and_channel_servers(image);
     vec![find_member_update(image), roles, guilds, hash, channels]
 }
 
@@ -235,19 +234,37 @@ fn find_serializers(image: &Image) -> (Site, Site) {
     (role, guild)
 }
 
-fn find_hash(image: &Image) -> Site {
-    unique(image.scan(ID_HASH), "ID hash")
-}
-
-/// The merge into the client state's map of channel ID to server: the
-/// caller of the ID hash whose map that is.
-fn find_channel_servers(image: &Image, hash: usize) -> Site {
-    let callers: HashSet<usize> = image
-        .call_references(&[hash])
-        .into_iter()
-        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
-        .collect();
-    unique(callers.into_iter().filter(|&function| channel_servers(image, function, hash).is_some()), "channel server map")
+/// The ID hash the client state's maps are keyed with, and the merge into
+/// its map of channel ID to server: the caller of an ID hash whose map that
+/// is. A build may carry the hash more than once, each copy reading its
+/// multiplier through a global of its own (2.0.101321 has two); the merge
+/// calls the one its map uses.
+fn find_hash_and_channel_servers(image: &Image) -> (Site, Site) {
+    let hashes = image.scan(ID_HASH);
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for &hash in &hashes {
+        let callers: HashSet<usize> = image
+            .call_references(&[hash])
+            .into_iter()
+            .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+            .collect();
+        found.extend(
+            callers
+                .into_iter()
+                .filter(|&function| channel_servers(image, function, hash).is_some())
+                .map(|function| (hash, function)),
+        );
+    }
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [(hash, channels)] => (Ok(hash), Ok(channels)),
+        [] => (unique(hashes, "ID hash"), Err("no channel server map".into())),
+        _ => {
+            let error = format!("{} channel server maps", found.len());
+            (Err(error.clone()), Err(error))
+        }
+    }
 }
 
 /// Where in the client state the map of channel ID to server is that
