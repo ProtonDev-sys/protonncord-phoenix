@@ -703,7 +703,7 @@ export_plugin! {
     type: Translate,
     id: "protonncord.translate",
     name: "Translate",
-    version: "0.4.4",
+    version: "0.4.5",
     capabilities: ["translation", "send", "settings", "storage", "secrets", "tasks", "net"]
 }
 
