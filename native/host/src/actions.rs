@@ -127,7 +127,7 @@ pub(crate) fn members(channel: u64) -> Result<String, Error> {
     }
     let account = session::account().ok_or(Error::Session)?;
     let server = members::knows_guild(channel)
-        || crate::events::store().is_some_and(|store| crate::members::is_server(store, channel));
+        || crate::events::stores().any(|store| crate::members::is_server(store, channel));
     let guild = match members::guild_of(channel) {
         _ if server => channel,
         Some(guild) => guild,
@@ -145,7 +145,7 @@ pub(crate) fn members(channel: u64) -> Result<String, Error> {
     // Phoenix's own member store has members no dispatch the host read
     // named, such as the authors of messages it loaded, and their roles as
     // they are now.
-    let loaded = crate::events::store().and_then(|store| crate::members::loaded_members(store, guild));
+    let loaded = crate::events::from_stores(|store| crate::members::loaded_members(store, guild));
     merge_loaded(&mut found, loaded.unwrap_or_default(), crate::events::user);
     found.retain(|member| member.id != account);
     Ok(members::to_json(&found))

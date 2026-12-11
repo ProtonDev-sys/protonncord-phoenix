@@ -1231,7 +1231,7 @@ fn question(item: &[u8], context: &[u8]) -> Option<Question> {
     let name = String::from_utf8(memory::read(pointer + 16, len)?).ok()?;
     let color = (dword(item, OFF_COLOR)? == 1).then(|| dword(item, OFF_COLOR + 4)).flatten().map(|rgb| rgb & 0xff_ffff);
     let guild = option(context, OFF_GUILD);
-    let author = (guild != 0).then(|| crate::events::store().and_then(|store| members::author(store, guild, user))).flatten();
+    let author = (guild != 0).then(|| members::author(guild, user)).flatten();
     Some(Question {
         guild,
         channel: option(context, OFF_CHANNEL),

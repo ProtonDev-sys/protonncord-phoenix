@@ -518,9 +518,8 @@ fn manages(author: &crate::members::Author) -> bool {
 /// in the channel's server say. The channel's own permission overrides are
 /// not read, and a DM has no one who may.
 fn may_manage(account: u64, channel: u64) -> bool {
-    let Some(store) = crate::events::store() else { return false };
-    crate::members::channel_server(store, channel)
-        .and_then(|server| crate::members::author(store, server, account))
+    crate::members::server_of(channel)
+        .and_then(|server| crate::members::author(server, account))
         .is_some_and(|author| manages(&author))
 }
 

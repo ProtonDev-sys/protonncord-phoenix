@@ -909,7 +909,7 @@ unsafe fn server(msg: *const u8) -> Option<u64> {
     }
     let layout = crate::projection::message_layout();
     let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
-    members::channel_server(crate::events::store()?, channel)
+    members::server_of(channel)
 }
 
 /// The server of `msg` and its author's user ID, for a message in a server.
@@ -926,7 +926,7 @@ unsafe fn author_ids(msg: *const u8) -> Option<(u64, u64)> {
 
 /// What Phoenix's client state says of `user` in server `guild`.
 fn author_in_server((guild, user): (u64, u64)) -> Option<members::Author> {
-    members::author(crate::events::store()?, guild, user)
+    members::author(guild, user)
 }
 
 /// A line asked about before Phoenix had loaded its author as a member.
