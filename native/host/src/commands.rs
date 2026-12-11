@@ -264,9 +264,14 @@ fn unrolled_parse(image: &Image, start: usize, count: usize) -> Option<(usize, u
     }
 }
 
-/// The functions that format `unknown command /{}`. Phoenix's run of a
-/// built-in command by its name is the one whose caller also looks up the
-/// name of a built-in command.
+/// Options that only Phoenix's run of built-in commands reads by name:
+/// `/nick`'s and `/ban`'s.
+const RUN_OPTIONS: [&[u8]; 2] = [b"new_nick", b"delete_messages"];
+
+/// The functions that format `unknown command /{}` (until 2.0.100863), or
+/// that read the options in [`RUN_OPTIONS`]. Phoenix's run of a built-in
+/// command by its name is the one whose caller also looks up the name of a
+/// built-in command.
 fn find_execute(image: &Image) -> Result<(usize, usize), String> {
     let mut functions = BTreeSet::new();
     for hit in image.find_data(b"unknown command /\xc0") {
@@ -280,6 +285,19 @@ fn find_execute(image: &Image) -> Result<(usize, usize), String> {
                 functions.insert(start);
             }
         }
+    }
+    let readers: Vec<BTreeSet<usize>> = RUN_OPTIONS
+        .iter()
+        .map(|name| {
+            image
+                .lea_references(&image.find_data(name))
+                .into_iter()
+                .filter_map(|(_, at)| image.function(at).map(|(start, _)| start))
+                .collect()
+        })
+        .collect();
+    if let [nick, ban] = &readers[..] {
+        functions.extend(nick.intersection(ban));
     }
     let mut found = Vec::new();
     for function in functions {
@@ -1372,8 +1390,7 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
         let path = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from).or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|local| std::path::PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
+            protoncord_hook::location::installed()
         });
         let path = path.filter(|path| path.is_file())?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -1433,3 +1450,4 @@ mod tests {
         assert!(validate(&[spec("a", vec![boolean])]).is_err());
     }
 }
+

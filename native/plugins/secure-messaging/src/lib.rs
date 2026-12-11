@@ -1,5 +1,5 @@
 //! PCEM secure messaging service. The lock in a DM's message bar turns a
-//! conversation's encryption on and off and opens its verified reader.
+//! conversation's encryption on and off and shows who it is encrypted to.
 //! The settings page manages identity and vault import.
 
 mod forward;
@@ -393,7 +393,7 @@ const MOBILE_COUNTERS: u64 = 1 << 52;
 struct Shared {
     host: Host,
     messaging: Messaging,
-    /// The reader's windows and the old client's files, through the host.
+    /// The old client's files, through the host.
     desktop: Desktop,
     /// Security keys and OneKey, through the host.
     devices: Devices,
@@ -401,7 +401,6 @@ struct Shared {
     account: Mutex<Option<Account>>,
     /// Published copy of the open account's state; see `Keys`.
     keys: Arc<Keys>,
-    reader: Mutex<Option<reader::Session>>,
     feedback: Mutex<String>,
     /// Last account readiness reported by the background poller.
     settings_readiness: Mutex<Option<Result<u64>>>,
@@ -488,8 +487,7 @@ impl Shared {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
-            // Give the open menu content while participant details load. The
-            // reader verifies a fresh history page when it is actually opened.
+            // Give the open menu content while participant details load.
             if let Ok(settings) = self.host.settings() {
                 let _ = settings.set_composer_menu(channel, "Secure Messaging", "", &[
                     SettingsItem::Text { title: "Loading conversation…", subtitle: "" }
@@ -512,12 +510,6 @@ impl Shared {
             *page = page.saturating_add(1);
             drop(pages);
             self.publish_composer_menu(channel);
-            return;
-        }
-        if channel != 0 && matches!(id, "history" | "history:find") {
-            if let Err(error) = self.read_history(channel, id == "history:find") {
-                self.report(Err(error));
-            }
             return;
         }
         let result = match id {
@@ -1591,10 +1583,6 @@ impl Shared {
         }
     }
 
-    fn poll_channel(&self, user: u64, channel: u64, channel_id: &str, local: &str) -> bool {
-        self.refresh_channel_history(user, channel, channel_id, local, false)
-    }
-
     fn refresh_channel_history(&self, user: u64, channel: u64, channel_id: &str, local: &str, background: bool) -> bool {
         let ticket = {
             let mut slot = self.lock();
@@ -1606,21 +1594,13 @@ impl Shared {
             };
             ticket
         };
-        let target = self
-            .reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|s| !s.cancelled && s.user == user && s.channel == channel)
-            .and_then(|s| s.target);
-        let messages =
-            reader::fetch_page(target, |after| self.messaging.fetch(channel, after).ok());
+        let messages = reader::fetch_page(|after| self.messaging.fetch(channel, after).ok());
         let same_user = self.user() == Ok(user);
         if same_user && let Some(ref fetched) = messages {
             self.attachment_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert_messages(channel, fetched, target.is_none());
+                .insert_messages(channel, fetched, true);
         }
         let focused = *self.focus.lock().unwrap_or_else(PoisonError::into_inner) == Some(channel);
         let mut slot = self.lock();
@@ -1708,7 +1688,6 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&channel)
             .cloned();
-        let reader_open = self.reader.lock().unwrap_or_else(PoisonError::into_inner).is_some();
         let user = self.user().ok();
         let slot = self.lock();
         // Only the public recipient rows are needed here. Copying the whole
@@ -1781,14 +1760,6 @@ impl Shared {
             owned.push(OwnedItem::Text {
                 title: status_text(status).to_owned(),
                 subtitle: String::new(),
-            });
-        }
-        if available && configured {
-            owned.push(OwnedItem::Button {
-                id: "history".into(),
-                title: "Received files".into(),
-                subtitle: String::new(),
-                label: if reader_open { "Close" } else { "Open" }.into(),
             });
         }
 
@@ -2809,7 +2780,6 @@ impl Plugin for SecureMessaging {
                 data: host.data_dir()?,
                 account: Mutex::new(None),
                 keys: Arc::default(),
-                reader: Mutex::new(None),
                 feedback: Mutex::new(String::new()),
                 settings_readiness: Mutex::new(None),
                 hardware_pending: AtomicBool::new(false),
@@ -2955,15 +2925,6 @@ impl Plugin for SecureMessaging {
 
     fn stop(&mut self) -> std::result::Result<(), Status> {
         self.poller = None;
-        if let Some(session) = self
-            .shared
-            .reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            session.cancelled = true;
-        }
         self.shared
             .attachment_cache
             .lock()
@@ -2984,6 +2945,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.4",
+    version: "0.4.5",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }

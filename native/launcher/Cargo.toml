@@ -21,6 +21,7 @@ name = "protoncord-router-fixture"
 path = "src/fixture.rs"
 
 [dependencies]
+protoncord-hook.workspace = true
 serde_json.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

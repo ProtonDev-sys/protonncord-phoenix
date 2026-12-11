@@ -7,6 +7,17 @@ fn main() {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
+    // Standing in for Discord's launcher: it starts the build it is told
+    // to with its own arguments, and ends.
+    if let Some(build) = std::env::var_os("PROTONCORD_FIXTURE_START") {
+        #[allow(clippy::zombie_processes, reason = "the launcher does not wait for Phoenix")]
+        std::process::Command::new(build)
+            .args(&args)
+            .env_remove("PROTONCORD_FIXTURE_START")
+            .spawn()
+            .unwrap();
+        return;
+    }
     // Standing in for a setup program run for an update: it makes the
     // runtime it is told to the current one, as installing one would.
     if args == ["--update"] {

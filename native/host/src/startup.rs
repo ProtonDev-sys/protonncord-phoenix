@@ -1,12 +1,13 @@
-//! Changes Phoenix while it is still in the loader: the access gate, the
-//! ProtonnCord settings page, and the forced-redraw token.
+//! Changes Phoenix while it is still in the loader: the ProtonnCord
+//! settings page, the forced-redraw token and the other features' hooks.
 //!
 //! This runs on Phoenix's main thread before its entry point, so it adds
 //! directly to startup time. With cached sites it only decodes a handful of
 //! functions; a full search happens once per Phoenix build.
 
 use crate::{
-    Logger, blocked_messages, composer, editing, gate, palette, projection, quests, reveal, send,
+    crash_guard,
+    Logger, blocked_messages, composer, editing, palette, projection, quests, reveal, send,
     settings,
     sites::{self, Sites},
     spotify, translation, window,
@@ -84,7 +85,6 @@ pub(crate) fn palette_status() -> Result<(), &'static str> {
 struct Report {
     elapsed: Duration,
     cached: bool,
-    gate: Result<(), String>,
     settings: Result<(), String>,
     redraw: Result<(), String>,
     send: Result<(), String>,
@@ -109,7 +109,6 @@ static PENDING_CACHE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SiteKind {
-    AccessGate,
     SettingsUi,
     WindowRedraw,
     SendGuard,
@@ -127,7 +126,6 @@ pub(crate) enum SiteKind {
 pub(crate) fn site_status(site: SiteKind) -> Result<(), String> {
     match REPORT.get() {
         Some(Ok(report)) => match site {
-            SiteKind::AccessGate => report.gate.clone(),
             SiteKind::SettingsUi => report.settings.clone(),
             SiteKind::WindowRedraw => report.redraw.clone(),
             SiteKind::SendGuard => report.send.clone(),
@@ -209,7 +207,6 @@ pub(crate) fn save_developer_icon(icon: u16) {
 
 /// The per-feature plans for one set of sites.
 struct Plans {
-    gate: Result<usize, String>,
     settings: Result<settings::Plan, String>,
     redraw: Result<usize, String>,
     send: Result<send::Plan, String>,
@@ -286,7 +283,6 @@ impl Plans {
             )
         };
         let plan_core = || {
-            let gate = sites.gate.clone().and_then(|site| gate::check(image, site));
             let redraw = sites
                 .refresh_check
                 .clone()
@@ -330,7 +326,6 @@ impl Plans {
             });
             let spotify = spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium);
             (
-                gate,
                 redraw,
                 send,
                 palette,
@@ -347,7 +342,7 @@ impl Plans {
             (settings, composer),
             projection,
             blocked_messages,
-            (gate, redraw, send, palette, fonts, reveal, editing, quests, translation, spotify),
+            (redraw, send, palette, fonts, reveal, editing, quests, translation, spotify),
             tweaks,
         ) = if protoncord_hook::image::parallel_enabled() {
             std::thread::scope(|scope| {
@@ -374,7 +369,6 @@ impl Plans {
             )
         };
         Self {
-            gate,
             settings,
             redraw,
             send,
@@ -402,7 +396,6 @@ pub(crate) fn plan_results(image: &Image, sites: &Sites, ui: UiFeatures) -> Vec<
     }
     let plans = Plans::new(image, sites, ui);
     let mut results = vec![
-        ("gate".to_owned(), done(&plans.gate)),
         ("settings".to_owned(), done(&plans.settings)),
         ("redraw".to_owned(), done(&plans.redraw)),
         ("send".to_owned(), done(&plans.send)),
@@ -466,8 +459,7 @@ fn stale(sites: &Sites, plans: &Plans) -> bool {
         &sites.composer_send_closure,
         &sites.composer_reply_mention,
     ];
-    (plans.gate.is_err() && found(&sites.gate))
-        || (plans.redraw.is_err() && found(&sites.refresh_check))
+    (plans.redraw.is_err() && found(&sites.refresh_check))
         || (plans.send.is_err()
             && found(&sites.send_body)
             && found(&sites.send_rest)
@@ -538,6 +530,37 @@ fn install_ui<T, U>(
     plan.map(|plan| plan.and_then(install))
 }
 
+/// Decides, from how Discord last ended with ProtonnCord running, whether
+/// ProtonnCord installs anything in this process (see [`crash_guard`]).
+pub(crate) fn guard() -> crash_guard::Mode {
+    match Image::main_module() {
+        Ok(image) => crash_guard::begin(&image, &sites::build_key(&image)),
+        Err(_) => crash_guard::Mode::On,
+    }
+}
+
+/// Installs the feature `name` wholly or not at all, unless the crash guard
+/// has it off, and notes what it changed for the guard.
+///
+/// # Safety
+/// Phoenix's main thread has not reached its entry point: nothing runs the
+/// code `install` patches.
+pub(crate) unsafe fn guarded<T>(
+    image: &Image,
+    name: &str,
+    install: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if let Some(why) = crash_guard::refused(name) {
+        return Err(why);
+    }
+    // SAFETY: the caller's guarantee, passed on.
+    let (result, footprint) = unsafe { protoncord_hook::hook::transaction(install) };
+    if result.is_ok() {
+        crash_guard::installed(image, name, &footprint);
+    }
+    result
+}
+
 fn run() -> Result<Report, String> {
     let start = Instant::now();
     let ui = UiFeatures::ALL;
@@ -575,63 +598,68 @@ fn run() -> Result<Report, String> {
         *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, formatted));
     }
 
+    // Every feature reading messages uses the layout the row renderer
+    // showed, whether or not the projection hook itself goes in.
+    if let Some(Ok(plan)) = &plans.projection {
+        projection::set_message_layout(plan.layout.is_v2);
+    }
+
     // SAFETY: Phoenix's main thread has not reached its entry point, so no
     // patched code is running. Keep trampoline pages writable for the batch
     // and restore RX + flush icache once at the end.
     let _hook_batch = unsafe { protoncord_hook::hook::begin_batch() };
-    let gate = plans
-        .gate
-        .and_then(|site| unsafe { gate::remove(&image, site) });
+    // Each feature goes in wholly or not at all (see `guarded`), so one
+    // that fails part way leaves nothing of itself in Phoenix.
+    // SAFETY: as above, Phoenix is not running yet.
     let settings = plans
         .settings
-        .and_then(|plan| settings::install(&image, plan));
+        .and_then(|plan| unsafe { guarded(&image, "Settings pages", || settings::install(&image, plan)) });
     let redraw = plans.redraw.map(window::set_refresh_token_offset);
     // SAFETY: as above, Phoenix is not running yet.
     let send = plans
         .send
-        .and_then(|plan| unsafe { send::install(&image, plan) });
+        .and_then(|plan| unsafe { guarded(&image, "Message sending", || send::install(&image, plan)) });
     let palette = install_ui(plans.palette, |plan| unsafe {
-        palette::install(&image, plan)
+        guarded(&image, "Theme colours", || palette::install(&image, plan))
     });
     let fonts = install_ui(plans.fonts, |function| unsafe {
-        crate::fonts::install(&image, function)
+        guarded(&image, "Theme fonts", || crate::fonts::install(&image, function))
     });
     let composer = install_ui(plans.composer, |plan| unsafe {
-        composer::install(&image, plan)
+        guarded(&image, "Composer button", || composer::install(&image, plan))
     });
     let reveal = install_ui(plans.reveal, |plan| unsafe {
-        reveal::install(&image, plan)
+        guarded(&image, "Message decryption", || reveal::install(&image, plan))
     });
     let projection = install_ui(plans.projection, |plan| unsafe {
-        projection::install(&image, plan)
+        guarded(&image, "Attachments and embeds", || projection::install(&image, plan))
     });
     let editing = install_ui(plans.editing, |function| unsafe {
-        editing::install(&image, function)
+        guarded(&image, "Message editor", || editing::install(&image, function))
     });
     let quests = plans
         .quests
-        .and_then(|site| unsafe { quests::install(&image, site) });
+        .and_then(|site| unsafe { guarded(&image, "Quests", || quests::install(&image, site)) });
     let translation = install_ui(plans.translation, |plan| unsafe {
-        translation::install(&image, plan)
+        guarded(&image, "Translation", || translation::install(&image, plan))
     });
     // SAFETY: as above, Phoenix is not running yet.
     let spotify = plans
         .spotify
-        .and_then(|plan| unsafe { spotify::install(&image, plan) });
+        .and_then(|plan| unsafe { guarded(&image, "Spotify", || spotify::install(&image, plan)) });
     // SAFETY: as above, Phoenix is not running yet.
     let blocked_messages = plans
         .blocked_messages
-        .and_then(|plan| unsafe { blocked_messages::install(&image, plan) });
+        .and_then(|plan| unsafe { guarded(&image, "Blocked messages", || blocked_messages::install(&image, plan)) });
     // SAFETY: as above.
-    let backdrop = unsafe { crate::backdrop::install(&image) };
+    let backdrop = unsafe { guarded(&image, "Theme backgrounds", || crate::backdrop::install(&image)) };
     // SAFETY: as above.
-    let _ = unsafe { crate::fast_restart::install(&image) };
+    let _ = unsafe { guarded(&image, "Fast restart", || crate::fast_restart::install(&image)) };
     // SAFETY: as above.
     unsafe { crate::tweaks::install(&image, plans.tweaks) };
     Ok(Report {
         elapsed: start.elapsed(),
         cached: from_cache,
-        gate,
         settings,
         redraw,
         send,
@@ -657,6 +685,7 @@ pub(crate) fn flush_cache() {
         .take();
     if let Some((path, text)) = pending {
         sites::write(&path, &text);
+        crate::knowledge::save();
     }
 }
 
@@ -688,7 +717,6 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
         elapsed: report.elapsed,
         cached: report.cached,
         hooks: vec![
-            ("Account access gate", always(&report.gate)),
             ("Settings pages", always(&report.settings)),
             ("Settings redraw", always(&report.redraw)),
             ("Message sending", always(&report.send)),
@@ -743,10 +771,6 @@ pub(crate) fn log(logger: &Logger) {
             }
         ),
     );
-    match &report.gate {
-        Ok(()) => logger.line("startup", "INFO", "removed the Phoenix account access gate"),
-        Err(error) => logger.line("startup", "ERROR", &format!("access gate: {error}")),
-    }
     match &report.settings {
         Ok(()) => logger.line(
             "settings",

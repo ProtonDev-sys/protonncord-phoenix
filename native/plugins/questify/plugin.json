@@ -1,7 +1,7 @@
 {
   "id": "protonncord.questify",
   "name": "Questify",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "library": "protonncord_questify_plugin.dll",
   "abi_major": 1,
   "min_abi_minor": 4,

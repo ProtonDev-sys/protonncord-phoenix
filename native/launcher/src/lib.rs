@@ -3,18 +3,26 @@
 //! that shortcuts start.
 
 #[cfg(windows)]
+mod follow;
+#[cfg(windows)]
 mod inject;
 #[cfg(windows)]
 mod route_setup;
 #[cfg(windows)]
 mod update;
 
-use std::{env, path::PathBuf, process::ExitCode};
+use protoncord_hook::location;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 const USAGE: &str = "\
 Usage: protoncord [launch] [--phoenix <Discord.exe>] [--home <directory>] [--wait] [-- <Phoenix arguments>]\n\n\
 Starts Discord Phoenix with the ProtonCord plugin runtime.\n\
-  --phoenix <path>   Phoenix executable (default: %LOCALAPPDATA%\\DiscordPhoenix\\app\\Discord.exe)\n\
+  --phoenix <path>   Phoenix executable (default: the build Discord's launcher starts,\n\
+                     else %LOCALAPPDATA%\\DiscordPhoenix\\app\\Discord.exe)\n\
   --home <path>      Keep plugins, themes, data, logs and caches here instead of\n\
                      %APPDATA%\\ProtonnCord and %LOCALAPPDATA%\\ProtonnCord\n\
   --wait             Wait for Phoenix to exit and return its exit code";
@@ -28,36 +36,19 @@ struct Options {
     arguments: Vec<String>,
 }
 
-pub(crate) const PHOENIX_EXECUTABLES: &[&str] = &[
-    "Discord.exe",
-    "DiscordDevelopment.exe",
-    "DiscordCanary.exe",
-    "DiscordPTB.exe",
-];
+/// How long a route on Discord's launcher follows it before letting it
+/// carry on alone. The launcher may update Discord before it starts Phoenix.
+#[cfg(windows)]
+const LONGEST_FOLLOW: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(crate) fn is_phoenix_executable(name: &str) -> bool {
-    PHOENIX_EXECUTABLES
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+    location::is_executable(name)
 }
 
-fn default_phoenix(local: &std::path::Path) -> PathBuf {
-    let app = local.join("DiscordPhoenix").join("app");
-    if let Ok(bytes) = std::fs::read(app.join("discord-packaging.json"))
-        && let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(name) = map.get("runtime_executable").and_then(serde_json::Value::as_str)
-        && is_phoenix_executable(name)
-    {
-        let candidate = app.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PHOENIX_EXECUTABLES
-        .iter()
-        .map(|name| app.join(name))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| app.join("Discord.exe"))
+/// The Phoenix Discord's launcher starts, else the standalone build's.
+fn default_phoenix(local: &Path) -> PathBuf {
+    location::installed_in(local)
+        .unwrap_or_else(|| local.join("DiscordPhoenix").join("app").join("Discord.exe"))
 }
 
 fn local_app_data() -> Result<PathBuf, String> {
@@ -118,6 +109,7 @@ pub fn cli() -> ExitCode {
         if let Some(result) = update::fast_restart(env::args_os().skip(1))
             .or_else(|| update::restart(env::args_os().skip(1)))
             .or_else(ifeo_route)
+            .or_else(ifeo_launcher_route)
         {
             return match result {
                 Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
@@ -153,7 +145,8 @@ pub fn gui() -> ExitCode {
     #[cfg(windows)]
     let routed = update::fast_restart(env::args_os().skip(1))
         .or_else(|| update::restart(env::args_os().skip(1)))
-        .or_else(ifeo_route);
+        .or_else(ifeo_route)
+        .or_else(ifeo_launcher_route);
     #[cfg(not(windows))]
     let routed = ifeo_route();
     let result = match routed {
@@ -212,21 +205,65 @@ fn is_subprocess_env(key: &str) -> bool {
 /// out-of-process media engine, Chromium/CEF `--type=...`, or maintenance helper)
 /// that must run unmodified without injecting the ProtonnCord host DLL.
 pub(crate) fn is_phoenix_subprocess(arguments: &[String]) -> bool {
-    env::vars_os().any(|(key, _)| key.to_str().is_some_and(is_subprocess_env))
-        || arguments.iter().any(|arg| {
-            arg.starts_with("--type=")
-                || matches!(
-                    arg.as_str(),
-                    "discord-media"
-                        | "discord-media-video"
-                        | "--pipe"
-                        | "--video-pipe"
-                        | "--phoenix-swap-helper"
-                        | "--phoenix-setup-quit"
-                        | "--print-voice-engine"
-                        | "--uninstall"
-                )
-        })
+    env::vars_os().any(|(key, _)| key.to_str().is_some_and(is_subprocess_env)) || is_helper(arguments)
+}
+
+/// Whether Phoenix started with `arguments` is one of its helpers.
+fn is_helper(arguments: &[String]) -> bool {
+    arguments.iter().any(|arg| {
+        arg.starts_with("--type=")
+            || matches!(
+                arg.as_str(),
+                "discord-media"
+                    | "discord-media-video"
+                    | "--pipe"
+                    | "--video-pipe"
+                    | "--phoenix-swap-helper"
+                    | "--phoenix-setup-quit"
+                    | "--print-voice-engine"
+                    | "--uninstall"
+            )
+    })
+}
+
+/// The runtime library a route names, read after any update that was
+/// waiting is installed, and only from inside the installed runtime.
+fn routed_host(named: PathBuf) -> Result<PathBuf, String> {
+    let installed = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or("LOCALAPPDATA is not set")?
+        .join("ProtonnCord");
+    // An update that was waiting moves the runtime on before it is read.
+    #[cfg(windows)]
+    let named = {
+        update::apply_staged(&installed);
+        update::host(&named)?
+    };
+    let host = named.canonicalize().map_err(|e| e.to_string())?;
+    let local = installed
+        .join("runtime")
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !host.starts_with(&local) {
+        return Err("IFEO host is outside the ProtonnCord runtime".into());
+    }
+    Ok(host)
+}
+
+fn utf8_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.map(|arg| {
+        arg.into_string()
+            .map_err(|_| "Phoenix argument is invalid Unicode".to_owned())
+    })
+    .collect()
+}
+
+/// `path` without the `\\?\` that `canonicalize` puts before a drive.
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => path,
+    }
 }
 
 fn ifeo_route() -> Option<Result<u32, String>> {
@@ -237,44 +274,12 @@ fn ifeo_route() -> Option<Result<u32, String>> {
     Some((|| {
         let host = PathBuf::from(args.next().ok_or("--ifeo needs a host path")?);
         let original = PathBuf::from(args.next().ok_or("IFEO supplied no Phoenix image")?);
-        let parts = original
-            .components()
-            .rev()
-            .take(3)
-            .map(|part| part.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        if parts.len() != 3
-            || !is_phoenix_executable(&parts[0])
-            || !parts[1].eq_ignore_ascii_case("app")
-            || !parts[2].eq_ignore_ascii_case("DiscordPhoenix")
-        {
-            return Err("IFEO target is not the standard Discord Phoenix image".into());
+        if !location::is_phoenix_image(&original) {
+            return Err("IFEO target is not an installed Discord Phoenix image".into());
         }
         let original = original.canonicalize().map_err(|e| e.to_string())?;
-        let installed = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or("LOCALAPPDATA is not set")?
-            .join("ProtonnCord");
-        // An update that was waiting moves the runtime on before it is read.
-        #[cfg(windows)]
-        let host = {
-            update::apply_staged(&installed);
-            update::host(&host)?
-        };
-        let host = host.canonicalize().map_err(|e| e.to_string())?;
-        let local = installed
-            .join("runtime")
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        if !host.starts_with(&local) {
-            return Err("IFEO host is outside the ProtonnCord runtime".into());
-        }
-        let arguments = args
-            .map(|arg| {
-                arg.into_string()
-                    .map_err(|_| "Phoenix argument is invalid Unicode".to_owned())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let host = routed_host(host)?;
+        let arguments = utf8_arguments(args)?;
         #[cfg(windows)]
         if is_phoenix_subprocess(&arguments) {
             let process = inject::launch_plain(&original, &arguments, true)
@@ -290,6 +295,71 @@ fn ifeo_route() -> Option<Result<u32, String>> {
             arguments,
         })
     })())
+}
+
+/// The route on the launcher of Discord's own install, which stays where it
+/// is while each Discord update puts Phoenix in a new folder:
+/// `protoncordw --ifeo-launcher <host> <root>\Discord.exe [args...]`. The
+/// launcher runs as it would have, and the Phoenix it starts gets the
+/// runtime (see `follow`).
+#[cfg(windows)]
+fn ifeo_launcher_route() -> Option<Result<u32, String>> {
+    let mut args = env::args_os().skip(1);
+    if args.next()? != "--ifeo-launcher" {
+        return None;
+    }
+    Some((|| {
+        let host = PathBuf::from(args.next().ok_or("--ifeo-launcher needs a host path")?);
+        let launcher = PathBuf::from(args.next().ok_or("IFEO supplied no launcher image")?);
+        if !location::is_launcher_image(&launcher) {
+            return Err("IFEO target is not the launcher of Discord's own install".into());
+        }
+        // Started by the path it is known by, not a `\\?\` one.
+        let launcher = plain_path(launcher.canonicalize().map_err(|e| e.to_string())?);
+        let host = routed_host(host)?;
+        let arguments = utf8_arguments(args)?;
+        let followed = follow::follow(
+            &launcher,
+            &arguments,
+            &host,
+            |image, arguments| launched(&launcher, image, arguments),
+            LONGEST_FOLLOW,
+        )
+        .map_err(|error| format!("ProtonnCord could not be loaded into Discord: {error}"))?;
+        Ok(followed.exit_code.unwrap_or(0))
+    })())
+}
+
+#[cfg(not(windows))]
+fn ifeo_launcher_route() -> Option<Result<u32, String>> {
+    None
+}
+
+/// What becomes of a process Discord's launcher starts: Phoenix from the
+/// same install gets the runtime unless it is one of Phoenix's helpers, and
+/// what runs from beside the launcher (its updater) is followed too.
+#[cfg(windows)]
+fn launched(launcher: &Path, image: &Path, arguments: &[String]) -> follow::Child {
+    let same = |left: &Path, right: &Path| {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    };
+    if location::launcher_path_for(image).is_some_and(|own| same(&own, launcher)) {
+        if is_helper(arguments) {
+            follow::Child::Leave
+        } else {
+            follow::Child::Load
+        }
+    } else if image
+        .parent()
+        .zip(launcher.parent())
+        .is_some_and(|(folder, root)| same(folder, root))
+    {
+        follow::Child::Follow
+    } else {
+        follow::Child::Leave
+    }
 }
 
 #[cfg(windows)]
@@ -441,6 +511,33 @@ mod tests {
             "--no-tray".into(),
         ]));
         assert!(!is_phoenix_subprocess(&[]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn follows_discords_launcher_to_its_own_phoenix() {
+        use follow::Child::{Follow, Leave, Load};
+        let local = Path::new(r"C:\Users\me\AppData\Local");
+        let launcher = local.join(r"Discord\Discord.exe");
+        let launched = |image: &str, arguments: &[&str]| {
+            let arguments = arguments.iter().map(ToString::to_string).collect::<Vec<_>>();
+            launched(&launcher, &local.join(image), &arguments)
+        };
+        assert_eq!(launched(r"Discord\phoenix-2.0.101321\Discord.exe", &[]), Load);
+        assert_eq!(launched(r"discord\PHOENIX-2.0.2\Discord.exe", &["--url", "--", "discord://-/"]), Load);
+        assert_eq!(launched(r"Discord\phoenix-2.0.2\Discord.exe", &["--type=gpu-process"]), Leave);
+        assert_eq!(launched(r"Discord\phoenix-2.0.2\Discord.exe", &["--phoenix-swap-helper"]), Leave);
+        assert_eq!(launched(r"Discord\app-1.0.9273\Discord.exe", &[]), Leave);
+        assert_eq!(launched(r"DiscordPTB\phoenix-2.0.2\DiscordPTB.exe", &[]), Leave);
+        assert_eq!(launched(r"Discord\updater_bootstrap.exe", &[]), Follow);
+        assert_eq!(launched(r"ProtonnCord\runtime\route\protoncordw.exe", &[]), Leave);
+    }
+
+    #[test]
+    fn plain_paths_lose_only_a_drives_extended_prefix() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\Discord\Discord.exe")), PathBuf::from(r"C:\Discord\Discord.exe"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\host\share\Discord.exe")), PathBuf::from(r"\\?\UNC\host\share\Discord.exe"));
+        assert_eq!(plain_path(PathBuf::from(r"C:\Discord.exe")), PathBuf::from(r"C:\Discord.exe"));
     }
 
     #[test]

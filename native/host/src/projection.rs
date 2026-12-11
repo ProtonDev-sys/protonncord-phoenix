@@ -136,6 +136,68 @@ pub(crate) fn set_message_layout(v2: bool) {
     ACTIVE_V2.store(v2, Ordering::Release);
 }
 
+/// Where rows have kept their `Arc<Message>`: `0x7b8` since 2.0.101321,
+/// `0x7d0` in 2.0.100863 (since 2.0.101321 a snowflake ID), `0x7c0`
+/// before. Rows are told apart by what the field holds, not where it is.
+const ROW_MESSAGE_FIELDS: [usize; 3] = [0x7b8, 0x7d0, 0x7c0];
+/// The field the last message row kept its message in, or 0 before any.
+static ROW_MESSAGE_FIELD: AtomicUsize = AtomicUsize::new(0);
+
+/// The `Arc<Message>` the row `this` draws, as the address of the field
+/// holding it and the arc. Found by what the field holds, through reads
+/// that cannot fault: a row of another kind, or a build that has moved the
+/// field, has none, and draws as Phoenix has it.
+pub(crate) fn row_message_slot(this: *const c_void) -> Option<(usize, usize)> {
+    let this = this as usize;
+    if this < 0x10000 {
+        return None;
+    }
+    let known = ROW_MESSAGE_FIELD.load(Ordering::Relaxed);
+    let candidates = std::iter::once(known)
+        .filter(|&field| field != 0)
+        .chain(ROW_MESSAGE_FIELDS.into_iter().filter(move |&field| field != known));
+    for field in candidates {
+        let Some(arc) = protoncord_hook::memory::read_usize(this.checked_add(field)?) else {
+            continue;
+        };
+        if is_message_arc(arc) {
+            if field != known {
+                ROW_MESSAGE_FIELD.store(field, Ordering::Relaxed);
+                crate::log("projection", "INFO", &format!("message rows keep their message at {field:#x}"));
+            }
+            return Some((this + field, arc));
+        }
+    }
+    None
+}
+
+/// The `Message` the row `this` draws: [`row_message_slot`]'s arc, past
+/// its counts.
+pub(crate) fn row_message(this: *const c_void) -> Option<*const u8> {
+    row_message_slot(this).map(|(_, arc)| (arc + 16) as *const u8)
+}
+
+/// Whether `arc` points at a live `ArcInner<Message>`: all of it readable,
+/// its counts sane, its message and channel IDs snowflakes and its author
+/// an arc.
+fn is_message_arc(arc: usize) -> bool {
+    if arc < 0x10000 || arc % 8 != 0 {
+        return false;
+    }
+    let layout = message_layout();
+    let Some(bytes) = protoncord_hook::memory::read(arc, 16 + layout.message_size) else {
+        return false;
+    };
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+    let counted = |count: u64| (1..1 << 32).contains(&count);
+    let snowflake = |id: u64| (1 << 32..1 << 62).contains(&id);
+    counted(word(0))
+        && counted(word(8))
+        && snowflake(word(16 + layout.message_id))
+        && snowflake(word(16 + layout.channel_id))
+        && word(16 + layout.author) >= 0x10000
+}
+
 fn has_arc_message_new(image: &Image, callee: usize, layout: &MessageLayout) -> bool {
     if layout.is_v2 {
         has(image, callee, ARC_COPY_2B0) && has(image, callee, ARC_ALLOC_2C0)
@@ -188,7 +250,7 @@ pub(crate) struct Found {
 pub(crate) struct Plan {
     row: usize,
     equal: usize,
-    layout: &'static MessageLayout,
+    pub(crate) layout: &'static MessageLayout,
     ops: Option<OpsAddrs>,
     /// Absent without projection. A failure leaves rows projecting and only
     /// the media viewer unable to open what they show.
@@ -1902,15 +1964,18 @@ impl SwapGuard {
     /// Gives the row of `this` the `Arc<Message>` and `Arc<PreparedMessage>`
     /// given, until the guard is dropped.
     ///
+    /// `None` when the row holds no message where a message row does.
+    ///
     /// # Safety
     /// `this` and `prepared` are the row renderer's own arguments, both
     /// holding live arcs, and the arcs given outlive the draw.
-    pub(crate) unsafe fn swap(this: Ptr, prepared: Ptr, message: usize, prepared_message: usize) -> Self {
-        let msg_slot = unsafe { this.cast::<u8>().add(message_layout().row_arc).cast::<usize>() };
+    pub(crate) unsafe fn swap(this: Ptr, prepared: Ptr, message: usize, prepared_message: usize) -> Option<Self> {
+        let (msg_slot, msg_orig) = row_message_slot(this)?;
+        let msg_slot = msg_slot as *mut usize;
         let prep_slot = prepared.cast::<usize>();
         let guard = Self {
             msg_slot,
-            msg_orig: unsafe { msg_slot.read() },
+            msg_orig,
             prep_slot,
             prep_orig: unsafe { prep_slot.read() },
         };
@@ -1918,7 +1983,7 @@ impl SwapGuard {
             msg_slot.write(message);
             prep_slot.write(prepared_message);
         }
-        guard
+        Some(guard)
     }
 }
 
@@ -2044,8 +2109,10 @@ unsafe fn prepare_row(
     if (a as usize) < 0x10000 {
         return (None, false);
     }
-    let msg_slot = unsafe { this.cast::<u8>().add(message_layout().row_arc).cast::<usize>() };
-    let msg_orig = unsafe { msg_slot.read() };
+    let Some((msg_slot, msg_orig)) = row_message_slot(this) else {
+        return (None, false);
+    };
+    let msg_slot = msg_slot as *mut usize;
     let prep_slot = a.cast::<usize>();
     let prep_orig = unsafe { prep_slot.read() };
     if msg_orig < 0x10000 || prep_orig < 0x10000 {

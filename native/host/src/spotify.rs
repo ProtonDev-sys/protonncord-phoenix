@@ -125,31 +125,72 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         [site] => Ok(site),
         _ => Err("Spotify auto-pause was not found uniquely".into()),
     };
-    let premium = premium_offset(anchors).and_then(|offset| {
-        let needle = offset.to_le_bytes();
-        let mut functions: Vec<usize> = image
-            .find_code_bytes(&needle)
-            .into_iter()
-            .filter_map(|at| at.checked_sub(4))
-            .filter(|&site| {
-                image
-                    .read(site, PREMIUM_STORE.span())
-                    .is_some_and(|bytes| PREMIUM_STORE.matches(bytes))
-            })
-            .filter_map(|site| image.function(site).map(|(start, _)| start))
-            .filter(|&start| premium_store(image, start).is_some_and(|(_, stored)| stored == offset))
-            .collect();
-        functions.sort_unstable();
-        functions.dedup();
-        match functions[..] {
-            [site] => Ok(site),
-            [] => Err("Spotify premium update was not found".into()),
-            _ => Err("Spotify premium update had several candidates".into()),
+    let premium = match premium_offset(anchors) {
+        Ok(offset) => {
+            crate::knowledge::remember(PREMIUM_OFFSET, offset.into());
+            premium_update_storing(image, offset)
         }
-    });
+        // 2.0.101321 has no account serializer. The account's updates are
+        // still there, alike but for the field each stores; the one storing
+        // where `premium` was is the premium update.
+        Err(why) => {
+            let updates: Vec<(usize, u64)> = premium_updates(image)
+                .into_iter()
+                .map(|(function, offset)| (function, offset.into()))
+                .collect();
+            crate::knowledge::pick(PREMIUM_OFFSET, &KNOWN_PREMIUM_OFFSETS, &updates)
+                .ok_or_else(|| format!("{why}, and no account update stores where premium was"))
+        }
+    };
     Sites {
         auto_pause,
         premium,
+    }
+}
+
+/// What [`crate::knowledge`] keeps the `premium` field's offset as.
+const PREMIUM_OFFSET: &str = "spotify.account.premium";
+/// Where `premium` is in `Account` in the builds this was made against
+/// (2.0.100863, and still 2.0.101321).
+const KNOWN_PREMIUM_OFFSETS: [u64; 1] = [0x182];
+
+/// Every function shaped as a premium update ([`premium_store`]), with the
+/// offset it stores to.
+fn premium_updates(image: &Image) -> Vec<(usize, u32)> {
+    let mut functions: Vec<usize> = image
+        .scan(PREMIUM_STORE)
+        .into_iter()
+        .filter_map(|site| image.function(site).map(|(start, _)| start))
+        .collect();
+    functions.sort_unstable();
+    functions.dedup();
+    functions
+        .into_iter()
+        .filter_map(|function| premium_store(image, function).map(|(_, offset)| (function, offset)))
+        .collect()
+}
+
+/// The one premium update storing to `offset`.
+fn premium_update_storing(image: &Image, offset: u32) -> Site {
+    let needle = offset.to_le_bytes();
+    let mut functions: Vec<usize> = image
+        .find_code_bytes(&needle)
+        .into_iter()
+        .filter_map(|at| at.checked_sub(4))
+        .filter(|&site| {
+            image
+                .read(site, PREMIUM_STORE.span())
+                .is_some_and(|bytes| PREMIUM_STORE.matches(bytes))
+        })
+        .filter_map(|site| image.function(site).map(|(start, _)| start))
+        .filter(|&start| premium_store(image, start).is_some_and(|(_, stored)| stored == offset))
+        .collect();
+    functions.sort_unstable();
+    functions.dedup();
+    match functions[..] {
+        [site] => Ok(site),
+        [] => Err("Spotify premium update was not found".into()),
+        _ => Err("Spotify premium update had several candidates".into()),
     }
 }
 
@@ -423,4 +464,25 @@ unsafe extern "C" fn stack5_detour(
     copy[2] = (&raw const PREMIUM_TRUE) as usize;
     // SAFETY: as above.
     unsafe { original(out, a2, a3, a4, &raw const copy, a6) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The premium update is found from the account serializer where a build
+    /// has one, and from what earlier builds showed where it has not.
+    #[test]
+    fn finds_the_premium_update_on_every_windows_build() {
+        for path in crate::windows_builds() {
+            let image = Image::open(&path, None).unwrap();
+            let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
+            let anchors = settings::Anchors::new(&image, ui);
+            let sites = find(&anchors);
+            let plan = plan(&image, &sites.auto_pause, &sites.premium)
+                .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            let (_, offset) = premium_store(&image, plan.premium).unwrap();
+            eprintln!("{}: premium at {offset:#x}, {:?}", path.display(), plan.shape);
+        }
+    }
 }

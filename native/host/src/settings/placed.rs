@@ -35,6 +35,10 @@ pub(crate) enum What<'a> {
     Slider(&'a str),
     /// One of Discord's dropdowns with a search, all of it.
     Dropdown(&'a str),
+    /// The composer a plugin's menu stands on, all of it.
+    Composer(&'a str),
+    /// A plugin's composer menu, the dialog itself.
+    Menu(&'a str),
 }
 
 /// Where a thing is in the window, in the pixels pages are laid out in.
@@ -84,7 +88,7 @@ type InsertHitbox = unsafe extern "C" fn(*mut u8, *mut u8, *const [f32; 4], u8) 
 
 static ORIGINAL: OnceLock<InsertHitbox> = OnceLock::new();
 /// Told of a thing laid out somewhere it was not before.
-static MOVED: Mutex<Option<fn(What<'static>)>> = Mutex::new(None);
+static MOVED: Mutex<Vec<fn(What<'static>)>> = Mutex::new(Vec::new());
 
 /// Where a `Hitbox` keeps what its parents leave to be seen, after its ID
 /// and its bounds; the locator checked the layout.
@@ -153,10 +157,14 @@ pub(crate) fn dropdown_at(x: f32, y: f32) -> Option<&'static str> {
     })
 }
 
-/// Has `told` hear of every tagged thing laid out somewhere new. It runs
-/// on Phoenix's UI thread, while Phoenix lays a frame out.
+/// Has `told` hear of every tagged thing laid out somewhere new, with
+/// whoever else was asked to. It runs on Phoenix's UI thread, while
+/// Phoenix lays a frame out.
 pub(crate) fn watch(told: fn(What<'static>)) {
-    *MOVED.lock().unwrap_or_else(PoisonError::into_inner) = Some(told);
+    let mut watching = MOVED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !watching.iter().any(|&known| std::ptr::fn_addr_eq(known, told)) {
+        watching.push(told);
+    }
 }
 
 /// Notes where the thing with `tag` is.
@@ -171,8 +179,8 @@ fn note(tag: u8, place: Place) {
         moved.then_some(*what)
     };
     if let Some(what) = moved {
-        let told = *MOVED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(told) = told {
+        let watching = MOVED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for told in watching {
             told(what);
         }
     }

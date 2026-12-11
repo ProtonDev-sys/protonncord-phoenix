@@ -4,8 +4,8 @@ use sha2::{Digest, Sha256};
 use std::cell::Cell;
 
 /// An operator supplies one account, one conversation and a ciphertext-only
-/// history page. Exercise the same acceptance and display checks as the
-/// history reader. All replay updates stay in the local State value.
+/// history page. Exercise the same acceptance and decryption checks as the
+/// chat. All replay updates stay in the local State value.
 #[test]
 #[ignore = "requires explicitly selected local PCEM vault and ciphertext page"]
 fn check_selected_history_page_read_only() {
@@ -26,23 +26,13 @@ fn check_selected_history_page_read_only() {
         .snapshot.participant_user_ids.clone();
     let sampled = rows.len();
     let (_, accepted) = accept_history(&mut state, &account, &channel, &peers, rows);
-    let mut selection = Some(Selection::Latest);
-    for expected in &accepted {
-        let (selected, navigation) = selection.take().expect("missing navigation")
-            .resolve(Some(&accepted)).unwrap();
-        assert!(selected == expected);
-        selection = navigation.older;
-    }
-    assert!(selection.is_none(), "reader did not reach the end of verified history");
     let mut renderable = 0;
     let mut bundles = 0;
-    let mut cards = 0;
     let file_map: std::collections::HashMap<u64, PathBuf> = match std::env::var_os("PCEM_CHECK_FILES") {
         Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
         None => Default::default(),
     };
     let mut opened_files = 0;
-    let mut inline_image_previews = 0;
     for row in &accepted {
         let record = row.incoming(&channel).unwrap();
         let envelope = pcem::Envelope::parse(&row.content, &channel, &row.author.id).unwrap();
@@ -51,7 +41,6 @@ fn check_selected_history_page_read_only() {
         if let Ok(content) = attachment::parse(&plain) {
             renderable += 1;
             bundles += usize::from(content.bundle.is_some());
-            cards += link_cards(&content.text).len();
             if !file_map.is_empty() && let Some(bundle) = &content.bundle {
                 use std::io::Read;
                 let opened = download_files(bundle, &row.attachments, channel.parse().unwrap(),
@@ -64,13 +53,10 @@ fn check_selected_history_page_read_only() {
                         Ok(bytes)
                     }).expect("Encrypted file authentication failed");
                 opened_files += opened.len();
-                inline_image_previews += opened.iter()
-                    .filter(|file| !file.spoiler && preview::picture(file).is_some())
-                    .count();
             }
         }
     }
-    println!("sampled={sampled} verified={} renderable={renderable} bundles={bundles} local_cards={cards} opened_files={opened_files} reader_image_previews={inline_image_previews}", accepted.len());
+    println!("sampled={sampled} verified={} renderable={renderable} bundles={bundles} opened_files={opened_files}", accepted.len());
     assert_eq!(opened_files, file_map.len());
     assert_eq!(renderable, sampled, "some selected records could not be displayed");
 }
@@ -542,15 +528,6 @@ fn reversed_attachment_records_are_ordered_by_opaque_filename() {
 }
 
 #[test]
-fn local_cards_suppress_code_angle_links_and_credentials() {
-    let text = "**[Docs](https://example.invalid/help)** \x60https://code.invalid\x60 <https://hidden.invalid> https://u:p@private.invalid https://example.invalid/help";
-    assert_eq!(
-        link_cards(text),
-        ["example.invalid\nhttps://example.invalid/help"]
-    );
-}
-
-#[test]
 fn verified_history_never_rebinds_a_known_record_or_rolls_back_an_edit() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../secure-messaging-pcem/tests/fixtures/ts-vectors.json"
@@ -623,142 +600,4 @@ fn verified_history_never_rebinds_a_known_record_or_rolls_back_an_edit() {
     let (changed, accepted) = revalidate(vec![edit.clone(), edit.clone()]);
     assert!(!changed && accepted == std::slice::from_ref(&edit));
     assert_eq!(restored.send_counter, state.send_counter);
-
-    let temp = tempfile::tempdir().unwrap();
-    let numeric = channel.parse().unwrap();
-    let mut account = Account {
-        user: local.parse().unwrap(),
-        vault: Vault::open(temp.path(), local, crate::vault::Windows::Direct).unwrap().0,
-        state: restored,
-        keys: Default::default(),
-        write_failed: false,
-        revision: 1,
-        history: Some((numeric, accepted)),
-        pending_history: HistoryRequests::default(),
-        legacy_status: LegacyVaultStatus::NotFound,
-    };
-    let pinned = Selection::Exact(id.into());
-    let page = HistoryPage::open(&account, numeric, channel, local, &pinned).unwrap();
-    assert!(page.record.as_ref().unwrap().content.is_some());
-    assert!(page.current(account.revision, history_rows(&account, numeric)));
-    // Even a stale cache cannot render an envelope superseded in the replay state.
-    account.history = Some((numeric, vec![record(id, 0, None)]));
-    assert!(!page.current(account.revision, history_rows(&account, numeric)));
-    assert!(HistoryPage::open(&account, numeric, channel, local, &pinned).is_err());
-}
-
-// The poll publishes verified rows in descending snowflake order. These
-// fixtures exercise the viewer after that handoff, including cache-only changes.
-fn cached_message(id: &str) -> DiscordMessage {
-    DiscordMessage {
-        id: id.into(),
-        channel_id: Some(CHANNEL.into()),
-        author: DiscordAuthor { id: SENDER.into() },
-        content: "original".into(),
-        edited_timestamp: None,
-        attachments: vec![],
-    }
-}
-
-fn displayed(selection: Selection, rows: &[DiscordMessage]) -> HistoryPage {
-    let record = selection
-        .resolve(Some(rows))
-        .map(|(row, nav)| DisplayedRecord {
-            row: row.clone(),
-            nav,
-            content: None,
-        });
-    HistoryPage {
-        selection,
-        record,
-        revision: 4,
-    }
-}
-
-#[test]
-fn latest_tracks_insertions_and_deletions_even_without_a_revision_change() {
-    let mut rows = vec![cached_message("20")];
-    let first = displayed(Selection::Latest, &rows);
-    assert!(first.current(4, Some(&rows)));
-    rows.insert(0, cached_message("30"));
-    assert!(!first.current(4, Some(&rows)));
-    let newest = displayed(Selection::Latest, &rows);
-    assert_eq!(newest.record.as_ref().unwrap().row.id, "30");
-    rows.remove(0);
-    assert!(!newest.current(4, Some(&rows)));
-    assert_eq!(Selection::Latest.resolve(Some(&rows)).unwrap().0.id, "20");
-    rows.clear();
-    let empty = displayed(Selection::Latest, &rows);
-    assert!(empty.record.is_err() && empty.current(4, Some(&rows)));
-    rows.push(cached_message("40"));
-    assert!(!empty.current(4, Some(&rows)));
-}
-
-#[test]
-fn pinned_edit_invalidates_files_and_deletion_never_selects_a_neighbor() {
-    let mut rows = vec![cached_message("30"), cached_message("20")];
-    let selection = Selection::Exact("20".into());
-    let page = displayed(selection.clone(), &rows);
-    let nav = &page.record.as_ref().unwrap().nav;
-    assert_eq!((nav.number, nav.total), (1, 1));
-    assert!(nav.newer.is_none() && nav.older.is_none());
-    assert!(!page.current(5, Some(&rows)));
-    assert!(!page.current(4, None));
-    rows[1].content = "edited".into();
-    rows[1].edited_timestamp = Some("2026-11-01T12:00:00Z".into());
-    assert!(!page.current(4, Some(&rows)));
-    let edited = displayed(selection.clone(), &rows);
-    assert_eq!(edited.record.as_ref().unwrap().row.content, "edited");
-    rows.pop();
-    assert!(!edited.current(4, Some(&rows)));
-    let missing = displayed(selection, &rows);
-    assert!(missing.record.is_err());
-    rows.push(cached_message("10"));
-    assert!(missing.current(4, Some(&rows)));
-}
-
-#[test]
-fn ordinary_navigation_keeps_the_selected_id_and_can_return_to_live_latest() {
-    let mut rows = vec![
-        cached_message("30"),
-        cached_message("20"),
-        cached_message("10"),
-    ];
-    let nav = Selection::Latest.resolve(Some(&rows)).unwrap().1;
-    assert!(nav.newer.is_none());
-    let older = nav.older.unwrap();
-    let page = displayed(older.clone(), &rows);
-    rows.insert(0, cached_message("40"));
-    assert!(!page.current(4, Some(&rows)));
-    let (row, nav) = older.resolve(Some(&rows)).unwrap();
-    assert_eq!((row.id.as_str(), nav.number, nav.total), ("20", 3, 4));
-    let oldest = nav.older.unwrap();
-    assert!(oldest.resolve(Some(&rows)).unwrap().1.older.is_none());
-    let newer = nav.newer.unwrap();
-    let (row, nav) = newer.resolve(Some(&rows)).unwrap();
-    assert_eq!(row.id, "30");
-    assert_eq!(nav.newer, Some(Selection::Latest));
-    rows.remove(2);
-    assert!(older.resolve(Some(&rows)).is_err());
-}
-
-#[test]
-fn cancellation_and_binding_loss_cannot_revive_a_discarded_view() {
-    let mut session = Session {
-        user: 1,
-        channel: 2,
-        target: None,
-        cancelled: false,
-    };
-    assert!(!session.active_for(9, 2) && !session.active_for(1, 9));
-    let revision = Cell::new(4);
-    let active = while_valid(|| session.active_for(1, 2) && revision.get() == 4);
-    assert!(active());
-    revision.set(5);
-    assert!(!active());
-    revision.set(4);
-    assert!(!active());
-    drop(active);
-    session.cancelled = true;
-    assert!(!session.active_for(1, 2));
 }

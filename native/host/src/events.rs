@@ -1543,8 +1543,7 @@ mod tests {
     #[test]
     fn finds_the_event_handlers_on_every_windows_build() {
         let installed = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from).or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|local| std::path::PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
+            protoncord_hook::location::installed()
         });
         let builds = installed
             .filter(|path| path.is_file())

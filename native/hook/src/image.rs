@@ -1479,7 +1479,8 @@ impl Image {
     }
 
     /// Writes `bytes` over mapped code or data, then flushes the instruction
-    /// cache.
+    /// cache. Inside a [`crate::hook::transaction`], what was there is kept,
+    /// to be put back if the install fails.
     ///
     /// # Safety
     /// No thread may execute or read the patched range during the write, and
@@ -1490,38 +1491,55 @@ impl Image {
             .read(address, bytes.len())
             .and_then(|_| self.section(address))
             .ok_or("patch target is outside the image")?;
-        let writable = if section.executable {
-            PAGE_EXECUTE_READWRITE
-        } else {
-            PAGE_READWRITE
-        };
-        let mut previous: PAGE_PROTECTION_FLAGS = 0;
-        // SAFETY: the range is mapped within one section of this image, and
-        // the write goes through a raw pointer, not a shared reference.
-        unsafe {
-            if VirtualProtect(
-                address as *const c_void,
-                bytes.len(),
-                writable,
-                &mut previous,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
-            let mut ignored = 0;
-            VirtualProtect(
-                address as *const c_void,
-                bytes.len(),
-                previous,
-                &mut ignored,
-            );
-            if section.executable {
-                FlushInstructionCache(GetCurrentProcess(), address as *const c_void, bytes.len());
-            }
-        }
+        // SAFETY: the range is mapped and readable, within one section of
+        // this image.
+        let original = unsafe { slice::from_raw_parts(address as *const u8, bytes.len()) }.to_vec();
+        // SAFETY: the caller's guarantee, passed on.
+        unsafe { write_over(address, bytes, section.executable)? };
+        crate::hook::record_write(address, original, bytes, section.executable);
         Ok(())
     }
+}
+
+/// Writes `bytes` over mapped code (`executable`) or data, then flushes the
+/// instruction cache.
+///
+/// # Safety
+/// The range must be mapped, no thread may execute or read it during the
+/// write, and the new bytes must keep the program valid.
+#[cfg(windows)]
+pub(crate) unsafe fn write_over(address: usize, bytes: &[u8], executable: bool) -> Result<(), String> {
+    let writable = if executable {
+        PAGE_EXECUTE_READWRITE
+    } else {
+        PAGE_READWRITE
+    };
+    let mut previous: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: the caller guarantees the range is mapped, and the write goes
+    // through a raw pointer, not a shared reference.
+    unsafe {
+        if VirtualProtect(
+            address as *const c_void,
+            bytes.len(),
+            writable,
+            &mut previous,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
+        let mut ignored = 0;
+        VirtualProtect(
+            address as *const c_void,
+            bytes.len(),
+            previous,
+            &mut ignored,
+        );
+        if executable {
+            FlushInstructionCache(GetCurrentProcess(), address as *const c_void, bytes.len());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -55,19 +55,14 @@ const MENU_MESSAGE_FIELD: Pattern = Pattern::new("48 8D 4A 70 E8 ?? ?? ?? ?? 90 
 const MENU_MESSAGE_IDS: Pattern = Pattern::new("4C 8B B8 D8 01 00 00 4C 8B B0 E0 01 00 00");
 const MENU_MESSAGE_ID_PAIR: Pattern = Pattern::new("0F 10 ?? D8 01 00 00");
 const MENU_MESSAGE_ID_PAIR_V2: Pattern = Pattern::new("0F 10 ?? E8 01 00 00");
-/// The server menu's builder has a fixed frame.
+/// The server menu's builder has a fixed frame of less than a page (a larger
+/// one probes the stack first, as `LARGE_ENTRY`).
 const SMALL_ENTRY: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? 00 00");
 /// The user menu's builder keeps the user's ID (`rdx`) in its frame.
 const USER_MENU_ID: Pattern = Pattern::new("48 89 95 ?? ?? 00 00");
 /// The channel menu's builder keeps its arguments, the channel's ID in
 /// `r14`, and passes them to its helper.
 const CHANNEL_MENU_ID: Pattern = Pattern::new("4D 89 ?? 4C 89 C6 49 89 D6 48 89 CF 48 89 D1");
-/// The server menu's builder keeps the server's ID in `r14`, its list (`rcx`)
-/// in the frame (2498) or `r12` (2.0.100863), and the window (`r9`) in its frame.
-const GUILD_MENU_ID: [Pattern; 2] = [
-    Pattern::new("45 89 ?? 49 89 D6 48 89 8D ?? ?? 00 00 4C 89 8D ?? ?? 00 00 4C 89 C9"),
-    Pattern::new("44 89 ?? 49 89 D6 49 89 ?? 4C 89 8D ?? ?? 00 00 4C 89 C9"),
-];
 /// The role menu's builder is `fn(out, server: Option<GuildId>, role, ...)`,
 /// the server as a tag (`rdx`, 1 for one) and an ID (`r8`): it keeps them,
 /// the role (`r9`) and `out` (`mov r14, r9; mov r15, r8; mov rsi, rdx; mov
@@ -88,11 +83,17 @@ const PROFILE_ROLE_INLINED_ITEM: Pattern = Pattern::new("49 8B 14 24 48 8D 4D B0
 const PROFILE_ROLE_INLINED_LIST: Pattern = Pattern::new("48 8D 8D ?? ?? 00 00 48 89 4C 24 28");
 /// The message menu's builder adds Copy Link and Open Link when the
 /// options' link (a `String` at 0x30, absent as a capacity of -1) is there,
-/// copying its text (0x38) and its kind (0x48). 2208 loads a byte from its
-/// frame in between.
-const MENU_LINK_OPTION: [Pattern; 2] = [
-    Pattern::new("48 83 79 30 FF 74 ?? 66 0F 10 41 38 8A 41 48"),
-    Pattern::new("48 83 79 30 FF ?? ?? ?? ?? ?? 00 00 74 ?? 66 0F 10 41 38 8A 41 48"),
+/// copying its text (0x38) and its kind (0x48): `cmp qword [options +
+/// 0x30], -1`, then `movupd xmm, [options + 0x38]` and `mov reg8, [options
+/// + 0x48]`, with whatever the build schedules in between.
+const MENU_LINK_OPTION: [code::FieldStep; 3] = [
+    code::FieldStep { displacement: 0x30, is: |instruction| compares_with(instruction, -1) },
+    code::FieldStep { displacement: 0x38, is: |instruction| {
+        matches!(instruction.mnemonic(), iced_x86::Mnemonic::Movupd | iced_x86::Mnemonic::Movups | iced_x86::Mnemonic::Movdqu)
+    } },
+    code::FieldStep { displacement: 0x48, is: |instruction| {
+        instruction.mnemonic() == iced_x86::Mnemonic::Mov && instruction.memory_size() == iced_x86::MemorySize::UInt8
+    } },
 ];
 /// It adds the image items when the options' media item (a pointer at
 /// 0x98) is there, after loading it and its kind (at 0x10): `mov reg,
@@ -101,12 +102,24 @@ const MENU_LINK_OPTION: [Pattern; 2] = [
 const MENU_MEDIA_OPTION: Pattern = Pattern::new("8B ?? 98 00 00 00");
 const MENU_MEDIA_KIND: Pattern = Pattern::new("10 8D 48 FE 83 F9 03 0F 82");
 /// It adds the emoji and sticker items when the options' expression (at
-/// 0x50, none as -2) is there: `lea r8, [options + 0x50]; cmp qword
-/// [options + 0x50], -2; [optional frame spill]; jne`.
-const MENU_EMOJI_OPTION: [Pattern; 2] = [
-    Pattern::new("8D ?? 50 ?? 83 ?? 50 FE 75"),
-    Pattern::new("8D ?? 50 ?? 83 ?? 50 FE ?? ?? ?? ?? ?? 00 00 75"),
+/// 0x50, none as -2) is there: `lea reg, [options + 0x50]; cmp qword
+/// [options + 0x50], -2`, then a branch.
+const MENU_EMOJI_OPTION: [code::FieldStep; 2] = [
+    code::FieldStep { displacement: 0x50, is: |instruction| instruction.mnemonic() == iced_x86::Mnemonic::Lea },
+    code::FieldStep { displacement: 0x50, is: |instruction| compares_with(instruction, -2) },
 ];
+
+/// Whether `instruction` compares its memory operand with `value`.
+fn compares_with(instruction: &iced_x86::Instruction, value: i64) -> bool {
+    instruction.mnemonic() == iced_x86::Mnemonic::Cmp
+        && instruction.op_count() == 2
+        && matches!(
+            instruction.op1_kind(),
+            iced_x86::OpKind::Immediate8to64 | iced_x86::OpKind::Immediate32to64 | iced_x86::OpKind::Immediate8
+        )
+        && instruction.immediate(1) as i64 == value
+}
+
 /// Where Phoenix reads a media item's link: its `url` (`ptr`, `len` at
 /// 0x90) when the proxy link (0xd0) is absent, and its content type at
 /// 0x148, in the function that gives the link to open.
@@ -304,11 +317,10 @@ fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String>
                 && in_prologue(image, function, CHANNEL_MENU_ID)
                 && loads(&CHANNEL_MENU_ANCHORS)
         }
-        2 => {
-            at(image, function, SMALL_ENTRY)
-                && GUILD_MENU_ID.iter().any(|&p| in_prologue(image, function, p))
-                && loads(&GUILD_MENU_ANCHORS)
-        }
+        // Only the server menu's builder loads both its labels. Where it takes
+        // the server's ID has changed (second until 2.0.100863, third since
+        // 2.0.101321); its detour finds it by what it is (see `menu_id`).
+        2 => (at(image, function, SMALL_ENTRY) || at(image, function, LARGE_ENTRY)) && loads(&GUILD_MENU_ANCHORS),
         4 => {
             (is_profile_role_menu(image, function) || inlined_profile_role_open_target(image, function).is_some())
                 && code::call_targets(image, function).is_some_and(|targets| {
@@ -418,13 +430,14 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         .as_ref()
         .ok()
         .and_then(|&site| (!is_profile_role_menu(image, site)).then(|| inlined_profile_role_open_target(image, site)).flatten());
-    let link = if MENU_LINK_OPTION.iter().any(|&pattern| has(image, menu, pattern)) {
+    let menu_body = code::function(image, menu).unwrap_or_default();
+    let link = if code::field_sequence(&menu_body, &MENU_LINK_OPTION, 8).is_some() {
         Ok(())
     } else {
         Err("the message menu's link ABI changed".to_owned())
     };
     let media = if reads_media(image, menu) { Ok(()) } else { Err("the message menu's image ABI changed".to_owned()) };
-    let emoji = if MENU_EMOJI_OPTION.iter().any(|&pattern| has(image, menu, pattern)) {
+    let emoji = if code::field_sequence(&menu_body, &MENU_EMOJI_OPTION, 4).is_some() {
         Ok(())
     } else {
         Err("the message menu's emoji ABI changed".to_owned())
@@ -670,7 +683,9 @@ macro_rules! other_menu {
             // SAFETY: the original builder, called as Phoenix called it.
             let result = unsafe { OTHER[$index].get().expect("menu original")(out, id, a, b, c, d, e, f, g, h) };
             let kind = OTHER_MENUS[$index];
-            if id != 0 && menus::wanted(kind) {
+            if let Some(id) = menu_id([id as usize, a, b])
+                && menus::wanted(kind)
+            {
                 // SAFETY: the checked builder returned its items in `out`.
                 let _ = std::panic::catch_unwind(|| unsafe { add_plugin_items(out, &[kind], menus::Target::on(kind, id)) });
             }
@@ -678,6 +693,17 @@ macro_rules! other_menu {
         }
     };
 }
+/// The ID a menu was opened on: the first of its builder's arguments after
+/// `out` that is a snowflake. Builders have moved it behind other
+/// arguments (a context, a flag); those are pointers, below 2^47 in user
+/// space, or small, and any snowflake of Discord's is at least 2^48.
+fn menu_id(arguments: [usize; 3]) -> Option<u64> {
+    arguments
+        .into_iter()
+        .map(|argument| argument as u64)
+        .find(|&argument| (1 << 48..1 << 63).contains(&argument))
+}
+
 other_menu!(user_menu, 0);
 other_menu!(channel_menu, 1);
 other_menu!(guild_menu, 2);
@@ -1394,12 +1420,7 @@ pub(crate) unsafe fn prepare_row(
     if !TOUCHED.load(Ordering::Acquire) || (prepared as usize) < 0x10000 {
         return None;
     }
-    // SAFETY: the checked row builder reads this Arc field from `this`.
-    let arc = unsafe { this.cast::<u8>().add(crate::projection::message_layout().row_arc).cast::<usize>().read() };
-    if arc < 0x10000 {
-        return None;
-    }
-    let msg = (arc + 16) as *const u8;
+    let msg = crate::projection::row_message(this.cast())?;
     let (channel, id, author, text) = unsafe { crate::projection::message_text(msg)? };
     let source = std::str::from_utf8(text).ok()?;
     let (translation, built) = row_translation(id, channel, source)?;
@@ -1416,7 +1437,7 @@ pub(crate) unsafe fn prepare_row(
             built
         }
     };
-    Some(unsafe { crate::projection::SwapGuard::swap(this, prepared, message, prepared_message) })
+    unsafe { crate::projection::SwapGuard::swap(this, prepared, message, prepared_message) }
 }
 
 pub(crate) fn should_force_row(this: Ptr) -> bool {
@@ -1424,10 +1445,10 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
         return false;
     }
     std::panic::catch_unwind(|| {
-        // SAFETY: the checked row builder reads this Arc field from `this`.
         let layout = crate::projection::message_layout();
-        let message = unsafe { this.cast::<u8>().add(layout.row_arc).cast::<*const u8>().read() };
-        !message.is_null() && rebuild(unsafe { message.add(16 + layout.message_id).cast::<u64>().read() })
+        // SAFETY: `row_message` checked the whole message is readable.
+        crate::projection::row_message(this.cast())
+            .is_some_and(|message| rebuild(unsafe { message.add(layout.message_id).cast::<u64>().read() }))
     })
     .unwrap_or(false)
 }
@@ -1435,6 +1456,16 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_is_opened_on_the_first_snowflake_after_out() {
+        let server = 1_152_921_504_606_846_977_usize;
+        // 2.0.100863: `fn(out, id, flag, cx)`.
+        assert_eq!(menu_id([server, 1, 0x1f0_0000_1000]), Some(server as u64));
+        // 2.0.101321: `fn(out, &context, id, flag)`.
+        assert_eq!(menu_id([0x7ff6_1234_5678, server, 1]), Some(server as u64));
+        assert_eq!(menu_id([0x7ff6_1234_5678, 0, 1]), None);
+    }
 
     /// Every menu plans, with Phoenix's icon for every `MENU_ICON_*`
     /// and Translate's own half, on each Windows x64 Phoenix kept for the
@@ -1455,6 +1486,7 @@ mod tests {
             let others = [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role];
             let plan = plan(&image, &sites.translation_menu, &sites.translation_content, &sites.translation_row, others)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            eprintln!("{}: Markdown cache {:x?}", path.display(), plan.parse.as_ref().map(|&(target, id)| (target - image.base(), id)));
             // The user, channel, server and both role menus each plan too,
             // on builders of their own.
             let builders: Vec<usize> = plan
@@ -1483,7 +1515,7 @@ mod tests {
                 path.display(),
                 plan.layout,
                 plan.icons,
-                plan.parse.as_ref().map(|&(_, id)| id)
+                plan.parse.as_ref().map(|&(target, id)| (target - image.base(), id))
             );
             plan.translate().unwrap_or_else(|error| panic!("{}: Translate: {error}", path.display()));
             // An action item's base is 0x20 in; the icon and the disabled

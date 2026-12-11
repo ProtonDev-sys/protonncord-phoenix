@@ -8,7 +8,7 @@ mod field;
 mod gpui;
 pub(crate) mod native;
 pub(crate) use gpui::{
-    DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel,
+    DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel, composer_row,
 };
 pub(crate) use gpui::{empty_element, quest_home};
 pub(crate) mod locate;
@@ -21,7 +21,7 @@ mod theme_editor;
 
 use crate::plugins::{self, PluginReport};
 pub(crate) use locate::{
-    Anchors, SWITCH as VISIBILITY_SWITCH, SWITCH_R9 as VISIBILITY_SWITCH_R9, StyleFields,
+    Anchors, StyleFields, visibility_patterns,
     all_needles, find_section, find_style_debug, find_switch_row, find_upload_row,
     find_visibility, rc_setter, rust_alloc_in, style_fields,
 };
@@ -36,7 +36,6 @@ pub(crate) fn developer_icon() -> u16 {
 }
 
 use crate::sites::Sites;
-use locate::PAGE as PROTONNCORD_PAGE;
 use protoncord_hook::Image;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,9 +43,28 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
 };
+
+/// The ProtonnCord page: Phoenix's internal "Phoenix Dev" debug page, whose
+/// number in the `SettingsPage` enum each build's label switch gives.
+static PROTONNCORD_PAGE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub(crate) fn protonncord_page() -> u8 {
+    PROTONNCORD_PAGE.load(Ordering::Acquire)
+}
+
+/// Where pages are in this build's `SettingsPage` enum, read from the
+/// switch that gives each page its sidebar label. Discord adds pages
+/// (2.0.101321 put "Phoenix" before "Developer"), which moves the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pages {
+    pub(crate) protonncord: u8,
+    pub(crate) developer: u8,
+    pub(crate) appearance: u8,
+    pub(crate) accessibility: u8,
+}
 
 pub(crate) use crate::theme::ThemeEntry;
 
@@ -374,6 +392,14 @@ pub(crate) fn toggle_composer_menu(plugin: &str, channel: u64) -> bool {
     }
 }
 
+/// The composer menu that is open, as its plugin and conversation.
+pub(crate) fn opened_composer_menu() -> Option<(String, u64)> {
+    OPEN_COMPOSER_MENU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// Closes `plugin`'s composer menu for `channel`, if that is the one open.
 pub(crate) fn close_composer_menu(plugin: &str, channel: u64) {
     let mut open = OPEN_COMPOSER_MENU
@@ -666,9 +692,9 @@ pub(crate) fn find_overlay(image: &Image, sites: &Sites) -> (crate::sites::Site,
 
 pub(crate) fn plan(image: &Image, sites: &Sites) -> Result<Plan, String> {
     let (section, gpui) = builders_at(image, sites)?;
+    let label = sidebar_label(image, sites.label.clone()?)?;
     Ok(Plan {
-        label: sidebar_label(image, sites.label.clone()?)?,
-        visibility: locate::visibility_at(image, sites.visibility.clone()?)?,
+        visibility: locate::visibility_at(image, sites.visibility.clone()?, label.pages.protonncord)?,
         overlay: overlay::overlay_at(
             image,
             &gpui,
@@ -696,8 +722,9 @@ pub(crate) fn plan(image: &Image, sites: &Sites) -> Result<Plan, String> {
             },
         ),
         gpui,
-        sidebar: sidebar::locate_at(image, sites.sidebar_call.clone()?)?,
+        sidebar: sidebar::locate_at(image, sites.sidebar_call.clone()?, label.pages)?,
         section,
+        label,
     })
 }
 
@@ -718,6 +745,7 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
     gpui::install(found, overlay)?;
     native::install(controls);
     PAGE_OFFSET.store(section.page_offset, Ordering::Release);
+    PROTONNCORD_PAGE.store(label.pages.protonncord, Ordering::Release);
     let mut patches = Patches {
         image,
         applied: Vec::new(),
@@ -731,7 +759,7 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
             .apply(visibility.entry, &visibility.value.to_le_bytes())
             .and_then(|()| patches.apply(label.site, &label.patch))
             .and_then(|()| {
-                verify_sidebar_label(label.function)
+                verify_sidebar_label(label.function, label.pages.protonncord)
                     .then_some(())
                     .ok_or_else(|| {
                         "Phoenix did not return the ProtonnCord sidebar label".to_owned()
@@ -762,13 +790,13 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn verify_sidebar_label(function: usize) -> bool {
+unsafe fn verify_sidebar_label(function: usize, page: u8) -> bool {
     type LabelFn = unsafe extern "C" fn(*mut [usize; 3], u8) -> *mut [usize; 3];
     // SAFETY: sidebar_label verifies the sret ABI, the page's jump table
     // entry and the epilogue. The selected branch now only writes the label.
     let render = unsafe { std::mem::transmute::<usize, LabelFn>(function) };
     let mut result = [0; 3];
-    let returned = unsafe { render(&raw mut result, PROTONNCORD_PAGE) };
+    let returned = unsafe { render(&raw mut result, page) };
     std::ptr::eq(returned, &result)
         && result == [0x18, SIDEBAR_TITLE.as_ptr() as usize, SIDEBAR_TITLE.len()]
 }
@@ -779,6 +807,7 @@ struct SidebarLabel {
     function: usize,
     site: usize,
     patch: [u8; 34],
+    pages: Pages,
 }
 
 const fn original_tail(name_len: u8) -> [u8; 37] {
@@ -797,10 +826,10 @@ const ORIGINAL_TAIL_7: [u8; 37] = original_tail(7);
 const ORIGINAL_TAIL_11: [u8; 37] = original_tail(11);
 
 /// The page's label branch: `lea rax, [name]`, the tail above, then a load
-/// of the localization ID, inside the User Settings page label switch (page 24).
+/// of the localization ID, inside the User Settings page label switch.
 pub(crate) fn find_label(anchors: &locate::Anchors) -> Result<usize, String> {
     let image = anchors.image;
-    let sites: Vec<usize> = anchors
+    let mut sites: Vec<(u8, usize)> = anchors
         .labels()
         .iter()
         .flat_map(|&(name, id, len)| {
@@ -809,17 +838,67 @@ pub(crate) fn find_label(anchors: &locate::Anchors) -> Result<usize, String> {
             } else {
                 &ORIGINAL_TAIL_7
             };
-            anchors.loads_of(name).filter(move |&site| {
-                image.read(site, 3) == Some(&[0x48, 0x8d, 0x05])
-                    && image.read(site + 7, tail.len()) == Some(tail.as_slice())
-                    && image.rel32(site + 7 + tail.len()) == Some(id)
-                    && sidebar_label(image, site).is_ok()
-            })
+            anchors
+                .loads_of(name)
+                .filter(move |&site| {
+                    image.read(site, 3) == Some(&[0x48, 0x8d, 0x05])
+                        && image.read(site + 7, tail.len()) == Some(tail.as_slice())
+                        && image.rel32(site + 7 + tail.len()) == Some(id)
+                        && sidebar_label(image, site).is_ok()
+                })
+                .map(move |site| (len, site))
         })
         .collect();
+    // "Phoenix Dev" where a build names the debug page so: 2.0.101321 also
+    // has a "Phoenix" page of Discord's own, which is not ProtonnCord's.
+    let longest = sites.iter().map(|&(len, _)| len).max();
+    sites.retain(|&(len, _)| Some(len) == longest);
+    sites.sort_unstable();
+    sites.dedup();
     match sites[..] {
-        [site] => Ok(site),
+        [(_, site)] => Ok(site),
         _ => Err("Phoenix settings label loader has an unexpected layout".to_owned()),
+    }
+}
+
+/// The ProtonnCord page's number in the build whose label branch is `site`.
+#[cfg(test)]
+pub(crate) fn page_of(image: &Image, site: usize) -> Result<u8, String> {
+    sidebar_label(image, site).map(|label| label.pages.protonncord)
+}
+
+/// The jump table of the label switch: each page's branch, in page order.
+fn label_branches(image: &Image, function: usize, end: usize, table: usize) -> Vec<usize> {
+    (0..64usize)
+        .map_while(|page| {
+            let offset = image.read_u32(table + page * 4)? as i32;
+            table
+                .checked_add_signed(offset as isize)
+                .filter(|target| (function..end).contains(target))
+        })
+        .collect()
+}
+
+/// The page whose label branch loads `name` as its sidebar label.
+fn page_named(image: &Image, branches: &[usize], name: &[u8]) -> Result<u8, String> {
+    let found: Vec<u8> = branches
+        .iter()
+        .enumerate()
+        .filter(|&(_, &branch)| {
+            image.read(branch, 3) == Some(&[0x48, 0x8d, 0x05])
+                && image.read(branch + 15, 4) == Some(&[0x48, 0xc7, 0x41, 0x08])
+                && image.read_u32(branch + 19) == Some(name.len() as u32)
+                && image.rel32(branch + 3).and_then(|label| image.read(label, name.len())) == Some(name)
+        })
+        .filter_map(|(page, _)| u8::try_from(page).ok())
+        .collect();
+    match found[..] {
+        [page] => Ok(page),
+        _ => Err(format!(
+            "found {} settings pages labelled {}, not 1",
+            found.len(),
+            String::from_utf8_lossy(name)
+        )),
     }
 }
 
@@ -860,16 +939,29 @@ fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
     let table = dispatch
         .checked_add_signed(relative(dispatch - 4).ok_or("Missing sidebar jump table")? as isize)
         .ok_or("Invalid sidebar jump table")?;
-    let page_offset = usize::from(PROTONNCORD_PAGE) * 4;
     if image.read(function, ENTRY.len()) != Some(ENTRY)
         || image.read(dispatch, DISPATCH.len()) != Some(DISPATCH)
-        || relative(table + page_offset)
-            .and_then(|offset| table.checked_add_signed(offset as isize))
-            != Some(site)
         || image.read(exit, EPILOGUE.len()) != Some(EPILOGUE)
     {
         return Err("Phoenix sidebar label ABI changed".to_owned());
     }
+    let branches = label_branches(image, function, end, table);
+    let protonncord = match branches
+        .iter()
+        .enumerate()
+        .filter(|&(_, &branch)| branch == site)
+        .map(|(page, _)| page)
+        .collect::<Vec<_>>()[..]
+    {
+        [page] => u8::try_from(page).map_err(|_| "the Phoenix page is out of range")?,
+        _ => return Err("Phoenix sidebar label is not one page's".to_owned()),
+    };
+    let pages = Pages {
+        protonncord,
+        developer: page_named(image, &branches, b"Developer")?,
+        appearance: page_named(image, &branches, b"Appearance")?,
+        accessibility: page_named(image, &branches, b"Accessibility")?,
+    };
 
     // Page 24 returns the same static SharedString that localization returns
     // on a cache miss. This branch skips the cached Phoenix translation.
@@ -917,6 +1009,7 @@ fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
         function,
         site,
         patch,
+        pages,
     })
 }
 
@@ -1372,7 +1465,7 @@ unsafe extern "C" fn section_detour(
         if switched {
             crate::window::refresh();
         }
-        if page == PROTONNCORD_PAGE {
+        if page == protonncord_page() {
             // Discord's own fields are made with the window and `App` of
             // the page being drawn.
             let _frame = native::frame(window, cx);

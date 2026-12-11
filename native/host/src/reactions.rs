@@ -18,7 +18,10 @@
 //! the entity map's counts and the pane's `TypeId`, five words. The host
 //! keeps the last one the pane's lookup (the read's first call) was given
 //! and found, and builds its own from it on Phoenix's UI thread, after
-//! asking that lookup again whether the pane is still there.
+//! asking that lookup again whether the pane is still there. In 2.0.101321
+//! the lookup is a frameless stub every kind of entity shares, so the host
+//! keeps what the pane's read (which only the pane's context reaches) found
+//! instead, and asks the stub itself.
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
@@ -52,6 +55,8 @@ pub(crate) const TWEAK: Tweak = Tweak {
 
 static TOGGLE: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP: AtomicUsize = AtomicUsize::new(0);
+/// The pane's read, when it is hooked in the lookup's place.
+static READ: AtomicUsize = AtomicUsize::new(0);
 /// 1 when the action takes `&self` first (0.1.0.2498).
 static WITH_SELF: AtomicU8 = AtomicU8::new(0);
 
@@ -232,22 +237,72 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     if !is_pane_read(image, read) || first_call(image, read) != Some(lookup) {
         return Err("the chat pane's read changed".into());
     }
-    if image.function(lookup).map(|(start, _)| start) != Some(lookup) {
+    if image.function(lookup).map(|(start, _)| start) != Some(lookup) && !is_stub(image, lookup) {
         return Err("the chat pane's lookup changed".into());
     }
     Ok(())
+}
+
+/// Whether `at` is a frameless stub that loads its argument's fields and
+/// jumps on (2.0.101321's shared entity lookup, which has no unwind data).
+fn is_stub(image: &Image, at: usize) -> bool {
+    let Some(bytes) = image.read(at, 0x20) else {
+        return false;
+    };
+    let mut instructions = code::instructions(bytes, at).take(8);
+    instructions
+        .try_fold((), |(), instruction| match instruction.mnemonic() {
+            Mnemonic::Jmp if instruction.op0_kind() == OpKind::NearBranch64 => Err(true),
+            Mnemonic::Mov => Ok(()),
+            _ => Err(false),
+        })
+        .err()
+        .unwrap_or(false)
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let writer = sites[2];
     let shape = shape(image, sites[0], writer).ok_or("the reaction action changed")?;
     WITH_SELF.store(u8::from(shape == Shape::WithSelf), Ordering::Release);
-    // SAFETY: the caller guarantees no thread runs the lookup; the detour
-    // has its signature.
-    let original = unsafe { protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(lookup_detour, 1))? };
-    LOOKUP.store(original, Ordering::Release);
+    if image.function(sites[1]).map(|(start, _)| start) == Some(sites[1]) {
+        // SAFETY: the caller guarantees no thread runs the lookup; the
+        // detour has its signature.
+        let original = unsafe { protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(lookup_detour, 1))? };
+        LOOKUP.store(original, Ordering::Release);
+    } else {
+        let read = first_call(image, sites[0]).ok_or("the reaction action changed")?;
+        let detour = || protoncord_hook::Detour::of(read_detour as unsafe extern "C-unwind" fn(_) -> _);
+        // SAFETY: as above, for the pane's read, which may unwind (it
+        // panics when the pane is gone); the shared lookup is left as it is.
+        // 2.0.101321's read calls the lookup 8 bytes in, too soon for the
+        // usual entry jump; a short one to a relay fits. Neither writes
+        // anything when it refuses.
+        let hooked = unsafe { protoncord_hook::hook(image, read, detour()) };
+        let original = match hooked {
+            Ok(original) => original,
+            // SAFETY: as above.
+            Err(_) => unsafe { protoncord_hook::hook::hook_near(image, read, detour())? },
+        };
+        READ.store(original, Ordering::Release);
+        LOOKUP.store(sites[1], Ordering::Release);
+    }
     TOGGLE.store(sites[0], Ordering::Release);
     Ok(())
+}
+
+type Read = unsafe extern "C-unwind" fn(usize) -> usize;
+
+/// The pane's read: given a `Context<ChatPaneView>`, the pane, or a panic.
+unsafe extern "C-unwind" fn read_detour(context: usize) -> usize {
+    // SAFETY: installed only once READ holds the original.
+    let original: Read = unsafe { std::mem::transmute(READ.load(Ordering::Acquire)) };
+    // SAFETY: Phoenix's own call.
+    let found = unsafe { original(context) };
+    if found != 0 {
+        // SAFETY: the read was given a whole context.
+        unsafe { remember(context) };
+    }
+    found
 }
 
 type Lookup = unsafe extern "C" fn(usize) -> usize;
@@ -259,16 +314,25 @@ unsafe extern "C" fn lookup_detour(context: usize) -> usize {
     // SAFETY: Phoenix's own call.
     let found = unsafe { original(context) };
     if found != 0 {
-        // SAFETY: the lookup read the context's first two words; the rest
-        // is checked before use.
-        let words = unsafe { std::ptr::read(context as *const [usize; 5]) };
-        PANE_CONTEXT.with(|pane| {
-            if pane.get() != Some(words) && plausible(&words) {
-                pane.set(Some(words));
-            }
-        });
+        // SAFETY: the lookup was given a whole context.
+        unsafe { remember(context) };
     }
     found
+}
+
+/// Keeps the pane context at `context`, found by its lookup or read.
+///
+/// # Safety
+/// `context` is five readable words; all but the first two are checked
+/// before use.
+unsafe fn remember(context: usize) {
+    // SAFETY: the caller's guarantee.
+    let words = unsafe { std::ptr::read(context as *const [usize; 5]) };
+    PANE_CONTEXT.with(|pane| {
+        if pane.get() != Some(words) && plausible(&words) {
+            pane.set(Some(words));
+        }
+    });
 }
 
 /// Whether five words read as a `Context`: a readable `App`, and a `Weak`
@@ -489,9 +553,7 @@ mod tests {
     fn finds_the_reaction_action_in_every_build() {
         let mut paths: Vec<std::path::PathBuf> =
             protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(std::path::Path::new(&local).join("DiscordPhoenix").join("app").join("Discord.exe"));
-        }
+        paths.extend(protoncord_hook::location::installed());
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|why| panic!("{}: {why}", path.display()));

@@ -1,5 +1,13 @@
-//! Installs/removes the exact-path IFEO debugger route used only at process creation.
+//! Installs and removes the IFEO debugger routes that start Discord with
+//! ProtonnCord. Windows reads them only when a process is created.
+//!
+//! Discord's own install keeps Phoenix in a folder per build
+//! (`<root>\phoenix-<version>\Discord.exe`) and starts it from a launcher whose
+//! path its updates keep (`<root>\Discord.exe`), so it is routed at the
+//! launcher and needs nothing done when Discord updates. The standalone
+//! build keeps one folder and is routed at its executable.
 
+use protoncord_hook::location;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -29,12 +37,16 @@ use windows_sys::Win32::{
 
 const IFEO_BASE: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+/// The route on a Phoenix executable.
 const FILTER: &str = "ProtonnCordPhoenix";
+/// The route on the launcher of Discord's own install.
+const LAUNCHER_FILTER: &str = "ProtonnCordLauncher";
+const FILTERS: [&str; 2] = [FILTER, LAUNCHER_FILTER];
 const OWNER: &str = "ProtonnCordOwnerPath";
 const OWNED_USE_FILTER: &str = "ProtonnCordOwnedUseFilter";
 
-fn ifeo_key_for(phoenix: &Path) -> io::Result<(String, String)> {
-    let exe = phoenix
+fn ifeo_key_for(image: &Path) -> io::Result<(String, String)> {
+    let exe = image
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| crate::is_phoenix_executable(name))
@@ -44,7 +56,11 @@ fn ifeo_key_for(phoenix: &Path) -> io::Result<(String, String)> {
                 "route target is not a known Discord Phoenix executable",
             )
         })?;
-    Ok((exe.to_owned(), format!(r"{IFEO_BASE}\{exe}")))
+    Ok((exe.to_owned(), ifeo_of(exe)))
+}
+
+fn ifeo_of(exe: &str) -> String {
+    format!(r"{IFEO_BASE}\{exe}")
 }
 
 enum Action {
@@ -112,15 +128,69 @@ fn dos_path(path: &Path) -> io::Result<PathBuf> {
     Ok(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)))
 }
 
-fn install(phoenix: &Path, launcher: &Path, host: &Path) -> io::Result<()> {
+/// One route: a filter under the IFEO key of an executable's name that
+/// matches one full path and names the debugger Windows starts instead.
+struct Route {
+    image: PathBuf,
+    filter: &'static str,
+    debugger: String,
+}
+
+/// The route that starts `phoenix` with the runtime `host` names, through
+/// the router `launcher`.
+fn route_for(phoenix: &Path, launcher: &Path, host: &Path) -> io::Result<Route> {
     let phoenix = dos_path(phoenix)?;
-    let (exe, ifeo) = ifeo_key_for(&phoenix)?;
-    let launcher = dos_path(launcher)?;
-    let host = dos_path(host)?;
-    let debugger = format!("{} --ifeo {}", quote(&launcher), quote(&host));
-    if routed(&ifeo, &phoenix, &debugger)? {
+    ifeo_key_for(&phoenix)?;
+    let (launcher, host) = (quote(&dos_path(launcher)?), quote(&dos_path(host)?));
+    Ok(match location::launcher_for(&phoenix) {
+        Some(discord) => Route {
+            image: dos_path(&discord)?,
+            filter: LAUNCHER_FILTER,
+            debugger: format!("{launcher} --ifeo-launcher {host}"),
+        },
+        None => Route {
+            image: phoenix,
+            filter: FILTER,
+            debugger: format!("{launcher} --ifeo {host}"),
+        },
+    })
+}
+
+fn install(phoenix: &Path, launcher: &Path, host: &Path) -> io::Result<()> {
+    let route = route_for(phoenix, launcher, host)?;
+    if routed(&route)? {
         return Ok(());
     }
+    write(&route)?;
+    // While allowed to: the routes this one replaces, and routes to a
+    // Discord that is gone.
+    tidy(&route);
+    Ok(())
+}
+
+/// Whether the route is already exactly this one. Anyone may read it, so
+/// installing over an unchanged route needs no administrator.
+fn routed(route: &Route) -> io::Result<bool> {
+    let (_, ifeo) = ifeo_key_for(&route.image)?;
+    let Some(root) = Key::open_optional(HKEY_LOCAL_MACHINE, &ifeo, KEY_QUERY_VALUE)? else {
+        return Ok(false);
+    };
+    let Some(filter) = Key::open_optional(root.0, route.filter, KEY_QUERY_VALUE)? else {
+        return Ok(false);
+    };
+    let is = |name: &str, wanted: &OsStr| filter.string(name).map(|value| value.as_deref() == Some(wanted));
+    let mut same = root.dword("UseFilter")? == Some(1)
+        && is(OWNER, route.image.as_os_str())?
+        && is("FilterFullPath", route.image.as_os_str())?
+        && is("Debugger", OsStr::new(&route.debugger))?;
+    for name in ["GlobalFlag", "VerifierFlags", "VerifierDlls"] {
+        same &= filter.string(name)?.is_none();
+    }
+    Ok(same)
+}
+
+fn write(route: &Route) -> io::Result<()> {
+    let (exe, ifeo) = ifeo_key_for(&route.image)?;
     let root = Key::create(HKEY_LOCAL_MACHINE, &ifeo)?;
     if root.dword("UseFilter")?.is_none() {
         root.set_dword(OWNED_USE_FILTER, 1)?;
@@ -130,98 +200,96 @@ fn install(phoenix: &Path, launcher: &Path, host: &Path) -> io::Result<()> {
             "{exe} has an incompatible IFEO UseFilter"
         )));
     }
-    let filter = Key::create(root.0, FILTER)?;
+    let filter = Key::create(root.0, route.filter)?;
+    // A route to a Discord that is gone is taken over.
     if let Some(owner) = filter.string(OWNER)?
-        && !Path::new(&owner).eq_ignore_ascii_case(&phoenix)
+        && !same_path(Path::new(&owner), &route.image)
+        && Path::new(&owner).exists()
     {
         return Err(io::Error::other(
             "another ProtonnCord route owns this IFEO filter",
         ));
     }
-    filter.set_string(OWNER, phoenix.as_os_str())?;
-    filter.set_string("FilterFullPath", phoenix.as_os_str())?;
-    filter.set_string("Debugger", OsStr::new(&debugger))?;
+    filter.set_string(OWNER, route.image.as_os_str())?;
+    filter.set_string("FilterFullPath", route.image.as_os_str())?;
+    filter.set_string("Debugger", OsStr::new(&route.debugger))?;
     for name in ["GlobalFlag", "VerifierFlags", "VerifierDlls"] {
         delete_value(filter.0, name)?;
     }
-    // If Discord Phoenix changed executable names in the same `app` folder
-    // (e.g. `Discord.exe` -> `DiscordDevelopment.exe`), clean up any stale
-    // ProtonnCord route owned by that replaced path while we are elevated.
-    if let Some(folder) = phoenix.parent() {
-        for &candidate in crate::PHOENIX_EXECUTABLES {
-            if candidate.eq_ignore_ascii_case(&exe) {
-                continue;
-            }
-            let sibling = folder.join(candidate);
-            if !sibling.is_file() {
-                let _ = uninstall_one(&sibling);
-            }
-        }
-    }
     Ok(())
 }
 
-/// Whether the route is already exactly this one. Anyone may read it, so
-/// installing over an unchanged route needs no administrator.
-fn routed(ifeo: &str, phoenix: &Path, debugger: &str) -> io::Result<bool> {
-    let Some(root) = Key::open_optional(HKEY_LOCAL_MACHINE, ifeo, KEY_QUERY_VALUE)? else {
-        return Ok(false);
-    };
-    let Some(filter) = Key::open_optional(root.0, FILTER, KEY_QUERY_VALUE)? else {
-        return Ok(false);
-    };
-    let is = |name: &str, wanted: &OsStr| filter.string(name).map(|value| value.as_deref() == Some(wanted));
-    let mut same = root.dword("UseFilter")? == Some(1)
-        && is(OWNER, phoenix.as_os_str())?
-        && is("FilterFullPath", phoenix.as_os_str())?
-        && is("Debugger", OsStr::new(debugger))?;
-    for name in ["GlobalFlag", "VerifierFlags", "VerifierDlls"] {
-        same &= filter.string(name)?.is_none();
+/// Takes away ProtonnCord's other routes that `kept` makes unneeded: those
+/// on a file that is gone (a Discord uninstalled, or a build Discord's
+/// updater removed), and, for a route on Discord's launcher, those on the
+/// builds that launcher starts. Best effort.
+fn tidy(kept: &Route) {
+    for &exe in location::EXECUTABLES {
+        let ifeo = ifeo_of(exe);
+        for filter in FILTERS {
+            let _ = remove_filter(&ifeo, filter, |owner| {
+                if filter == kept.filter && same_path(owner, &kept.image) {
+                    return false;
+                }
+                !owner.exists()
+                    || (kept.filter == LAUNCHER_FILTER
+                        && location::launcher_path_for(owner).is_some_and(|launcher| same_path(&launcher, &kept.image)))
+            });
+        }
     }
-    Ok(same)
 }
 
 fn uninstall(phoenix: &Path) -> io::Result<()> {
-    let expected = dos_path(phoenix).unwrap_or_else(|_| phoenix.to_owned());
-    uninstall_one(&expected)?;
-    // Also clean up any stale sibling route in the same `app` folder if
-    // Discord renamed its executable between install and uninstall.
-    if let Some(folder) = expected.parent() {
-        let current = expected.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        for &candidate in crate::PHOENIX_EXECUTABLES {
-            if candidate.eq_ignore_ascii_case(current) {
-                continue;
-            }
-            let _ = uninstall_one(&folder.join(candidate));
+    let phoenix = dos_path(phoenix).unwrap_or_else(|_| phoenix.to_owned());
+    let (_, ifeo) = ifeo_key_for(&phoenix)?;
+    remove_filter(&ifeo, FILTER, |owner| same_path(owner, &phoenix))?;
+    // A route left on another executable name in the same folder, should
+    // Discord have renamed its executable.
+    if let Some(folder) = phoenix.parent() {
+        for &exe in location::EXECUTABLES {
+            let _ = remove_filter(&ifeo_of(exe), FILTER, |owner| {
+                owner.parent().is_some_and(|parent| same_path(parent, folder))
+            });
         }
+    }
+    // Discord's own install: the route on its launcher, and any left on
+    // one of its builds.
+    if let Some(discord) = location::launcher_path_for(&phoenix) {
+        let (_, launcher_ifeo) = ifeo_key_for(&discord)?;
+        remove_filter(&launcher_ifeo, LAUNCHER_FILTER, |owner| same_path(owner, &discord))?;
+        let _ = remove_filter(&ifeo, FILTER, |owner| {
+            location::launcher_path_for(owner).is_some_and(|launcher| same_path(&launcher, &discord))
+        });
     }
     Ok(())
 }
 
-fn uninstall_one(expected: &Path) -> io::Result<()> {
-    let (_, ifeo) = ifeo_key_for(expected)?;
+/// Removes ProtonnCord's `filter` under `ifeo` if `remove` says so of the
+/// path it routes. Only looks, which needs no administrator, unless there is
+/// something to remove. A filter that names no owner is not ProtonnCord's
+/// to remove.
+fn remove_filter(ifeo: &str, filter: &str, remove: impl Fn(&Path) -> bool) -> io::Result<()> {
+    {
+        let Some(root) = Key::open_optional(HKEY_LOCAL_MACHINE, ifeo, KEY_QUERY_VALUE)? else {
+            return Ok(());
+        };
+        let Some(key) = Key::open_optional(root.0, filter, KEY_QUERY_VALUE)? else {
+            return Ok(());
+        };
+        match key.string(OWNER)? {
+            Some(owner) if remove(Path::new(&owner)) => {}
+            _ => return Ok(()),
+        }
+    }
     let Some(root) = Key::open_optional(
         HKEY_LOCAL_MACHINE,
-        &ifeo,
+        ifeo,
         DELETE | KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_ENUMERATE_SUB_KEYS,
     )?
     else {
         return Ok(());
     };
-    if let Some(filter) = Key::open_optional(root.0, FILTER, KEY_QUERY_VALUE)? {
-        let owner = filter.string(OWNER)?;
-        if owner
-            .as_deref()
-            .is_some_and(|owner| Path::new(owner).eq_ignore_ascii_case(expected))
-        {
-            drop(filter);
-            win32(unsafe { RegDeleteTreeW(root.0, wide(FILTER).as_ptr()) })?;
-        } else if owner.is_some() {
-            return Err(io::Error::other(
-                "refusing to remove a route owned by another path",
-            ));
-        }
-    }
+    win32(unsafe { RegDeleteTreeW(root.0, wide(filter).as_ptr()) })?;
     if root.subkey_count()? == 0 && root.dword(OWNED_USE_FILTER)? == Some(1) {
         delete_value(root.0, "UseFilter")?;
         delete_value(root.0, OWNED_USE_FILTER)?;
@@ -229,15 +297,10 @@ fn uninstall_one(expected: &Path) -> io::Result<()> {
     Ok(())
 }
 
-trait PathEq {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
-}
-impl PathEq for Path {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
-        self.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&other.as_os_str().to_string_lossy())
-    }
+fn same_path(left: &Path, right: &Path) -> bool {
+    left.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
 }
 
 struct Key(HKEY);

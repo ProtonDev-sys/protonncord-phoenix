@@ -15,8 +15,8 @@ use std::{
 use windows_sys::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
     Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
-        VirtualAlloc, VirtualProtect,
+        MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS,
+        PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
     },
     Threading::GetCurrentProcess,
 };
@@ -26,6 +26,13 @@ const JUMP: usize = 14;
 /// Room for each trampoline: moved instructions plus a jump back.
 const SLOT: usize = 64;
 const PAGE: usize = 4096;
+/// `jmp rel32`: the entry jump of [`hook_near`].
+const NEAR_JUMP: usize = 5;
+/// How far from the code it serves a relay may be, within what a `rel32`
+/// reaches.
+const REACH: usize = 0x7ff0_0000;
+/// Windows places allocations on 64 KB boundaries.
+const GRANULARITY: usize = 0x1_0000;
 
 fn absolute_jump(target: usize) -> [u8; JUMP] {
     let mut jump = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -122,6 +129,97 @@ impl Drop for HookBatch {
     }
 }
 
+/// One write [`Image::patch`] made inside a [`transaction`].
+struct Written {
+    address: usize,
+    original: Vec<u8>,
+    new: Vec<u8>,
+    executable: bool,
+}
+
+/// What the install a [`transaction`] runs has changed so far.
+#[derive(Default)]
+struct Journal {
+    written: Vec<Written>,
+    detours: Vec<usize>,
+}
+
+thread_local! {
+    /// The journals of the transactions running on this thread, innermost
+    /// last.
+    static JOURNALS: std::cell::RefCell<Vec<Journal>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes a write [`Image::patch`] made, for the transaction running, if any.
+pub(crate) fn record_write(address: usize, original: Vec<u8>, new: &[u8], executable: bool) {
+    JOURNALS.with(|journals| {
+        if let Some(journal) = journals.borrow_mut().last_mut() {
+            journal.written.push(Written { address, original, new: new.to_vec(), executable });
+        }
+    });
+}
+
+fn record_detour(address: usize) {
+    JOURNALS.with(|journals| {
+        if let Some(journal) = journals.borrow_mut().last_mut() {
+            journal.detours.push(address);
+        }
+    });
+}
+
+/// What an install changed in Phoenix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Footprint {
+    /// Every address it wrote over.
+    pub written: Vec<usize>,
+    /// Every function it sends Phoenix to: the detours it hooked in, and
+    /// any pointer it wrote.
+    pub detours: Vec<usize>,
+}
+
+/// Runs `install` so that it changes Phoenix wholly or not at all: if it
+/// fails or panics, every byte it wrote over Phoenix is put back, newest
+/// first, and nothing it hooked can run. A feature that hooks two functions
+/// and fails on the second must not leave the first routed to a detour
+/// that was never given its original.
+///
+/// Returns what `install` returned, and, when it succeeded, what it
+/// changed. A transaction inside another becomes part of it.
+///
+/// # Safety
+/// No thread may run any code `install` patches until this returns, as for
+/// [`Image::patch`].
+pub unsafe fn transaction<T>(install: impl FnOnce() -> Result<T, String>) -> (Result<T, String>, Footprint) {
+    JOURNALS.with(|journals| journals.borrow_mut().push(Journal::default()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(install))
+        .unwrap_or_else(|_| Err("installing it panicked".to_owned()));
+    let journal = JOURNALS.with(|journals| journals.borrow_mut().pop()).unwrap_or_default();
+    if result.is_err() {
+        for written in journal.written.iter().rev() {
+            // SAFETY: the caller's guarantee; these are the bytes `patch`
+            // found there, put back over the same mapped range.
+            let restored = unsafe { crate::image::write_over(written.address, &written.original, written.executable) };
+            debug_assert!(restored.is_ok(), "{:#x}: {restored:?}", written.address);
+        }
+        return (result, Footprint::default());
+    }
+    let pointers = journal
+        .written
+        .iter()
+        .filter_map(|written| Some(usize::from_le_bytes(written.new.as_slice().try_into().ok()?)));
+    let footprint = Footprint {
+        written: journal.written.iter().map(|written| written.address).collect(),
+        detours: journal.detours.iter().copied().chain(pointers).collect(),
+    };
+    JOURNALS.with(|journals| {
+        if let Some(outer) = journals.borrow_mut().last_mut() {
+            outer.written.extend(journal.written);
+            outer.detours.extend(journal.detours);
+        }
+    });
+    (result, footprint)
+}
+
 /// # Safety
 /// `bytes` must be valid code that only jumps to valid code.
 unsafe fn place_trampoline(bytes: &[u8]) -> Result<usize, String> {
@@ -192,6 +290,79 @@ unsafe fn place_trampoline(bytes: &[u8]) -> Result<usize, String> {
         }
         Ok(slot)
     }
+}
+
+/// Pages of relays, each with how much of it is used: absolute jumps placed
+/// within a `rel32` of the code that jumps to them.
+static RELAYS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// A free page within [`REACH`] of `near`, reserved and committed
+/// read-write: the first free region above it, else below.
+fn allocate_near(near: usize) -> Result<usize, String> {
+    let try_at = |at: usize| -> Option<usize> {
+        // SAFETY: asks for a fresh page at a free address; fails otherwise.
+        let page = unsafe { VirtualAlloc(at as *const c_void, PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        (!page.is_null()).then_some(page as usize)
+    };
+    let mut at = near.next_multiple_of(GRANULARITY);
+    while at < near.saturating_add(REACH) {
+        // SAFETY: plain data, for which all zeroes is a value.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: only describes the address space.
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+        if info.State == MEM_FREE {
+            let start = base.max(at).next_multiple_of(GRANULARITY);
+            if start + PAGE <= base + size && start.abs_diff(near) < REACH && let Some(page) = try_at(start) {
+                return Ok(page);
+            }
+        }
+        at = (base + size).max(at + GRANULARITY).next_multiple_of(GRANULARITY);
+    }
+    let mut at = near & !(GRANULARITY - 1);
+    while let Some(below) = at.checked_sub(GRANULARITY).filter(|&below| near - below < REACH) {
+        if let Some(page) = try_at(below) {
+            return Ok(page);
+        }
+        at = below;
+    }
+    Err(format!("no memory is free within reach of {near:#x}"))
+}
+
+/// Places an absolute jump to `target` within a `rel32` of `near`.
+///
+/// # Safety
+/// `target` must be valid code.
+unsafe fn place_relay(near: usize, target: usize) -> Result<usize, String> {
+    let bytes = absolute_jump(target);
+    let mut relays = RELAYS.lock().unwrap_or_else(PoisonError::into_inner);
+    let index = match relays.iter().position(|&(page, used)| used + JUMP <= PAGE && page.abs_diff(near) < REACH) {
+        Some(index) => index,
+        None => {
+            relays.push((allocate_near(near)?, 0));
+            relays.len() - 1
+        }
+    };
+    let (page, used) = relays[index];
+    let slot = page + used;
+    let mut previous: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: the page is the relays'; a relay is written once, before the
+    // entry jumping to it is.
+    unsafe {
+        if used != 0 && VirtualProtect(page as *const c_void, PAGE, PAGE_READWRITE, &mut previous) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot as *mut u8, JUMP);
+        if VirtualProtect(page as *const c_void, PAGE, PAGE_EXECUTE_READ, &mut previous) == 0 {
+            relays[index].1 = PAGE;
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        FlushInstructionCache(GetCurrentProcess(), slot as *const c_void, JUMP);
+    }
+    relays[index].1 += JUMP;
+    Ok(slot)
 }
 
 /// Whether any direct branch in `code`, the whole function at `start`,
@@ -701,7 +872,9 @@ pub unsafe fn hook(image: &Image, function: usize, detour: impl Into<Detour>) ->
     let detour = detour.into();
     detour.passes_on_all(image, function)?;
     // SAFETY: this forwards the pre-entry and ABI requirements of `hook`.
-    unsafe { hook_entry(image, function, &absolute_jump(detour.address)) }
+    let original = unsafe { hook_entry(image, function, &absolute_jump(detour.address))? };
+    record_detour(detour.address);
+    Ok(original)
 }
 
 /// Installs a shorter entry jump for a checked Win64 function with no input
@@ -716,7 +889,36 @@ pub unsafe fn hook_with_scratch_rax(image: &Image, function: usize, detour: impl
     let mut jump = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
     jump[2..10].copy_from_slice(&detour.address.to_le_bytes());
     // SAFETY: caller checked the entry ABI and guaranteed exclusive access.
-    unsafe { hook_entry(image, function, &jump) }
+    let original = unsafe { hook_entry(image, function, &jump)? };
+    record_detour(detour.address);
+    Ok(original)
+}
+
+/// Installs a 5-byte `jmp rel32` entry, to a relay placed within reach that
+/// jumps on to the detour, for a function whose first instructions that can
+/// move are too short for [`hook`]'s jump: 2.0.101321's chat pane read
+/// calls out 8 bytes in.
+///
+/// # Safety
+/// The requirements of [`hook`] apply.
+pub unsafe fn hook_near(image: &Image, function: usize, detour: impl Into<Detour>) -> Result<usize, String> {
+    let detour = detour.into();
+    detour.passes_on_all(image, function)?;
+    let code = image
+        .function_code(function)
+        .ok_or_else(|| format!("{function:#x} is not a mapped function entry"))?;
+    // Refused before any memory is placed for it.
+    movable_prefix(&code[..code.len().min(SLOT - JUMP)], function, NEAR_JUMP)?;
+    // SAFETY: the detour is valid code; the caller's guarantee.
+    let relay = unsafe { place_relay(function, detour.address)? };
+    let distance = i32::try_from((relay as i64).wrapping_sub((function + NEAR_JUMP) as i64))
+        .map_err(|_| format!("the relay for {function:#x} is out of reach"))?;
+    let mut jump = [0xe9, 0, 0, 0, 0];
+    jump[1..].copy_from_slice(&distance.to_le_bytes());
+    // SAFETY: as for `hook`; the relay continues at the detour.
+    let original = unsafe { hook_entry(image, function, &jump)? };
+    record_detour(detour.address);
+    Ok(original)
 }
 
 unsafe fn hook_entry(image: &Image, function: usize, jump: &[u8]) -> Result<usize, String> {
@@ -744,6 +946,67 @@ unsafe fn hook_entry(image: &Image, function: usize, jump: &[u8]) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relays_are_placed_within_reach() {
+        let near = relays_are_placed_within_reach as fn() as usize;
+        let page = allocate_near(near).unwrap();
+        assert!(page.abs_diff(near) < REACH, "{page:#x} is out of reach of {near:#x}");
+        assert_eq!(page % GRANULARITY, 0);
+    }
+
+    static mut TARGET: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn target() -> [u8; 8] {
+        // SAFETY: only these tests touch it, one at a time.
+        unsafe { std::ptr::read_volatile(&raw const TARGET) }
+    }
+
+    /// One test, as the three steps share `TARGET`.
+    #[test]
+    fn a_transaction_changes_all_or_nothing() {
+        let image = Image::main_module().unwrap();
+        let address = (&raw const TARGET) as usize;
+        // A second write that fails takes the first back with it.
+        // SAFETY: nothing else reads `TARGET` while it changes.
+        let (result, footprint) = unsafe {
+            transaction(|| -> Result<(), String> {
+                image.patch(address, &[9; 4])?;
+                image.patch(address + 4, &[10; 4])?;
+                Err("the second half is missing".into())
+            })
+        };
+        assert_eq!(result, Err("the second half is missing".into()));
+        assert_eq!(footprint, Footprint::default());
+        assert_eq!(target(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        // So does a panic.
+        // SAFETY: as above.
+        let (result, _) = unsafe {
+            transaction(|| -> Result<(), String> {
+                image.patch(address, &[9; 8])?;
+                panic!("installing failed");
+            })
+        };
+        assert!(result.is_err());
+        assert_eq!(target(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        // One that succeeds stays, and says what it wrote, inside another
+        // that then fails too.
+        // SAFETY: as above.
+        let (outer, _) = unsafe {
+            transaction(|| -> Result<(), String> {
+                let (inner, footprint) = transaction(|| image.patch(address, &[9; 8]));
+                assert_eq!((inner, footprint.written), (Ok(()), vec![address]));
+                assert_eq!(target(), [9; 8]);
+                Err("the outer install fails".into())
+            })
+        };
+        assert!(outer.is_err());
+        assert_eq!(target(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        // SAFETY: as above.
+        let (result, footprint) = unsafe { transaction(|| image.patch(address, &[9; 8])) };
+        assert_eq!((result, footprint.written), (Ok(()), vec![address]));
+        assert_eq!(target(), [9; 8]);
+    }
 
     #[test]
     fn moves_whole_prologue_instructions() {

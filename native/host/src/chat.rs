@@ -140,12 +140,18 @@ fn find(image: &Image) -> Vec<Site> {
     vec![locate(image), locate_render(image)]
 }
 
+/// The code at the cached sites: the jump guarded as it was, and the
+/// render a function that names the pane. The cache is of this very build,
+/// so a search again would only find the same two.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     let &[jump, render] = sites else { return Err("moving chat has 2 sites".into()) };
-    if locate(image)? != jump {
+    let guarded = image.read(jump, GUARDED.len()).is_some_and(|bytes| {
+        bytes.iter().zip(GUARDED).all(|(&byte, wanted)| wanted.is_none_or(|wanted| wanted == byte))
+    });
+    if !guarded {
         return Err("the pane's jump changed".into());
     }
-    if locate_render(image)? != render {
+    if crate::code::loads_text(image, render, PANE_ID).is_none() {
         return Err("the pane's render changed".into());
     }
     Ok(())
@@ -526,9 +532,7 @@ mod tests {
             .filter(|(target, _)| target == "win-x64")
             .map(|(_, path)| path)
             .collect();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(std::path::Path::new(&local).join("DiscordPhoenix").join("app").join("Discord.exe"));
-        }
+        paths.extend(protoncord_hook::location::installed());
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let jump = locate(&image).unwrap_or_else(|why| panic!("{}: {why}", path.display()));

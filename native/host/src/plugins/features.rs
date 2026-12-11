@@ -514,10 +514,6 @@ fn snapshot(has_window: bool) -> Vec<FeatureRecord> {
         records.push(FeatureRecord::from_interface(spec, has_window));
     }
     records.push(FeatureRecord::site(
-        "phoenix.access_gate",
-        startup::site_status(SiteKind::AccessGate),
-    ));
-    records.push(FeatureRecord::site(
         "phoenix.settings_ui",
         startup::site_status(SiteKind::SettingsUi),
     ));

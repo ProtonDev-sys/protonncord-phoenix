@@ -7,7 +7,7 @@
 //! which falls back to a fresh search.
 
 use crate::{
-    blocked_messages, composer, editing, gate, palette, projection, quests, reveal, send, settings,
+    blocked_messages, composer, editing, palette, projection, quests, reveal, send, settings,
     spotify, translation, window,
 };
 use protoncord_hook::Image;
@@ -18,7 +18,6 @@ pub(crate) type Site = Result<usize, String>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Sites {
-    pub(crate) gate: Site,
     pub(crate) label: Site,
     pub(crate) visibility: Site,
     pub(crate) section: Site,
@@ -108,9 +107,8 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 30";
-const NAMES: [&str; 79] = [
-    "gate",
+const FORMAT: &str = "protoncord-sites 31";
+const NAMES: [&str; 78] = [
     "label",
     "visibility",
     "section",
@@ -211,13 +209,11 @@ impl Sites {
         // pointers and data strings in one parallel tiled pass over code and
         // read-only data.
         let mut patterns = vec![
-            gate::SELECTOR,
-            settings::VISIBILITY_SWITCH,
-            settings::VISIBILITY_SWITCH_R9,
             settings::SIDEBAR_GROUP_LOAD,
             window::CHECK,
             settings::native::NEW_ENTITY,
         ];
+        patterns.extend(settings::visibility_patterns());
         if ui.messaging {
             patterns.push(editing::COMPONENTS_TEST);
             patterns.push(editing::COMPONENTS_TEST_V2);
@@ -239,7 +235,7 @@ impl Sites {
         let parallel = protoncord_hook::image::parallel_enabled();
         let (
             (upload, switch, theme, comp, markdown, translation, spotify, blocked, send_rest, send_executor),
-            (gate_site, label, visibility, section, style_debug, sidebar_call, refresh_check, send_body, quest_bar, bounty_bar, quest_home, button_render, font_resolve, viewer_content, edit_text),
+            (label, visibility, section, style_debug, sidebar_call, refresh_check, send_body, quest_bar, bounty_bar, quest_home, button_render, font_resolve, viewer_content, edit_text),
             tweaks,
         ) = if parallel {
             std::thread::scope(|scope| {
@@ -251,7 +247,6 @@ impl Sites {
                 let theme_h = scope.spawn(|| ui.theme.then(|| palette::find_sites(&anchors)));
                 let misc_h = scope.spawn(|| {
                     (
-                        gate::find(image),
                         settings::find_label(&anchors),
                         settings::find_visibility(image),
                         settings::find_section(&anchors),
@@ -314,7 +309,6 @@ impl Sites {
             let send_rest = send::find_rest(&anchors);
             let send_executor = send::find_executor(image, &send_rest);
             let misc = (
-                gate::find(image),
                 settings::find_label(&anchors),
                 settings::find_visibility(image),
                 settings::find_section(&anchors),
@@ -365,7 +359,6 @@ impl Sites {
             projection::find(&anchors, row_site.clone(), content)
         });
         let mut sites = Self {
-            gate: gate_site,
             label,
             visibility,
             section,
@@ -461,7 +454,6 @@ impl Sites {
 
     fn fields(&self) -> [&Site; NAMES.len()] {
         [
-            &self.gate,
             &self.label,
             &self.visibility,
             &self.section,
@@ -546,7 +538,6 @@ impl Sites {
     fn from_fields(mut fields: impl Iterator<Item = Site>) -> Option<Self> {
         let mut next = || fields.next();
         Some(Self {
-            gate: next()?,
             label: next()?,
             visibility: next()?,
             section: next()?,

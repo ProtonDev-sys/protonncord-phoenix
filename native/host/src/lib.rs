@@ -9,6 +9,7 @@ mod client;
 mod code;
 mod commands;
 mod composer;
+mod crash_guard;
 mod desktop;
 mod devices;
 mod drafts;
@@ -19,9 +20,9 @@ mod favorites;
 mod focus;
 mod fonts;
 mod events;
-mod gate;
 mod header;
 mod hover_bar;
+mod knowledge;
 mod quick_reactions;
 mod media;
 mod member_lists;
@@ -252,12 +253,26 @@ fn initialize_pre_entry() {
     std::panic::set_hook(Box::new(|info| {
         let _ = PANIC.set(info.to_string());
     }));
+    // After Discord crashed with ProtonnCord's hooks on its stack, the crash
+    // guard keeps what crashed it out, or all of ProtonnCord, so that a
+    // broken hook cannot crash Discord at every start.
+    if startup::guard() == crash_guard::Mode::Off {
+        // SAFETY: as below; the worker only writes the log.
+        unsafe {
+            let worker = CreateThread(null(), 0, Some(start_off), null_mut(), 0, null_mut());
+            if !worker.is_null() {
+                CloseHandle(worker);
+            }
+        }
+        return;
+    }
     // The open probe stands in for the shell, so it goes in first: a tweak
     // that also replaces the shell's imports then calls it, not the shell.
     probe_open::install();
     // Phoenix builds its settings registry during startup. Install the
     // guarded native settings hook before returning to its entry point.
     startup::prepare();
+    crash_guard::commit();
     probe::install();
     test_input::install();
     test_account::install();
@@ -269,6 +284,20 @@ fn initialize_pre_entry() {
             CloseHandle(worker);
         }
     }
+}
+
+/// The worker while the crash guard has ProtonnCord off: it says so in the
+/// log, and nothing else.
+unsafe extern "system" fn start_off(_context: *mut c_void) -> u32 {
+    let _ = catch_unwind(|| {
+        let home = home_directory()?;
+        fs::create_dir_all(&home)?;
+        let logger = Logger::create(&home)?;
+        logger.line("host", "INFO", "ProtonCord host is off in this Discord process");
+        crash_guard::log(&logger);
+        io::Result::Ok(())
+    });
+    0
 }
 
 unsafe extern "system" fn start(_context: *mut c_void) -> u32 {
@@ -330,6 +359,7 @@ fn run() -> io::Result<()> {
             protoncord_phoenix_api::ABI_MINOR
         ),
     );
+    crash_guard::log(&logger);
     startup::log(&logger);
     startup::flush_cache();
     // A search of all of Phoenix's data (instant when cached by build key):
@@ -405,4 +435,22 @@ fn run() -> io::Result<()> {
     );
     update::start(&local);
     Ok(())
+}
+
+/// The Windows Phoenix builds on this machine the search is tested
+/// against: the reference builds, the last 2.0.100863 Discord kept, and the
+/// installed Discord.
+#[cfg(test)]
+pub(crate) fn windows_builds() -> Vec<std::path::PathBuf> {
+    let backup = std::env::var_os("USERPROFILE").map(|home| {
+        std::path::PathBuf::from(home)
+            .join(".protonncord/phoenix-backup/2.0.100863-development/DiscordDevelopment.exe")
+    });
+    protoncord_hook::builds::all()
+        .into_iter()
+        .filter(|(target, _)| target == "win-x64")
+        .map(|(_, path)| path)
+        .chain(backup.filter(|path| path.is_file()))
+        .chain(protoncord_hook::builds::installed())
+        .collect()
 }

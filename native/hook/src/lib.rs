@@ -2,6 +2,7 @@
 
 pub mod arguments;
 pub mod builds;
+pub mod location;
 pub mod formats;
 #[cfg(windows)]
 pub mod hook;

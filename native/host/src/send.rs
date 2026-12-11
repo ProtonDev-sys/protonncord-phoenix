@@ -49,12 +49,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Loaded only by `CreateMessage`'s serializer: the first of its field
-/// names. 2208 inlines the serializer into the body construction; 2498
-/// keeps it apart, called only by the body construction.
-pub(crate) const BODY_ANCHOR: &[u8] = b"mobile_network_typecontentnonce";
+/// The first of `CreateMessage`'s field names as its serializer writes
+/// them, `content` and `nonce` coming next. 2208 inlines the serializer
+/// into the body construction; 2498 keeps it apart, called only by the
+/// body construction. Each name is passed with its length, and the build
+/// may keep it inside a longer string (2.0.101321 has `content` only as the
+/// start of `contentrank`).
+pub(crate) const BODY_ANCHOR: &[u8] = b"mobile_network_type";
 /// The field whose offset the serializer passes along with this name.
-const CONTENT_FIELD: &[u8] = b"contentnonce";
+const CONTENT_FIELD: &[u8] = b"content";
+const NONCE_FIELD: &[u8] = b"nonce";
 /// Loaded together only by the REST request builder: header names it adds.
 pub(crate) const REST_ANCHOR: &[u8] = b"X-Installation-ID";
 pub(crate) const REST_SECOND_ANCHOR: &[u8] = b"X-Fingerprint";
@@ -172,8 +176,14 @@ pub(crate) fn find_executor(image: &Image, rest: &Site) -> Site {
 /// The body construction, `fn(out, &CreateMessage)`: the serializer if it
 /// takes the message second, or else the serializer's only caller.
 pub(crate) fn find_body(anchors: &settings::Anchors) -> Site {
+    // Analytics events have a `mobile_network_type` field too, but no
+    // `content` and `nonce` after it.
     let serializer = unique(
-        anchors.functions_loading(BODY_ANCHOR),
+        anchors
+            .functions_loading(BODY_ANCHOR)
+            .into_iter()
+            .filter(|&function| message_fields(anchors.image, function).is_some())
+            .collect(),
         "message body construction",
     )?;
     let site = match message_fields(anchors.image, serializer) {
@@ -193,11 +203,17 @@ pub(crate) fn find_body(anchors: &settings::Anchors) -> Site {
 /// field]`.
 fn message_fields(image: &Image, function: usize) -> Option<(Register, usize)> {
     let body = code::function(image, function)?;
+    // A field's name: its text, then its length.
     let loads = |text: &[u8]| {
-        body.iter().position(|instruction| {
+        body.iter().enumerate().position(|(at, instruction)| {
             instruction.code() == Code::Lea_r64_m
                 && instruction.is_ip_rel_memory_operand()
                 && image.read(instruction.ip_rel_memory_address() as usize, text.len()) == Some(text)
+                && body[at + 1..].iter().take(3).any(|length| {
+                    length.code() == Code::Mov_r32_imm32
+                        && length.op0_register() == Register::R8D
+                        && length.immediate32() as usize == text.len()
+                })
         })
     };
     // The field's address, set up just before its name.
@@ -211,6 +227,8 @@ fn message_fields(image: &Image, function: usize) -> Option<(Register, usize)> {
     };
     let first = field(loads(BODY_ANCHOR)?)?;
     let content = field(loads(CONTENT_FIELD)?)?;
+    let nonce = field(loads(NONCE_FIELD)?)?;
+    (first < content && content < nonce).then_some(())?;
     let base = body[first].memory_base();
     let argument = code::argument_in(&body, first, base)?;
     let offset = code::displacement(&body[content], base)?;

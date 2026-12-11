@@ -2,7 +2,7 @@
 
 Plugins and themes for the native Windows Discord Phoenix client.
 
-It adds a **ProtonnCord** section to User Settings with **Plugins**, **Themes** and **Diagnostics** pages, drawn with Phoenix's own components, and removes the "This app isn't available to you" account access gate.
+It adds a **ProtonnCord** section to User Settings with **Plugins**, **Themes** and **Diagnostics** pages, drawn with Phoenix's own components.
 
 ## Install
 
@@ -14,7 +14,7 @@ Download `ProtonnCord-Setup.exe` from the [latest release](https://github.com/Pr
 
 Run it again to reinstall or uninstall; it is also listed under Windows' installed apps. Uninstalling keeps your plugins, themes and their data unless you tick the box to remove them.
 
-If you move Phoenix to another folder, run the setup program again. If a Phoenix update changes something ProtonnCord relies on, that one feature is skipped and the rest of Phoenix runs as stock, rather than crashing.
+Discord's own updates need nothing from you: ProtonnCord is loaded into whichever Phoenix build Discord starts. If you move Discord to another folder, run the setup program again. If a Phoenix update changes something ProtonnCord relies on, that one feature is skipped and the rest of Phoenix runs as stock, rather than crashing.
 
 ### Updates
 

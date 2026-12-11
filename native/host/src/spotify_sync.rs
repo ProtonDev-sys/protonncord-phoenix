@@ -33,8 +33,10 @@ use std::{
 const PLAY_ROUTE: &[u8] = b"\x1a/me/player/play?device_id=\xc0";
 const PLAY_PREFIX: &[u8] = b"/me/player/play?device_id=";
 const POSITION: &[u8] = b"position_ms";
-/// The request future's state byte (0 before its first poll).
-const STATE: usize = 0x2c0;
+/// The most a request future's state byte is into it: it is the poll's
+/// first dispatch (`movzx eax, byte [future + state]`), at 0x2c0 until
+/// 2.0.100863 and 0x308 since 2.0.101321, and is read from the poll.
+const MOST_STATE: usize = 0x1000;
 /// The route: a pointer and a length, borrowed from the caller.
 const ROUTE: usize = 0x78;
 /// The poll's output: a 32-bit tag (-1 `Ok`, -2 pending), then the error.
@@ -67,6 +69,8 @@ pub(crate) const TWEAK: Tweak = Tweak {
 type PollFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void) -> *mut u8;
 
 static ORIGINALS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+/// Where each slot's future keeps its state byte (0 before its first poll).
+static STATES: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
 /// A play being sent: where it should start, and when that was worked out.
 struct Play {
@@ -87,14 +91,17 @@ struct Seek {
 static PLAYS: Mutex<Option<HashMap<usize, Play>>> = Mutex::new(None);
 static SEEKS: Mutex<Option<HashMap<usize, Seek>>> = Mutex::new(None);
 
-/// Whether `function` polls a Spotify request future of the known layout.
-fn is_request_poll(body: &[Instruction]) -> bool {
-    let dispatches = body.iter().enumerate().take(32).any(|(index, i)| {
-        i.code() == Code::Movzx_r32_rm8
+/// Where the future the poll in `body` is given keeps its state byte, if it
+/// polls a Spotify request future of the known layout: the byte it
+/// dispatches on first.
+fn request_poll_state(body: &[Instruction]) -> Option<usize> {
+    let state = body.iter().enumerate().take(32).find_map(|(index, i)| {
+        (i.code() == Code::Movzx_r32_rm8
             && i.memory_index() == Register::None
-            && i.memory_displacement64() as usize == STATE
-            && code::argument_in(body, index, i.memory_base()) == Some(Register::RDX)
-    });
+            && code::argument_in(body, index, i.memory_base()) == Some(Register::RDX))
+        .then(|| i.memory_displacement64() as usize)
+        .filter(|state| (0x10..MOST_STATE).contains(state))
+    })?;
     let reads = |offset: usize| {
         body.iter().enumerate().any(|(index, i)| {
             i.code() == Code::Mov_r64_rm64
@@ -112,7 +119,7 @@ fn is_request_poll(body: &[Instruction]) -> bool {
             && pair[1].has_rep_prefix()
             && pair[1].mnemonic() == Mnemonic::Movsb
     });
-    dispatches && reads(ROUTE) && reads(ROUTE + 8) && moves_body
+    (reads(ROUTE) && reads(ROUTE + 8) && moves_body).then_some(state)
 }
 
 fn find(image: &Image) -> Vec<Site> {
@@ -146,7 +153,7 @@ fn find_polls(image: &Image) -> Result<Vec<usize>, String> {
             .into_iter()
             .filter(|&target| {
                 image.function(target).is_some_and(|(start, _)| start == target)
-                    && code::function(image, target).is_some_and(|body| is_request_poll(&body))
+                    && code::function(image, target).is_some_and(|body| request_poll_state(&body).is_some())
             })
             .collect();
         match found[..] {
@@ -168,7 +175,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
         let body = code::function(image, site)
             .filter(|_| image.function(site).is_some_and(|(start, _)| start == site))
             .ok_or("a Spotify request poll is not a function entry")?;
-        if !is_request_poll(&body) {
+        if request_poll_state(&body).is_none() {
             return Err("a Spotify request poll changed".into());
         }
     }
@@ -191,6 +198,16 @@ detours!(0, 1, 2, 3);
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let mut hooked: Vec<(usize, usize)> = Vec::new();
     for (slot, &site) in sites.iter().enumerate() {
+        // Read before hooking: the hook rewrites the function's first bytes.
+        let state = match hooked.iter().find(|&&(done, _)| done == site) {
+            Some(_) => None,
+            None => Some(
+                code::function(image, site)
+                    .as_deref()
+                    .and_then(request_poll_state)
+                    .ok_or("a Spotify request poll changed")?,
+            ),
+        };
         let original = match hooked.iter().find(|&&(done, _)| done == site) {
             Some(&(_, original)) => original,
             None => {
@@ -201,6 +218,14 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
                 original
             }
         };
+        let state = match state {
+            Some(state) => state,
+            None => {
+                let first = sites.iter().position(|&done| done == site).unwrap_or(slot);
+                STATES[first].load(Ordering::Acquire)
+            }
+        };
+        STATES[slot].store(state, Ordering::Release);
         ORIGINALS[slot].store(original, Ordering::Release);
     }
     Ok(())
@@ -252,7 +277,8 @@ unsafe fn poll(slot: usize, out: *mut u8, future: *mut u8, cx: *mut c_void) -> *
     let original = original(slot);
     let key = future as usize;
     // SAFETY: the state byte is inside the future Phoenix passed.
-    let fresh = unsafe { future.add(STATE).read() } == 0;
+    let state = STATES[slot].load(Ordering::Acquire);
+    let fresh = unsafe { future.add(state).read() } == 0;
     if fresh {
         // A new request at this address: anything noted for it is stale.
         if let Some(plays) = table(&PLAYS).as_mut() {
@@ -282,7 +308,7 @@ unsafe fn poll(slot: usize, out: *mut u8, future: *mut u8, cx: *mut c_void) -> *
     match play {
         Some(play) if tag == OK => {
             // SAFETY: Phoenix's arguments; the future has just finished.
-            unsafe { start_seek(original, out, future, cx, &play) }
+            unsafe { start_seek(original, state, out, future, cx, &play) }
         }
         Some(_) => log("Listen Along: Spotify refused the play, so no seek"),
         None => {}
@@ -310,7 +336,7 @@ fn note_play(future: *const u8) {
 /// # Safety
 /// The future has just returned `Ok` from its poll, `original`, which wrote
 /// `out`.
-unsafe fn start_seek(original: PollFn, out: *mut u8, future: *mut u8, cx: *mut c_void, play: &Play) {
+unsafe fn start_seek(original: PollFn, state: usize, out: *mut u8, future: *mut u8, cx: *mut c_void, play: &Play) {
     let elapsed = u64::try_from(play.since.elapsed().as_millis()).unwrap_or(u64::MAX);
     let position = play.position_ms.saturating_add(elapsed);
     if position < MIN_SEEK_MS {
@@ -335,7 +361,7 @@ unsafe fn start_seek(original: PollFn, out: *mut u8, future: *mut u8, cx: *mut c
         future.cast::<u64>().write(NO_BODY);
         future.add(ROUTE).cast::<usize>().write(route.as_ptr() as usize);
         future.add(ROUTE + 8).cast::<usize>().write(route.len());
-        future.add(STATE).write(0);
+        future.add(state).write(0);
     }
     log(&format!(
         "Listen Along: Spotify started the track; seeking to {}.{:03} s",
@@ -379,8 +405,7 @@ mod tests {
     /// position, and each can be hooked. Opened offline, nothing runs.
     #[test]
     fn finds_and_hooks_the_installed_request_polls() {
-        let Some(path) = std::env::var_os("LOCALAPPDATA")
-            .map(|local| std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"))
+        let Some(path) = protoncord_hook::location::installed()
             .filter(|path| path.is_file())
         else {
             return;

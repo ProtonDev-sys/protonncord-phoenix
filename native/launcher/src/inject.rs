@@ -143,7 +143,7 @@ impl Drop for Process {
     }
 }
 
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+pub(crate) fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
@@ -174,7 +174,7 @@ fn quote(arg: &str, out: &mut String) {
     out.push('"');
 }
 
-fn command_line(exe: &Path, arguments: &[String]) -> String {
+pub(crate) fn command_line(exe: &Path, arguments: &[String]) -> String {
     let mut line = String::new();
     quote(&exe.to_string_lossy(), &mut line);
     for arg in arguments {
@@ -184,7 +184,7 @@ fn command_line(exe: &Path, arguments: &[String]) -> String {
     line
 }
 
-fn query_image_path(process: HANDLE) -> io::Result<PathBuf> {
+pub(crate) fn query_image_path(process: HANDLE) -> io::Result<PathBuf> {
     let mut stack = [0u16; 1024];
     let mut length = stack.len() as u32;
     // SAFETY: `process` is a valid query handle and `stack` is writable.
@@ -329,7 +329,7 @@ pub fn has_module(pid: u32, name: &str) -> bool {
     found
 }
 
-fn same_image_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_image_path(left: &Path, right: &Path) -> bool {
     fn normalized(path: &Path) -> String {
         let text = path.to_string_lossy();
         text.strip_prefix(r"\\?\")
@@ -527,13 +527,17 @@ fn prepare_suspended_line(
 /// Copies `dll` into the child and queues `LoadLibraryW(dll)` on its main
 /// thread. Kernel32 maps at the same base in every process of a session.
 fn queue_load(info: &PROCESS_INFORMATION, dll: &[u16]) -> io::Result<()> {
+    queue_load_in(info.hProcess, info.hThread, dll)
+}
+
+pub(crate) fn queue_load_in(process: HANDLE, thread: HANDLE, dll: &[u16]) -> io::Result<()> {
     let bytes = std::mem::size_of_val(dll);
     // SAFETY: the process handle has full access; the allocation is sized
     // for the path and never freed because the loader may read it at any time
     // before the APC returns.
     unsafe {
         let remote = VirtualAllocEx(
-            info.hProcess,
+            process,
             null(),
             bytes,
             MEM_COMMIT | MEM_RESERVE,
@@ -543,7 +547,7 @@ fn queue_load(info: &PROCESS_INFORMATION, dll: &[u16]) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         if WriteProcessMemory(
-            info.hProcess,
+            process,
             remote,
             dll.as_ptr().cast(),
             bytes,
@@ -564,7 +568,7 @@ fn queue_load(info: &PROCESS_INFORMATION, dll: &[u16]) -> io::Result<()> {
             unsafe extern "system" fn() -> isize,
             unsafe extern "system" fn(usize),
         >(load);
-        if QueueUserAPC(Some(routine), info.hThread, remote as usize) == 0 {
+        if QueueUserAPC(Some(routine), thread, remote as usize) == 0 {
             return Err(io::Error::last_os_error());
         }
     }

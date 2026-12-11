@@ -195,6 +195,10 @@ fn loaders(image: &Image, text: &[u8]) -> HashSet<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RowLayout {
     context_in_r8: bool,
+    /// From 2.0.101321 the builder is a closure body,
+    /// `fn(out, scale: f32, captures)`, and finds the item and the context
+    /// through the first two words of its captures.
+    captures: bool,
 }
 
 fn find_row(image: &Image) -> Site {
@@ -214,12 +218,10 @@ fn find(image: &Image) -> Vec<Site> {
     vec![find_row(image).and_then(|site| row_layout(image, site).map(|_| site))]
 }
 
+/// The code at the cached site, as the hook needs it: the cache is of this
+/// very build, so a search again would only find the same function.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    match find_row(image) {
-        Ok(found) if found == sites[0] => row_layout(image, found).map(|_| ()),
-        Ok(_) => Err("the member row builder moved".into()),
-        Err(why) => Err(why),
-    }
+    row_layout(image, sites[0]).map(|_| ())
 }
 
 fn is_slot(instruction: &Instruction, slot: u64) -> bool {
@@ -242,7 +244,10 @@ fn reads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
 /// (`lea [item+0x58]` or `mov [item+0x58]; mov [item+0x60]`) and the
 /// colour's tag and value at `+0x68` and `+0x6c`.
 fn layout_of(body: &[Instruction]) -> Result<RowLayout, String> {
-    let (kept, slot) = item_slot(body)?;
+    let (kept, slot) = match item_slot(body) {
+        Ok(found) => found,
+        Err(why) => return captured_layout(body).ok_or(why),
+    };
     let (mut name, mut color) = (false, false);
     for (index, load) in body.iter().enumerate() {
         if load.code() != Code::Mov_r64_rm64 || !is_slot(load, slot) {
@@ -277,10 +282,48 @@ fn layout_of(body: &[Instruction]) -> Result<RowLayout, String> {
             && instruction.op1_register() == Register::R8
     });
     match (name, color) {
-        (true, true) => Ok(RowLayout { context_in_r8 }),
+        (true, true) => Ok(RowLayout { context_in_r8, captures: false }),
         (false, _) => Err("the member row builder no longer reads the name where it did".into()),
         (true, false) => Err("the member row builder no longer reads the name colour where it did".into()),
     }
+}
+
+/// The layout of a builder that takes its captures as its third argument
+/// (2.0.101321): it keeps them in a register, loads the item from their
+/// first word and the context from their second, and reads the name at
+/// `[item+0x58]`, `[item+0x60]` and its colour at `[item+0x68]`,
+/// `[item+0x6c]` from the register it loaded the item into.
+fn captured_layout(body: &[Instruction]) -> Option<RowLayout> {
+    let register_move = |instruction: &Instruction, from: Register| {
+        matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register() == from
+    };
+    let head = &body[..body.len().min(48)];
+    let (at, captures) = head
+        .iter()
+        .enumerate()
+        .find(|(_, instruction)| register_move(instruction, Register::R8))
+        .map(|(at, instruction)| (at, instruction.op0_register()))?;
+    let loads = |from: Register, displacement: u64| {
+        move |instruction: &&Instruction| instruction.code() == Code::Mov_r64_rm64 && reads(instruction, from, displacement)
+    };
+    let item = head[at..].iter().find(loads(captures, 0))?.op0_register();
+    if matches!(item, Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11) {
+        return None;
+    }
+    body.iter().find(loads(captures, 8))?;
+    let pair = |code: Code, offset: u64| {
+        body.windows(2).any(|pair| {
+            pair[0].code() == code
+                && reads(&pair[0], item, offset)
+                && pair[1].code() == code
+                && reads(&pair[1], item, offset + if code == Code::Mov_r64_rm64 { 8 } else { 4 })
+        })
+    };
+    (pair(Code::Mov_r64_rm64, OFF_NAME as u64) && pair(Code::Mov_r32_rm32, OFF_COLOR as u64))
+        .then_some(RowLayout { context_in_r8: false, captures: true })
 }
 
 /// The callee-saved register and stack slot where the builder keeps its item,
@@ -317,9 +360,14 @@ fn row_layout(image: &Image, function: usize) -> Result<RowLayout, String> {
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let layout = row_layout(image, sites[0])?;
     ROW_CONTEXT_IN_R8.store(layout.context_in_r8, Ordering::Release);
+    let detour = if layout.captures {
+        protoncord_hook::detour!(captured_row_detour, 3)
+    } else {
+        protoncord_hook::detour!(row_detour, 12)
+    };
     // SAFETY: the site was checked to be the row builder, and no thread
     // runs it yet.
-    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(row_detour, 12))? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], detour)? };
     ORIGINAL.store(original, Ordering::Release);
     Ok(())
 }
@@ -725,11 +773,13 @@ fn find_subtitle(image: &Image) -> Vec<Site> {
     vec![subtitle_site(image)]
 }
 
+/// That the cached site is a function's start; installing reads its
+/// layout.
 fn check_subtitle(image: &Image, sites: &[usize]) -> Result<(), String> {
-    if subtitle_site(image)? != sites[0] {
-        return Err("the function drawing the line under a name moved".into());
+    match image.function(sites[0]) {
+        Some((start, _)) if start == sites[0] => Ok(()),
+        _ => Err("the function drawing the line under a name is not where it was".into()),
     }
-    Ok(())
 }
 
 /// Nothing is hooked: the layout is kept for the lines the host makes.
@@ -1326,6 +1376,31 @@ unsafe extern "C" fn row_detour(
     result
 }
 
+/// The builder as a closure body: `fn(out, scale, captures)`, where the
+/// captures start with the item and the context. The scale is a float, in
+/// `xmm1`, and is passed on as one.
+type CapturedRowFn = unsafe extern "C" fn(usize, f32, usize) -> usize;
+
+unsafe extern "C" fn captured_row_detour(out: usize, scale: f32, captures: usize) -> usize {
+    // SAFETY: set before the hook could run, from a builder of this shape.
+    let original: CapturedRowFn = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    let swap = if ACTIVE.load(Ordering::Acquire) {
+        std::panic::catch_unwind(|| {
+            let item = memory::read_usize(captures)?;
+            let context = memory::read_usize(captures + 8)?;
+            prepare(item, context)
+        })
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    // SAFETY: Phoenix's own arguments.
+    let result = unsafe { original(out, scale, captures) };
+    drop(swap);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,9 +1520,7 @@ mod tests {
             .filter(|(target, _)| target == "win-x64")
             .map(|(_, path)| path)
             .collect();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(std::path::PathBuf::from(local).join("DiscordPhoenix").join("app").join("Discord.exe"));
-        }
+        paths.extend(protoncord_hook::location::installed());
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let site = find_row(&image);

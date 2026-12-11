@@ -777,6 +777,9 @@ impl State {
             .ok_or(pcem::Error::Authentication)
     }
 
+    /// Whether `envelope` is the current version of its Discord record in
+    /// the replay cache.
+    #[cfg(test)]
     pub fn current_record(&self, input: &Incoming<'_>, envelope: &Envelope) -> bool {
         self.replay_cache
             .iter()

@@ -20,7 +20,8 @@
 
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
-use protoncord_hook::{Image, Pattern};
+use iced_x86::{Code, Register};
+use protoncord_hook::Image;
 use std::sync::{
     Mutex, PoisonError,
     atomic::{AtomicU8, AtomicUsize, Ordering},
@@ -30,8 +31,6 @@ use std::sync::{
 /// `quality=lossless`, which it also loads.
 const WEBP_LOSSLESS: &[u8] = b"format=webpquality=lossless";
 const ANIMATED: &[u8] = b"animated=true";
-/// `mov r15, r9`: the builder keeps the image's own size.
-const KEEPS_SIZE: Pattern = Pattern::new("4D 89 CF");
 
 /// Vencord's limit for images in chat: 2000 by 1200 pixels' worth.
 const LIMIT: u64 = 2000 * 1200;
@@ -109,15 +108,36 @@ fn find(image: &Image) -> Vec<Site> {
     vec![builder(image)]
 }
 
+/// The code at the cached site: the cache is of this very build, so a
+/// search again would only find the same builder.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    if builder(image)? != sites[0] {
-        return Err("the media address builder moved".into());
-    }
-    let code = image.function_code(sites[0]).ok_or("the media address builder is unreadable")?;
-    if KEEPS_SIZE.find_in(&code[..code.len().min(0x80)]).is_empty() {
+    if !keeps_size(image, sites[0]) {
         return Err("the media address builder no longer keeps the image's size".into());
     }
     Ok(())
+}
+
+/// Whether the builder keeps its fourth argument, the image's own size,
+/// early on (`mov r15, r9` until 2.0.100863, `mov r14, r9` since), and
+/// reads it as an `Option<(u32, u32)>`: its tag and the two.
+fn keeps_size(image: &Image, builder: usize) -> bool {
+    let Some(body) = crate::code::function(image, builder) else {
+        return false;
+    };
+    let Some(kept) = body.iter().take(24).find_map(|ins| {
+        (ins.code() == Code::Mov_r64_rm64 || ins.code() == Code::Mov_rm64_r64)
+            .then(|| (ins.op0_register(), ins.op1_register()))
+            .filter(|&(to, from)| {
+                from == Register::R9
+                    && matches!(to, Register::RBX | Register::RSI | Register::RDI | Register::R12 | Register::R13 | Register::R14 | Register::R15)
+            })
+            .map(|(to, _)| to)
+    }) else {
+        return false;
+    };
+    [0, 4, 8].iter().all(|&field| {
+        body.iter().any(|ins| ins.code() == Code::Mov_r32_rm32 && ins.memory_base() == kept && ins.memory_index() == Register::None && ins.memory_displacement64() == field)
+    })
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
@@ -356,7 +376,7 @@ mod tests {
     #[test]
     fn finds_the_media_address_builder_on_every_windows_build() {
         let installed = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from).or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|local| std::path::PathBuf::from(local).join(r"DiscordPhoenix\app\Discord.exe"))
+            protoncord_hook::location::installed()
         });
         let builds = installed
             .filter(|path| path.is_file())

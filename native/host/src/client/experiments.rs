@@ -3,30 +3,28 @@
 //! Experiments plugin does.
 //!
 //! Phoenix asks one function whether to list each settings page,
-//! `is_page_visible(page, flags)`, which switches on pages 9 to 24 through
+//! `is_page_visible(page, flags)`, which switches on pages from 9 through
 //! a jump table and returns `page != 0` for any other (see
-//! `settings::locate::find_visibility`). Pages 21, 22 and 23 are those
-//! three; their case is `flags & (staff | 1 << 40) != 0`, the first byte
-//! being whether the account is Discord staff. While a plugin asks, the
-//! tweak points the three table entries at the default path, as the host
-//! does for its own page 24, and puts them back when it ends. Nothing else
-//! changes: Phoenix does not think the account is staff, so nothing staff
-//! only reaches Discord, and the pages show what they hold for anyone.
+//! `settings::locate::find_visibility`). Those three pages share one case,
+//! `flags & (staff | 1 << n) != 0`, the first byte being whether the
+//! account is Discord staff; they are 21 to 23 before 2.0.101321 and 22 to
+//! 24 since, so they are found by that case. While a plugin asks, the tweak
+//! points the three table entries at the default path, as the host does
+//! for its own page, and puts them back when it ends. Nothing else changes:
+//! Phoenix does not think the account is staff, so nothing staff only
+//! reaches Discord, and the pages show what they hold for anyone.
 
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
 use protoncord_hook::{Image, Pattern};
 use std::sync::{Mutex, PoisonError};
 
-/// Experiments, Build Overrides and Developer Options.
-const PAGES: [u8; 3] = [21, 22, 23];
 /// The staff case the three share:
 /// - 0.1.0.2498: `mov rax, 0x10000000001; jmp`
 /// - 2.0.100863: `shr rdx, 40; jmp` (after a hoisted `test dl, 1` staff check)
+/// - 2.0.101321: `shr rdx, 48; jmp`
 const STAFF_CASE: Pattern = Pattern::new("48 B8 01 00 00 00 00 01 00 00 EB");
-const STAFF_CASE_SHIFT: Pattern = Pattern::new("48 C1 EA 28 EB");
-/// The default path, which returns `page != 0`.
-const DEFAULT_PATH: Pattern = Pattern::new("85 C9 75 ?? 31 C0");
+const STAFF_CASE_SHIFT: Pattern = Pattern::new("48 C1 EA ?? EB");
 
 pub(crate) const TWEAK: Tweak = Tweak { title: "Staff settings pages", sites: &["page_visibility_switch"], find, check, install };
 
@@ -50,34 +48,28 @@ struct Plan {
 
 static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
 
-/// The three pages' entries in the switch at `site`, if each still sends
-/// its page to the staff case.
+/// The three pages' entries in the switch at `site`: the only pages whose
+/// case is the staff one.
 fn plan(image: &Image, site: usize) -> Result<Plan, String> {
-    let visibility = crate::settings::locate::visibility_at(image, site)?;
-    // `visibility_at` checked the switch: its table follows the `lea`, and
-    // the default path is the one its `ja` takes.
-    let table = image.rel32(site + 18).ok_or("the settings page switch's table is unmapped")?;
-    let default = table.checked_add_signed(visibility.value as isize).ok_or("the default path is out of range")?;
-    if !image.read(default, DEFAULT_PATH.span()).is_some_and(|code| DEFAULT_PATH.matches(code)) {
-        return Err("the settings page switch's default path changed".into());
-    }
-    let mut entries = [(0, 0); 3];
-    for (slot, page) in entries.iter_mut().zip(PAGES) {
-        let entry = table + usize::from(page - 9) * 4;
-        let value = image.read_u32(entry).ok_or("a staff page's entry is unmapped")? as i32;
-        let case = table.checked_add_signed(value as isize).ok_or("a staff page's case is out of range")?;
-        let is_staff_case = image
-            .read(case, STAFF_CASE.span())
-            .is_some_and(|code| STAFF_CASE.matches(code))
-            || image
-                .read(case, STAFF_CASE_SHIFT.span())
-                .is_some_and(|code| STAFF_CASE_SHIFT.matches(code));
-        if !is_staff_case {
-            return Err(format!("page {page} is no longer shown to staff alone"));
+    let switch = crate::settings::locate::switch_table(image, site)?;
+    let mut staff = Vec::new();
+    for page in 9..=switch.last {
+        let (entry, case) = switch.case(image, page)?;
+        let is_staff_case = image.read(case, STAFF_CASE.span()).is_some_and(|code| STAFF_CASE.matches(code))
+            || image.read(case, STAFF_CASE_SHIFT.span()).is_some_and(|code| STAFF_CASE_SHIFT.matches(code));
+        if is_staff_case {
+            let value = image.read_u32(entry).ok_or("a staff page's entry is unmapped")? as i32;
+            staff.push((page, entry, value));
         }
-        *slot = (entry, value);
     }
-    Ok(Plan { entries, default: visibility.value })
+    let [first, second, third] = staff[..] else {
+        return Err(format!("{} settings pages are shown to staff alone, not 3", staff.len()));
+    };
+    if second.0 != first.0 + 1 || third.0 != second.0 + 1 {
+        return Err("the pages shown to staff alone are not Experiments, Build Overrides and Developer Options".into());
+    }
+    let entries = [first, second, third].map(|(_, entry, value)| (entry, value));
+    Ok(Plan { entries, default: switch.default_value()? })
 }
 
 fn find(image: &Image) -> Vec<Site> {
@@ -122,9 +114,7 @@ mod tests {
     fn finds_the_staff_pages_in_every_windows_build() {
         let mut paths: Vec<std::path::PathBuf> =
             protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(std::path::Path::new(&local).join("DiscordPhoenix").join("app").join("Discord.exe"));
-        }
+        paths.extend(protoncord_hook::builds::installed());
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let site = crate::settings::locate::find_visibility(&image).unwrap();

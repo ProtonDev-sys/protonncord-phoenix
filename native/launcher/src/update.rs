@@ -124,10 +124,14 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
                 inject::stop(running).map_err(|error| format!("cannot close Discord: {error}"))?;
             }
         }
-        let mut again = Command::new(&program);
+        // Discord's own install starts again from its launcher, which knows
+        // which build is current and carries the route that holds across
+        // Discord's updates.
+        let start = protoncord_hook::location::launcher_for(&program).unwrap_or(program);
+        let mut again = Command::new(&start);
         // What earlier routes left in Phoenix's environment.
         again.env_remove("PROTONCORD_IFEO_ROUTED");
-        if let Some(folder) = program.parent() {
+        if let Some(folder) = start.parent() {
             again.current_dir(folder);
         }
         again.spawn().map_err(|error| format!("cannot start Discord again: {error}"))?;
