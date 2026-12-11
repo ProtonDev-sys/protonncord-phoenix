@@ -97,9 +97,11 @@ pub fn startup_time(runs: usize) -> Result {
         for (mode, times) in &mut results {
             let clock = Instant::now();
             let pid = if *mode == "Phoenix" {
+                let data = phoenix::test_data()?;
+                phoenix::fresh_start(&data);
                 Command::new(files::phoenix()?)
                     .args(["--multi-instance", "--no-tray"])
-                    .env(phoenix::DATA_DIR, phoenix::test_data()?)
+                    .env(phoenix::DATA_DIR, data)
                     .spawn()
                     .map_err(|error| error.to_string())?
                     .id()

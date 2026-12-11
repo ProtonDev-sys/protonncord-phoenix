@@ -25,6 +25,12 @@ impl Phoenix {
     pub fn launch(home: &Path, environment: &[(&str, &str)]) -> Result<Self> {
         let launcher = files::release().join("protoncord.exe");
         let data = test_data()?;
+        // A check may give Phoenix a data folder of its own.
+        let used = environment
+            .iter()
+            .find(|(name, _)| *name == DATA_DIR)
+            .map_or_else(|| data.clone(), |(_, folder)| PathBuf::from(folder));
+        fresh_start(&used);
         let output = Command::new(&launcher)
             .args([
                 "--home",
@@ -86,6 +92,15 @@ pub const DATA_DIR: &str = "LIBDISCORD_DATA_DIR";
 /// the active one, is all a new folder needs to come up signed in. The
 /// folder is kept between tests, as a cache.
 ///
+/// Phoenix counts the starts of a build that never became stable and,
+/// from the third, starts the Electron client through Discord's launcher
+/// in its place: no test Phoenix, and the user's own Discord poked. Tests
+/// end Phoenix before it is stable, so each start clears the count of the
+/// folder it uses.
+pub fn fresh_start(data: &Path) {
+    let _ = fs::remove_file(data.join("boot-state"));
+}
+
 /// `LIBDISCORD_DATA_DIR`, when already set, is used as it is.
 pub fn test_data() -> Result<PathBuf> {
     if let Some(given) = std::env::var_os(DATA_DIR) {
