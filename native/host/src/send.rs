@@ -778,7 +778,7 @@ fn hook_files(
     names: &[String],
     files: Vec<Option<crate::drafts::File>>,
 ) -> Result<usize, String> {
-    let account = account().unwrap_or(0);
+    let account = sender(channel).unwrap_or(0);
     let mut hooked = Vec::new();
     for (index, data) in files.into_iter().enumerate() {
         let Some(data) = data else { continue };
@@ -855,7 +855,7 @@ fn encrypt_files(
     names: &[String],
     files: Vec<Option<crate::drafts::File>>,
 ) -> Result<usize, String> {
-    let account = account().ok_or(SESSION_UNAVAILABLE)?;
+    let account = sender(channel).ok_or(SESSION_UNAVAILABLE)?;
     if !policy::is_protected(account, channel) {
         return Err("the files were added in a protected conversation that no longer is".into());
     }
@@ -1288,6 +1288,11 @@ unsafe extern "C" fn transport_gate(
         let _ = std::panic::catch_unwind(|| crate::requests::after(out, changed));
     }
     let _ = std::panic::catch_unwind(|| crate::session::observe(client));
+    let _ = std::panic::catch_unwind(|| {
+        if crate::session::several() {
+            crate::session::note(client, &request_paths(request));
+        }
+    });
     let _ = std::panic::catch_unwind(|| guard_request(out, request));
     if !held {
         let _ = std::panic::catch_unwind(|| hold_uploads(request, Stage::Built, out));
@@ -1679,7 +1684,7 @@ fn seal_text(
     text: &str,
     body: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<usize, String> {
-    let account = account().ok_or(SESSION_UNAVAILABLE)?;
+    let account = sender(channel).ok_or(SESSION_UNAVAILABLE)?;
     if !policy::is_protected(account, channel) {
         return Err("the conversation is protected for another account".into());
     }
@@ -1820,7 +1825,7 @@ fn forward(
     (from, message): (u64, u64),
     body: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<usize, String> {
-    let account = account().ok_or(SESSION_UNAVAILABLE)?;
+    let account = sender(channel).ok_or(SESSION_UNAVAILABLE)?;
     if !policy::is_protected(account, channel) {
         return Err("the conversation is protected for another account".into());
     }
@@ -1944,7 +1949,7 @@ fn run_send_hooks(out: usize, request: usize) {
         return;
     };
     let Some((at, pointer, length)) = serialized_body(out) else { return };
-    let account = crate::session::account().unwrap_or(0);
+    let account = sender(channel).unwrap_or(0);
     if policy::is_protected(account, channel) || policy::channel_protected(channel) {
         return;
     }
@@ -2118,7 +2123,7 @@ fn guard_edit(value: usize, request: usize) {
     if text.is_empty() || looks_encrypted(&text) {
         return;
     }
-    let sealed = account().and_then(|account| {
+    let sealed = sender(channel).and_then(|account| {
         if !policy::is_protected(account, channel) {
             return None;
         }
@@ -2293,6 +2298,20 @@ pub(crate) const SESSION_UNAVAILABLE: &str =
 
 pub(crate) fn account() -> Option<u64> {
     crate::session::account()
+}
+
+/// The account a message to `channel` being made on this thread is sent
+/// as (see `sender_in`).
+pub(crate) fn sender(channel: u64) -> Option<u64> {
+    sender_in(polling_future(), channel)
+}
+
+/// The account the request of the executor future `future` (0 for none) is
+/// sent as. Phoenix keeps every signed-in account connected, so it is the
+/// one whose REST client the future holds, else the one that reaches the
+/// channel, not just the one its window shows.
+pub(crate) fn sender_in(future: usize, channel: u64) -> Option<u64> {
+    crate::session::account_in(future).or_else(|| crate::session::account_for(channel))
 }
 
 /// Downloads an attachment from Discord's CDN for `(channel, attachment_id)`.

@@ -111,6 +111,20 @@ pub(crate) fn channel_protected(channel: u64) -> bool {
     }
 }
 
+/// `channel_protected` without waiting, for Phoenix's UI thread: `None`
+/// while an update owns the write lock.
+pub(crate) fn try_channel_protected(channel: u64) -> Option<bool> {
+    let policy = match POLICY.try_read() {
+        Ok(policy) => policy,
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    Some(match &policy.state {
+        State::Ready(protected) => protected.iter().any(|&(_, protected)| protected == channel),
+        State::Loading | State::Unreadable(_) => true,
+    })
+}
+
 /// Every conversation protected for some account, or `None` while the
 /// list is not known.
 pub(crate) fn protected_channels() -> Option<Vec<u64>> {

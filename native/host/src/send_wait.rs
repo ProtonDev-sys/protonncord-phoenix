@@ -399,7 +399,6 @@ fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
     if send::looks_encrypted(&text) {
         return None;
     }
-    let account = crate::session::account()?;
     // While the list is not known every conversation is protected and
     // nothing can be told apart.
     let protected = policy::protected_channels()?;
@@ -421,6 +420,7 @@ fn work(future: usize, layout: Layout) -> Option<Box<dyn FnOnce() + Send>> {
         note_once(&UNNAMED, "a message's conversation cannot be told before its request starts; its plugins work on Discord's thread");
         return None;
     };
+    let account = send::sender_in(future, channel)?;
     let sealed = policy::is_protected(account, channel);
     if !sealed && (policy::channel_protected(channel) || !send::any_ahead()) {
         return None;

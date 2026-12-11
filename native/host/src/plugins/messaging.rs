@@ -501,7 +501,7 @@ pub(super) unsafe extern "C" fn post_file(
         else {
             return INVALID_ARGUMENT;
         };
-        let Some(account) = send::account() else {
+        let Some(account) = send::sender(channel) else {
             return INVALID_STATE;
         };
         match session::is_dm(channel) {
@@ -571,7 +571,7 @@ impl upload::Policy for Upload<'_> {
         if !(self.active)() {
             return Err(upload::Error::Cancelled);
         }
-        if send::account() != Some(self.account) {
+        if send::sender(self.channel) != Some(self.account) {
             return Err(upload::Error::ContextChanged);
         }
         Ok(protonncord_pcem::now())

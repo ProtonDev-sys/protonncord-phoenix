@@ -153,7 +153,7 @@ pub(crate) fn finish(owner: u64, request: u64, text: &str) -> Result<(), Status>
 }
 
 fn may_translate(key: Message, source: &str) -> bool {
-    translatable_content(key, source) && !policy::is_protected(key.account, key.channel)
+    translatable_content(key, source) && !policy::channel_protected(key.channel)
 }
 
 fn translatable_content(key: Message, source: &str) -> bool {
@@ -166,7 +166,7 @@ fn translatable_content(key: Message, source: &str) -> bool {
 
 fn action(key: Message, source: &str) -> Option<Action> {
     if !translatable_content(key, source)
-        || policy::try_is_protected(key.account, key.channel) != Some(false)
+        || policy::try_channel_protected(key.channel) != Some(false)
     {
         return None;
     }
@@ -251,7 +251,7 @@ fn row_translation(id: u64, channel: u64, source: &str) -> Option<(Arc<str>, Opt
             && key.account == account
             && key.channel == channel
             && entry.source.as_ref() == source
-            && !policy::is_protected(account, key.channel))
+            && !policy::channel_protected(key.channel))
         .then(|| entry.translation.clone().map(|translation| (translation, entry.built)))
         .flatten()
     })
@@ -284,7 +284,7 @@ fn replacement(id: u64, source: &str) -> Option<Arc<str>> {
         (key.id == id
             && key.account == account
             && entry.source.as_ref() == source
-            && !policy::is_protected(account, key.channel))
+            && !policy::channel_protected(key.channel))
         .then(|| entry.translation.clone())
         .flatten()
     })

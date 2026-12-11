@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
     sync::{
-        LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+        Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -1221,6 +1221,19 @@ pub(crate) fn invalidate_all() {
     window::refresh();
 }
 
+/// Lets rows that could not be opened try again at once: Phoenix now shows
+/// another account, which may open them.
+pub(crate) fn retry_unopened() {
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = cache.entries.len();
+    cache.entries.retain(|_, entry| !matches!(entry, Entry::Skip { .. }));
+    let changed = cache.entries.len() != before;
+    drop(cache);
+    if changed {
+        window::refresh();
+    }
+}
+
 /// Drops cached projections for `message` when its decrypted media bytes are
 /// evicted from `media::CACHE`, preventing stale 404 loopback URLs from
 /// leaving permanent grey boxes when the user scrolls back.
@@ -1241,9 +1254,11 @@ pub(crate) fn evict_message(message: u64) {
 // ---------------------------------------------------------------------------
 // Projection cache & worker pools
 
+/// A row's envelope. It names no account: the plugin opens a row with
+/// whichever account signed in here the message was sealed for, so a row
+/// projects the same whichever account Phoenix shows.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
-    account: u64,
     channel: u64,
     message: u64,
     author: u64,
@@ -1344,6 +1359,8 @@ impl Cache {
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
+/// Signalled whenever a pending projection finishes, for a row waiting on it.
+static READY: Condvar = Condvar::new();
 
 struct Job {
     generation: u64,
@@ -1438,9 +1455,7 @@ fn process_job(job: Job) {
         let Some(reg) = slot.as_ref().filter(|r| r.generation == generation) else {
             return;
         };
-        if crate::session::account() != Some(key.account)
-            || !CACHE.lock().unwrap_or_else(PoisonError::into_inner).pending(key, job.ticket)
-        {
+        if !CACHE.lock().unwrap_or_else(PoisonError::into_inner).pending(key, job.ticket) {
             return;
         }
         (reg.project)(key.channel, key.message, key.author, &job.envelope)
@@ -1454,6 +1469,7 @@ fn process_job(job: Job) {
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.pending(key, job.ticket) {
             cache.insert(key, Entry::Skip { generation, until: Instant::now() + RETRY_SKIP_TTL });
+            READY.notify_all();
         }
         return;
     };
@@ -1478,6 +1494,7 @@ fn process_job(job: Job) {
         crate::reveal::set_projected(generation, &job.envelope, &proj.text);
     }
     cache.insert(key, entry);
+    READY.notify_all();
     if !native {
         cache.rebuild_once.insert(key.message);
         drop(cache);
@@ -1892,7 +1909,6 @@ unsafe fn envelope_key<'a>(msg: *const u8) -> Option<(Key, &'a [u8], u64)> {
     }
     let author_id = unsafe { (author_arc as *const u8).add(layout.user_id).cast::<u64>().read() };
     let key = Key {
-        account: crate::session::account()?,
         channel: channel_id,
         message: message_id,
         author: author_id,
@@ -1924,117 +1940,135 @@ unsafe fn prepare_row(
     let Some((key, content_bytes, generation)) = (unsafe { envelope_key(msg) }) else {
         return (None, false);
     };
-    let message_id = key.message;
+    let swap = |arc_msg: usize, arc_prep: usize| {
+        // SAFETY: both slots were read above and are written back when the
+        // guard drops.
+        unsafe {
+            msg_slot.write(arc_msg);
+            prep_slot.write(arc_prep);
+        }
+        SwapGuard {
+            msg_slot,
+            msg_orig,
+            prep_slot,
+            prep_orig,
+        }
+    };
 
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let force_rebuild = cache.rebuild_once.remove(&message_id);
-    if let Some(entry) = cache.entries.get(&key) {
-        match entry {
-            Entry::Ready {
-                generation: g,
-                arc_msg,
-                arc_prep,
-            } if *g == generation => {
-                let (arc_msg, arc_prep) = (*arc_msg, *arc_prep);
+    let force_rebuild = cache.rebuild_once.remove(&key.message);
+    let mut waited = false;
+    loop {
+        match cache.entries.get(&key) {
+            Some(&Entry::Ready { generation: g, arc_msg, arc_prep }) if g == generation => {
                 cache.touch(key);
                 drop(cache);
-                unsafe {
-                    msg_slot.write(arc_msg);
-                    prep_slot.write(arc_prep);
-                }
-                return (
-                    Some(SwapGuard {
-                        msg_slot,
-                        msg_orig,
-                        prep_slot,
-                        prep_orig,
-                    }),
-                    force_rebuild,
-                );
+                return (Some(swap(arc_msg, arc_prep)), force_rebuild);
             }
-            Entry::Pending { generation: g, .. } if *g == generation => {
+            Some(Entry::Pending { generation: g, .. }) if *g == generation => {
                 return (None, force_rebuild);
             }
-            Entry::Native { generation: g } if *g == generation => {
+            Some(Entry::Native { generation: g }) if *g == generation => {
                 cache.touch(key);
                 return (None, force_rebuild);
             }
-            Entry::Skip {
-                generation: g,
-                until,
-            } if *g == generation && *until > Instant::now() => {
+            Some(Entry::Skip { generation: g, until }) if *g == generation && *until > Instant::now() => {
                 return (None, force_rebuild);
             }
-            Entry::ReadyJson(_) => {
-                if let Some(Entry::ReadyJson(payload)) = cache.entries.remove(&key) {
-                    let ticket = cache.begin(key, generation);
-                    drop(cache);
-                    if payload.generation == generation
-                        && let Some((arc_msg, arc_prep)) =
-                            unsafe { materialize(ops, msg, row_ctx, app_cx, &payload) }
-                    {
-                        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-                        if !cache.pending(key, ticket) {
-                            return (None, true);
-                        }
-                        cache.insert(
-                            key,
-                            Entry::Ready {
-                                generation,
-                                arc_msg,
-                                arc_prep,
-                            },
-                        );
-                        drop(cache);
-                        unsafe {
-                            msg_slot.write(arc_msg);
-                            prep_slot.write(arc_prep);
-                        }
-                        return (
-                            Some(SwapGuard {
-                                msg_slot,
-                                msg_orig,
-                                prep_slot,
-                                prep_orig,
-                            }),
-                            true,
-                        );
-                    }
-                    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !cache.pending(key, ticket) {
-                        return (None, true);
-                    }
-                    cache.insert(
-                        key,
-                        Entry::Skip {
-                            generation,
-                            until: Instant::now() + RETRY_SKIP_TTL,
-                        },
-                    );
-                    return (None, force_rebuild);
+            Some(Entry::ReadyJson(_)) => {
+                let Some(Entry::ReadyJson(payload)) = cache.entries.remove(&key) else {
+                    unreachable!("the entry was just seen");
+                };
+                let ticket = cache.begin(key, generation);
+                drop(cache);
+                let made = if payload.generation == generation {
+                    unsafe { materialize(ops, msg, row_ctx, app_cx, &payload) }
+                } else {
+                    None
+                };
+                let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                if !cache.pending(key, ticket) {
+                    return (None, true);
                 }
+                let Some((arc_msg, arc_prep)) = made else {
+                    cache.insert(key, Entry::Skip { generation, until: Instant::now() + RETRY_SKIP_TTL });
+                    return (None, force_rebuild);
+                };
+                cache.insert(key, Entry::Ready { generation, arc_msg, arc_prep });
+                drop(cache);
+                return (Some(swap(arc_msg, arc_prep)), true);
             }
             _ => {}
         }
+        if waited {
+            return (None, force_rebuild);
+        }
+        let Ok(envelope) = std::str::from_utf8(content_bytes) else {
+            return (None, force_rebuild);
+        };
+        let retry = matches!(
+            cache.entries.get(&key),
+            Some(Entry::Skip { generation: g, .. }) if *g == generation
+        );
+        let ticket = cache.begin(key, generation);
+        enqueue(Job {
+            generation,
+            key,
+            ticket,
+            envelope: envelope.to_owned(),
+            retry,
+        });
+        // A message's text opens in well under a millisecond. Waiting for it
+        // here draws a new row opened, where it would otherwise show its
+        // envelope's label for a frame or more. Files take longer, and a row
+        // that failed before would only fail again: those are drawn when
+        // their projection is done.
+        let budget = if retry || unsafe { attachment_count(msg) } != 0 { None } else { wait_budget() };
+        let Some(budget) = budget else {
+            return (None, force_rebuild);
+        };
+        let started = Instant::now();
+        cache = READY
+            .wait_timeout_while(cache, budget, |cache| cache.pending(key, ticket))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        spend(started.elapsed());
+        waited = true;
     }
-    let Ok(envelope) = std::str::from_utf8(content_bytes) else {
-        return (None, force_rebuild);
-    };
-    let retry = matches!(
-        cache.entries.get(&key),
-        Some(Entry::Skip { generation: g, .. }) if *g == generation
-    );
-    let ticket = cache.begin(key, generation);
-    let envelope = envelope.to_owned();
-    drop(cache);
-    enqueue(Job {
-        generation,
-        key,
-        ticket,
-        envelope,
-        retry,
-    });
-    (None, force_rebuild)
+}
+
+/// How many files the stored message `msg` has.
+///
+/// # Safety
+/// `msg` must point at a live Phoenix `Message`.
+unsafe fn attachment_count(msg: *const u8) -> usize {
+    // The attachments are a `Vec`: capacity, pointer, length.
+    unsafe { msg.add(message_layout().attachments + 0x10).cast::<usize>().read() }
+}
+
+/// The longest the UI thread waits for one new row's projection, and the
+/// most it waits in all within `WAIT_WINDOW`: opening a conversation full of
+/// encrypted rows never holds a frame up noticeably.
+const FIRST_WAIT: Duration = Duration::from_millis(8);
+const WAIT_BUDGET: Duration = Duration::from_millis(16);
+const WAIT_WINDOW: Duration = Duration::from_millis(100);
+
+/// When the current window of waiting started, and how much of it was spent.
+static WAITED: Mutex<(Option<Instant>, Duration)> = Mutex::new((None, Duration::ZERO));
+
+/// How long the UI thread may wait for a projection now, if at all.
+fn wait_budget() -> Option<Duration> {
+    let mut waited = WAITED.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if waited.0.is_none_or(|start| now.duration_since(start) >= WAIT_WINDOW) {
+        *waited = (Some(now), Duration::ZERO);
+    }
+    let left = WAIT_BUDGET.saturating_sub(waited.1);
+    (!left.is_zero()).then(|| left.min(FIRST_WAIT))
+}
+
+fn spend(time: Duration) {
+    WAITED.lock().unwrap_or_else(PoisonError::into_inner).1 += time;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2143,7 +2177,6 @@ mod tests {
 
     fn key(message: u64) -> Key {
         Key {
-            account: 3,
             channel: 1,
             message,
             author: 2,
@@ -2185,7 +2218,7 @@ mod tests {
         let mut cache = Cache::default();
         let old = cache.begin(key(1), 7);
         assert!(cache.pending(key(1), old));
-        assert!(!cache.pending(Key { account: 4, ..key(1) }, old));
+        assert!(!cache.pending(Key { channel: 4, ..key(1) }, old));
         cache.entries.clear();
         assert!(!cache.pending(key(1), old));
         let new = cache.begin(key(1), 7);

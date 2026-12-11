@@ -497,9 +497,10 @@ const ATTACHMENT_SIZE_FIELD: usize = 0x210;
 const MAX_ATTACHMENTS: usize = 10;
 
 /// Whether a conversation's messages are not a plugin's to read: Secure
-/// Messaging protects it, or that is not known.
+/// Messaging protects it for any signed-in account (its rows open with
+/// any of their keys), or that is not known.
 pub(crate) fn protected(account: u64, channel_id: u64) -> bool {
-    account == 0 || crate::policy::try_is_protected(account, channel_id) != Some(false)
+    account == 0 || crate::policy::try_channel_protected(channel_id) != Some(false)
 }
 
 /// Discord's `ADMINISTRATOR` and `MANAGE_MESSAGES` permissions.

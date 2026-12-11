@@ -696,6 +696,6 @@ export_plugin! {
     type: Questify,
     id: "protonncord.questify",
     name: "Questify",
-    version: "0.4.7",
+    version: "0.4.8",
     capabilities: ["quests", "settings", "storage", "tasks"]
 }
