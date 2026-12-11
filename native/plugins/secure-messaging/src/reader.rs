@@ -2,7 +2,7 @@
 //! records Phoenix may show decrypted, and the encrypted files they carry.
 use super::*;
 use pcem::attachment::{self, Bundle, OpenFile};
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -213,44 +213,4 @@ fn download_files(
 ) -> Result<Vec<OpenFile>> {
     download_files_with_ids(bundle, rows, channel, author, active, download)
         .map(|items| items.into_iter().map(|(_, file)| file).collect())
-}
-
-/// What Phoenix shows in place of each verified envelope in `accepted`.
-pub(super) fn revealed(
-    state: &State,
-    local: &str,
-    channel: &str,
-    accepted: &[DiscordMessage],
-) -> Vec<(String, Zeroizing<String>)> {
-    accepted
-        .iter()
-        .filter_map(|message| {
-            let input = message.incoming(channel)?;
-            let envelope = pcem::Envelope::parse(input.content, channel, input.author).ok()?;
-            let plain = Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
-            Some((input.content.to_owned(), display(&plain)?))
-        })
-        .collect()
-}
-
-/// The chat text for a decrypted body: its text, or a brief placeholder when
-/// an attachment-only message is still decrypting in the background.
-pub(super) fn display(plain: &str) -> Option<Zeroizing<String>> {
-    let content = attachment::parse(plain).ok()?;
-    let mut text = Zeroizing::new(content.text.clone());
-    if text.is_empty()
-        && let Some(bundle) = &content.bundle
-    {
-        let _ = match bundle.count() {
-            1 => write!(text, "📎 Encrypted file · decrypting…"),
-            n => write!(text, "📎 {n} encrypted files · decrypting…"),
-        };
-    }
-    for name in &content.stickers {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        let _ = write!(text, "Sticker · {name}");
-    }
-    (!text.is_empty()).then_some(text)
 }

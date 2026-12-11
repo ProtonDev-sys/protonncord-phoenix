@@ -212,10 +212,9 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     let sent = account.seal_text(channel, "first").unwrap();
     let original = row("1250000000000000010", user, &sent, 0);
     let edited = format!("PCEA2:second <@{peer}>");
-    let (wire, shown) = account.seal_edit(channel, &original, &edited, dm).unwrap();
+    let wire = account.seal_edit(channel, &original, &edited, dm).unwrap();
     let (envelope, plain) = read(&wire);
     assert_eq!(attachment::parse(&plain).unwrap().text, edited);
-    assert_eq!(shown.as_deref().map(String::as_str), Some(edited.as_str()));
     assert!(envelope.counter() > read(&sent).0.counter() && !wire.contains("second"));
     assert_eq!(envelope.mentions(), [peer.to_owned()]);
     // The editor opens with what was written, before and after the edit.
@@ -230,6 +229,9 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     assert_eq!(accept(vec![original.clone()]).len(), 1);
     assert_eq!(accept(vec![after]).len(), 1);
     assert!(accept(vec![original.clone()]).is_empty());
+    assert_eq!(open(&reader_state, 1250000000000000010, &sent), None);
+    assert_eq!(open(&reader_state, 1250000000000000010, &wire), Some(edited.clone()));
+    assert_eq!(open(&reader_state, 1250000000000000011, &wire), None);
 
     // Files and stickers survive an edit, and a caption can be removed.
     let file = attachment::File { name: "a.txt", mime: "text/plain", data: b"x", spoiler: false };
@@ -239,7 +241,7 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     // Its editor holds the caption alone, not the files' placeholders.
     assert_eq!(open(&account.state, 1250000000000000011, &with_file).as_deref(), Some("caption"));
     for text in ["new caption", ""] {
-        let (wire, _) = account.seal_edit(channel, &original_file, text, dm).unwrap();
+        let wire = account.seal_edit(channel, &original_file, text, dm).unwrap();
         let content = attachment::parse(&read(&wire).1).unwrap();
         assert_eq!(content.text, text);
         assert!(content.bundle.unwrap().open(channel, user, &blobs).is_ok());
@@ -249,11 +251,10 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     let rich = account
         .seal_body(channel, &format!("PCER2:{}", json!(["hi", null, stickers])), &[])
         .unwrap();
-    let (wire, shown) = account
+    let wire = account
         .seal_edit(channel, &row("1250000000000000012", user, &rich, 0), "", dm)
         .unwrap();
     assert_eq!(read(&wire).1, format!("PCER2:{}", json!(["", null, stickers])));
-    assert_eq!(shown.as_deref().map(String::as_str), Some("Sticker · wave"));
     assert_eq!(open(&account.state, 1250000000000000012, &rich).as_deref(), Some("hi"));
     assert_eq!(open(&account.state, 1250000000000000012, &wire).as_deref(), Some(""));
 
@@ -600,4 +601,14 @@ fn verified_history_never_rebinds_a_known_record_or_rolls_back_an_edit() {
     let (changed, accepted) = revalidate(vec![edit.clone(), edit.clone()]);
     assert!(!changed && accepted == std::slice::from_ref(&edit));
     assert_eq!(restored.send_counter, state.send_counter);
+
+    // Rendering uses the same saved decisions even without a server edit
+    // timestamp in the native row. Only the current edit may show plaintext.
+    let project = |row: DiscordMessage| {
+        crate::open_row(&restored, local, channel.parse().unwrap(), author,
+            row.id.parse().unwrap(), &row.content)
+    };
+    assert!(matches!(project(edit), Some(crate::Row::Opened(_))));
+    assert!(matches!(project(record(id, 0, None)), Some(crate::Row::Misplaced)));
+    assert!(matches!(project(record("1250000000000000010", 2, None)), Some(crate::Row::Misplaced)));
 }

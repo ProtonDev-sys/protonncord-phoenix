@@ -212,11 +212,6 @@ impl Keys {
             .map(|(_, state)| state.clone())
     }
 
-    /// The state of whichever account is open.
-    fn current(&self) -> Option<(u64, Arc<State>)> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
     fn set(&self, value: Option<(u64, Arc<State>)>) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = value;
     }
@@ -332,22 +327,24 @@ impl Account {
 
     /// Seals `text` as the new text of `original`, one of this account's own
     /// encrypted messages, keeping its files and stickers, and returns the
-    /// envelope with the chat text it shows. The rules are the Electron
-    /// client's, so both clients accept and refuse the same edits.
+    /// envelope. Phoenix and Electron apply the same edit rules.
     fn seal_edit(
         &mut self,
         channel: &str,
         original: &DiscordMessage,
         text: &str,
         group_membership: impl FnOnce() -> Result<Snapshot>,
-    ) -> Result<(String, Option<zeroize::Zeroizing<String>>)> {
+    ) -> Result<String> {
         const UNREADABLE: &str = "This message could not be authenticated, so it cannot be edited";
         let local = self.user.to_string();
         if original.author.id != local {
             return Err("Only your own encrypted messages can be edited");
         }
-        let input = original.incoming(channel).ok_or(UNREADABLE)?;
+        let mut input = original.incoming(channel).ok_or(UNREADABLE)?;
         let envelope = pcem::Envelope::parse(&original.content, channel, &local).map_err(|_| UNREADABLE)?;
+        if !self.state.check_row(&mut input, &envelope) {
+            return Err(UNREADABLE);
+        }
         let plain = zeroize::Zeroizing::new(
             self.state.open_message(&local, &input, &envelope).map_err(|_| UNREADABLE)?,
         );
@@ -382,7 +379,7 @@ impl Account {
         if pcem::Envelope::parse(&sealed, channel, &local).map_or(true, |next| next.counter() <= envelope.counter()) {
             return Err("This message was sent with a newer counter, so it cannot be edited here");
         }
-        Ok((sealed, reader::display(&body)))
+        Ok(sealed)
     }
 }
 
@@ -605,6 +602,11 @@ impl Shared {
         if slot.as_ref().is_some_and(|account| account.user != user) {
             *slot = None;
             self.keys.set(None);
+            self.recent_sent.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.channels.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.member_page.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            *self.focus.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
         if slot.is_none() {
             let user_id = user.to_string();
@@ -1050,20 +1052,6 @@ impl Shared {
         Ok(())
     }
 
-    /// Phoenix's render-time decryptor: what to show for `text`, an envelope
-    /// drawn in conversation `hint` (0 when unknown). It runs on Phoenix's UI
-    /// thread, so it reads the published keys and never takes the account
-    /// lock; before the vault opens, the row projection reveals the envelope.
-    fn decrypt_inline(&self, hint: u64, text: &str) -> Option<String> {
-        if text.starts_with(pcem::ANNOUNCEMENT) {
-            // Only a well-formed announcement is folded into the label: other
-            // text behind the prefix stays readable.
-            return pcem::is_wire(text).then(|| "🔑 Shared a Secure Messaging key".to_owned());
-        }
-        let (user, state) = self.keys.current()?;
-        inline_text(&state, &user.to_string(), hint, text)
-    }
-
     fn seal(&self, user: u64, channel: u64, text: &str) -> Result<String> {
         // Check the live membership immediately before a group send. The
         // account lock serializes the check with a concurrent trust change.
@@ -1228,15 +1216,7 @@ impl Shared {
         let plain = match open_row(&state, &local, channel, &author, message_id, envelope_str)? {
             Row::Opened(plain) => plain,
             Row::Misplaced => {
-                return Some(
-                    serde_json::json!({
-                        "text": MISPLACED,
-                        "attachments": [],
-                        "replace_attachments": false,
-                        "row_only": true,
-                    })
-                    .to_string(),
-                );
+                return Some(row_json(MISPLACED, None, 0));
             }
         };
         drop(state);
@@ -1263,14 +1243,7 @@ impl Shared {
             text.push_str(name);
         }
         let Some(bundle) = &content.bundle else {
-            return Some(
-                serde_json::json!({
-                    "text": text,
-                    "attachments": [],
-                    "replace_attachments": false,
-                })
-                .to_string(),
-            );
+            return Some(row_json(&text, None, 0));
         };
         // Fast path: if this bundle was just sealed locally by the sender, serve
         // it directly from our zeroizing RAM cache with zero network round-trips.
@@ -1377,9 +1350,6 @@ impl Shared {
             }
             attachments_json.push(serde_json::Value::Object(obj));
         }
-        if !text.is_empty() {
-            let _ = self.messaging.reveal(envelope_str, &text);
-        }
         let voice_flag = if attachments_json.len() == 1
             && attachments_json[0].get("duration_secs").is_some()
             && attachments_json[0].get("waveform").is_some()
@@ -1388,15 +1358,7 @@ impl Shared {
         } else {
             0u32
         };
-        Some(
-            serde_json::json!({
-                "text": text,
-                "attachments": attachments_json,
-                "replace_attachments": true,
-                "flags": voice_flag,
-            })
-            .to_string(),
-        )
+        Some(row_json(&text, Some(attachments_json), voice_flag))
     }
 
     /// Seals a message the user sends with attachments from Phoenix's
@@ -1478,10 +1440,7 @@ impl Shared {
 
     fn encrypt(&self, user: u64, channel: u64, message: &str) -> Option<String> {
         match self.seal(user, channel, message) {
-            Ok(envelope) => {
-                let _ = self.messaging.reveal(&envelope, message);
-                Some(envelope)
-            }
+            Ok(envelope) => Some(envelope),
             Err(error) => {
                 self.report(Err(error));
                 None
@@ -1502,12 +1461,7 @@ impl Shared {
     /// saves `text` in Phoenix's message editor.
     fn edit(&self, user: u64, channel: u64, message: u64, text: &str) -> Option<String> {
         match self.seal_edit(user, channel, message, text) {
-            Ok((envelope, shown)) => {
-                if let Some(shown) = shown {
-                    let _ = self.messaging.reveal(&envelope, &shown);
-                }
-                Some(envelope)
-            }
+            Ok(envelope) => Some(envelope),
             Err(error) => {
                 self.report(Err(error));
                 None
@@ -1521,7 +1475,7 @@ impl Shared {
         channel: u64,
         message: u64,
         text: &str,
-    ) -> Result<(String, Option<zeroize::Zeroizing<String>>)> {
+    ) -> Result<String> {
         const MISSING: &str = "The message being edited could not be loaded";
         // The server's copy decides what is being edited: the files it holds
         // and the counter a peer has already seen for this message.
@@ -1646,19 +1600,20 @@ impl Shared {
         let mut next = account.state.clone();
         let (changed, accepted) =
             reader::accept_history(&mut next, local, channel_id, &known_participants, messages);
-        if (changed || account.write_failed) && account.save(next).is_err() {
-            account.history = None;
-            return false;
-        }
-        let shown = reader::revealed(&account.state, local, channel_id, &accepted);
-        if focused {
+        // A replacement announcement changes what open_message will trust.
+        // Retire even cached rows and in-flight projections on that transition.
+        let trust_changed = next.trusted_peers.iter().any(|(id, peer)| {
+            peer.key_changed && account.state.trusted_peers.get(id).is_some_and(|old| !old.key_changed)
+        });
+        let saved = !(changed || account.write_failed) || account.save(next).is_ok();
+        if focused && saved {
             account.history = Some((channel, accepted));
         }
         drop(slot);
-        for (envelope, text) in &shown {
-            let _ = self.messaging.reveal(envelope, text);
+        if trust_changed {
+            let _ = self.messaging.invalidate_projections();
         }
-        true
+        saved
     }
 
     fn report(&self, result: Result<String>) {
@@ -2065,7 +2020,7 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
         return None;
     }
     let id = message.to_string();
-    let input = Incoming {
+    let mut input = Incoming {
         channel,
         author: local,
         message: &id,
@@ -2073,6 +2028,9 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
         created: (message >> 22) + 1_420_070_400_000,
         edited: None,
     };
+    if !state.check_row(&mut input, &envelope) {
+        return None;
+    }
     let plain = zeroize::Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
     let content = pcem::attachment::parse(&plain).ok()?;
     content.detached.is_none().then_some(content.text)
@@ -2093,6 +2051,31 @@ fn shown_text(full: &str) -> String {
         end -= 1;
     }
     format!("{}\n[First 48 KiB shown]", &full[..end])
+}
+
+/// A markdown preview has no reliable author, channel or message ID. It may
+/// show a label, never the contents of a matching envelope from another row.
+fn inline_label(wire: &str) -> Option<String> {
+    if !pcem::is_wire(wire) {
+        return None;
+    }
+    Some(if wire.starts_with(pcem::ANNOUNCEMENT) {
+        "🔑 Shared a Secure Messaging key"
+    } else {
+        "🔒 Encrypted message"
+    }.to_owned())
+}
+
+/// Keep all decrypted content scoped to its authenticated row, including
+/// captions, detached text and files. An empty replacement clears the PCAF.
+fn row_json(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32) -> String {
+    serde_json::json!({
+        "text": text,
+        "row_only": true,
+        "replace_attachments": files.is_some(),
+        "attachments": files.unwrap_or_default(),
+        "flags": flags,
+    }).to_string()
 }
 
 /// What a message row's envelope is to the account.
@@ -2116,7 +2099,7 @@ fn open_row(state: &State, local: &str, channel: u64, author: &str, message: u64
     let id = message.to_string();
     let opened = pcem::Envelope::parse(wire, &cid, author).ok().and_then(|envelope| {
         let posted = (message >> 22) + 1_420_070_400_000;
-        let input = Incoming {
+        let mut input = Incoming {
             channel: &cid,
             author,
             message: &id,
@@ -2124,24 +2107,20 @@ fn open_row(state: &State, local: &str, channel: u64, author: &str, message: u64
             created: if pcem::timestamp(posted) { posted } else { envelope.timestamp() },
             edited: None,
         };
+        if !state.check_row(&mut input, &envelope) {
+            return None;
+        }
         state.open_message(local, &input, &envelope).ok()
     });
     match opened {
         Some(plain) => Some(Row::Opened(zeroize::Zeroizing::new(plain))),
-        // The render-time decryptor only sees the envelope, not its row: what
-        // it would draw there under the wrong name is replaced.
-        None => inline_text(state, local, channel, wire).map(|shown| {
-            drop(zeroize::Zeroizing::new(shown));
-            Row::Misplaced
-        }),
+        None => opens_elsewhere(state, local, channel, wire).then_some(Row::Misplaced),
     }
 }
 
-/// The chat text for envelope `text` drawn in conversation `hint` (0 when
-/// unknown), if this account can authenticate and open it. It cannot tell
-/// who posted the envelope or where; `open_row` does.
-fn inline_text(state: &State, local: &str, hint: u64, text: &str) -> Option<String> {
-    let local = local.to_owned();
+/// Distinguish a misplaced copy from unknown ciphertext for the warning.
+/// Never return plaintext found under a different author or channel.
+fn opens_elsewhere(state: &State, local: &str, hint: u64, text: &str) -> bool {
     let hint = (hint != 0).then(|| hint.to_string());
     let channels = hint
         .iter()
@@ -2149,9 +2128,9 @@ fn inline_text(state: &State, local: &str, hint: u64, text: &str) -> Option<Stri
     for channel in channels {
         // PCEM2/3 omit the author from the wire, so the signing key picks
         // who to try; PCEM1 names its author.
-        let senders = match pcem::Envelope::parse(text, channel, &local) {
-            Ok(probe) => state.senders(&local, probe.fingerprint()),
-            Err(_) => std::iter::once(local.clone())
+        let senders = match pcem::Envelope::parse(text, channel, local) {
+            Ok(probe) => state.senders(local, probe.fingerprint()),
+            Err(_) => std::iter::once(local.to_owned())
                 .chain(state.trusted_peers.keys().cloned())
                 .collect(),
         };
@@ -2167,13 +2146,13 @@ fn inline_text(state: &State, local: &str, hint: u64, text: &str) -> Option<Stri
                 created: envelope.timestamp(),
                 edited: None,
             };
-            if let Ok(plain) = state.open_message(&local, &input, &envelope) {
-                let plain = zeroize::Zeroizing::new(plain);
-                return reader::display(&plain).map(|shown| shown.as_str().to_owned());
+            if let Ok(plain) = state.open_message(local, &input, &envelope) {
+                drop(zeroize::Zeroizing::new(plain));
+                return true;
             }
         }
     }
-    None
+    false
 }
 
 /// Parses display `(width, height)` from an MP4/MOV (`tkhd`) or WebM/MKV
@@ -2519,39 +2498,24 @@ mod inline_tests {
     }
 
     #[test]
-    fn decrypts_as_drawn_from_trusted_senders_only() {
-        let now = pcem::now();
-        let mut state = State::new(identity());
-        let snapshot = Snapshot { kind: Kind::Dm, participant_user_ids: vec![BOB.into()] };
-        state.configure(CHANNEL, snapshot.clone(), &snapshot.participant_user_ids).unwrap();
-        let bob = identity();
-        let bob_public = bob.public(BOB).unwrap();
-        state.observe_announcement(bob_public.clone(), now, now, now);
-        state.verify(BOB, &bob_public.fingerprint).unwrap();
-        let alice = state.identity.public(ALICE).unwrap();
-        let channel: u64 = CHANNEL.parse().unwrap();
-
-        let from_bob = pcem::encrypt(&bob, BOB, CHANNEL, std::slice::from_ref(&alice), "hi alice", &[], now, 1).unwrap();
-        assert_eq!(inline_text(&state, ALICE, channel, &from_bob).as_deref(), Some("hi alice"));
-        // Without the on-screen channel, configured conversations are tried.
-        assert_eq!(inline_text(&state, ALICE, 0, &from_bob).as_deref(), Some("hi alice"));
-
-        let own = pcem::encrypt(&state.identity, ALICE, CHANNEL, &[bob_public], "hi bob", &[], now, 2).unwrap();
-        assert_eq!(inline_text(&state, ALICE, channel, &own).as_deref(), Some("hi bob"));
-
-        let (descriptor, _) = pcem::attachment::seal(
-            CHANNEL, BOB, "",
-            &[pcem::attachment::File { name: "a.txt", mime: "text/plain", data: b"x", spoiler: false }],
-        )
-        .unwrap();
-        let file = pcem::encrypt(&bob, BOB, CHANNEL, std::slice::from_ref(&alice), &descriptor, &[], now, 3).unwrap();
-        assert!(inline_text(&state, ALICE, channel, &file).is_some_and(|t| t.starts_with("📎 Encrypted file")));
-
-        // An unverified sender, or the right sender in another conversation.
-        let mallory = identity();
-        let forged = pcem::encrypt(&mallory, MALLORY, CHANNEL, &[alice], "trust me", &[], now, 1).unwrap();
-        assert_eq!(inline_text(&state, ALICE, channel, &forged), None);
-        assert_eq!(inline_text(&state, ALICE, 1300000000000000001, &from_bob).as_deref(), Some("hi alice"));
+    fn previews_never_show_plaintext_and_projections_stay_on_their_row() {
+        let alice = identity();
+        let bob = identity().public(BOB).unwrap();
+        let secret = "https://example.org/private?token=secret";
+        let wire = pcem::encrypt(&alice, ALICE, CHANNEL, &[bob], secret, &[], pcem::now(), 1).unwrap();
+        assert_eq!(inline_label(&wire).as_deref(), Some("🔒 Encrypted message"));
+        assert_eq!(inline_label(&pcem::announce(&alice, ALICE).unwrap()).as_deref(),
+            Some("🔑 Shared a Secure Messaging key"));
+        assert_eq!(inline_label("PCEK1:ordinary text"), None);
+        assert_eq!(inline_label("PCEM3:ordinary text"), None);
+        for files in [None, Some(vec![serde_json::json!({"filename": "a.txt"})])] {
+            let raw = row_json(secret, files.clone(), 0);
+            let row: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(row["text"], secret);
+            assert_eq!(row["row_only"], true);
+            assert_eq!(row["replace_attachments"], files.is_some());
+            assert_eq!(row["attachments"], serde_json::json!(files.unwrap_or_default()));
+        }
     }
 
     #[test]
@@ -2605,13 +2569,10 @@ mod inline_tests {
         keys.set(Some((7, state.clone())));
         let _held = account.lock().unwrap();
         // Phoenix's UI thread reads these without the account lock.
-        let (user, current) = keys.current().unwrap();
-        assert_eq!(user, 7);
-        assert!(Arc::ptr_eq(&current, &state));
-        assert!(keys.get(7).is_some());
+        assert!(Arc::ptr_eq(&keys.get(7).unwrap(), &state));
         assert!(keys.get(8).is_none());
         keys.set(None);
-        assert!(keys.current().is_none());
+        assert!(keys.get(7).is_none());
     }
 }
 
@@ -2806,19 +2767,10 @@ impl Plugin for SecureMessaging {
             .set_encryptor(move |user, channel, text| {
                 shared.upgrade()?.encrypt(user, channel, text)
             })?;
-        // Envelopes decrypt as Phoenix draws them, in any configured
-        // conversation, without opening the lock menu first.
-        let decrypting = Arc::downgrade(&self.shared);
-        if self
-            .shared
-            .messaging
-            .set_decryptor(move |hint, text| decrypting.upgrade()?.decrypt_inline(hint, text))
-            .is_err()
-        {
-            self.shared.host.log(
-                LogLevel::WARN,
-                "Phoenix has no render-time decryption hook; messages show decrypted after the history check",
-            );
+        // Markdown has no authenticated author or message ID. Only the row
+        // projector may draw the plaintext, even for messages we just sent.
+        if self.shared.messaging.set_decryptor(|_, text| inline_label(text)).is_err() {
+            self.shared.host.log(LogLevel::WARN, "Phoenix cannot label encrypted previews");
         }
         let projecting = Arc::downgrade(&self.shared);
         if self
@@ -2833,7 +2785,7 @@ impl Plugin for SecureMessaging {
         {
             self.shared.host.log(
                 LogLevel::WARN,
-                "Phoenix has no native projection hook; attachments and embeds will not render inline",
+                "Phoenix has no native projection hook; encrypted messages will stay hidden",
             );
         }
         let sealing = Arc::downgrade(&self.shared);

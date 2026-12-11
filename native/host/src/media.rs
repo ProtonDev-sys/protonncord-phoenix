@@ -2,7 +2,7 @@
 //! attachments (images, videos, audio, and files).
 //!
 //! Plaintext bytes live strictly in memory, zeroized on eviction or plugin
-//! unload, bound to `127.0.0.1:0` and gated by a 256-bit random token.
+//! unload, bound to `127.0.0.1:0` and gated by a fresh 256-bit random token per registration.
 //! Supports `GET`, `HEAD`, and `Range: bytes=...` so Phoenix's native image
 //! loader, video player, audio player, and download handler work natively.
 //!
@@ -59,6 +59,7 @@ struct Key {
 
 struct Entry {
     owner: u64,
+    token: Zeroizing<String>,
     name: String,
     mime: String,
     data: Zeroizing<Vec<u8>>,
@@ -101,8 +102,12 @@ impl Cache {
         evicted_messages
     }
 
-    fn get(&mut self, key: &Key) -> Option<Arc<Entry>> {
-        let entry = self.entries.get(key)?.clone();
+    fn get(&mut self, key: &Key, token: &str) -> Option<Arc<Entry>> {
+        let entry = self.entries.get(key)?;
+        if token.len() != entry.token.len() || !bool::from(token.as_bytes().ct_eq(entry.token.as_bytes())) {
+            return None;
+        }
+        let entry = entry.clone();
         if self.order.back() != Some(key) {
             self.order.retain(|k| k != key);
             self.order.push_back(*key);
@@ -212,8 +217,12 @@ pub(crate) fn register(
     let server = ensure_server()?;
     let safe_name = sanitize_name(name);
     let safe_mime = sanitize_mime(mime);
+    // A URL given to a viewer must authorize only this file, even after an
+    // edit or an account change reuses the same message and attachment slot.
+    let token = Zeroizing::new(random_token().map_err(|_| "no randomness for a media URL")?);
     let entry = Arc::new(Entry {
         owner,
+        token: token.clone(),
         name: safe_name.clone(),
         mime: safe_mime,
         data: Zeroizing::new(bytes),
@@ -229,7 +238,7 @@ pub(crate) fn register(
     Ok(format!(
         "http://127.0.0.1:{}/{}/{}/{}/{}/{}",
         server.port,
-        server.token,
+        token.as_str(),
         channel,
         message,
         index,
@@ -338,6 +347,12 @@ fn read_chunked(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: usize) -> 
             return false;
         }
     }
+}
+
+/// Drop previously issued file URLs along with the projections that own
+/// them. Draft uploads have a separate lifetime and cache.
+pub(crate) fn clear_decrypted() {
+    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Cache::default();
 }
 
 pub(crate) fn revoke_generation(owner: u64) {
@@ -560,7 +575,7 @@ fn handle_connection(mut stream: TcpStream, expected_token: &str) -> std::io::Re
             write_simple(&mut stream, "405 Method Not Allowed")?;
             return Ok(());
         }
-        let Some(key) = parse_authorized_path(path, expected_token) else {
+        let Some((key, token)) = parse_media_path(path) else {
             crate::log("media", "WARN", &format!("404 unauthorized path (segments={})", path.split('/').count()));
             write_simple(&mut stream, "404 Not Found")?;
             return Ok(());
@@ -568,7 +583,7 @@ fn handle_connection(mut stream: TcpStream, expected_token: &str) -> std::io::Re
         let entry = CACHE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&key);
+            .get(&key, token);
         let Some(entry) = entry else {
             crate::log("media", "WARN", &format!("404 cache miss ch={} msg={} idx={}", key.channel, key.message, key.index));
             write_simple(&mut stream, "404 Not Found")?;
@@ -1076,23 +1091,14 @@ fn write_simple(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn parse_authorized_path(path: &str, expected_token: &str) -> Option<Key> {
+fn parse_media_path(path: &str) -> Option<(Key, &str)> {
     let mut parts = path.trim_start_matches('/').split('/');
     let token = parts.next()?;
-    if token.len() != expected_token.len()
-        || !bool::from(token.as_bytes().ct_eq(expected_token.as_bytes()))
-    {
-        return None;
-    }
     let channel = parts.next()?.parse().ok()?;
     let message = parts.next()?.parse().ok()?;
     let index = parts.next()?.parse().ok()?;
     // Filename tail is optional/ignored for lookup (used by Phoenix for extension hints).
-    Some(Key {
-        channel,
-        message,
-        index,
-    })
+    Some((Key { channel, message, index }, token))
 }
 
 fn parse_range(header: &str, total: usize) -> Option<(usize, usize)> {
@@ -1170,7 +1176,7 @@ mod tests {
         assert_eq!(body, b"456789");
 
         // Wrong token must 404.
-        let bad_url = url.replacen(&SERVER.get().unwrap().as_ref().unwrap().token, &"0".repeat(64), 1);
+        let bad_url = url.replacen(url.split('/').nth(3).unwrap(), &"0".repeat(64), 1);
         let (hdr, _) = http_get(&bad_url, "");
         assert!(hdr.starts_with("HTTP/1.1 404 Not Found"));
 
@@ -1178,6 +1184,22 @@ mod tests {
         revoke_generation(999);
         let (hdr, _) = http_get(&url, "");
         assert!(hdr.starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn a_media_url_authorizes_only_one_registration() {
+        let file = |index, bytes: &[u8]| {
+            register(996, 14, 24, index, "a.txt", "text/plain", bytes.to_vec()).unwrap()
+        };
+        let first = file(0, b"first");
+        let second = file(1, b"second");
+        let other = first.replace("/14/24/0/", "/14/24/1/");
+        assert!(http_get(&other, "").0.starts_with("HTTP/1.1 404"));
+        assert_eq!(http_get(&second, "").1, b"second");
+        let replacement = file(0, b"replacement");
+        assert!(http_get(&first, "").0.starts_with("HTTP/1.1 404"));
+        assert_eq!(http_get(&replacement, "").1, b"replacement");
+        revoke_generation(996);
     }
 
     /// Sends exactly `request` and returns the status line of the answer.

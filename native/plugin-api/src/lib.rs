@@ -2528,11 +2528,10 @@ impl Messaging {
     }
 
     /// Registers a background message projector invoked when Phoenix renders a
-    /// PCEM message row. Returns JSON `{ text, attachments, embed_urls, replace_attachments }`.
-    /// `text` may be at most 256 KiB. With `"row_only": true` the text is
-    /// drawn on that row alone, without attachments or embeds, and is not
-    /// what the envelope shows elsewhere: for a row whose envelope is not the
-    /// message its author wrote there.
+    /// PCEM message row. Return JSON `{ text, attachments, replace_attachments, flags, row_only }`.
+    /// Set `row_only` to true for private text so it stays on the authenticated
+    /// row, including captions and files. Text is limited to 256 KiB.
+    /// Legacy `embed_urls` are ignored. The host requests no link previews.
     pub fn set_projector(
         self,
         projector: impl Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync + 'static,
