@@ -685,6 +685,7 @@ pub(crate) fn flush_cache() {
         .take();
     if let Some((path, text)) = pending {
         sites::write(&path, &text);
+        crate::knowledge::save();
     }
 }
 

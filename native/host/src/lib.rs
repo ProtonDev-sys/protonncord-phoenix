@@ -22,6 +22,7 @@ mod fonts;
 mod events;
 mod header;
 mod hover_bar;
+mod knowledge;
 mod quick_reactions;
 mod media;
 mod member_lists;
@@ -434,4 +435,22 @@ fn run() -> io::Result<()> {
     );
     update::start(&local);
     Ok(())
+}
+
+/// The Windows Phoenix builds on this machine the search is tested
+/// against: the reference builds, the last 2.0.100863 Discord kept, and the
+/// installed Discord.
+#[cfg(test)]
+pub(crate) fn windows_builds() -> Vec<std::path::PathBuf> {
+    let backup = std::env::var_os("USERPROFILE").map(|home| {
+        std::path::PathBuf::from(home)
+            .join(".protonncord/phoenix-backup/2.0.100863-development/DiscordDevelopment.exe")
+    });
+    protoncord_hook::builds::all()
+        .into_iter()
+        .filter(|(target, _)| target == "win-x64")
+        .map(|(_, path)| path)
+        .chain(backup.filter(|path| path.is_file()))
+        .chain(protoncord_hook::builds::installed())
+        .collect()
 }

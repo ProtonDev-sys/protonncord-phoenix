@@ -8,7 +8,7 @@ mod field;
 mod gpui;
 pub(crate) mod native;
 pub(crate) use gpui::{
-    DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel,
+    DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel, composer_row,
 };
 pub(crate) use gpui::{empty_element, quest_home};
 pub(crate) mod locate;
@@ -390,6 +390,14 @@ pub(crate) fn toggle_composer_menu(plugin: &str, channel: u64) -> bool {
         *open = Some(key);
         true
     }
+}
+
+/// The composer menu that is open, as its plugin and conversation.
+pub(crate) fn opened_composer_menu() -> Option<(String, u64)> {
+    OPEN_COMPOSER_MENU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Closes `plugin`'s composer menu for `channel`, if that is the one open.

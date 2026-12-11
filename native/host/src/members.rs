@@ -45,7 +45,7 @@ pub(crate) const TWEAK: Tweak = Tweak {
 pub(crate) const ID_HASH: Pattern = Pattern::new("48 8B 02 48 33 01 48 8B 0D ?? ?? ?? ?? 48 F7 21 48 31 D0 C3");
 
 /// Where a role's fields are, in the role (after its key in the bucket).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RoleFields {
     id: usize,
     name: usize,
@@ -180,17 +180,36 @@ fn find_member_update(image: &Image) -> Site {
     }
 }
 
-/// The functions loading every one of `words`.
+/// The functions loading every one of `words`. A name a serializer writes
+/// through a field thunk of its own (see [`field_thunk`]) is loaded where no
+/// function's unwind data reaches; it counts for the functions calling the
+/// thunk.
 fn loading_all(image: &Image, words: &[&[u8]]) -> HashSet<usize> {
     let texts = image.find_data_all(words);
     let all: Vec<usize> = texts.iter().flatten().copied().collect();
     let references = image.lea_references(&all);
+    // Each thunk loading a name, by where it loads it.
+    let thunks: HashMap<usize, usize> = references
+        .iter()
+        .filter(|&&(_, site)| image.function(site).is_none())
+        .filter_map(|&(_, site)| thunk_at(image, site).map(|start| (start, site)))
+        .collect();
+    let starts: Vec<usize> = thunks.keys().copied().collect();
+    let mut thunk_callers: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for (thunk, call) in image.call_references(&starts) {
+        if let (Some(&site), Some((caller, _))) = (thunks.get(&thunk), image.function(call)) {
+            thunk_callers.entry(site).or_default().insert(caller);
+        }
+    }
     let mut sets = texts.iter().map(|hits| {
         let hits: HashSet<usize> = hits.iter().copied().collect();
         references
             .iter()
             .filter(|(target, _)| hits.contains(target))
-            .filter_map(|&(_, site)| image.function(site).map(|(start, _)| start))
+            .flat_map(|&(_, site)| match image.function(site) {
+                Some((start, _)) => vec![start],
+                None => thunk_callers.get(&site).map(|callers| callers.iter().copied().collect()).unwrap_or_default(),
+            })
             .collect::<HashSet<usize>>()
     });
     let first = sets.next().unwrap_or_default();
@@ -211,7 +230,17 @@ fn unique(found: impl IntoIterator<Item = usize>, what: &str) -> Site {
 /// The serializers of `Role` and of a server's properties.
 fn find_serializers(image: &Image) -> (Site, Site) {
     let roles = loading_all(image, &[b"mentionable", b"unicode_emoji", b"permissions", b"position"]);
-    let role = unique(roles.into_iter().filter(|&function| role_fields(image, function).is_ok()), "role serializer");
+    // As with the server's, more than one may write a role; they agree on
+    // where its fields are.
+    let mut found: Vec<(usize, RoleFields)> =
+        roles.into_iter().filter_map(|function| Some((function, role_fields(image, function).ok()?))).collect();
+    found.sort_unstable_by_key(|&(function, _)| function);
+    let places: HashSet<RoleFields> = found.iter().map(|&(_, fields)| fields).collect();
+    let role = match (found.first(), places.len()) {
+        (Some(&(function, _)), 1) => Ok(function),
+        (None, _) => Err("no role serializer".to_owned()),
+        _ => Err(format!("role serializers disagree: {places:x?}")),
+    };
     // Serializers of a whole server and of its properties may both write
     // them; they agree on where.
     let guilds = loading_all(image, &[b"owner_id", b"discovery_splash", b"home_header"]);
@@ -354,11 +383,128 @@ fn hash_multiplier(image: &Image, function: usize) -> Option<usize> {
     ID_HASH.matches(bytes).then(|| image.rel32(function + 9)).flatten()
 }
 
+/// The length a name is given with after its `lea`: `mov r8d, len`
+/// (`mov r9d, len` for a name in `r8`), or `push len; pop`.
+fn name_length(after: &[Instruction], register: Register) -> Option<usize> {
+    after.iter().take(4).find_map(|next| match next.mnemonic() {
+        Mnemonic::Push if next.op0_kind() != OpKind::Register => Some(next.immediate(0) as usize),
+        Mnemonic::Mov if next.op0_register() == register && next.op1_kind() == OpKind::Immediate32 => {
+            Some(next.immediate32() as usize)
+        }
+        _ => None,
+    })
+}
+
+/// The name a field thunk at `start` writes its field with. 2.0.101321's
+/// serializers write some fields through a small frameless function of the
+/// field's own, given the field's address in `rdx`:
+/// `cmp byte [rcx], 0; jne ..; mov r9, rdx; lea rdx, [name];
+/// mov r8d, len; jmp ..`.
+fn field_thunk(image: &Image, start: usize) -> Option<String> {
+    let code = image.read(start, 0x30)?;
+    let body: Vec<Instruction> = code::instructions(code, start).take(8).collect();
+    let end = body.iter().position(|instruction| instruction.mnemonic() == Mnemonic::Jmp && instruction.op0_kind() == OpKind::NearBranch64)?;
+    let body = &body[..end];
+    if body.iter().any(|instruction| matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Ret | Mnemonic::Int3)) {
+        return None;
+    }
+    let keeps_field = |instruction: &Instruction| {
+        matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register() == Register::R9
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register() == Register::RDX
+    };
+    // It starts with the serializer's error check or with keeping the field.
+    let first = body.first()?;
+    let checks = first.code() == Code::Cmp_rm8_imm8 && first.op0_kind() == OpKind::Memory && first.memory_base() == Register::RCX;
+    if !checks && !keeps_field(first) {
+        return None;
+    }
+    let moved = body.iter().position(keeps_field)?;
+    let (at, name) = body.iter().enumerate().skip(moved + 1).find(|(_, instruction)| {
+        instruction.code() == Code::Lea_r64_m && instruction.op0_register() == Register::RDX && instruction.is_ip_rel_memory_operand()
+    })?;
+    let length = name_length(&body[at + 1..], Register::R8D).filter(|&length| length <= 64)?;
+    let text = image.read(name.ip_rel_memory_address() as usize, length)?;
+    std::str::from_utf8(text).ok().map(str::to_owned)
+}
+
+/// The start of the field thunk that loads a name at `site`, if `site` is
+/// in one.
+fn thunk_at(image: &Image, site: usize) -> Option<usize> {
+    (site.saturating_sub(0x10)..site).find(|&start| {
+        field_thunk(image, start).is_some()
+            && code::instructions(image.read(start, site + 7 - start).unwrap_or_default(), start)
+                .any(|instruction| instruction.ip() as usize == site)
+    })
+}
+
 /// The fields a serde serializer writes, by name: each `lea rdx, [name]`
-/// with its length in `r8`, after a `lea r9, [reg + offset]` of the field.
+/// with its length in `r8`, after a `lea r9, [reg + offset]` of the field;
+/// each call of a field thunk (see [`field_thunk`]) after a
+/// `lea rdx, [reg + offset]`; and each `lea r8, [name]` with its length in
+/// `r9` followed by a `lea` of the field from the register the other fields
+/// are read from.
 fn serialized_fields(image: &Image, function: usize) -> HashMap<String, usize> {
     let mut fields = HashMap::new();
     let Some(body) = code::function(image, function) else { return fields };
+    let field_address = |instruction: &Instruction, register: Register| {
+        instruction.code() == Code::Lea_r64_m
+            && instruction.op0_register() == register
+            && !instruction.is_ip_rel_memory_operand()
+            && instruction.memory_index() == Register::None
+            && !matches!(instruction.memory_base(), Register::RSP | Register::RBP)
+    };
+    // The register the fields are read from: the most common base of the
+    // fields given in `r9`.
+    let mut bases: HashMap<Register, usize> = HashMap::new();
+    for instruction in &body {
+        if field_address(instruction, Register::R9) {
+            *bases.entry(instruction.memory_base()).or_default() += 1;
+        }
+    }
+    let base = bases.into_iter().max_by_key(|&(_, count)| count).map(|(base, _)| base);
+    let mut extra: Vec<(String, usize)> = Vec::new();
+    for (index, instruction) in body.iter().enumerate() {
+        if instruction.mnemonic() == Mnemonic::Call
+            && instruction.op0_kind() == OpKind::NearBranch64
+            && let Some(name) = field_thunk(image, instruction.near_branch64() as usize)
+        {
+            let given = body[index.saturating_sub(4)..index].iter().rev().find_map(|earlier| {
+                if field_address(earlier, Register::RDX) {
+                    Some(earlier.memory_displacement64() as usize)
+                } else if earlier.code() == Code::Mov_r64_rm64
+                    && earlier.op0_register() == Register::RDX
+                    && earlier.op1_kind() == OpKind::Register
+                    && Some(earlier.op1_register()) == base
+                {
+                    Some(0)
+                } else {
+                    None
+                }
+            });
+            if let Some(at) = given {
+                extra.push((name, at));
+            }
+        }
+        if instruction.code() == Code::Lea_r64_m
+            && instruction.op0_register() == Register::R8
+            && instruction.is_ip_rel_memory_operand()
+            && let Some(base) = base
+            && let Some(length) = name_length(&body[index + 1..], Register::R9D).filter(|&length| length <= 64)
+            && let Some(value) = body[index + 1..].iter().take(10).find(|later| {
+                later.code() == Code::Lea_r64_m
+                    && !later.is_ip_rel_memory_operand()
+                    && later.memory_index() == Register::None
+                    && later.memory_base() == base
+            })
+            && let Some(text) = image.read(instruction.ip_rel_memory_address() as usize, length)
+            && let Ok(name) = std::str::from_utf8(text)
+        {
+            extra.push((name.to_owned(), value.memory_displacement64() as usize));
+        }
+    }
     let mut offset = None;
     for (index, instruction) in body.iter().enumerate() {
         if instruction.code() == Code::Lea_r64_m
@@ -376,13 +522,7 @@ fn serialized_fields(image: &Image, function: usize) -> HashMap<String, usize> {
             && instruction.op0_register() == Register::RDX
             && instruction.is_ip_rel_memory_operand()
         {
-            let length = body[index + 1..].iter().take(4).find_map(|next| match next.mnemonic() {
-                Mnemonic::Push if next.op0_kind() != OpKind::Register => Some(next.immediate(0) as usize),
-                Mnemonic::Mov if next.op0_register() == Register::R8D && next.op1_kind() == OpKind::Immediate32 => {
-                    Some(next.immediate32() as usize)
-                }
-                _ => None,
-            });
+            let length = name_length(&body[index + 1..], Register::R8D);
             if let (Some(length), Some(at)) = (length.filter(|&length| length <= 64), offset.take())
                 && let Some(text) = image.read(instruction.ip_rel_memory_address() as usize, length)
                 && let Ok(name) = std::str::from_utf8(text)
@@ -390,6 +530,9 @@ fn serialized_fields(image: &Image, function: usize) -> HashMap<String, usize> {
                 fields.entry(name.to_owned()).or_insert(at);
             }
         }
+    }
+    for (name, at) in extra {
+        fields.entry(name).or_insert(at);
     }
     fields
 }
@@ -458,10 +601,19 @@ fn member_lookup(image: &Image, function: usize) -> Option<(usize, usize)> {
         return None;
     }
     let size = *index_sizes(&body).first()?;
+    // The entries' pointer, `[map+8]`, is kept in a register (`r8` up to
+    // 2.0.100863, `rdi` in 2.0.101321) that the key comparisons read from.
+    let entries: HashSet<Register> = body
+        .iter()
+        .filter(|instruction| {
+            instruction.code() == Code::Mov_r64_rm64 && is_mem(instruction) && instruction.memory_displacement64() == 8
+        })
+        .map(Instruction::op0_register)
+        .collect();
     let key = body.iter().find_map(|instruction| {
         (instruction.mnemonic() == Mnemonic::Cmp
             && instruction.op1_kind() == OpKind::Memory
-            && instruction.memory_base() == Register::R8
+            && entries.contains(&instruction.memory_base())
             && instruction.memory_displacement64() < size as u64)
             .then(|| instruction.memory_displacement64() as usize)
     })?;
@@ -1042,19 +1194,25 @@ mod tests {
     #[test]
     #[ignore = "reads two whole Phoenix builds (about 1.5 GB at its peak); run with --ignored"]
     fn finds_the_member_layout_in_every_build() {
-        let mut paths: Vec<std::path::PathBuf> = protoncord_hook::builds::all()
+        let mut paths: Vec<(bool, std::path::PathBuf)> = protoncord_hook::builds::all()
             .into_iter()
             .filter(|(target, _)| target == "win-x64")
-            .map(|(_, path)| path)
+            .map(|(_, path)| (true, path))
             .collect();
-        paths.extend(protoncord_hook::location::installed());
-        for path in paths.into_iter().filter(|path| path.exists()) {
+        let others: Vec<std::path::PathBuf> =
+            crate::windows_builds().into_iter().filter(|path| !paths.iter().any(|(_, known)| known == path)).collect();
+        paths.extend(others.into_iter().map(|path| (false, path)));
+        for (reference, path) in paths.into_iter().filter(|(_, path)| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let sites: Vec<Site> = find(&image);
             eprintln!("{}: {:x?}", path.display(), sites.iter().map(|site| site.as_ref().map(|site| site - image.base())).collect::<Vec<_>>());
             let sites: Vec<usize> = sites.into_iter().collect::<Result<_, _>>().unwrap();
             let layout = layout(&image, &sites).unwrap();
             eprintln!("{layout:x?}");
+            // The layouts of the builds this ProtonnCord was made against.
+            if !reference {
+                continue;
+            }
             assert_eq!((layout.member_entry, layout.member_key, layout.member_roles), (0xf0, 0xe8, 0x38));
             assert_eq!((layout.role_bucket, layout.role.id, layout.role.name, layout.role.position), (0xa0, 0x38, 0x28, 0x90));
             assert_eq!((layout.role.color, layout.role.permissions, layout.guild_id, layout.owner), (0x8c, 0x40, 0x290, 0x298));

@@ -152,17 +152,6 @@ fn find_render(image: &Image) -> Site {
     }
 }
 
-fn check_render(image: &Image, render: usize) -> Result<(), String> {
-    let [frame] = frames(image)[..] else { return Err("the hover bar frame changed".into()) };
-    if !callers(image, frame).contains(&render) || !loads_template(image, render) {
-        return Err("the hover bar render changed".into());
-    }
-    if !reads_props(image, render) {
-        return Err("the hover bar's props changed".into());
-    }
-    Ok(())
-}
-
 /// Whether `function` makes the extra buttons: it tests `shift` (`r8b`)
 /// among its first instructions, then stores the kinds 2 to 7 as bytes two
 /// apart, each followed by its condition.
@@ -222,8 +211,12 @@ fn find(image: &Image) -> Vec<Site> {
     vec![render, buttons]
 }
 
+/// The code at the cached sites. The cache is of this very build, so the
+/// render is not looked for again among the frame's callers.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    check_render(image, sites[0])?;
+    if !loads_template(image, sites[0]) || !reads_props(image, sites[0]) {
+        return Err("the hover bar render changed".into());
+    }
     if !makes_buttons(image, sites[1]) {
         return Err("the hover bar's extra buttons changed".into());
     }

@@ -14,7 +14,9 @@
 //!
 //! While a plugin asks, the tweak makes the `je` before `STAY` a `jmp`
 //! (one byte) and points `je MISSING` at the `mov rax, [rbp+x]` that
-//! leads to `STAY` (four bytes), so the call always stays. Both writes are
+//! leads to `STAY` (four bytes), so the call always stays. 2.0.101321
+//! asks only whether the experiment is on (`test al, al; jne STAY`); there
+//! the `jne` becomes a `jmp`. Both writes are
 //! undone when the tweak ends. Nothing is checked or written while no call
 //! is idle.
 
@@ -40,6 +42,12 @@ const DIRECT_MISSING_JE: usize = 2;
 const DIRECT_STAY_JE: usize = 8;
 const DIRECT_STAY_REL: usize = 10;
 const DIRECT_END: usize = 14;
+/// `test al, al; jne rel32` (2.0.101321 on): whether the experiment is on,
+/// asked of a function given the experiment, and `STAY` when it is.
+const ENABLED_TEST: Pattern = Pattern::new("84 C0 0F 85 ?? ?? ?? ??");
+const ENABLED_JNE: usize = 2;
+/// What the experiment's name holds.
+const EXPERIMENT: &[u8] = b"camp-in-dm";
 /// `lock dec qword ptr [rax]`: the `Arc` drop right after loading the handle at `STAY`.
 const LOCK_DEC_RAX: [u8; 4] = [0xF0, 0x48, 0xFF, 0x08];
 
@@ -77,6 +85,11 @@ enum Patch {
     Direct {
         test: usize,
     },
+    /// 2.0.101321's: `test al, al; jne rel32 (STAY)`, after asking whether
+    /// the experiment is on.
+    Enabled {
+        test: usize,
+    },
 }
 
 /// The functions that load the analytics event's name.
@@ -96,7 +109,7 @@ fn tests(image: &Image) -> Vec<usize> {
     let mut found = Vec::new();
     for (start, _) in idle_disconnects(image) {
         if let Some(code) = image.function_code(start) {
-            for pattern in [BUCKET_TEST, BUCKET_TEST_DIRECT] {
+            for pattern in [BUCKET_TEST, BUCKET_TEST_DIRECT, ENABLED_TEST] {
                 for offset in pattern.find_in(code) {
                     let test = start + offset;
                     if plan(image, test).is_some() {
@@ -120,7 +133,34 @@ fn plan(image: &Image, test: usize) -> Option<Patch> {
     if image.read(test, BUCKET_TEST_DIRECT.span()).is_some_and(|bytes| BUCKET_TEST_DIRECT.matches(bytes)) {
         return plan_direct(image, test);
     }
+    if image.read(test, ENABLED_TEST.span()).is_some_and(|bytes| ENABLED_TEST.matches(bytes)) {
+        return plan_enabled(image, test);
+    }
     None
+}
+
+/// The answer tested at `test` is whether the experiment is on: just
+/// before, a call is given (in `rdx`) a static whose first field is the
+/// experiment's name; and `STAY` is in the same function.
+fn plan_enabled(image: &Image, test: usize) -> Option<Patch> {
+    let (start, _) = image.function(test)?;
+    if image.function(image.rel32(test + ENABLED_JNE + 2)?)?.0 != start {
+        return None;
+    }
+    let body = crate::code::function(image, start)?;
+    let at = body.iter().position(|ins| ins.ip() as usize == test)?;
+    let before = &body[at.saturating_sub(8)..at];
+    let call = before.iter().rposition(|ins| ins.mnemonic() == iced_x86::Mnemonic::Call)?;
+    let experiment = before[..call].iter().rev().find_map(|ins| {
+        (ins.code() == iced_x86::Code::Mov_r64_rm64
+            && ins.op0_register() == iced_x86::Register::RDX
+            && ins.is_ip_rel_memory_operand())
+        .then(|| image.read_usize(ins.ip_rel_memory_address() as usize))?
+    })?;
+    let (name, length) = (image.read_usize(experiment)?, image.read_usize(experiment + 8)?);
+    let named = length <= 64
+        && image.read(name, length).is_some_and(|name| name.windows(EXPERIMENT.len()).any(|part| part == EXPERIMENT));
+    named.then_some(Patch::Enabled { test })
 }
 
 fn plan_split(image: &Image, test: usize) -> Option<Patch> {
@@ -210,6 +250,12 @@ fn apply(value: Option<&str>) {
                     };
                     image.patch(test + DIRECT_STAY_JE, stay)?;
                     image.patch(test + DIRECT_MISSING_JE, missing)
+                }
+                Patch::Enabled { test } => {
+                    // When on: `jne rel32` (`0F 85`) becomes `nop; jmp
+                    // rel32` (`90 E9`), as if the experiment were on.
+                    let stay: &[u8] = if value.is_some() { &[0x90, 0xE9] } else { &[0x0F, 0x85] };
+                    image.patch(test + ENABLED_JNE, stay)
                 }
             }
         }

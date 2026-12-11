@@ -232,10 +232,10 @@ pub(crate) fn plan(
         return Err("built-in theme initializer changed".into());
     }
     let (token_offsets, builtins) = parse_embedded_tokens(image, init_fn)?;
-    let colors_size = (token_offsets.len() + 1)
-        .checked_mul(4)
-        .ok_or("token table size overflow")?;
-    let arc_inner_size = ARC_HEADER_SIZE + colors_size;
+    // Phoenix's own lookup of a token by name says where each one is; the
+    // themes ProtonnCord writes go there, so every one must agree.
+    verify_token_offsets(image, &token_offsets)?;
+    let tokens_size = token_offsets.len().checked_mul(4).ok_or("token table size overflow")?;
 
     // 2. Validate `update_saturation_inner` and resolve the pipeline functions.
     let body = code::function(image, update_sat).ok_or("update_saturation_inner is unmapped")?;
@@ -287,9 +287,12 @@ pub(crate) fn plan(
         })
         .ok_or("cannot locate Phoenix __rust_alloc in set_global::<ManaTheme>")?;
 
-    // 4. Cross-check `ArcInner<Colors>` deallocation size inside `drop_resolved_slot`
-    //    so a future Discord token-layout change can never corrupt memory.
-    verify_arc_inner_size(image, drop_slot, arc_inner_size)?;
+    // 4. `ArcInner<Colors>`'s size, as `drop_resolved_slot` frees it: the
+    //    tokens, then the struct's own fields after them (one until
+    //    2.0.100863, two since 2.0.101321). ProtonnCord allocates the
+    //    colours it hands Phoenix at this size, as Phoenix frees them.
+    let arc_inner_size = arc_inner_size(image, drop_slot, tokens_size)?;
+    let colors_size = arc_inner_size - ARC_HEADER_SIZE;
 
     // 5. Locate `gpui::App::refresh_windows(&mut App)` from the app-wide redraw
     //    call right after `WindowThemes::sync_with_global`, and its sibling
@@ -451,11 +454,13 @@ fn embedded_tokens(root: &serde_json::Value) -> Result<Embedded, String> {
     Ok((map, builtins))
 }
 
-fn verify_arc_inner_size(
-    image: &Image,
-    drop_slot: usize,
-    expected_arc_inner_size: usize,
-) -> Result<(), String> {
+/// The most bytes of `Colors`' own fields after its tokens.
+const MOST_TRAILING: usize = 0x40;
+
+/// The size `drop_slot` frees an `ArcInner<Colors>` at (`mov edx, size; mov
+/// r8d, 8` in one of its callees), checked to hold `tokens_size` bytes of
+/// tokens and a few fields after them.
+fn arc_inner_size(image: &Image, drop_slot: usize, tokens_size: usize) -> Result<usize, String> {
     let body = code::function(image, drop_slot).ok_or("drop_resolved_slot is unmapped")?;
     let mut targets: Vec<usize> = body
         .iter()
@@ -468,27 +473,90 @@ fn verify_arc_inner_size(
         .collect();
     targets.sort_unstable();
     targets.dedup();
-    let matched = targets.into_iter().any(|target| {
-        let Some(bytes) = image.read(target, 48) else {
-            return false;
-        };
-        let insns: Vec<_> = code::instructions(bytes, target).collect();
-        let has_size = insns.iter().any(|ins| {
-            ins.code() == Code::Mov_r32_imm32
-                && ins.op0_register() == Register::EDX
-                && ins.immediate(1) as usize == expected_arc_inner_size
-        });
-        let has_align = insns.iter().any(|ins| {
-            ins.code() == Code::Mov_r32_imm32
-                && ins.op0_register() == Register::R8D
-                && ins.immediate(1) == 8
-        });
-        has_size && has_align
-    });
-    if !matched {
-        return Err(format!(
-            "ArcInner<Colors> size check failed (expected 0x{expected_arc_inner_size:x})"
-        ));
+    let fits = ARC_HEADER_SIZE + tokens_size + 4..=ARC_HEADER_SIZE + tokens_size + MOST_TRAILING;
+    let mut sizes: Vec<usize> = targets
+        .into_iter()
+        .filter_map(|target| {
+            let bytes = image.read(target, 48)?;
+            let insns: Vec<_> = code::instructions(bytes, target).collect();
+            let aligned = insns.iter().any(|ins| {
+                ins.code() == Code::Mov_r32_imm32 && ins.op0_register() == Register::R8D && ins.immediate(1) == 8
+            });
+            aligned.then(|| {
+                insns
+                    .iter()
+                    .filter(|ins| ins.code() == Code::Mov_r32_imm32 && ins.op0_register() == Register::EDX)
+                    .map(|ins| ins.immediate(1) as usize)
+                    .find(|size| fits.contains(size))
+            })?
+        })
+        .collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    match sizes[..] {
+        [size] => Ok(size),
+        [] => Err(format!(
+            "ArcInner<Colors> is not freed at a size that holds its {} tokens",
+            tokens_size / 4
+        )),
+        _ => Err("ArcInner<Colors> is freed at several sizes".into()),
+    }
+}
+
+/// Checks each token's offset against Phoenix's lookup of a `Colors` field
+/// by its name: `lea r8, [name]; mov r9d, len; ...; add rsi, offset` (or
+/// `sub rsi, -offset`) for each, the first at 0. At least nine in ten
+/// tokens must be read there, and every one read must agree.
+fn verify_token_offsets(image: &Image, offsets: &BTreeMap<String, usize>) -> Result<(), String> {
+    let (first, _) = offsets.iter().next().ok_or("no colour tokens")?;
+    let names = image.find_data_all(&[first.as_bytes()]).pop().unwrap_or_default();
+    let mut functions: Vec<usize> = image
+        .lea_references(&names)
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    functions.sort_unstable();
+    functions.dedup();
+    let mut best = 0;
+    for function in functions {
+        let Some(body) = code::function(image, function) else { continue };
+        let mut checked = 0;
+        for (at, load) in body.iter().enumerate() {
+            if load.code() != Code::Lea_r64_m || !load.is_ip_rel_memory_operand() {
+                continue;
+            }
+            let Some(length) = body.get(at + 1).filter(|ins| {
+                ins.code() == Code::Mov_r32_imm32 && ins.op0_register() == Register::R9D
+            }) else {
+                continue;
+            };
+            let Some(name) = image
+                .read(load.ip_rel_memory_address() as usize, length.immediate32() as usize)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            else {
+                continue;
+            };
+            let Some(&expected) = offsets.get(name) else { continue };
+            let found = body[at + 2..]
+                .iter()
+                .take(10)
+                .take_while(|ins| ins.mnemonic() != Mnemonic::Jmp)
+                .find_map(|ins| match (ins.mnemonic(), ins.op1_kind()) {
+                    (Mnemonic::Add, OpKind::Immediate8to64 | OpKind::Immediate32to64) => Some(ins.immediate(1) as i64),
+                    (Mnemonic::Sub, OpKind::Immediate8to64 | OpKind::Immediate32to64) => Some(-(ins.immediate(1) as i64)),
+                    _ => None,
+                })
+                .or((name == first).then_some(0));
+            let Some(found) = found else { continue };
+            if found != expected as i64 {
+                return Err(format!("colour token {name} is at {found:#x}, not {expected:#x}"));
+            }
+            checked += 1;
+        }
+        best = best.max(checked);
+    }
+    if best * 10 < offsets.len() * 9 {
+        return Err(format!("colour tokens' offsets could not be checked ({best} of {})", offsets.len()));
     }
     Ok(())
 }
@@ -1281,22 +1349,23 @@ mod tests {
     }
 
     #[test]
-    fn finds_refresh_windows_on_installed_phoenix() {
-        let Some(exe) = protoncord_hook::builds::installed() else {
-            return;
-        };
-        let image = Image::open(&exe, None).unwrap();
-        let anchors = Anchors::new(
-            &image,
-            crate::startup::UiFeatures {
-                messaging: false,
-                translation: false,
-                theme: true,
-            },
-        );
-        let found = find_sites(&anchors);
-        let plan = plan(&image, &found.init, &found.sync, &found.update_sat).unwrap();
-        assert!(plan.refresh_windows.is_some(), "App::refresh_windows was not located");
-        assert!(plan.finish_update.is_some(), "App::finish_update was not located");
+    fn plans_the_palette_on_every_windows_build() {
+        for exe in crate::windows_builds() {
+            let image = Image::open(&exe, None).unwrap();
+            let anchors = Anchors::new(
+                &image,
+                crate::startup::UiFeatures {
+                    messaging: false,
+                    translation: false,
+                    theme: true,
+                },
+            );
+            let found = find_sites(&anchors);
+            let plan = plan(&image, &found.init, &found.sync, &found.update_sat)
+                .unwrap_or_else(|why| panic!("{}: {why}", exe.display()));
+            assert!(plan.refresh_windows.is_some(), "{}: App::refresh_windows was not located", exe.display());
+            assert!(plan.finish_update.is_some(), "{}: App::finish_update was not located", exe.display());
+            eprintln!("{}: Colors is {:#x} bytes", exe.display(), plan.colors_size);
+        }
     }
 }

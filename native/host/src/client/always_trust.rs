@@ -76,8 +76,9 @@ fn find(image: &Image) -> Vec<Site> {
 /// reader, and in some builds the writers too), less those that call
 /// another of them (the "trust from now on" functions, which ask first).
 /// One function, deciding whether to ask before opening a link, calls
-/// both. The larger, which first compares with Discord's own host, asks
-/// about domains.
+/// both; 2.0.101321 reads the key elsewhere too, so the two are the pair
+/// one function asks. The larger, which first compares with Discord's own
+/// host, asks about domains.
 fn questions(image: &Image) -> Vec<usize> {
     let strings = key_strings(image);
     let users: Vec<usize> = image
@@ -97,13 +98,21 @@ fn questions(image: &Image) -> Vec<usize> {
         .collect();
     found.sort_unstable_by(|a, b| b.cmp(a));
     let found: Vec<usize> = found.into_iter().map(|(_, start)| start).collect();
-    if let [domain, protocol] = found[..] {
-        let asks_both = callers(image, &[domain]).into_iter().any(|caller| calls_in(image, caller).contains(&protocol));
-        if !asks_both {
-            return Vec::new();
+    let mut pairs = Vec::new();
+    for (index, &domain) in found.iter().enumerate() {
+        for &protocol in &found[index + 1..] {
+            let asks_both = callers(image, &[domain]).into_iter().any(|caller| calls_in(image, caller).contains(&protocol));
+            if asks_both {
+                pairs.push([domain, protocol]);
+            }
         }
     }
-    found
+    match pairs[..] {
+        [pair] => pair.to_vec(),
+        // What there is, for the count in the error.
+        _ if pairs.is_empty() && found.len() != 2 => found,
+        _ => pairs.into_iter().flatten().collect(),
+    }
 }
 
 /// The targets of the direct calls in the function at `start`.
@@ -189,3 +198,4 @@ unsafe fn answer(index: usize, ops: *const c_void, text: *const u8, len: usize) 
 fn apply(value: Option<&str>) {
     ON.store(value.is_some(), Ordering::Relaxed);
 }
+

@@ -87,6 +87,9 @@ type ComposerRenderFn = unsafe extern "C" fn(
     *mut c_void,
 ) -> *mut c_void;
 type WhenAppsFn = unsafe extern "C" fn(*mut Div, *mut Div, bool, *mut c_void) -> *mut Div;
+/// The Apps button's registered function: `Option<AnyElement>` out, then
+/// what the toolbar gives it (five in 2.0.101321; six are passed on).
+type AppsButtonFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize) -> *mut u8;
 type DivChildClickableFn = unsafe extern "C" fn(*mut Div, *mut Div, *mut Clickable) -> *mut Div;
 type ClickableNewFn =
     unsafe extern "C" fn(*mut Clickable, *const u8, usize, *mut SharedString) -> *mut Clickable;
@@ -104,7 +107,9 @@ type UiScaleFn = unsafe extern "C" fn() -> f32;
 
 struct State {
     render_orig: ComposerRenderFn,
-    when_apps_orig: WhenAppsFn,
+    /// The trampoline to `when_apps` or the Apps button's function, as
+    /// the plan's `apps` says.
+    apps_orig: usize,
     div_child_clickable: DivChildClickableFn,
     div_child_any: DivChildAny,
     clickable_new: ClickableNewFn,
@@ -271,15 +276,48 @@ fn unique(mut found: Vec<usize>, what: &str) -> Site {
     }
 }
 
+/// What `function` is registered with: the functions called just after
+/// its address is taken, as Discord registers each of the composer
+/// toolbar's buttons (2.0.101321 on).
+fn registrars(image: &Image, function: usize) -> Vec<usize> {
+    let mut found: Vec<usize> = image
+        .lea_references(&[function])
+        .into_iter()
+        .filter_map(|(_, site)| {
+            let (start, _) = image.function(site)?;
+            let body = code::function(image, start)?;
+            let at = body
+                .iter()
+                .position(|ins| (ins.ip() as usize..ins.next_ip() as usize).contains(&site))?;
+            body[at + 1..]
+                .iter()
+                .take(8)
+                .find(|ins| ins.mnemonic() == Mnemonic::Call && ins.op0_kind() == OpKind::NearBranch64)
+                .map(|ins| ins.near_branch64() as usize)
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Whether `function` is registered with something, rather than only
+/// called.
+fn registered(image: &Image, function: usize) -> bool {
+    !registrars(image, function).is_empty()
+}
+
 fn intersect(a: Vec<usize>, b: Vec<usize>) -> Vec<usize> {
     let set: HashSet<usize> = b.into_iter().collect();
     a.into_iter().filter(|id| set.contains(id)).collect()
 }
 
 pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
+    // The field and the Attach button's label: 2.0.101321 moved the Gift
+    // button out of the renderer, into a function Discord registers.
     let render = unique(
         intersect(
-            anchors.functions_loading(GIFT_WRAP),
+            anchors.functions_loading(ATTACH_A11Y),
             anchors.functions_loading(COMPOSER_FIELD),
         ),
         "composer renderer",
@@ -288,10 +326,7 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
         anchors.functions_loading(APPS_BUTTON),
         "composer apps closure",
     );
-    let sticker_closure = unique(
-        anchors.functions_loading(OPEN_STICKER),
-        "composer sticker closure",
-    );
+    let sticker_candidates = anchors.functions_loading(OPEN_STICKER);
     let reply_mention = unique(
         intersect(
             anchors.functions_loading(REPLY_MENTION_ON),
@@ -336,18 +371,50 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
             .into_iter()
             .filter(|caller| render_callees.contains(caller))
             .collect();
+        if matches.is_empty() && registered(anchors.image, apps) {
+            // 2.0.101321 registers each toolbar button's own function, and
+            // the toolbar calls them itself.
+            return Ok(apps);
+        }
         unique(matches, "composer when_apps wrapper")
     });
 
+    // 2.0.101321 also has a sticker button in another toolbar; the
+    // composer's is registered with the toolbar the Apps button is.
+    let toolbar = apps_closure
+        .as_ref()
+        .map(|&apps| registrars(anchors.image, apps))
+        .unwrap_or_default();
+    let sticker_closure = if sticker_candidates.len() > 1 && !toolbar.is_empty() {
+        let registered: Vec<usize> = sticker_candidates
+            .into_iter()
+            .filter(|&cand| registrars(anchors.image, cand).iter().any(|registrar| toolbar.contains(registrar)))
+            .collect();
+        unique(registered, "composer sticker closure")
+    } else {
+        unique(sticker_candidates, "composer sticker closure")
+    };
+
     let send_closure = {
         let matches: Vec<usize> = send_candidates
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&cand| {
                 let callers = callers_of(cand);
                 callers.len() == 1 && render_callees.contains(&callers[0])
             })
             .collect();
-        unique(matches, "composer send closure")
+        // 2.0.101321 registers the Send button with the toolbar, as it
+        // does the Apps button.
+        if matches.is_empty() && !toolbar.is_empty() {
+            let registered: Vec<usize> = send_candidates
+                .into_iter()
+                .filter(|&cand| registrars(anchors.image, cand).iter().any(|registrar| toolbar.contains(registrar)))
+                .collect();
+            unique(registered, "composer send closure")
+        } else {
+            unique(matches, "composer send closure")
+        }
     };
 
     FoundSites {
@@ -360,9 +427,21 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
     }
 }
 
+/// How Phoenix draws the Apps button ProtonnCord puts its buttons after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Apps {
+    /// `when_apps(out, row, shown, env) -> Div`, which the renderer calls
+    /// with the toolbar's row (until 2.0.100863).
+    Wrapper,
+    /// The Apps button's own function, which Discord registers for the
+    /// toolbar and which gives an `Option<AnyElement>` (2.0.101321 on).
+    Registered,
+}
+
 pub(crate) struct Plan {
     render: usize,
     when_apps: usize,
+    apps: Apps,
     div_child_clickable: usize,
     div_child_any: usize,
     clickable_new: usize,
@@ -405,14 +484,13 @@ pub(crate) fn plan(
     let render = render.clone()?;
     let when_apps = when_apps.clone()?;
     let apps_closure = apps_closure.clone()?;
-    let sticker_closure = sticker_closure.clone()?;
+    // Only a cross-check now: 2.0.101321 has two.
+    let sticker_closure = sticker_closure.clone().ok();
     let send_closure = send_closure.clone()?;
     let reply_mention = reply_mention.clone()?;
     let style = style_fields(image, style_debug.clone()?)?;
 
-    if code::loads_text(image, render, GIFT_WRAP).is_none()
-        || code::loads_text(image, render, COMPOSER_FIELD).is_none()
-    {
+    if code::loads_text(image, render, COMPOSER_FIELD).is_none() {
         return Err("composer renderer changed".into());
     }
     let attach_site = code::loads_text(image, render, ATTACH_A11Y)
@@ -420,23 +498,44 @@ pub(crate) fn plan(
 
     let render_body = code::function(image, render).ok_or("composer renderer is unmapped")?;
     let render_calls = code::calls(&render_body);
-    if !render_calls.iter().any(|call| call.target == when_apps) {
+    let apps = if render_calls.iter().any(|call| call.target == when_apps) {
+        Apps::Wrapper
+    } else if when_apps == apps_closure
+        && registered(image, apps_closure)
+        // The detour passes on six arguments.
+        && protoncord_hook::arguments::arguments(image, apps_closure).is_some_and(|count| count <= 6)
+    {
+        Apps::Registered
+    } else {
         return Err("composer renderer no longer calls when_apps".into());
-    }
+    };
 
-    // 1. `Div::child<Clickable>`: shared callee of apps_closure and sticker_closure
-    //    that copies `div_size` bytes.
-    let apps_callees =
-        code::call_targets(image, apps_closure).ok_or("apps_closure is unmapped")?;
-    let sticker_callees =
-        code::call_targets(image, sticker_closure).ok_or("sticker_closure is unmapped")?;
-    let div_child_clickable = unique(
-        intersect(apps_callees, sticker_callees)
+    // 1. `Div::child<Clickable>`, as the renderer adds the Attach button to
+    //    its row. Where the Apps and sticker buttons build their own rows
+    //    (up to 2.0.100863), it is the one callee of both that moves a `Div`
+    //    and that the renderer calls after the Attach button's label.
+    //    2.0.101321 registers those buttons, and builds them otherwise: it
+    //    is the first call after the label that moves a `Div`. Either way
+    //    it is checked below to move a `Clickable` as well.
+    let after_attach = || render_calls.iter().filter(|call| call.at > attach_site).map(|call| call.target);
+    let shared: Vec<usize> = match (
+        code::call_targets(image, apps_closure),
+        sticker_closure.and_then(|sticker| code::call_targets(image, sticker)),
+    ) {
+        (Some(apps_callees), Some(sticker_callees)) => intersect(apps_callees, sticker_callees)
             .into_iter()
             .filter(|&target| copies_size(image, target, div_size))
+            .filter(|&target| after_attach().any(|called| called == target))
             .collect(),
-        "Div::child<Clickable>",
-    )?;
+        _ => Vec::new(),
+    };
+    let div_child_clickable = match shared[..] {
+        [one] => one,
+        [] => after_attach()
+            .find(|&target| copies_size(image, target, div_size))
+            .ok_or("the composer's Attach button is not added to a row")?,
+        _ => return Err("the composer's buttons are added to rows in different ways".into()),
+    };
 
     // 2. Collect Attach button build calls from `ATTACH_A11Y` to the next `div_child_clickable`.
     let attach_calls: Vec<code::Call> = render_calls
@@ -481,6 +580,13 @@ pub(crate) fn plan(
         .ok_or("attach button has no Clickable::on_click")?;
     let clickable_size = on_click_info.size;
     let clickable_on_click = on_click_info.field;
+    // `Div::child<Clickable>` first makes the `Clickable` an element, moving it.
+    let moves_clickable = code::function(image, div_child_clickable)
+        .and_then(|body| code::calls(&body).first().map(|call| call.target))
+        .is_some_and(|into_any| copies_size(image, into_any, clickable_size));
+    if !moves_clickable {
+        return Err("Div::child<Clickable> changed".into());
+    }
 
     let clickable_new = attach_calls[..on_click_idx]
         .iter()
@@ -614,6 +720,7 @@ pub(crate) fn plan(
     Ok(Plan {
         render,
         when_apps,
+        apps,
         div_child_clickable,
         div_child_any,
         clickable_new,
@@ -922,18 +1029,25 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             plan.render,
             protoncord_hook::detour!(composer_render_detour, 6),
         )?;
-        let when_apps = protoncord_hook::hook(
-            image,
-            plan.when_apps,
-            protoncord_hook::detour!(when_apps_detour, 4),
-        )?;
+        let when_apps = match plan.apps {
+            Apps::Wrapper => protoncord_hook::hook(
+                image,
+                plan.when_apps,
+                protoncord_hook::detour!(when_apps_detour, 4),
+            )?,
+            Apps::Registered => protoncord_hook::hook(
+                image,
+                plan.when_apps,
+                protoncord_hook::detour!(apps_button_detour, 6),
+            )?,
+        };
         (render, when_apps)
     };
     let state = unsafe {
         use std::mem::transmute as f;
         State {
             render_orig: f::<usize, ComposerRenderFn>(render_tramp),
-            when_apps_orig: f::<usize, WhenAppsFn>(when_apps_tramp),
+            apps_orig: when_apps_tramp,
             div_child_clickable: f::<usize, DivChildClickableFn>(plan.div_child_clickable),
             div_child_any: f::<usize, DivChildAny>(plan.div_child_any),
             clickable_new: f::<usize, ClickableNewFn>(plan.clickable_new),
@@ -1223,6 +1337,43 @@ unsafe extern "C" fn composer_render_detour(
     unsafe { (state.render_orig)(out, this, channel_id, props, window, cx) }
 }
 
+/// The plugins' buttons to show in the conversation's composer being
+/// drawn, if any. `anywhere` takes the conversation last drawn when none is
+/// being drawn now, for a button Phoenix draws on its own.
+fn visible_buttons(anywhere: bool) -> Option<(u64, Vec<(String, settings::ComposerState)>)> {
+    let channel = CURRENT_CHANNEL
+        .with(Cell::get)
+        .or_else(|| anywhere.then(|| LAST_CHANNEL.load(Ordering::Relaxed)).filter(|&channel| channel != 0))?;
+    let buttons: Vec<_> = settings::composer_buttons(channel)
+        .into_iter()
+        .filter(|(_, button)| button.state != COMPOSER_HIDDEN)
+        .collect();
+    (!buttons.is_empty()).then_some((channel, buttons))
+}
+
+/// Adds each plugin's button to the row `Div` at `row`, as Phoenix adds
+/// its Attach button to its own.
+///
+/// # Safety
+/// `row` holds a `Div` of `state.div_size` bytes, in a buffer at least that
+/// big.
+unsafe fn add_buttons(state: &State, row: *mut u8, channel: u64, buttons: Vec<(String, settings::ComposerState)>) {
+    for (plugin, button) in buttons {
+        let built = std::panic::catch_unwind(|| build_button(state, &plugin, channel, button.state, &button.tooltip))
+            .ok()
+            .flatten();
+        if let Some(mut clickable) = built {
+            let mut next = Div::new();
+            // SAFETY: moves the row and the button into `next`, which then
+            // goes back where the row was.
+            unsafe {
+                (state.div_child_clickable)(&raw mut next, row.cast::<Div>(), &raw mut clickable);
+                std::ptr::copy_nonoverlapping(next.0.as_ptr(), row, state.div_size);
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn when_apps_detour(
     out: *mut Div,
     parent: *mut Div,
@@ -1232,45 +1383,66 @@ unsafe extern "C" fn when_apps_detour(
     let Some(state) = STATE.get() else {
         return out;
     };
-    let channel = CURRENT_CHANNEL.with(Cell::get);
-    let buttons = channel
-        .map(|cid| {
-            settings::composer_buttons(cid)
-                .into_iter()
-                .filter(|(_, button)| button.state != COMPOSER_HIDDEN)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if buttons.is_empty() {
+    // SAFETY: in this mode the trampoline is `when_apps`'.
+    let original = unsafe { std::mem::transmute::<usize, WhenAppsFn>(state.apps_orig) };
+    let Some((channel, buttons)) = visible_buttons(false) else {
         // SAFETY: fast path — zero overhead when no plugin has a visible button.
-        return unsafe { (state.when_apps_orig)(out, parent, cond, env) };
-    }
-    let cid = channel.unwrap();
+        return unsafe { original(out, parent, cond, env) };
+    };
     // SAFETY: calls original `when_apps` into a properly aligned temporary `Div`,
     // appends each plugin's `Clickable` via `Div::child<Clickable>`, then moves
     // the final `Div` bytes into `out`.
     unsafe {
         let mut current = Div::new();
-        (state.when_apps_orig)(&raw mut current, parent, cond, env);
-        for (plugin, button) in buttons {
-            let built = std::panic::catch_unwind(|| {
-                build_button(state, &plugin, cid, button.state, &button.tooltip)
-            })
-            .ok()
-            .flatten();
-            if let Some(mut clickable) = built {
-                let mut next = Div::new();
-                (state.div_child_clickable)(&raw mut next, &raw mut current, &raw mut clickable);
-                current = next;
-            }
-        }
-        std::ptr::copy_nonoverlapping(
-            current.0.as_ptr(),
-            out.cast::<u8>(),
-            state.div_size,
-        );
+        original(&raw mut current, parent, cond, env);
+        add_buttons(state, current.0.as_mut_ptr(), channel, buttons);
+        std::ptr::copy_nonoverlapping(current.0.as_ptr(), out.cast::<u8>(), state.div_size);
         out
     }
+}
+
+/// The Apps button's registered function (2.0.101321 on): what it gives
+/// (or nothing, while Apps is hidden), then the plugins' buttons, in a row.
+unsafe extern "C" fn apps_button_detour(
+    out: *mut u8,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+) -> *mut u8 {
+    #[repr(C, align(16))]
+    struct AnySlot([u8; 32]);
+    let Some(state) = STATE.get() else {
+        return out;
+    };
+    // SAFETY: in this mode the trampoline is the Apps button's function.
+    let original = unsafe { std::mem::transmute::<usize, AppsButtonFn>(state.apps_orig) };
+    let Some((channel, buttons)) = visible_buttons(true) else {
+        // SAFETY: forwards Phoenix's own arguments.
+        return unsafe { original(out, a, b, c, d, e) };
+    };
+    let mut apps = AnySlot([0; 32]);
+    // SAFETY: an `Option<AnyElement>` is 32 bytes, `None` a null first word.
+    unsafe { original(apps.0.as_mut_ptr(), a, b, c, d, e) };
+    let shown = apps.0[..8] != [0; 8];
+    let mut added = false;
+    let built = settings::composer_row(
+        state.div_child_any,
+        shown.then_some(&mut apps.0),
+        |row| {
+            added = true;
+            // SAFETY: the builders' `Div` buffer holds a `Div`.
+            unsafe { add_buttons(state, row, channel, buttons) }
+        },
+        out.cast::<RawAnyElement>(),
+    );
+    if !built {
+        // SAFETY: hands Phoenix what the Apps button gave, untouched.
+        unsafe { std::ptr::copy_nonoverlapping(apps.0.as_ptr(), out, 32) };
+    }
+    debug_assert!(added || !built);
+    out
 }
 
 #[cfg(test)]

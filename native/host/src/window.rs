@@ -48,9 +48,9 @@ pub(crate) fn dpi() -> Option<u32> {
     (dpi > 0).then_some(dpi)
 }
 
-/// How tall the inside of Phoenix's window is, in the pixels its layout
-/// counts in: the screen's, less the display's scaling.
-pub(crate) fn client_height() -> Option<f32> {
+/// How wide and how tall the inside of Phoenix's window is, in the pixels
+/// its layout counts in: the screen's, less the display's scaling.
+pub(crate) fn client_size() -> Option<(f32, f32)> {
     use windows_sys::Win32::{
         Foundation::RECT,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect},
@@ -67,8 +67,9 @@ pub(crate) fn client_height() -> Option<f32> {
         }
         GetDpiForWindow(window)
     };
-    let height = (rect.bottom - rect.top) as f32;
-    (height > 0.0 && dpi > 0).then(|| height * 96.0 / dpi as f32)
+    let (width, height) = ((rect.right - rect.left) as f32, (rect.bottom - rect.top) as f32);
+    let scale = 96.0 / dpi as f32;
+    (width > 0.0 && height > 0.0 && dpi > 0).then(|| (width * scale, height * scale))
 }
 
 /// Shows a notification from Windows' notification area, under an icon
@@ -120,7 +121,7 @@ static REFRESH_TOKEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// message-range check (`lea eax, [msg - 0x401]; cmp eax, 0x13; ja; bt`)
 /// followed by a compare of wParam with a field of the window's state
 /// (`cmp r14, [rdx + offset]` in 2208; 2498 first reloads the state from
-/// its frame) and keep that field offset. Without it, a redraw only
+/// its frame, and 2.0.101321 wParam too) and keep that field offset. Without it, a redraw only
 /// repaints the previous frame.
 pub(crate) const CHECK: Pattern =
     Pattern::new("8D ?? FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ??");
@@ -149,13 +150,14 @@ pub(crate) fn refresh_token_offset(image: &Image, site: usize) -> Result<usize, 
     {
         return Err("GPUI window validation check changed".into());
     }
-    // The state is in a register, or loaded into one from the frame first.
+    // The state and wParam are in registers, or loaded into them from the
+    // frame first.
     let after = site + CHECK.span();
     let code = image
-        .read(after, 32)
+        .read(after, 48)
         .ok_or("GPUI window validation check is unreadable")?;
     let offset = crate::code::instructions(code, after)
-        .take(2)
+        .take(3)
         .find(|instruction| instruction.mnemonic() == iced_x86::Mnemonic::Cmp)
         .filter(|compare| {
             compare.op0_kind() == iced_x86::OpKind::Register

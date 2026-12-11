@@ -2,8 +2,8 @@
 //! does rather than by exact bytes.
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
-    Register,
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
+    OpKind, Register,
 };
 use protoncord_hook::Image;
 
@@ -215,13 +215,26 @@ pub(crate) fn names_source(image: &Image, function: usize, suffix: &[u8]) -> boo
 
 /// Which of the function's incoming argument registers (rcx, rdx, r8, r9)
 /// `register` still holds a copy of just before `body[index]`, following
-/// `mov reg, reg` copies in a straight walk from the entry. Any other write
-/// to a register, and any call for the volatile ones, ends what it holds.
+/// `mov reg, reg` copies from the entry. Any other write to a register, and
+/// any call for the volatile ones, ends what it holds.
+///
+/// The walk follows the code's branches forwards: what comes after a
+/// return or an unconditional jump is reached only by the jumps to it, so
+/// an early exit's epilogue between the entry and `body[index]` does not
+/// count. Where two paths meet, a register holds an argument only if it
+/// does on both. Code that no forward branch reaches (a loop's head
+/// reached back to, a jump table's case) is taken as the straight walk
+/// from the entry has it.
 pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register) -> Option<Register> {
+    type Holds = Vec<(Register, Register)>;
+    fn meet(into: &mut Option<Holds>, from: &Holds) {
+        match into {
+            Some(held) => held.retain(|pair| from.contains(pair)),
+            None => *into = Some(from.clone()),
+        }
+    }
     let mut info = InstructionInfoFactory::new();
-    // What each full 64-bit register holds: the argument it was copied from.
-    let mut holds: Vec<(Register, Register)> = ARGS.iter().map(|&arg| (arg, arg)).collect();
-    for instruction in body.get(..index)? {
+    let mut transfer = |holds: &mut Holds, instruction: &Instruction| {
         if instruction.mnemonic() == Mnemonic::Call {
             holds.retain(|&(held, _)| {
                 !matches!(
@@ -229,7 +242,7 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
                     Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
                 )
             });
-            continue;
+            return;
         }
         let copied = (instruction.mnemonic() == Mnemonic::Mov
             && instruction.op0_kind() == OpKind::Register
@@ -255,11 +268,44 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
         if let Some(argument) = copied {
             holds.push((instruction.op0_register(), argument));
         }
+    };
+    let entry: Holds = ARGS.iter().map(|&arg| (arg, arg)).collect();
+    // The straight walk, for code no forward branch reaches.
+    let mut straight = entry.clone();
+    // What falls through into the next instruction, if anything does.
+    let mut current = Some(entry);
+    // What forward branches bring to the instructions they go to.
+    let mut pending: std::collections::HashMap<u64, Option<Holds>> = std::collections::HashMap::new();
+    let end = body.get(index)?.ip();
+    for instruction in &body[..=index] {
+        let mut arriving = current.take();
+        if let Some(Some(branched)) = pending.remove(&instruction.ip()) {
+            meet(&mut arriving, &branched);
+        }
+        let mut holds = arriving.unwrap_or_else(|| straight.clone());
+        if instruction.ip() == end {
+            return holds
+                .iter()
+                .find(|&&(held, _)| held == register.full_register())
+                .map(|&(_, argument)| argument);
+        }
+        transfer(&mut straight, instruction);
+        transfer(&mut holds, instruction);
+        match instruction.flow_control() {
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                let target = instruction.near_branch_target();
+                if target > instruction.ip() && target <= end {
+                    meet(pending.entry(target).or_default(), &holds);
+                }
+                if instruction.flow_control() == FlowControl::ConditionalBranch {
+                    current = Some(holds);
+                }
+            }
+            FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Interrupt | FlowControl::Exception => {}
+            _ => current = Some(holds),
+        }
     }
-    holds
-        .iter()
-        .find(|&&(held, _)| held == register.full_register())
-        .map(|&(_, argument)| argument)
+    None
 }
 
 /// The fields read through the function's incoming argument `register`: the
@@ -364,6 +410,50 @@ pub(crate) fn displacement(instruction: &Instruction, base: Register) -> Option<
     (instruction.memory_base() == base && instruction.memory_index() == Register::None)
         .then(|| usize::try_from(instruction.memory_displacement64() as i64).ok())
         .flatten()
+}
+
+/// One step of [`field_sequence`]: an instruction with the memory operand
+/// `[base + displacement]` that `is` accepts.
+pub(crate) struct FieldStep {
+    pub(crate) displacement: usize,
+    pub(crate) is: fn(&Instruction) -> bool,
+}
+
+/// Where in `body` the `steps` happen in order through one base register,
+/// each within `window` instructions of the step before and with the base
+/// unchanged in between: the index of the first. Whatever the compiler
+/// schedules between them, and which register is the base, do not matter.
+pub(crate) fn field_sequence(body: &[Instruction], steps: &[FieldStep], window: usize) -> Option<usize> {
+    let (first, rest) = steps.split_first()?;
+    let mut info = InstructionInfoFactory::new();
+    let step_at = |instruction: &Instruction, step: &FieldStep, base: Register| {
+        displacement(instruction, base) == Some(step.displacement) && (step.is)(instruction)
+    };
+    (0..body.len()).find(|&start| {
+        let base = body[start].memory_base();
+        if !base.is_gpr64() || !step_at(&body[start], first, base) {
+            return false;
+        }
+        let mut at = start;
+        rest.iter().all(|step| {
+            for next in at + 1..(at + 1 + window).min(body.len()) {
+                if step_at(&body[next], step, base) {
+                    at = next;
+                    return true;
+                }
+                let writes_base = body[next].mnemonic() == Mnemonic::Call && VOLATILE.contains(&base)
+                    || info
+                        .info(&body[next])
+                        .used_registers()
+                        .iter()
+                        .any(|used| is_write(used.access()) && used.register().full_register() == base);
+                if writes_base {
+                    return false;
+                }
+            }
+            false
+        })
+    })
 }
 
 #[cfg(test)]

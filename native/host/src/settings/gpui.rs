@@ -3805,6 +3805,81 @@ fn menu_height(items: &[super::PageItem]) -> f32 {
 /// the middle of the conversation, the window dimmed behind it and the
 /// mouse kept from what is under it. Taller than the window, it scrolls.
 /// `false` when there is nothing to draw.
+/// What goes in the composer's toolbar where Phoenix drew `first` (an
+/// element, if it drew one): a row of it and what `fill` adds to the row
+/// (given the row's `Div`), as an element in `output`. False, with nothing
+/// taken, until the builders are located.
+pub(crate) fn composer_row(
+    div_child_any: DivChildAny,
+    first: Option<&mut [u8; 32]>,
+    fill: impl FnOnce(*mut u8),
+    output: *mut RawAnyElement,
+) -> bool {
+    // Taffy's AlignItems::Center.
+    const CENTER: u8 = 4;
+    let Some(ui) = BUILDERS.get() else {
+        return false;
+    };
+    let mut row = ui.map(ui.flex, ui.div());
+    ui.align(&row, CENTER);
+    if let Some(first) = first {
+        row = ui.child_any(div_child_any, row, first);
+    }
+    fill(row.as_mut_ptr());
+    ui.finish(row, output);
+    true
+}
+
+/// How far down the window Phoenix's title bar reaches: a composer
+/// menu's dialog leaves it to move the window with.
+const TITLE_BAR: f32 = 32.0;
+
+/// Whether the left button went down outside the open composer menu's
+/// dialog: let go outside it too, the click closes the dialog.
+static PRESSED_OUTSIDE_MENU: AtomicBool = AtomicBool::new(false);
+
+/// The composer a menu's dialog stands on, laid out somewhere new. The
+/// dialog is placed from where the composer was, so it is drawn again.
+fn composer_moved(what: What<'static>) {
+    if let What::Composer(plugin) = what
+        && super::opened_composer_menu().is_some_and(|(open, _)| open == plugin)
+    {
+        crate::window::refresh();
+    }
+}
+
+/// The open composer menu, if `(x, y)` is beside its dialog: on what is
+/// dimmed around it, below Phoenix's title bar, with no dropdown of the
+/// dialog open (a click outside a list closes only the list).
+fn beside_menu(x: f32, y: f32) -> Option<(String, u64)> {
+    if y < TITLE_BAR || select_is_open() {
+        return None;
+    }
+    let (plugin, channel) = super::opened_composer_menu()?;
+    let dialog = super::placed::place(What::Menu(&plugin))?;
+    let within = |from: f32, length: f32, at: f32| at >= from && at < from + length;
+    let on = within(dialog.left, dialog.width, x) && within(dialog.top, dialog.height, y);
+    (!on).then_some((plugin, channel))
+}
+
+/// The left button went down at `(x, y)` in Phoenix's window.
+pub(super) fn menu_pressed(x: f32, y: f32) {
+    PRESSED_OUTSIDE_MENU.store(beside_menu(x, y).is_some(), AtomicOrdering::Release);
+}
+
+/// The left button was let go at `(x, y)`, after Phoenix dealt with it: a
+/// click beside the open composer menu's dialog closes it, as the dialog's
+/// Close does.
+pub(super) fn menu_released(x: f32, y: f32) {
+    if !PRESSED_OUTSIDE_MENU.swap(false, AtomicOrdering::AcqRel) {
+        return;
+    }
+    let Some((plugin, channel)) = beside_menu(x, y) else { return };
+    super::close_composer_menu(&plugin, channel);
+    crate::palette::refresh_windows_ui();
+    crate::window::refresh();
+}
+
 pub(crate) fn wrap_composer_panel(
     plugin: &str,
     channel: u64,
@@ -3823,8 +3898,6 @@ pub(crate) fn wrap_composer_panel(
     /// Kept clear above and below the dialog, so that its heading and
     /// Close stay below Phoenix's title bar.
     const MARGIN: f32 = 48.0;
-    /// How far down the window Phoenix's title bar reaches.
-    const TITLE_BAR: f32 = 32.0;
     /// The least a dialog is given, in a window hardly taller than that.
     const SHORTEST: f32 = 160.0;
     let Some(ui) = BUILDERS.get() else {
@@ -3841,7 +3914,8 @@ pub(crate) fn wrap_composer_panel(
     // An `Edges` is top, right, bottom, left.
     let (right, bottom, left) = (ui.found.inset + 8, ui.found.inset + 16, ui.found.inset + 24);
 
-    let height = crate::window::client_height().unwrap_or(720.0);
+    let window = crate::window::client_size();
+    let height = window.map_or(720.0, |(_, height)| height);
     // Where the dialog starts: with its rows as they are while no dropdown
     // is open, it is in the window's middle. An open dropdown's list makes
     // it longer downwards, so the dropdown stays under the mouse.
@@ -3874,21 +3948,39 @@ pub(crate) fn wrap_composer_panel(
         rows = ui.child(rows, section(ui, heading, group));
     }
     let panel = ui.child(panel, rows);
+    // A click that lands outside it closes it: see `menu_pressed`.
+    if ui.place(&panel, What::Menu(plugin_id)) {
+        super::field::ready();
+    }
 
     let shade = ui.div();
     ui.set_style(&shade, ui.found.position, POSITION_ABSOLUTE);
     ui.set_style(&shade, ui.found.inset, [px(-FAR); 4]);
     ui.paint(&shade, hsla(0.0, 0.0, 0.0, 0.6));
 
-    // As tall as the window and standing on the composer's foot, so its
-    // middle is the window's; as wide as the composer, so the dialog is
-    // over the conversation.
+    // Over all of the window, from where Phoenix last laid the composer
+    // out, so the dialog is in the window's middle. Until Phoenix has
+    // said, it is as tall as the window and stands on the composer's
+    // foot, so its middle is the window's, and is as wide as the
+    // composer: the dialog is over the conversation for that one frame.
+    // A dialog that cannot be drawn after the rest of the window is cut
+    // to the conversation, and stays over it.
+    let composer_at = ui.deferred.and_then(|_| super::placed::place(What::Composer(plugin_id)));
     let holder = ui.column(0.0);
     ui.set_style(&holder, ui.found.position, POSITION_ABSOLUTE);
-    ui.set_style(&holder, left, px(0.0));
-    ui.set_style(&holder, right, px(0.0));
-    ui.set_style(&holder, bottom, px(0.0));
-    ui.size(&holder, None, Some(height));
+    match (composer_at, window) {
+        (Some(composer), Some((width, _))) => {
+            ui.set_style(&holder, ui.found.inset, px(-composer.top));
+            ui.set_style(&holder, left, px(-composer.left));
+            ui.size(&holder, Some(width), Some(height));
+        }
+        _ => {
+            ui.set_style(&holder, left, px(0.0));
+            ui.set_style(&holder, right, px(0.0));
+            ui.set_style(&holder, bottom, px(0.0));
+            ui.size(&holder, None, Some(height));
+        }
+    }
     ui.align(&holder, CENTER);
     ui.set_style(&holder, ui.found.justify_content, START);
     ui.set_style(&holder, ui.found.padding, [px(top), px(0.0), px(0.0), px(0.0)]);
@@ -3900,10 +3992,14 @@ pub(crate) fn wrap_composer_panel(
     ui.occlude(&guard);
     let holder = ui.child(ui.child(holder, guard), panel);
 
-    // Both stand on the composer and take no room in it.
+    // Both stand on the composer and take no room in it. Phoenix says
+    // where this is, the composer's place, for the holder to start from.
     let dialog = ui.div();
     ui.set_style(&dialog, ui.found.position, POSITION_ABSOLUTE);
     ui.set_style(&dialog, ui.found.inset, [px(0.0); 4]);
+    if ui.place(&dialog, What::Composer(plugin_id)) {
+        super::placed::watch(composer_moved);
+    }
     let dialog = ui.child(ui.child(dialog, shade), holder);
 
     // The wrapper keeps Phoenix's composer where it was. The dialog is

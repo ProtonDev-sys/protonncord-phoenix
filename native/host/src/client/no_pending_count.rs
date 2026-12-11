@@ -11,13 +11,22 @@
 //! finds each from the call after the `lea` of its ID and hooks it: a count
 //! it hides is handed on as 0, which Phoenix draws as no badge. Turned off,
 //! the badges come back with the DM list's next frame.
+//!
+//! 2.0.101321 gives its badges no IDs: the Friends row hands its count to
+//! the Friends item it makes, `fn(out, count: u32, ..)`, which the tweak
+//! hooks the same way. No count of message requests is drawn there for it
+//! to find, so in that build only the friends count can be hidden.
 
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
 use protoncord_hook::{Image, Pattern};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use iced_x86::{Code, Mnemonic, OpKind, Register};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 const FRIENDS_ID: &[u8] = b"dm-friends-badge";
+/// The Friends row's ID, and the key of the Friends item's name.
+const FRIENDS_ROW: &[u8] = b"dm-friends-row";
+const FRIENDS_KEY: &[u8] = b"FRIENDS";
 const REQUESTS_ID: &[u8] = b"dm-message-requests-badge";
 /// `lea rdx, [rip + disp32]`: the ID as the function's second argument.
 const LOADS_ID: [u8; 3] = [0x48, 0x8d, 0x15];
@@ -56,6 +65,8 @@ static LOGGED: AtomicU8 = AtomicU8::new(0);
 static FRIENDS_AT: AtomicUsize = AtomicUsize::new(0);
 static REQUESTS_AT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Whether the hooked function is 2.0.101321's Friends item.
+static ITEM: AtomicBool = AtomicBool::new(false);
 static SECOND_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// The IDs found in the image, each with the function its row calls with
@@ -88,8 +99,48 @@ fn keeps_count(image: &Image, start: usize) -> bool {
     image.function_code(start).is_some_and(|code| !KEEPS_COUNT.find_in(&code[..code.len().min(KEEPS_COUNT_WITHIN)]).is_empty())
 }
 
+/// 2.0.101321's Friends item: what the Friends row calls with a count in
+/// `edx` (`mov edx, r32` just before), and that loads the item's name.
+fn friends_item(image: &Image) -> Result<usize, String> {
+    let rows: Vec<usize> = image
+        .lea_references(&image.find_data(FRIENDS_ROW))
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    let mut found: Vec<usize> = rows
+        .into_iter()
+        .filter_map(|row| crate::code::function(image, row))
+        .flat_map(|body| {
+            body.windows(2)
+                .filter(|pair| {
+                    matches!(pair[0].code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+                        && pair[0].op0_kind() == OpKind::Register
+                        && pair[0].op0_register() == Register::EDX
+                        && pair[0].op1_kind() == OpKind::Register
+                        && pair[1].mnemonic() == Mnemonic::Call
+                        && pair[1].op0_kind() == OpKind::NearBranch64
+                })
+                .map(|pair| pair[1].near_branch64() as usize)
+                .collect::<Vec<_>>()
+        })
+        .filter(|&target| crate::code::loads_text(image, target, FRIENDS_KEY).is_some())
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [item] => Ok(item),
+        _ => Err(format!("found {} Friends items given a count, not 1", found.len())),
+    }
+}
+
 fn find(image: &Image) -> Vec<Site> {
-    vec![badges(image, FRIENDS_ID).map(|(_, function)| function), badges(image, REQUESTS_ID).map(|(_, function)| function)]
+    let friends = badges(image, FRIENDS_ID).map(|(_, function)| function);
+    let requests = badges(image, REQUESTS_ID).map(|(_, function)| function);
+    if friends.is_err() && requests.is_err() && image.find_data(FRIENDS_ID).is_empty() {
+        let item = friends_item(image);
+        return vec![item.clone(), item];
+    }
+    vec![friends, requests]
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
@@ -101,6 +152,13 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+    if friends_item(image).ok() == Some(sites[0]) {
+        ITEM.store(true, Ordering::Release);
+        // SAFETY: as below; the stub keeps every argument but the count.
+        let original = unsafe { protoncord_hook::hook(image, sites[0], item_stub as *const () as usize)? };
+        FIRST_ORIGINAL.store(original, Ordering::Release);
+        return Ok(());
+    }
     let (friends, _) = badges(image, FRIENDS_ID)?;
     let (requests, _) = badges(image, REQUESTS_ID)?;
     // Each ID is found once in the builds seen; the first is the one used.
@@ -167,12 +225,32 @@ unsafe extern "C" fn second_stub() {
     )
 }
 
+/// As [`first_stub`], for 2.0.101321's Friends item, which takes the
+/// count in `edx`.
+#[unsafe(naked)]
+unsafe extern "C" fn item_stub() {
+    std::arch::naked_asm!(
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "sub rsp, 0x28",
+        "mov ecx, edx",
+        "call {count}",
+        "add rsp, 0x28",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "mov edx, eax",
+        "jmp qword ptr [rip + {original}]",
+        count = sym friends_count,
+        original = sym FIRST_ORIGINAL,
+    )
+}
+
 /// The count to draw for the badge `id`: 0 when a plugin hides it.
 unsafe extern "C" fn count(id: usize, count: u32) -> u32 {
-    let hide = HIDE.load(Ordering::Acquire);
-    if hide == 0 || count == 0 {
-        return count;
-    }
     let kind = if id == FRIENDS_AT.load(Ordering::Relaxed) {
         FRIENDS
     } else if id == REQUESTS_AT.load(Ordering::Relaxed) {
@@ -180,6 +258,21 @@ unsafe extern "C" fn count(id: usize, count: u32) -> u32 {
     } else {
         0
     };
+    shown(kind, count)
+}
+
+/// The count of pending friend requests to draw on 2.0.101321's Friends
+/// item.
+unsafe extern "C" fn friends_count(count: u32) -> u32 {
+    shown(FRIENDS, count)
+}
+
+/// The count of `kind` to draw: 0 when a plugin hides it.
+fn shown(kind: u8, count: u32) -> u32 {
+    let hide = HIDE.load(Ordering::Acquire);
+    if hide == 0 || count == 0 {
+        return count;
+    }
     if hide & kind == 0 {
         return count;
     }
@@ -207,7 +300,11 @@ fn hidden(value: &str) -> Option<u8> {
 
 fn apply(value: Option<&str>) {
     LOGGED.store(0, Ordering::Release);
-    HIDE.store(value.and_then(hidden).unwrap_or(0), Ordering::Release);
+    let hide = value.and_then(hidden).unwrap_or(0);
+    HIDE.store(hide, Ordering::Release);
+    if hide & REQUESTS != 0 && ITEM.load(Ordering::Acquire) {
+        crate::log("client", "INFO", "this Discord draws no count of message requests in the DM list to hide");
+    }
 }
 
 #[cfg(test)]
@@ -227,12 +324,8 @@ mod tests {
 
     #[test]
     fn finds_the_dm_list_badges_on_every_windows_build() {
-        let builds = protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").chain(
-            protoncord_hook::location::installed()
-                .filter(|path| path.is_file())
-                .map(|path| ("installed".to_owned(), path)),
-        );
-        for (target, path) in builds {
+        for path in crate::windows_builds() {
+            let target = path.display().to_string();
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|error| panic!("{target}: {error}"));
             check(&image, &sites).unwrap_or_else(|error| panic!("{target}: {error}"));

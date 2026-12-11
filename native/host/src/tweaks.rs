@@ -97,6 +97,8 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
         b"COMMAND_SHRUG_DESCRIPTION",
         b"unknown command /\xc0",
         b"getBuiltInCommands",
+        b"new_nick",
+        b"delete_messages",
         b"markup/src\\emoji\\search.rs",
         b"\x05name-\xc0\x00\trole-dot-",
         b"mentionable",
@@ -278,6 +280,62 @@ pub(crate) fn report() -> Vec<(&'static str, Option<Result<(), String>>)> {
 
 #[cfg(test)]
 mod tests {
+    use protoncord_hook::Image;
+
+    /// Each build's failing tweaks, and why; `PROTONCORD_TWEAKS_STRICT`
+    /// fails the test on any.
+    #[test]
+    fn plans_every_tweak_on_every_windows_build() {
+        let mut failed = Vec::new();
+        for exe in crate::windows_builds() {
+            let image = Image::open(&exe, None).unwrap();
+            let _calls = image.index_search(&super::search_patterns(), &super::search_needles());
+            let sites = super::find(&image);
+            let plans = super::plan(&image, &sites);
+            for (tweak, plan) in super::TWEAKS.iter().zip(plans) {
+                if let Err(why) = plan {
+                    eprintln!("{}: {}: {why}", exe.display(), tweak.title);
+                    failed.push(tweak.title);
+                }
+            }
+        }
+        assert!(failed.is_empty() || std::env::var_os("PROTONCORD_TWEAKS_STRICT").is_none(), "{failed:?}");
+    }
+
+    /// How long each tweak's check takes on the installed Phoenix, as a
+    /// start with cached sites runs it: on a freshly opened image, with no
+    /// search done.
+    #[test]
+    #[ignore = "reads the installed Phoenix twice; run with --ignored --nocapture"]
+    fn times_each_tweak_check_on_the_installed_build() {
+        let Some(exe) = protoncord_hook::builds::installed() else { return };
+        let rvas: Vec<Result<usize, String>> = {
+            let image = Image::open(&exe, None).unwrap();
+            let _calls = image.index_search(&super::search_patterns(), &super::search_needles());
+            super::find(&image).into_iter().map(|site| site.map(|address| address - image.base())).collect()
+        };
+        let image = Image::open(&exe, None).unwrap();
+        let mut rest: &[Result<usize, String>] = &rvas;
+        let mut times = Vec::new();
+        let all = std::time::Instant::now();
+        for tweak in super::TWEAKS {
+            let (own, next) = rest.split_at(tweak.sites.len());
+            rest = next;
+            let Ok(addresses) = own.iter().map(|site| site.clone().map(|rva| rva + image.base())).collect::<Result<Vec<_>, _>>() else {
+                continue;
+            };
+            let start = std::time::Instant::now();
+            let result = (tweak.check)(&image, &addresses);
+            times.push((start.elapsed(), tweak.title, result.err()));
+        }
+        let total = all.elapsed();
+        times.sort_by(|a, b| b.0.cmp(&a.0));
+        for (time, title, error) in &times {
+            eprintln!("{time:>12.1?} {title} {}", error.as_deref().unwrap_or(""));
+        }
+        eprintln!("all checks, one after another: {total:.1?}");
+    }
+
     #[test]
     fn site_names_are_unique_and_distinct_from_the_fixed_ones() {
         let mut names: Vec<&str> = super::names().collect();

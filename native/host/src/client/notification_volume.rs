@@ -37,10 +37,8 @@ const PREVIEW: &[u8] = b"preview";
 const KEEPS_REQUEST: Pattern = Pattern::new("48 89 CF");
 /// `movss xmm6, dword ptr [rdi + disp8]`: the request's volume.
 const READS_VOLUME: Pattern = Pattern::new("F3 0F 10 77 ??");
-/// `mov dword ptr [r8 + disp8], 1.0`: the preview's volume.
-const PREVIEW_VOLUME: Pattern = Pattern::new("41 C7 40 ?? 00 00 80 3F");
-/// Where the constant sits in that instruction.
-const PREVIEW_CONSTANT: usize = 4;
+/// `1.0`, as an `f32`'s bits: the preview's volume.
+const FULL_VOLUME: u32 = 0x3f80_0000;
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "Notification volume",
@@ -118,10 +116,25 @@ fn volume_offset(image: &Image, play: usize) -> Result<usize, String> {
     Ok(usize::from(image.read(read + 4, 1).ok_or("unreadable volume read")?[0]))
 }
 
-/// The preview's one constant volume.
+/// The preview's one constant volume: where the `1.0` is in its one `mov
+/// dword ptr [reg + offset], 1.0` (into `r8`'s request until 2.0.100863,
+/// `rcx`'s since).
 fn preview_constant(image: &Image, preview: usize) -> Result<usize, String> {
-    match within(image, preview, PREVIEW_VOLUME)[..] {
-        [store] => Ok(store + PREVIEW_CONSTANT),
+    let body = crate::code::function(image, preview).unwrap_or_default();
+    let stores: Vec<usize> = body
+        .iter()
+        .filter(|ins| {
+            ins.code() == iced_x86::Code::Mov_rm32_imm32
+                && ins.op0_kind() == iced_x86::OpKind::Memory
+                && ins.memory_base().is_gpr64()
+                && !matches!(ins.memory_base(), iced_x86::Register::RSP | iced_x86::Register::RBP)
+                && ins.immediate32() == FULL_VOLUME
+        })
+        // The immediate ends the instruction.
+        .map(|ins| ins.next_ip() as usize - 4)
+        .collect();
+    match stores[..] {
+        [constant] if image.read(constant, 4) == Some(&FULL_VOLUME.to_le_bytes()) => Ok(constant),
         ref found => Err(format!("found {} constant volumes in the notification sound preview, not 1", found.len())),
     }
 }

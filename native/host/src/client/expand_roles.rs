@@ -92,10 +92,9 @@ fn fits_in(image: &Image, func: usize) -> Vec<usize> {
         if call.op0_kind() != OpKind::NearBranch64 {
             continue;
         }
-        if body[call_idx + 1..]
-            .iter()
-            .take(16)
-            .any(|next| next.mnemonic() == Mnemonic::Sub && next.op1_kind() == OpKind::Register)
+        let after = &body[call_idx + 1..];
+        if after.iter().take(16).any(|next| next.mnemonic() == Mnemonic::Sub && next.op1_kind() == OpKind::Register)
+            || passes_on_to_subtract(image, after)
         {
             found.push(call.near_branch64() as usize);
         }
@@ -103,6 +102,30 @@ fn fits_in(image: &Image, func: usize) -> Vec<usize> {
     found.sort_unstable();
     found.dedup();
     found
+}
+
+/// Whether the answer in `rax` is handed to the next call as an argument
+/// that call takes from the number of roles (`sub reg, r9` early in it), as
+/// 2.0.101321 does rather than subtracting itself.
+fn passes_on_to_subtract(image: &Image, after: &[iced_x86::Instruction]) -> bool {
+    let Some(call) = after.iter().take(16).position(|next| next.mnemonic() == Mnemonic::Call) else {
+        return false;
+    };
+    let Some(argument) = after[..call].iter().rev().find_map(|ins| {
+        (ins.code() == Code::Mov_r64_rm64 || ins.code() == Code::Mov_rm64_r64)
+            .then(|| (ins.op0_register(), ins.op1_register()))
+            .filter(|&(to, from)| from == Register::RAX && matches!(to, Register::RCX | Register::RDX | Register::R8 | Register::R9))
+            .map(|(to, _)| to)
+    }) else {
+        return false;
+    };
+    let target = after[call];
+    target.op0_kind() == OpKind::NearBranch64
+        && crate::code::function(image, target.near_branch64() as usize).is_some_and(|callee| {
+            callee.iter().take(24).any(|ins| {
+                ins.mnemonic() == Mnemonic::Sub && ins.op1_kind() == OpKind::Register && ins.op1_register() == argument
+            })
+        })
 }
 
 /// Checks the fit's shape: its inner count, the first function it calls,
@@ -136,10 +159,11 @@ fn callers_of(image: &Image, targets: &[usize]) -> Vec<usize> {
 fn site(image: &Image) -> Result<usize, String> {
     let toggle = builder(image)?;
     // Older builds compute the fit directly inside `toggle`; newer builds
-    // split the toggle pill into a child renderer called up to two levels down
-    // from the profile popout that runs the fit.
+    // split the toggle pill into a child renderer called up to two levels
+    // down (three since 2.0.101321) from the profile popout that runs the
+    // fit. The nearest level with a fit decides.
     let mut frontier = vec![toggle];
-    for _ in 0..=2 {
+    for _ in 0..=3 {
         let mut fits: Vec<usize> = frontier
             .iter()
             .flat_map(|&func| fits_in(image, func))
@@ -165,8 +189,13 @@ fn find(image: &Image) -> Vec<Site> {
     vec![site(image)]
 }
 
+/// The code at the cached site: a fit that counts twice, through one
+/// function. The cache is of this very build, so a search again would
+/// only find the same fit.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    if site(image)? != sites[0] {
+    let calls = crate::code::calls(&crate::code::function(image, sites[0]).ok_or("the role fit is unreadable")?);
+    let inner = calls.first().map(|call| call.target).ok_or("the role fit calls nothing")?;
+    if calls.iter().filter(|call| call.target == inner).count() != 2 {
         return Err("the role list's count moved".into());
     }
     Ok(())

@@ -1092,7 +1092,12 @@ impl Dialog<'_> {
 
     /// Clicks `close` and waits for the conversation to be as it was.
     fn close(&self, close: &screen::Line, name: &str) -> Result {
-        let (x, y) = close.center();
+        self.closed_by(close.center(), "Close", name)
+    }
+
+    /// Clicks `(x, y)`, which is `what`, and waits for the conversation
+    /// to be as it was: the dialog gone and the message box back.
+    fn closed_by(&self, (x, y): (i32, i32), what: &str, name: &str) -> Result {
         screen::click(self.window, x, y);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1104,18 +1109,19 @@ impl Dialog<'_> {
                 return Ok(());
             }
             if Instant::now() > deadline {
-                return Err(format!("Close did not close the menu; see {path}"));
+                return Err(format!("{what} did not close the menu; see {path}"));
             }
         }
     }
 }
 
 /// `live-menu`: opens Secure Messaging's menu from the lock in the
-/// @Protonn test DM and checks that it is a dialog over the whole window
-/// that keeps the mouse from what is under it; then, with a test plugin's
-/// longer menu in a small window, that the dialog keeps to the window and
-/// scrolls. Nothing is typed and nothing is sent: only composer buttons,
-/// Close and, under the dialog's shade, Friends are clicked.
+/// @Protonn test DM and checks that it is a dialog in the middle of the
+/// whole window that keeps the mouse from what is under it and closes when
+/// clicked beside; then, with a test plugin's longer menu in a small
+/// window, that the dialog keeps to the window and scrolls. Nothing is
+/// typed and nothing is sent: only composer buttons, Close and, under the
+/// dialog's shade, Friends are clicked.
 pub fn menu() -> Result {
     files::build()?;
     over_the_window()?;
@@ -1149,16 +1155,18 @@ fn over_the_window() -> Result {
     let all = ["Encrypt", "Fingerprint", CONVERSATION, "Recipients", "Your key", "Share", "Close"];
     let (shown, lines) = dialog.open((lock_x, field.center().1), "menu.bmp", &all)?;
     let path = captures.join("menu.bmp").display().to_string();
-    // It is a dialog in the middle of the conversation, not a list at the lock.
+    // It is a dialog in the middle of the window, not a list at the lock
+    // or a dialog over the conversation alone.
     let (heading, close) = dialog.top(&lines)?;
     let middle = (heading.x + close.right) / 2;
     let conversation = (field.x + lock_x) / 2;
-    if (middle - conversation).abs() > shown.width / 12 || heading.y > shown.height / 2 {
+    if (middle - shown.width / 2).abs() > shown.width / 24 || heading.y > shown.height / 2 {
         return Err(format!(
-            "the menu is not in the middle of the conversation (its middle is {middle}, the conversation's {conversation}); see {path}"
+            "the menu is not in the middle of the window (its middle is {middle}, the window's {}); see {path}",
+            shown.width / 2
         ));
     }
-    println!("The lock opens the menu in the middle of the conversation.");
+    println!("The lock opens the menu in the middle of the window.");
 
     // The whole window is dimmed behind it, not the conversation alone.
     let side = (field.x / 3, shown.height / 8, field.x * 2 / 3, shown.height / 2);
@@ -1173,15 +1181,8 @@ fn over_the_window() -> Result {
         println!("The {name} is dimmed: {lit:.1} to {dim:.1}.");
     }
 
-    // The mouse does not reach what is under the shade: a click on Friends
-    // leaves the conversation open, and the wheel leaves it where it was.
-    let friends = screen::read_text(&opened)?
-        .into_iter()
-        .find(|line| line.text == "Friends" && line.x < field.x)
-        .ok_or("no Friends row beside the conversation")?;
-    let (x, y) = friends.center();
-    screen::click(window, x, y);
-    thread::sleep(Duration::from_secs(3));
+    // The wheel does not reach what is under the shade: the conversation
+    // stays where it was, and the menu open.
     let above = (field.x, shown.height / 8, close.right, heading.y - 60);
     screen::scroll(window, conversation, (above.1 + above.3) / 2, 6);
     thread::sleep(Duration::from_secs(2));
@@ -1189,7 +1190,7 @@ fn over_the_window() -> Result {
     let path = dialog.saved(&held, "menu-held.bmp");
     let held_lines = screen::read_text(&held)?;
     if !shows(&held_lines, "Fingerprint") || !shows(&held_lines, "Share") {
-        return Err(format!("a click under the menu's shade closed it; see {path}"));
+        return Err(format!("the wheel under the menu's shade closed it; see {path}"));
     }
     let moved = changed(&shown, &held, above);
     if moved > 0.02 {
@@ -1199,7 +1200,7 @@ fn over_the_window() -> Result {
         ));
     }
     println!(
-        "A click and the wheel under the shade change nothing ({:.2}% of the conversation differs).",
+        "The wheel under the shade changes nothing ({:.2}% of the conversation differs).",
         moved * 100.0
     );
 
@@ -1212,6 +1213,17 @@ fn over_the_window() -> Result {
     }
     println!("The title bar answers the same under it.");
 
+    // A click beside the dialog closes it, and reaches nothing under the
+    // shade: on Friends, it leaves the conversation open.
+    let friends = screen::read_text(&opened)?
+        .into_iter()
+        .find(|line| line.text == "Friends" && line.x < field.x)
+        .ok_or("no Friends row beside the conversation")?;
+    dialog.closed_by(friends.center(), "A click beside it", "menu-beside.bmp")?;
+    println!("A click beside it closes it, and Friends under the shade is not opened.");
+
+    let (_, lines) = dialog.open((lock_x, field.center().1), "menu-again.bmp", &["Fingerprint", "Close"])?;
+    let (_, close) = dialog.top(&lines)?;
     dialog.close(&close, "menu-closed.bmp")?;
     println!("Close closes it.");
     println!("Captures: {}", captures.display());

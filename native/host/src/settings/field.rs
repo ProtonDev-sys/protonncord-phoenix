@@ -1191,6 +1191,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             note_press(window, lparam);
             if let Some((x, y)) = point(window, lparam) {
                 let _ = std::panic::catch_unwind(|| super::slider::pressed(x, y));
+                let _ = std::panic::catch_unwind(|| super::gpui::menu_pressed(x, y));
             }
         }
         WM_LBUTTONUP => {
@@ -1270,6 +1271,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     let result = unsafe { CallWindowProcW(std::mem::transmute::<usize, WNDPROC>(previous), window, message, wparam, lparam) };
     if let (Some(told), WM_LBUTTONUP) = (told, message) {
         let _ = std::panic::catch_unwind(|| told(true));
+    }
+    if let (WM_LBUTTONUP, Some((x, y))) = (message, point(window, lparam)) {
+        let _ = std::panic::catch_unwind(|| super::gpui::menu_released(x, y));
     }
     result
 }
