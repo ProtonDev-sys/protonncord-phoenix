@@ -100,6 +100,23 @@ fn channel_value(id: u64, guild: Option<u64>, known: Option<&Value>) -> Value {
     })
 }
 
+/// Whether `channel` is in a server (a text or voice channel, a thread, a
+/// forum post) rather than a DM or group DM: by its type where the host
+/// learned it, else by Phoenix's map of channels to servers, which holds
+/// every server channel Phoenix has. A channel nothing is known of is not.
+pub(crate) fn in_server(channel: u64) -> bool {
+    /// Discord's channel types for a DM and a group DM.
+    const DM: i64 = 1;
+    const GROUP_DM: i64 = 3;
+    if let Some(kind) = crate::events::channel_kind(channel) {
+        return !matches!(kind, DM | GROUP_DM);
+    }
+    crate::events::store()
+        .and_then(|store| members::channel_server(store, channel))
+        .or_else(|| crate::member_lists::guild_of(channel))
+        .is_some()
+}
+
 /// A channel and its server.
 pub(crate) fn channel(id: u64) -> Option<String> {
     if id == 0 {
