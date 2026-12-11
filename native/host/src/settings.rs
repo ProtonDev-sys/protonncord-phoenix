@@ -826,20 +826,38 @@ struct SidebarLabel {
     pages: Pages,
 }
 
-const fn original_tail(name_len: u8) -> [u8; 37] {
+const fn original_prefix(name_len: u8) -> [u8; 24] {
     [
         0x48, 0x8d, 0x4c, 0x24, 0x30, // lea rcx,[rsp+30h]
         0x48, 0x89, 0x01, // mov [rcx],rax
         0x48, 0xc7, 0x41, 0x08, name_len, 0x00, 0x00, 0x00, // mov qword [rcx+8], name_len
         0x48, 0xc7, 0x41, 0x10, 0x01, 0x00, 0x00, 0x00, // mov qword [rcx+10h],1
-        0x48, 0x83, 0x61, 0x18, 0x00, // and qword [rcx+18h],0
-        0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+20h],rcx
-        0x48, 0x8d, 0x15, // lea rdx,[rip+localization_id]
     ]
 }
 
-const ORIGINAL_TAIL_7: [u8; 37] = original_tail(7);
-const ORIGINAL_TAIL_11: [u8; 37] = original_tail(11);
+fn label_localization_id(image: &Image, site: usize, name_len: u8) -> Option<usize> {
+    const ZERO_WITH_AND: &[u8] = &[0x48, 0x83, 0x61, 0x18, 0x00];
+    const ZERO_WITH_MOV: &[u8] = &[0x48, 0xc7, 0x41, 0x18, 0x00, 0x00, 0x00, 0x00];
+    const SUFFIX: &[u8] = &[
+        0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+20h],rcx
+        0x48, 0x8d, 0x15, // lea rdx,[rip+localization_id]
+    ];
+    let prefix = original_prefix(name_len);
+    if image.read(site, 3) != Some(&[0x48, 0x8d, 0x05])
+        || image.read(site + 7, prefix.len()) != Some(&prefix)
+    {
+        return None;
+    }
+    let zero = site + 7 + prefix.len();
+    let zero_len = [ZERO_WITH_AND, ZERO_WITH_MOV]
+        .into_iter()
+        .find(|bytes| image.read(zero, bytes.len()) == Some(*bytes))?
+        .len();
+    let suffix = zero + zero_len;
+    (image.read(suffix, SUFFIX.len()) == Some(SUFFIX))
+        .then(|| image.rel32(suffix + SUFFIX.len()))
+        .flatten()
+}
 
 /// The page's label branch: `lea rax, [name]`, the tail above, then a load
 /// of the localization ID, inside the User Settings page label switch.
@@ -849,17 +867,10 @@ pub(crate) fn find_label(anchors: &locate::Anchors) -> Result<usize, String> {
         .labels()
         .iter()
         .flat_map(|&(name, id, len)| {
-            let tail = if len == 11 {
-                &ORIGINAL_TAIL_11
-            } else {
-                &ORIGINAL_TAIL_7
-            };
             anchors
                 .loads_of(name)
                 .filter(move |&site| {
-                    image.read(site, 3) == Some(&[0x48, 0x8d, 0x05])
-                        && image.read(site + 7, tail.len()) == Some(tail.as_slice())
-                        && image.rel32(site + 7 + tail.len()) == Some(id)
+                    label_localization_id(image, site, len) == Some(id)
                         && sidebar_label(image, site).is_ok()
                 })
                 .map(move |site| (len, site))
@@ -919,19 +930,12 @@ fn page_named(image: &Image, branches: &[usize], name: &[u8]) -> Result<u8, Stri
 }
 
 fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
-    let name = image.rel32(site + 3);
-    let tail_matches = if image.read(site + 7, ORIGINAL_TAIL_11.len()) == Some(&ORIGINAL_TAIL_11) {
-        name.and_then(|name| image.read(name, 11)) == Some(b"Phoenix Dev")
-    } else if image.read(site + 7, ORIGINAL_TAIL_7.len()) == Some(&ORIGINAL_TAIL_7) {
-        name.and_then(|name| image.read(name, 7)) == Some(b"Phoenix")
-    } else {
-        false
-    };
-    let id = image.rel32(site + 7 + ORIGINAL_TAIL_7.len());
-    if image.read(site, 3) != Some(&[0x48, 0x8d, 0x05])
-        || !tail_matches
-        || !id.is_some_and(|id| locate::is_label_id(image, id))
-    {
+    let matches_label = [b"Phoenix Dev".as_slice(), b"Phoenix"].into_iter().any(|label| {
+        image.rel32(site + 3).and_then(|name| image.read(name, label.len())) == Some(label)
+            && label_localization_id(image, site, label.len() as u8)
+                .is_some_and(|id| locate::is_label_id(image, id))
+    });
+    if !matches_label {
         return Err("Phoenix settings label loader changed".to_owned());
     }
     const ENTRY: &[u8] = &[

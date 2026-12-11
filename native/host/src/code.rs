@@ -79,11 +79,38 @@ fn value_of(instruction: &Instruction) -> Value {
 /// Every direct call in `body`, with the argument registers it was given.
 /// `push imm; pop reg` counts as loading that immediate.
 pub(crate) fn calls(body: &[Instruction]) -> Vec<Call> {
+    calls_in(body, false)
+}
+
+/// Also follows frame addresses saved in nonvolatile registers within
+/// straight-line code, where they survive intervening calls.
+pub(crate) fn calls_with_frame_aliases(body: &[Instruction]) -> Vec<Call> {
+    calls_in(body, true)
+}
+
+fn calls_in(body: &[Instruction], track_frame_aliases: bool) -> Vec<Call> {
+    const NONVOLATILE: [Register; 7] = [
+        Register::RBX, Register::RSI, Register::RDI, Register::R12,
+        Register::R13, Register::R14, Register::R15,
+    ];
     let mut info = InstructionInfoFactory::new();
     let mut registers = [Value::Unknown; 4];
+    let mut aliases = [Value::Unknown; NONVOLATILE.len()];
+    let branch_targets: std::collections::HashSet<_> = body.iter()
+        .filter(|instruction| track_frame_aliases && matches!(
+            instruction.flow_control(),
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+        ))
+        .map(Instruction::near_branch64)
+        .collect();
     let mut pushed = None;
     let mut found = Vec::new();
     for instruction in body {
+        if track_frame_aliases && (branch_targets.contains(&instruction.ip())
+            || !matches!(instruction.flow_control(), FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall))
+        {
+            aliases.fill(Value::Unknown);
+        }
         if instruction.mnemonic() == Mnemonic::Call {
             if instruction.op0_kind() == OpKind::NearBranch64 {
                 found.push(Call {
@@ -98,6 +125,11 @@ pub(crate) fn calls(body: &[Instruction]) -> Vec<Call> {
         }
         let value = match (instruction.mnemonic(), pushed) {
             (Mnemonic::Pop, Some(immediate)) => Value::Immediate(immediate),
+            (Mnemonic::Mov, _) if track_frame_aliases
+                && matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                && instruction.op1_kind() == OpKind::Register
+                && let Some(slot) = NONVOLATILE.iter().position(|&reg| reg == instruction.op1_register())
+                && matches!(aliases[slot], Value::Frame(..)) => aliases[slot],
             _ => value_of(instruction),
         };
         // Only `push imm`; `push [mem]` and `push reg` carry no immediate.
@@ -122,6 +154,17 @@ pub(crate) fn calls(body: &[Instruction]) -> Vec<Call> {
                 .position(|&arg| arg == used.register().full_register())
             {
                 registers[slot] = if instruction.op0_register().full_register() == ARGS[slot] {
+                    value
+                } else {
+                    Value::Unknown
+                };
+            }
+            if track_frame_aliases
+                && let Some(slot) = NONVOLATILE.iter().position(|&reg| reg == used.register().full_register())
+            {
+                aliases[slot] = if instruction.op0_register() == NONVOLATILE[slot]
+                    && matches!(value, Value::Frame(..))
+                {
                     value
                 } else {
                     Value::Unknown

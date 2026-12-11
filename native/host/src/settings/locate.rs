@@ -600,7 +600,7 @@ pub(crate) struct RcSetter {
 pub(crate) fn rc_setter(image: &Image, function: usize) -> Option<RcSetter> {
     let body = code::function(image, function)?;
     let alloc = code::calls(&body).first()?.target;
-    let field = body.windows(3).find_map(|window| {
+    let (field, store_at) = body.windows(3).enumerate().find_map(|(index, window)| {
         let [store, vtable, store_vtable] = window else {
             return None;
         };
@@ -615,7 +615,7 @@ pub(crate) fn rc_setter(image: &Image, function: usize) -> Option<RcSetter> {
             && store_vtable.code() == Code::Mov_rm64_r64
             && store_vtable.op1_register() == Register::RAX
             && code::displacement(store_vtable, base) == field.checked_add(8))
-        .then_some(field)
+        .then_some((field, index + window.len()))
     })?;
     let mut count = None;
     let size = body.iter().find_map(|instruction| {
@@ -626,7 +626,7 @@ pub(crate) fn rc_setter(image: &Image, function: usize) -> Option<RcSetter> {
         (instruction.code() == Code::Movsb_m8_m8 && instruction.has_rep_prefix())
             .then_some(count)
             .flatten()
-    })?;
+    }).or_else(|| super::native::moved_size(&body[store_at..]))?;
     Some(RcSetter { alloc, field, size })
 }
 
@@ -852,11 +852,10 @@ pub(crate) fn gpui_at(
         return Err("debug log upload row changed".into());
     }
     let body = code::function(image, page).ok_or("debug log upload row is unmapped")?;
-    let calls = code::calls(&body);
+    let calls = code::calls_with_frame_aliases(&body);
     let after = |at: usize| calls.iter().filter(move |call| call.at > at);
 
-    // Button::new(out, id, id_len, label), then `button.variant = 1`
-    // through the button pointer it returns.
+    // Button::new(out, id, id_len, label), then a store to button.variant.
     let button_call = after(site)
         .next()
         .filter(|call| {
@@ -867,6 +866,7 @@ pub(crate) fn gpui_at(
         })
         .ok_or("debug log button is not built")?;
     let mut value = None;
+    let mut button_ptr = Register::RAX;
     let (button_variant, secondary_variant) = body
         .iter()
         .skip_while(|instruction| instruction.ip() as usize <= button_call.at)
@@ -875,11 +875,20 @@ pub(crate) fn gpui_at(
             if instruction.code() == Code::Mov_r8_imm8 {
                 value = Some((instruction.op0_register(), instruction.immediate(1) as u8));
             }
+            if instruction.code() == Code::Lea_r64_m
+                && instruction.memory_index() == Register::None
+                && button_call.args[0] == Value::Frame(
+                    instruction.memory_base(),
+                    instruction.memory_displacement64() as i64,
+                )
+            {
+                button_ptr = instruction.op0_register();
+            }
             let (register, value) = value?;
             (instruction.code() == Code::Mov_rm8_r8
                 && instruction.op0_kind() == OpKind::Memory
                 && instruction.op1_register() == register)
-                .then(|| code::displacement(instruction, Register::RAX))
+                .then(|| code::displacement(instruction, button_ptr))
                 .flatten()
                 .map(|offset| (offset, value))
         })
@@ -887,9 +896,13 @@ pub(crate) fn gpui_at(
     let section_calls = &section.calls;
     let click = after(button_call.at)
         .find_map(|call| {
-            rc_setter(image, call.target).and_then(|setter| {
-                Some(RcSetter { alloc: rust_alloc_in(image, setter.alloc)?, ..setter })
-            })
+            let setter = rc_setter(image, call.target)?;
+            if setter.size <= button_variant || setter.field.checked_add(16)? > setter.size {
+                return None;
+            }
+            let alloc = rust_alloc_in(image, setter.alloc)
+                .or_else(|| rust_alloc_in(image, call.target))?;
+            Some(RcSetter { alloc, ..setter })
         })
         .ok_or("debug log button has no on_click")?;
 
@@ -973,8 +986,8 @@ pub(crate) fn gpui_at(
     {
         return Err("flex setters disagree with StyleRefinement".into());
     }
-    // `Div::child<Button>`, called by `ActionRow`: copies `div_size` bytes
-    // and its first callee copies `button_size` bytes.
+    // `Div::child<Button>` copies the Div and moves the Button. The latter
+    // copy can appear in the builder itself or its first callee.
     let child_button = unique(
         row_targets
             .iter()
@@ -988,32 +1001,40 @@ pub(crate) fn gpui_at(
                     text_block,
                 ]
                 .contains(&target)
-                    && copies(image, target, flex.div_size)
-                    && code::call_targets(image, target)
-                        .and_then(|targets| targets.first().copied())
-                        .is_some_and(|inner| copies(image, inner, click.size))
+                    && (copies(image, target, flex.div_size) || super::native::moves(image, target, flex.div_size))
+                    && (super::native::moves(image, target, click.size)
+                        || code::call_targets(image, target)
+                            .and_then(|targets| targets.first().copied())
+                            .is_some_and(|inner| copies(image, inner, click.size) || super::native::moves(image, inner, click.size)))
             })
             .collect(),
         "Div::child<Button>",
     )?;
 
-    // Switch::new(out, id, len, checked), then label, description,
-    // on_change and the row layout, in that order.
+    // Switch::new(out, id, len, checked), then the label, handler and row.
+    // Some builds inline the label or description into copies of the switch.
     if code::loads_text(image, a11y, SWITCH_ID) != Some(switch_site) {
         return Err("accessibility switch row changed".into());
     }
-    let a11y_calls =
-        code::calls(&code::function(image, a11y).ok_or("accessibility section is unmapped")?);
-    let switch_calls: Vec<usize> = a11y_calls
+    let a11y_body = code::function(image, a11y).ok_or("accessibility section is unmapped")?;
+    let a11y_calls = code::calls_with_frame_aliases(&a11y_body);
+    let switch_calls: Vec<&Call> = a11y_calls
         .iter()
         .filter(|call| call.at > switch_site)
-        .take(5)
-        .map(|call| call.target)
+        .take(9)
         .collect();
-    let [switch_new, label, description, on_change, switch_row] = switch_calls[..] else {
+    let [switch, builders @ ..] = switch_calls.as_slice() else {
         return Err("accessibility switch row is incomplete".into());
     };
-    // Developer Mode builds its switch with the same constructor.
+    let switch_new = switch.target;
+    let [Value::Frame(..), Value::Static(id), Value::Immediate(id_len), _] = switch.args else {
+        return Err("accessibility switch constructor has unexpected arguments".into());
+    };
+    if id_len != SWITCH_ID.len() as u64 || image.read(id, SWITCH_ID.len()) != Some(SWITCH_ID) {
+        return Err("accessibility switch constructor does not receive the switch ID".into());
+    }
+    // Some renderers inline the Developer Mode switch, which provides a
+    // second reference to the same constructor.
     let devmode = section
         .body
         .iter()
@@ -1023,9 +1044,9 @@ pub(crate) fn gpui_at(
                 && image.read(instruction.ip_rel_memory_address() as usize, 11)
                     == Some(b"set-devmode")
         })
-        .map(|instruction| instruction.ip() as usize)
-        .ok_or("settings page renderer has no Developer Mode switch")?;
-    if section_calls
+        .map(|instruction| instruction.ip() as usize);
+    if let Some(devmode) = devmode
+        && section_calls
         .iter()
         .find(|call| call.at > devmode)
         .map(|call| call.target)
@@ -1033,14 +1054,24 @@ pub(crate) fn gpui_at(
     {
         return Err("settings switches use different constructors".into());
     }
-    let change = rc_setter(image, on_change).ok_or("switch has no on_change")?;
-    if !copies(image, label, change.size)
-        || !copies(image, description, change.size)
-        || code::call_targets(image, switch_row).and_then(|targets| targets.first().copied())
-            != Some(first.div_new)
-    {
-        return Err("switch builders disagree on the switch layout".into());
-    }
+    let (change, switch_row) = builders.windows(2).find_map(|pair| {
+        let [on_change, row] = pair else { return None };
+        if !matches!(on_change.args[0], Value::Frame(..)) || row.args[1] != on_change.args[0]
+            || code::call_targets(image, row.target).and_then(|targets| targets.first().copied())
+                != Some(first.div_new)
+        {
+            return None;
+        }
+        let setter = rc_setter(image, on_change.target)?;
+        let alloc = rust_alloc_in(image, setter.alloc)
+            .or_else(|| rust_alloc_in(image, on_change.target))?;
+        if alloc != click.alloc {
+            return None;
+        }
+        let size_agrees = super::native::moves(image, row.target, setter.size)
+            || builders.iter().take(2).all(|call| copies(image, call.target, setter.size));
+        size_agrees.then_some((setter, row.target))
+    }).ok_or("switch builders disagree on the switch layout")?;
 
     // The section title: its ID is loaded, localized, turned into a heading,
     // and added to the section's column.
@@ -1110,6 +1141,31 @@ pub(crate) fn gpui_at(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn finds_settings_on_selected_build() {
+        let Some(path) = std::env::var_os("PROTONCORD_PHOENIX").map(PathBuf::from) else {
+            return;
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the executable is mapped for inspection without executing it.
+        let base = unsafe {
+            LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES)
+        };
+        assert!(!base.is_null(), "could not map {}", path.display());
+        // SAFETY: the module stays mapped for the rest of the test process.
+        let image = unsafe { Image::at(base as usize) }.unwrap();
+        let sites = crate::sites::Sites::find(
+            &image,
+            crate::startup::UiFeatures {
+                messaging: true,
+                translation: true,
+                theme: true,
+            },
+        );
+        crate::settings::plan(&image, &sites)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
 
     #[test]
     fn optional_ui_searches_only_selected_anchors() {
