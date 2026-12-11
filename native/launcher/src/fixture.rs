@@ -7,6 +7,12 @@ fn main() {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
+    if args == ["--phoenix-setup-quit"]
+        && let Some(path) = std::env::var_os("PROTONCORD_FIXTURE_QUIT")
+    {
+        std::fs::write(path, "quit").unwrap();
+        return;
+    }
     // Standing in for Discord's launcher: it starts the build it is told
     // to with its own arguments, and ends.
     if let Some(build) = std::env::var_os("PROTONCORD_FIXTURE_START") {
@@ -33,12 +39,23 @@ fn main() {
         let expected_module = std::env::var("PROTONCORD_FIXTURE_EXPECT_MODULE").ok();
         let report = serde_json::json!({
             "pid": std::process::id(),
+            "image": std::env::current_exe().unwrap(),
             "routed": std::env::var_os("PROTONCORD_IFEO_ROUTED").is_some(),
             "args": args,
             "expected_module": expected_module,
             "module_loaded": expected_module.as_deref().is_none_or(module_loaded),
         });
         let _ = std::fs::write(path, serde_json::to_vec(&report).unwrap());
+    }
+    if let Some(path) = std::env::var_os("PROTONCORD_FIXTURE_WAIT_FOR_QUIT") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::path::Path::new(&path).is_file() {
+            assert!(std::time::Instant::now() < deadline, "no clean quit request");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::write(path, "flushed").unwrap();
+        return;
     }
     let sleep = std::env::var("PROTONCORD_FIXTURE_SLEEP_MS")
         .ok()

@@ -2,7 +2,8 @@
 //!
 //! A plugin names its chords; the host keeps them and watches the keys
 //! Phoenix's UI thread takes from its queue, with a hook on that thread's
-//! messages (as `sound.rs` does for key sounds). A key that makes one of
+//! messages (as `sound.rs` does for key sounds). In an integrated install
+//! Ctrl+R uses the same restart as Settings. A key that makes one of
 //! the chords is taken from Phoenix, which never sees it, and the plugin
 //! is told on a thread of its own. Every other key passes to Phoenix
 //! untouched, and no plugin is told of it.
@@ -160,12 +161,17 @@ impl Chord {
         name
     }
 
-    /// Chords Windows or text editing need, which no plugin may take.
+    fn restart(self) -> bool {
+        self.ctrl && !self.alt && !self.shift && self.key == u16::from(b'R')
+    }
+
+    /// Chords Windows, Discord or text editing need, which no plugin may take.
     fn reserved(&self) -> bool {
         let Some(key) = key_name(self.key) else { return true };
         let only_ctrl = self.ctrl && !self.alt;
         let only_alt = self.alt && !self.ctrl && !self.shift;
-        (only_ctrl && !self.shift && matches!(key, "A" | "C" | "V" | "X" | "Z" | "Y" | "Backspace" | "Delete" | "Escape"))
+        self.restart()
+            || (only_ctrl && !self.shift && matches!(key, "A" | "C" | "V" | "X" | "Z" | "Y" | "Backspace" | "Delete" | "Escape"))
             || (only_ctrl && self.shift && matches!(key, "Z" | "Escape"))
             || (only_alt && matches!(key, "F4" | "Tab" | "Space" | "Escape"))
             || (self.ctrl && self.alt && key == "Delete")
@@ -363,6 +369,20 @@ pub(crate) fn pointer() -> Option<(i32, i32)> {
     (packed != NO_POINTER).then_some(((packed >> 32) as i32, packed as i32))
 }
 
+static ROUTE_RESTART: AtomicBool = AtomicBool::new(false);
+
+/// Integrated Phoenix restarts its versioned executable directly, skipping
+/// the installed launcher. Standalone and portable clients keep their own
+/// restart behaviour. This must work even with every plugin switched off.
+pub(crate) fn watch_restart() {
+    if std::env::var_os("PROTONCORD_HOME").is_none()
+        && std::env::current_exe().ok().and_then(|exe| protoncord_hook::location::launcher_for(&exe)).is_some()
+    {
+        ROUTE_RESTART.store(true, Ordering::Release);
+        watch();
+    }
+}
+
 static HOOK: AtomicUsize = AtomicUsize::new(0);
 static WIRING: AtomicBool = AtomicBool::new(false);
 
@@ -417,6 +437,15 @@ fn take(message: &MSG) -> bool {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let Some(chord) = chord_of(message, held) else { return false };
             let repeat = message.lParam & (1 << 30) != 0;
+            if chord.restart() && ROUTE_RESTART.load(Ordering::Acquire)
+                && message.hwnd == crate::window::handle()
+            {
+                if !repeat && let Err(error) = crate::update::restart() {
+                    log("restart", "ERROR", &error);
+                    let _ = crate::window::balloon(0x5253, "ProtonnCord", "Restart failed", &error);
+                }
+                return true;
+            }
             if repeat {
                 // A held chord is told once, and its repeats are not
                 // Phoenix's either.
@@ -483,11 +512,23 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_ctrl_r_requests_restart() {
+        let message = MSG { message: WM_KEYDOWN, wParam: b'R' as usize, ..Default::default() };
+        for keys in [vec![], vec![VK_CONTROL], vec![VK_CONTROL, VK_SHIFT],
+            vec![VK_MENU], vec![VK_CONTROL, VK_MENU], vec![VK_CONTROL, VK_RMENU]]
+        {
+            let chord = chord_of(&message, |key| keys.contains(&key));
+            assert_eq!(chord.is_some_and(Chord::restart), keys == [VK_CONTROL]);
+        }
+        assert!(!Chord::parse("Ctrl+Q").unwrap().restart());
+    }
+
+    #[test]
     fn windows_and_editing_keep_their_chords() {
-        for kept in ["Ctrl+C", "Ctrl+V", "Ctrl+Shift+Z", "Alt+F4", "Alt+Tab", "Ctrl+Alt+Delete", "Ctrl+Escape"] {
+        for kept in ["Ctrl+R", "Ctrl+C", "Ctrl+V", "Ctrl+Shift+Z", "Alt+F4", "Alt+Tab", "Ctrl+Alt+Delete", "Ctrl+Escape"] {
             assert!(Chord::parse(kept).unwrap().reserved(), "{kept}");
         }
-        for free in ["Ctrl+Shift+K", "Ctrl+K", "Alt+Shift+Tab", "Ctrl+Shift+C", "F13"] {
+        for free in ["Ctrl+Shift+R", "Ctrl+Alt+R", "Ctrl+Shift+K", "Ctrl+K", "Alt+Shift+Tab", "Ctrl+Shift+C", "F13"] {
             assert!(!Chord::parse(free).unwrap().reserved(), "{free}");
         }
     }

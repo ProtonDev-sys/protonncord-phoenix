@@ -18,7 +18,9 @@ Discord's own updates need nothing from you: ProtonnCord is loaded into whicheve
 
 ### Updates
 
-ProtonnCord checks this repository's latest release shortly after Discord starts and every six hours. A newer one is downloaded in the background; a notification and a banner in **ProtonnCord** settings offer **Restart Discord**, and it is installed the next time Discord starts. Only updates signed with this repository's release key are installed.
+ProtonnCord checks for a newer signed GitHub release about 45 seconds after Discord starts and every six hours after that. Merging a pull request alone does not publish an update. When a download is ready, a notification and a banner in **ProtonnCord** settings offer **Restart Discord**. The next launch applies the update.
+
+On Discord's integrated Windows install, **Ctrl+R** in the main Phoenix window and **Restart Discord** both ask Phoenix to finish writing its account data before starting Discord through its launcher. If you are upgrading from 0.4.6 or earlier, quit Discord from the tray and open it normally once to pick up the fix.
 
 ## Plugins and themes
 

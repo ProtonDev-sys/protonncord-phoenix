@@ -98,10 +98,10 @@ impl ParentWait {
         }
     }
 
-    /// Blocks in the kernel until the target process exits (zero polling).
-    pub fn wait(&self) {
-        // SAFETY: `handle` has `SYNCHRONIZE` access and is owned by `self`.
-        unsafe { WaitForSingleObject(self.handle, INFINITE) };
+    /// Wait for a graceful shutdown without leaving a helper behind forever.
+    pub fn exited_within(&self, timeout: std::time::Duration) -> bool {
+        // SAFETY: this object owns a valid synchronization handle.
+        unsafe { WaitForSingleObject(self.handle, timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32) == 0 }
     }
 }
 
@@ -360,23 +360,6 @@ pub fn prepare_suspended(
     skip_ifeo_debugger: bool,
 ) -> io::Result<SuspendedProcess> {
     prepare_suspended_line(exe, command_line(exe, arguments), host, skip_ifeo_debugger)
-}
-
-/// Like [`prepare_suspended`], but appends a pre-formatted Windows argument
-/// string (`raw_arguments`) verbatim after the quoted executable path.
-pub fn prepare_suspended_raw(
-    exe: &Path,
-    raw_arguments: &str,
-    host: &Path,
-    skip_ifeo_debugger: bool,
-) -> io::Result<SuspendedProcess> {
-    let mut line = String::new();
-    quote(&exe.to_string_lossy(), &mut line);
-    if !raw_arguments.trim().is_empty() {
-        line.push(' ');
-        line.push_str(raw_arguments);
-    }
-    prepare_suspended_line(exe, line, host, skip_ifeo_debugger)
 }
 
 /// Launches `exe` without injecting any host DLL, skipping any IFEO debugger

@@ -658,8 +658,6 @@ fn run() -> Result<Report, String> {
     // SAFETY: as above.
     let backdrop = unsafe { guarded(&image, "Theme backgrounds", || crate::backdrop::install(&image)) };
     // SAFETY: as above.
-    let _ = unsafe { guarded(&image, "Fast restart", || crate::fast_restart::install(&image)) };
-    // SAFETY: as above.
     unsafe { crate::tweaks::install(&image, plans.tweaks) };
     Ok(Report {
         elapsed: start.elapsed(),
