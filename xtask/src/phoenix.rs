@@ -93,12 +93,18 @@ pub fn test_data() -> Result<PathBuf> {
     }
     let data = files::root().join("target").join("protoncord-test").join("phoenix-data");
     fs::create_dir_all(&data).map_err(|error| format!("cannot create {}: {error}", data.display()))?;
-    // `<data>\app\<executable>` is the installed Phoenix.
-    let installed = files::phoenix()?
+    // The installed Phoenix's list of accounts: beside its `app` folder in
+    // a Phoenix of its own (`<data>\app\<executable>`), and in the roaming
+    // `discord\phoenix` folder in Discord's install, whose other data is in
+    // the local one.
+    let beside = files::phoenix()?
         .ancestors()
         .nth(2)
         .ok_or("the installed Phoenix has no data folder")?
         .join("accounts.json");
+    let roaming = std::env::var_os("APPDATA")
+        .map(|roaming| PathBuf::from(roaming).join("discord").join("phoenix").join("accounts.json"));
+    let installed = std::iter::once(beside.clone()).chain(roaming).find(|path| path.is_file()).unwrap_or(beside);
     let accounts = data.join("accounts.json");
     // Copied each time: the user may have signed in to another account.
     match fs::read(&installed) {

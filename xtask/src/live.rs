@@ -1020,7 +1020,10 @@ pub(crate) fn rail_separator(capture: &screen::Capture, rail: i32, top: i32, bot
         if y < 0 || y >= capture.height {
             return None;
         }
-        let pixels: Vec<[u8; 3]> = (rail - 12..=rail + 12).map(|x| capture.pixel(x, y)).collect();
+        // The line is 32 pixels long, and `rail` may be a few off its
+        // middle, as the DM list's search text it is told by starts
+        // further right in a wider list.
+        let pixels: Vec<[u8; 3]> = (rail - 8..=rail + 8).map(|x| capture.pixel(x, y)).collect();
         let first = pixels[0];
         let even = pixels.iter().all(|pixel| pixel.iter().zip(first).all(|(&a, b)| (i32::from(a) - i32::from(b)).abs() <= 6));
         even.then(|| first.map(i32::from))
@@ -1226,8 +1229,110 @@ fn over_the_window() -> Result {
     let (_, close) = dialog.top(&lines)?;
     dialog.close(&close, "menu-closed.bmp")?;
     println!("Close closes it.");
+
+    no_lock_in_a_server(&phoenix, &captures, &opened, (lock_x, field.center().1))?;
     println!("Captures: {}", captures.display());
     Ok(())
+}
+
+/// The lock is for DMs and group DMs alone. Opens a text channel of a
+/// server (read only: only its icon in the server list is clicked) and
+/// checks that no button in its composer's row is the lock drawn at `lock`
+/// in `dm`. A channel the account cannot write in has no composer, so the
+/// servers below are tried, up to six.
+fn no_lock_in_a_server(phoenix: &Phoenix, captures: &Path, dm: &screen::Capture, lock: (i32, i32)) -> Result {
+    /// A picture as alike as this is the same button.
+    const SAME: f64 = 0.8;
+    const SERVERS: usize = 6;
+    // The DM's other buttons tell how alike different pictures can be.
+    let (field, buttons) = composer_row(dm)?;
+    let others = buttons[..buttons.len().saturating_sub(1)]
+        .iter()
+        .map(|&(left, right)| alike(dm, lock, dm, ((left + right) / 2, field.center().1)))
+        .fold(0.0, f64::max);
+    if others >= SAME {
+        return Err(format!("the lock cannot be told from the DM's other buttons ({:.0}% alike)", others * 100.0));
+    }
+
+    let squeezed = |text: &str| text.chars().filter(|ch| !ch.is_whitespace()).collect::<String>().to_lowercase();
+    let mut read_only = Vec::new();
+    let found = visit_server_channels(phoenix, captures, "menu-server", SERVERS, |window, title| {
+        thread::sleep(Duration::from_secs(3));
+        let server = screen::capture(window)?;
+        let path = captures.join(format!("menu-server-{}.bmp", read_only.len()));
+        server.save(&path);
+        let lines = screen::read_text(&server)?;
+        let Some(field) = lines.iter().find(|line| squeezed(&line.text).starts_with("message#")) else {
+            println!("{title} has no message box; trying the next server.");
+            read_only.push(title.to_owned());
+            return Ok(false);
+        };
+        let buttons = composer_buttons(&server, field.right + 20, field.center().1);
+        if buttons.is_empty() {
+            return Err(format!("no buttons beside {title}'s message box; see {}", path.display()));
+        }
+        let likeness: Vec<f64> = buttons
+            .iter()
+            .map(|&(left, right)| alike(dm, lock, &server, ((left + right) / 2, field.center().1)))
+            .collect();
+        if let Some(found) = likeness.iter().find(|&&likeness| likeness >= SAME) {
+            return Err(format!(
+                "the lock is in {title}'s composer ({:.0}% alike); see {}",
+                found * 100.0,
+                path.display()
+            ));
+        }
+        let most = likeness.iter().copied().fold(0.0, f64::max);
+        println!(
+            "{title} has no lock: none of its {} composer buttons is like it (at most {:.0}% alike, the DM's others {:.0}%).",
+            buttons.len(),
+            most * 100.0,
+            others * 100.0
+        );
+        Ok(true)
+    })?;
+    if !found {
+        return Err(format!("no server channel opened had a message box to look beside: {read_only:?}"));
+    }
+    Ok(())
+}
+
+/// How alike the button pictures around `at_a` in `a` and `at_b` in `b`
+/// are, 0 to 1: of the pixels drawn in either, the share drawn in both, at
+/// the best of a few pixels' shift.
+fn alike(a: &screen::Capture, at_a: (i32, i32), b: &screen::Capture, at_b: (i32, i32)) -> f64 {
+    /// About half a button's picture, as in `composer_buttons`.
+    const HALF: i32 = 9;
+    const SHIFT: i32 = 2;
+    let inside = |capture: &screen::Capture, (x, y): (i32, i32)| {
+        x - HALF - SHIFT >= 0 && y - HALF - SHIFT >= 0 && x + HALF + SHIFT < capture.width && y + HALF + SHIFT < capture.height
+    };
+    if !inside(a, at_a) || !inside(b, at_b) {
+        return 0.0;
+    }
+    // What is drawn differs from the row's colour above the picture.
+    let drawn = |capture: &screen::Capture, (x, y): (i32, i32), dx: i32, dy: i32| {
+        let ground = capture.pixel(x + dx, y - HALF - SHIFT);
+        capture.pixel(x + dx, y + dy).iter().zip(ground).any(|(part, ground)| part.abs_diff(ground) > 40)
+    };
+    let mut best: f64 = 0.0;
+    for sx in -SHIFT..=SHIFT {
+        for sy in -SHIFT..=SHIFT {
+            let (mut both, mut either) = (0u32, 0u32);
+            for dy in -HALF..=HALF {
+                for dx in -HALF..=HALF {
+                    let in_a = drawn(a, at_a, dx, dy);
+                    let in_b = drawn(b, (at_b.0 + sx, at_b.1 + sy), dx, dy);
+                    both += u32::from(in_a && in_b);
+                    either += u32::from(in_a || in_b);
+                }
+            }
+            if either > 0 {
+                best = best.max(f64::from(both) / f64::from(either));
+            }
+        }
+    }
+    best
 }
 
 /// A menu longer than the window: the dialog keeps to the window, its
