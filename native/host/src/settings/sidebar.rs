@@ -59,6 +59,7 @@ type BuildNav = unsafe extern "C" fn(
     *mut c_void,
 ) -> *mut c_void;
 type Push = unsafe extern "C" fn(*mut NavRows, *mut NavRow);
+type ReserveRow = unsafe extern "C" fn(*mut NavRows);
 type DropList = unsafe extern "C" fn(*mut NavRows);
 type Click = unsafe extern "C" fn(*const Page, *mut c_void, *mut c_void);
 
@@ -194,8 +195,33 @@ struct Link {
     icon: u16,
 }
 
+enum RowInsert {
+    Native(Push),
+    Reserve(ReserveRow),
+}
+
+impl RowInsert {
+    /// The live sidebar list and its allocation belong to Phoenix.
+    unsafe fn push(&self, rows: *mut NavRows, mut row: NavRow) {
+        // SAFETY: the validated callbacks use the same vector and row layout.
+        unsafe {
+            match self {
+                Self::Native(push) => push(rows, &raw mut row),
+                Self::Reserve(reserve) => {
+                    let index = (*rows).length;
+                    if index == (*rows).capacity {
+                        reserve(rows);
+                    }
+                    (*rows).entries.add(index).write(row);
+                    (*rows).length = index + 1;
+                }
+            }
+        }
+    }
+}
+
 struct Backend {
-    push: Push,
+    insert: RowInsert,
     drop_list: DropList,
     /// Phoenix's Developer page's: angle brackets.
     plugin_icon: u16,
@@ -287,6 +313,12 @@ const NAV_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 81 EC B0 00 00 00 48 8D AC 24 80 00 00 00");
 const PUSH_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF");
+/// Inlined row insertion reserves one element of size A8h and alignment 8
+/// using the full vector's capacity as its length.
+const RESERVE_ROW: Pattern = Pattern::new(
+    "48 83 EC 28 48 8B 11 48 C7 44 24 20 A8 00 00 00 41 B8 01 00 00 00 \
+     41 B9 08 00 00 00 E8 ?? ?? ?? ?? 48 83 F8 FF 75 05 48 83 C4 28 C3",
+);
 /// `lea rax, [icons]; movzx r9d, word [rax + rdi*2]`: a page's icon (inlined).
 const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78");
 /// Helper function `fn(page: u8) -> u16` reading the page icon table (2.0.100863).
@@ -500,14 +532,26 @@ pub(super) fn locate_at(image: &Image, nav_site: usize, pages: Pages) -> Result<
     let table = relative(image, render + group_load + 3)?;
     let count = old_phoenix_group_count(image, table, pages)?;
     let body = crate::code::function(image, render).ok_or("missing settings host function")?;
-    let mut pushes: Vec<usize> = crate::code::calls(&body)
+    let mut targets: Vec<usize> = crate::code::calls(&body)
         .into_iter()
         .map(|call| call.target)
-        .filter(|&target| is_row_push(image, target))
         .collect();
-    pushes.sort_unstable();
-    pushes.dedup();
-    let push = unique(pushes, "settings sidebar list insertion")?;
+    targets.sort_unstable();
+    targets.dedup();
+    let pushes: Vec<_> = targets.iter().copied().filter(|&target| is_row_push(image, target)).collect();
+    // SAFETY: these function shapes validate the ABI and the native row size.
+    let insert = unsafe {
+        if pushes.is_empty() {
+            let reserves = targets.into_iter().filter(|&target| {
+                image.read(target, RESERVE_ROW.span()).is_some_and(|bytes| RESERVE_ROW.matches(bytes))
+            }).collect();
+            let reserve = unique(reserves, "settings sidebar row capacity helper")?;
+            RowInsert::Reserve(std::mem::transmute::<usize, ReserveRow>(reserve))
+        } else {
+            let push = unique(pushes, "settings sidebar list insertion")?;
+            RowInsert::Native(std::mem::transmute::<usize, Push>(push))
+        }
+    };
     let icons = find_icons_table(image, render, code, &body)?;
     let icon = |page: usize| {
         let bytes = image
@@ -525,7 +569,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize, pages: Pages) -> Result<
     // SAFETY: each callback's call site and layout were validated above.
     let backend = unsafe {
         Backend {
-            push: std::mem::transmute::<usize, Push>(push),
+            insert,
             drop_list: std::mem::transmute::<usize, DropList>(drop_list),
             plugin_icon: icon(pages.developer.into())?,
             theme_icon: icon(pages.appearance.into())?,
@@ -829,11 +873,9 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
     let last_group = (0..previous_length)
         .rev()
         .find(|&index| unsafe { (*(*rows).entries.add(index)).tag() } == DIVIDER);
-    let mut divider = NavRow::empty(DIVIDER);
-    let mut heading = NavRow::heading(SIDEBAR_TITLE);
     unsafe {
-        (backend.push)(rows, &raw mut divider);
-        (backend.push)(rows, &raw mut heading)
+        backend.insert.push(rows, NavRow::empty(DIVIDER));
+        backend.insert.push(rows, NavRow::heading(SIDEBAR_TITLE));
     };
     for link in links {
         // A plugin's page is reached from the Plugins page and is part of it.
@@ -843,8 +885,7 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
             Some(Page::Theme(_)) => link.page == Page::Themes,
             page => page == Some(link.page),
         };
-        let mut row = NavRow::action(&link, here);
-        unsafe { (backend.push)(rows, &raw mut row) };
+        unsafe { backend.insert.push(rows, NavRow::action(&link, here)) };
     }
     if let Some(start) = last_group {
         unsafe {

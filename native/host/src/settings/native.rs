@@ -94,7 +94,7 @@ fn index_of(body: &[Instruction], address: usize) -> Option<usize> {
 
 /// How many bytes the function moves out as its result: the count of its
 /// `rep movsb`, or of the `memcpy` it calls.
-fn moved_size(body: &[Instruction]) -> Option<usize> {
+pub(super) fn moved_size(body: &[Instruction]) -> Option<usize> {
     let count = |register: Register| {
         move |instruction: &Instruction| {
             (instruction.code() == Code::Mov_r32_imm32 && instruction.op0_register() == register)
@@ -127,7 +127,7 @@ fn moved_size(body: &[Instruction]) -> Option<usize> {
 
 /// Whether the function at `function` moves a value of `size` bytes out:
 /// what it moves first may be a handler it boxes on the way.
-fn moves(image: &Image, function: usize, size: usize) -> bool {
+pub(super) fn moves(image: &Image, function: usize, size: usize) -> bool {
     code::function(image, function).is_some_and(|body| (0..body.len()).any(|from| moved_size(&body[from..]) == Some(size)))
 }
 
