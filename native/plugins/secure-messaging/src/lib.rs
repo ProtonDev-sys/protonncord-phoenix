@@ -10,9 +10,9 @@ mod vault;
 mod webauthn;
 
 use protoncord_phoenix_api::{
-    COMPOSER_ACTIVE, COMPOSER_DANGER, COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, COMPOSER_WARNING, Desktop, Devices,
-    FileToSeal, Host, LogLevel, Messaging, PcStr, Plugin, SealedFiles, SettingsItem, Status, TaskHandle,
-    TimerAction, export_plugin,
+    COMPOSER_ACTIVE, COMPOSER_DANGER, COMPOSER_DMS_ONLY, COMPOSER_EVENT_ID, COMPOSER_NEUTRAL, COMPOSER_WARNING,
+    Desktop, Devices, FileToSeal, Host, LogLevel, Messaging, PcStr, Plugin, SealedFiles, Settings, SettingsItem,
+    Status, TaskHandle, TimerAction, export_plugin,
 };
 use protonncord_pcem as pcem;
 use serde::Deserialize;
@@ -419,6 +419,15 @@ struct Shared {
     this: Mutex<std::sync::Weak<Shared>>,
 }
 
+/// Shows the lock in `channel` (0: every DM and group DM without a state of
+/// its own), never in a server's channels, where there is nothing to
+/// encrypt. A host from before `COMPOSER_DMS_ONLY` takes the state alone.
+fn set_lock(settings: Settings, channel: u64, state: u32, tooltip: &str) {
+    if settings.set_composer(channel, state | COMPOSER_DMS_ONLY, tooltip) == Err(protoncord_phoenix_api::UNSUPPORTED) {
+        let _ = settings.set_composer(channel, state, tooltip);
+    }
+}
+
 /// What the lock shows for each conversation status.
 fn composer_state(status: ChannelStatus) -> (u32, &'static str) {
     match status {
@@ -556,11 +565,7 @@ impl Shared {
         let Ok(settings) = self.host.settings() else {
             return;
         };
-        let _ = settings.set_composer(
-            0,
-            COMPOSER_NEUTRAL,
-            "Secure Messaging is off · Click to open menu",
-        );
+        set_lock(settings, 0, COMPOSER_NEUTRAL, "Secure Messaging is off · Click to open menu");
         let channels: Vec<u64> = {
             let slot = self.lock();
             slot.as_ref()
@@ -576,7 +581,7 @@ impl Shared {
         };
         for channel in channels {
             let (state, tooltip) = composer_state(self.status(channel));
-            let _ = settings.set_composer(channel, state, tooltip);
+            set_lock(settings, channel, state, tooltip);
         }
     }
 
@@ -2945,6 +2950,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.5",
+    version: "0.4.6",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }

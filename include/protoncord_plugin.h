@@ -123,7 +123,10 @@ enum {
     PC_COMPOSER_NEUTRAL = 1,
     PC_COMPOSER_ACTIVE = 2,
     PC_COMPOSER_WARNING = 3,
-    PC_COMPOSER_DANGER = 4
+    PC_COMPOSER_DANGER = 4,
+    /* OR'd into a state: shown in DMs and group DMs only, never in a
+       server's channels. An earlier 1.9 host returns PC_UNSUPPORTED. */
+    PC_COMPOSER_DMS_ONLY = 0x100
 };
 
 /* Called on a host worker thread, never Phoenix's UI thread, so it may

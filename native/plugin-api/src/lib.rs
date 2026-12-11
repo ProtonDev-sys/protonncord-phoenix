@@ -320,6 +320,10 @@ pub const COMPOSER_ACTIVE: u32 = 2;
 pub const COMPOSER_WARNING: u32 = 3;
 /// Shown as failed.
 pub const COMPOSER_DANGER: u32 = 4;
+/// OR'd into a state: the button is shown in DMs and group DMs only, never
+/// in a server's channels. New in 1.9: an earlier 1.9 host returns
+/// `UNSUPPORTED` for it, so set the state again without it.
+pub const COMPOSER_DMS_ONLY: u32 = 0x100;
 /// The item ID composer button clicks are sent with.
 pub const COMPOSER_EVENT_ID: &str = "composer";
 
@@ -1104,9 +1108,10 @@ impl Settings {
         }
     }
 
-    /// Shows the plugin's composer button in `channel` (0: every DM and
-    /// group DM without a state of its own) as one of the `COMPOSER_*`
-    /// states, with `tooltip`.
+    /// Shows the plugin's composer button in `channel` (0: every
+    /// conversation without a state of its own) as one of the `COMPOSER_*`
+    /// states, with `tooltip`. A state with [`COMPOSER_DMS_ONLY`] is not
+    /// shown in a server's channels.
     pub fn set_composer(self, channel: u64, state: u32, tooltip: &str) -> Result<(), Status> {
         // SAFETY: the validated interface outlives the plugin; the tooltip
         // is readable until the call returns.

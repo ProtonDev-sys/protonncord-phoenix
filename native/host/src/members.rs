@@ -814,11 +814,18 @@ fn arc_text(pointer: u64, length: u64) -> Option<String> {
     String::from_utf8(memory::read(pointer as usize + 16, length as usize)?).ok()
 }
 
+/// The server of `channel`, from the first of the signed-in accounts'
+/// client states that has the channel: a channel is in the same server
+/// whichever account looks.
+pub(crate) fn server_of(channel: u64) -> Option<u64> {
+    crate::events::from_stores(|store| channel_server(store, channel))
+}
+
 /// The server channel `channel` is in, from the client state's map of
 /// channel to server: buckets of `0x28` bytes, the channel ID, then an
 /// `Option<GuildId>` (tag, value). Messages Phoenix loads from history
 /// carry no server, so it is found from the channel.
-pub(crate) fn channel_server(store: usize, channel: u64) -> Option<u64> {
+fn channel_server(store: usize, channel: u64) -> Option<u64> {
     let layout = LAYOUT.get()?;
     let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
     let table = memory::read(store + layout.channels, 0x28)?;
@@ -837,9 +844,10 @@ const FRESH: Duration = Duration::from_millis(500);
 type Authors = HashMap<(u64, u64), (Instant, Option<Author>)>;
 static AUTHORS: Mutex<Option<Authors>> = Mutex::new(None);
 
-/// What the client state at `store` says of user `user` in server `guild`.
-/// `None` when the server is not found or the layout is not known.
-pub(crate) fn author(store: usize, guild: u64, user: u64) -> Option<Author> {
+/// What the signed-in accounts' client states say of user `user` in server
+/// `guild`, from the first that has the server. `None` when none has it or
+/// the layout is not known.
+pub(crate) fn author(guild: u64, user: u64) -> Option<Author> {
     let layout = LAYOUT.get()?;
     let now = Instant::now();
     let mut authors = AUTHORS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -849,7 +857,7 @@ pub(crate) fn author(store: usize, guild: u64, user: u64) -> Option<Author> {
     {
         return author.clone();
     }
-    let author = read_author(layout, store, guild, user);
+    let author = crate::events::from_stores(|store| read_author(layout, store, guild, user));
     if authors.len() >= 1024 {
         authors.retain(|_, (read, _)| now.duration_since(*read) < FRESH);
     }
@@ -867,9 +875,9 @@ pub(crate) fn role(store: usize, guild: u64, role: u64) -> Option<Role> {
 }
 
 /// The server role `role` and its server, from whichever server in the
-/// client state at `store` has it: for a role's menu in a profile, which
-/// knows only the role's ID.
-pub(crate) fn role_anywhere(store: usize, role: u64) -> Option<(u64, Role)> {
+/// signed-in accounts' client states has it: for a role's menu in a
+/// profile, which knows only the role's ID.
+pub(crate) fn role_anywhere(role: u64) -> Option<(u64, Role)> {
     // Phoenix builds an open menu again as it draws, so the last answer is
     // kept for a moment.
     static LAST: Mutex<Option<(u64, Instant, Option<(u64, Role)>)>> = Mutex::new(None);
@@ -881,7 +889,7 @@ pub(crate) fn role_anywhere(store: usize, role: u64) -> Option<(u64, Role)> {
     {
         return found.clone();
     }
-    let found = find_role(store, role);
+    let found = crate::events::from_stores(|store| find_role(store, role));
     *last = Some((role, now, found.clone()));
     found
 }

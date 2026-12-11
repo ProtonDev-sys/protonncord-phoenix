@@ -63,7 +63,7 @@ fn guild_value(guild: &members::Guild, owner_name: Option<String>, counts: Optio
 
 /// A server as the interface describes it.
 pub(crate) fn guild(id: u64) -> Option<String> {
-    let guild = members::guild(crate::events::store()?, id)?;
+    let guild = crate::events::from_stores(|store| members::guild(store, id))?;
     let owner_name = user_name(id, guild.owner);
     Some(guild_value(&guild, owner_name, crate::member_lists::counts_of(id)).to_string())
 }
@@ -80,13 +80,19 @@ fn member_value(author: &members::Author) -> Option<Value> {
 /// A member's roles and permissions in a server, once Phoenix has loaded
 /// the member.
 pub(crate) fn member(guild: u64, user: u64) -> Option<String> {
-    let author = members::author(crate::events::store()?, guild, user)?;
+    let author = members::author(guild, user)?;
     member_value(&author).map(|value| value.to_string())
 }
 
 /// Every server Phoenix holds.
 pub(crate) fn guilds() -> String {
-    let found = crate::events::store().map(members::guilds).unwrap_or_default();
+    // Each signed-in account's servers, each once.
+    let mut found: Vec<(u64, String)> = Vec::new();
+    for (id, name) in crate::events::stores().flat_map(members::guilds) {
+        if !found.iter().any(|(known, _)| *known == id) {
+            found.push((id, name));
+        }
+    }
     Value::Array(found.into_iter().map(|(id, name)| json!({"id": id.to_string(), "name": name})).collect()).to_string()
 }
 
@@ -100,14 +106,26 @@ fn channel_value(id: u64, guild: Option<u64>, known: Option<&Value>) -> Value {
     })
 }
 
+/// Whether `channel` is in a server (a text or voice channel, a thread, a
+/// forum post) rather than a DM or group DM: by its type where the host
+/// learned it, else by Phoenix's map of channels to servers, which holds
+/// every server channel Phoenix has. A channel nothing is known of is not.
+pub(crate) fn in_server(channel: u64) -> bool {
+    /// Discord's channel types for a DM and a group DM.
+    const DM: i64 = 1;
+    const GROUP_DM: i64 = 3;
+    if let Some(kind) = crate::events::channel_kind(channel) {
+        return !matches!(kind, DM | GROUP_DM);
+    }
+    members::server_of(channel).or_else(|| crate::member_lists::guild_of(channel)).is_some()
+}
+
 /// A channel and its server.
 pub(crate) fn channel(id: u64) -> Option<String> {
     if id == 0 {
         return None;
     }
-    let guild = crate::events::store()
-        .and_then(|store| members::channel_server(store, id))
-        .or_else(|| crate::member_lists::guild_of(id));
+    let guild = members::server_of(id).or_else(|| crate::member_lists::guild_of(id));
     let known: Option<Value> = crate::events::lookup(NAMED_CHANNEL, id).and_then(|text| serde_json::from_str(&text).ok());
     if guild.is_none() && known.is_none() {
         return None;

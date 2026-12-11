@@ -43,7 +43,7 @@ use self::{
 pub(crate) use self::check::{Check, run as run_checks};
 use crate::{Logger, send, settings, window};
 use protoncord_phoenix_api::{
-    ABI_MAJOR, ABI_MINOR, ABI_VERSION, BUFFER_TOO_SMALL, COMPOSER_DANGER, COMPOSER_HIDDEN, DENIED,
+    ABI_MAJOR, ABI_MINOR, ABI_VERSION, BUFFER_TOO_SMALL, COMPOSER_DANGER, COMPOSER_DMS_ONLY, COMPOSER_HIDDEN, DENIED,
     DestroyFn, DropFn, ERROR, EXTENSION_INTERFACE_VERSION, FEATURES_INTERFACE_VERSION,
     FeatureVisitorFn, FeaturesApiV1, HostApiV1, INVALID_ARGUMENT, INVALID_STATE, InitFn,
     KeyVisitorFn, LogLevel, MESSAGING_INTERFACE_VERSION, MessagingApiV1, NOT_FOUND, OK,
@@ -4015,14 +4015,19 @@ unsafe extern "C" fn host_settings_set_composer(
         let Some(_guard) = context.generation.try_enter() else {
             return INVALID_STATE;
         };
+        let dms_only = state & COMPOSER_DMS_ONLY != 0;
+        let state = state & !COMPOSER_DMS_ONLY;
         if state > COMPOSER_DANGER {
             return UNSUPPORTED;
         }
         let Ok(tooltip) = ui_text(tooltip, "composer tooltip", 200) else {
             return INVALID_ARGUMENT;
         };
-        let state =
-            (state != COMPOSER_HIDDEN).then_some(settings::ComposerState { state, tooltip });
+        let state = (state != COMPOSER_HIDDEN).then_some(settings::ComposerState {
+            state,
+            tooltip,
+            dms_only,
+        });
         settings::set_composer(&context.id, channel, state);
         OK
     })

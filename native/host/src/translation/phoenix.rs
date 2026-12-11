@@ -730,7 +730,7 @@ unsafe extern "C" fn role_menu(
         let (guild, role) = (guild as u64, role as u64);
         let _ = std::panic::catch_unwind(|| {
             // Its name and colour, where the client state has the role.
-            let known = crate::events::store().and_then(|store| crate::members::role(store, guild, role));
+            let known = crate::events::from_stores(|store| crate::members::role(store, guild, role));
             let target = menus::Target {
                 role: Some(menus::RoleTarget {
                     id: role,
@@ -757,7 +757,7 @@ thread_local! {
 fn add_profile_role_items(list: Ptr, id: u64) {
     let kind = OTHER_MENUS[PROFILE_ROLE];
     let _ = std::panic::catch_unwind(|| {
-        let found = crate::events::store().and_then(|store| crate::members::role_anywhere(store, id));
+        let found = crate::members::role_anywhere(id);
         let target = menus::Target {
             role: Some(menus::RoleTarget {
                 id,

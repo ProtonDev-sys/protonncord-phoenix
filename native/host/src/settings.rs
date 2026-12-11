@@ -259,6 +259,8 @@ pub(crate) type UiHandler = Arc<dyn Fn(&str, u64, u8) + Send + Sync>;
 pub(crate) struct ComposerState {
     pub(crate) state: u32,
     pub(crate) tooltip: String,
+    /// Shown in DMs and group DMs only, never in a server's channels.
+    pub(crate) dms_only: bool,
 }
 
 static HANDLERS: LazyLock<RwLock<BTreeMap<String, UiHandler>>> =
@@ -321,15 +323,29 @@ pub(crate) fn set_composer(plugin: &str, channel: u64, state: Option<ComposerSta
 
 /// Each plugin's composer button in `channel`, falling back to its default.
 pub(crate) fn composer_buttons(channel: u64) -> Vec<(String, ComposerState)> {
+    // Asked once, and only when some plugin's button is for DMs alone.
+    let mut in_server = None;
     COMPOSERS
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .filter_map(|(plugin, states)| {
-            let state = states.get(&channel).or_else(|| states.get(&0))?;
+            let state = composer_state(states, channel, || *in_server.get_or_insert_with(|| crate::channels::in_server(channel)))?;
             Some((plugin.clone(), state.clone()))
         })
         .collect()
+}
+
+/// A plugin's button in `channel`: the state it gave that channel, or its
+/// default (channel 0), left out of a server's channel when it is for DMs
+/// alone.
+fn composer_state(
+    states: &BTreeMap<u64, ComposerState>,
+    channel: u64,
+    in_server: impl FnOnce() -> bool,
+) -> Option<&ComposerState> {
+    let state = states.get(&channel).or_else(|| states.get(&0))?;
+    (!state.dms_only || !in_server()).then_some(state)
 }
 
 /// Sets the icon of `plugin`'s composer buttons; `None` restores the lock.
@@ -1639,5 +1655,28 @@ mod tests {
         assert!(catalog.toggle_theme("second", false).unwrap());
         assert!(crate::theme::saved_active(&root).unwrap().is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_composer_button_for_dms_alone_is_left_out_of_servers() {
+        let button = |state, dms_only| ComposerState { state, tooltip: String::new(), dms_only };
+        let mut states = BTreeMap::new();
+        states.insert(0, button(1, false));
+        states.insert(7, button(2, false));
+        // A default for every conversation shows in a server's channel too,
+        // and the channel is then not looked up.
+        assert_eq!(composer_state(&states, 5, || panic!("looked up")).map(|found| found.state), Some(1));
+        // One for DMs alone shows in a DM and never in a server's channel.
+        states.insert(0, button(1, true));
+        assert_eq!(composer_state(&states, 5, || false).map(|found| found.state), Some(1));
+        assert_eq!(composer_state(&states, 5, || true), None);
+        // A state given to one channel for DMs alone is left out the same way.
+        states.insert(8, button(3, true));
+        assert_eq!(composer_state(&states, 8, || false).map(|found| found.state), Some(3));
+        assert_eq!(composer_state(&states, 8, || true), None);
+        // A channel's own state is used in place of the default.
+        assert_eq!(composer_state(&states, 7, || panic!("looked up")).map(|found| found.state), Some(2));
+        states.remove(&0);
+        assert_eq!(composer_state(&states, 5, || false), None);
     }
 }

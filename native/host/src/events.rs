@@ -385,16 +385,51 @@ fn queue() -> &'static Queue {
 /// Called on the thread applying the dispatch, before its handler, with
 /// the handler's second and third arguments.
 /// The client state the last dispatch was applied to. Phoenix keeps one
-/// for the session, so `members.rs` reads servers and members from it.
+/// for each signed-in account, and `members.rs` reads servers and members
+/// from them.
 static STORE: AtomicUsize = AtomicUsize::new(0);
+/// The most accounts' client states kept.
+const MOST_STORES: usize = 8;
+/// Every client state a dispatch has been applied to, one per account; past
+/// `MOST_STORES`, the oldest is forgotten.
+static STORES: [AtomicUsize; MOST_STORES] = [const { AtomicUsize::new(0) }; MOST_STORES];
+static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
 
-/// Phoenix's client state, once a dispatch has been applied to it.
-pub(crate) fn store() -> Option<usize> {
+/// The client state the last dispatch was applied to.
+fn store() -> Option<usize> {
     Some(STORE.load(Ordering::Acquire)).filter(|&store| store >= 0x10000)
 }
 
+/// The first answer `read` gives from the signed-in accounts' client
+/// states, the one given the last dispatch first. A server, with its
+/// channels, members and roles, is only in the states of accounts in it,
+/// and with several signed in the last dispatch may be any one's.
+pub(crate) fn from_stores<T>(mut read: impl FnMut(usize) -> Option<T>) -> Option<T> {
+    let latest = store();
+    if let Some(found) = latest.and_then(&mut read) {
+        return Some(found);
+    }
+    stores().filter(|&store| Some(store) != latest).find_map(read)
+}
+
+/// Every client state a dispatch has been applied to.
+pub(crate) fn stores() -> impl Iterator<Item = usize> {
+    STORES.iter().map(|slot| slot.load(Ordering::Acquire)).filter(|&store| store >= 0x10000)
+}
+
+fn remember_store(store: usize) {
+    if store < 0x10000 || stores().any(|known| known == store) {
+        return;
+    }
+    let slot = NEXT_STORE.fetch_add(1, Ordering::AcqRel) % MOST_STORES;
+    STORES[slot].store(store, Ordering::Release);
+}
+
 unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *const Dispatch) {
-    STORE.store(store as usize, Ordering::Release);
+    let address = store as usize;
+    if STORE.swap(address, Ordering::AcqRel) != address {
+        remember_store(address);
+    }
     let _ = std::panic::catch_unwind(|| {
         if !dispatch.is_null() && crate::notifications::ignores_calls() {
             // SAFETY: as below; the handler has not started yet.
@@ -1565,5 +1600,27 @@ mod tests {
             distinct.dedup();
             assert!(distinct.len() <= STUBS, "{target}");
         }
+    }
+
+    #[test]
+    fn a_lookup_asks_each_account_s_state_the_latest_first() {
+        // Not client states: nothing here reads them.
+        let (first, second) = (0x7ff0_0000_0000, 0x7ff0_0001_0000);
+        remember_store(first);
+        remember_store(second);
+        remember_store(first);
+        assert_eq!(stores().filter(|&store| store == first).count(), 1);
+        STORE.store(second, Ordering::Release);
+        let mut asked = Vec::new();
+        let found = from_stores(|store| {
+            asked.push(store);
+            (store == first).then_some("found")
+        });
+        assert_eq!(found, Some("found"));
+        assert_eq!(asked, [second, first]);
+        // The latest is asked once, and an answer from it ends the search.
+        asked.clear();
+        assert_eq!(from_stores(|store| { asked.push(store); Some(store) }), Some(second));
+        assert_eq!(asked, [second]);
     }
 }
