@@ -84,6 +84,9 @@ pub(crate) fn palette_status() -> Result<(), &'static str> {
 
 struct Report {
     elapsed: Duration,
+    /// How much of that went to finding and checking the sites, before
+    /// anything was installed.
+    planned: Duration,
     cached: bool,
     settings: Result<(), String>,
     redraw: Result<(), String>,
@@ -593,6 +596,7 @@ fn run() -> Result<Report, String> {
             (sites, plans, false)
         }
     };
+    let planned = start.elapsed();
     if !from_cache && let Some(path) = path {
         let formatted = sites::format(&image, &key, &sites);
         *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, formatted));
@@ -659,6 +663,7 @@ fn run() -> Result<Report, String> {
     unsafe { crate::tweaks::install(&image, plans.tweaks) };
     Ok(Report {
         elapsed: start.elapsed(),
+        planned,
         cached: from_cache,
         settings,
         redraw,
@@ -762,13 +767,15 @@ pub(crate) fn log(logger: &Logger) {
         "startup",
         "INFO",
         &format!(
-            "prepared Phoenix in {:.1} ms ({})",
+            "prepared Phoenix in {:.1} ms ({}: {:.1} ms finding and checking, {:.1} ms installing)",
             report.elapsed.as_secs_f64() * 1000.0,
             if report.cached {
                 "cached sites"
             } else {
                 "full search"
-            }
+            },
+            report.planned.as_secs_f64() * 1000.0,
+            report.elapsed.saturating_sub(report.planned).as_secs_f64() * 1000.0
         ),
     );
     match &report.settings {

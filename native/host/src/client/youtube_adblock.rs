@@ -159,10 +159,9 @@ fn find(image: &Image) -> Vec<Site> {
     vec![adds_script(image)]
 }
 
+/// The code at the cached site. The cache is of this very build, so the
+/// function is not looked for again.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    if adds_script(image)? != sites[0] {
-        return Err("the view builder's script function moved".into());
-    }
     // It keeps the script and moves the builder: `rep movsb` into `out`.
     let code = image.function_code(sites[0]).ok_or("the view builder's script function is unreadable")?;
     if code.len() > 0x100 || !code.windows(2).any(|bytes| bytes == [0xf3, 0xa4]) {

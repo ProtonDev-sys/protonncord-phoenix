@@ -103,8 +103,9 @@ fn find(image: &Image) -> Vec<Site> {
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    // The cache is of this very build: the loader is not looked for again.
     let site = sites[0];
-    if loader(image)? != site || image.function(site).map(|(start, _)| start) != Some(site) {
+    if image.function(site).map(|(start, _)| start) != Some(site) {
         return Err("the sound loader moved".into());
     }
     let code = image.function_code(site).ok_or("the sound loader is unreadable")?;

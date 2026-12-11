@@ -201,12 +201,10 @@ fn find(image: &Image) -> Vec<Site> {
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     let [pick] = sites[..] else { return Err("GIF picks have 1 site".into()) };
+    // The cache is of this very build: what inserts into the message box
+    // is not looked for again.
     if image.function(pick).map(|(start, _)| start) != Some(pick) || !tests_first_stack_byte(image, pick) {
         return Err("the GIF pick changed".into());
-    }
-    let closures = insert_closures(image);
-    if !closure_users(image, &closures).contains(&pick) {
-        return Err("the GIF pick no longer inserts into the message box".into());
     }
     Ok(())
 }

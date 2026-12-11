@@ -143,9 +143,10 @@ fn find(image: &Image) -> Vec<Site> {
     vec![friends, requests]
 }
 
+/// That each cached site is a function's start. The cache is of this very
+/// build, so a search again would only find the same functions.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let found: Vec<usize> = find(image).into_iter().collect::<Result<_, _>>()?;
-    if found != sites {
+    if !sites.iter().all(|&site| image.function(site).map(|(start, _)| start) == Some(site)) {
         return Err("the DM list's badges changed".into());
     }
     Ok(())

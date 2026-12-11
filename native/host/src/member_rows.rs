@@ -559,20 +559,28 @@ fn find_rows(image: &Image) -> Vec<Site> {
     }
 }
 
-fn check_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let expected = match find_rows_function(image)? {
-        Some((function, layout)) => [function, layout.state, layout.model, layout.lookup],
-        None => no_rows(image),
-    };
-    if expected != sites[..4] {
+/// The layout the row function at the cached site reads its item with,
+/// or `None` for a build without the new list. The cache is of this very
+/// build, so the function is not looked for again.
+fn cached_rows(image: &Image, sites: &[usize]) -> Result<Option<RowsLayout>, String> {
+    if sites[..4] == no_rows(image) {
+        return Ok(None);
+    }
+    let body = crate::code::function(image, sites[0]).ok_or("the new member list's row function is unreadable")?;
+    let layout = rows_layout_of(&body).ok_or("the new member list's row function no longer reads its item as it did")?;
+    if [layout.state, layout.model, layout.lookup] != sites[1..4] {
         return Err("the new member list's row function moved".into());
     }
-    Ok(())
+    Ok(Some(layout))
+}
+
+fn check_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
+    cached_rows(image, sites).map(|_| ())
 }
 
 unsafe fn install_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
     // Without the new list there is nothing to hook.
-    let Some((_, layout)) = find_rows_function(image)? else {
+    let Some(layout) = cached_rows(image, sites)? else {
         return Ok(());
     };
     let _ = ROWS.set(layout);
