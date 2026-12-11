@@ -1,5 +1,5 @@
 //! Native message projection for Secure Messaging (decrypted text, native
-//! attachments for images/videos/audio/files, and Discord link embeds) plus
+//! attachments for images/videos/audio/files) plus
 //! shared row/equality hooks for translation.
 //!
 //! Never writes decrypted content to Phoenix's SQLite store. Instead, clones
@@ -12,7 +12,7 @@
 //! stored message rather than the row, so its content builder is handed the
 //! same projection for the length of that one call.
 
-use crate::{code, log, media, settings, sites::Site, unfurl, window};
+use crate::{code, log, media, settings, sites::Site, window};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use serde::Deserialize;
@@ -1131,7 +1131,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
 // Projector callback registration (plugin -> host)
 
 /// Given `(channel_id, message_id, author_id, envelope)`, returns JSON:
-/// `{ "text": "...", "attachments": [...], "embed_urls": [...], "replace_attachments": bool }`.
+/// `{ "text": "...", "attachments": [...], "row_only": bool, "replace_attachments": bool }`.
 pub(crate) type ProjectHandler =
     Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync>;
 
@@ -1198,7 +1198,6 @@ pub(crate) fn revoke_generation(generation: u64) {
     });
     drop(cache);
     media::revoke_generation(generation);
-    unfurl::clear_cache();
     if rebuild {
         window::refresh();
     }
@@ -1217,6 +1216,7 @@ pub(crate) fn invalidate_all() {
         rebuild_once.insert(key.message);
     }
     entries.clear();
+    media::clear_decrypted();
     drop(cache);
     window::refresh();
 }
@@ -1243,6 +1243,7 @@ pub(crate) fn evict_message(message: u64) {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
+    account: u64,
     channel: u64,
     message: u64,
     author: u64,
@@ -1251,8 +1252,7 @@ struct Key {
 
 struct ReadyPayload {
     generation: u64,
-    json_full: String,
-    json_no_embeds: String,
+    json: String,
     replace_attachments: bool,
     replace_embeds: bool,
     replace_stickers: bool,
@@ -1260,7 +1260,7 @@ struct ReadyPayload {
 }
 
 enum Entry {
-    Pending { generation: u64 },
+    Pending { generation: u64, ticket: u64 },
     Skip { generation: u64, until: Instant },
     /// Phoenix's markdown hook already draws this text-only message exactly
     /// as projected, so the row renders unchanged.
@@ -1276,7 +1276,7 @@ enum Entry {
 impl Entry {
     fn owner(&self) -> u64 {
         match *self {
-            Self::Pending { generation }
+            Self::Pending { generation, .. }
             | Self::Skip { generation, .. }
             | Self::Native { generation }
             | Self::Ready { generation, .. } => generation,
@@ -1295,6 +1295,23 @@ struct Cache {
 }
 
 impl Cache {
+    // Each job owns exactly one pending slot. An invalidation can remove and
+    // requeue the same row while the previous callback is still running.
+    fn begin(&mut self, key: Key, generation: u64) -> u64 {
+        // Keep only one version per Discord record. Revisiting older bytes
+        // after an edit must consult the plugin's current replay decisions.
+        if !self.entries.contains_key(&key) {
+            self.entries.retain(|old, _| old.message != key.message);
+        }
+        let ticket = self.clock;
+        self.insert(key, Entry::Pending { generation, ticket });
+        ticket
+    }
+
+    fn pending(&self, key: Key, ticket: u64) -> bool {
+        matches!(self.entries.get(&key), Some(Entry::Pending { ticket: current, .. }) if *current == ticket)
+    }
+
     fn touch(&mut self, key: Key) {
         self.clock += 1;
         self.used.insert(key, self.clock);
@@ -1331,32 +1348,15 @@ static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::defaul
 struct Job {
     generation: u64,
     key: Key,
-    channel: u64,
-    message: u64,
-    author: u64,
+    ticket: u64,
     envelope: String,
     /// The projector already failed on this message and is being asked again.
     retry: bool,
 }
 
-struct UnfurlJob {
-    generation: u64,
-    key: Key,
-    channel: u64,
-    message: u64,
-    author: u64,
-    text: String,
-    attachments: Vec<Value>,
-    replace_attachments: bool,
-    flags: u32,
-    urls: Vec<String>,
-}
-
 const PROJECT_WORKERS: usize = 2;
-const UNFURL_WORKERS: usize = 2;
 
 static WORKER_TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-static UNFURL_TX: OnceLock<Mutex<mpsc::Sender<UnfurlJob>>> = OnceLock::new();
 
 fn enqueue(job: Job) {
     let tx = WORKER_TX.get_or_init(|| {
@@ -1376,31 +1376,11 @@ fn enqueue(job: Job) {
     }
 }
 
-fn enqueue_unfurl(job: UnfurlJob) {
-    let tx = UNFURL_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<UnfurlJob>();
-        let rx = std::sync::Arc::new(Mutex::new(rx));
-        for idx in 0..UNFURL_WORKERS {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("protoncord-unfurl-{idx}"))
-                .stack_size(256 * 1024)
-                .spawn(move || unfurl_loop(rx));
-        }
-        Mutex::new(tx)
-    });
-    if let Ok(sender) = tx.lock() {
-        let _ = sender.send(job);
-    }
-}
-
 #[derive(Deserialize)]
 struct PluginProjection {
     text: String,
     #[serde(default)]
     attachments: Vec<Value>,
-    #[serde(default)]
-    embed_urls: Vec<String>,
     #[serde(default)]
     replace_attachments: bool,
     #[serde(default)]
@@ -1435,240 +1415,74 @@ fn worker_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<Job>>>) {
     }
 }
 
-fn unfurl_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<UnfurlJob>>>) {
-    loop {
-        let job = {
-            let guard = rx.lock().unwrap_or_else(PoisonError::into_inner);
-            match guard.recv() {
-                Ok(job) => job,
-                Err(_) => return,
-            }
-        };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_unfurl_job(job)));
-    }
-}
-
-fn generation_active(generation: u64) -> bool {
-    PROJECTOR
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|r| r.generation == generation)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn publish_ready(
-    generation: u64,
-    key: Key,
-    channel: u64,
-    message: u64,
-    author: u64,
-    text: &str,
-    attachments: &[Value],
-    embeds: &[Value],
-    replace_attachments: bool,
-    flags: u32,
-) {
-    if !generation_active(generation) {
-        return;
-    }
-    let replace_embeds = !embeds.is_empty();
-    let json_full =
-        build_synthetic_message_json(channel, message, author, text, attachments, embeds);
-    let json_no_embeds = if replace_embeds {
-        build_synthetic_message_json(channel, message, author, text, attachments, &[])
-    } else {
-        String::new()
-    };
-    log(
-        "projection",
-        "INFO",
-        &format!(
-            "ready msg={message} att={} emb={} text_len={}",
-            attachments.len(),
-            embeds.len(),
-            text.len(),
+// Decrypted links stay in the text. In particular, never extract URLs or
+// submit a plugin's legacy embed_urls to Discord for preview generation.
+fn row_payload(generation: u64, key: Key, proj: &PluginProjection) -> ReadyPayload {
+    ReadyPayload {
+        generation,
+        json: build_synthetic_message_json(
+            key.channel, key.message, key.author, &proj.text, &proj.attachments,
         ),
-    );
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(
-        key,
-        Entry::ReadyJson(ReadyPayload {
-            generation,
-            json_full,
-            json_no_embeds,
-            replace_attachments,
-            replace_embeds,
-            replace_stickers: false,
-            flags,
-        }),
-    );
-    cache.rebuild_once.insert(message);
-    drop(cache);
-    window::refresh();
+        replace_attachments: proj.replace_attachments,
+        replace_embeds: false,
+        replace_stickers: false,
+        flags: proj.flags,
+    }
 }
 
 fn process_job(job: Job) {
+    let key = job.key;
+    let generation = job.generation;
     let raw = {
         let slot = PROJECTOR.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(reg) = slot.as_ref().filter(|r| r.generation == job.generation) else {
+        let Some(reg) = slot.as_ref().filter(|r| r.generation == generation) else {
             return;
         };
-        (reg.project)(job.channel, job.message, job.author, &job.envelope)
+        if crate::session::account() != Some(key.account)
+            || !CACHE.lock().unwrap_or_else(PoisonError::into_inner).pending(key, job.ticket)
+        {
+            return;
+        }
+        (reg.project)(key.channel, key.message, key.author, &job.envelope)
     };
-    let Some(raw) = raw else {
-        // A message the plugin cannot open is asked about again every few
-        // seconds while its row is drawn; only the first answer is worth a line.
+    let projection = raw.as_deref().and_then(parse_projection);
+    let Some(proj) = projection else {
         if !job.retry {
-            log(
-                "projection",
-                "WARN",
-                &format!("projector returned None for msg {}", job.message),
-            );
+            let reason = if raw.is_some() { "invalid or oversized projection" } else { "no projection" };
+            log("projection", "WARN", reason);
         }
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(
-            job.key,
-            Entry::Skip {
-                generation: job.generation,
-                until: Instant::now() + RETRY_SKIP_TTL,
-            },
-        );
-        return;
-    };
-    let Some(proj) = parse_projection(&raw) else {
-        if !job.retry {
-            log(
-                "projection",
-                "WARN",
-                "plugin returned an invalid or oversized projection",
-            );
+        if cache.pending(key, job.ticket) {
+            cache.insert(key, Entry::Skip { generation, until: Instant::now() + RETRY_SKIP_TTL });
         }
-        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(
-            job.key,
-            Entry::Skip {
-                generation: job.generation,
-                until: Instant::now() + RETRY_SKIP_TTL,
-            },
-        );
         return;
     };
-    if !generation_active(job.generation) {
-        return;
-    }
 
-    // A row-only text is about this row. The reveal cache is keyed by the
-    // envelope alone, so storing it there would put it on every other row
-    // holding the same envelope, the original message included.
-    if proj.row_only {
-        publish_ready(
-            job.generation,
-            job.key,
-            job.channel,
-            job.message,
-            job.author,
-            &proj.text,
-            &[],
-            &[],
-            false,
-            0,
-        );
-        return;
-    }
-
-    let urls = if proj.embed_urls.is_empty() {
-        unfurl::extract_urls(&proj.text)
-    } else {
-        proj.embed_urls
-    };
-
-    crate::reveal::set_projected(job.generation, &job.envelope, &proj.text);
-
-    // A text-only message the markdown hook already drew as this exact
-    // plaintext needs no rebuilt row: skipping it avoids a forced redraw and
-    // a Message/PreparedMessage rebuild on the UI thread per message.
-    if proj.attachments.is_empty()
+    let native = !proj.row_only
+        && proj.attachments.is_empty()
         && !proj.replace_attachments
         && proj.flags == 0
-        && urls.is_empty()
-        && crate::reveal::shown_as(&job.envelope, &proj.text)
-    {
-        CACHE.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            job.key,
-            Entry::Native {
-                generation: job.generation,
-            },
-        );
+        && crate::reveal::shown_as(&job.envelope, &proj.text);
+    let entry = if native {
+        Entry::Native { generation }
+    } else {
+        Entry::ReadyJson(row_payload(generation, key, &proj))
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !cache.pending(key, job.ticket) {
         return;
     }
-
-    // If all URLs are already cached (or there are none), publish once.
-    // Otherwise publish decrypted text and attachments immediately so images
-    // and videos never stall behind slow `/unfurler/embed-urls` retries, and
-    // upgrade the row asynchronously once unfurling returns.
-    if let Some(embeds) = unfurl::cached_embeds(&urls) {
-        publish_ready(
-            job.generation,
-            job.key,
-            job.channel,
-            job.message,
-            job.author,
-            &proj.text,
-            &proj.attachments,
-            &embeds,
-            proj.replace_attachments,
-            proj.flags,
-        );
-        return;
+    // A row-only projection may include files and voice flags. Its text must
+    // never enter the envelope-wide markdown cache, even for a single frame.
+    if !proj.row_only {
+        crate::reveal::set_projected(generation, &job.envelope, &proj.text);
     }
-
-    publish_ready(
-        job.generation,
-        job.key,
-        job.channel,
-        job.message,
-        job.author,
-        &proj.text,
-        &proj.attachments,
-        &[],
-        proj.replace_attachments,
-        proj.flags,
-    );
-    enqueue_unfurl(UnfurlJob {
-        generation: job.generation,
-        key: job.key,
-        channel: job.channel,
-        message: job.message,
-        author: job.author,
-        text: proj.text,
-        attachments: proj.attachments,
-        replace_attachments: proj.replace_attachments,
-        flags: proj.flags,
-        urls,
-    });
-}
-
-fn process_unfurl_job(job: UnfurlJob) {
-    if !generation_active(job.generation) {
-        return;
+    cache.insert(key, entry);
+    if !native {
+        cache.rebuild_once.insert(key.message);
+        drop(cache);
+        window::refresh();
     }
-    let embeds = unfurl::unfurl(&job.urls);
-    if embeds.is_empty() || !generation_active(job.generation) {
-        return;
-    }
-    publish_ready(
-        job.generation,
-        job.key,
-        job.channel,
-        job.message,
-        job.author,
-        &job.text,
-        &job.attachments,
-        &embeds,
-        job.replace_attachments,
-        job.flags,
-    );
 }
 
 fn build_synthetic_message_json(
@@ -1677,7 +1491,6 @@ fn build_synthetic_message_json(
     author: u64,
     content: &str,
     attachments: &[Value],
-    embeds: &[Value],
 ) -> String {
     serde_json::json!({
         "id": message.to_string(),
@@ -1692,7 +1505,7 @@ fn build_synthetic_message_json(
             "global_name": Value::Null,
         },
         "attachments": attachments,
-        "embeds": embeds,
+        "embeds": [],
         "mentions": [],
         "mention_roles": [],
         "pinned": false,
@@ -1834,20 +1647,9 @@ unsafe fn materialize(
     if (ctx_info as usize) < 0x10000 {
         return None;
     }
-    let (mut dummy, used_embeds) = match unsafe { try_parse(ops, &payload.json_full) } {
-        Some(msg) => (msg, payload.replace_embeds),
-        None if payload.replace_embeds && !payload.json_no_embeds.is_empty() => {
-            log(
-                "projection",
-                "WARN",
-                "Discord embed JSON did not parse in Phoenix; retrying without embeds",
-            );
-            (unsafe { try_parse(ops, &payload.json_no_embeds)? }, false)
-        }
-        None => {
-            log("projection", "WARN", "synthetic Message JSON failed to parse");
-            return None;
-        }
+    let Some(mut dummy) = (unsafe { try_parse(ops, &payload.json) }) else {
+        log("projection", "WARN", "synthetic Message JSON failed to parse");
+        return None;
     };
     let layout = message_layout();
     let mut cloned = MessageBuf([0u8; MAX_MESSAGE_SIZE]);
@@ -1868,7 +1670,7 @@ unsafe fn materialize(
             );
         }
         // Swap `embeds: Vec<Embed>` (24 bytes).
-        if used_embeds {
+        if payload.replace_embeds {
             std::ptr::swap_nonoverlapping(
                 cloned.0.as_mut_ptr().add(layout.embeds),
                 dummy.0.as_mut_ptr().add(layout.embeds),
@@ -2017,8 +1819,7 @@ pub(crate) unsafe fn rebuild_with_text(
 ) -> Option<(usize, usize)> {
     let payload = ReadyPayload {
         generation: 0,
-        json_full: build_synthetic_message_json(channel, message, author, text, &[], &[]),
-        json_no_embeds: String::new(),
+        json: build_synthetic_message_json(channel, message, author, text, &[]),
         // The synthetic message has none: swapping its lists in leaves the
         // row without any.
         replace_attachments: leave.media,
@@ -2091,6 +1892,7 @@ unsafe fn envelope_key<'a>(msg: *const u8) -> Option<(Key, &'a [u8], u64)> {
     }
     let author_id = unsafe { (author_arc as *const u8).add(layout.user_id).cast::<u64>().read() };
     let key = Key {
+        account: crate::session::account()?,
         channel: channel_id,
         message: message_id,
         author: author_id,
@@ -2122,7 +1924,7 @@ unsafe fn prepare_row(
     let Some((key, content_bytes, generation)) = (unsafe { envelope_key(msg) }) else {
         return (None, false);
     };
-    let (channel_id, message_id, author_id) = (key.channel, key.message, key.author);
+    let message_id = key.message;
 
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let force_rebuild = cache.rebuild_once.remove(&message_id);
@@ -2150,7 +1952,7 @@ unsafe fn prepare_row(
                     force_rebuild,
                 );
             }
-            Entry::Pending { generation: g } if *g == generation => {
+            Entry::Pending { generation: g, .. } if *g == generation => {
                 return (None, force_rebuild);
             }
             Entry::Native { generation: g } if *g == generation => {
@@ -2165,12 +1967,16 @@ unsafe fn prepare_row(
             }
             Entry::ReadyJson(_) => {
                 if let Some(Entry::ReadyJson(payload)) = cache.entries.remove(&key) {
+                    let ticket = cache.begin(key, generation);
                     drop(cache);
                     if payload.generation == generation
                         && let Some((arc_msg, arc_prep)) =
                             unsafe { materialize(ops, msg, row_ctx, app_cx, &payload) }
                     {
                         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !cache.pending(key, ticket) {
+                            return (None, true);
+                        }
                         cache.insert(
                             key,
                             Entry::Ready {
@@ -2195,6 +2001,9 @@ unsafe fn prepare_row(
                         );
                     }
                     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !cache.pending(key, ticket) {
+                        return (None, true);
+                    }
                     cache.insert(
                         key,
                         Entry::Skip {
@@ -2215,15 +2024,13 @@ unsafe fn prepare_row(
         cache.entries.get(&key),
         Some(Entry::Skip { generation: g, .. }) if *g == generation
     );
-    cache.insert(key, Entry::Pending { generation });
+    let ticket = cache.begin(key, generation);
     let envelope = envelope.to_owned();
     drop(cache);
     enqueue(Job {
         generation,
         key,
-        channel: channel_id,
-        message: message_id,
-        author: author_id,
+        ticket,
         envelope,
         retry,
     });
@@ -2336,6 +2143,7 @@ mod tests {
 
     fn key(message: u64) -> Key {
         Key {
+            account: 3,
             channel: 1,
             message,
             author: 2,
@@ -2346,7 +2154,7 @@ mod tests {
     #[test]
     fn full_cache_drops_least_recently_drawn_and_keeps_pending() {
         let mut cache = Cache::default();
-        cache.insert(key(0), Entry::Pending { generation: 1 });
+        cache.begin(key(0), 1);
         for message in 1..MAX_CACHE as u64 {
             cache.insert(key(message), Entry::Native { generation: 1 });
         }
@@ -2370,6 +2178,40 @@ mod tests {
         assert!(row.row_only);
         assert!(parse_projection(r#"{"row_only":true}"#).is_none());
         assert!(parse_projection("not json").is_none());
+    }
+
+    #[test]
+    fn invalidation_discards_work_even_when_the_same_row_is_queued_again() {
+        let mut cache = Cache::default();
+        let old = cache.begin(key(1), 7);
+        assert!(cache.pending(key(1), old));
+        assert!(!cache.pending(Key { account: 4, ..key(1) }, old));
+        cache.entries.clear();
+        assert!(!cache.pending(key(1), old));
+        let new = cache.begin(key(1), 7);
+        assert!(!cache.pending(key(1), old));
+        assert!(cache.pending(key(1), new));
+        let edit = Key { digest: [1; 32], ..key(1) };
+        let edited = cache.begin(edit, 7);
+        assert!(!cache.pending(key(1), new));
+        assert!(cache.pending(edit, edited));
+    }
+
+    #[test]
+    fn private_rows_keep_captions_and_media_without_creating_link_previews() {
+        let proj = parse_projection(r#"{
+            "text":"https://example.org/private", "row_only":true,
+            "embed_urls":["https://example.org/also-private"],
+            "attachments":[{"filename":"voice.ogg"}], "replace_attachments":true, "flags":8192
+        }"#).unwrap();
+        let payload = row_payload(1, key(9), &proj);
+        let json: Value = serde_json::from_str(&payload.json).unwrap();
+        assert_eq!(json["content"], "https://example.org/private");
+        assert_eq!(json["attachments"][0]["filename"], "voice.ogg");
+        assert_eq!(json["embeds"], serde_json::json!([]));
+        assert!(!payload.json.contains("also-private"));
+        assert!(payload.replace_attachments && !payload.replace_embeds);
+        assert_eq!(payload.flags, 8192);
     }
 
     #[test]

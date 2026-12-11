@@ -95,6 +95,8 @@ pub(crate) fn observe(client: usize) {
             let found = find(client);
             let mut store = store();
             store.scanning = false;
+            let switched = matches!((&store.session, &found),
+                (Some(old), Some(new)) if old.account != new.account);
             match found {
                 Some(session) => {
                     if store
@@ -110,6 +112,11 @@ pub(crate) fn observe(client: usize) {
                 None => store.failed = Some((client, Instant::now())),
             }
             announce(&mut store);
+            drop(store);
+            if switched {
+                // A group DM can have identical rows on both accounts.
+                crate::projection::invalidate_all();
+            }
         });
     if spawned.is_err() {
         store().scanning = false;

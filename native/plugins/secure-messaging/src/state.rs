@@ -777,6 +777,35 @@ impl State {
             .ok_or(pcem::Error::Authentication)
     }
 
+    /// A row has a message ID but no edit timestamp. Use the verified edit
+    /// time when available and reject known copies, counter reuse and old
+    /// versions. Unseen messages and newer edits still need authentication.
+    pub fn check_row(&self, input: &mut Incoming<'_>, envelope: &Envelope) -> bool {
+        let mut latest = true;
+        for entry in self.replay_cache.iter().rev() {
+            let same_message = entry.discord_message_id == input.message;
+            let same_key = entry.sender_fingerprint == envelope.fingerprint();
+            if same_message && latest {
+                if entry.channel_id != input.channel || entry.sender_user_id != input.author {
+                    return false;
+                }
+                input.edited = input.edited.or(entry.edited_at);
+                if same_key && entry.envelope_id == envelope.id() {
+                    let digest = pcem::encode(Sha256::digest(input.content.as_bytes()));
+                    return entry.matches(input, envelope, &digest);
+                }
+                latest = false;
+            }
+            if same_key && (entry.envelope_id == envelope.id()
+                || entry.counter == envelope.counter()
+                || (same_message && entry.counter > envelope.counter()))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether `envelope` is the current version of its Discord record in
     /// the replay cache.
     #[cfg(test)]

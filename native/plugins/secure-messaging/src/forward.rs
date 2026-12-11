@@ -146,7 +146,6 @@ impl Shared {
         let copy = Zeroizing::new(forward::compose(&original.label, original.timestamp_ms(), &text, &embeds, &resolve));
         if files.is_empty() {
             let envelope = self.seal(user, destination, &copy)?;
-            let _ = self.messaging.reveal(&envelope, &copy);
             return Ok(SealedFiles { envelope, files: Vec::new() });
         }
         let files: Vec<FileToSeal> = files

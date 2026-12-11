@@ -565,4 +565,4 @@ Nothing of Phoenix's is changed for `protoncord.overlay`: a plugin's surfaces ar
 - How to release a `Message` or `PreparedMessage` reference the projection took: rows it rebuilt keep theirs until Phoenix exits (see "Known limitations" in docs/secure-messaging.md).
 - Where message text gets its colours. Phoenix's `markup` crate parses messages (`markup/src\parser.rs`, `ast.rs`) and has `native.rs`, `display.rs` and `highlight.rs` (code blocks); the place that gives a span its colour, which MessageColors and UrlHighlighter need, is not found yet.
 - A button of a plugin's own on the message hover bar (QuickMention): the bar's extra buttons are only the kinds 0 to 7, each drawn by Phoenix's code (see Message hover bar), so a new one needs an element the host builds.
-- Which message a reply preview, notification or forwarded snapshot is drawing when the markdown hook decrypts its text: the hook sees only the text, so the copy check of the row projection cannot be applied there.
+- The markdown hook sees only text in a reply preview, notification or forwarded snapshot. Secure Messaging limits it to generic labels and reserves plaintext for authenticated rows.
