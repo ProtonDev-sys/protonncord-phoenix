@@ -322,6 +322,11 @@ fn arguments_of(process: HANDLE) -> Option<Vec<String>> {
 /// `line` split as Windows programs split their command line, without the
 /// program.
 fn split(line: &[u16]) -> Vec<String> {
+    // For an empty line Windows substitutes this process's own image path.
+    // A space in that path would become an argument of the other program.
+    if line.first().is_none_or(|&unit| unit == 0) {
+        return Vec::new();
+    }
     let line: Vec<u16> = line.iter().copied().chain([0]).collect();
     let mut count = 0;
     // SAFETY: `line` is NUL-terminated; the array is freed below.
@@ -354,6 +359,7 @@ mod tests {
             .encode_utf16()
             .collect();
         assert_eq!(split(&line), ["--url", "--", "discord://-/channels/@me", "--type=gpu"]);
-        assert_eq!(split(&[]), Vec::<String>::new());
+        assert!(split(&[]).is_empty());
+        assert!(split(&[0]).is_empty());
     }
 }

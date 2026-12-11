@@ -15,7 +15,6 @@ mod devices;
 mod drafts;
 mod editing;
 mod expressions;
-mod fast_restart;
 mod favorites;
 mod focus;
 mod fonts;
@@ -400,6 +399,7 @@ fn run() -> io::Result<()> {
         );
     })?;
     logger.line("host", "INFO", "Phoenix main window is ready");
+    shortcuts::watch_restart();
     settings::watch_themes();
     // The check calls Phoenix's allocator, so it waits until Phoenix has
     // started.

@@ -112,22 +112,42 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
             .and_then(|pid| pid.to_str()?.parse().ok())
             .ok_or("--restart needs a process and a program")?;
         let program = PathBuf::from(args.next().ok_or("--restart needs a process and a program")?);
-        // Only ever a process that is running that program: a number alone
-        // may by now be something else's.
-        if pid != 0 {
-            if inject::matches_image(pid, &program).map_err(|error| error.to_string())? {
-                inject::stop(pid).map_err(|error| format!("cannot close Discord: {error}"))?;
-            }
+        let launcher = protoncord_hook::location::launcher_for(&program);
+        let running = if pid == 0 {
+            inject::find_running(&program).map_err(|error| error.to_string())?
+        } else if inject::matches_image(pid, &program).map_err(|error| error.to_string())? {
+            vec![pid]
+        } else if launcher.is_some() {
+            return Err("Discord has already closed or changed. Start it from its launcher.".into());
         } else {
-            let running = inject::find_running(&program).map_err(|error| error.to_string())?;
-            for &running in &running {
-                inject::stop(running).map_err(|error| format!("cannot close Discord: {error}"))?;
+            Vec::new()
+        };
+        if launcher.is_some() && !running.is_empty() {
+            // Phoenix owns the account stores. Ask it to flush them and wait
+            // for the exact processes we found before opening the launcher.
+            let waits = running.iter()
+                .filter_map(|&id| inject::ParentWait::open_matching(id, &program))
+                .collect::<Vec<_>>();
+            if waits.is_empty() {
+                return Err("Could not verify the running Discord. Quit it and start it again.".into());
+            }
+            let mut quit = Command::new(&program)
+                .arg("--phoenix-setup-quit")
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|error| format!("could not ask Discord to quit: {error}"))?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            if !waits.iter().all(|process| process.exited_within(deadline.saturating_duration_since(Instant::now()))) {
+                return Err("Discord did not finish closing. Quit it from the tray and start it again.".into());
+            }
+            let _ = quit.try_wait();
+        } else {
+            // Standalone builds have no integrated setup helper.
+            for id in running {
+                inject::stop(id).map_err(|error| format!("cannot close Discord: {error}"))?;
             }
         }
-        // Discord's own install starts again from its launcher, which knows
-        // which build is current and carries the route that holds across
-        // Discord's updates.
-        let start = protoncord_hook::location::launcher_for(&program).unwrap_or(program);
+        let start = launcher.unwrap_or(program);
         let mut again = Command::new(&start);
         // What earlier routes left in Phoenix's environment.
         again.env_remove("PROTONCORD_IFEO_ROUTED");
@@ -135,121 +155,6 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
             again.current_dir(folder);
         }
         again.spawn().map_err(|error| format!("cannot start Discord again: {error}"))?;
-        Ok(0)
-    })())
-}
-
-/// `--fast-restart <pid> <host-or-current> <Discord.exe> [--raw-args <str> | -- <args...>]`:
-/// native replacement for GPUI's slow PowerShell Ctrl+R restart script.
-///
-/// Opens a kernel wait handle to `pid` (zero polling), overlaps creating the
-/// replacement Phoenix process (suspended + host DLL queued + IFEO bypassed)
-/// with the old process's shutdown whenever no staged update is pending, then
-/// resumes the new process the instant the old one exits.
-pub(crate) fn fast_restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Result<u32, String>> {
-    if args.next()? != "--fast-restart" {
-        return None;
-    }
-    Some((|| {
-        let pid: u32 = args
-            .next()
-            .and_then(|pid| pid.to_str()?.parse().ok())
-            .ok_or("--fast-restart needs a parent PID, host path, and executable")?;
-        let host_spec = PathBuf::from(
-            args.next()
-                .ok_or("--fast-restart needs a host path and executable")?,
-        );
-        let program = PathBuf::from(
-            args.next()
-                .ok_or("--fast-restart needs an executable path")?,
-        );
-        let mut raw_args: Option<String> = None;
-        let mut argv: Vec<String> = Vec::new();
-        while let Some(arg) = args.next() {
-            if arg == "--raw-args" {
-                let value = args
-                    .next()
-                    .ok_or("--raw-args needs a value")?
-                    .into_string()
-                    .map_err(|_| "restart arguments are invalid Unicode".to_owned())?;
-                raw_args = Some(value);
-            } else if arg == "--" {
-                for rest in args {
-                    argv.push(
-                        rest.into_string()
-                            .map_err(|_| "restart argument is invalid Unicode".to_owned())?,
-                    );
-                }
-                break;
-            } else {
-                argv.push(
-                    arg.into_string()
-                        .map_err(|_| "restart argument is invalid Unicode".to_owned())?,
-                );
-            }
-        }
-        if !program.is_file() {
-            return Err(format!("Phoenix was not found at {}", program.display()));
-        }
-        let program = program.canonicalize().map_err(|error| error.to_string())?;
-        // Open the parent wait handle first while `pid` is guaranteed live,
-        // verifying its image path so PID reuse can never stall on another app.
-        let parent = (pid != 0)
-            .then(|| inject::ParentWait::open_matching(pid, &program))
-            .flatten();
-
-        // Strip restart/route markers so the child starts with a clean env.
-        // SAFETY: this launcher process is single-threaded before CreateProcessW.
-        unsafe {
-            std::env::remove_var("ZED_RESTART_PID");
-            std::env::remove_var("ZED_RESTART_EXECUTABLE");
-            std::env::remove_var("ZED_RESTART_ARGUMENTS");
-            std::env::remove_var("PROTONCORD_IFEO_ROUTED");
-        }
-
-        let installed = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|local| local.join("ProtonnCord"));
-        let has_staged_update = host_spec.file_name() == Some(OsStr::new(CURRENT))
-            && installed
-                .as_ref()
-                .is_some_and(|dir| dir.join("updates").join("ready.json").is_file());
-
-        let prepare = |resolved_host: &Path| -> Result<inject::SuspendedProcess, String> {
-            let resolved_host = resolved_host
-                .canonicalize()
-                .map_err(|error| error.to_string())?;
-            if !resolved_host.is_file() {
-                return Err(format!("missing runtime library {}", resolved_host.display()));
-            }
-            match raw_args.as_deref() {
-                Some(raw) => inject::prepare_suspended_raw(&program, raw, &resolved_host, true),
-                None => inject::prepare_suspended(&program, &argv, &resolved_host, true),
-            }
-            .map_err(|error| error.to_string())
-        };
-
-        if has_staged_update {
-            // Wait for old Phoenix to release the old runtime DLL before applying the update.
-            if let Some(parent) = parent {
-                parent.wait();
-            }
-            if let Some(installed) = installed.as_deref() {
-                apply_staged(installed);
-            }
-            let resolved_host = host(&host_spec)?;
-            let suspended = prepare(&resolved_host)?;
-            suspended.resume().map_err(|error| error.to_string())?;
-        } else {
-            // Overlap creating the suspended replacement process + mapping the
-            // 500 MB image + queuing host.dll with the old Phoenix's shutdown.
-            let resolved_host = host(&host_spec)?;
-            let suspended = prepare(&resolved_host)?;
-            if let Some(parent) = parent {
-                parent.wait();
-            }
-            suspended.resume().map_err(|error| error.to_string())?;
-        }
         Ok(0)
     })())
 }

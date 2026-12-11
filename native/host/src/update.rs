@@ -235,14 +235,24 @@ pub(crate) fn restart() -> Result<(), String> {
     let installed = local.join("runtime").join("route").join("protoncordw.exe");
     let beside = crate::module_path().map(|host| host.with_file_name("protoncordw.exe"));
     let launcher = if installed.is_file() { installed } else { beside.ok_or("the launcher was not found")? };
-    std::process::Command::new(&launcher)
+    // Both Settings and Ctrl+R can request a restart while Phoenix is
+    // flushing. Never start a second helper for the same shutdown.
+    static RESTART: Mutex<Option<std::process::Child>> = Mutex::new(None);
+    let mut child = RESTART.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(previous) = child.as_mut()
+        && previous.try_wait().map_err(|error| error.to_string())?.is_none()
+    {
+        return Ok(());
+    }
+    *child = Some(std::process::Command::new(&launcher)
         .arg("--restart")
         .arg(std::process::id().to_string())
         .arg(&discord)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map(drop)
-        .map_err(|error| format!("cannot start {}: {error}", launcher.display()))
+        .map_err(|error| format!("cannot start {}: {error}", launcher.display()))?);
+    crate::log("restart", "INFO", "requested a restart through the installed launcher");
+    Ok(())
 }
 
 #[cfg(test)]

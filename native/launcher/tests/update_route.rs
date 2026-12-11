@@ -135,58 +135,38 @@ fn restarting_ends_that_discord_and_starts_it_plainly() {
 }
 
 #[test]
-fn fast_restart_waits_for_parent_exit_loads_host_and_forwards_raw_args() {
-    let tree = tree("fast-restart");
-    let local = tree.0.join("Local");
-    let target = discord(&local);
-    let runtime = local.join("ProtonnCord").join("runtime");
-    let digest = "00000000000000cc";
-    fs::create_dir_all(runtime.join(digest)).unwrap();
-    let windows = PathBuf::from(std::env::var_os("WINDIR").expect("WINDIR is set"));
-    fs::copy(
-        windows.join("System32").join("winhttp.dll"),
-        runtime.join(digest).join("protoncord_phoenix_host.dll"),
-    )
-    .unwrap();
-    fs::write(runtime.join("current"), digest).unwrap();
-
-    // Parent process runs for 200ms then exits cleanly (simulating Phoenix Ctrl+R shutdown).
+fn integrated_restart_flushes_before_returning_through_the_root_launcher() {
+    let tree = tree("integrated-restart");
+    let root = tree.0.join("Discord");
+    let build = root.join("phoenix-2.0.101321");
+    fs::create_dir_all(&build).unwrap();
+    let target = build.join("Discord.exe");
+    let launcher = root.join("Discord.exe");
+    for program in [&target, &launcher] {
+        fs::copy(env!("CARGO_BIN_EXE_protoncord-router-fixture"), program).unwrap();
+    }
     let first = tree.0.join("first.json");
-    let mut parent = Command::new(&target)
+    let next = tree.0.join("next.json");
+    let quit = tree.0.join("request");
+    let mut running = Command::new(&target)
         .env("PROTONCORD_FIXTURE_OUTPUT", &first)
-        .env("PROTONCORD_FIXTURE_SLEEP_MS", "200")
-        .spawn()
-        .unwrap();
-    let parent_pid = parent.id();
-    assert_eq!(report(&first)["pid"], parent_pid);
-
-    let second = tree.0.join("second.json");
-    let started = Instant::now();
-    let status = Command::new(env!("CARGO_BIN_EXE_protoncord"))
-        .args(["--fast-restart", &parent_pid.to_string()])
-        .arg(runtime.join("current"))
+        .env("PROTONCORD_FIXTURE_WAIT_FOR_QUIT", &quit)
+        .spawn().unwrap();
+    assert_eq!(report(&first)["pid"], running.id());
+    let restart = |pid: u32| Command::new(env!("CARGO_BIN_EXE_protoncord"))
+        .args(["--restart", &pid.to_string()])
         .arg(&target)
-        .args(["--raw-args", "--multi-instance --hello"])
-        .env("LOCALAPPDATA", &local)
-        .env("ZED_RESTART_PID", parent_pid.to_string())
-        .env("PROTONCORD_IFEO_ROUTED", "1")
-        .env("PROTONCORD_FIXTURE_OUTPUT", &second)
-        .env("PROTONCORD_FIXTURE_EXPECT_MODULE", "protoncord_phoenix_host.dll")
-        .env("PROTONCORD_FIXTURE_SLEEP_MS", "100")
-        .status()
-        .unwrap();
-    assert!(status.success(), "fast-restart exited with {status}");
-    // Parent must already have exited before fast-restart resumed the child.
-    assert!(parent.try_wait().unwrap().is_some(), "child resumed before parent exited");
-    let child = report(&second);
-    let elapsed = started.elapsed();
-    assert_ne!(child["pid"], parent_pid);
-    assert_eq!(child["module_loaded"], true);
-    assert_eq!(child["routed"], false);
-    assert_eq!(child["args"], serde_json::json!(["--multi-instance", "--hello"]));
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "fast-restart took unexpectedly long: {elapsed:?}"
-    );
-    thread::sleep(Duration::from_millis(200));
+        .env("PROTONCORD_FIXTURE_QUIT", &quit)
+        .env("PROTONCORD_FIXTURE_OUTPUT", &next)
+        .env("PROTONCORD_FIXTURE_SLEEP_MS", "50")
+        .status().unwrap();
+    assert!(!restart(std::process::id()).success());
+    assert!(!quit.exists() && !next.exists());
+    assert!(restart(running.id()).success());
+    assert!(running.try_wait().unwrap().unwrap().success());
+    assert_eq!(fs::read_to_string(quit).unwrap(), "flushed");
+    let started = report(&next);
+    assert_eq!(started["image"], launcher.to_str().unwrap());
+    assert_eq!(started["args"], serde_json::json!([]));
+    thread::sleep(Duration::from_millis(150));
 }

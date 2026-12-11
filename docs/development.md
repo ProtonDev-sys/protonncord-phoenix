@@ -41,6 +41,12 @@ Every change to Phoenix finds its code by what the code does, validates it, and 
 
 The route does not modify Phoenix, its Authenticode signature, or any shortcut. A Discord update needs nothing: the launcher stays where it is, and the next start finds the new build. Moving Discord to another directory requires reinstalling ProtonnCord so the exact-path filter can be updated. Setting and removing the route require elevation because IFEO is machine-wide; setting it while elevated also removes ProtonnCord routes that name a file that is gone and, for Discord's own install, the routes on its builds that the launcher's replaces. A filter another path still owns is not taken over, and a redirected child is terminated before it can execute.
 
+## Restarting the integrated Windows client
+
+On Phoenix 2.0.101321 the built-in Ctrl+R restart starts the versioned executable directly. That bypasses the root launcher. ProtonnCord handles Ctrl+R in the main window using its existing shortcut dispatcher, even with all plugins disabled. The shortcut and the settings button share one restart request. The launcher verifies the process, asks the installed Phoenix build to quit with `--phoenix-setup-quit`, waits up to 30 seconds for shutdown, then starts Discord from the root launcher. A timeout leaves the client alone. The installer uses the same path for a running integrated client.
+
+The integration test in `native/launcher/tests/update_route.rs` uses a stand-in that acknowledges shutdown after flushing. Run `cargo test -p protoncord-launcher --test update_route` to check the restart and update sequence without closing a real client.
+
 ## Releases
 
 An update is `update.json`, naming a version, a size and a SHA-256, signed with the release key; the host carries the public half ([release.pub](../release.pub)) and installs nothing whose signature, size or digest is off, or that is not newer than what is installed. A setup program that fails to install is not fetched again.
