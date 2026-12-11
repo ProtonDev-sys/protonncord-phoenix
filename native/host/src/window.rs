@@ -69,7 +69,7 @@ pub(crate) fn client_size() -> Option<(f32, f32)> {
     };
     let (width, height) = ((rect.right - rect.left) as f32, (rect.bottom - rect.top) as f32);
     let scale = 96.0 / dpi as f32;
-    (width > 0.0 && height > 0.0 && dpi > 0).then(|| (width * scale, height * scale))
+    (width > 0.0 && height > 0.0 && dpi > 0).then_some((width * scale, height * scale))
 }
 
 /// Shows a notification from Windows' notification area, under an icon
