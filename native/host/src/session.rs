@@ -1,6 +1,11 @@
-//! The signed-in Discord session, borrowed from Phoenix's own REST client so
-//! the host can make the few API calls plugins are allowed: DM metadata,
+//! The signed-in Discord sessions, borrowed from Phoenix's own REST clients
+//! so the host can make the few API calls plugins are allowed: DM metadata,
 //! history pages, ciphertext posts and encrypted uploads.
+//!
+//! Phoenix keeps every signed-in account connected, and each has its own
+//! REST client making requests at any time. The host keeps one session per
+//! account and tells which one Phoenix's window shows by what the window
+//! itself asks for (see `note`); another account's requests never change it.
 //!
 //! The token is found by content, never by offset: a string within a few
 //! pointers of the request builder's client argument, shaped like a user
@@ -13,7 +18,7 @@ use crate::net;
 use protoncord_hook::memory;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -26,6 +31,10 @@ const WINDOW: usize = 0x400;
 const MAX_BLOCKS: usize = 20_000;
 /// A failed search is not repeated for the same client sooner than this.
 const RETRY: Duration = Duration::from_secs(30);
+/// The most signed-in accounts whose sessions are kept.
+const MOST_SESSIONS: usize = 8;
+/// The most channels whose account is remembered.
+const MOST_CHANNELS: usize = 4096;
 const API: &str = "/api/v9";
 /// Discord's own default when the client's user agent is not found.
 const FALLBACK_AGENT: &str = "Discord-Native";
@@ -48,14 +57,62 @@ struct Session {
 
 #[derive(Default)]
 struct Store {
-    session: Option<Session>,
-    failed: Option<(usize, Instant)>,
+    /// One session for each signed-in account Phoenix has made a request
+    /// for, oldest first.
+    sessions: Vec<Session>,
+    /// Clients whose search found no session, and when.
+    failed: HashMap<usize, Instant>,
     /// A search is running on its own thread.
     scanning: bool,
-    /// The account whose session the log has reported.
-    announced: Option<u64>,
+    /// The account Phoenix's window shows, as `note` last learned it.
+    focused: Option<u64>,
+    /// The accounts whose sessions the log has reported.
+    announced: HashSet<u64>,
     /// Channel kinds never change, so each is fetched once.
     kinds: HashMap<u64, u64>,
+    /// The account whose client last made a request about each channel.
+    channels: HashMap<u64, u64>,
+}
+
+impl Store {
+    /// The session of the account Phoenix's window shows: the one that
+    /// reaches the conversation in its chat pane, else the one `note` last
+    /// saw the window ask for, else the one found last.
+    fn shown(&self) -> Option<&Session> {
+        crate::chat::shown()
+            .and_then(|channel| self.channels.get(&channel))
+            .or(self.focused.as_ref())
+            .and_then(|&account| self.of_account(account))
+            .or_else(|| self.sessions.last())
+    }
+
+    fn of_account(&self, account: u64) -> Option<&Session> {
+        self.sessions.iter().find(|session| session.account == account)
+    }
+
+    /// The session of the account Phoenix's own requests about `channel`
+    /// were last made for, else the one Phoenix's window shows.
+    fn of_channel(&self, channel: u64) -> Option<&Session> {
+        self.channels
+            .get(&channel)
+            .and_then(|&account| self.of_account(account))
+            .or_else(|| self.shown())
+    }
+
+    /// Keeps `session` as its account's, in place of any earlier one of
+    /// that account or that client.
+    fn keep(&mut self, session: Session) {
+        let (account, client) = (session.account, session.client);
+        self.sessions.retain(|old| old.account != account && old.client != client);
+        if self.sessions.len() >= MOST_SESSIONS {
+            self.sessions.remove(0);
+        }
+        self.sessions.push(session);
+        self.failed.remove(&client);
+        if self.focused.is_none() {
+            self.focused = Some(account);
+        }
+    }
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
@@ -65,26 +122,24 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 }
 
 /// Called with the REST builder's client argument, which points at the
-/// client configuration, on every Discord request. Cheap when nothing changed: one re-read of the
-/// remembered token. Searching runs on its own thread, since heavy work on
-/// Phoenix's request threads destabilizes it.
+/// client configuration, on every Discord request. Cheap when nothing
+/// changed: one re-read of the client's remembered token. Searching runs on
+/// its own thread, since heavy work on Phoenix's request threads
+/// destabilizes it.
 pub(crate) fn observe(client: usize) {
     if !plausible(client) {
         return;
     }
     let mut guard = store();
-    if let Some(session) = &guard.session
-        && session.client == client
-        && still_there(session)
-    {
-        announce(&mut guard);
-        return;
+    if let Some(index) = guard.sessions.iter().position(|session| session.client == client) {
+        if still_there(&guard.sessions[index]) {
+            announce(&mut guard);
+            return;
+        }
+        // Signed out, or signed in again with a new token.
+        guard.sessions.remove(index);
     }
-    if guard.scanning
-        || guard
-            .failed
-            .is_some_and(|(failed, at)| failed == client && at.elapsed() < RETRY)
-    {
+    if guard.scanning || guard.failed.get(&client).is_some_and(|at| at.elapsed() < RETRY) {
         return;
     }
     guard.scanning = true;
@@ -95,47 +150,84 @@ pub(crate) fn observe(client: usize) {
             let found = find(client);
             let mut store = store();
             store.scanning = false;
-            let switched = matches!((&store.session, &found),
-                (Some(old), Some(new)) if old.account != new.account);
             match found {
-                Some(session) => {
-                    if store
-                        .session
-                        .as_ref()
-                        .is_none_or(|old| old.account != session.account)
-                    {
-                        store.kinds.clear();
-                    }
-                    store.session = Some(session);
-                    store.failed = None;
+                Some(session) => store.keep(session),
+                None => {
+                    store.failed.retain(|_, at| at.elapsed() < RETRY);
+                    store.failed.insert(client, Instant::now());
                 }
-                None => store.failed = Some((client, Instant::now())),
             }
             announce(&mut store);
-            drop(store);
-            if switched {
-                // A group DM can have identical rows on both accounts.
-                crate::projection::invalidate_all();
-            }
         });
     if spawned.is_err() {
         store().scanning = false;
     }
 }
 
-/// Reports a new session once the log is open: Phoenix's first requests
-/// come before it.
-fn announce(store: &mut Store) {
-    let Some(account) = store.session.as_ref().map(|session| session.account) else {
+/// Whether more than one account is signed in, so that which one Phoenix's
+/// window shows matters.
+pub(crate) fn several() -> bool {
+    store().sessions.len() > 1
+}
+
+/// Notes the routes of a request `client` made: each channel it is about
+/// is one `client`'s account reaches. Only Phoenix's window asks about the
+/// conversation its chat pane shows, and only it sends typing indicators:
+/// the account such a request is made for is the one the window shows.
+pub(crate) fn note(client: usize, paths: &[String]) {
+    let routes: Vec<(u64, bool)> = paths.iter().filter_map(|path| channel_route(path)).collect();
+    if routes.is_empty() {
+        return;
+    }
+    let shown = crate::chat::shown();
+    let mut store = store();
+    let Some(account) = store.sessions.iter().find(|session| session.client == client).map(|session| session.account)
+    else {
         return;
     };
-    if store.announced != Some(account) && crate::log_open() {
-        crate::log(
-            "session",
-            "INFO",
-            &format!("Discord session ready for account {account}"),
-        );
-        store.announced = Some(account);
+    if store.channels.len() >= MOST_CHANNELS {
+        store.channels.clear();
+    }
+    for &(channel, _) in &routes {
+        store.channels.insert(channel, account);
+    }
+    let window = routes.iter().any(|&(channel, typing)| typing || Some(channel) == shown);
+    if window && store.focused.replace(account) != Some(account) {
+        drop(store);
+        crate::log("session", "INFO", &format!("Phoenix shows account {account}"));
+        // Rows another account could not open may be this one's.
+        crate::projection::retry_unopened();
+    }
+}
+
+/// The channel a request for `path` is about, and whether it is a typing
+/// indicator, which only Phoenix's window sends.
+fn channel_route(path: &str) -> Option<(u64, bool)> {
+    let path = path.split('?').next().unwrap_or(path);
+    let mut parts = path.trim_start_matches('/').split('/');
+    if parts.next() != Some("channels") {
+        return None;
+    }
+    let channel = parts.next()?.parse::<u64>().ok()?;
+    let typing = parts.next() == Some("typing") && parts.next().is_none();
+    Some((channel, typing))
+}
+
+/// Reports each new session once the log is open: Phoenix's first
+/// requests come before it.
+fn announce(store: &mut Store) {
+    if !crate::log_open() {
+        return;
+    }
+    let new: Vec<u64> = store
+        .sessions
+        .iter()
+        .map(|session| session.account)
+        .filter(|account| !store.announced.contains(account))
+        .collect();
+    for account in new {
+        crate::log("session", "INFO", &format!("Discord session ready for account {account}"));
+        store.announced.insert(account);
     }
 }
 
@@ -152,9 +244,38 @@ fn still_there(session: &Session) -> bool {
             .is_some_and(|bytes| bytes.as_slice() == session.token.as_bytes())
 }
 
-/// The signed-in account, once Phoenix has made a request.
+/// The account Phoenix's window shows, once Phoenix has made a request.
 pub(crate) fn account() -> Option<u64> {
-    store().session.as_ref().map(|session| session.account)
+    store().shown().map(|session| session.account)
+}
+
+/// The account a request about `channel` is made as: the one Phoenix's own
+/// requests about it were last made for, else the one its window shows.
+pub(crate) fn account_for(channel: u64) -> Option<u64> {
+    store().of_channel(channel).map(|session| session.account)
+}
+
+/// The account a request being made for the REST executor's `future` is
+/// made for: the only signed-in account whose client the future holds.
+/// None when that cannot be told.
+pub(crate) fn account_in(future: usize) -> Option<u64> {
+    const WINDOW: usize = 0x400;
+    if !plausible(future) {
+        return None;
+    }
+    let clients: Vec<(usize, u64)> =
+        store().sessions.iter().map(|session| (session.client, session.account)).collect();
+    let words = memory::read(future, WINDOW)?;
+    let mut found = None;
+    for word in words.chunks_exact(8).map(|word| usize::from_le_bytes(word.try_into().unwrap())) {
+        if let Some(&(_, account)) = clients.iter().find(|&&(client, _)| client == word) {
+            if found.is_some_and(|other| other != account) {
+                return None;
+            }
+            found = Some(account);
+        }
+    }
+    found
 }
 
 fn find(client: usize) -> Option<Session> {
@@ -324,16 +445,19 @@ fn base64(text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A Discord API call as the signed-in account. One retry on a short rate
-/// limit; the response body is returned for any status.
+/// A Discord API call: one about a channel as the account that reaches it
+/// (see `account_for`), any other as the account Phoenix's window shows.
+/// One retry on a short rate limit; the response body is returned for any
+/// status.
 pub(crate) fn api(method: &str, path: &str, body: Option<&str>) -> Result<(u32, Vec<u8>), String> {
     for attempt in 0..2 {
         let headers = {
             let store = store();
-            let session = store
-                .session
-                .as_ref()
-                .ok_or(crate::send::SESSION_UNAVAILABLE)?;
+            let session = match channel_route(path) {
+                Some((channel, _)) => store.of_channel(channel),
+                None => store.shown(),
+            }
+            .ok_or(crate::send::SESSION_UNAVAILABLE)?;
             let mut headers = vec![(
                 "Authorization".to_owned(),
                 Zeroizing::new(session.token.as_str().to_owned()),
@@ -369,12 +493,12 @@ pub(crate) fn api(method: &str, path: &str, body: Option<&str>) -> Result<(u32, 
     unreachable!()
 }
 
-/// `answer` without the account's token, should Discord have written it
-/// there: an answer handed to a plugin never holds it.
+/// `answer` without any signed-in account's token, should Discord have
+/// written one there: an answer handed to a plugin never holds one.
 pub(crate) fn without_token(mut answer: Vec<u8>) -> Vec<u8> {
-    let store = store();
-    let Some(session) = store.session.as_ref() else { return answer };
-    strike(&mut answer, session.token.as_bytes());
+    for session in &store().sessions {
+        strike(&mut answer, session.token.as_bytes());
+    }
     answer
 }
 
@@ -476,5 +600,50 @@ mod tests {
     fn nonces_look_like_snowflakes() {
         let nonce = nonce();
         assert!(nonce >> 22 > 300_000_000_000 && nonce.to_string().len() >= 18);
+    }
+
+    #[test]
+    fn a_request_names_its_channel_and_only_the_window_types() {
+        assert_eq!(channel_route("/channels/12/messages?limit=50"), Some((12, false)));
+        assert_eq!(channel_route("/channels/12"), Some((12, false)));
+        assert_eq!(channel_route("/channels/12/typing"), Some((12, true)));
+        assert_eq!(channel_route("/channels/12/typing/more"), Some((12, false)));
+        assert_eq!(channel_route("/users/@me/channels"), None);
+        assert_eq!(channel_route("/channels/@me"), None);
+    }
+
+    #[test]
+    fn every_signed_in_account_keeps_its_own_session() {
+        let session = |client, account| Session {
+            client,
+            slot: 0,
+            delta: 0,
+            account,
+            token: Zeroizing::new(String::new()),
+            agent: None,
+            properties: None,
+        };
+        let mut store = Store::default();
+        store.keep(session(0x10, 7));
+        store.keep(session(0x20, 8));
+        // The first account found stays the one shown until the window
+        // asks for another.
+        assert_eq!(store.shown().map(|session| session.account), Some(7));
+        assert_eq!(store.of_account(8).map(|session| session.client), Some(0x20));
+        // A channel goes to the account whose client asked about it.
+        store.channels.insert(99, 8);
+        assert_eq!(store.of_channel(99).map(|session| session.account), Some(8));
+        assert_eq!(store.of_channel(98).map(|session| session.account), Some(7));
+        // Signing in again replaces only that account's session.
+        store.keep(session(0x30, 8));
+        assert_eq!(store.sessions.len(), 2);
+        assert_eq!(store.of_channel(99).map(|session| session.client), Some(0x30));
+        // A client that signs in as another account drops its old session.
+        store.keep(session(0x10, 9));
+        assert_eq!(store.sessions.iter().map(|session| session.account).collect::<Vec<_>>(), [8, 9]);
+        for account in 100..100 + MOST_SESSIONS as u64 {
+            store.keep(session(account as usize, account));
+        }
+        assert_eq!(store.sessions.len(), MOST_SESSIONS);
     }
 }

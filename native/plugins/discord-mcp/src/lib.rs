@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: &str = "0.4.7";
+const VERSION: &str = "0.4.8";
 /// This plugin's ID, which names its folders.
 const ID: &str = "protonncord.discord-mcp";
 /// The tool server: the program an AI tool starts, installed beside this
@@ -765,7 +765,7 @@ export_plugin! {
     type: DiscordMcp,
     id: "protonncord.discord-mcp",
     name: "DiscordMCP",
-    version: "0.4.7",
+    version: "0.4.8",
     capabilities: ["actions", "events", "navigation", "chat", "desktop", "tasks", "settings", "storage"]
 }
 

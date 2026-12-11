@@ -136,7 +136,7 @@ fn open(out: usize, message: usize) {
     if content != envelope.as_bytes() {
         return;
     }
-    let Some(account) = send::account() else {
+    let Some(account) = send::sender(channel) else {
         return;
     };
     if author != account || policy::try_is_protected(account, channel) != Some(true) {

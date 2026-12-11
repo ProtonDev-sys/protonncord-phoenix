@@ -36,7 +36,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -71,6 +71,14 @@ static PANE_JUMP: AtomicUsize = AtomicUsize::new(0);
 static RENDER: AtomicUsize = AtomicUsize::new(0);
 /// The element ID the pane's render gives its root.
 const PANE_ID: &[u8] = b"chat-pane";
+/// The channel the main chat pane showed when it was last rendered, or 0.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// The channel Phoenix's main chat pane shows, once it has been rendered.
+/// Builds whose pane is not found never tell.
+pub(crate) fn shown() -> Option<u64> {
+    Some(SHOWN.load(Ordering::Acquire)).filter(|&channel| channel != 0)
+}
 
 thread_local! {
     /// The pane and its context the render was last given, on the UI thread.
@@ -175,6 +183,7 @@ unsafe extern "C" fn render_detour(out: usize, pane: usize, window: usize, conte
         let words = unsafe { context.read() };
         RENDERED.with(|rendered| rendered.set(Some((pane, words))));
     }
+    SHOWN.store(shown_channel(pane).unwrap_or(0), Ordering::Release);
     // SAFETY: installed only once RENDER holds the original.
     let original: Render = unsafe { std::mem::transmute(RENDER.load(Ordering::Acquire)) };
     // SAFETY: Phoenix's own call.
@@ -286,9 +295,12 @@ pub(crate) fn edit_message(channel: u64, message: u64, edit: &str) -> Status {
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
-    let Some(account) = session::account() else { return INVALID_STATE };
-    // New text in a protected conversation would leave unencrypted.
-    if content && policy::is_protected(account, channel) {
+    if session::account_for(channel).is_none() {
+        return INVALID_STATE;
+    }
+    // New text in a protected conversation would leave unencrypted; rows
+    // open with any signed-in account's keys, so one protected for any.
+    if content && policy::channel_protected(channel) {
         crate::log("chat", "WARN", "refused a plugin's edit in a protected conversation");
         return DENIED;
     }
@@ -407,7 +419,7 @@ fn read(path: &str) -> Result<Value, Status> {
 
 /// Whether a channel's messages must be trimmed.
 fn protected(channel: u64) -> bool {
-    session::account().is_none_or(|account| policy::is_protected(account, channel))
+    session::account().is_none() || policy::channel_protected(channel)
 }
 
 /// Up to 50 of a channel's messages, as Discord's JSON array.

@@ -195,25 +195,31 @@ struct ChannelMeta {
     participants: Vec<Participant>,
 }
 
-/// The open account's state as last loaded or saved. Decryption reads it
+/// Each account's state as last loaded or saved. Decryption reads it
 /// without the account lock, which history checks and vault writes hold for
 /// whole network pages and disk flushes; Phoenix's UI thread must never wait
-/// for those.
+/// for those. Phoenix keeps every signed-in account connected, so the state
+/// of an account opened before stays here when another is opened: its rows
+/// still open while Phoenix shows it.
 #[derive(Default)]
-struct Keys(RwLock<Option<(u64, Arc<State>)>>);
+struct Keys(RwLock<BTreeMap<u64, Arc<State>>>);
 
 impl Keys {
     fn get(&self, user: u64) -> Option<Arc<State>> {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|(owner, _)| *owner == user)
-            .map(|(_, state)| state.clone())
+        self.0.read().unwrap_or_else(PoisonError::into_inner).get(&user).cloned()
     }
 
-    fn set(&self, value: Option<(u64, Arc<State>)>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = value;
+    fn set(&self, user: u64, state: Arc<State>) {
+        self.0.write().unwrap_or_else(PoisonError::into_inner).insert(user, state);
+    }
+
+    /// The accounts whose state is here.
+    fn users(&self) -> Vec<u64> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).keys().copied().collect()
+    }
+
+    fn clear(&self) {
+        self.0.write().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -289,8 +295,7 @@ impl Account {
         self.history = None;
         self.write_failed = result.is_err();
         self.state = next;
-        self.keys
-            .set(Some((self.user, Arc::new(self.state.clone()))));
+        self.keys.set(self.user, Arc::new(self.state.clone()));
         result
     }
 
@@ -600,8 +605,8 @@ impl Shared {
 
     fn open<'a>(&self, slot: &'a mut Option<Account>, user: u64) -> Result<&'a mut Account> {
         if slot.as_ref().is_some_and(|account| account.user != user) {
+            // The other account's published keys stay: see `Keys`.
             *slot = None;
-            self.keys.set(None);
             self.recent_sent.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.channels.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -657,7 +662,7 @@ impl Shared {
                 }
             };
             self.protect(user, &state)?;
-            self.keys.set(Some((user, Arc::new(state.clone()))));
+            self.keys.set(user, Arc::new(state.clone()));
             *slot = Some(Account {
                 user,
                 vault,
@@ -734,10 +739,9 @@ impl Shared {
     pub(crate) fn set_enabled(&self, channel: u64, enabled: bool) -> Result<()> {
         let user = self.user()?;
         if enabled {
-            let text = self.enable(user, channel, None)?;
-            self.messaging
-                .post(channel, &text)
-                .map_err(|_| "Protection is active, but posting the key announcement failed")?;
+            // Turning encryption on posts nothing in the conversation: the
+            // key is shared only with Share in the lock menu.
+            self.enable(user, channel, None)?;
         } else {
             self.disable(user, channel)?;
         }
@@ -745,9 +749,8 @@ impl Shared {
         Ok(())
     }
 
-    fn enable(&self, user: u64, channel: u64, explicit: Option<Vec<String>>) -> Result<String> {
+    fn enable(&self, user: u64, channel: u64, explicit: Option<Vec<String>>) -> Result<()> {
         let snapshot = self.snapshot(user, channel)?;
-        let local = user.to_string();
         let id = channel.to_string();
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
@@ -788,13 +791,11 @@ impl Shared {
         });
         let mut next = account.state.clone();
         next.configure(&id, snapshot, &selected)?;
-        let announcement = pcem::announce(&next.identity, &local)
-            .map_err(|_| "Cannot create a PCEM key announcement")?;
         self.messaging
             .set_protected(user, channel, true)
             .map_err(|_| "Cannot install the host send gate")?;
         account.save(next)?;
-        Ok(announcement)
+        Ok(())
     }
 
     fn disable(&self, user: u64, channel: u64) -> Result<()> {
@@ -1198,28 +1199,25 @@ impl Shared {
         if envelope_str.starts_with(pcem::ANNOUNCEMENT) {
             return None;
         }
-        let user = self.user().ok()?;
-        let local = user.to_string();
+        let shown = self.user().ok();
         let author = author_id.to_string();
         let mid = message_id.to_string();
         // Decrypt from the published keys so projection never queues behind a
         // history check or vault write; only the first use opens the vault.
-        let state = match self.keys.get(user) {
-            Some(state) => state,
-            None => {
-                let mut slot = self.lock();
-                self.open(&mut slot, user).ok()?;
-                drop(slot);
-                self.keys.get(user)?
-            }
+        if let Some(user) = shown
+            && self.keys.get(user).is_none()
+        {
+            let mut slot = self.lock();
+            let _ = self.open(&mut slot, user);
+        }
+        let Some((user, plain)) = open_as_any(&self.keys, shown, channel, &author, message_id, envelope_str)
+        else {
+            return None;
         };
-        let plain = match open_row(&state, &local, channel, &author, message_id, envelope_str)? {
+        let plain = match plain {
             Row::Opened(plain) => plain,
-            Row::Misplaced => {
-                return Some(row_json(MISPLACED, None, 0));
-            }
+            Row::Misplaced => return Some(row_json(MISPLACED, None, 0)),
         };
-        drop(state);
         // The focused page's attachment rows are an optional shortcut; a busy
         // account falls back to the attachment metadata cache.
         let cached_attachments = self.account.try_lock().ok().and_then(|slot| {
@@ -2092,6 +2090,33 @@ enum Row {
 const MISPLACED: &str =
     "⚠️ Not shown: this encrypted message was not written here by this person. It may be a copy of someone else's message.";
 
+/// Opens `wire` as message `message` posted by `author` in `channel` with
+/// the keys of the account Phoenix shows, `shown`, or else of another
+/// account signed in here: one in a group with it, or the one Phoenix shows
+/// in fact while the host has yet to see it switch. A row only some account
+/// can open as a copy is `Misplaced`; None if none can open it at all.
+fn open_as_any(
+    keys: &Keys,
+    shown: Option<u64>,
+    channel: u64,
+    author: &str,
+    message: u64,
+    wire: &str,
+) -> Option<(u64, Row)> {
+    let mut users: Vec<u64> = shown.into_iter().collect();
+    users.extend(keys.users().into_iter().filter(|&user| Some(user) != shown));
+    let mut misplaced = None;
+    for user in users {
+        let Some(state) = keys.get(user) else { continue };
+        match open_row(&state, &user.to_string(), channel, author, message, wire) {
+            Some(Row::Opened(plain)) => return Some((user, Row::Opened(plain))),
+            Some(Row::Misplaced) => misplaced = misplaced.or(Some(user)),
+            None => {}
+        }
+    }
+    misplaced.map(|user| (user, Row::Misplaced))
+}
+
 /// Opens `wire` as message `message` posted by `author` in `channel`. None
 /// if the account cannot open it as anything.
 fn open_row(state: &State, local: &str, channel: u64, author: &str, message: u64, wire: &str) -> Option<Row> {
@@ -2566,13 +2591,56 @@ mod inline_tests {
         let keys = Keys::default();
         let account = Mutex::new(());
         let state = Arc::new(State::new(identity()));
-        keys.set(Some((7, state.clone())));
+        keys.set(7, state.clone());
         let _held = account.lock().unwrap();
         // Phoenix's UI thread reads these without the account lock.
         assert!(Arc::ptr_eq(&keys.get(7).unwrap(), &state));
         assert!(keys.get(8).is_none());
-        keys.set(None);
-        assert!(keys.get(7).is_none());
+        // Opening another signed-in account keeps the first one's keys.
+        let other = Arc::new(State::new(identity()));
+        keys.set(8, other.clone());
+        assert!(Arc::ptr_eq(&keys.get(7).unwrap(), &state));
+        assert!(Arc::ptr_eq(&keys.get(8).unwrap(), &other));
+        assert_eq!(keys.users(), [7, 8]);
+        keys.clear();
+        assert!(keys.get(7).is_none() && keys.get(8).is_none());
+    }
+
+    #[test]
+    fn a_row_opens_with_whichever_signed_in_account_it_was_sealed_for() {
+        const CAROL: &str = "1100000000000000004";
+        let now = pcem::now();
+        let channel: u64 = CHANNEL.parse().unwrap();
+        let message = ((now - 1_420_070_400_000) << 22) | 1;
+        let carol = identity();
+        let carol_public = carol.public(CAROL).unwrap();
+        let talks_with_carol = |local: pcem::Identity| {
+            let mut state = State::new(local);
+            let snapshot = Snapshot { kind: Kind::Dm, participant_user_ids: vec![CAROL.into()] };
+            state.configure(CHANNEL, snapshot.clone(), &snapshot.participant_user_ids).unwrap();
+            state.observe_announcement(carol_public.clone(), now, now, now);
+            state.verify(CAROL, &carol_public.fingerprint).unwrap();
+            state
+        };
+        let (alice, bob): (u64, u64) = (ALICE.parse().unwrap(), BOB.parse().unwrap());
+        let bob_state = talks_with_carol(identity());
+        let bob_public = bob_state.identity.public(BOB).unwrap();
+        let keys = Keys::default();
+        keys.set(alice, Arc::new(talks_with_carol(identity())));
+        keys.set(bob, Arc::new(bob_state));
+        let to_bob = pcem::encrypt(&carol, CAROL, CHANNEL, &[bob_public], "hi bob", &[], now, 1).unwrap();
+
+        // Phoenix shows Alice, or the host has yet to see it switch: Bob's
+        // keys still open the row sealed for him.
+        let opened = open_as_any(&keys, Some(alice), channel, CAROL, message, &to_bob);
+        assert!(matches!(opened, Some((user, Row::Opened(plain))) if user == bob && plain.contains("hi bob")));
+        let opened = open_as_any(&keys, None, channel, CAROL, message, &to_bob);
+        assert!(matches!(opened, Some((user, Row::Opened(_))) if user == bob));
+        // A copy pasted by someone else is still a copy to every account.
+        let pasted = open_as_any(&keys, Some(alice), channel, MALLORY, message, &to_bob);
+        assert!(matches!(pasted, Some((user, Row::Misplaced)) if user == bob));
+        // No account's keys, nothing opened.
+        assert!(open_as_any(&Keys::default(), Some(alice), channel, CAROL, message, &to_bob).is_none());
     }
 }
 
@@ -2893,7 +2961,7 @@ impl Plugin for SecureMessaging {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         *self.shared.lock() = None;
-        self.shared.keys.set(None);
+        self.shared.keys.clear();
         Ok(())
     }
 }
@@ -2902,6 +2970,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.7",
+    version: "0.4.8",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }

@@ -429,7 +429,7 @@ In Rust: `host.commands()?.set(&[Command { name, description, options: &[Command
 
 ### `protoncord.actions` v1 (`actions`, since 1.9)
 
-Things a plugin does, or looks up, as the signed-in account through Discord's API. The host makes each request with the session it borrows from Phoenix; the plugin never sees the account's token. Each call waits for Discord's answer, so make it from a task, a menu click or a timer, never from a command's `run` or a send hook without a time limit.
+Things a plugin does, or looks up, as the signed-in account through Discord's API. The host makes each request with the session it borrows from Phoenix; the plugin never sees the account's token. With more than one account signed in, a request about a conversation is made as the account that reaches it, and any other as the account Phoenix shows. Each call waits for Discord's answer, so make it from a task, a menu click or a timer, never from a command's `run` or a send hook without a time limit.
 
 | Function | Needs | Does |
 |---|---|---|
