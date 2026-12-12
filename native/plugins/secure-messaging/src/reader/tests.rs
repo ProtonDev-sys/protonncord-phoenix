@@ -161,6 +161,12 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     assert!(account.seal_text(channel, caption).is_err());
     assert!(account.history.is_none(), "failed save invalidates verified history");
     assert!(account.write_failed && account.seal_text(channel, caption).is_err());
+    // A failed opt-in must not enable previews in the published snapshot.
+    let mut attempted = account.state.clone();
+    attempted.notification_previews = true;
+    assert!(account.save(attempted).is_err());
+    assert!(!account.state.notification_previews);
+    assert!(!account.keys.get(account.user).unwrap().notification_previews);
 }
 
 #[test]

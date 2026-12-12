@@ -44,14 +44,20 @@ Phoenix writes the outgoing counter before releasing ciphertext to the host. For
 
 Phoenix authenticates incoming messages against the sender, conversation and trusted keys. The history worker checks the latest 50 records of the conversation whose lock menu was opened and of three conversations needing review at a time, taking turns so every one is checked; a paused conversation does not need review. It keeps up to 4,096 replay records per account. A verified message can be fetched again. A copy under another message ID, a reused counter or envelope ID, or an older version of a verified edit is rejected.
 
-Phoenix uses two display paths.
+Phoenix uses two display paths for messages in the app.
 
-- The **markdown hook** sees the envelope without a reliable author or message ID. It shows “🔒 Encrypted message” for well-formed encrypted text and a short label for a key announcement. This keeps plaintext out of reply previews, notifications and forwarded snapshots. Invalid wire text stays readable.
+- The **markdown hook** sees the envelope without a reliable author or message ID. It shows “🔒 Encrypted message” for well-formed encrypted text and a short label for a key announcement. This keeps plaintext out of reply previews, Discord’s original notifications and forwarded snapshots. Invalid wire text stays readable.
 - The **row projection** checks the conversation, message ID, author and known replay records before displaying text or files, with the keys of each account signed in on this computer, the one Phoenix shows first. A copy that can be opened only under another identity or in another conversation gets a warning. A new row waits up to 8 ms for its projection on its first draw, so a message that opens is not drawn as “🔒 Encrypted message” first. The host discards cached rows and file URLs when trust changes, and tries again rows no account could open when Phoenix shows another account. If row projection is unavailable, the message stays encrypted.
 
 An opened encrypted message is drawn in a green band, a 7% tint of the theme's `status-positive` with a 2-pixel bar of it down the left, as the old client drew its encrypted messages; messages next to each other join into one band. A copy that is not shown because it was not written there by its sender is red.
 
 The lock in a DM or group DM opens Secure Messaging for that conversation, a dialog over it: the **Encrypt** switch (with the reason when sending is blocked), **Pause** while sending or **Resume** once a blocked chat can send, everyone in the conversation under **Recipients** with the fingerprint of the key each is known by, and your own fingerprint under **Your key** with **Share** to post your key again. A recipient whose key is new has **Verify** beside the fingerprint to compare; in a group each verified recipient has a switch for whether messages are encrypted to them. Four recipients are listed at a time. It is in the middle of the window, which is dimmed behind it and takes no clicks while it is open; in a small window its rows scroll. **Close** closes it, and so does a click outside it.
+
+## Windows notifications
+
+Open **ProtonnCord → Plugins → Secure Messaging → Settings** and turn on **Show decrypted Windows notifications** for the current account. This starts off for every account. The plugin requests the Notifications permission. Windows can display the plaintext on the lock screen and keep it in notification history. These previews replace Discord’s popup and omit its quick reply, mark as read and mute buttons.
+
+Only messages that Discord and plugin rules allow to notify are eligible. The plugin checks the sender, conversation, message ID and known replay records with the displayed account’s keys. A preview shows up to 255 UTF-16 units of text or a caption, or “Encrypted attachment” for a file without a caption. It never downloads files to build a preview. Spoilers, text stored in a separate file, unavailable keys and messages that fail verification keep Discord’s usual notification. The same applies if the host lacks preview support or Windows rejects the request.
 
 ## Attachments and limits
 

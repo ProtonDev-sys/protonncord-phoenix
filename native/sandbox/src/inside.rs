@@ -721,6 +721,18 @@ unsafe extern "C" fn messaging_set_projector(_: *mut c_void, project: Option<Pro
     register(host::MESSAGING_SET_PROJECTOR, project.map(|call| call as usize), user)
 }
 
+unsafe extern "C" fn messaging_set_notification_preview(
+    _: *mut c_void,
+    preview: Option<NotificationPreviewFn>,
+    user: *mut c_void,
+) -> Status {
+    register(
+        host::MESSAGING_SET_NOTIFICATION_PREVIEW,
+        preview.map(|call| call as usize),
+        user,
+    )
+}
+
 unsafe extern "C" fn messaging_set_file_sealer(_: *mut c_void, seal: Option<SealFilesFn>, user: *mut c_void) -> Status {
     register(host::MESSAGING_SET_FILE_SEALER, seal.map(|call| call as usize), user)
 }
@@ -2388,6 +2400,7 @@ static TABLES: Tables = Tables {
         serve_opened: messaging_serve_opened,
         discard_opened: messaging_discard_opened,
         reproject: messaging_reproject,
+        set_notification_preview: messaging_set_notification_preview,
     },
     translation: TranslationApiV1 {
         struct_size: size_of::<TranslationApiV1>() as u32,
@@ -2967,6 +2980,27 @@ fn serve(method: u16, call: &mut Reader<'_>, reply: &mut Writer) -> Result<(), M
             reply.u8(done);
             written.reply(reply);
         }
+        plugin::NOTIFICATION_PREVIEW => {
+            let (preview, user) = (call.u64()?, call.u64()?);
+            let (account, channel, message, author) = (call.u64()?, call.u64()?, call.u64()?, call.u64()?);
+            let envelope = call.str()?;
+            let mut written = Written::default();
+            let sink = written.text_sink();
+            // SAFETY: as for a task. The envelope and sink live for the call.
+            let done = unsafe {
+                transmute::<usize, NotificationPreviewFn>(preview as usize)(
+                    user as *mut c_void,
+                    account,
+                    channel,
+                    message,
+                    author,
+                    PcStr::from_borrowed(envelope),
+                    &sink,
+                )
+            };
+            reply.u8(done);
+            written.reply(reply);
+        }
         plugin::NAVIGATION_OPENED => {
             let (handler, user, channel) = (call.u64()?, call.u64()?, call.u64()?);
             // SAFETY: as for a task.
@@ -3125,4 +3159,48 @@ pub unsafe fn run(to_plugin: (u64, u64), to_host: (u64, u64)) {
     };
     *CONTROL.lock().unwrap_or_else(PoisonError::into_inner) = Some(control);
     serving.serve(HOST, &serve);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_preview_preserves_every_id_and_can_decline() {
+        unsafe extern "C" fn preview(
+            _: *mut c_void,
+            account: u64,
+            channel: u64,
+            message: u64,
+            author: u64,
+            envelope: PcStr,
+            sink: *const TextSinkV1,
+        ) -> u8 {
+            // SAFETY: serve lends the envelope and text sink for this call.
+            if (account, channel, message, author) != (1, 2, 3, 4) || unsafe { envelope.as_str() } != Ok("PCEM3:test") {
+                return 0;
+            }
+            unsafe { ((*sink).write)((*sink).context, PcStr::from_static("hello")) };
+            1
+        }
+
+        for (author, expected) in [(4, 1), (5, 0)] {
+            let mut request = Writer::new();
+            request.u64(preview as NotificationPreviewFn as usize as u64).u64(0);
+            request.u64(1).u64(2).u64(3).u64(author).str("PCEM3:test");
+            let mut reply = Writer::new();
+            serve(
+                plugin::NOTIFICATION_PREVIEW,
+                &mut Reader::new(request.payload()),
+                &mut reply,
+            )
+            .unwrap();
+            let mut reply = Reader::new(reply.payload());
+            assert_eq!(reply.u8(), Ok(expected));
+            assert_eq!(reply.u32(), Ok(u32::from(expected)));
+            if expected == 1 {
+                assert_eq!(reply.str(), Ok("hello"));
+            }
+        }
+    }
 }

@@ -6,6 +6,8 @@ The setup program installs these into `%APPDATA%\ProtonnCord\plugins`, switched 
 
 End-to-end encrypted DMs and group DMs, compatible with the Electron ProtonnCord client. See [Secure Messaging in Phoenix](secure-messaging.md).
 
+For message text in desktop alerts, turn on **Show decrypted Windows notifications** in Secure Messaging settings for each account. This replaces Discord’s alert with a Windows preview that can appear on the lock screen and in notification history. To keep Discord’s reply, read and mute buttons, leave this setting off.
+
 ## Translate
 
 Open **ProtonnCord → Plugins → Translate → Settings** and save your OpenAI API key using **Save from clipboard**. The plugin encrypts saved credentials for your Windows account. `OPENAI_API_KEY` in the Phoenix process environment also works: it is one of the variables Translate's manifest asks to be started with.

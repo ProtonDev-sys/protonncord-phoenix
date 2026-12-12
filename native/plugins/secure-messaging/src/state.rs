@@ -179,6 +179,9 @@ pub struct State {
     candidates: BTreeMap<String, Candidate>,
     #[serde(default)]
     pub shared_identity: bool,
+    /// Local to this Phoenix account. Older vaults keep Windows previews off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notification_previews: bool,
 }
 
 pub struct Incoming<'a> {
@@ -220,6 +223,7 @@ impl State {
             replay_cache: VecDeque::new(),
             candidates: BTreeMap::new(),
             shared_identity: false,
+            notification_previews: false,
         }
     }
 
@@ -543,6 +547,7 @@ impl State {
         // keys remain available to read history. Existing conflicting peer
         // decisions require review before any associated conversation sends.
         imported.shared_identity = true;
+        imported.notification_previews = self.notification_previews;
         imported.send_counter = imported.send_counter.max(self.send_counter);
         for (fingerprint, historical) in &self.identity_history {
             imported

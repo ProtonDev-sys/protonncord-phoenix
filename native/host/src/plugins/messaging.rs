@@ -11,7 +11,7 @@ use crate::{
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DecryptFn, ERROR, EditFn,
     EncryptFn, ForwardFn, INVALID_ARGUMENT, INVALID_STATE, NOT_FOUND, OK, PcBytes, PcFileV1, PcStr, ProjectFn, SealFilesFn, Status, TIMEOUT,
-    TextSinkV1, UNSUPPORTED,
+    NotificationPreviewFn, TextSinkV1, UNSUPPORTED,
 };
 use protonncord_pcem::upload;
 use std::ffi::c_void;
@@ -746,6 +746,41 @@ pub(super) unsafe extern "C" fn set_projector(
                 UNSUPPORTED
             }
         }
+    })
+}
+
+pub(super) unsafe extern "C" fn set_notification_preview(
+    context: *mut c_void,
+    function: Option<NotificationPreviewFn>,
+    user: *mut c_void,
+) -> Status {
+    use crate::projection::preview;
+    catch_host_status(|| {
+        let needs = ["messages:read", "messages:display", "account:identity", "discord:notifications"];
+        let (context, _guard) = match enter(context, &needs) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let generation = context.generation.clone();
+        let Some(function) = function else {
+            return preview::set(generation.id(), None);
+        };
+        let user = user as usize;
+        let handler: preview::Handler = std::sync::Arc::new(move |account, channel, message, author, envelope| {
+            let _guard = generation.try_enter()?;
+            let mut output = Zeroizing::new(String::new());
+            let sink = TextSinkV1 {
+                context: (&raw mut *output).cast(),
+                write: write_sink,
+            };
+            // SAFETY: the generation guard keeps the callback and its
+            // context alive. The borrowed envelope and sink last for this call.
+            let wrote = unsafe {
+                function(user as *mut c_void, account, channel, message, author, PcStr::from_borrowed(envelope), &sink)
+            };
+            (wrote == 1 && generation.is_active()).then_some(output)
+        });
+        preview::set(context.generation.id(), Some(handler))
     })
 }
 
