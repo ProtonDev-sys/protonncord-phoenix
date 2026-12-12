@@ -1,16 +1,13 @@
 //! Electron-compatible PCAF files. A PCEM-authenticated descriptor commits to
 //! the ordered ciphertexts. Only complete, verified bundles yield file bytes.
 use super::{Error, Result, aes_open, decode_fixed, encode, snowflake};
-use aes_gcm::{
-    Aes256Gcm, KeyInit,
-    aead::{Aead, Payload},
-};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInPlace};
 use hkdf::Hkdf;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const LIMIT: usize = 500 * 1024 * 1024;
 pub const MAX_FILES: usize = 10;
@@ -404,7 +401,7 @@ impl Bundle {
         let mut files = Vec::new();
         for (index, blob) in blobs.iter().enumerate() {
             let (aad, material) = self.material(channel, author, index)?;
-            let data = aes_open(
+            let mut data = aes_open(
                 &material[..32],
                 material[32..].try_into().unwrap(),
                 blob,
@@ -426,8 +423,7 @@ impl Bundle {
             {
                 return Err(Error::Format);
             }
-            let bytes = &data[4 + length..];
-            if bytes.len() != meta.s
+            if data.len() - (4 + length) != meta.s
                 || self.manifest.as_ref().is_some_and(|m| {
                     let e = &m[index];
                     e.size != meta.s
@@ -437,10 +433,15 @@ impl Bundle {
             {
                 return Err(Error::Format);
             }
+            // Reuse the authenticated frame. Wipe the duplicate tail before
+            // shortening the buffer, including metadata for very small files.
+            data.copy_within(4 + length.., 0);
+            data[meta.s..].zeroize();
+            data.truncate(meta.s);
             files.push(OpenFile {
                 name: meta.n,
                 mime: meta.m,
-                data: Zeroizing::new(bytes.to_vec()),
+                data,
                 spoiler: meta.p,
                 width: meta.w,
                 height: meta.h,
@@ -494,26 +495,21 @@ pub fn seal(
         };
         meta.validate()?;
         let json = Zeroizing::new(serde_json::to_vec(&meta).map_err(|_| Error::Format)?);
+        // Length prefix, metadata, file and the 16-byte GCM tag.
+        let sealed_size = 4 + json.len() + meta.s + 16;
         remaining = remaining
-            .checked_sub(20 + json.len() + meta.s)
+            .checked_sub(sealed_size)
             .ok_or(Error::TooLong)?;
-        let mut frame = Zeroizing::new(Vec::with_capacity(4 + json.len() + meta.s));
+        let mut frame = Zeroizing::new(Vec::with_capacity(sealed_size));
         frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
         frame.extend_from_slice(&json);
         frame.extend_from_slice(file.data);
         let (aad, material) = bundle.material(channel, author, index)?;
         let cipher = Aes256Gcm::new_from_slice(&material[..32]).map_err(|_| Error::Format)?;
-        blobs.push(
-            cipher
-                .encrypt(
-                    material[32..].try_into().unwrap(),
-                    Payload {
-                        msg: &frame,
-                        aad: aad.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::Authentication)?,
-        );
+        cipher
+            .encrypt_in_place(material[32..].try_into().unwrap(), aad.as_bytes(), &mut *frame)
+            .map_err(|_| Error::Authentication)?;
+        blobs.push(std::mem::take(&mut *frame));
     }
     let root = root(
         &bundle.id,
