@@ -286,18 +286,34 @@ mod tests {
         trust(&mut state, BOB);
         trust(&mut state, CAROL);
         state.configure(CHAT, group(&ids), &[BOB.into()]).unwrap();
-        let only = |state: &State| {
+        // One row for Bob: tagged while verified, Verify alone with a new key.
+        let only = |state: &State, verified: bool| {
             let rows = menu(state, &ids, 0);
-            assert!(rows.iter().any(|r| matches!(r, OwnedItem::Text { title, .. } if title.contains("only recipient"))));
+            assert_eq!(
+                rows.iter().any(|r| matches!(r, OwnedItem::Text { title, subtitle }
+                    if *title == format!("{BOB} · only recipient") && !subtitle.is_empty())),
+                verified
+            );
+            assert_eq!(
+                rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. }
+                    if verify_target(id).is_some_and(|(user, _)| user == BOB))),
+                !verified
+            );
+            assert_eq!(rows.iter().filter(|r| match r {
+                OwnedItem::Text { title, .. } | OwnedItem::Button { title, .. } | OwnedItem::Switch { title, .. } => {
+                    title.starts_with(BOB)
+                }
+                OwnedItem::Section { .. } => false,
+            }).count(), 1);
             assert!(!rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("leave:"))));
             assert!(!rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, .. } if id == &format!("recipient:{BOB}"))));
             assert!(rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, checked: false, .. }
                 if id == &format!("recipient:{CAROL}"))));
         };
-        only(&state);
+        only(&state, true);
         let now = pcem::now();
         state.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
-        only(&state);
+        only(&state, false);
         state.change_recipient(CHAT, group(&ids), CAROL, true).unwrap();
         assert!(menu(&state, &ids, 0).iter().any(|r| matches!(r, OwnedItem::Button { id, .. }
             if id == &format!("leave:{BOB}"))));
@@ -494,7 +510,7 @@ mod tests {
         let now = pcem::now();
         state.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
         // Bob's new key waits for verification, which the menu offers on his
-        // row, and Leave out on the row that names him.
+        // row, and Leave out on the row under it.
         assert!(state.candidate(BOB).is_some());
         assert!(state.resume_id(USER, CHAT).is_none());
         state.change_recipient(CHAT, current.clone(), BOB, false).unwrap();

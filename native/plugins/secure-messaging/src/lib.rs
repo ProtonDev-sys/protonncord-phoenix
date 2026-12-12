@@ -1912,28 +1912,19 @@ impl Shared {
                     } else if group && !last {
                         owned.push(OwnedItem::Switch {
                             id: format!("recipient:{}", p.id),
-                            title: name.clone(),
+                            title: name,
                             subtitle: shown(&peer.identity.fingerprint),
                             checked: chosen,
                         });
                     } else {
+                        // The last chosen stays until another is: no switch.
                         owned.push(OwnedItem::Text {
-                            title: format!("{name} · verified"),
+                            title: format!("{name} · {}", if last { "only recipient" } else { "verified" }),
                             subtitle: shown(&peer.identity.fingerprint),
                         });
                     }
                 } else {
                     owned.push(unusable(format!("{name} · no key yet"), String::new()));
-                }
-                if last {
-                    owned.push(OwnedItem::Text {
-                        title: format!("{name} · only recipient"),
-                        subtitle: if total > 1 {
-                            "Select someone else before leaving this person out".into()
-                        } else {
-                            "A group needs at least one recipient".into()
-                        },
-                    });
                 }
             }
             if let Some(label) = member_more(page, total) {
