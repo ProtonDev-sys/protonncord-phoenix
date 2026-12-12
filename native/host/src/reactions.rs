@@ -14,21 +14,15 @@
 //! given a stack argument, the context, and that passes the emoji argument
 //! on to the writer.
 //!
-//! A `Context<ChatPaneView>` is the `App`, the pane's entity ID, a `Weak` of
-//! the entity map's counts and the pane's `TypeId`, five words. The host
-//! keeps the last one the pane's lookup (the read's first call) was given
-//! and found, and builds its own from it on Phoenix's UI thread, after
-//! asking that lookup again whether the pane is still there. In 2.0.101321
-//! the lookup is a frameless stub every kind of entity shares, so the host
-//! keeps what the pane's read (which only the pane's context reaches) found
-//! instead, and asks the stub itself.
+//! Plugin actions borrow the same last rendered context as chat navigation.
+//! Keep Phoenix's own picker, hover bar and reaction pills on their original
+//! call path. The lookup is called only to validate a saved pane context.
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
 use protoncord_phoenix_api::{INVALID_ARGUMENT, INVALID_STATE, OK, Status, UNSUPPORTED};
 use std::{
-    cell::Cell,
     collections::BTreeMap,
     sync::{
         Mutex, PoisonError,
@@ -55,15 +49,8 @@ pub(crate) const TWEAK: Tweak = Tweak {
 
 static TOGGLE: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP: AtomicUsize = AtomicUsize::new(0);
-/// The pane's read, when it is hooked in the lookup's place.
-static READ: AtomicUsize = AtomicUsize::new(0);
 /// 1 when the action takes `&self` first (0.1.0.2498).
 static WITH_SELF: AtomicU8 = AtomicU8::new(0);
-
-thread_local! {
-    /// The last pane context the lookup found, on the UI thread.
-    static PANE_CONTEXT: Cell<Option<[usize; 5]>> = const { Cell::new(None) };
-}
 
 /// How the action takes its arguments in a build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,76 +251,14 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let writer = sites[2];
     let shape = shape(image, sites[0], writer).ok_or("the reaction action changed")?;
     WITH_SELF.store(u8::from(shape == Shape::WithSelf), Ordering::Release);
-    if image.function(sites[1]).map(|(start, _)| start) == Some(sites[1]) {
-        // SAFETY: the caller guarantees no thread runs the lookup; the
-        // detour has its signature.
-        let original = unsafe { protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(lookup_detour, 1))? };
-        LOOKUP.store(original, Ordering::Release);
-    } else {
-        let read = first_call(image, sites[0]).ok_or("the reaction action changed")?;
-        let detour = || protoncord_hook::Detour::of(read_detour as unsafe extern "C-unwind" fn(_) -> _);
-        // SAFETY: as above, for the pane's read, which may unwind (it
-        // panics when the pane is gone); the shared lookup is left as it is.
-        // 2.0.101321's read calls the lookup 8 bytes in, too soon for the
-        // usual entry jump; a short one to a relay fits. Neither writes
-        // anything when it refuses.
-        let hooked = unsafe { protoncord_hook::hook(image, read, detour()) };
-        let original = match hooked {
-            Ok(original) => original,
-            // SAFETY: as above.
-            Err(_) => unsafe { protoncord_hook::hook::hook_near(image, read, detour())? },
-        };
-        READ.store(original, Ordering::Release);
-        LOOKUP.store(sites[1], Ordering::Release);
-    }
+    // Keep both functions untouched. In particular, newer clients share
+    // their lookup with other views and use the pane read on every click.
+    LOOKUP.store(sites[1], Ordering::Release);
     TOGGLE.store(sites[0], Ordering::Release);
     Ok(())
 }
 
-type Read = unsafe extern "C-unwind" fn(usize) -> usize;
-
-/// The pane's read: given a `Context<ChatPaneView>`, the pane, or a panic.
-unsafe extern "C-unwind" fn read_detour(context: usize) -> usize {
-    // SAFETY: installed only once READ holds the original.
-    let original: Read = unsafe { std::mem::transmute(READ.load(Ordering::Acquire)) };
-    // SAFETY: Phoenix's own call.
-    let found = unsafe { original(context) };
-    if found != 0 {
-        // SAFETY: the read was given a whole context.
-        unsafe { remember(context) };
-    }
-    found
-}
-
 type Lookup = unsafe extern "C" fn(usize) -> usize;
-
-/// The pane's lookup: given a `Context<ChatPaneView>`, the pane or null.
-unsafe extern "C" fn lookup_detour(context: usize) -> usize {
-    // SAFETY: installed only once LOOKUP holds the original.
-    let original: Lookup = unsafe { std::mem::transmute(LOOKUP.load(Ordering::Acquire)) };
-    // SAFETY: Phoenix's own call.
-    let found = unsafe { original(context) };
-    if found != 0 {
-        // SAFETY: the lookup was given a whole context.
-        unsafe { remember(context) };
-    }
-    found
-}
-
-/// Keeps the pane context at `context`, found by its lookup or read.
-///
-/// # Safety
-/// `context` is five readable words; all but the first two are checked
-/// before use.
-unsafe fn remember(context: usize) {
-    // SAFETY: the caller's guarantee.
-    let words = unsafe { std::ptr::read(context as *const [usize; 5]) };
-    PANE_CONTEXT.with(|pane| {
-        if pane.get() != Some(words) && plausible(&words) {
-            pane.set(Some(words));
-        }
-    });
-}
 
 /// Whether five words read as a `Context`: a readable `App`, and a `Weak`
 /// that is dangling or points at counts.
@@ -384,7 +309,8 @@ pub(crate) fn parse_emoji(text: &str) -> Option<Emoji> {
 
 /// Whether this build can react.
 pub(crate) fn available() -> Result<(), String> {
-    crate::tweaks::status(TWEAK.title)
+    crate::tweaks::status(TWEAK.title)?;
+    crate::tweaks::status(crate::chat::PANE.title)
 }
 
 /// How many reactions a plugin may make in [`WINDOW`].
@@ -394,7 +320,7 @@ const WINDOW: Duration = Duration::from_secs(5);
 static RECENT: Mutex<BTreeMap<u64, Vec<Instant>>> = Mutex::new(BTreeMap::new());
 
 /// Whether `owner` may react now, counting this one if so.
-pub(crate) fn allow(owner: u64) -> bool {
+fn allow(owner: u64) -> bool {
     let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
     let times = recent.entry(owner).or_default();
     let now = Instant::now();
@@ -413,13 +339,16 @@ pub(crate) fn revoke(owner: u64) {
 /// Adds (or with `add` false removes) the account's reaction `emoji` to a
 /// message, through Phoenix's own action on its UI thread. Returns once the
 /// reaction is queued; the log says what became of it.
-pub(crate) fn react(channel: u64, message: u64, emoji: &str, add: bool) -> Status {
-    if available().is_err() {
-        return UNSUPPORTED;
-    }
+pub(crate) fn react(owner: u64, channel: u64, message: u64, emoji: &str, add: bool) -> Status {
     let Some(emoji) = parse_emoji(emoji) else { return INVALID_ARGUMENT };
     if channel == 0 || message == 0 {
         return INVALID_ARGUMENT;
+    }
+    if available().is_err() {
+        return UNSUPPORTED;
+    }
+    if !allow(owner) {
+        return protoncord_phoenix_api::CONFLICT;
     }
     match crate::ui_thread::post(Box::new(move || run(channel, message, &emoji, add))) {
         Ok(()) => OK,
@@ -482,14 +411,11 @@ pub(crate) fn alive(context: &[usize; 5]) -> bool {
 /// On Phoenix's UI thread: makes the reaction.
 fn run(channel: u64, message: u64, emoji: &Emoji, add: bool) {
     let what = if add { "add" } else { "remove" };
-    let Some(mut context) = PANE_CONTEXT.with(Cell::get) else {
+    let Some(mut context) = crate::chat::rendered_context() else {
         crate::log("reactions", "WARN", "a reaction was not made: Phoenix has not shown a conversation yet");
         return;
     };
-    // SAFETY: the lookup takes a context; it answers null for a pane that
-    // is gone.
-    let lookup: Lookup = unsafe { std::mem::transmute(LOOKUP.load(Ordering::Acquire)) };
-    if unsafe { lookup((&raw const context) as usize) } == 0 {
+    if !alive(&context) {
         crate::log("reactions", "WARN", "a reaction was not made: the conversation pane is gone");
         return;
     }
@@ -515,6 +441,21 @@ fn run(channel: u64, message: u64, emoji: &Emoji, add: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_plugin_clicks_do_not_use_the_reaction_quota() {
+        let owner = u64::MAX - 5;
+        for _ in 0..MOST_IN_WINDOW {
+            assert_eq!(react(owner, 1, 2, ":unknown:", true), INVALID_ARGUMENT);
+            assert_eq!(react(owner, 1, 0, "👍", false), INVALID_ARGUMENT);
+            assert_eq!(react(owner, 0, 2, "party:123", true), INVALID_ARGUMENT);
+        }
+        for _ in 0..MOST_IN_WINDOW {
+            assert!(allow(owner));
+        }
+        assert!(!allow(owner));
+        revoke(owner);
+    }
 
     #[test]
     fn reads_emojis() {

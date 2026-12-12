@@ -2339,6 +2339,15 @@ mod tests {
     }
 
     #[test]
+    fn reaction_clicks_are_neither_message_edits_nor_uploads() {
+        for emoji in ["👍", "%F0%9F%91%8D", "party:123", "party%3A123"] {
+            for suffix in ["@me", "%40me", "@me?type=0", "@me?type=1"] {
+                assert_eq!(route(&format!("/channels/12/messages/34/reactions/{emoji}/{suffix}")), None);
+            }
+        }
+    }
+
+    #[test]
     fn routes_name_the_conversation_content_goes_into() {
         assert_eq!(route("/channels/12/messages"), Some(Route::Message(12, None)));
         assert_eq!(route("/channels/12/messages/34"), Some(Route::Message(12, Some(34))));
