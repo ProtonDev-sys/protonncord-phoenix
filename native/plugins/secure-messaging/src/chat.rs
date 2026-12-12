@@ -291,6 +291,106 @@ mod tests {
         state.verify(id, &key.fingerprint).unwrap();
     }
 
+    fn menu(state: &State, ids: &[&str], page: usize) -> Vec<OwnedItem> {
+        let meta = ChannelMeta {
+            name: None,
+            group: true,
+            participants: ids.iter().map(|&id| Participant { id: id.into(), name: id.into() }).collect(),
+        };
+        Shared::composer_rows(Some((USER, state)), CHAT, Some(&meta), state.channel_status(CHAT), String::new(), page)
+    }
+
+    #[test]
+    fn leave_out_stays_with_each_selected_members_verify_button_across_pages() {
+        const EVE: &str = "1250000000000000006";
+        const FRAN: &str = "1250000000000000007";
+        let ids = [BOB, CAROL, DAN, EVE, FRAN];
+        let mut state = State::new(identity());
+        for id in ids {
+            trust(&mut state, id);
+        }
+        state.configure(CHAT, group(&ids), &[BOB.into(), CAROL.into(), FRAN.into()]).unwrap();
+        let now = pcem::now();
+        for id in ids {
+            state.observe_announcement(identity().public(id).unwrap(), now, now + 100, now);
+        }
+        for (page, expected) in [(0, vec![BOB, CAROL]), (1, vec![FRAN])] {
+            let rows = menu(&state, &ids, page);
+            let mut offered = Vec::new();
+            for (index, row) in rows.iter().enumerate() {
+                if let OwnedItem::Button { id, .. } = row && let Some(peer) = id.strip_prefix("leave:") {
+                    assert!(matches!(&rows[index - 1], OwnedItem::Button { id, .. }
+                        if verify_target(id).is_some_and(|(user, _)| user == peer)));
+                    offered.push(peer);
+                }
+            }
+            assert_eq!(offered, expected);
+            assert!(rows.iter().any(|r| matches!(r, OwnedItem::Section { title }
+                if title == "Recipients · 3 of 5 selected")));
+        }
+    }
+
+    #[test]
+    fn the_only_recipient_cannot_be_left_out_until_someone_else_is_chosen() {
+        let mut state = State::new(identity());
+        let ids = [BOB, CAROL];
+        trust(&mut state, BOB);
+        trust(&mut state, CAROL);
+        state.configure(CHAT, group(&ids), &[BOB.into()]).unwrap();
+        // One row for Bob: tagged while verified, Verify alone with a new key.
+        let only = |state: &State, verified: bool| {
+            let rows = menu(state, &ids, 0);
+            assert_eq!(
+                rows.iter().any(|r| matches!(r, OwnedItem::Text { title, subtitle }
+                    if *title == format!("{BOB} · only recipient") && !subtitle.is_empty())),
+                verified
+            );
+            assert_eq!(
+                rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. }
+                    if verify_target(id).is_some_and(|(user, _)| user == BOB))),
+                !verified
+            );
+            assert_eq!(rows.iter().filter(|r| match r {
+                OwnedItem::Text { title, .. } | OwnedItem::Button { title, .. } | OwnedItem::Switch { title, .. } => {
+                    title.starts_with(BOB)
+                }
+                OwnedItem::Section { .. } => false,
+            }).count(), 1);
+            assert!(!rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("leave:"))));
+            assert!(!rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, .. } if id == &format!("recipient:{BOB}"))));
+            assert!(rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, checked: false, .. }
+                if id == &format!("recipient:{CAROL}"))));
+        };
+        only(&state, true);
+        let now = pcem::now();
+        state.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
+        only(&state, false);
+        state.change_recipient(CHAT, group(&ids), CAROL, true).unwrap();
+        assert!(menu(&state, &ids, 0).iter().any(|r| matches!(r, OwnedItem::Button { id, .. }
+            if id == &format!("leave:{BOB}"))));
+        state.change_recipient(CHAT, group(&ids), BOB, false).unwrap();
+        assert_ne!(state.channel_status(CHAT), ChannelStatus::On);
+        let rows = menu(&state, &ids, 0);
+        assert!(rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, subtitle, checked: true, .. }
+            if id == "encrypt" && subtitle == "Review recipients, then resume")));
+        assert!(rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("resume:"))));
+    }
+
+    #[test]
+    fn a_paused_group_needs_the_current_members_before_offering_resume() {
+        let mut state = State::new(identity());
+        trust(&mut state, BOB);
+        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into()]).unwrap();
+        state.pause(CHAT).unwrap();
+        let stale = menu(&state, &[BOB, DAN], 0);
+        assert!(stale.iter().any(|r| matches!(r, OwnedItem::Text { title, .. } if title == "Checking members…")));
+        assert!(!stale.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("resume:"))));
+        let current = menu(&state, &[BOB, CAROL], 0);
+        assert!(current.iter().any(|r| matches!(r, OwnedItem::Switch { id, subtitle, checked: true, .. }
+            if id == "encrypt" && subtitle == "Paused")));
+        assert!(current.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("resume:"))));
+    }
+
     #[test]
     fn changes_keep_exclusions_and_require_review_even_after_toggling() {
         let mut state = State::new(identity());
@@ -562,7 +662,7 @@ mod tests {
         let now = pcem::now();
         state.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
         // Bob's new key waits for verification, which the menu offers on his
-        // row, and Leave out on the row that names him.
+        // row, and Leave out on the row under it.
         assert!(state.candidate(BOB).is_some());
         assert!(state.resume_id(USER, CHAT).is_none());
         state.change_recipient(CHAT, current.clone(), BOB, false).unwrap();

@@ -488,6 +488,29 @@ struct Shared {
     this: Mutex<std::sync::Weak<Shared>>,
 }
 
+// Owned row buffers so `SettingsItem` can borrow them cleanly.
+enum OwnedItem {
+    Text {
+        title: String,
+        subtitle: String,
+    },
+    Section {
+        title: String,
+    },
+    Button {
+        id: String,
+        title: String,
+        subtitle: String,
+        label: String,
+    },
+    Switch {
+        id: String,
+        title: String,
+        subtitle: String,
+        checked: bool,
+    },
+}
+
 /// Shows the lock in `channel` (0: every DM and group DM without a state of
 /// its own), never in a server's channels, where there is nothing to
 /// encrypt. A host from before `COMPOSER_DMS_ONLY` takes the state alone.
@@ -1675,223 +1698,17 @@ impl Shared {
         let slot = self.lock();
         // Only the public recipient rows are needed here. Copying the whole
         // vault also duplicated private keys and the entire replay history.
-        let state_snap = slot.as_ref().filter(|account| Some(account.user) == user)
-            .map(|account| &account.state);
-
-        let cid = channel.to_string();
+        let account = slot.as_ref().filter(|account| Some(account.user) == user)
+            .map(|account| (account.user, &account.state));
         let name = menu_conversation_name(meta.as_ref(), channel);
-
-        let is_group = meta.as_ref().is_some_and(|m| m.group);
-        let selected_ids: BTreeSet<String> = state_snap
-            .as_ref()
-            .and_then(|s| s.conversations.get(&cid))
-            .map(|c| {
-                c.selected_recipients
-                    .iter()
-                    .map(|r| r.user_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let available = state_snap.is_some() && !matches!(status, ChannelStatus::Locked | ChannelStatus::Failed);
-        let blocked = matches!(status, ChannelStatus::NeedsReview | ChannelStatus::Unverified | ChannelStatus::Paused);
-        let configured = state_snap
-            .as_ref()
-            .is_some_and(|state| state.conversations.contains_key(&cid));
-
-        // Owned row buffers so `SettingsItem` can borrow them cleanly.
-        enum OwnedItem {
-            Text {
-                title: String,
-                subtitle: String,
-            },
-            Section {
-                title: String,
-            },
-            Button {
-                id: String,
-                title: String,
-                subtitle: String,
-                label: String,
-            },
-            Switch {
-                id: String,
-                title: String,
-                subtitle: String,
-                checked: bool,
-            },
-        }
-        let shown = |fingerprint: &str| {
-            pcem::display_fingerprint(fingerprint).unwrap_or_else(|_| fingerprint.to_owned())
+        let total = meta.as_ref().map_or(0, |m| m.participants.len());
+        let page = {
+            let mut pages = self.member_page.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = pages.entry(channel).or_insert(0);
+            *entry %= total.div_ceil(MEMBERS_PER_PAGE).max(1);
+            *entry
         };
-        let mut owned = Vec::new();
-
-        // What the last thing done came to, where the rows do not show it.
-        if !feedback.is_empty() {
-            owned.push(OwnedItem::Text {
-                title: feedback,
-                subtitle: String::new(),
-            });
-        }
-        if available {
-            owned.push(OwnedItem::Switch {
-                id: "encrypt".to_owned(),
-                title: "Encrypt".to_owned(),
-                subtitle: status_text(status).to_owned(),
-                // On while protected, sending or not: turning it off is what
-                // lets plain messages through.
-                checked: status != ChannelStatus::Off,
-            });
-            if status == ChannelStatus::On {
-                owned.push(OwnedItem::Button {
-                    id: "pause".into(),
-                    title: "Pause sending".into(),
-                    subtitle: "Protection stays on".into(),
-                    label: "Pause".into(),
-                });
-            }
-            if blocked && let (Some(state), Some(user)) = (state_snap, user) {
-                let chat = state.conversations.get(&cid).filter(|chat| chat.protected());
-                if chat.is_none() {
-                    // The host still protects a chat this vault has no setup for.
-                    owned.push(OwnedItem::Button {
-                        id: "setup".into(),
-                        title: "Set up encryption".into(),
-                        subtitle: String::new(),
-                        label: "Set up".into(),
-                    });
-                } else if chat.is_some_and(|chat| {
-                    chat.snapshot.kind == Kind::GroupDm && !meta.as_ref().is_some_and(|m| m.matches(&chat.snapshot))
-                }) {
-                    // Resume binds a group's members as listed; the poll brings them.
-                    owned.push(OwnedItem::Text {
-                        title: "Checking members…".into(),
-                        subtitle: String::new(),
-                    });
-                } else if let Some(id) = state.resume_id(user, &cid) {
-                    owned.push(OwnedItem::Button {
-                        id,
-                        title: "Resume sending".into(),
-                        subtitle: state.resume_tag(&cid).into(),
-                        label: "Resume".into(),
-                    });
-                } else if let Some(member) = meta.as_ref().filter(|m| m.group).and_then(|m| {
-                    m.participants.iter().find(|p| selected_ids.contains(&p.id) && state.candidate(&p.id).is_some())
-                }) {
-                    // A chosen member's new key waits. Their own row verifies
-                    // it; this one leaves them out instead, as a row holds
-                    // one control.
-                    owned.push(OwnedItem::Button {
-                        id: format!("leave:{}", member.id),
-                        title: format!("{} has a new key", menu_name(&member.name)),
-                        subtitle: "Or verify it below".into(),
-                        label: "Leave out".into(),
-                    });
-                } else {
-                    owned.push(OwnedItem::Text {
-                        title: state.blocked_reason(&cid).into(),
-                        subtitle: String::new(),
-                    });
-                }
-            }
-        } else {
-            owned.push(OwnedItem::Text {
-                title: status_text(status).to_owned(),
-                subtitle: String::new(),
-            });
-        }
-
-        // Everyone in the conversation, with the key each is known by.
-        if available && let (Some(meta), Some(state)) = (&meta, &state_snap) {
-            let mut members = Vec::new();
-            for p in &meta.participants {
-                let name = menu_name(&p.name);
-                // A chosen group member without a usable key keeps a switch,
-                // to leave them out; choosing one needs a verified key.
-                let unusable = |title: String, subtitle: String| {
-                    if is_group && configured && selected_ids.contains(&p.id) {
-                        OwnedItem::Switch { id: format!("recipient:{}", p.id), title, subtitle, checked: true }
-                    } else {
-                        OwnedItem::Text { title, subtitle }
-                    }
-                };
-                if let Some(candidate) = state.candidate(&p.id) {
-                    let changed = state.trusted_peers.contains_key(&p.id);
-                    members.push(OwnedItem::Button {
-                        id: verify_id(&p.id, &candidate.identity.fingerprint),
-                        title: format!("{name} · {}", if changed { "new key" } else { "not verified" }),
-                        subtitle: shown(&candidate.identity.fingerprint),
-                        label: "Verify".to_owned(),
-                    });
-                } else if let Some(peer) = state.trusted_peers.get(&p.id) {
-                    if peer.key_changed {
-                        members.push(unusable(format!("{name} · key changed"), "Waiting for their new key".to_owned()));
-                    } else if is_group && configured {
-                        // In a group, who the messages are encrypted to.
-                        members.push(OwnedItem::Switch {
-                            id: format!("recipient:{}", p.id),
-                            title: name,
-                            subtitle: shown(&peer.identity.fingerprint),
-                            checked: selected_ids.contains(&p.id),
-                        });
-                    } else {
-                        members.push(OwnedItem::Text {
-                            title: format!("{name} · verified"),
-                            subtitle: shown(&peer.identity.fingerprint),
-                        });
-                    }
-                } else {
-                    members.push(unusable(format!("{name} · no key yet"), String::new()));
-                }
-            }
-            let total = members.len();
-            let page = {
-                let mut pages = self
-                    .member_page
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let entry = pages.entry(channel).or_insert(0);
-                *entry %= total.div_ceil(MEMBERS_PER_PAGE).max(1);
-                *entry
-            };
-            if total > 0 {
-                let title = if is_group && configured {
-                    let count = meta.participants.iter().filter(|p| selected_ids.contains(&p.id)).count();
-                    format!("Recipients · {count} of {total} selected")
-                } else {
-                    "Recipients".into()
-                };
-                owned.push(OwnedItem::Section { title });
-            }
-            let range = member_range(page, total);
-            let more = member_more(page, total);
-            owned.extend(members.drain(range.clone()));
-            if let Some(label) = more {
-                owned.push(OwnedItem::Button {
-                    id: "page:next".into(),
-                    title: format!("{}–{} of {total}", range.start + 1, range.end),
-                    subtitle: String::new(),
-                    label: label.into(),
-                });
-            }
-        }
-
-        // The key the others verify, and the way to post it again for
-        // someone who has not got it.
-        let own = slot
-            .as_ref()
-            .filter(|account| Some(account.user) == user)
-            .and_then(|account| account.state.identity.public(&account.user.to_string()).ok())
-            .map(|public| shown(&public.fingerprint));
-        if available && let Some(own) = own {
-            owned.push(OwnedItem::Section { title: "Your key".to_owned() });
-            owned.push(OwnedItem::Button {
-                id: "announce".to_owned(),
-                title: "Fingerprint".to_owned(),
-                subtitle: own,
-                label: "Share".to_owned(),
-            });
-        }
+        let owned = Self::composer_rows(account, &channel.to_string(), meta.as_ref(), status, feedback, page);
         drop(slot);
         let items: Vec<SettingsItem<'_>> = owned
             .iter()
@@ -1924,6 +1741,168 @@ impl Shared {
             .collect();
 
         let _ = settings.set_composer_menu(channel, "Secure Messaging", &name, &items);
+    }
+
+    fn composer_rows(
+        account: Option<(u64, &State)>,
+        cid: &str,
+        meta: Option<&ChannelMeta>,
+        status: ChannelStatus,
+        feedback: String,
+        page: usize,
+    ) -> Vec<OwnedItem> {
+        let mut owned = Vec::new();
+        if !feedback.is_empty() {
+            owned.push(OwnedItem::Text { title: feedback, subtitle: String::new() });
+        }
+        let Some((user, state)) = account.filter(|_| !matches!(status, ChannelStatus::Locked | ChannelStatus::Failed)) else {
+            owned.push(OwnedItem::Text { title: status_text(status).into(), subtitle: String::new() });
+            return owned;
+        };
+        let shown = |fingerprint: &str| {
+            pcem::display_fingerprint(fingerprint).unwrap_or_else(|_| fingerprint.to_owned())
+        };
+        let chat = state.conversations.get(cid);
+        let blocked = matches!(status, ChannelStatus::NeedsReview | ChannelStatus::Unverified | ChannelStatus::Paused);
+        let checking = chat.is_some_and(|c| {
+            c.snapshot.kind == Kind::GroupDm && !meta.is_some_and(|m| m.matches(&c.snapshot))
+        });
+        let resume = if blocked && !checking { state.resume_id(user, cid) } else { None };
+        let subtitle = if status == ChannelStatus::Unverified && resume.is_some() {
+            "Review recipients, then resume"
+        } else {
+            status_text(status)
+        };
+        owned.push(OwnedItem::Switch {
+            id: "encrypt".into(),
+            title: "Encrypt".into(),
+            subtitle: subtitle.into(),
+            // On while protected, even if sending is blocked.
+            checked: status != ChannelStatus::Off,
+        });
+        if status == ChannelStatus::On {
+            owned.push(OwnedItem::Button {
+                id: "pause".into(),
+                title: "Pause sending".into(),
+                subtitle: "Protection stays on".into(),
+                label: "Pause".into(),
+            });
+        } else if blocked {
+            if !chat.is_some_and(|c| c.protected()) {
+                // The host still protects a chat this vault has no setup for.
+                owned.push(OwnedItem::Button {
+                    id: "setup".into(),
+                    title: "Set up encryption".into(),
+                    subtitle: String::new(),
+                    label: "Set up".into(),
+                });
+            } else if checking {
+                owned.push(OwnedItem::Text {
+                    title: "Checking members…".into(),
+                    subtitle: String::new(),
+                });
+            } else if let Some(id) = resume {
+                owned.push(OwnedItem::Button {
+                    id,
+                    title: "Resume sending".into(),
+                    subtitle: state.resume_tag(cid).into(),
+                    label: "Resume".into(),
+                });
+            } else {
+                owned.push(OwnedItem::Text {
+                    title: state.blocked_reason(cid).into(),
+                    subtitle: String::new(),
+                });
+            }
+        }
+
+        if let Some(meta) = meta {
+            let group = meta.group && chat.is_some();
+            let selected = |p: &Participant| {
+                chat.is_some_and(|c| c.selected_recipients.iter().any(|r| r.user_id == p.id))
+            };
+            // Only members still here count when deciding whether someone
+            // can be left out. An off group's saved list may include leavers.
+            let count = meta.participants.iter().filter(|p| selected(p)).count();
+            let total = meta.participants.len();
+            if total > 0 {
+                let title = if group {
+                    format!("Recipients · {count} of {total} selected")
+                } else {
+                    "Recipients".into()
+                };
+                owned.push(OwnedItem::Section { title });
+            }
+            // Page people, not controls. Verify and Leave out stay together.
+            let range = member_range(page, total);
+            for p in &meta.participants[range.clone()] {
+                let name = menu_name(&p.name);
+                let chosen = group && selected(p);
+                let last = chosen && count == 1;
+                let unusable = |title: String, subtitle: String| {
+                    if chosen && !last {
+                        OwnedItem::Switch { id: format!("recipient:{}", p.id), title, subtitle, checked: true }
+                    } else {
+                        OwnedItem::Text { title, subtitle }
+                    }
+                };
+                if let Some(candidate) = state.candidate(&p.id) {
+                    let changed = state.trusted_peers.contains_key(&p.id);
+                    owned.push(OwnedItem::Button {
+                        id: verify_id(&p.id, &candidate.identity.fingerprint),
+                        title: format!("{name} · {}", if changed { "new key" } else { "not verified" }),
+                        subtitle: shown(&candidate.identity.fingerprint),
+                        label: "Verify".into(),
+                    });
+                    if chosen && !last {
+                        owned.push(OwnedItem::Button {
+                            id: format!("leave:{}", p.id),
+                            title: format!("{name} · selected"),
+                            subtitle: String::new(),
+                            label: "Leave out".into(),
+                        });
+                    }
+                } else if let Some(peer) = state.trusted_peers.get(&p.id) {
+                    if peer.key_changed {
+                        owned.push(unusable(format!("{name} · key changed"), "Waiting for their new key".into()));
+                    } else if group && !last {
+                        owned.push(OwnedItem::Switch {
+                            id: format!("recipient:{}", p.id),
+                            title: name,
+                            subtitle: shown(&peer.identity.fingerprint),
+                            checked: chosen,
+                        });
+                    } else {
+                        // The last chosen stays until another is: no switch.
+                        owned.push(OwnedItem::Text {
+                            title: format!("{name} · {}", if last { "only recipient" } else { "verified" }),
+                            subtitle: shown(&peer.identity.fingerprint),
+                        });
+                    }
+                } else {
+                    owned.push(unusable(format!("{name} · no key yet"), String::new()));
+                }
+            }
+            if let Some(label) = member_more(page, total) {
+                owned.push(OwnedItem::Button {
+                    id: "page:next".into(),
+                    title: format!("{}–{} of {total}", range.start + 1, range.end),
+                    subtitle: String::new(),
+                    label: label.into(),
+                });
+            }
+        }
+
+        if let Ok(public) = state.identity.public(&user.to_string()) {
+            owned.push(OwnedItem::Section { title: "Your key".into() });
+            owned.push(OwnedItem::Button {
+                id: "announce".into(),
+                title: "Fingerprint".into(),
+                subtitle: shown(&public.fingerprint),
+                label: "Share".into(),
+            });
+        }
+        owned
     }
 
     fn publish_readiness(&self, readiness: Result<u64>) {
