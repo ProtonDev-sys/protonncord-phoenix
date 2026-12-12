@@ -42,7 +42,9 @@
     "items": [
       {"kind": "section", "title": "Identity"},
       {"kind": "button", "id": "onekey", "title": "OneKey identity", "label": "Set up OneKey", "subtitle": "Quit OneKey Desktop, then confirm on the device"},
-      {"kind": "button", "id": "import", "title": "Previous ProtonnCord vault", "label": "Import keys"}
+      {"kind": "button", "id": "import", "title": "Previous ProtonnCord vault", "label": "Import keys"},
+      {"kind": "section", "title": "Links"},
+      {"kind": "switch", "id": "link_previews", "title": "Link previews", "subtitle": "Sends the links in messages you open to Discord, which makes their previews", "checked": false}
     ]
   }
 }

@@ -638,6 +638,7 @@ impl Shared {
             return;
         }
         let result = match id {
+            "link_previews" if channel == 0 => self.set_link_previews(value != 0).map(|()| String::new()),
             "pause" if channel != 0 => self.pause_chat(channel),
             "setup" if channel != 0 => self.set_enabled(channel, true).map(|()| String::new()),
             _ if channel != 0 && id.starts_with("resume:") => self.resume_chat(channel, id),
@@ -866,6 +867,22 @@ impl Shared {
             Err(vault::VAULT_IN_USE | vault::VAULT_UNAVAILABLE) => ChannelStatus::Locked,
             Err(_) => ChannelStatus::Failed,
         }
+    }
+
+    /// Turns link previews on or off for the signed-in account. Rows are
+    /// projected again, so they gain or lose their previews at once.
+    fn set_link_previews(&self, on: bool) -> Result<()> {
+        let user = self.user()?;
+        let mut slot = self.lock();
+        let account = self.open(&mut slot, user)?;
+        if account.state.link_previews != on {
+            let mut next = account.state.clone();
+            next.link_previews = on;
+            account.save(next)?;
+        }
+        drop(slot);
+        let _ = self.messaging.invalidate_projections();
+        Ok(())
     }
 
     pub(crate) fn set_enabled(&self, channel: u64, enabled: bool) -> Result<()> {
@@ -1301,7 +1318,14 @@ impl Shared {
             Row::Opened(plain) => plain,
             Row::Misplaced => return Some(toned_row_json(MISPLACED, None, 0, "danger")),
         };
-        let content = pcem::attachment::parse(&plain).ok()?;
+        let row = self.project_opened(channel, message_id, &author, user, &plain)?;
+        let previews = self.keys.get(user).is_some_and(|state| state.link_previews);
+        Some(if previews { with_link_previews(row) } else { row })
+    }
+
+    /// The row of a message `user` opened as `plain`.
+    fn project_opened(&self, channel: u64, message_id: u64, author: &str, user: u64, plain: &str) -> Option<String> {
+        let content = pcem::attachment::parse(plain).ok()?;
         let Some(bundle) = content.bundle else {
             return Some(row_json(&files::with_stickers(content.text, &content.stickers), None, 0));
         };
@@ -1330,7 +1354,7 @@ impl Shared {
                 .and_then(|(_, rows)| rows.iter().find(|row| row.id == mid))
                 .map(|row| row.attachments.clone())
         });
-        self.project_files(channel, message_id, &author, content.text, &content.stickers, bundle, content.detached, history)
+        self.project_files(channel, message_id, author, content.text, &content.stickers, bundle, content.detached, history)
     }
 
     /// A row of files the account just sent, from the copies kept in RAM.
@@ -1949,6 +1973,7 @@ impl Shared {
             "Use the lock in a DM or group DM to encrypt outgoing messages and attachments and verify recipients.",
         );
         let fingerprint = self.fingerprint().unwrap_or_else(|error| error.to_owned());
+        let previews = self.lock().as_ref().is_some_and(|account| account.state.link_previews);
         let import_hint = match self.lock().as_ref().map(|account| &account.legacy_status) {
             Some(LegacyVaultStatus::NeedsHardware(provider)) if provider == "onekey" => {
                 "Connect your OneKey to import"
@@ -1987,6 +2012,16 @@ impl Shared {
                 title: "Previous ProtonnCord vault",
                 subtitle: import_hint,
                 label: "Import keys",
+            },
+            SettingsItem::Section {
+                title: "Links",
+                subtitle: "",
+            },
+            SettingsItem::Switch {
+                id: "link_previews",
+                title: "Link previews",
+                subtitle: LINK_PREVIEWS_NOTE,
+                checked: previews,
             },
         ];
         if conversation.is_some() || !feedback.is_empty() {
@@ -2135,6 +2170,22 @@ fn inline_label(wire: &str) -> Option<String> {
     } else {
         "🔒 Encrypted message"
     }.to_owned())
+}
+
+/// What the link previews switch does, as the old client's "Link and GIF
+/// previews" says it.
+const LINK_PREVIEWS_NOTE: &str = "Sends the links in messages you open to Discord, which makes their previews";
+
+/// `row` with its links' previews asked for: the host sends the links in
+/// its text to Discord's link preview service.
+fn with_link_previews(row: String) -> String {
+    match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&row) {
+        Ok(mut fields) => {
+            fields.insert("link_previews".into(), serde_json::Value::Bool(true));
+            serde_json::Value::Object(fields).to_string()
+        }
+        Err(_) => row,
+    }
 }
 
 /// Keep all decrypted content scoped to its authenticated row, including
@@ -2435,6 +2486,18 @@ fn member_more(page: usize, total: usize) -> Option<&'static str> {
 #[cfg(test)]
 mod inline_tests {
     use super::*;
+
+    #[test]
+    fn a_row_asks_for_link_previews_only_when_its_account_wants_them() {
+        let row = row_json("see https://example.org/a", None, 0);
+        let plain: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert!(plain.get("link_previews").is_none());
+        let asked: serde_json::Value = serde_json::from_str(&with_link_previews(row)).unwrap();
+        assert_eq!(asked["link_previews"], true);
+        assert_eq!(asked["text"], plain["text"]);
+        assert_eq!(asked["row_only"], true);
+        assert_eq!(asked["tone"], "secure");
+    }
 
     const ALICE: &str = "1100000000000000001";
     const BOB: &str = "1100000000000000002";

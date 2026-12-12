@@ -69,7 +69,7 @@ For received PCEM attachment messages, the row's text shows at once, with a **De
 
 Each decrypted file URL contains its own random 256-bit token. A token authorizes only that registration and expires when the file is replaced, evicted or revoked. Draft uploads use separate tokens. Every answer has a `Content-Security-Policy` that sandboxes it and allows no scripts, `X-Content-Type-Options: nosniff` and `Cross-Origin-Resource-Policy: same-origin`; only images (not SVG), video and audio are served `inline`, and everything else as a download, so a decrypted file opened in a browser cannot run script against the server. Request lines and headers are limited to 8 KiB each, 64 headers a request and 128 connections at once.
 
-Links remain in the decrypted text. ProtonnCord does not submit them to Discord for automatic link previews. Opening a link still contacts its destination.
+Links stay in the decrypted text. **Link previews** in Secure Messaging's settings shows the previews Discord makes for them, as the old client's **Link and GIF previews** does. It is off for each account until turned on, also after a vault import. When it is on, the links in every message the account opens are sent to Discord's link preview service (`/unfurler/embed-urls`), which fetches them. Links in code, links written as `<link>` and links with a user name or password are left out. The message shows at once and its previews follow. Turning the switch off removes the previews and stops fetches not yet sent. Opening a link still contacts its destination.
 
 A message whose text travels as a detached `message.txt` shows its first 48 KiB in chat; the reader saves the whole file.
 

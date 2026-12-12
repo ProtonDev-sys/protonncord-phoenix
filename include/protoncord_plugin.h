@@ -404,9 +404,11 @@ typedef struct pc_messaging_api_v1 {
     pc_status (PC_CALL *set_decryptor)(void *context, pc_decrypt_fn decrypt, void *user);
     /* Registers the background projector for encrypted message rows (see
      * ProjectFn in the Rust SDK). It answers JSON { text, attachments,
-     * replace_attachments, flags, row_only }. Text may be at most 256 KiB.
-     * Use row_only for private text and captions. The host ignores legacy
-     * embed_urls and requests no link previews. */
+     * replace_attachments, flags, row_only, link_previews }. Text may be at
+     * most 256 KiB. Use row_only for private text and captions. With
+     * link_previews true the host sends the links in text to Discord's link
+     * preview service and shows the embeds it makes. Legacy embed_urls are
+     * ignored. */
     pc_status (PC_CALL *set_projector)(void *context, void *project, void *user);
     pc_status (PC_CALL *serve_media)(void *context, uint64_t channel, uint64_t message, size_t index, pc_str name, pc_str mime, pc_bytes data, const pc_text_sink_v1 *sink);
     /* Registers the sealer for messages sent with attachments in a
