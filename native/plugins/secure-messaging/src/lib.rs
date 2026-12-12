@@ -2228,6 +2228,12 @@ fn effective_mime(declared: &str, name: &str, bytes: &[u8]) -> String {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // Older hosts sealed HEIF photos and M4A audio as MP4 video.
+    if matches!(base.as_str(), "" | "application/octet-stream" | "binary/octet-stream" | "video/mp4")
+        && let Some(mime) = pcem::attachment::iso_media_mime(bytes)
+    {
+        return mime.to_owned();
+    }
     if !base.is_empty()
         && base != "application/octet-stream"
         && base != "binary/octet-stream"
@@ -2248,15 +2254,6 @@ fn effective_mime(declared: &str, name: &str, bytes: &[u8]) -> String {
     }
     if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
         return "image/bmp".to_owned();
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        return match &bytes[8..12] {
-            b"avif" | b"avis" => "image/avif",
-            b"heic" | b"heix" | b"mif1" => "image/heic",
-            b"qt  " => "video/quicktime",
-            _ => "video/mp4",
-        }
-        .to_owned();
     }
     if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
         return "video/webm".to_owned();
@@ -2288,6 +2285,8 @@ fn mime_type(name: &str) -> &'static str {
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
         "mp4" | "m4v" => "video/mp4",
         "webm" | "mkv" => "video/webm",
         "mov" => "video/quicktime",
@@ -2595,7 +2594,31 @@ mod menu_tests {
     }
 
     #[test]
+    fn encrypted_photo_keeps_its_type_and_dimensions_even_with_an_old_mp4_label() {
+        // `meta` > `iprp` > `ipco` > one 640x480 `ispe`.
+        let ipco = b"\0\0\0\x1cipco\0\0\0\x14ispe\0\0\0\0\0\0\x02\x80\0\0\x01\xe0";
+        let meta = [b"\0\0\0\x30meta\0\0\0\0\0\0\0\x24iprp".as_slice(), ipco].concat();
+        let mut photo = [b"\0\0\0\x14ftypheix\0\0\0\0mif1".as_slice(), &meta].concat();
+        for (brand, expected) in [(b"heix", "image/heic"), (b"heic", "image/heic"), (b"avif", "image/avif")] {
+            photo[8..12].copy_from_slice(brand);
+            let mime = effective_mime("video/mp4", "photo.bin", &photo);
+            assert_eq!(mime, expected);
+            let file = pcem::attachment::File { name: "photo.bin", mime: &mime, data: &photo, spoiler: true };
+            let (body, blobs) = pcem::attachment::seal("100000000000000001", "100000000000000002", "", &[file]).unwrap();
+            let bundle = pcem::attachment::parse(&body).unwrap().bundle.unwrap();
+            let opened = bundle.open("100000000000000001", "100000000000000002", &blobs).unwrap();
+            assert_eq!(opened[0].mime, expected);
+            assert_eq!(opened[0].width.zip(opened[0].height), Some((640, 480)));
+            assert!(opened[0].spoiler);
+            assert_eq!(opened[0].data.as_slice(), &photo[..]);
+        }
+    }
+
+    #[test]
     fn effective_mime_normalizes_and_sniffs_media() {
+        assert_eq!(effective_mime("", "a", b"\0\0\0\x14ftypmif1\0\0\0\0avif"), "image/avif");
+        assert_eq!(effective_mime("", "a", b"\0\0\0\x10ftypmif1\0\0\0\0heic"), "image/heif");
+        assert_eq!(effective_mime("", "a", b"\0\0\0\x14ftypM4A \0\0\0\0isom"), "audio/mp4");
         assert_eq!(effective_mime("IMAGE/PNG; charset=utf-8", "x", b""), "image/png");
         assert_eq!(
             effective_mime("application/octet-stream", "clip.bin", b"\x89PNG\r\n\x1a\nxxxx"),
