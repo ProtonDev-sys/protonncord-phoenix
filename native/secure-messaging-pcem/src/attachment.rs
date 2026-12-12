@@ -743,7 +743,7 @@ pub fn seal(
         let (aad, material) = bundle.material(channel, author, index)?;
         let cipher = Aes256Gcm::new_from_slice(&material[..32]).map_err(|_| Error::Format)?;
         cipher
-            .encrypt_in_place(material[32..].try_into().unwrap(), aad.as_bytes(), &mut *frame)
+            .encrypt_in_place(material[32..].into(), aad.as_bytes(), &mut *frame)
             .map_err(|_| Error::Authentication)?;
         blobs.push(std::mem::take(&mut *frame));
     }
