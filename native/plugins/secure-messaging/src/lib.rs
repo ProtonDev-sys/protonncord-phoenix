@@ -643,6 +643,9 @@ impl Shared {
                 let peer_id = &id["recipient:".len()..];
                 self.toggle_recipient(channel, peer_id, value != 0).map(|()| String::new())
             }
+            _ if channel != 0 && id.starts_with("leave:") => {
+                self.toggle_recipient(channel, &id["leave:".len()..], false).map(|()| String::new())
+            }
             _ => return,
         };
         self.report(result);
@@ -1815,6 +1818,18 @@ impl Shared {
                         title: "Resume sending".into(),
                         subtitle: state.resume_tag(&cid).into(),
                         label: "Resume".into(),
+                    });
+                } else if let Some(member) = meta.as_ref().filter(|m| m.group).and_then(|m| {
+                    m.participants.iter().find(|p| selected_ids.contains(&p.id) && state.candidate(&p.id).is_some())
+                }) {
+                    // A chosen member's new key waits. Their own row verifies
+                    // it; this one leaves them out instead, as a row holds
+                    // one control.
+                    owned.push(OwnedItem::Button {
+                        id: format!("leave:{}", member.id),
+                        title: format!("{} has a new key", menu_name(&member.name)),
+                        subtitle: "Or verify it below".into(),
+                        label: "Leave out".into(),
                     });
                 } else {
                     owned.push(OwnedItem::Text {

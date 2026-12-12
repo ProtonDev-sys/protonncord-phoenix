@@ -399,4 +399,27 @@ mod tests {
         // A chat that is not paused is written as before.
         assert!(serde_json::to_value(&state).unwrap()["conversations"][CHAT].get("paused").is_none());
     }
+
+    #[test]
+    fn a_chosen_member_with_a_new_key_can_be_left_out_instead_of_verified() {
+        let mut state = State::new(identity());
+        trust(&mut state, BOB);
+        trust(&mut state, CAROL);
+        let current = group(&[BOB, CAROL]);
+        state.configure(CHAT, current.clone(), &[BOB.into(), CAROL.into()]).unwrap();
+        let now = pcem::now();
+        state.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
+        // Bob's new key waits for verification, which the menu offers on his
+        // row, and Leave out on the row that names him.
+        assert!(state.candidate(BOB).is_some());
+        assert!(state.resume_id(USER, CHAT).is_none());
+        state.change_recipient(CHAT, current.clone(), BOB, false).unwrap();
+        // Leaving him out does not resume by itself; Resume sends to Carol alone.
+        assert_ne!(state.channel_status(CHAT), ChannelStatus::On);
+        let action = state.resume_id(USER, CHAT).unwrap();
+        state.resume(USER, CHAT, current, &action).unwrap();
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+        let selected: Vec<_> = state.selected(CHAT).unwrap().iter().map(|r| r.user_id.clone()).collect();
+        assert_eq!(selected, [CAROL]);
+    }
 }
