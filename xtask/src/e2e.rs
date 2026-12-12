@@ -1515,9 +1515,23 @@ pub fn shots() -> Result {
     let details = |name: &str, sites_open: bool, variables_open: bool| -> Result {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let (_, lines) = ui.read(name)?;
-            let has = |part: &str| lines.iter().any(|line| loose(&line.text).contains(&loose(part)));
-            if has("5 of 5 allowed") && has("googleapis.com") == sites_open && has("OPENAI") == variables_open {
+            let (capture, mut lines) = ui.read(name)?;
+            lines.extend(ui.read_closely(&capture)?);
+            // OCR drops the entire line of underscored variable names.
+            // Look for text ink between each label and the next row instead.
+            // The unthemed test window uses light text on dark surfaces.
+            let expanded = |title: &str| -> Option<bool> {
+                let row = lines.iter().find(|line| line.text == title)?;
+                let y = row.center().1;
+                let width = (row.right - row.x).min(180);
+                let ink = (y + 21..(y + 46).min(capture.height))
+                    .flat_map(|y| (row.x.max(0)..(row.x + width).min(capture.width)).map(move |x| (x, y)))
+                    .filter(|&(x, y)| capture.pixel(x, y)[1] > 100)
+                    .count();
+                Some(ink > 40)
+            };
+            let allowed = lines.iter().any(|line| loose(&line.text).replace('s', "5") == loose("5 of 5 allowed"));
+            if allowed && expanded(sites) == Some(sites_open) && expanded(variables) == Some(variables_open) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
