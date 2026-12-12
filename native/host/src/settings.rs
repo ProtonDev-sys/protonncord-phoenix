@@ -10,7 +10,7 @@ pub(crate) mod native;
 pub(crate) use gpui::{
     DivChildAny, RawAnyElement, SharedString, intern, phoenix_alloc, wrap_composer_panel, composer_row,
 };
-pub(crate) use gpui::{empty_element, quest_home};
+pub(crate) use gpui::{banded, empty_element, quest_home};
 pub(crate) mod locate;
 mod overlay;
 mod placed;

@@ -26,6 +26,45 @@ pub struct File<'a> {
     pub spoiler: bool,
 }
 
+/// What opens one file of a bundle (see [`Bundle::sealed`]).
+pub struct Sealed {
+    pub key: Zeroizing<[u8; 32]>,
+    pub nonce: [u8; 12],
+    pub aad: String,
+}
+
+/// A file's description from its encrypted metadata, without its bytes.
+pub struct FileInfo {
+    pub name: String,
+    pub mime: String,
+    pub size: usize,
+    pub spoiler: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration: Option<f64>,
+    pub waveform: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Opens `blob`, an AES-256-GCM ciphertext with its 16-byte tag at the end,
+/// in place: on success `blob` holds the plaintext. A large file is never
+/// copied. On failure `blob` is cleared.
+pub fn open_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], blob: &mut Vec<u8>) -> Result<()> {
+    use aes_gcm::aead::AeadInPlace;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Format)?;
+    if blob.len() < 16 {
+        blob.clear();
+        return Err(Error::Format);
+    }
+    let opened = cipher.decrypt_in_place(&(*nonce).into(), aad, blob);
+    if opened.is_err() {
+        zeroize::Zeroize::zeroize(blob);
+        blob.clear();
+        return Err(Error::Authentication);
+    }
+    Ok(())
+}
+
 pub struct OpenFile {
     pub name: String,
     pub mime: String,
@@ -126,6 +165,167 @@ pub fn encoded_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Parses display `(width, height)` from an MP4/MOV (`tkhd`) or WebM/MKV
+/// (EBML `Tracks -> TrackEntry -> Video -> PixelWidth/PixelHeight`) header.
+pub fn encoded_video_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    mp4_dimensions(bytes).or_else(|| webm_dimensions(bytes))
+}
+
+/// Parses display `(width, height)` from an ISO BMFF / MP4 `tkhd` box when
+/// video dimensions were omitted from PCAF metadata.
+fn mp4_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    fn scan(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
+        if depth > 6 {
+            return None;
+        }
+        while slice.len() >= 8 {
+            let mut size = u32::from_be_bytes(slice[0..4].try_into().ok()?) as usize;
+            let kind = &slice[4..8];
+            let header = if size == 1 {
+                if slice.len() < 16 {
+                    return None;
+                }
+                size = usize::try_from(u64::from_be_bytes(slice[8..16].try_into().ok()?)).ok()?;
+                16
+            } else if size == 0 {
+                size = slice.len();
+                8
+            } else {
+                8
+            };
+            if size < header || size > slice.len() {
+                return None;
+            }
+            let body = &slice[header..size];
+            if kind == b"tkhd" {
+                let version = *body.first()?;
+                let offset = match version {
+                    0 => 76,
+                    1 => 88,
+                    _ => return None,
+                };
+                if body.len() >= offset + 8 {
+                    let w = u32::from_be_bytes(body[offset..offset + 4].try_into().ok()?) >> 16;
+                    let h = u32::from_be_bytes(body[offset + 4..offset + 8].try_into().ok()?) >> 16;
+                    if (1..=32_768).contains(&w) && (1..=32_768).contains(&h) {
+                        return Some((w, h));
+                    }
+                }
+            } else if matches!(kind, b"moov" | b"trak")
+                && let Some(dims) = scan(body, depth + 1)
+            {
+                return Some(dims);
+            }
+            slice = &slice[size..];
+        }
+        None
+    }
+    scan(bytes, 0)
+}
+
+/// Parses `(PixelWidth, PixelHeight)` from a WebM / Matroska EBML header.
+fn webm_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || &bytes[0..4] != b"\x1a\x45\xdf\xa3" {
+        return None;
+    }
+    fn read_id(slice: &[u8]) -> Option<(u32, usize)> {
+        let first = *slice.first()?;
+        let lz = first.leading_zeros() as usize;
+        if lz > 3 || slice.len() <= lz {
+            return None;
+        }
+        let mut id = 0u32;
+        for &b in &slice[..=lz] {
+            id = (id << 8) | u32::from(b);
+        }
+        Some((id, lz + 1))
+    }
+    fn read_size(slice: &[u8]) -> Option<(Option<usize>, usize)> {
+        let first = *slice.first()?;
+        let lz = first.leading_zeros() as usize;
+        if lz > 7 || slice.len() <= lz {
+            return None;
+        }
+        let mask = if lz == 7 { 0 } else { (1u8 << (7 - lz)) - 1 };
+        let mut val = u64::from(first & mask);
+        let all_ones = (1u64 << (7 * (lz + 1))) - 1;
+        for &b in &slice[1..=lz] {
+            val = (val << 8) | u64::from(b);
+        }
+        if val == all_ones {
+            Some((None, lz + 1))
+        } else {
+            Some((usize::try_from(val).ok(), lz + 1))
+        }
+    }
+    fn read_uint(slice: &[u8]) -> Option<u32> {
+        if slice.is_empty() || slice.len() > 8 {
+            return None;
+        }
+        let mut val = 0u64;
+        for &b in slice {
+            val = (val << 8) | u64::from(b);
+        }
+        u32::try_from(val).ok()
+    }
+    fn parse_video(mut slice: &[u8]) -> Option<(u32, u32)> {
+        let mut width = None;
+        let mut height = None;
+        while !slice.is_empty() {
+            let (id, id_len) = read_id(slice)?;
+            let (size_opt, size_len) = read_size(&slice[id_len..])?;
+            let start = id_len + size_len;
+            let len = size_opt?.min(slice.len().saturating_sub(start));
+            let body = &slice[start..start + len];
+            match id {
+                0xB0 => width = read_uint(body),
+                0xBA => height = read_uint(body),
+                _ => {}
+            }
+            if let (Some(w), Some(h)) = (width, height) {
+                return ((1..=32_768).contains(&w) && (1..=32_768).contains(&h)).then_some((w, h));
+            }
+            slice = &slice[start + len..];
+        }
+        None
+    }
+    fn scan(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
+        if depth > 5 {
+            return None;
+        }
+        while !slice.is_empty() {
+            let (id, id_len) = read_id(slice)?;
+            let (size_opt, size_len) = read_size(&slice[id_len..])?;
+            let start = id_len + size_len;
+            if start > slice.len() {
+                return None;
+            }
+            let (body, rest) = match size_opt {
+                Some(len) if start + len <= slice.len() => (&slice[start..start + len], &slice[start + len..]),
+                Some(_) => (&slice[start..], &[][..]),
+                None => (&slice[start..], &[][..]),
+            };
+            match id {
+                0xE0 => {
+                    if let Some(dims) = parse_video(body) {
+                        return Some(dims);
+                    }
+                }
+                // Segment, Tracks, TrackEntry
+                0x1853_8067 | 0x1654_AE6B | 0xAE => {
+                    if let Some(dims) = scan(body, depth + 1) {
+                        return Some(dims);
+                    }
+                }
+                _ => {}
+            }
+            slice = rest;
+        }
+        None
+    }
+    scan(&bytes[..bytes.len().min(256 * 1024)], 0)
 }
 
 fn ispe_dimensions(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
@@ -386,6 +586,75 @@ impl Bundle {
         Ok((aad, bits))
     }
 
+    /// What opens file `index` of the bundle sent by `author` in `channel`:
+    /// its AES-256-GCM key and nonce, and the associated data. Lets a host
+    /// fetch and open a large file itself; [`Bundle::commits_to`] and
+    /// [`Bundle::frame`] check what it opened.
+    pub fn sealed(&self, channel: &str, author: &str, index: usize) -> Result<Sealed> {
+        let (aad, bits) = self.material(channel, author, index)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&bits[..32]);
+        Ok(Sealed {
+            key,
+            nonce: bits[32..].try_into().map_err(|_| Error::Format)?,
+            aad,
+        })
+    }
+
+    /// Whether the files' ciphertexts, by their SHA-256 in filename order,
+    /// are the ones the descriptor commits to.
+    pub fn commits_to(&self, digests: &[[u8; 32]]) -> bool {
+        digests.len() == self.count && root(&self.id, self.count, digests.iter().copied()) == self.root
+    }
+
+    /// Reads file `index`'s description from the start of its plaintext:
+    /// `prefix` is its first bytes and `length` the whole plaintext's
+    /// length. Returns the description and where the file's bytes start.
+    /// `prefix` must hold the whole metadata frame.
+    pub fn frame(&self, index: usize, prefix: &[u8], length: usize) -> Result<(FileInfo, usize)> {
+        if index >= self.count || prefix.len() > length {
+            return Err(Error::Format);
+        }
+        let meta_length =
+            u32::from_be_bytes(prefix.get(..4).ok_or(Error::Format)?.try_into().map_err(|_| Error::Format)?) as usize;
+        if !(1..=META_LIMIT).contains(&meta_length) {
+            return Err(Error::Format);
+        }
+        let raw = prefix.get(4..4 + meta_length).ok_or(Error::Format)?;
+        let meta: Metadata = serde_json::from_slice(raw).map_err(|_| Error::Format)?;
+        meta.validate()?;
+        let canonical = serde_json::to_string(&meta).map_err(|_| Error::Format)?;
+        let legacy = canonical
+            .strip_suffix(",\"q\":null}")
+            .map(|before| format!("{before}}}"));
+        if raw != canonical.as_bytes() && !legacy.as_ref().is_some_and(|s| s.as_bytes() == raw) {
+            return Err(Error::Format);
+        }
+        let start = 4 + meta_length;
+        if length - start != meta.s
+            || self.manifest.as_ref().is_some_and(|m| {
+                let e = &m[index];
+                e.size != meta.s || e.spoiler != meta.p || e.name.as_ref().is_some_and(|n| *n != meta.n)
+            })
+        {
+            return Err(Error::Format);
+        }
+        Ok((
+            FileInfo {
+                name: meta.n,
+                mime: meta.m,
+                size: meta.s,
+                spoiler: meta.p,
+                width: meta.w,
+                height: meta.h,
+                duration: meta.t.and_then(|n| n.as_f64()),
+                waveform: meta.q,
+                description: meta.d,
+            },
+            start,
+        ))
+    }
+
     /// Blobs must already be in authenticated filename order. No partial result is returned.
     pub fn open(&self, channel: &str, author: &str, blobs: &[Vec<u8>]) -> Result<Vec<OpenFile>> {
         if blobs.len() != self.count
@@ -403,50 +672,22 @@ impl Bundle {
         }
         let mut files = Vec::new();
         for (index, blob) in blobs.iter().enumerate() {
-            let (aad, material) = self.material(channel, author, index)?;
-            let data = aes_open(
-                &material[..32],
-                material[32..].try_into().unwrap(),
-                blob,
-                aad.as_bytes(),
-            )?;
-            let length = u32::from_be_bytes(data.get(..4).ok_or(Error::Format)?.try_into().unwrap())
-                as usize;
-            if !(1..=META_LIMIT).contains(&length) {
-                return Err(Error::Format);
-            }
-            let raw = data.get(4..4 + length).ok_or(Error::Format)?;
-            let meta: Metadata = serde_json::from_slice(raw).map_err(|_| Error::Format)?;
-            meta.validate()?;
-            let canonical = serde_json::to_string(&meta).map_err(|_| Error::Format)?;
-            let legacy = canonical
-                .strip_suffix(",\"q\":null}")
-                .map(|before| format!("{before}}}"));
-            if raw != canonical.as_bytes() && !legacy.as_ref().is_some_and(|s| s.as_bytes() == raw)
-            {
-                return Err(Error::Format);
-            }
-            let bytes = &data[4 + length..];
-            if bytes.len() != meta.s
-                || self.manifest.as_ref().is_some_and(|m| {
-                    let e = &m[index];
-                    e.size != meta.s
-                        || e.spoiler != meta.p
-                        || e.name.as_ref().is_some_and(|n| *n != meta.n)
-                })
-            {
-                return Err(Error::Format);
-            }
+            let sealed = self.sealed(channel, author, index)?;
+            let mut data = aes_open(&*sealed.key, &sealed.nonce, blob, sealed.aad.as_bytes())?;
+            let (info, start) = self.frame(index, &data, data.len())?;
+            // The file's bytes are moved to the front in place, so a large
+            // file is never held twice.
+            data.drain(..start);
             files.push(OpenFile {
-                name: meta.n,
-                mime: meta.m,
-                data: Zeroizing::new(bytes.to_vec()),
-                spoiler: meta.p,
-                width: meta.w,
-                height: meta.h,
-                duration: meta.t.and_then(|n| n.as_f64()),
-                waveform: meta.q,
-                description: meta.d,
+                name: info.name,
+                mime: info.mime,
+                data,
+                spoiler: info.spoiler,
+                width: info.width,
+                height: info.height,
+                duration: info.duration,
+                waveform: info.waveform,
+                description: info.description,
             });
         }
         Ok(files)

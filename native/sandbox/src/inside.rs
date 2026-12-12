@@ -861,6 +861,86 @@ unsafe extern "C" fn messaging_invalidate_projections(_: *mut c_void) -> Status 
     status(host::MESSAGING_INVALIDATE_PROJECTIONS, |_| {})
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn messaging_open_sealed(
+    _: *mut c_void,
+    channel: u64,
+    attachment: u64,
+    url: PcStr,
+    size: usize,
+    key: PcBytes,
+    nonce: PcBytes,
+    aad: PcBytes,
+    prefix: usize,
+    sink: *const BytesSinkV1,
+) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends these for this call.
+    let (url, key, nonce, aad) = unsafe { (check!(text(url)), check!(bytes(key)), check!(bytes(nonce)), check!(bytes(aad))) };
+    let Ok(reply) = ask(host::MESSAGING_OPEN_SEALED, |request| {
+        request
+            .u64(channel)
+            .u64(attachment)
+            .str(url)
+            .u64(size as u64)
+            .bytes(key)
+            .bytes(nonce)
+            .bytes(aad)
+            .u64(prefix as u64);
+    }) else {
+        return ERROR;
+    };
+    let mut reply = Reader::new(&reply);
+    let (Ok(status), Ok(data)) = (reply.i32(), reply.bytes()) else {
+        return ERROR;
+    };
+    if status == OK {
+        // SAFETY: `sink` was checked.
+        unsafe { ((*sink).write)((*sink).context, PcBytes::from_borrowed(data)) };
+    }
+    status
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn messaging_serve_opened(
+    _: *mut c_void,
+    handle: u64,
+    message: u64,
+    index: usize,
+    offset: usize,
+    name: PcStr,
+    mime: PcStr,
+    sink: *const TextSinkV1,
+) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends both for this call; `sink` was checked.
+    unsafe {
+        let (name, mime) = (check!(text(name)), check!(text(mime)));
+        written(
+            ask(host::MESSAGING_SERVE_OPENED, |request| {
+                request.u64(handle).u64(message).u64(index as u64).u64(offset as u64).str(name).str(mime);
+            }),
+            sink,
+        )
+    }
+}
+
+unsafe extern "C" fn messaging_discard_opened(_: *mut c_void, handle: u64) -> Status {
+    status(host::MESSAGING_DISCARD_OPENED, |request| {
+        request.u64(handle);
+    })
+}
+
+unsafe extern "C" fn messaging_reproject(_: *mut c_void, channel: u64, message: u64) -> Status {
+    status(host::MESSAGING_REPROJECT, |request| {
+        request.u64(channel).u64(message);
+    })
+}
+
 unsafe extern "C" fn translation_set_handler(_: *mut c_void, handler: Option<TranslateFn>, user: *mut c_void) -> Status {
     register(host::TRANSLATION_SET_HANDLER, handler.map(|call| call as usize), user)
 }
@@ -2304,6 +2384,10 @@ static TABLES: Tables = Tables {
         invalidate_projections: messaging_invalidate_projections,
         set_editor: messaging_set_editor,
         set_forwarder: messaging_set_forwarder,
+        open_sealed: messaging_open_sealed,
+        serve_opened: messaging_serve_opened,
+        discard_opened: messaging_discard_opened,
+        reproject: messaging_reproject,
     },
     translation: TranslationApiV1 {
         struct_size: size_of::<TranslationApiV1>() as u32,

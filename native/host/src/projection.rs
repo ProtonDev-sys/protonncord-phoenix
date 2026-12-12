@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     sync::{
         Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
@@ -1137,6 +1137,8 @@ pub(crate) type ProjectHandler =
 
 struct RegisteredProjector {
     generation: u64,
+    /// The plugin's ID, which its UI events are sent by.
+    plugin: String,
     project: ProjectHandler,
 }
 
@@ -1144,6 +1146,7 @@ static PROJECTOR: RwLock<Option<RegisteredProjector>> = RwLock::new(None);
 
 pub(crate) fn set_projector(
     generation: u64,
+    plugin: &str,
     active: impl FnOnce() -> bool,
     project: ProjectHandler,
 ) -> Result<(), String> {
@@ -1159,6 +1162,7 @@ pub(crate) fn set_projector(
     }
     *slot = Some(RegisteredProjector {
         generation,
+        plugin: plugin.to_owned(),
         project,
     });
     drop(slot);
@@ -1216,6 +1220,8 @@ pub(crate) fn invalidate_all() {
         rebuild_once.insert(key.message);
     }
     entries.clear();
+    cache.stale.clear();
+    cache.refreshing.clear();
     media::clear_decrypted();
     drop(cache);
     window::refresh();
@@ -1232,6 +1238,34 @@ pub(crate) fn retry_unopened() {
     if changed {
         window::refresh();
     }
+}
+
+/// Projects `message` of `channel` again, as its plugin asked: a row that
+/// shows a projection keeps it until the new one is ready, so it never
+/// flashes its envelope; one that failed tries again.
+pub(crate) fn reproject(channel: u64, message: u64) {
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let keys: Vec<(Key, bool)> = cache
+        .entries
+        .iter()
+        .filter(|(key, _)| key.channel == channel && key.message == message)
+        .map(|(key, entry)| (*key, matches!(entry, Entry::Skip { .. })))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    for (key, failed) in keys {
+        if failed {
+            cache.entries.remove(&key);
+        } else {
+            // A pending row is marked too: its projection may have been
+            // made before what the plugin now has.
+            cache.stale.insert(key);
+        }
+    }
+    cache.rebuild_once.insert(message);
+    drop(cache);
+    window::refresh();
 }
 
 /// Drops cached projections for `message` when its decrypted media bytes are
@@ -1304,6 +1338,11 @@ impl Entry {
 struct Cache {
     entries: HashMap<Key, Entry>,
     rebuild_once: HashSet<u64>,
+    /// Rows a plugin asked to project again (`reproject`). Each keeps what
+    /// it shows until its next projection is ready.
+    stale: HashSet<Key>,
+    /// The ticket of the projection running again for each row.
+    refreshing: HashMap<Key, u64>,
     /// When each entry was last inserted or drawn, by `clock`.
     used: HashMap<Key, u64>,
     clock: u64,
@@ -1325,6 +1364,38 @@ impl Cache {
 
     fn pending(&self, key: Key, ticket: u64) -> bool {
         matches!(self.entries.get(&key), Some(Entry::Pending { ticket: current, .. }) if *current == ticket)
+    }
+
+    /// Whether job `ticket` for `key` still counts: the row's pending
+    /// projection, or the one running again for a row that shows one.
+    fn live(&self, key: Key, ticket: u64, refresh: bool) -> bool {
+        if refresh {
+            self.refreshing.get(&key) == Some(&ticket)
+        } else {
+            self.pending(key, ticket)
+        }
+    }
+
+    /// Starts the projection again for a row a plugin asked about, if it
+    /// did. The row goes on showing what it shows meanwhile.
+    fn refresh_if_stale(&mut self, key: Key, generation: u64, envelope: &[u8]) {
+        if !self.stale.remove(&key) {
+            return;
+        }
+        let Ok(envelope) = std::str::from_utf8(envelope) else {
+            return;
+        };
+        self.clock += 1;
+        let ticket = self.clock;
+        self.refreshing.insert(key, ticket);
+        enqueue(Job {
+            generation,
+            key,
+            ticket,
+            envelope: envelope.to_owned(),
+            retry: false,
+            refresh: true,
+        });
     }
 
     fn touch(&mut self, key: Key) {
@@ -1369,9 +1440,14 @@ struct Job {
     envelope: String,
     /// The projector already failed on this message and is being asked again.
     retry: bool,
+    /// The row shows a projection and a plugin asked for a new one.
+    refresh: bool,
 }
 
-const PROJECT_WORKERS: usize = 2;
+/// Opening a message's text takes about a millisecond and its files are
+/// opened by the plugin apart from the projection, so a few workers keep a
+/// conversation full of encrypted rows from waiting on each other.
+const PROJECT_WORKERS: usize = 4;
 
 static WORKER_TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
 
@@ -1393,6 +1469,173 @@ fn enqueue(job: Job) {
     }
 }
 
+/// An item a projection adds to its row's message menu.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct RowItem {
+    id: String,
+    label: String,
+}
+
+impl RowItem {
+    /// As a plugin's own menu items must be: an ID of 1 to 64 printable
+    /// ASCII characters and a one-line label of 1 to 64 characters.
+    fn valid(&self) -> bool {
+        (1..=64).contains(&self.id.len())
+            && self.id.bytes().all(|byte| byte.is_ascii_graphic())
+            && (1..=crate::menus::MAX_LABEL).contains(&self.label.trim().chars().count())
+            && !self.label.chars().any(char::is_control)
+    }
+}
+
+/// How a projected row is set apart: a tint behind it and a bar down its
+/// left side, in the theme's colour for what the row is.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Tone {
+    /// What the plugin vouches for, such as an opened encrypted message.
+    Secure,
+    /// Something the user should look at.
+    Warning,
+    /// Something wrong.
+    Danger,
+}
+
+impl Tone {
+    /// The theme token the bar is drawn in, and its colour where the theme
+    /// has none.
+    fn token(self) -> (&'static str, u32) {
+        match self {
+            Self::Secure => ("status-positive", 0x23a5_5aff),
+            Self::Warning => ("status-warning", 0xf0b2_32ff),
+            Self::Danger => ("status-danger", 0xda37_3cff),
+        }
+    }
+
+    /// The bar's colour and the tint's, `0xRRGGBBAA`: the tint is the bar's
+    /// colour at 7%.
+    fn colours(self) -> (u32, u32) {
+        let (token, fallback) = self.token();
+        let bar = settings::colour(token).unwrap_or(fallback) | 0xff;
+        (bar, (bar & !0xff) | 0x12)
+    }
+}
+
+/// What a projected row adds to how it is drawn.
+#[derive(Default)]
+struct RowExtras {
+    items: Vec<RowItem>,
+    tone: Option<Tone>,
+}
+
+/// The most items one row adds to its menu.
+const MOST_ROW_ITEMS: usize = 4;
+/// The most rows whose extras are kept.
+const MOST_ROW_EXTRAS: usize = 2048;
+
+/// Each projected row's extras, by channel and message, with the projector
+/// generation that gave them, and the rows in the order they came.
+type KeptExtras = (HashMap<(u64, u64), (u64, RowExtras)>, VecDeque<(u64, u64)>);
+static ROW_EXTRAS: LazyLock<Mutex<KeptExtras>> = LazyLock::new(Default::default);
+/// Whether any row has items, so a menu no row adds to costs nothing.
+static ANY_ROW_MENUS: AtomicBool = AtomicBool::new(false);
+/// Whether any row has a tone, so drawing rows costs nothing until one does.
+static ANY_ROW_TONES: AtomicBool = AtomicBool::new(false);
+
+fn set_row_extras(channel: u64, message: u64, generation: u64, extras: RowExtras) {
+    let mut kept = ROW_EXTRAS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (rows, order) = &mut *kept;
+    if extras.items.is_empty() && extras.tone.is_none() {
+        if rows.remove(&(channel, message)).is_some() {
+            order.retain(|key| *key != (channel, message));
+        }
+    } else {
+        if rows.insert((channel, message), (generation, extras)).is_none() {
+            order.push_back((channel, message));
+        }
+        while rows.len() > MOST_ROW_EXTRAS {
+            let Some(oldest) = order.pop_front() else { break };
+            rows.remove(&oldest);
+        }
+    }
+    if rows.is_empty() {
+        ANY_ROW_MENUS.store(false, Ordering::Release);
+        ANY_ROW_TONES.store(false, Ordering::Release);
+    } else {
+        ANY_ROW_MENUS.store(rows.values().any(|(_, extras)| !extras.items.is_empty()), Ordering::Release);
+        ANY_ROW_TONES.store(rows.values().any(|(_, extras)| extras.tone.is_some()), Ordering::Release);
+    }
+}
+
+/// What message `message` of `channel` added to its row, read with `read`,
+/// if the projector that gave it is still the one.
+fn with_row_extras<T>(channel: u64, message: u64, read: impl FnOnce(&RowExtras) -> T) -> Option<T> {
+    let generation = PROJECTOR.read().unwrap_or_else(PoisonError::into_inner).as_ref()?.generation;
+    let kept = ROW_EXTRAS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (owner, extras) = kept.0.get(&(channel, message))?;
+    (*owner == generation).then(|| read(extras))
+}
+
+/// Whether some projected row adds items to its message menu.
+pub(crate) fn has_row_items() -> bool {
+    ANY_ROW_MENUS.load(Ordering::Acquire)
+}
+
+/// The items message `message` of `channel` adds to its menu: each one's
+/// ID and label.
+pub(crate) fn row_items(channel: u64, message: u64) -> Vec<(String, String)> {
+    with_row_extras(channel, message, |extras| {
+        extras.items.iter().map(|item| (item.id.clone(), item.label.trim().to_owned())).collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The tone the row of message `message` in `channel` is drawn with.
+fn row_tone(channel: u64, message: u64) -> Option<Tone> {
+    if !ANY_ROW_TONES.load(Ordering::Acquire) {
+        return None;
+    }
+    with_row_extras(channel, message, |extras| extras.tone).flatten()
+}
+
+thread_local! {
+    /// The channel and message of the envelope row `prepare_row` was last
+    /// given, on this (Phoenix's UI) thread.
+    static ROW_KEY: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// Draws the row of message `message` in `channel`, which the row renderer
+/// wrote into `out`, in its tone, if its projection has one: its element in
+/// a box tinted the tone's colour, with a bar of it down the left side. Rows
+/// next to each other join into one band.
+///
+/// # Safety
+/// `out` is the `AnyElement` the row renderer wrote.
+unsafe fn band_row(channel: u64, message: u64, out: Ptr) {
+    if (out as usize) < 0x10000 {
+        return;
+    }
+    let Some(tone) = row_tone(channel, message) else { return };
+    let (bar, tint) = tone.colours();
+    let element = out.cast::<settings::RawAnyElement>();
+    // SAFETY: `out` holds the 32-byte `AnyElement` the row wrote; `banded`
+    // moves it into the band and writes the band's element in its place.
+    let mut row = unsafe { element.cast::<[u8; 32]>().read() };
+    if !settings::banded(&mut row, tint, bar, element) {
+        // Nothing was taken: the row's own element stays where it was.
+        unsafe { element.cast::<[u8; 32]>().write(row) };
+    }
+}
+
+/// Tells the projecting plugin that item `id` of a row's menu was clicked,
+/// as a UI event with the row's channel.
+pub(crate) fn click_row(channel: u64, message: u64, id: &str) {
+    let plugin = PROJECTOR.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|r| r.plugin.clone());
+    let Some(plugin) = plugin else { return };
+    if row_items(channel, message).iter().any(|(item, _)| item == id) {
+        crate::settings::dispatch(&plugin, id, channel, 1);
+    }
+}
+
 #[derive(Deserialize)]
 struct PluginProjection {
     text: String,
@@ -1406,6 +1649,13 @@ struct PluginProjection {
     /// alone and never becomes what the envelope shows anywhere else.
     #[serde(default)]
     row_only: bool,
+    /// Items for the row's message menu. A click is sent to the plugin as
+    /// a UI event with the item's ID and the row's channel.
+    #[serde(default)]
+    menu: Vec<RowItem>,
+    /// How the row is set apart, if it is.
+    #[serde(default)]
+    tone: Option<Tone>,
 }
 
 /// The longest text a projection may put on a row. A message's own text is
@@ -1414,9 +1664,11 @@ const MAX_PROJECTED_TEXT: usize = 256 * 1024;
 
 /// Reads a projector's answer. None if it is not a projection the host draws.
 fn parse_projection(raw: &str) -> Option<PluginProjection> {
-    serde_json::from_str::<PluginProjection>(raw)
-        .ok()
-        .filter(|projection| projection.text.len() <= MAX_PROJECTED_TEXT)
+    serde_json::from_str::<PluginProjection>(raw).ok().filter(|projection| {
+        projection.text.len() <= MAX_PROJECTED_TEXT
+            && projection.menu.len() <= MOST_ROW_ITEMS
+            && projection.menu.iter().all(RowItem::valid)
+    })
 }
 
 fn worker_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<Job>>>) {
@@ -1455,7 +1707,7 @@ fn process_job(job: Job) {
         let Some(reg) = slot.as_ref().filter(|r| r.generation == generation) else {
             return;
         };
-        if !CACHE.lock().unwrap_or_else(PoisonError::into_inner).pending(key, job.ticket) {
+        if !CACHE.lock().unwrap_or_else(PoisonError::into_inner).live(key, job.ticket, job.refresh) {
             return;
         }
         (reg.project)(key.channel, key.message, key.author, &job.envelope)
@@ -1467,8 +1719,15 @@ fn process_job(job: Job) {
             log("projection", "WARN", reason);
         }
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.pending(key, job.ticket) {
+        if job.refresh {
+            // The row keeps what it shows.
+            if cache.live(key, job.ticket, true) {
+                cache.refreshing.remove(&key);
+            }
+        } else if cache.pending(key, job.ticket) {
             cache.insert(key, Entry::Skip { generation, until: Instant::now() + RETRY_SKIP_TTL });
+            // Drawn as it is, the row has none of what a projection added.
+            set_row_extras(key.channel, key.message, generation, RowExtras::default());
             READY.notify_all();
         }
         return;
@@ -1485,9 +1744,13 @@ fn process_job(job: Job) {
         Entry::ReadyJson(row_payload(generation, key, &proj))
     };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if !cache.pending(key, job.ticket) {
+    if !cache.live(key, job.ticket, job.refresh) {
         return;
     }
+    if job.refresh {
+        cache.refreshing.remove(&key);
+    }
+    set_row_extras(key.channel, key.message, generation, RowExtras { items: proj.menu.clone(), tone: proj.tone });
     // A row-only projection may include files and voice flags. Its text must
     // never enter the envelope-wide markdown cache, even for a single frame.
     if !proj.row_only {
@@ -1495,7 +1758,7 @@ fn process_job(job: Job) {
     }
     cache.insert(key, entry);
     READY.notify_all();
-    if !native {
+    if !native || job.refresh {
         cache.rebuild_once.insert(key.message);
         drop(cache);
         window::refresh();
@@ -1763,8 +2026,9 @@ unsafe fn materialize(
     }
 }
 
+/// Whether `bytes` is a Secure Messaging envelope or key announcement.
 pub(crate) fn looks_like_pcem(bytes: &[u8]) -> bool {
-    matches!(bytes.get(..6), Some(b"PCEM3:" | b"PCEM2:" | b"PCEM1:"))
+    matches!(bytes.get(..6), Some(b"PCEM3:" | b"PCEM2:" | b"PCEM1:" | b"PCEK1:"))
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -1940,6 +2204,7 @@ unsafe fn prepare_row(
     let Some((key, content_bytes, generation)) = (unsafe { envelope_key(msg) }) else {
         return (None, false);
     };
+    ROW_KEY.set(Some((key.channel, key.message)));
     let swap = |arc_msg: usize, arc_prep: usize| {
         // SAFETY: both slots were read above and are written back when the
         // guard drops.
@@ -1962,6 +2227,7 @@ unsafe fn prepare_row(
         match cache.entries.get(&key) {
             Some(&Entry::Ready { generation: g, arc_msg, arc_prep }) if g == generation => {
                 cache.touch(key);
+                cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
                 return (Some(swap(arc_msg, arc_prep)), force_rebuild);
             }
@@ -1970,6 +2236,7 @@ unsafe fn prepare_row(
             }
             Some(Entry::Native { generation: g }) if *g == generation => {
                 cache.touch(key);
+                cache.refresh_if_stale(key, generation, content_bytes);
                 return (None, force_rebuild);
             }
             Some(Entry::Skip { generation: g, until }) if *g == generation && *until > Instant::now() => {
@@ -1995,6 +2262,7 @@ unsafe fn prepare_row(
                     return (None, force_rebuild);
                 };
                 cache.insert(key, Entry::Ready { generation, arc_msg, arc_prep });
+                cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
                 return (Some(swap(arc_msg, arc_prep)), true);
             }
@@ -2017,13 +2285,16 @@ unsafe fn prepare_row(
             ticket,
             envelope: envelope.to_owned(),
             retry,
+            refresh: false,
         });
         // A message's text opens in well under a millisecond. Waiting for it
         // here draws a new row opened, where it would otherwise show its
-        // envelope's label for a frame or more. Files take longer, and a row
-        // that failed before would only fail again: those are drawn when
-        // their projection is done.
-        let budget = if retry || unsafe { attachment_count(msg) } != 0 { None } else { wait_budget() };
+        // envelope's label for a frame or more. A row with files is opened
+        // the same way: the plugin opens its files apart from the
+        // projection and asks for the row again when they are ready. A row
+        // that failed before would only fail again: it is drawn when its
+        // projection is done.
+        let budget = if retry { None } else { wait_budget() };
         let Some(budget) = budget else {
             return (None, force_rebuild);
         };
@@ -2035,15 +2306,6 @@ unsafe fn prepare_row(
         spend(started.elapsed());
         waited = true;
     }
-}
-
-/// How many files the stored message `msg` has.
-///
-/// # Safety
-/// `msg` must point at a live Phoenix `Message`.
-unsafe fn attachment_count(msg: *const u8) -> usize {
-    // The attachments are a `Vec`: capacity, pointer, length.
-    unsafe { msg.add(message_layout().attachments + 0x10).cast::<usize>().read() }
 }
 
 /// The longest the UI thread waits for one new row's projection, and the
@@ -2090,6 +2352,7 @@ unsafe extern "C" fn row_detour(
         || crate::blocked_messages::should_force_row(this)
         || crate::render::should_force_row(this)
         || crate::header::should_force_row(this);
+    ROW_KEY.set(None);
     let (guard, proj_force) = if PROJECTION_ACTIVE.load(Ordering::Acquire) {
         if let Some(ops) = hooks.ops {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -2102,6 +2365,7 @@ unsafe extern "C" fn row_detour(
     } else {
         (None, false)
     };
+    let row_key = ROW_KEY.take();
     // A row Secure Messaging does not project is drawn translated, if the
     // user translated it, or else as renderers have it.
     let guard = match (guard, hooks.ops) {
@@ -2121,6 +2385,9 @@ unsafe extern "C" fn row_detour(
         res
     });
     drop(guard);
+    if let Some((channel, message)) = row_key {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { band_row(channel, message, out) }));
+    }
     result
 }
 
@@ -2245,6 +2512,55 @@ mod tests {
         assert!(!payload.json.contains("also-private"));
         assert!(payload.replace_attachments && !payload.replace_embeds);
         assert_eq!(payload.flags, 8192);
+    }
+
+    #[test]
+    fn a_row_menu_takes_only_items_a_menu_can_show() {
+        let shown = parse_projection(r#"{"text":"k","menu":[{"id":"verify-key:1","label":"Verify key"}]}"#).unwrap();
+        assert_eq!(shown.menu, vec![RowItem { id: "verify-key:1".into(), label: "Verify key".into() }]);
+        assert!(parse_projection(r#"{"text":"k","menu":[{"id":"has space","label":"x"}]}"#).is_none());
+        assert!(parse_projection(r#"{"text":"k","menu":[{"id":"a","label":""}]}"#).is_none());
+        let five = (0..5).map(|n| format!(r#"{{"id":"i{n}","label":"L"}}"#)).collect::<Vec<_>>().join(",");
+        assert!(parse_projection(&format!(r#"{{"text":"k","menu":[{five}]}}"#)).is_none());
+        set_row_extras(77, 88, 5, RowExtras { items: shown.menu.clone(), tone: None });
+        assert!(has_row_items());
+        set_row_extras(77, 88, 5, RowExtras::default());
+        assert!(!ROW_EXTRAS.lock().unwrap().0.contains_key(&(77, 88)));
+    }
+
+    #[test]
+    fn a_tone_is_one_of_three_and_tints_with_its_bar() {
+        let toned = parse_projection(r#"{"text":"k","tone":"secure"}"#).unwrap();
+        assert_eq!(toned.tone, Some(Tone::Secure));
+        assert!(parse_projection(r#"{"text":"k","tone":"loud"}"#).is_none(), "an unknown tone");
+        assert_eq!(parse_projection(r#"{"text":"k"}"#).unwrap().tone, None);
+        let (bar, tint) = Tone::Danger.colours();
+        assert_eq!(bar & 0xff, 0xff);
+        assert_eq!(tint & !0xff, bar & !0xff);
+        assert_eq!(tint & 0xff, 0x12, "7%");
+    }
+
+    #[test]
+    fn envelopes_and_key_announcements_are_projected() {
+        assert!(looks_like_pcem(b"PCEM3:abc"));
+        assert!(looks_like_pcem(b"PCEK1:abc"));
+        assert!(!looks_like_pcem(b"PCEX1:abc"));
+        assert!(!looks_like_pcem(b"hello"));
+    }
+
+    #[test]
+    fn a_row_asked_about_again_keeps_its_projection_until_the_next() {
+        let mut cache = Cache::default();
+        cache.insert(key(3), Entry::Native { generation: 1 });
+        cache.stale.insert(key(3));
+        cache.refresh_if_stale(key(3), 1, b"PCEM3:x");
+        assert!(matches!(cache.entries.get(&key(3)), Some(Entry::Native { .. })), "still shown");
+        let ticket = *cache.refreshing.get(&key(3)).expect("projecting again");
+        assert!(cache.live(key(3), ticket, true));
+        assert!(!cache.live(key(3), ticket, false), "not a pending row");
+        // Asked once: drawing it again starts nothing more.
+        cache.refresh_if_stale(key(3), 1, b"PCEM3:x");
+        assert_eq!(cache.refreshing.get(&key(3)), Some(&ticket));
     }
 
     #[test]

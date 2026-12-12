@@ -151,10 +151,26 @@ fn image_block(capture: &screen::Capture) -> Option<(i32, i32, i32, i32)> {
     Some((left, top, right, bottom))
 }
 
+/// Whether a pixel is the green of a band's bar: `status-positive`, which
+/// every bundled theme and Phoenix's own keep green.
+fn is_band_green(pixel: [u8; 3]) -> bool {
+    let [red, green, blue] = pixel.map(i32::from);
+    green >= 110 && green - red >= 40 && green - blue >= 20
+}
+
+/// The column of a band's bar left of the image at `left`, drawn down at
+/// least the image's height (`top` to `bottom`), if there is one.
+fn band_bar(capture: &screen::Capture, (left, top, _, bottom): (i32, i32, i32, i32)) -> Option<i32> {
+    (0..left).rev().find(|&x| (top..=bottom).all(|y| is_band_green(capture.pixel(x, y))))
+}
+
 /// `live-image`: draws every envelope already in the @Protonn test DM as one
-/// plain image (nothing is sent), clicks it and checks that Phoenix shows it
-/// in its own media viewer instead of handing its URL to the shell. The
-/// host's open probe refuses shell opens, so no browser can start.
+/// plain image (nothing is sent) in the green band of an opened message,
+/// checks the band's bar is drawn beside it and that the item the
+/// projection adds to the row's menu reaches the plugin, clicks it and checks that
+/// Phoenix shows it in its own media viewer instead of handing its URL to
+/// the shell. The host's open probe refuses shell opens, so no browser can
+/// start.
 pub fn image() -> Result {
     let channel = channel()?;
     files::build()?;
@@ -210,6 +226,31 @@ pub fn image() -> Result {
     };
     let (left, top, right, bottom) = block;
     println!("Image drawn at {left},{top}..{right},{bottom} of {}x{}", before.width, before.height);
+    let Some(bar) = band_bar(&before, block) else {
+        return Err(format!(
+            "the projected row has no green band beside its image; see {}",
+            captures.join("image-before.bmp").display()
+        ));
+    };
+    println!("The row's band bar is drawn at x={bar}");
+    // The row's menu, opened beside the image, has the projection's item;
+    // a click on it reaches the plugin.
+    let beside = ((right + 120).min(before.width - 40), (top + bottom) / 2);
+    screen::right_click(window, beside.0, beside.1);
+    thread::sleep(Duration::from_millis(1200));
+    let menu = screen::capture(window)?;
+    menu.save(&captures.join("image-menu.bmp"));
+    let item = screen::read_text(&menu)?.into_iter().find(|line| line.text.contains("Live row item")).ok_or_else(|| {
+        format!(
+            "the projected row's menu has no \"Live row item\"; see {}",
+            captures.join("image-menu.bmp").display()
+        )
+    })?;
+    let (x, y) = item.center();
+    screen::click(window, x, y);
+    phoenix.wait_for_log("row item clicked: live-row-item 1", 1, Duration::from_secs(10))?;
+    println!("The row's menu item reached the plugin");
+    thread::sleep(Duration::from_secs(1));
     let log_before = phoenix.log().lines().count();
     screen::click(window, (left + right) / 2, (top + bottom) / 2);
     thread::sleep(Duration::from_secs(4));
@@ -242,6 +283,20 @@ pub fn image() -> Result {
     }
     println!("The media viewer shows the image at {centre:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_green_is_told_from_the_image_and_greys() {
+        assert!(is_band_green([0x23, 0xa5, 0x5a]), "Discord's status-positive");
+        assert!(is_band_green([0x3d, 0x9e, 0x60]), "a theme's");
+        assert!(!is_band_green([0xff, 0x00, 0xff]), "the fixture's image");
+        assert!(!is_band_green([0x31, 0x33, 0x38]), "a dark surface");
+        assert!(!is_band_green([0x40, 0x60, 0x50]), "a 7% tint is not the bar");
+    }
 }
 
 /// The fixture's steps in the log so far.

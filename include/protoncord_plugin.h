@@ -427,7 +427,27 @@ typedef struct pc_messaging_api_v1 {
      * Discord's JSON object. Only the plugin that holds the encryptor may.
      * Pass NULL to clear; such forwards are then refused. */
     pc_status (PC_CALL *set_forwarder)(void *context, void *forward, void *user);
+    /* Appended after set_forwarder: check struct_size first. Fetches an
+     * attachment from Discord's CDN and opens it in the host: an
+     * AES-256-GCM ciphertext of exactly `size` bytes, its 16-byte tag at
+     * the end, opened with `key` (32 bytes), `nonce` (12) and `aad`. The
+     * plaintext stays in the host. The sink is given the handle naming it
+     * (uint64_t, little-endian), the SHA-256 of the ciphertext (32 bytes),
+     * the plaintext's length (uint64_t, little-endian) and its first
+     * `prefix` bytes, at most PC_MAX_OPENED_PREFIX. */
+    pc_status (PC_CALL *open_sealed)(void *context, uint64_t channel, uint64_t attachment, pc_str url, size_t size, pc_bytes key, pc_bytes nonce, pc_bytes aad, size_t prefix, const pc_bytes_sink_v1 *sink);
+    /* Serves what `handle` holds, from `offset` on, on the loopback media
+     * server as file `index` of `message`, and writes
+     * {"url", "width", "height"}. The handle is used up either way. */
+    pc_status (PC_CALL *serve_opened)(void *context, uint64_t handle, uint64_t message, size_t index, size_t offset, pc_str name, pc_str mime, const pc_text_sink_v1 *sink);
+    /* Drops what `handle` holds, unserved. */
+    pc_status (PC_CALL *discard_opened)(void *context, uint64_t handle);
+    /* Projects one message's row again; the row keeps what it shows until
+     * the new projection is ready. */
+    pc_status (PC_CALL *reproject)(void *context, uint64_t channel, uint64_t message);
 } pc_messaging_api_v1;
+
+#define PC_MAX_OPENED_PREFIX (1u << 20)
 
 /* Interface protoncord.translation, version 1. The UI callback copies its
  * borrowed input and queues work. Finish with an empty span on failure. */
@@ -1576,7 +1596,8 @@ static_assert(sizeof(pc_text_sink_v1) == 16, "unexpected pc_text_sink_v1 layout"
 static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layout");
 static_assert(offsetof(pc_messaging_api_v1, set_editor) == 144, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, set_forwarder) == 152, "unexpected messaging v1 prefix size");
-static_assert(sizeof(pc_messaging_api_v1) == 160, "unexpected pc_messaging_api_v1 layout");
+static_assert(offsetof(pc_messaging_api_v1, open_sealed) == 160, "unexpected messaging v1 prefix size");
+static_assert(sizeof(pc_messaging_api_v1) == 192, "unexpected pc_messaging_api_v1 layout");
 static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");

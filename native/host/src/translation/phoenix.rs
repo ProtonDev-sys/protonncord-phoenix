@@ -1126,9 +1126,12 @@ unsafe fn add_plugin_items(list: Ptr, kinds: &[u32], target: menus::Target) {
         // Phoenix keeps an item's ID for good; by place, there are only as
         // many as the longest list of plugin items ever shown.
         let id = settings::intern(&format!("protoncord-menu-{place}"));
-        let (owner, menu, item_id) = (item.owner, item.menu, item.id);
+        let (owner, menu, item_id, row) = (item.owner, item.menu, item.id, item.row);
         let on_click: OnClick = Box::new(move || {
-            menus::click(owner, menu, &item_id, &target);
+            match target.message.as_ref() {
+                Some(message) if row => crate::projection::click_row(message.channel_id, message.id, &item_id),
+                _ => menus::click(owner, menu, &item_id, &target),
+            }
         });
         // SAFETY: `list` is the menu's item list, as checked above.
         let label = SharedString::from_str(&item.label);

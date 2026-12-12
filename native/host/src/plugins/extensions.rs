@@ -24,6 +24,7 @@ pub(super) fn revoke(owner: u64) {
     crate::member_rows::revoke(owner);
     crate::metrics::revoke(owner);
     crate::net::revoke(owner);
+    crate::sealed::revoke(owner);
     crate::devices::revoke(owner);
     crate::client::revoke(owner);
     crate::menus::revoke(owner);

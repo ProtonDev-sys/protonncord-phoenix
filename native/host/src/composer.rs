@@ -140,6 +140,11 @@ static LAST_CHANNEL: AtomicU64 = AtomicU64::new(0);
 /// How many times Phoenix has drawn a conversation's message box.
 static RENDERS: AtomicU64 = AtomicU64::new(0);
 
+/// `Div::child::<AnyElement>`, where the composer was found.
+pub(crate) fn div_child_any() -> Option<DivChildAny> {
+    STATE.get().map(|state| state.div_child_any)
+}
+
 /// The most recent non-zero channel rendered by Phoenix's chat composer.
 pub(crate) fn last_channel() -> u64 {
     LAST_CHANNEL.load(Ordering::Relaxed)

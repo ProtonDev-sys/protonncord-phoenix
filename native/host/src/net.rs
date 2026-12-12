@@ -267,6 +267,109 @@ pub(crate) fn download_cdn(
     Ok(body)
 }
 
+/// A download this large or larger is fetched in parts at once, each over
+/// a connection of its own: one connection to Discord's CDN is often slower
+/// than the line.
+const PART: usize = 4 << 20;
+/// The most parts one download is split into.
+const MOST_PARTS: usize = 8;
+/// The User-Agent of part requests, which names their WinHTTP session
+/// apart from the others: it speaks HTTP/1.1, so each part has a
+/// connection of its own instead of one HTTP/2 connection for all.
+const PARTS_AGENT: &str = "ProtonnCord (parts)";
+
+/// How long each part of a download of `size` bytes is, if it is fetched in
+/// parts: at least [`PART`], and at most [`MOST_PARTS`] of them. The last
+/// part may be shorter.
+fn part_length(size: usize) -> Option<usize> {
+    let parts = (size / PART).clamp(1, MOST_PARTS);
+    (parts > 1).then(|| size.div_ceil(parts))
+}
+
+/// Downloads attachment `attachment_id` of `channel` from Discord's CDN,
+/// which must be exactly `size` bytes. A large one is fetched in parts at
+/// once. Never sends account credentials.
+pub(crate) fn download_cdn_exact(
+    url: &str,
+    channel: u64,
+    attachment_id: u64,
+    size: usize,
+) -> Result<Vec<u8>, String> {
+    let (host, path_and_query) = parse_cdn_url(url, channel, attachment_id)?;
+    if size == 0 || size > MAX_DOWNLOAD {
+        return Err("attachment download limit is out of bounds".into());
+    }
+    if let Some(each) = part_length(size) {
+        match download_parts(host, path_and_query, size, each) {
+            Ok(bytes) => return Ok(bytes),
+            // A CDN that answers a part with the whole file does not do
+            // parts: fetch it whole.
+            Err(PartError::Whole) => {}
+            Err(PartError::Failed(error)) => return Err(error),
+        }
+    }
+    let (status, body) = request_host(host, "GET", path_and_query, None, "", AGENT, size, 30_000)?;
+    if status != 200 {
+        return Err(format!("Discord CDN refused the attachment download (HTTP {status})"));
+    }
+    if body.len() != size {
+        return Err("the attachment is not the size Discord gave".into());
+    }
+    Ok(body)
+}
+
+enum PartError {
+    /// The server sent the whole file for a part.
+    Whole,
+    Failed(String),
+}
+
+/// Fetches `size` bytes in parts of `each` bytes at once.
+fn download_parts(host: &str, path: &str, size: usize, each: usize) -> Result<Vec<u8>, PartError> {
+    let mut buffer = vec![0u8; size];
+    let results: Vec<Result<(), PartError>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = buffer
+            .chunks_mut(each)
+            .enumerate()
+            .map(|(index, slice)| {
+                let start = index * each;
+                scope.spawn(move || {
+                    let end = start + slice.len() - 1;
+                    let range = format!("Range: bytes={start}-{end}\r\n");
+                    let (status, body) = send(host, "GET", path, None, &range, PARTS_AGENT, slice.len(), 30_000, None)
+                        .map_err(|failed| {
+                            if failed.code == TOO_LARGE { PartError::Whole } else { PartError::Failed(failed.text) }
+                        })?;
+                    match status {
+                        206 if body.len() == slice.len() => {
+                            slice.copy_from_slice(&body);
+                            Ok(())
+                        }
+                        206 => Err(PartError::Failed("a part of the attachment is not the size asked for".into())),
+                        200 => Err(PartError::Whole),
+                        status => Err(PartError::Failed(format!(
+                            "Discord CDN refused the attachment download (HTTP {status})"
+                        ))),
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap_or_else(|_| Err(PartError::Failed("a download thread failed".into()))))
+            .collect()
+    });
+    let mut whole = false;
+    for result in results {
+        match result {
+            Ok(()) => {}
+            Err(PartError::Whole) => whole = true,
+            Err(failed @ PartError::Failed(_)) => return Err(failed),
+        }
+    }
+    if whole { Err(PartError::Whole) } else { Ok(buffer) }
+}
+
 /// A Discord API request as the signed-in account. `headers` carries the
 /// credentials, so every copy of them is erased after the call.
 pub(crate) fn discord_api(
@@ -381,15 +484,18 @@ unsafe fn open_session(agent: &str) -> Result<*mut core::ffi::c_void, Failed> {
     if raw.is_null() {
         return Err(last_error("cannot start WinHTTP"));
     }
-    let mut http2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
-    let _ = unsafe {
-        WinHttpSetOption(
-            raw,
-            WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-            (&raw mut http2).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
+    // Parts each want a connection of their own: no HTTP/2 for them.
+    if agent != PARTS_AGENT {
+        let mut http2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        let _ = unsafe {
+            WinHttpSetOption(
+                raw,
+                WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                (&raw mut http2).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+    }
     Ok(raw)
 }
 
@@ -615,8 +721,16 @@ fn exchange(
             return Err(last_error("no status"));
         }
         let mut response = Vec::new();
+        if CDN_HOSTS.contains(&host_name) {
+            // A file's size is known; growing the buffer by doubling would
+            // copy a large one many times over.
+            response.reserve_exact(max_response.min(MAX_DOWNLOAD));
+        }
         loop {
-            if CDN_HOSTS.contains(&host_name) && started.elapsed() >= Duration::from_secs(180) {
+            // A large file may take long on a slow line; a stalled one still
+            // fails on WinHTTP's receive timeout.
+            let allowed = Duration::from_secs(180 + (max_response / (128 << 10)) as u64);
+            if CDN_HOSTS.contains(&host_name) && started.elapsed() >= allowed {
                 return Err("attachment transfer took too long".into());
             }
             if plugin.is_some() && started.elapsed() >= Duration::from_millis(receive_timeout_ms as u64) {
@@ -658,6 +772,24 @@ fn exchange(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_large_download_is_split_into_at_most_eight_parts_of_at_least_four_mib() {
+        use super::{MAX_DOWNLOAD, MOST_PARTS, PART, part_length};
+        assert_eq!(part_length(1), None);
+        assert_eq!(part_length(2 * PART - 1), None, "one part would be shorter than 4 MiB");
+        assert_eq!(part_length(2 * PART), Some(PART));
+        assert_eq!(part_length(100 << 20), Some(13_107_200), "a 100 MiB video");
+        for size in [2 * PART, 2 * PART + 1, 3 * PART + 7, 8 * PART, 8 * PART + 1, 100_000_007, MAX_DOWNLOAD] {
+            let each = part_length(size).unwrap();
+            let parts = size.div_ceil(each);
+            assert!((2..=MOST_PARTS).contains(&parts), "{size} in {parts} parts");
+            assert!(each >= PART, "{size} in parts of {each}");
+            // The parts cover the file exactly: every one but the last is
+            // whole, and the last is not empty.
+            assert!(size - (parts - 1) * each > 0 && size - (parts - 1) * each <= each);
+        }
+    }
+
     use super::*;
 
     #[test]

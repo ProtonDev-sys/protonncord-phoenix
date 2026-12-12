@@ -757,6 +757,33 @@ pub(crate) fn phoenix_alloc(size: usize) -> Option<*mut u8> {
     BUILDERS.get().map(|builders| builders.alloc(size))
 }
 
+/// `row`, the element a message row drew, in a box tinted `tint` with a
+/// 2-pixel bar of `bar` down its left side (both `0xRRGGBBAA`), as the
+/// element in `output`. False, with `row` not taken, until the builders and
+/// `Div::child::<AnyElement>` are located.
+pub(crate) fn banded(row: &mut [u8; 32], tint: u32, bar: u32, output: *mut RawAnyElement) -> bool {
+    /// How wide the bar is.
+    const BAR: f32 = 2.0;
+    let Some(ui) = BUILDERS.get() else {
+        return false;
+    };
+    let Some(child_any) = crate::composer::div_child_any().or_else(|| super::native::controls()?.child_any()) else {
+        return false;
+    };
+    let band = ui.column(0.0);
+    ui.paint(&band, rgba_to_hsla(tint));
+    // The left of an `EdgesRefinement` (top, right, bottom, left) alone:
+    // `Some(Pixels(BAR))`.
+    ui.set_style(&band, ui.found.border_widths + 24, u64::from(BAR.to_bits()) << 32);
+    // Some(Hsla) as Option<Hsla>: the tag, then the colour.
+    let mut border = [1u32; 5];
+    border[1..].copy_from_slice(&rgba_to_hsla(bar));
+    ui.set_style(&band, ui.found.border_color, border);
+    let band = ui.child_any(child_any, band, row);
+    ui.finish(band, output);
+    true
+}
+
 pub(crate) fn empty_element(output: *mut RawAnyElement) -> bool {
     let Some(builders) = BUILDERS.get() else {
         return false;

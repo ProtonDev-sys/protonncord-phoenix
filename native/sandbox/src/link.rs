@@ -29,9 +29,10 @@ use windows_sys::Win32::{
 
 const CALL: u8 = 0;
 const RETURN: u8 = 1;
-/// Larger than anything the plugin API carries, small enough that a
-/// plugin cannot make the host allocate without bound.
-const LARGEST_FRAME: usize = 256 << 20;
+/// Larger than anything the plugin API carries (a 500 MiB encrypted
+/// bundle and its framing), small enough that a plugin cannot make the
+/// host allocate without bound.
+const LARGEST_FRAME: usize = 516 << 20;
 const PIPE_BUFFER: u32 = 16 << 10;
 /// How much of a frame is made room for at a time: what the other side
 /// has sent, not what it says it will.
