@@ -224,6 +224,10 @@ Choose how many minutes without input pass before Discord shows you as idle, fro
 
 Discord no longer ends a DM call after you have been alone in it for a few minutes.
 
+## MultiVoice
+
+Each of your signed-in accounts can be in a voice call at the same time. Phoenix normally hangs up one account's call when another account joins one; with MultiVoice on, switching accounts and joining a call leaves the other account's call as it is. Switching the plugin off leaves calls going on as they are; from then on, joining a call can hang up another account's call again.
+
 ## NoRPC
 
 Other programs on this computer cannot talk to Discord through its local RPC, so games and apps that show what you are doing, or control Discord, will not find it.

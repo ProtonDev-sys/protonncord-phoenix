@@ -559,6 +559,19 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(90),
     action: Some(switch_off_disable_call_idle),
 }, Check {
+    // No call is made: the check reads that the join was changed and
+    // changed back.
+    folder: "multi-voice",
+    lines: &[
+        "[protonncord.multi-voice] active",
+        "multi-voice is on, as a plugin asked",
+        "each account can be in a call at once: a join hangs up no other account",
+        "a join hangs up another account's call again",
+    ],
+    environment: &[],
+    within: Duration::from_secs(90),
+    action: Some(switch_off_multi_voice),
+}, Check {
     folder: "custom-commands",
     lines: &[
         "[protonncord.custom-commands] active",
@@ -3190,6 +3203,12 @@ fn send_a_search(phoenix: &Phoenix, captures: &Path) -> Result {
         return Err(format!("\"{search}\" is not shown as sent"));
     }
     Ok(())
+}
+
+/// Switches MultiVoice off once it has changed the join.
+fn switch_off_multi_voice(phoenix: &Phoenix, captures: &Path) -> Result {
+    phoenix.wait_for_log("each account can be in a call at once", 1, STARTUP)?;
+    switch_off(phoenix, captures, "protonncord.multi-voice", "a join hangs up another account's call again")
 }
 
 /// Switches DisableCallIdle off once it has changed the idle call end.

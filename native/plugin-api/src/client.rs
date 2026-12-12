@@ -24,6 +24,9 @@ pub const TWEAK_CUSTOM_IDLE: &str = "custom-idle";
 /// A DM call is not ended after a few minutes alone in it. Needs
 /// `discord: interface`.
 pub const TWEAK_DISABLE_CALL_IDLE: &str = "disable-call-idle";
+/// Each signed-in account can be in a voice call at once: joining a call
+/// on one no longer hangs up another's. Needs `discord: interface`.
+pub const TWEAK_MULTI_VOICE: &str = "multi-voice";
 /// Other programs cannot reach Discord through its local RPC (WebSocket
 /// or `discord-ipc` pipe). Needs `discord: interface`.
 pub const TWEAK_NO_RPC: &str = "no-rpc";
