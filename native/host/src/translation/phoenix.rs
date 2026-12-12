@@ -1427,7 +1427,7 @@ pub(crate) unsafe fn prepare_row(
     let (channel, id, author, text) = unsafe { crate::projection::message_text(msg)? };
     let source = std::str::from_utf8(text).ok()?;
     let (translation, built) = row_translation(id, channel, source)?;
-    let (message, prepared_message) = match built {
+    let row = match built.filter(|row| row.matches(msg)) {
         Some(built) => built,
         None => {
             let built = unsafe {
@@ -1440,7 +1440,7 @@ pub(crate) unsafe fn prepare_row(
             built
         }
     };
-    unsafe { crate::projection::SwapGuard::swap(this, prepared, message, prepared_message) }
+    unsafe { row.swap(this, prepared) }
 }
 
 pub(crate) fn should_force_row(this: Ptr) -> bool {
