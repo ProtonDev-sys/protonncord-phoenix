@@ -4,7 +4,7 @@
 //! encrypted file, reads them back from history, decrypts both, and shows
 //! the text decrypted in Phoenix. It logs `PASS` or `FAIL: <step>`.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, PcStr, Plugin, Status, export_plugin};
 use protonncord_pcem::{self as pcem, attachment};
 use serde_json::Value;
 use std::{
@@ -532,6 +532,19 @@ fn run(host: Host) -> Result<()> {
     Ok(())
 }
 
+/// UI events: the click of the projected rows' menu item is logged, for
+/// `live-image` to wait for. `user` is the plugin's leaked `Host`.
+unsafe extern "C" fn on_event(user: *mut std::ffi::c_void, id: PcStr, channel: u64, value: u8) {
+    // SAFETY: `user` is the `Host` leaked in `start`; the ID is valid for
+    // this call.
+    let (host, id) = unsafe { (*user.cast::<Host>(), id.as_str()) };
+    if let Ok(id) = id
+        && channel == *CHANNEL
+    {
+        host.log(LogLevel::INFO, &format!("row item clicked: {id} {value}"));
+    }
+}
+
 impl Plugin for Check {
     fn new(host: Host) -> std::result::Result<Self, Status> {
         Ok(Self { host })
@@ -544,9 +557,15 @@ impl Plugin for Check {
             return Ok(());
         }
         // For the media probe: every envelope already in the test DM is
-        // drawn as one plain image, so its click path can be watched.
+        // drawn as one plain image, so its click path can be watched, in
+        // the green band of an opened message, with an item in its menu.
         // Nothing is sent or decrypted.
         if std::env::var_os("PROTONCORD_LIVE_PROJECT_IMAGE").is_some() {
+            // SAFETY: the leaked `Host` outlives every event.
+            unsafe {
+                host.settings()?
+                    .set_handler(Some(on_event), Box::into_raw(Box::new(host)).cast())?;
+            }
             let image = solid_png(IMAGE_WIDTH, IMAGE_HEIGHT, IMAGE_COLOR);
             host.messaging()?.set_projector(move |channel, message, _, _| {
                 if channel != *CHANNEL {
@@ -573,6 +592,8 @@ impl Plugin for Check {
                             "flags": 0,
                         }],
                         "replace_attachments": true,
+                        "tone": "secure",
+                        "menu": [{ "id": "live-row-item", "label": "Live row item" }],
                     })
                     .to_string(),
                 )
@@ -620,5 +641,5 @@ export_plugin! {
     id: "protoncord.messaging-check",
     name: "Messaging live check",
     version: "0.2.0",
-    capabilities: ["messaging", "tasks"]
+    capabilities: ["messaging", "settings", "tasks"]
 }

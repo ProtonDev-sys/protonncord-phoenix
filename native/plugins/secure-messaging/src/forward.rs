@@ -13,8 +13,14 @@ const UNLOADED: &str = "A forwarded file could not be loaded from Discord";
 
 /// Keep the same sticker labels as the decrypted row, even for a sticker-only copy.
 fn copy_text(mut text: Zeroizing<String>, stickers: &[String]) -> Zeroizing<String> {
-    append_stickers(&mut text, stickers);
-    text
+    Zeroizing::new(files::with_stickers(std::mem::take(&mut *text), stickers))
+}
+
+fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
+    if file.name != "message.txt" || file.mime != pcem::attachment::DETACHED_MIME {
+        return None;
+    }
+    std::str::from_utf8(&file.data).ok()
 }
 
 /// A file of the copy, as it is sealed again.

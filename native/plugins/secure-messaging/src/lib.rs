@@ -2,7 +2,9 @@
 //! conversation's encryption on and off and shows who it is encrypted to.
 //! The settings page manages identity and vault import.
 
+mod files;
 mod forward;
+mod keycard;
 mod onekey;
 mod reader;
 mod state;
@@ -417,6 +419,12 @@ struct Shared {
     attachment_cache: Mutex<AttachmentMetaCache>,
     /// Bounded zeroizing RAM cache of recently sent bundles for instant self-projection.
     recent_sent: Mutex<RecentSentBundles>,
+    /// Rows' files being opened, and what the finished ones came to.
+    files: Mutex<files::FileJobs>,
+    /// Told when a file task is queued.
+    files_ready: Condvar,
+    /// Key announcements whose rows offer Verify key.
+    announced: Mutex<keycard::Announcements>,
     /// This `Shared`, for events that queue work needing an `Arc`.
     this: Mutex<std::sync::Weak<Shared>>,
 }
@@ -547,7 +555,17 @@ impl Shared {
                 let Some((peer_id, shown)) = verify_target(id) else {
                     return;
                 };
-                self.verify_peer(channel, peer_id, shown).map(|()| String::new())
+                let result = self.verify_peer(channel, peer_id, shown);
+                // A key card's row says why its key was not trusted.
+                let row = self
+                    .announced
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .note(channel, peer_id, shown, result.err());
+                if let Some(message) = row {
+                    let _ = self.messaging.reproject(channel, message);
+                }
+                result.map(|()| String::new())
             }
             _ if channel != 0 && id.starts_with("recipient:") => {
                 let peer_id = &id["recipient:".len()..];
@@ -609,6 +627,8 @@ impl Shared {
             *slot = None;
             self.recent_sent.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.files.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            self.announced.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.channels.lock().unwrap_or_else(PoisonError::into_inner).clear();
             self.member_page.lock().unwrap_or_else(PoisonError::into_inner).clear();
             *self.focus.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -832,9 +852,21 @@ impl Shared {
         if !snapshot.participant_user_ids.iter().any(|id| id == peer_id) {
             return Err("That user is not in this conversation");
         }
+        // A key card's row: its announcement counts as just seen, however
+        // long ago it was posted, since the user is looking at it.
+        let row = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .find(channel, peer_id, shown);
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let mut next = account.state.clone();
+        if let Some((message, text)) = row
+            && let Ok((identity, announced_at)) = pcem::verify_announcement(&text, peer_id)
+        {
+            next.observe_announcement(identity, announced_at, keycard::posted_at(message), pcem::now());
+        }
         verify_shown(&mut next, peer_id, shown)?;
         account.save(next)?;
         drop(slot);
@@ -1197,7 +1229,7 @@ impl Shared {
             return None;
         }
         if envelope_str.starts_with(pcem::ANNOUNCEMENT) {
-            return None;
+            return self.project_announcement(channel, message_id, author_id, envelope_str);
         }
         let shown = self.user().ok();
         let author = author_id.to_string();
@@ -1216,7 +1248,7 @@ impl Shared {
         };
         let plain = match plain {
             Row::Opened(plain) => plain,
-            Row::Misplaced => return Some(row_json(MISPLACED, None, 0)),
+            Row::Misplaced => return Some(toned_row_json(MISPLACED, None, 0, "danger")),
         };
         // The focused page's attachment rows are an optional shortcut; a busy
         // account falls back to the attachment metadata cache.
@@ -1232,55 +1264,37 @@ impl Shared {
                 })
         });
         let content = pcem::attachment::parse(&plain).ok()?;
-        let mut text = content.text;
-        let Some(bundle) = &content.bundle else {
-            append_stickers(&mut text, &content.stickers);
-            return Some(row_json(&text, None, 0));
+        let Some(bundle) = content.bundle else {
+            return Some(row_json(&files::with_stickers(content.text, &content.stickers), None, 0));
         };
-        // Fast path: if this bundle was just sealed locally by the sender, serve
-        // it directly from our zeroizing RAM cache with zero network round-trips.
-        let opened = if content.detached.is_none()
-            && let Some(local_files) = self
-                .recent_sent
+        // Just sealed here by the sender: served from RAM, with no round trip.
+        let local = if content.detached.is_none() {
+            self.recent_sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(channel, bundle.id(), bundle.root_hash())
                 .filter(|files| files.len() == bundle.count())
-        {
-            local_files
-                .into_iter()
-                .enumerate()
-                .map(|(i, file)| (message_id.wrapping_add(i as u64 + 1).max(1), file))
-                .collect()
         } else {
-            let download_fn = |id: u64, url: &str, cap: usize| {
-                self.messaging
-                    .download_attachment(channel, id, url, cap)
-                    .map_err(|_| "Encrypted file download failed")
-            };
-            let download_from = |rows: &[reader::RemoteFile]| {
-                reader::download_files_parallel(bundle, rows, channel, &author, &download_fn)
-            };
-            let initial_rows = cached_attachments
-                .or_else(|| self.fetch_attachments_cached(channel, message_id, false));
-            match initial_rows
-                .as_deref()
-                .filter(|rows| rows.len() == bundle.count())
-                .and_then(|rows| download_from(rows).ok())
-            {
-                Some(files) => files,
-                None => {
-                    let fresh = self.fetch_attachments_cached(channel, message_id, true)?;
-                    download_from(&fresh).ok()?
-                }
-            }
+            None
         };
+        if let Some(local_files) = local {
+            let text = files::with_stickers(content.text, &content.stickers);
+            return self.project_sent(channel, message_id, text, local_files);
+        }
+        let cached = cached_attachments.or_else(|| {
+            self.attachment_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(channel, message_id)
+        });
+        self.project_files(channel, message_id, &author, content.text, &content.stickers, bundle, content.detached, cached)
+    }
+
+    /// A row of files the account just sent, from the copies kept in RAM.
+    fn project_sent(&self, channel: u64, message_id: u64, text: String, local_files: Vec<pcem::attachment::OpenFile>) -> Option<String> {
         let mut attachments_json = Vec::new();
-        for (idx, (att_id, file)) in opened.into_iter().enumerate() {
-            if content.detached == Some(idx) {
-                text = shown_text(detached_text(&file)?);
-                continue;
-            }
+        for (idx, file) in local_files.into_iter().enumerate() {
+            let att_id = message_id.wrapping_add(idx as u64 + 1).max(1);
             let mime = effective_mime(&file.mime, &file.name, &file.data);
             let url = self
                 .messaging
@@ -1302,18 +1316,9 @@ impl Shared {
             obj.insert("url".into(), serde_json::Value::String(url.clone()));
             obj.insert("proxy_url".into(), serde_json::Value::String(url));
             obj.insert("content_type".into(), serde_json::Value::String(mime.clone()));
-            obj.insert(
-                "original_content_type".into(),
-                serde_json::Value::String(mime),
-            );
-            obj.insert(
-                "flags".into(),
-                serde_json::Value::from(if file.spoiler { 8u32 } else { 0u32 }),
-            );
-            obj.insert(
-                "content_scan_version".into(),
-                serde_json::Value::from(LOCAL_CONTENT_SCAN_VERSION),
-            );
+            obj.insert("original_content_type".into(), serde_json::Value::String(mime));
+            obj.insert("flags".into(), serde_json::Value::from(if file.spoiler { 8u32 } else { 0u32 }));
+            obj.insert("content_scan_version".into(), serde_json::Value::from(LOCAL_CONTENT_SCAN_VERSION));
             if let Some((w, h)) = dims {
                 obj.insert("width".into(), serde_json::Value::from(w));
                 obj.insert("height".into(), serde_json::Value::from(h));
@@ -1329,7 +1334,6 @@ impl Shared {
             }
             attachments_json.push(serde_json::Value::Object(obj));
         }
-        append_stickers(&mut text, &content.stickers);
         let voice_flag = if attachments_json.len() == 1
             && attachments_json[0].get("duration_secs").is_some()
             && attachments_json[0].get("waveform").is_some()
@@ -2016,23 +2020,6 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
     content.detached.is_none().then_some(content.text)
 }
 
-fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
-    if file.name != "message.txt" || file.mime != pcem::attachment::DETACHED_MIME {
-        return None;
-    }
-    std::str::from_utf8(&file.data).ok()
-}
-
-fn append_stickers(text: &mut String, stickers: &[String]) {
-    for name in stickers {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str("Sticker · ");
-        text.push_str(name);
-    }
-}
-
 /// The most of a detached message text drawn in chat. A row is laid out on
 /// the UI thread and the host takes no text longer than 64 KiB; the reader
 /// saves the whole file.
@@ -2065,13 +2052,20 @@ fn inline_label(wire: &str) -> Option<String> {
 
 /// Keep all decrypted content scoped to its authenticated row, including
 /// captions, detached text and files. An empty replacement clears the PCAF.
+/// The row is drawn in the green band of an opened encrypted message.
 fn row_json(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32) -> String {
+    toned_row_json(text, files, flags, "secure")
+}
+
+/// As `row_json`, in band `tone`: `secure`, `warning` or `danger`.
+fn toned_row_json(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32, tone: &str) -> String {
     serde_json::json!({
         "text": text,
         "row_only": true,
         "replace_attachments": files.is_some(),
         "attachments": files.unwrap_or_default(),
         "flags": flags,
+        "tone": tone,
     }).to_string()
 }
 
@@ -2179,165 +2173,9 @@ fn opens_elsewhere(state: &State, local: &str, hint: u64, text: &str) -> bool {
     false
 }
 
-/// Parses display `(width, height)` from an MP4/MOV (`tkhd`) or WebM/MKV
-/// (EBML `Tracks -> TrackEntry -> Video -> PixelWidth/PixelHeight`) header.
+/// Parses display `(width, height)` from an MP4/MOV or WebM/MKV header.
 fn video_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    mp4_dimensions(bytes).or_else(|| webm_dimensions(bytes))
-}
-
-/// Parses display `(width, height)` from an ISO BMFF / MP4 `tkhd` box when
-/// video dimensions were omitted from PCAF metadata.
-fn mp4_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    fn scan(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
-        if depth > 6 {
-            return None;
-        }
-        while slice.len() >= 8 {
-            let mut size = u32::from_be_bytes(slice[0..4].try_into().ok()?) as usize;
-            let kind = &slice[4..8];
-            let header = if size == 1 {
-                if slice.len() < 16 {
-                    return None;
-                }
-                size = usize::try_from(u64::from_be_bytes(slice[8..16].try_into().ok()?)).ok()?;
-                16
-            } else if size == 0 {
-                size = slice.len();
-                8
-            } else {
-                8
-            };
-            if size < header || size > slice.len() {
-                return None;
-            }
-            let body = &slice[header..size];
-            if kind == b"tkhd" {
-                let version = *body.first()?;
-                let offset = match version {
-                    0 => 76,
-                    1 => 88,
-                    _ => return None,
-                };
-                if body.len() >= offset + 8 {
-                    let w = u32::from_be_bytes(body[offset..offset + 4].try_into().ok()?) >> 16;
-                    let h = u32::from_be_bytes(body[offset + 4..offset + 8].try_into().ok()?) >> 16;
-                    if (1..=32_768).contains(&w) && (1..=32_768).contains(&h) {
-                        return Some((w, h));
-                    }
-                }
-            } else if matches!(kind, b"moov" | b"trak")
-                && let Some(dims) = scan(body, depth + 1)
-            {
-                return Some(dims);
-            }
-            slice = &slice[size..];
-        }
-        None
-    }
-    scan(bytes, 0)
-}
-
-/// Parses `(PixelWidth, PixelHeight)` from a WebM / Matroska EBML header.
-fn webm_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 4 || &bytes[0..4] != b"\x1a\x45\xdf\xa3" {
-        return None;
-    }
-    fn read_id(slice: &[u8]) -> Option<(u32, usize)> {
-        let first = *slice.first()?;
-        let lz = first.leading_zeros() as usize;
-        if lz > 3 || slice.len() <= lz {
-            return None;
-        }
-        let mut id = 0u32;
-        for &b in &slice[..=lz] {
-            id = (id << 8) | u32::from(b);
-        }
-        Some((id, lz + 1))
-    }
-    fn read_size(slice: &[u8]) -> Option<(Option<usize>, usize)> {
-        let first = *slice.first()?;
-        let lz = first.leading_zeros() as usize;
-        if lz > 7 || slice.len() <= lz {
-            return None;
-        }
-        let mask = if lz == 7 { 0 } else { (1u8 << (7 - lz)) - 1 };
-        let mut val = u64::from(first & mask);
-        let all_ones = (1u64 << (7 * (lz + 1))) - 1;
-        for &b in &slice[1..=lz] {
-            val = (val << 8) | u64::from(b);
-        }
-        if val == all_ones {
-            Some((None, lz + 1))
-        } else {
-            Some((usize::try_from(val).ok(), lz + 1))
-        }
-    }
-    fn read_uint(slice: &[u8]) -> Option<u32> {
-        if slice.is_empty() || slice.len() > 8 {
-            return None;
-        }
-        let mut val = 0u64;
-        for &b in slice {
-            val = (val << 8) | u64::from(b);
-        }
-        u32::try_from(val).ok()
-    }
-    fn parse_video(mut slice: &[u8]) -> Option<(u32, u32)> {
-        let mut width = None;
-        let mut height = None;
-        while !slice.is_empty() {
-            let (id, id_len) = read_id(slice)?;
-            let (size_opt, size_len) = read_size(&slice[id_len..])?;
-            let start = id_len + size_len;
-            let len = size_opt?.min(slice.len().saturating_sub(start));
-            let body = &slice[start..start + len];
-            match id {
-                0xB0 => width = read_uint(body),
-                0xBA => height = read_uint(body),
-                _ => {}
-            }
-            if let (Some(w), Some(h)) = (width, height) {
-                return ((1..=32_768).contains(&w) && (1..=32_768).contains(&h)).then_some((w, h));
-            }
-            slice = &slice[start + len..];
-        }
-        None
-    }
-    fn scan(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
-        if depth > 5 {
-            return None;
-        }
-        while !slice.is_empty() {
-            let (id, id_len) = read_id(slice)?;
-            let (size_opt, size_len) = read_size(&slice[id_len..])?;
-            let start = id_len + size_len;
-            if start > slice.len() {
-                return None;
-            }
-            let (body, rest) = match size_opt {
-                Some(len) if start + len <= slice.len() => (&slice[start..start + len], &slice[start + len..]),
-                Some(_) => (&slice[start..], &[][..]),
-                None => (&slice[start..], &[][..]),
-            };
-            match id {
-                0xE0 => {
-                    if let Some(dims) = parse_video(body) {
-                        return Some(dims);
-                    }
-                }
-                // Segment, Tracks, TrackEntry
-                0x1853_8067 | 0x1654_AE6B | 0xAE => {
-                    if let Some(dims) = scan(body, depth + 1) {
-                        return Some(dims);
-                    }
-                }
-                _ => {}
-            }
-            slice = rest;
-        }
-        None
-    }
-    scan(&bytes[..bytes.len().min(256 * 1024)], 0)
+    pcem::attachment::encoded_video_dimensions(bytes)
 }
 
 /// Resolves the normalized lowercase MIME type for an attachment from declared
@@ -2821,6 +2659,9 @@ impl Plugin for SecureMessaging {
                 channels: Mutex::new(BTreeMap::new()),
                 attachment_cache: Mutex::new(AttachmentMetaCache::default()),
                 recent_sent: Mutex::new(RecentSentBundles::default()),
+                files: Mutex::new(files::FileJobs::default()),
+                files_ready: Condvar::new(),
+                announced: Mutex::new(keycard::Announcements::default()),
                 this: Mutex::new(std::sync::Weak::new()),
             }),
             poller: None,
@@ -2959,6 +2800,16 @@ impl Plugin for SecureMessaging {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.shared
+            .files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.shared
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         *self.shared.lock() = None;
         self.shared.keys.clear();
         Ok(())
@@ -2969,6 +2820,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.8",
+    version: "0.4.9",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }
