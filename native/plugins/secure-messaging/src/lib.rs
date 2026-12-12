@@ -646,7 +646,7 @@ impl Shared {
             return;
         }
         let result = match id {
-            "link_previews" if channel == 0 => self.set_link_previews(value != 0).map(|()| String::new()),
+            _ if channel == 0 && id.starts_with("link_previews:") => self.set_link_previews(id, value != 0).map(|()| String::new()),
             _ if channel == 0 && id.starts_with("previews:") => self.set_previews(id, value != 0),
             "pause" if channel != 0 => self.pause_chat(channel),
             "setup" if channel != 0 => self.set_enabled(channel, true).map(|()| String::new()),
@@ -880,10 +880,16 @@ impl Shared {
         }
     }
 
-    /// Turns link previews on or off for the signed-in account. Rows are
-    /// projected again, so they gain or lose their previews at once.
-    fn set_link_previews(&self, on: bool) -> Result<()> {
+    /// Turns link previews on or off for the account the switch `id` was
+    /// shown for. Rows are projected again, so they gain or lose their
+    /// previews at once.
+    fn set_link_previews(&self, id: &str, on: bool) -> Result<()> {
+        // A click queued before an account switch must not change the next
+        // account.
         let user = self.user()?;
+        if id != format!("link_previews:{user}") {
+            return Err("The signed-in account changed. Check this account's settings");
+        }
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         if account.state.link_previews != on {
@@ -1985,7 +1991,7 @@ impl Shared {
         );
         let fingerprint = self.fingerprint().unwrap_or_else(|error| error.to_owned());
         let slot = self.lock();
-        let links = slot.as_ref().is_some_and(|account| account.state.link_previews);
+        let links = slot.as_ref().map(|account| (format!("link_previews:{}", account.user), account.state.link_previews));
         let import_hint = match slot.as_ref().map(|account| &account.legacy_status) {
             Some(LegacyVaultStatus::NeedsHardware(provider)) if provider == "onekey" => {
                 "Connect your OneKey to import"
@@ -2031,11 +2037,17 @@ impl Shared {
                 title: "Links",
                 subtitle: "",
             },
-            SettingsItem::Switch {
-                id: "link_previews",
-                title: "Link previews",
-                subtitle: LINK_PREVIEWS_NOTE,
-                checked: links,
+            match &links {
+                Some((id, checked)) => SettingsItem::Switch {
+                    id,
+                    title: "Link previews",
+                    subtitle: LINK_PREVIEWS_NOTE,
+                    checked: *checked,
+                },
+                None => SettingsItem::Text {
+                    title: "Link previews",
+                    subtitle: "Waiting for this account's vault",
+                },
             },
             SettingsItem::Section {
                 title: "Windows notifications",

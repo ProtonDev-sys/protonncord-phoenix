@@ -104,13 +104,14 @@ pub fn run() -> Result {
     thread::sleep(Duration::from_secs(15));
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
     screen::send_to_back(window);
+    show_the_dm_list(window);
     // Open the conversation by its name in the DM list, never by position.
     let captures = home.join("captures");
     std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3)
+        .find(|line| in_the_dm_list(line, &home_view))
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     screen::click(window, x, y);
@@ -197,12 +198,13 @@ pub fn image() -> Result {
     screen::send_to_back(window);
     let captures = home.join("captures");
     std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    show_the_dm_list(window);
     // Open the conversation by its name in the DM list, never by position.
     let home_view = screen::capture(window)?;
     home_view.save(&captures.join("image-home.bmp"));
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3)
+        .find(|line| in_the_dm_list(line, &home_view))
         .ok_or_else(|| {
             format!(
                 "no \"{CONVERSATION}\" row in the DM list; see {}",
@@ -385,11 +387,12 @@ pub fn edit() -> Result {
     screen::send_to_back(window);
     let captures = home.join("captures");
     std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    show_the_dm_list(window);
     // Open the conversation by its name in the DM list, never by position.
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| names_the_conversation(&line.text) && line.x < home_view.width / 3)
+        .find(|line| in_the_dm_list(line, &home_view))
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     // Opening a conversation focuses its message box.
@@ -763,6 +766,22 @@ pub(crate) fn composer_row(capture: &screen::Capture) -> Result<(screen::Line, V
     Ok((field, buttons))
 }
 
+/// Phoenix opens on the channel the account showed last, which may be a
+/// server's: its home button, the first in the server list, shows the DM
+/// list.
+fn show_the_dm_list(window: HWND) {
+    screen::click(window, 44, 60);
+    thread::sleep(Duration::from_secs(2));
+}
+
+/// Whether `line` names @Protonn in the DM list: under the window's top
+/// bar, where an open conversation has its name as a heading, and over the
+/// account's own panel at the foot, whose name may read the same. A click
+/// on either opens a profile.
+fn in_the_dm_list(line: &screen::Line, view: &screen::Capture) -> bool {
+    names_the_conversation(&line.text) && line.x < view.width / 3 && line.y > 90 && line.bottom < view.height - 110
+}
+
 /// A test Phoenix's window with the @Protonn conversation open in it, found
 /// by its name in the DM list, never by position; and what it shows.
 pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, screen::Capture)> {
@@ -771,17 +790,11 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     thread::sleep(Duration::from_secs(20));
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
     screen::send_to_back(window);
+    show_the_dm_list(window);
     let home_view = screen::capture(window)?;
     home_view.save(&captures.join(format!("{name}-home.bmp")));
     let lines = screen::read_text(&home_view)?;
-    // In the list: under the window's top bar, where an open
-    // conversation has its name as a heading, and over the account's own
-    // panel at the foot, whose name may read the same. A click on either
-    // opens a profile.
-    let listed = |line: &&screen::Line| {
-        names_the_conversation(&line.text) && line.x < home_view.width / 3 && line.y > 90 && line.bottom < home_view.height - 110
-    };
-    let row = lines.iter().filter(listed).min_by_key(|line| line.x).ok_or_else(|| {
+    let row = lines.iter().filter(|line| in_the_dm_list(line, &home_view)).min_by_key(|line| line.x).ok_or_else(|| {
         let list: Vec<&str> =
             lines.iter().filter(|line| line.x < home_view.width / 3).map(|line| line.text.as_str()).take(30).collect();
         format!("no \"{CONVERSATION}\" row in the DM list, which reads {list:?}")
