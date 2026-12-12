@@ -618,8 +618,8 @@ In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "n
 
 - Needs `discord: interface` and `messages: send`.
 - `PC_INVALID_ARGUMENT` for an emoji that is none of those, a zero ID or unknown flags.
-- `PC_CONFLICT` after five reactions in five seconds.
-- `PC_UNSUPPORTED` when the host cannot find this build’s reaction action or chat pane renderer (`protoncord.features` reports `expressions.react`).
+- `PC_CONFLICT` after five reactions in five seconds. A call refused as invalid or unsupported does not count.
+- `PC_UNSUPPORTED` when this Phoenix build has no reaction action or chat pane render that was found (`protoncord.features` reports `expressions.react`).
 - Nothing happens, with a warning in the log, before Phoenix has shown a conversation.
 
 `react` was appended to the v1 table in ABI 1.9 (method 411); a plugin checks `struct_size` before calling it, which the Rust wrapper does. In Rust: `host.expressions()?.react(channel, message, "💀")?` and `.unreact(...)`.
