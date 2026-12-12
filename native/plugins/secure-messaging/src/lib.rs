@@ -7,6 +7,7 @@ mod files;
 mod forward;
 mod keycard;
 mod onekey;
+mod previews;
 mod reader;
 mod state;
 mod vault;
@@ -340,8 +341,13 @@ impl Account {
         Ok(())
     }
 
-    fn save(&mut self, next: State) -> Result<()> {
+    fn save(&mut self, mut next: State) -> Result<()> {
         let result = self.vault.save(&next);
+        // Failed writes still publish the state so sends stay blocked. Never
+        // enable plaintext notifications on a failed write, but honor Off.
+        if result.is_err() {
+            next.notification_previews &= self.state.notification_previews;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.history = None;
         self.write_failed = result.is_err();
@@ -475,6 +481,7 @@ struct Shared {
     /// Last account readiness reported by the background poller.
     settings_readiness: Mutex<Option<Result<u64>>>,
     hardware_pending: AtomicBool,
+    preview_available: AtomicBool,
     /// The conversation whose lock menu was opened last.
     focus: Mutex<Option<u64>>,
     /// Current pagination page per channel for large group DMs.
@@ -638,6 +645,7 @@ impl Shared {
             return;
         }
         let result = match id {
+            _ if channel == 0 && id.starts_with("previews:") => self.set_previews(id, value != 0),
             "pause" if channel != 0 => self.pause_chat(channel),
             "setup" if channel != 0 => self.set_enabled(channel, true).map(|()| String::new()),
             _ if channel != 0 && id.starts_with("resume:") => self.resume_chat(channel, id),
@@ -767,6 +775,7 @@ impl Shared {
                         && let Ok(mut imported) = self.old_vault(|outside| vault::import(&user_id, outside))
                     {
                         imported.shared_identity = true;
+                        imported.notification_previews = existing.as_ref().is_some_and(|s| s.notification_previews);
                         if vault.save(&imported).is_ok() {
                             self.host.log(
                                 LogLevel::INFO,
@@ -1949,7 +1958,8 @@ impl Shared {
             "Use the lock in a DM or group DM to encrypt outgoing messages and attachments and verify recipients.",
         );
         let fingerprint = self.fingerprint().unwrap_or_else(|error| error.to_owned());
-        let import_hint = match self.lock().as_ref().map(|account| &account.legacy_status) {
+        let slot = self.lock();
+        let import_hint = match slot.as_ref().map(|account| &account.legacy_status) {
             Some(LegacyVaultStatus::NeedsHardware(provider)) if provider == "onekey" => {
                 "Connect your OneKey to import"
             }
@@ -1960,6 +1970,8 @@ impl Shared {
                 "Identity, trusted keys and conversation settings"
             }
         };
+        let previews = slot.as_ref().map(|a| (format!("previews:{}", a.user), a.state.notification_previews));
+        drop(slot);
         let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
         let conversation = focus.map(|channel| {
             let status = self.status(channel);
@@ -1988,6 +2000,11 @@ impl Shared {
                 subtitle: import_hint,
                 label: "Import keys",
             },
+            SettingsItem::Section {
+                title: "Windows notifications",
+                subtitle: "",
+            },
+            self.preview_setting(previews.as_ref()),
         ];
         if conversation.is_some() || !feedback.is_empty() {
             items.push(SettingsItem::Section {
@@ -2200,27 +2217,38 @@ fn open_as_any(
 /// Opens `wire` as message `message` posted by `author` in `channel`. None
 /// if the account cannot open it as anything.
 fn open_row(state: &State, local: &str, channel: u64, author: &str, message: u64, wire: &str) -> Option<Row> {
-    let cid = channel.to_string();
-    let id = message.to_string();
-    let opened = pcem::Envelope::parse(wire, &cid, author).ok().and_then(|envelope| {
-        let posted = (message >> 22) + 1_420_070_400_000;
-        let mut input = Incoming {
-            channel: &cid,
-            author,
-            message: &id,
-            content: wire,
-            created: if pcem::timestamp(posted) { posted } else { envelope.timestamp() },
-            edited: None,
-        };
-        if !state.check_row(&mut input, &envelope) {
-            return None;
-        }
-        state.open_message(local, &input, &envelope).ok()
-    });
-    match opened {
-        Some(plain) => Some(Row::Opened(zeroize::Zeroizing::new(plain))),
+    match open_exact_row(state, local, channel, author, message, wire) {
+        Some(plain) => Some(Row::Opened(plain)),
         None => opens_elsewhere(state, local, channel, wire).then_some(Row::Misplaced),
     }
+}
+
+/// Authenticate just this message. Notifications use this path without the
+/// row renderer's search for copies elsewhere or under another account.
+fn open_exact_row(
+    state: &State,
+    local: &str,
+    channel: u64,
+    author: &str,
+    message: u64,
+    wire: &str,
+) -> Option<zeroize::Zeroizing<String>> {
+    let cid = channel.to_string();
+    let id = message.to_string();
+    let envelope = pcem::Envelope::parse(wire, &cid, author).ok()?;
+    let posted = (message >> 22) + 1_420_070_400_000;
+    let mut input = Incoming {
+        channel: &cid,
+        author,
+        message: &id,
+        content: wire,
+        created: if pcem::timestamp(posted) { posted } else { envelope.timestamp() },
+        edited: None,
+    };
+    if !state.check_row(&mut input, &envelope) {
+        return None;
+    }
+    state.open_message(local, &input, &envelope).ok().map(zeroize::Zeroizing::new)
 }
 
 /// Distinguish a misplaced copy from unknown ciphertext for the warning.
@@ -2792,6 +2820,7 @@ impl Plugin for SecureMessaging {
                 feedback: Mutex::new(String::new()),
                 settings_readiness: Mutex::new(None),
                 hardware_pending: AtomicBool::new(false),
+                preview_available: AtomicBool::new(false),
                 focus: Mutex::new(None),
                 member_page: Mutex::new(BTreeMap::new()),
                 channels: Mutex::new(BTreeMap::new()),
@@ -2813,8 +2842,8 @@ impl Plugin for SecureMessaging {
             .set_encryptor(move |user, channel, text| {
                 shared.upgrade()?.encrypt(user, channel, text)
             })?;
-        // Markdown has no authenticated author or message ID. Only the row
-        // projector may draw the plaintext, even for messages we just sent.
+        // Markdown has no authenticated author or message ID. Keep its
+        // labels generic even if the account opted into Windows previews.
         if self.shared.messaging.set_decryptor(|_, text| inline_label(text)).is_err() {
             self.shared.host.log(LogLevel::WARN, "Phoenix cannot label encrypted previews");
         }
@@ -2834,6 +2863,7 @@ impl Plugin for SecureMessaging {
                 "Phoenix has no native projection hook; encrypted messages will stay hidden",
             );
         }
+        self.shared.register_previews();
         let sealing = Arc::downgrade(&self.shared);
         if self
             .shared

@@ -217,6 +217,8 @@ For display, `set_decryptor` runs on Phoenix's markdown path with envelope text 
 
 A large encrypted file need not pass through the plugin. `open_sealed(channel, attachment, url, size, key, nonce, aad, prefix)` has the host download the attachment from Discord's CDN (in parallel ranges where the CDN allows) and open it with AES-256-GCM (a 32-byte key, a 12-byte nonce and up to 4096 bytes of associated data; the ciphertext is exactly `size` bytes, at most 500 MiB, with its tag at the end). The plaintext stays in the host under a handle; the plugin is given the ciphertext's SHA-256, the plaintext's length and its first `prefix` bytes (at most `PC_MAX_OPENED_PREFIX`, 1 MiB) to check before it shows anything. It returns `PC_CONFLICT` when the file was fetched but did not open under the key (it is not what was sealed, and fetching it again does not change that) and `PC_ERROR` when it could not be fetched. `serve_opened(handle, message, index, offset, name, mime)` then serves the plaintext from `offset` on, as `serve_media` would, and returns `{"url", "width", "height"}` (a picture's or video's size, read from the file, or `null`); `discard_opened(handle)` drops it. A handle is used once. Opened files wait at most 2 minutes to be served, 64 at a time and 1 GiB in all, the oldest dropped first, and all of a plugin's when it unloads. They are zeroized when dropped. These four were appended to the messaging table after `set_forwarder`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without them).
 
+The registered projector can also call `set_notification_preview` to supply plain text for a single desktop alert. Its callback receives the current account, channel, message ID, author and PCEM envelope after Phoenix and plugin notification rules allow the alert. Use only in-memory state as Phoenix waits for the answer. Return `None` to keep Phoenix’s alert. The host replaces it only if Windows accepts the alternative notification, subject to the same limits as `events.notify`. The Windows popup has no Discord actions and can appear on the lock screen and in notification history. Request user consent before returning private text. The callback is cleared with the projector. This slot follows `reproject` in the table. Check `struct_size` before using it in C. The Rust SDK returns `UNSUPPORTED` if the slot is unavailable.
+
 New Rust clients require version 2 before using messaging. The C table retains its v1 layout.
 
 | Function | Needs |
@@ -232,6 +234,7 @@ New Rust clients require version 2 before using messaging. The C table retains i
 | `set_editor` | `messages: read`, `rewrite` |
 | `set_forwarder` | `messages: read`, `rewrite`, `files` |
 | `set_decryptor`, `set_projector` | `messages: read`, `display` |
+| `set_notification_preview` | `messages: read`, `display`, `account: identity`, `discord: notifications` |
 | `reveal`, `invalidate_projections`, `reproject` | `messages: display` |
 | `serve_media`, `serve_opened` | `messages: files`, `display` |
 | `open_sealed` | `messages: read`, `files` |

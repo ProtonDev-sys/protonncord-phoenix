@@ -545,6 +545,7 @@ impl PluginContext {
                 serve_opened: messaging::serve_opened,
                 discard_opened: messaging::discard_opened,
                 reproject: messaging::reproject,
+                set_notification_preview: messaging::set_notification_preview,
             },
             translation: TranslationApiV1 {
                 struct_size: size_of::<TranslationApiV1>() as u32,
