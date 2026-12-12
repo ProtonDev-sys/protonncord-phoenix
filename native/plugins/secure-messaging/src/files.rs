@@ -271,8 +271,11 @@ impl Shared {
                 .map(|ordered| ordered.into_iter().map(|(id, row)| (id, row.clone())).collect::<Vec<_>>())
         });
         let Some(ordered) = ordered else {
-            if job.attempt == 0 && cached.is_some() {
-                // An edit may have changed the bundle since the page was cached.
+            if job.attempt == 0 && (cached.is_some() || rows.is_none()) {
+                // An edit may have changed the bundle since the page was
+                // cached, or the lookup failed: look once more before the
+                // row offers Retry. A freshly fetched list that does not
+                // match would not match again.
                 return self.refresh_files(&job);
             }
             return self.finish(&job, Finished::Failed);
