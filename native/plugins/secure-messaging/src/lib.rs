@@ -1232,15 +1232,9 @@ impl Shared {
                 })
         });
         let content = pcem::attachment::parse(&plain).ok()?;
-        let mut text = content.text.clone();
-        for name in &content.stickers {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str("Sticker · ");
-            text.push_str(name);
-        }
+        let mut text = content.text;
         let Some(bundle) = &content.bundle else {
+            append_stickers(&mut text, &content.stickers);
             return Some(row_json(&text, None, 0));
         };
         // Fast path: if this bundle was just sealed locally by the sender, serve
@@ -1284,21 +1278,8 @@ impl Shared {
         let mut attachments_json = Vec::new();
         for (idx, (att_id, file)) in opened.into_iter().enumerate() {
             if content.detached == Some(idx) {
-                if file.name == "message.txt"
-                    && file.mime == pcem::attachment::DETACHED_MIME
-                    && let Ok(full_text) = std::str::from_utf8(&file.data)
-                {
-                    text = shown_text(full_text);
-                    for name in &content.stickers {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str("Sticker · ");
-                        text.push_str(name);
-                    }
-                    continue;
-                }
-                return None;
+                text = shown_text(detached_text(&file)?);
+                continue;
             }
             let mime = effective_mime(&file.mime, &file.name, &file.data);
             let url = self
@@ -1348,6 +1329,7 @@ impl Shared {
             }
             attachments_json.push(serde_json::Value::Object(obj));
         }
+        append_stickers(&mut text, &content.stickers);
         let voice_flag = if attachments_json.len() == 1
             && attachments_json[0].get("duration_secs").is_some()
             && attachments_json[0].get("waveform").is_some()
@@ -2032,6 +2014,23 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
     let plain = zeroize::Zeroizing::new(state.open_message(local, &input, &envelope).ok()?);
     let content = pcem::attachment::parse(&plain).ok()?;
     content.detached.is_none().then_some(content.text)
+}
+
+fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
+    if file.name != "message.txt" || file.mime != pcem::attachment::DETACHED_MIME {
+        return None;
+    }
+    std::str::from_utf8(&file.data).ok()
+}
+
+fn append_stickers(text: &mut String, stickers: &[String]) {
+    for name in stickers {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("Sticker · ");
+        text.push_str(name);
+    }
 }
 
 /// The most of a detached message text drawn in chat. A row is laid out on
