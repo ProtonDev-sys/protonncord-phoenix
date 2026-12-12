@@ -316,6 +316,10 @@ impl Account {
 
     /// Seals `body` exactly: escaped text, or an attachment descriptor.
     fn seal_body(&mut self, id: &str, body: &str, mentioned: &[String]) -> Result<String> {
+        self.seal_after(id, body, mentioned, 0)
+    }
+
+    fn seal_after(&mut self, id: &str, body: &str, mentioned: &[String], previous: u64) -> Result<String> {
         if self.write_failed || self.state.channel_status(id) != ChannelStatus::On {
             return Err("Secure Messaging is waiting for conversation review");
         }
@@ -324,14 +328,20 @@ impl Account {
             .state
             .selected(id)
             .ok_or("Secure Messaging recipients need verification")?;
-        let mut next = self.state.clone();
-        let counter = next.next_counter()?;
-        let envelope = pcem::encrypt(&next.identity, &local, id, &recipients, body, mentioned, pcem::now(), counter)
+        // Check the exact counter we will seal before spending it. The editor's
+        // earlier preview may be stale, especially for a clock-based counter.
+        let counter = self.state.next_counter()?;
+        if counter <= previous {
+            return Err("This message was sent with a newer counter, so it cannot be edited here");
+        }
+        let envelope = pcem::encrypt(&self.state.identity, &local, id, &recipients, body, mentioned, pcem::now(), counter)
             .map_err(|error| if error == pcem::Error::TooLong {
                 "Encrypted message exceeds Discord's 2,000-character limit. Shorten the text or select fewer recipients"
             } else {
                 "Secure Messaging could not encrypt this message"
             })?;
+        let mut next = self.state.clone();
+        next.send_counter = counter;
         self.save(next)?;
         Ok(envelope)
     }
@@ -385,12 +395,7 @@ impl Account {
             .selected(channel)
             .map(|recipients| mentions(text, &local, &recipients))
             .unwrap_or_default();
-        let sealed = self.seal_body(channel, &body, &mentioned)?;
-        // A reader keeps the newest counter of a message and refuses to go back.
-        if pcem::Envelope::parse(&sealed, channel, &local).map_or(true, |next| next.counter() <= envelope.counter()) {
-            return Err("This message was sent with a newer counter, so it cannot be edited here");
-        }
-        Ok(sealed)
+        self.seal_after(channel, &body, &mentioned, envelope.counter())
     }
 }
 
@@ -2007,7 +2012,7 @@ impl DiscordMessage {
 /// refuse to change, so the editor never offers text that cannot be saved.
 fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: &str) -> Option<String> {
     let envelope = pcem::Envelope::parse(wire, channel, local).ok()?;
-    if envelope.counter() >= MOBILE_COUNTERS {
+    if envelope.counter() >= MOBILE_COUNTERS || state.next_counter().ok()? <= envelope.counter() {
         return None;
     }
     let id = message.to_string();
