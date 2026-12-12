@@ -411,7 +411,8 @@ impl State {
         Ok(())
     }
 
-    pub fn next_counter(&mut self) -> Result<u64, &'static str> {
+    /// Preview the next send. Only the sealing path commits this value to the vault.
+    pub fn next_counter(&self) -> Result<u64, &'static str> {
         let floor = if self.shared_identity {
             pcem::now().saturating_mul(1000)
         } else {
@@ -421,7 +422,6 @@ impl State {
         if counter > pcem::MAX_COUNTER {
             return Err("Secure Messaging counter exhausted");
         }
-        self.send_counter = counter;
         Ok(counter)
     }
 
