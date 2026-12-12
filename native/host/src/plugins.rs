@@ -143,8 +143,11 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a single plugin lifecycle call (`query`, `init`, `start`, `stop`,
 /// or `destroy`) or off-manager loader call (`LoadLibraryExW` / `FreeLibrary`)
 /// may run before the host treats it as hung, pins the module, and continues
-/// reconciling other plugins.
-const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// reconciling other plugins. Well past the sandbox's own 4.5-second limit,
+/// after which it ends the plugin's process and the call fails: on a busy
+/// PC ending a process can take seconds, and a manager that gave up first
+/// would pin, until Phoenix restarts, a plugin it could have tried again.
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Backoff range when retrying after a watcher notification failure.
 const WATCHER_REARM_BASE_DELAY: Duration = Duration::from_millis(500);
 const WATCHER_REARM_MAX_DELAY: Duration = Duration::from_secs(5);
