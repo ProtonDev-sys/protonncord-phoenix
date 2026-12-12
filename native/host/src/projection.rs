@@ -2351,7 +2351,8 @@ unsafe extern "C" fn row_detour(
     let trans_force = crate::translation::should_force_row(this)
         || crate::blocked_messages::should_force_row(this)
         || crate::render::should_force_row(this)
-        || crate::header::should_force_row(this);
+        || crate::header::should_force_row(this)
+        || crate::reveal::should_force_row(this);
     ROW_KEY.set(None);
     let (guard, proj_force) = if PROJECTION_ACTIVE.load(Ordering::Acquire) {
         if let Some(ops) = hooks.ops {
@@ -2367,10 +2368,13 @@ unsafe extern "C" fn row_detour(
     };
     let row_key = ROW_KEY.take();
     // A row Secure Messaging does not project is drawn translated, if the
-    // user translated it, or else as renderers have it.
+    // user translated it, or else as renderers have it, or with the
+    // plaintext of an envelope revealed after it was drawn.
     let guard = match (guard, hooks.ops) {
         (None, Some(ops)) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            crate::translation::prepare_row(this, a, c, f, ops).or_else(|| crate::render::prepare_row(this, a, c, f, ops))
+            crate::translation::prepare_row(this, a, c, f, ops)
+                .or_else(|| crate::render::prepare_row(this, a, c, f, ops))
+                .or_else(|| crate::reveal::prepare_row(this, a, c, f, ops))
         }))
         .ok()
         .flatten(),

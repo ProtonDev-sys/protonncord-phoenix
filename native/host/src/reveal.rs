@@ -11,7 +11,7 @@
 //! only short prefixes and hashes, so a scan cannot match a stored copy
 //! of an envelope. JSON-escaped transport text is outside these matches.
 
-use crate::{code, composer, log, send, settings::Anchors, sites::Site, window};
+use crate::{code, composer, log, projection, send, settings::Anchors, sites::Site, window};
 use aho_corasick::AhoCorasick;
 use iced_x86::{Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
@@ -119,6 +119,11 @@ pub(crate) fn revoke_generation(generation: u64) {
     let mut rendered = RENDERED.lock().unwrap_or_else(PoisonError::into_inner);
     rendered.clear();
     rendered.shrink_to_fit();
+    drop(rendered);
+    let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+    late.retain(|_, entry| entry.owner != generation);
+    ANY_LATE.store(!late.is_empty(), Ordering::Release);
+    drop(late);
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let State {
         replacements,
@@ -456,10 +461,166 @@ pub(crate) fn add(owner: u64, active: impl FnOnce() -> bool, envelope: &str, pla
         return;
     }
     if HOOKS_INSTALLED.load(Ordering::Acquire) {
+        // A parse from now on draws the plaintext. A row Phoenix already
+        // parsed keeps what it drew, so it is drawn again from a message
+        // rebuilt with the plaintext.
+        let closed = RENDERED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key(envelope.as_bytes()))
+            == Some(&None);
+        let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if mark_late(&mut late, closed, owner, envelope, plaintext) {
+            ANY_LATE.store(true, Ordering::Release);
+        }
+        drop(late);
         window::refresh();
     } else {
         schedule();
     }
+}
+
+/// An envelope revealed after a parse had drawn it as ciphertext.
+struct Late {
+    owner: u64,
+    /// Its start and length, to tell its rows from others without hashing.
+    prefix: [u8; PREFIX],
+    length: usize,
+    text: zeroize::Zeroizing<String>,
+    /// By message ID, each row showing it.
+    rows: HashMap<u64, LateRow>,
+}
+
+#[derive(Default)]
+struct LateRow {
+    /// The row was made to draw again.
+    forced: bool,
+    /// The message and prepared message rebuilt with the plaintext, once
+    /// tried: `Some(None)` if that failed. Kept for the life of Phoenix.
+    built: Option<Option<(usize, usize)>>,
+}
+
+/// Most envelopes revealed late that are kept.
+const MOST_LATE: usize = 256;
+
+static LATE: LazyLock<Mutex<HashMap<[u8; 32], Late>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Whether any envelope was revealed late: rows check nothing more until one is.
+static ANY_LATE: AtomicBool = AtomicBool::new(false);
+
+/// Keeps `envelope` as revealed late if a parse already drew it as
+/// ciphertext (`closed`). An empty placeholder gives way to text, and its
+/// rows are drawn again.
+fn mark_late(
+    late: &mut HashMap<[u8; 32], Late>,
+    closed: bool,
+    owner: u64,
+    envelope: &str,
+    plaintext: &str,
+) -> bool {
+    let Some(prefix) = envelope.as_bytes().get(..PREFIX).and_then(|start| <[u8; PREFIX]>::try_from(start).ok()) else {
+        return false;
+    };
+    let digest = key(envelope.as_bytes());
+    if let Some(entry) = late.get_mut(&digest) {
+        if entry.text.is_empty() && !plaintext.is_empty() {
+            entry.text = zeroize::Zeroizing::new(plaintext.to_owned());
+            entry.rows.clear();
+        }
+        return true;
+    }
+    if !closed {
+        return false;
+    }
+    if late.len() >= MOST_LATE {
+        late.clear();
+    }
+    late.insert(
+        digest,
+        Late {
+            owner,
+            prefix,
+            length: envelope.len(),
+            text: zeroize::Zeroizing::new(plaintext.to_owned()),
+            rows: HashMap::new(),
+        },
+    );
+    true
+}
+
+/// The digest of the envelope revealed late that `content` is, if it is one.
+fn late_digest(late: &HashMap<[u8; 32], Late>, content: &[u8]) -> Option<[u8; 32]> {
+    let prefix = content.get(..PREFIX)?;
+    if !late.values().any(|entry| entry.length == content.len() && entry.prefix == prefix) {
+        return None;
+    }
+    let digest = key(content);
+    late.contains_key(&digest).then_some(digest)
+}
+
+/// Whether the row of `this` shows an envelope revealed late and must be
+/// drawn again, once, to show it rebuilt.
+pub(crate) fn should_force_row(this: *const c_void) -> bool {
+    if !ANY_LATE.load(Ordering::Acquire) {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        let Some(msg) = projection::row_message(this) else {
+            return false;
+        };
+        // SAFETY: `row_message` checked the whole message is readable.
+        let Some((_, id, _, content)) = (unsafe { projection::message_text(msg) }) else {
+            return false;
+        };
+        let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(digest) = late_digest(&late, content) else {
+            return false;
+        };
+        late.get_mut(&digest)
+            .is_some_and(|entry| !std::mem::replace(&mut entry.rows.entry(id).or_default().forced, true))
+    })
+    .unwrap_or(false)
+}
+
+/// Gives the row of `this`, if it shows an envelope revealed late, a
+/// message rebuilt with the plaintext for the length of this draw.
+///
+/// # Safety
+/// The arguments are the row renderer's own, on Phoenix's UI thread.
+pub(crate) unsafe fn prepare_row(
+    this: *mut c_void,
+    prepared: *mut c_void,
+    row_ctx: *mut c_void,
+    app_cx: usize,
+    ops: projection::MessageOps,
+) -> Option<projection::SwapGuard> {
+    if !ANY_LATE.load(Ordering::Acquire) || (prepared as usize) < 0x10000 {
+        return None;
+    }
+    let msg = projection::row_message(this)?;
+    // SAFETY: `row_message` checked the whole message is readable.
+    let (channel, id, author, content) = unsafe { projection::message_text(msg)? };
+    let (digest, text) = {
+        let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let digest = late_digest(&late, content)?;
+        let entry = late.get_mut(&digest)?;
+        let built = entry.rows.entry(id).or_default().built;
+        match built {
+            Some(built) => {
+                drop(late);
+                let (message, prepared_message) = built?;
+                return unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) };
+            }
+            None => (digest, entry.text.clone()),
+        }
+    };
+    let built = unsafe {
+        projection::rebuild_with_text(ops, msg, row_ctx, app_cx, channel, id, author, &text, projection::Leave::default())
+    };
+    if let Some(entry) = LATE.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&digest) {
+        entry.rows.entry(id).or_default().built = Some(built);
+    }
+    let (message, prepared_message) = built?;
+    unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) }
 }
 
 /// Replaces any cached placeholder (such as `"📎 Decrypting…"`) for `envelope`
@@ -796,6 +957,32 @@ mod tests {
         note_rendered(key(mixed.as_bytes()), Some("two"));
         assert!(!shown_as(mixed, "two"));
         assert!(!shown_as("PCEM3:never drawn", "hello"));
+    }
+
+    #[test]
+    fn only_an_envelope_already_drawn_closed_is_revealed_late() {
+        let envelope = format!("PCEM3:{}", "A".repeat(40));
+        let other = format!("PCEM3:{}B", "A".repeat(39));
+        let mut late = HashMap::new();
+        assert!(!mark_late(&mut late, false, 1, &envelope, "hi"), "a row not drawn yet parses the plaintext");
+        assert!(late.is_empty());
+        assert!(mark_late(&mut late, true, 1, &envelope, "hi"));
+        assert!(!mark_late(&mut late, true, 1, "PCEM3:short", "hi"));
+        // Its rows are found by the whole envelope, not its start.
+        assert_eq!(late_digest(&late, envelope.as_bytes()), Some(key(envelope.as_bytes())));
+        assert_eq!(late_digest(&late, other.as_bytes()), None);
+        assert_eq!(late_digest(&late, &envelope.as_bytes()[..30]), None);
+        // The first text stays; an empty placeholder gives way and its rows
+        // are drawn again.
+        let digest = key(envelope.as_bytes());
+        late.get_mut(&digest).unwrap().rows.insert(7, LateRow { forced: true, built: Some(None) });
+        assert!(mark_late(&mut late, true, 1, &envelope, "later"));
+        assert_eq!(late[&digest].text.as_str(), "hi");
+        assert_eq!(late[&digest].rows.len(), 1);
+        late.get_mut(&digest).unwrap().text = zeroize::Zeroizing::new(String::new());
+        assert!(mark_late(&mut late, false, 1, &envelope, "now"));
+        assert_eq!(late[&digest].text.as_str(), "now");
+        assert!(late[&digest].rows.is_empty());
     }
 
     #[test]
