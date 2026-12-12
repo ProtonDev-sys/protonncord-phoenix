@@ -3011,6 +3011,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.9",
+    version: "0.4.10",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }

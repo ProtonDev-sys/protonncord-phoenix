@@ -3,7 +3,7 @@ resolver = "3"
 members = ["native/launcher", "native/installer", "native/hook", "native/host", "native/plugin-api", "native/sandbox", "native/sandbox/fixtures/escape", "native/secure-messaging-pcem", "native/plugins/*", "native/plugins/discord-mcp/server", "xtask", "xtask/fixtures/diagnostics", "xtask/fixtures/messaging-check", "xtask/fixtures/menu-check", "xtask/fixtures/server-menu-check", "xtask/fixtures/link-menu-check", "xtask/fixtures/requests-check", "xtask/fixtures/render-check"]
 
 [workspace.package]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
