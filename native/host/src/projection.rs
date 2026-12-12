@@ -1380,6 +1380,12 @@ impl Cache {
         matches!(self.entries.get(&key), Some(Entry::Pending { ticket: current, .. }) if *current == ticket)
     }
 
+    /// A file refresh can finish while the UI thread is rebuilding this
+    /// message after a reaction. Only the same live projection can replace it.
+    fn refreshed(&self, key: Key, generation: u64) -> bool {
+        matches!(self.entries.get(&key), Some(Entry::ReadyJson(payload)) if payload.generation == generation)
+    }
+
     /// Whether job `ticket` for `key` still counts: the row's pending
     /// projection, or the one running again for a row that shows one.
     fn live(&self, key: Key, ticket: u64, refresh: bool) -> bool {
@@ -2268,8 +2274,13 @@ unsafe fn prepare_row(
                 } else {
                     None
                 };
-                let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
                 if !cache.pending(key, ticket) {
+                    // Draw the newer payload immediately instead of flashing
+                    // the placeholder until the next frame.
+                    if cache.refreshed(key, generation) {
+                        continue;
+                    }
                     return (None, true);
                 }
                 let Some((arc_msg, arc_prep)) = made else {
@@ -2503,6 +2514,24 @@ mod tests {
             assert!(cache.live(key, 77, true));
             payload = next;
         }
+    }
+
+    #[test]
+    fn a_file_refresh_wins_a_race_with_rebuilding_reactions() {
+        let mut cache = Cache::default();
+        let key = key(31);
+        cache.refreshing.insert(key, 55);
+        let rebuilding = cache.begin(key, 7);
+        assert!(cache.live(key, 55, true));
+        assert!(!cache.refreshed(key, 7));
+        let ready = parse_projection(r#"{"text":"opened","row_only":true}"#).unwrap();
+        cache.refreshing.remove(&key);
+        cache.insert(key, Entry::ReadyJson(row_payload(7, key, &ready)));
+        assert!(!cache.pending(key, rebuilding));
+        assert!(cache.refreshed(key, 7));
+        assert!(!cache.refreshed(key, 8));
+        cache.entries.clear();
+        assert!(!cache.refreshed(key, 7));
     }
 
     #[test]
