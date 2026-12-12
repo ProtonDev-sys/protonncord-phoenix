@@ -65,8 +65,7 @@ enum Task {
 #[derive(Default)]
 pub(crate) struct FileJobs {
     running: HashSet<FileKey>,
-    done: HashMap<FileKey, Finished>,
-    order: VecDeque<FileKey>,
+    done: VecDeque<(FileKey, Finished)>,
     queue: VecDeque<Task>,
     workers: usize,
 }
@@ -75,14 +74,114 @@ impl FileJobs {
     pub(crate) fn clear(&mut self) {
         self.running.clear();
         self.done.clear();
-        self.order.clear();
         self.queue.clear();
     }
+
+    fn finish(&mut self, key: FileKey, result: Finished) -> bool {
+        if !self.running.remove(&key) {
+            return false;
+        }
+        if self.done.len() == MOST_DONE {
+            self.done.pop_front();
+        }
+        self.done.push_back((key, result));
+        true
+    }
+
+    // Consume the result and its place in the eviction queue together.
+    fn take(&mut self, key: FileKey) -> Option<Finished> {
+        let index = self.done.iter().position(|(k, _)| *k == key)?;
+        self.done.remove(index).map(|(_, result)| result)
+    }
+}
+
+const RETRY: &str = "retry-files:";
+
+/// The host supplies the channel of the row whose menu was clicked.
+pub(super) fn retry_target(id: &str) -> Option<u64> {
+    let raw = id.strip_prefix(RETRY)?;
+    let message = raw.parse::<u64>().ok()?;
+    (pcem::snowflake(raw) && message.to_string() == raw).then_some(message)
+}
+
+fn failed_row(message: u64, text: String, stickers: &[String], detached: bool) -> String {
+    let mut text = with_stickers(text, stickers);
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let (note, label) = if detached {
+        ("Could not open this encrypted message.", "Retry opening message")
+    } else {
+        ("Could not open the encrypted attachments.", "Retry opening attachments")
+    };
+    text.push_str(&format!("🔒 {note} Choose **{label}** in the message menu."));
+    serde_json::json!({
+        "text": text,
+        "row_only": true,
+        "replace_attachments": true,
+        "attachments": [],
+        "tone": "warning",
+        "menu": [{ "id": format!("{RETRY}{message}"), "label": label }],
+    }).to_string()
 }
 
 /// The label of file `index` of `count` while it is opened.
 fn opening_label(index: usize, count: usize) -> String {
     if count == 1 { "Decrypting file…".to_owned() } else { format!("Decrypting file {} of {count}…", index + 1) }
+}
+
+/// Discord may return attachments out of order. The detached text index
+/// belongs to the bundle, and only the remaining files get numbered cards.
+fn opening_cards(
+    bundle: &Bundle,
+    rows: &[reader::RemoteFile],
+    channel: u64,
+    detached: Option<usize>,
+) -> Option<Vec<Value>> {
+    let mut ordered = reader::validate_and_order(bundle, rows, channel).ok()?;
+    if let Some(index) = detached {
+        ordered.remove(index);
+    }
+    let count = ordered.len();
+    let cards = ordered
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, row))| {
+            serde_json::json!({
+                "id": row.id,
+                "filename": opening_label(index, count),
+                "size": row.size,
+                "url": row.url,
+                "proxy_url": row.url,
+                "content_type": "application/octet-stream",
+                "content_scan_version": LOCAL_CONTENT_SCAN_VERSION,
+            })
+        })
+        .collect();
+    Some(cards)
+}
+
+fn opening_row(
+    bundle: &Bundle,
+    channel: u64,
+    detached: Option<usize>,
+    mut text: String,
+    stickers: &[String],
+    cached: Option<&[reader::RemoteFile]>,
+    history: Option<&[reader::RemoteFile]>,
+) -> String {
+    // A targeted refresh updates the metadata cache, not the open history
+    // page. Until the list matches, hide the original opaque file cards.
+    let cards = cached.or(history).and_then(|rows| opening_cards(bundle, rows, channel, detached));
+    if detached.is_some() && text.is_empty() {
+        text.push_str("Decrypting message…");
+    } else if cards.is_none() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("Decrypting attachments…");
+    }
+    row_json(&with_stickers(text, stickers), Some(cards.unwrap_or_default()), 0)
 }
 
 impl Shared {
@@ -98,27 +197,26 @@ impl Shared {
         stickers: &[String],
         bundle: Bundle,
         detached: Option<usize>,
-        cached: Option<Vec<reader::RemoteFile>>,
+        history: Option<Vec<reader::RemoteFile>>,
     ) -> Option<String> {
         let key = (channel, message, bundle.root_hash());
-        let count = bundle.count();
+        let bundle = Arc::new(bundle);
         let finished = {
             let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-            let finished = jobs.done.remove(&key);
-            if finished.is_none() && !jobs.running.contains(&key) {
+            let finished = jobs.take(key);
+            if finished.is_none() && jobs.running.insert(key) {
                 let job = Arc::new(Job {
                     key,
                     channel,
                     message,
                     author: author.to_owned(),
-                    bundle: Arc::new(bundle),
+                    bundle: bundle.clone(),
                     detached,
                     attempt: 0,
                     rows: OnceLock::new(),
                     opened: Mutex::new(Vec::new()),
                     left: AtomicUsize::new(0),
                 });
-                jobs.running.insert(key);
                 self.queue(&mut jobs, Task::Prepare(job));
             }
             finished
@@ -128,35 +226,10 @@ impl Shared {
                 let text = with_stickers(own.unwrap_or(text), stickers);
                 Some(row_json(&text, Some(files), if voice { 1 << 13 } else { 0 }))
             }
-            Some(Finished::Failed) => {
-                let note = "🔒 *The encrypted file could not be opened.*";
-                let text = with_stickers(text, stickers);
-                let text = if text.is_empty() { note.to_owned() } else { format!("{text}\n{note}") };
-                Some(row_json(&text, Some(Vec::new()), 0))
-            }
+            Some(Finished::Failed) => Some(failed_row(message, text, stickers, detached.is_some())),
             None => {
-                let text = if text.is_empty() && detached.is_some() { "Decrypting message…".to_owned() } else { text };
-                let text = with_stickers(text, stickers);
-                // The files' Discord attachments give the cards their sizes;
-                // until they are known, the row keeps its own.
-                let cards = cached.filter(|rows| rows.len() == count).map(|rows| {
-                    rows.iter()
-                        .enumerate()
-                        .filter(|(index, _)| detached != Some(*index))
-                        .map(|(index, row)| {
-                            serde_json::json!({
-                                "id": row.id,
-                                "filename": opening_label(index, count),
-                                "size": row.size,
-                                "url": row.url,
-                                "proxy_url": row.url,
-                                "content_type": "application/octet-stream",
-                                "content_scan_version": LOCAL_CONTENT_SCAN_VERSION,
-                            })
-                        })
-                        .collect()
-                });
-                Some(row_json(&text, cards, 0))
+                let cached = self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).get(channel, message);
+                Some(opening_row(&bundle, channel, detached, text, stickers, cached.as_deref(), history.as_deref()))
             }
         }
     }
@@ -178,17 +251,10 @@ impl Shared {
     fn finish(&self, job: &Job, finished: Finished) {
         {
             let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-            if !jobs.running.remove(&job.key) {
+            if !jobs.finish(job.key, finished) {
                 // Cleared meanwhile: the account changed or the plugin
                 // stopped. The row is opened again when it is drawn.
                 return;
-            }
-            if jobs.done.insert(job.key, finished).is_none() {
-                jobs.order.push_back(job.key);
-            }
-            while jobs.done.len() > MOST_DONE {
-                let Some(oldest) = jobs.order.pop_front() else { break };
-                jobs.done.remove(&oldest);
             }
         }
         let _ = self.messaging.reproject(job.channel, job.message);
@@ -205,19 +271,44 @@ impl Shared {
                 .map(|ordered| ordered.into_iter().map(|(id, row)| (id, row.clone())).collect::<Vec<_>>())
         });
         let Some(ordered) = ordered else {
+            if job.attempt == 0 && cached.is_some() {
+                // An edit may have changed the bundle since the page was cached.
+                return self.refresh_files(&job);
+            }
             return self.finish(&job, Finished::Failed);
         };
         let count = ordered.len();
         *job.opened.lock().unwrap_or_else(PoisonError::into_inner) = (0..count).map(|_| None).collect();
         job.left.store(count, Ordering::Release);
         let _ = job.rows.set(ordered);
-        if cached.is_none() && job.attempt == 0 {
-            // The row can show the files' cards now.
+        if rows != cached {
+            // A fresh list can also replace stale cards on the second attempt.
             let _ = self.messaging.reproject(channel, job.message);
         }
         let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         for index in 0..count {
             self.queue(&mut jobs, Task::Open(job.clone(), index));
+        }
+    }
+
+    /// One automatic retry with fresh Discord metadata, shared by stale
+    /// attachment lists and expired download addresses.
+    fn refresh_files(&self, job: &Job) {
+        let again = Arc::new(Job {
+            key: job.key,
+            channel: job.channel,
+            message: job.message,
+            author: job.author.clone(),
+            bundle: job.bundle.clone(),
+            detached: job.detached,
+            attempt: 1,
+            rows: OnceLock::new(),
+            opened: Mutex::new(Vec::new()),
+            left: AtomicUsize::new(0),
+        });
+        let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        if jobs.running.contains(&job.key) {
+            self.queue(&mut jobs, Task::Prepare(again));
         }
     }
 
@@ -251,24 +342,7 @@ impl Shared {
         if opened.iter().any(|file| !matches!(file, Some(Ok(_)))) {
             discard(&opened);
             if job.attempt == 0 {
-                // A file's address may have expired: look them up again.
-                let again = Arc::new(Job {
-                    key: job.key,
-                    channel: job.channel,
-                    message: job.message,
-                    author: job.author.clone(),
-                    bundle: job.bundle.clone(),
-                    detached: job.detached,
-                    attempt: 1,
-                    rows: OnceLock::new(),
-                    opened: Mutex::new(Vec::new()),
-                    left: AtomicUsize::new(0),
-                });
-                let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-                if jobs.running.contains(&job.key) {
-                    self.queue(&mut jobs, Task::Prepare(again));
-                }
-                return;
+                return self.refresh_files(job);
             }
             return self.finish(job, Finished::Failed);
         }
@@ -425,6 +499,94 @@ fn work(shared: &Weak<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_row_offers_retry_and_keeps_its_caption_and_stickers() {
+        let message = 1250000000000000001;
+        let row: Value = serde_json::from_str(&failed_row(message, "hi".into(), &["wave".into()], false)).unwrap();
+        assert_eq!(row["row_only"], true);
+        assert_eq!(row["tone"], "warning");
+        assert_eq!(row["replace_attachments"], true);
+        assert_eq!(row["attachments"], serde_json::json!([]));
+        assert!(row["text"].as_str().unwrap().starts_with("hi\nSticker · wave\n"));
+        let action = &row["menu"][0];
+        assert_eq!(action["label"], "Retry opening attachments");
+        let id = action["id"].as_str().unwrap();
+        assert!(id.len() <= 64 && id.bytes().all(|b| b.is_ascii_graphic()));
+        assert_eq!(retry_target(id), Some(message));
+        let detached: Value = serde_json::from_str(&failed_row(message, String::new(), &[], true)).unwrap();
+        assert_eq!(detached["menu"][0]["label"], "Retry opening message");
+        for id in [
+            "other:1", "retry-files:", "retry-files:0", "retry-files:02", "retry-files:1:2",
+            "retry-files:18446744073709551616",
+        ] {
+            assert_eq!(retry_target(id), None);
+        }
+        let normal: Value = serde_json::from_str(&row_json("hi", Some(Vec::new()), 0)).unwrap();
+        assert!(normal.get("menu").is_none());
+    }
+
+    #[test]
+    fn consuming_results_keeps_the_queue_bounded_across_retries() {
+        let mut jobs = FileJobs::default();
+        let key = (1, 2, [3; 32]);
+        for _ in 0..MOST_DONE * 2 {
+            assert!(jobs.running.insert(key));
+            assert!(jobs.finish(key, Finished::Failed));
+            assert!(matches!(jobs.take(key), Some(Finished::Failed)));
+        }
+        assert!(jobs.done.is_empty());
+        for i in 0..=MOST_DONE {
+            let key = (1, i as u64, [3; 32]);
+            jobs.running.insert(key);
+            assert!(jobs.finish(key, Finished::Failed));
+        }
+        assert!(jobs.take((1, 0, [3; 32])).is_none());
+        assert_eq!(jobs.done.len(), MOST_DONE);
+        jobs.clear();
+        assert!(!jobs.finish(key, Finished::Failed));
+        assert!(jobs.done.is_empty());
+    }
+
+    #[test]
+    fn cards_follow_bundle_order_and_do_not_count_detached_text() {
+        use pcem::attachment::{self, File};
+        let channel = 1250000000000000001;
+        let file = |name| File { name, mime: "text/plain", data: b"hello", spoiler: false };
+        let (secret, blobs) = attachment::seal(
+            &channel.to_string(), "1250000000000000002", "", &[file("a.txt"), file("b.txt")],
+        ).unwrap();
+        let bundle = attachment::parse(&secret).unwrap().bundle.unwrap();
+        let row = |i| {
+            let filename = bundle.filename(i);
+            let id = (1250000000000000003 + i as u64).to_string();
+            let url = format!("https://cdn.discordapp.com/attachments/{channel}/{id}/{filename}");
+            reader::RemoteFile { id, filename, url, size: blobs[i].len() }
+        };
+        let rows = [row(1), row(0)];
+        let cards = opening_cards(&bundle, &rows, channel, None).unwrap();
+        assert_eq!(cards[0]["id"], rows[1].id);
+        assert_eq!(cards[0]["filename"], "Decrypting file 1 of 2…");
+        for index in 0..2 {
+            let visible = opening_cards(&bundle, &rows, channel, Some(index)).unwrap();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0]["id"], rows[index].id);
+            assert_eq!(visible[0]["filename"], "Decrypting file…");
+        }
+        assert!(opening_cards(&bundle, &rows[..1], channel, None).is_none());
+        let stale = Some(&rows[..1]);
+        let loading = |cached| -> Value {
+            serde_json::from_str(&opening_row(&bundle, channel, None, "hi".into(), &[], cached, stale)).unwrap()
+        };
+        let waiting = loading(None);
+        assert_eq!(waiting["replace_attachments"], true);
+        assert_eq!(waiting["attachments"], serde_json::json!([]));
+        assert_eq!(waiting["text"], "hi\nDecrypting attachments…");
+        let refreshed = loading(Some(&rows));
+        assert_eq!(refreshed["text"], "hi");
+        assert_eq!(refreshed["attachments"][0]["filename"], "Decrypting file 1 of 2…");
+        assert!(refreshed.get("menu").is_none());
+    }
 
     #[test]
     fn cards_count_the_files_being_opened() {

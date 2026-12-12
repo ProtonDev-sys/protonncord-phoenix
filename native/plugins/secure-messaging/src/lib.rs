@@ -67,6 +67,13 @@ impl AttachmentMetaCache {
             .is_none_or(|t| t.elapsed() >= CHANNEL_LATEST_TTL)
     }
 
+    fn forget(&mut self, channel: u64, message: u64) {
+        let key = (channel, message);
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|entry| *entry != key);
+        }
+    }
+
     fn insert_messages(&mut self, channel: u64, messages: &[DiscordMessage], mark_latest: bool) {
         let now = Instant::now();
         if mark_latest {
@@ -563,6 +570,13 @@ impl Shared {
     }
 
     fn event(&self, id: &str, channel: u64, value: u8) {
+        if channel != 0 && let Some(message) = files::retry_target(id) {
+            // Reopen the row as it is now. The regular projector checks the
+            // envelope again and coalesces requests for the same bundle.
+            self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).forget(channel, message);
+            let _ = self.messaging.reproject(channel, message);
+            return;
+        }
         if id == COMPOSER_EVENT_ID && channel != 0 {
             // What an earlier visit left is not said again on opening.
             self.feedback
@@ -1286,7 +1300,6 @@ impl Shared {
         }
         let shown = self.user().ok();
         let author = author_id.to_string();
-        let mid = message_id.to_string();
         // Decrypt from the published keys so projection never queues behind a
         // history check or vault write; only the first use opens the vault.
         if let Some(user) = shown
@@ -1303,19 +1316,6 @@ impl Shared {
             Row::Opened(plain) => plain,
             Row::Misplaced => return Some(toned_row_json(MISPLACED, None, 0, "danger")),
         };
-        // The focused page's attachment rows are an optional shortcut; a busy
-        // account falls back to the attachment metadata cache.
-        let cached_attachments = self.account.try_lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .filter(|account| account.user == user)
-                .and_then(|account| account.history.as_ref())
-                .filter(|(cached_channel, _)| *cached_channel == channel)
-                .and_then(|(_, rows)| {
-                    rows.iter()
-                        .find(|row| row.id == mid)
-                        .map(|row| row.attachments.clone())
-                })
-        });
         let content = pcem::attachment::parse(&plain).ok()?;
         let Some(bundle) = content.bundle else {
             return Some(row_json(&files::with_stickers(content.text, &content.stickers), None, 0));
@@ -1334,13 +1334,18 @@ impl Shared {
             let text = files::with_stickers(content.text, &content.stickers);
             return self.project_sent(channel, message_id, text, local_files);
         }
-        let cached = cached_attachments.or_else(|| {
-            self.attachment_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(channel, message_id)
+        // The focused history page can supply loading cards until the
+        // attachment worker fetches current metadata for this message.
+        let mid = message_id.to_string();
+        let history = self.account.try_lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|account| account.user == user)
+                .and_then(|account| account.history.as_ref())
+                .filter(|(cached_channel, _)| *cached_channel == channel)
+                .and_then(|(_, rows)| rows.iter().find(|row| row.id == mid))
+                .map(|row| row.attachments.clone())
         });
-        self.project_files(channel, message_id, &author, content.text, &content.stickers, bundle, content.detached, cached)
+        self.project_files(channel, message_id, &author, content.text, &content.stickers, bundle, content.detached, history)
     }
 
     /// A row of files the account just sent, from the copies kept in RAM.
@@ -2785,6 +2790,13 @@ mod menu_tests {
         assert!(!cache.needs_latest(42));
         let hit = cache.get(42, 999999999999999999).unwrap();
         assert_eq!(hit.len(), 1);
+        cache.insert_messages(43, std::slice::from_ref(&msg), true);
+        cache.forget(42, 999999999999999999);
+        cache.forget(42, 999999999999999999);
+        assert!(cache.get(42, 999999999999999999).is_none());
+        assert!(cache.get(43, 999999999999999999).is_some());
+        assert_eq!(cache.order.len(), 1);
+        assert!(!cache.needs_latest(42));
         cache.clear();
         assert!(cache.get(42, 999999999999999999).is_none());
         assert!(cache.needs_latest(42));
