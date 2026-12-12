@@ -538,6 +538,10 @@ impl PluginContext {
                 invalidate_projections: messaging::invalidate_projections,
                 set_editor: messaging::set_editor,
                 set_forwarder: messaging::set_forwarder,
+                open_sealed: messaging::open_sealed,
+                serve_opened: messaging::serve_opened,
+                discard_opened: messaging::discard_opened,
+                reproject: messaging::reproject,
             },
             translation: TranslationApiV1 {
                 struct_size: size_of::<TranslationApiV1>() as u32,

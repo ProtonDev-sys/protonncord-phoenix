@@ -613,6 +613,34 @@ pub type MessagingSetEditorFn =
     unsafe extern "C" fn(*mut c_void, Option<EditFn>, Option<EditFn>, *mut c_void) -> Status;
 pub type MessagingSetForwarderFn =
     unsafe extern "C" fn(*mut c_void, Option<ForwardFn>, *mut c_void) -> Status;
+/// Fetches an attachment from Discord's CDN and opens it in the host: an
+/// AES-256-GCM ciphertext of exactly `size` bytes with its tag at the end,
+/// opened with the 32-byte key, 12-byte nonce and associated data given.
+/// The plaintext stays in the host; the sink is given the handle that names
+/// it (`u64`, little-endian), the SHA-256 of the ciphertext, the
+/// plaintext's length (`u64`, little-endian) and its first `prefix` bytes.
+pub type MessagingOpenSealedFn = unsafe extern "C" fn(
+    *mut c_void,
+    u64,
+    u64,
+    PcStr,
+    usize,
+    PcBytes,
+    PcBytes,
+    PcBytes,
+    usize,
+    *const BytesSinkV1,
+) -> Status;
+/// Serves what an opened handle holds, from `offset` on, on the host's
+/// loopback media server as file `index` of `message`, and writes
+/// `{"url", "width", "height"}`. The handle is used up.
+pub type MessagingServeOpenedFn =
+    unsafe extern "C" fn(*mut c_void, u64, u64, usize, usize, PcStr, PcStr, *const TextSinkV1) -> Status;
+/// Drops what an opened handle holds, unserved.
+pub type MessagingDiscardOpenedFn = unsafe extern "C" fn(*mut c_void, u64) -> Status;
+/// Asks for one message's row to be projected again. The row keeps what it
+/// shows until the new projection is ready.
+pub type MessagingReprojectFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> Status;
 
 /// Messaging table with the original v1 C layout. The SDK checks the
 /// advertised session contract version before exposing any callback.
@@ -640,6 +668,11 @@ pub struct MessagingApiV1 {
     pub set_editor: MessagingSetEditorFn,
     /// Appended to the 1.9 table: check `struct_size` first.
     pub set_forwarder: MessagingSetForwarderFn,
+    /// Appended after `set_forwarder`: check `struct_size` first.
+    pub open_sealed: MessagingOpenSealedFn,
+    pub serve_opened: MessagingServeOpenedFn,
+    pub discard_opened: MessagingDiscardOpenedFn,
+    pub reproject: MessagingReprojectFn,
 }
 
 #[repr(C)]
@@ -2167,6 +2200,22 @@ macro_rules! export_plugin {
     };
 }
 
+/// The most of an opened file's plaintext [`Messaging::open_sealed`] gives
+/// the plugin.
+pub const MAX_OPENED_PREFIX: usize = 1 << 20;
+
+/// A file the host fetched and opened (see [`Messaging::open_sealed`]).
+pub struct Opened {
+    /// Names the plaintext the host holds.
+    pub handle: u64,
+    /// The SHA-256 of the ciphertext.
+    pub digest: [u8; 32],
+    /// The plaintext's length.
+    pub length: usize,
+    /// Its first bytes.
+    pub prefix: Vec<u8>,
+}
+
 /// End-to-end encryption support: the signed-in account, conversation
 /// members, the host's list of protected conversations, encrypting messages
 /// as they are sent, and posting encrypted protocol messages.
@@ -2620,6 +2669,142 @@ impl Messaging {
         }
     }
 
+    /// Whether the host's table reaches `field`'s end.
+    fn holds(self, end: usize) -> bool {
+        // SAFETY: the validated interface outlives the plugin and its
+        // `struct_size` prefix is always readable.
+        let size = unsafe { (&raw const (*self.table).struct_size).read() } as usize;
+        size >= end
+    }
+
+    /// Fetches the attachment `attachment` of `channel` from Discord's CDN
+    /// and opens it in the host, without its bytes passing through the
+    /// plugin: an AES-256-GCM ciphertext of exactly `size` bytes, its tag at
+    /// the end. The plaintext stays in the host under the returned handle
+    /// until [`Messaging::serve_opened`] or [`Messaging::discard_opened`];
+    /// the plugin is given its first `prefix` bytes (at most
+    /// [`MAX_OPENED_PREFIX`]) and the ciphertext's SHA-256. `UNSUPPORTED`
+    /// on hosts without it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_sealed(
+        self,
+        channel: u64,
+        attachment: u64,
+        url: &str,
+        size: usize,
+        key: &[u8; 32],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        prefix: usize,
+    ) -> Result<Opened, Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, open_sealed) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
+        }
+        unsafe extern "C" fn collect(context: *mut c_void, data: PcBytes) {
+            // SAFETY: `context` is the Vec below; the host keeps `data` alive for this call.
+            let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+            if let Ok(bytes) = unsafe { data.as_slice() } {
+                output.extend_from_slice(bytes);
+            }
+        }
+        let mut output = Vec::new();
+        let sink = BytesSinkV1 {
+            context: (&raw mut output).cast(),
+            write: collect,
+        };
+        // SAFETY: the table holds the field; borrowed arguments outlive the call.
+        status_result(unsafe {
+            (self.table().open_sealed)(
+                self.table().context,
+                channel,
+                attachment,
+                PcStr::from_borrowed(url),
+                size,
+                PcBytes::from_borrowed(key),
+                PcBytes::from_borrowed(nonce),
+                PcBytes::from_borrowed(aad),
+                prefix,
+                &sink,
+            )
+        })?;
+        if output.len() < 48 {
+            return Err(ERROR);
+        }
+        let handle = u64::from_le_bytes(output[..8].try_into().map_err(|_| ERROR)?);
+        let digest: [u8; 32] = output[8..40].try_into().map_err(|_| ERROR)?;
+        let length = u64::from_le_bytes(output[40..48].try_into().map_err(|_| ERROR)?);
+        Ok(Opened {
+            handle,
+            digest,
+            length: usize::try_from(length).map_err(|_| ERROR)?,
+            prefix: output.split_off(48),
+        })
+    }
+
+    /// Serves what `handle` holds, from `offset` on, as file `index` of
+    /// `message` on the host's loopback media server, and returns the
+    /// host's JSON `{"url", "width", "height"}`: width and height are the
+    /// picture's or video's, read from the file, or `null`. Uses the handle
+    /// up, whether it succeeds or not.
+    pub fn serve_opened(
+        self,
+        handle: u64,
+        message: u64,
+        index: usize,
+        offset: usize,
+        name: &str,
+        mime: &str,
+    ) -> Result<String, Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, serve_opened) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
+        }
+        unsafe extern "C" fn collect(context: *mut c_void, text: PcStr) {
+            let output = unsafe { &mut *context.cast::<String>() };
+            if let Ok(text) = unsafe { text.as_str() } {
+                output.push_str(text);
+            }
+        }
+        let mut output = String::new();
+        let sink = TextSinkV1 {
+            context: (&raw mut output).cast(),
+            write: collect,
+        };
+        // SAFETY: the table holds the field; borrowed arguments outlive the call.
+        status_result(unsafe {
+            (self.table().serve_opened)(
+                self.table().context,
+                handle,
+                message,
+                index,
+                offset,
+                PcStr::from_borrowed(name),
+                PcStr::from_borrowed(mime),
+                &sink,
+            )
+        })?;
+        Ok(output)
+    }
+
+    /// Drops what `handle` holds without serving it.
+    pub fn discard_opened(self, handle: u64) -> Result<(), Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, discard_opened) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
+        }
+        // SAFETY: the table holds the field.
+        status_result(unsafe { (self.table().discard_opened)(self.table().context, handle) })
+    }
+
+    /// Projects one message's row again, for example once its files are
+    /// open. The row keeps what it shows until the new projection is ready.
+    /// `UNSUPPORTED` on hosts without it.
+    pub fn reproject(self, channel: u64, message: u64) -> Result<(), Status> {
+        if !self.holds(std::mem::offset_of!(MessagingApiV1, reproject) + size_of::<usize>()) {
+            return Err(UNSUPPORTED);
+        }
+        // SAFETY: the table holds the field.
+        status_result(unsafe { (self.table().reproject)(self.table().context, channel, message) })
+    }
+
     /// Clears cached projections so visible encrypted messages re-project
     /// (for example after verifying a peer key).
     pub fn invalidate_projections(self) -> Result<(), Status> {
@@ -2785,7 +2970,9 @@ mod tests {
         assert_eq!(size_of::<BytesSinkV1>(), 16);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, set_editor), 144);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, set_forwarder), 152);
-        assert_eq!(size_of::<MessagingApiV1>(), 160);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, open_sealed), 160);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, reproject), 184);
+        assert_eq!(size_of::<MessagingApiV1>(), 192);
         assert_eq!(size_of::<TranslationApiV1>(), 40);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, hide_bar), 16);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, account), 24);

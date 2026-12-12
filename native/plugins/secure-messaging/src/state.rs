@@ -108,6 +108,19 @@ impl Conversation {
     }
 }
 
+/// What a key announcement is to the account reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyStatus {
+    /// The key the account trusts for its owner.
+    Verified,
+    /// Not yet trusted, and its owner has no trusted key.
+    Unverified,
+    /// A new key from someone whose older key is trusted.
+    Changed,
+    /// A key older than the one trusted, or one its owner replaced.
+    Older,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
@@ -626,6 +639,25 @@ impl State {
         Ok(())
     }
 
+    /// What announced key `fingerprint`, posted by `user` at
+    /// `published_at`, is to this account.
+    pub fn key_status(&self, user: &str, fingerprint: &str, published_at: u64) -> KeyStatus {
+        if self
+            .peer_identity_history
+            .get(user)
+            .and_then(|history| history.get(fingerprint))
+            .is_some_and(|old| published_at <= old.retired_at)
+        {
+            return KeyStatus::Older;
+        }
+        match self.trusted_peers.get(user) {
+            Some(peer) if peer.identity.fingerprint == fingerprint => KeyStatus::Verified,
+            Some(peer) if peer.published_at.is_some_and(|known| published_at <= known) => KeyStatus::Older,
+            Some(_) => KeyStatus::Changed,
+            None => KeyStatus::Unverified,
+        }
+    }
+
     pub fn candidate(&self, peer: &str) -> Option<&Candidate> {
         self.candidates
             .get(peer)
@@ -883,6 +915,32 @@ fn trim_history<T>(history: &mut BTreeMap<String, T>, retirement: impl Fn(&T) ->
             .map(|(id, _)| id.clone())
     {
         history.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod key_status_tests {
+    use super::*;
+
+    const BOB: &str = "1250000000000000002";
+
+    #[test]
+    fn a_key_reads_as_what_the_account_made_of_it() {
+        let mine = Identity::generate(1_700_000_000_000).unwrap();
+        let mut state = State::new(mine);
+        let bob = Identity::generate(1_700_000_000_000).unwrap().public(BOB).unwrap();
+        let next = Identity::generate(1_700_000_000_000).unwrap().public(BOB).unwrap();
+        let now = pcem::now();
+        assert_eq!(state.key_status(BOB, &bob.fingerprint, now), KeyStatus::Unverified);
+        state.observe_announcement(bob.clone(), now, now, now);
+        state.verify(BOB, &bob.fingerprint).unwrap();
+        assert_eq!(state.key_status(BOB, &bob.fingerprint, now), KeyStatus::Verified);
+        assert_eq!(state.key_status(BOB, &next.fingerprint, now + 10), KeyStatus::Changed);
+        assert_eq!(state.key_status(BOB, &next.fingerprint, now - 10), KeyStatus::Older, "posted before the trusted key");
+        state.observe_announcement(next.clone(), now + 10, now + 10, now + 10);
+        state.verify(BOB, &next.fingerprint).unwrap();
+        assert_eq!(state.key_status(BOB, &bob.fingerprint, now), KeyStatus::Older, "replaced");
+        assert_eq!(state.key_status(BOB, &next.fingerprint, now + 10), KeyStatus::Verified);
     }
 }
 

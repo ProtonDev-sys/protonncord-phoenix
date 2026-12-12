@@ -10,7 +10,7 @@ use crate::{
 };
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DecryptFn, ERROR, EditFn,
-    EncryptFn, ForwardFn, INVALID_ARGUMENT, INVALID_STATE, OK, PcBytes, PcFileV1, PcStr, ProjectFn, SealFilesFn, Status, TIMEOUT,
+    EncryptFn, ForwardFn, INVALID_ARGUMENT, INVALID_STATE, NOT_FOUND, OK, PcBytes, PcFileV1, PcStr, ProjectFn, SealFilesFn, Status, TIMEOUT,
     TextSinkV1, UNSUPPORTED,
 };
 use protonncord_pcem::upload;
@@ -736,6 +736,7 @@ pub(super) unsafe extern "C" fn set_projector(
             });
         match crate::projection::set_projector(
             context.generation.id(),
+            &context.id,
             || context.generation.is_active(),
             handler,
         ) {
@@ -960,6 +961,123 @@ pub(super) unsafe extern "C" fn invalidate_projections(context: *mut c_void) -> 
             return DENIED;
         };
         crate::projection::invalidate_all();
+        OK
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe extern "C" fn open_sealed(
+    context: *mut c_void,
+    channel: u64,
+    attachment: u64,
+    url: PcStr,
+    size: usize,
+    key: PcBytes,
+    nonce: PcBytes,
+    aad: PcBytes,
+    prefix: usize,
+    sink: *const BytesSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let Ok((context, _guard)) = enter(context, &["messages:read", "messages:files"]) else {
+            return DENIED;
+        };
+        let Ok(url) = pc_str(url, "attachment url") else {
+            return INVALID_ARGUMENT;
+        };
+        // SAFETY: the plugin lends these for this call.
+        let (Ok(key), Ok(nonce), Ok(aad)) = (unsafe { key.as_slice() }, unsafe { nonce.as_slice() }, unsafe { aad.as_slice() }) else {
+            return INVALID_ARGUMENT;
+        };
+        let (Ok(key), Ok(nonce)) = (<&[u8; 32]>::try_from(key), <&[u8; 12]>::try_from(nonce)) else {
+            return INVALID_ARGUMENT;
+        };
+        if aad.len() > crate::sealed::MAX_AAD || prefix > protoncord_phoenix_api::MAX_OPENED_PREFIX {
+            return INVALID_ARGUMENT;
+        }
+        let started = std::time::Instant::now();
+        match crate::sealed::open(context.generation.id(), channel, attachment, url, size, key, nonce, aad, prefix) {
+            Ok(answer) => {
+                context.logger.line(
+                    "messaging",
+                    "INFO",
+                    &format!("opened a {size}-byte encrypted file in {} ms", started.elapsed().as_millis()),
+                );
+                let packed = answer.packed();
+                // SAFETY: checked non-null; the plugin keeps the sink alive for this call.
+                let sink = unsafe { &*sink };
+                unsafe { (sink.write)(sink.context, PcBytes::from_borrowed(&packed)) };
+                OK
+            }
+            Err(error) => {
+                context.logger.line(
+                    "messaging",
+                    "WARN",
+                    &format!("cannot open attachment {attachment} in conversation {channel}: {error}"),
+                );
+                ERROR
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe extern "C" fn serve_opened(
+    context: *mut c_void,
+    handle: u64,
+    message: u64,
+    index: usize,
+    offset: usize,
+    name: PcStr,
+    mime: PcStr,
+    sink: *const TextSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let Ok((context, _guard)) = enter(context, &["messages:files", "messages:display"]) else {
+            return DENIED;
+        };
+        let owner = context.generation.id();
+        let (Ok(name), Ok(mime)) = (pc_str(name, "name"), pc_str(mime, "mime")) else {
+            crate::sealed::discard(owner, handle);
+            return INVALID_ARGUMENT;
+        };
+        match crate::sealed::serve(owner, handle, message, index, offset, name, mime) {
+            Ok(json) => {
+                write_text(sink, &json);
+                OK
+            }
+            Err(error) => {
+                context.logger.line("messaging", "WARN", error);
+                NOT_FOUND
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn discard_opened(context: *mut c_void, handle: u64) -> Status {
+    catch_host_status(|| {
+        let Ok((context, _guard)) = enter(context, &["messages:files"]) else {
+            return DENIED;
+        };
+        if crate::sealed::discard(context.generation.id(), handle) { OK } else { NOT_FOUND }
+    })
+}
+
+pub(super) unsafe extern "C" fn reproject(context: *mut c_void, channel: u64, message: u64) -> Status {
+    catch_host_status(|| {
+        let Ok((_context, _guard)) = enter(context, &["messages:display"]) else {
+            return DENIED;
+        };
+        if channel == 0 || message == 0 {
+            return INVALID_ARGUMENT;
+        }
+        crate::projection::reproject(channel, message);
         OK
     })
 }

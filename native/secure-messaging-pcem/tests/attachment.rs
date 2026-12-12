@@ -269,3 +269,85 @@ fn rejects_unsafe_names_mime_and_empty_files() {
         );
     }
 }
+
+/// What a host that downloads and opens a large file itself relies on:
+/// `sealed` gives each file's key, `open_in_place` opens it without a copy
+/// and clears it when it fails, `commits_to` checks the ciphertexts' digests
+/// against the bundle, and `frame` reads the file's description from the
+/// start of its plaintext alone.
+#[test]
+fn a_host_opens_each_file_alone_as_the_bundle_does() {
+    let video = vec![7u8; 70_000];
+    let files = [
+        File {
+            name: "clip.mp4",
+            mime: "video/mp4",
+            data: &video,
+            spoiler: false,
+        },
+        File {
+            name: "note.txt",
+            mime: "text/plain",
+            data: b"second",
+            spoiler: true,
+        },
+    ];
+    let (secret, blobs) = attachment::seal(CHANNEL, AUTHOR, "", &files).unwrap();
+    let bundle = attachment::parse(&secret).unwrap().bundle.unwrap();
+
+    let digests: Vec<[u8; 32]> = blobs.iter().map(|b| Sha256::digest(b).into()).collect();
+    assert!(bundle.commits_to(&digests));
+    let mut altered = digests.clone();
+    altered[1][0] ^= 1;
+    assert!(!bundle.commits_to(&altered), "another ciphertext");
+    let mut swapped = digests.clone();
+    swapped.swap(0, 1);
+    assert!(!bundle.commits_to(&swapped), "another order");
+    assert!(!bundle.commits_to(&digests[..1]), "a file left out");
+
+    for (index, (blob, input)) in blobs.iter().zip(&files).enumerate() {
+        let sealed = bundle.sealed(CHANNEL, AUTHOR, index).unwrap();
+        let mut plain = blob.clone();
+        attachment::open_in_place(&sealed.key, &sealed.nonce, sealed.aad.as_bytes(), &mut plain).unwrap();
+
+        // The host hands the plugin only the plaintext's first bytes and
+        // its length.
+        let prefix = &plain[..plain.len().min(4 + 8192 + 64)];
+        let (info, start) = bundle.frame(index, prefix, plain.len()).unwrap();
+        assert!(
+            info.name == input.name
+                && info.mime == input.mime
+                && info.spoiler == input.spoiler
+                && info.size == input.data.len()
+        );
+        assert_eq!(&plain[start..], input.data);
+        assert!(bundle.frame(index, prefix, plain.len() + 1).is_err(), "a length the file does not have");
+        assert!(bundle.frame(index, &prefix[..3], plain.len()).is_err(), "a prefix without the frame");
+        assert!(bundle.frame(index, &prefix[..start - 1], plain.len()).is_err(), "a cut frame");
+        assert!(bundle.frame(files.len(), prefix, plain.len()).is_err(), "a file the bundle does not have");
+
+        let mut tampered = blob.clone();
+        let middle = tampered.len() / 2;
+        tampered[middle] ^= 1;
+        assert!(
+            attachment::open_in_place(&sealed.key, &sealed.nonce, sealed.aad.as_bytes(), &mut tampered).is_err()
+        );
+        assert!(tampered.is_empty(), "a file that fails is cleared");
+
+        let other = bundle.sealed(CHANNEL, AUTHOR, 1 - index).unwrap();
+        let mut wrong = blob.clone();
+        assert!(attachment::open_in_place(&other.key, &other.nonce, other.aad.as_bytes(), &mut wrong).is_err());
+        let elsewhere = bundle.sealed(AUTHOR, CHANNEL, index).unwrap();
+        let mut moved = blob.clone();
+        assert!(
+            attachment::open_in_place(&elsewhere.key, &elsewhere.nonce, elsewhere.aad.as_bytes(), &mut moved).is_err(),
+            "another conversation and author"
+        );
+    }
+    assert!(bundle.sealed(CHANNEL, AUTHOR, files.len()).is_err());
+    assert!(bundle.sealed("not a snowflake", AUTHOR, 0).is_err());
+
+    let mut short = vec![1u8; 15];
+    assert!(attachment::open_in_place(&[0; 32], &[0; 12], b"", &mut short).is_err());
+    assert!(short.is_empty());
+}

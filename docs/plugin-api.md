@@ -24,7 +24,7 @@ A plugin is a DLL, loaded by `protoncord-plugin.exe`, one process a plugin. That
 - **Registry**: none, the user's part of it included.
 - **Windows' data protection**: none. `CryptProtectData` and `CryptUnprotectData` fail in the sandbox; `protoncord.secrets` and `protoncord.desktop` do it in the host.
 - **Environment**: `SystemRoot` and its own `LOCALAPPDATA`, plus the variables it was approved for.
-- **The plugin API**: every function is a message to the host, which does the work, checked against what the user allowed. The host treats everything a plugin sends as untrusted data: a malformed message ends the plugin, and a plugin gets at most 384 MiB of the host's memory for what it sends, 64 links to the host, 1024 handlers and 1024 tasks.
+- **The plugin API**: every function is a message to the host, which does the work, checked against what the user allowed. The host treats everything a plugin sends as untrusted data: a malformed message ends the plugin, and a plugin gets at most 1088 MiB of the host's memory for what it sends, 64 links to the host, 1024 handlers and 1024 tasks.
 
 The process is separate on purpose. Code loaded into Discord's own process shares its memory, its handles and the account's token, and nothing can take those away from it again; a process boundary is the only thing Windows enforces.
 
@@ -210,7 +210,12 @@ One plugin at a time holds the encryptor. It can also register:
 - `set_editor(open, seal)`: `open` gives the editor of the account's own message its text, on Phoenix's UI thread; `seal` returns the envelope that replaces the message's. A plugin that does not hold the encryptor gets `UNSUPPORTED`. Without an editor, edits in protected conversations are refused.
 - `set_forwarder(forward)`: when the user forwards a message into a protected conversation, the host fetches that message and calls `forward` with the account, the conversation and the message as Discord's JSON object, from whichever conversation the user forwarded it (a server channel too; a forward of a forward carries the copy in `message_snapshots`). It writes the envelope and then each encrypted file's name to the first sink and each encrypted file to the second, as a file sealer does, and returns 1; the host uploads the files and sends that as a new message in place of Discord's forward. It may call `download_attachment` for the message's files. Returning 0, or having no forwarder, refuses the forward. A plugin that does not hold the encryptor gets `UNSUPPORTED`. It was appended to the 1.9 table after `set_editor`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without it).
 
-For display, `set_decryptor` runs on Phoenix's markdown path with envelope text alone. Its results and explicit `reveal` calls can apply to every copy of an envelope. Keep private text in `set_projector`, which runs in the background with the row's author, channel and message ID. Return JSON `{ text, attachments, replace_attachments, flags, row_only }` with `"row_only": true` to keep text on that row. This supports files and voice flags. Text is limited to 256 KiB. The host ignores legacy `embed_urls` and does not request link previews. Use `serve_media` for a local URL to each decrypted file. Calling `invalidate_projections` discards cached rows and file URLs.
+For display, `set_decryptor` runs on Phoenix's markdown path with envelope text alone. Its results and explicit `reveal` calls can apply to every copy of an envelope. Keep private text in `set_projector`, which runs in the background with the row's author, channel and message ID, for rows holding an envelope (`PCEM1:` to `PCEM3:`) or a key announcement (`PCEK1:`). Return JSON `{ text, attachments, replace_attachments, flags, row_only, menu, tone }` with `"row_only": true` to keep text on that row. This supports files and voice flags. Text is limited to 256 KiB. The host ignores legacy `embed_urls` and does not request link previews. Use `serve_media` for a local URL to each decrypted file. Calling `invalidate_projections` discards cached rows and file URLs; `reproject(channel, message)` projects one row again, and the row keeps what it shows until the new projection is ready.
+
+- `menu` is up to 4 items `{ "id", "label" }` added to the row's message menu: an ID of 1 to 64 printable ASCII characters and a one-line label of up to 64 characters. A click is sent to the plugin's UI handler (`settings`) as an event with the item's ID, the row's channel and the value 1, as a settings control's is. A projection with an item outside these is refused.
+- `tone` sets the row apart: `"secure"`, `"warning"` or `"danger"` draws it in a box tinted the theme's `status-positive`, `status-warning` or `status-danger` at 7%, with a 2-pixel bar of that colour down its left side. Rows next to each other join into one band. Any other value refuses the projection.
+
+A large encrypted file need not pass through the plugin. `open_sealed(channel, attachment, url, size, key, nonce, aad, prefix)` has the host download the attachment from Discord's CDN (in parallel ranges where the CDN allows) and open it with AES-256-GCM (a 32-byte key, a 12-byte nonce and up to 4096 bytes of associated data; the ciphertext is exactly `size` bytes, at most 500 MiB, with its tag at the end). The plaintext stays in the host under a handle; the plugin is given the ciphertext's SHA-256, the plaintext's length and its first `prefix` bytes (at most `PC_MAX_OPENED_PREFIX`, 1 MiB) to check before it shows anything. `serve_opened(handle, message, index, offset, name, mime)` then serves the plaintext from `offset` on, as `serve_media` would, and returns `{"url", "width", "height"}` (a picture's or video's size, read from the file, or `null`); `discard_opened(handle)` drops it. A handle is used once. Opened files wait at most 2 minutes to be served, 64 at a time and 1 GiB in all, the oldest dropped first, and all of a plugin's when it unloads. They are zeroized when dropped. These four were appended to the messaging table after `set_forwarder`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without them).
 
 New Rust clients require version 2 before using messaging. The C table retains its v1 layout.
 
@@ -227,8 +232,10 @@ New Rust clients require version 2 before using messaging. The C table retains i
 | `set_editor` | `messages: read`, `rewrite` |
 | `set_forwarder` | `messages: read`, `rewrite`, `files` |
 | `set_decryptor`, `set_projector` | `messages: read`, `display` |
-| `reveal`, `invalidate_projections` | `messages: display` |
-| `serve_media` | `messages: files`, `display` |
+| `reveal`, `invalidate_projections`, `reproject` | `messages: display` |
+| `serve_media`, `serve_opened` | `messages: files`, `display` |
+| `open_sealed` | `messages: read`, `files` |
+| `discard_opened` | `messages: files` |
 
 In Rust: `host.messaging()?`.
 
