@@ -1413,7 +1413,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_plugins_card_is_short_and_what_it_asks_for_is_shown_before_it_is_on() {
+    fn a_plugins_row_is_short_and_what_it_asks_for_is_shown_before_it_is_on() {
         let asks_for = |key, title| Permission {
             key,
             group: "",
@@ -1439,6 +1439,12 @@ mod tests {
             approved: false,
             settings: None,
         };
+        plugin.tags = vec!["Utilities".into(), "Café".into()];
+        let filter = Filter { shown: Shown::Off, tag: Some("Utilities") };
+        assert!(listed(&plugin, "café messages util", &filter));
+        assert!(!listed(&plugin, "unrelated", &filter));
+        assert!(!listed(&plugin, "", &Filter { shown: Shown::On, tag: None }));
+        assert!(!listed(&plugin, "", &Filter { shown: Shown::All, tag: Some("Other") }));
         assert_eq!(plugin_line(&plugin), "Translates messages.");
         assert!(needs_review(&plugin) && asks(&plugin));
         assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Needs approval"));
@@ -1574,14 +1580,17 @@ mod tests {
             settings: None,
         };
         let mut catalog = super::super::Catalog::default();
-        catalog.plugins = vec![
+        catalog.plugins = std::sync::Arc::new(vec![
             plugin("Diagnostics", true, "loaded"),
             plugin("Questify", true, "loaded"),
             plugin("Translate", false, "disabled"),
-        ];
+        ]);
         assert!(restart_notice(&catalog, true).is_none());
-        catalog.plugins.push(plugin("Secure Messaging", true, "restart required"));
-        catalog.plugins[2] = plugin("Translate", true, "restart required");
+        let snapshot = catalog.clone();
+        let plugins = std::sync::Arc::make_mut(&mut catalog.plugins);
+        plugins.push(plugin("Secure Messaging", true, "restart required"));
+        plugins[2] = plugin("Translate", true, "restart required");
+        assert!(restart_notice(&snapshot, false).is_none());
         catalog.themes.push(crate::theme::ThemeEntry {
             id: "orchid".into(),
             name: "Orchid".into(),
@@ -1592,7 +1601,7 @@ mod tests {
             restart_notice(&catalog, true).as_deref(),
             Some("Restart Discord to apply Translate, Secure Messaging and the Orchid theme.")
         );
-        catalog.plugins.clear();
+        catalog.plugins = Default::default();
         assert!(restart_notice(&catalog, false).is_none());
         catalog.themes[0].error = Some("Invalid theme".into());
         assert!(restart_notice(&catalog, true).is_none());
@@ -2716,7 +2725,7 @@ fn plugin_line(plugin: &PluginReport) -> String {
     }
 }
 
-/// What a plugin's card says of one that is not simply on or off, and the
+/// What a plugin's row says of one that is not simply on or off, and the
 /// colour it says it in.
 fn plugin_flag(plugin: &PluginReport) -> Option<(&'static str, [u32; 4])> {
     match plugin.state {
@@ -2742,33 +2751,22 @@ fn plugin_problem(plugin: &PluginReport) -> Option<(&'static str, String, [u32; 
 /// The width a card's rows have for tags under their text.
 const TAGS_WIDTH: f32 = 600.0;
 
-/// A plugin card in the 2-column Plugins grid: top-aligned name, wrapping
-/// description and toggle switch, with status/category badges and a compact
-/// Settings button pinned cleanly to the bottom footer.
-fn plugin_card(ui: &Builders, plugin: &PluginReport) -> Div {
-    // Taffy's AlignItems::FlexStart.
-    const START: u8 = 2;
+/// Keep Settings and the switch aligned across rows. Categories remain
+/// searchable and are shown in full on the detail page.
+fn plugin_row(ui: &Builders, plugin: &PluginReport) -> Div {
     let title = plugin_name(plugin);
-    let card = ui.card();
-    let Some(_) = &plugin.name else {
-        ui.outline(&card, 1.0, tone::problem());
+    let row = ui.row(12.0);
+    if plugin.name.is_none() {
         let error = plugin.error.as_deref().unwrap_or("unknown error");
         let text = ui.text(&title, &format!("plugin.json: {error}"));
         ui.fill(&text);
-        let head = ui.row(12.0);
-        ui.align(&head, START);
-        let head = ui.child(head, text);
-        let head = ui.child(head, ui.tag("Broken", soft(tone::problem())));
-        return ui.child(card, head);
-    };
-    let flag = plugin_flag(plugin);
-    if matches!(plugin.state, "faulted" | "failed") {
-        ui.outline(&card, 1.0, tone::problem());
-    } else if flag.is_some() {
-        ui.outline(&card, 1.0, tone::waiting());
-    } else if plugin.enabled {
-        let accent = tone::chosen();
-        ui.outline(&card, 1.0, [accent[0], accent[1], accent[2], 0.45f32.to_bits()]);
+        return ui.child(ui.child(row, text), ui.tag("Broken", soft(tone::problem())));
+    }
+    let text = ui.words(&title, &plugin_line(plugin));
+    ui.fill(&text);
+    let mut row = ui.child(row, text);
+    if let Some((label, colour)) = plugin_flag(plugin) {
+        row = ui.child(row, ui.tag(label, soft(colour)));
     }
     let toggle = ui.toggle(
         &format!("protonncord-plugin-{}", plugin.id),
@@ -2777,41 +2775,13 @@ fn plugin_card(ui: &Builders, plugin: &PluginReport) -> Div {
             id: plugin.id.clone(),
         },
     );
-    let card = ui.child(card, ui.card_head(&title, &plugin_line(plugin), toggle));
-
-    // Push the footer cleanly to the bottom so cards in a row stay aligned.
-    let spacer = ui.div();
-    ui.grow(&spacer);
-    let card = ui.child(card, spacer);
-
-    let mut badges = ui.map(ui.flex, ui.div());
-    // Taffy's AlignItems::Center.
-    ui.align(&badges, 4);
-    ui.gap(&badges, 6.0);
-    if let Some((label, colour)) = flag {
-        badges = ui.child(badges, ui.tag(label, soft(colour)));
-    } else {
-        // Show up to two short category tags, or one longer tag, so the footer
-        // never crowds the Settings button in a two-column card.
-        let mut shown_chars = 0usize;
-        for tag in plugin.tags.iter().take(2) {
-            let len = tag.chars().count();
-            if shown_chars > 0 && shown_chars + len > 18 {
-                break;
-            }
-            badges = ui.child(badges, ui.tag(tag, hsla(0.0, 0.0, 0.5, 0.12)));
-            shown_chars += len;
-        }
-    }
-    let footer = ui.child(ui.row(8.0), badges);
     let settings = ui.chip(
         &format!("protonncord-plugin-settings-{}", plugin.id),
         "Settings",
         false,
         Action::Show(Page::Extension(intern(&plugin.id))),
     );
-    let card = ui.child(card, ui.divider());
-    ui.child(card, ui.child(footer, settings))
+    ui.child(ui.child(row, settings), toggle)
 }
 
 /// `colour` as a background for words.
@@ -2960,8 +2930,7 @@ const ALL_CATEGORIES: &str = "All categories";
 /// The first option of the dropdown beside it: on or off alike.
 const ALL_PLUGINS: &str = "All plugins";
 
-/// The text fields of the Plugins and Themes pages.
-/// About how wide a page's search field is, beside its Open folder.
+/// Approximate width of the Themes search field beside Open folder.
 const SEARCH_WIDTH: f32 = 560.0;
 const PLUGIN_SEARCH: &str = "plugins-search";
 const THEME_SEARCH: &str = "themes-search";
@@ -2993,16 +2962,18 @@ fn listed(plugin: &PluginReport, query: &str, filter: &Filter) -> bool {
     if filter.tag.is_some_and(|tag| !plugin.tags.iter().any(|own| own == tag)) {
         return false;
     }
-    if query.trim().is_empty() {
+    if query.is_empty() {
         return true;
     }
-    let mut texts = vec![
-        plugin.name.as_deref().unwrap_or(&plugin.id),
-        plugin.description.as_str(),
-        plugin.id.as_str(),
-    ];
-    texts.extend(plugin.tags.iter().map(String::as_str));
-    found_in(&texts, query)
+    // The query is folded once per render. Spaces keep a match from
+    // crossing fields, while different words can still match different tags.
+    let mut text = format!("{} {} {}", plugin_name_str(plugin), plugin.description, plugin.id);
+    for tag in &plugin.tags {
+        text.push(' ');
+        text.push_str(tag);
+    }
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
 }
 
 /// The tags the plugins have, in Equicord's order.
@@ -3014,16 +2985,30 @@ fn tags_in_use(plugins: &[PluginReport]) -> Vec<&'static str> {
         .collect()
 }
 
-/// A group of plugin cards under a clean section label.
-fn plugin_group(ui: &Builders, title: &str, cards: Vec<Div>) -> Div {
-    let block = ui.column(10.0);
-    let block = ui.child(block, ui.words(title, ""));
-    ui.child(block, ui.grid(COLUMNS, 12.0, cards))
+fn plugin_list(ui: &Builders, rows: Vec<Div>) -> Div {
+    // These lists may contain the whole catalogue. Add dividers directly
+    // instead of buffering another two Divs per plugin.
+    let mut list = ui.column(8.0);
+    for (index, row) in rows.into_iter().enumerate() {
+        if index != 0 {
+            list = ui.child(list, ui.divider());
+        }
+        list = ui.child(list, row);
+    }
+    list
 }
 
-fn plugins_page(ui: &Builders, root: Rows, mut plugins: Vec<PluginReport>) -> Rows {
+fn plugin_group(ui: &Builders, title: &str, rows: Vec<Div>) -> Div {
+    let block = ui.child(ui.column(8.0), ui.words(title, ""));
+    ui.child(block, plugin_list(ui, rows))
+}
+
+pub(super) fn sort_plugins(plugins: &mut [PluginReport]) {
     // A stable order, so cards never trade places.
     plugins.sort_by(|a, b| cmp_ascii_ci(plugin_name_str(a), plugin_name_str(b)));
+}
+
+fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
     let readable = plugins.iter().filter(|plugin| plugin.name.is_some());
     let on = readable.clone().filter(|plugin| plugin.enabled).count();
     let count = readable.count();
@@ -3034,13 +3019,9 @@ fn plugins_page(ui: &Builders, root: Rows, mut plugins: Vec<PluginReport>) -> Ro
     } else {
         ui.child(heading_row, ui.words(&format!("{on} of {count} on"), ""))
     };
-    let root = root.with(heading_row);
-
-    let search = ui.field(PLUGIN_SEARCH, "Search plugins", false, false, SEARCH_WIDTH);
-    ui.fill(&search);
-    let top = ui.child(ui.row(12.0), search);
-    let folder = ui.button("protonncord-plugins-folder", "Open folder", Action::OpenFolder(Folder::Plugins));
-    let root = root.with(ui.child_button(top, folder));
+    ui.fill(&heading_row);
+    let folder = ui.chip("protonncord-plugins-folder", "Open folder", false, Action::OpenFolder(Folder::Plugins));
+    let root = root.with(ui.child(ui.child(ui.row(16.0), heading_row), folder));
     if plugins.is_empty() {
         return root.with(ui.words("None installed", "Plugins dropped in their folder show up here."));
     }
@@ -3051,6 +3032,7 @@ fn plugins_page(ui: &Builders, root: Rows, mut plugins: Vec<PluginReport>) -> Ro
     };
     let filter = Filter { shown, tag };
     let query = super::field::text(PLUGIN_SEARCH);
+    let folded_query = query.trim().to_lowercase();
 
     // Which plugins are listed: all of them, those on or those off, and
     // of which category. Two dropdowns side by side, each with its list
@@ -3067,7 +3049,7 @@ fn plugins_page(ui: &Builders, root: Rows, mut plugins: Vec<PluginReport>) -> Ro
         width: 150.0,
         floats: true,
     };
-    let tags = tags_in_use(&plugins);
+    let tags = tags_in_use(plugins);
     let categories: Vec<String> = std::iter::once(ALL_CATEGORIES).chain(tags.iter().copied()).map(str::to_owned).collect();
     let category = Select {
         key: "plugins-category",
@@ -3089,6 +3071,9 @@ fn plugins_page(ui: &Builders, root: Rows, mut plugins: Vec<PluginReport>) -> Ro
     let mut controls = ui.map(ui.flex, ui.div());
     ui.gap(&controls, 8.0);
     ui.align(&controls, START);
+    let search = ui.field(PLUGIN_SEARCH, "Search plugins", false, false, 260.0);
+    ui.fill(&search);
+    controls = ui.child(controls, search);
     let dropdowns = ui.select(&state, &pick_state).zip(if tags.is_empty() { None } else { ui.select(&category, &pick_category) });
     let has_dropdowns = dropdowns.is_some();
     let mut root = root;
@@ -3119,8 +3104,20 @@ fn plugins_page(ui: &Builders, root: Rows, mut plugins: Vec<PluginReport>) -> Ro
         root = root.with(ui.chip_lines(chips, TAGS_WIDTH));
     }
 
-    let matching: Vec<&PluginReport> = plugins.iter().filter(|plugin| listed(plugin, &query, &filter)).collect();
-    if matching.is_empty() {
+    let mut broken = Vec::new();
+    let mut enabled_rows = Vec::new();
+    let mut disabled_rows = Vec::new();
+    for plugin in plugins.iter().filter(|plugin| listed(plugin, &folded_query, &filter)) {
+        let rows = if plugin.name.is_none() {
+            &mut broken
+        } else if plugin.enabled {
+            &mut enabled_rows
+        } else {
+            &mut disabled_rows
+        };
+        rows.push(plugin_row(ui, plugin));
+    }
+    if broken.is_empty() && enabled_rows.is_empty() && disabled_rows.is_empty() {
         // What narrowed the list to nothing, and one button that undoes it.
         let line = match (query.trim().is_empty(), tag, shown) {
             (false, _, _) => format!("Nothing matches “{}”.", query.trim()),
@@ -3134,40 +3131,24 @@ fn plugins_page(ui: &Builders, root: Rows, mut plugins: Vec<PluginReport>) -> Ro
         return root.with(ui.header("No plugins", &line, clear));
     }
 
-    let broken: Vec<Div> = matching
-        .iter()
-        .filter(|plugin| plugin.name.is_none())
-        .map(|plugin| plugin_card(ui, plugin))
-        .collect();
-    let enabled_cards: Vec<Div> = matching
-        .iter()
-        .filter(|plugin| plugin.name.is_some() && plugin.enabled)
-        .map(|plugin| plugin_card(ui, plugin))
-        .collect();
-    let disabled_cards: Vec<Div> = matching
-        .iter()
-        .filter(|plugin| plugin.name.is_some() && !plugin.enabled)
-        .map(|plugin| plugin_card(ui, plugin))
-        .collect();
-
     if !broken.is_empty() {
         let label = format!("Broken ({})", broken.len());
         root = root.with(plugin_group(ui, &label, broken));
     }
 
-    let split_sections = shown == Shown::All && !enabled_cards.is_empty() && !disabled_cards.is_empty();
+    let split_sections = shown == Shown::All && !enabled_rows.is_empty() && !disabled_rows.is_empty();
     if split_sections {
-        let on_label = format!("Enabled ({})", enabled_cards.len());
-        let off_label = format!("Available ({})", disabled_cards.len());
-        root = root.with(plugin_group(ui, &on_label, enabled_cards));
-        root = root.with(plugin_group(ui, &off_label, disabled_cards));
+        let on_label = format!("Enabled ({})", enabled_rows.len());
+        let off_label = format!("Available ({})", disabled_rows.len());
+        root = root.with(plugin_group(ui, &on_label, enabled_rows));
+        root = root.with(plugin_group(ui, &off_label, disabled_rows));
         return root;
     }
 
-    let mut cards = enabled_cards;
-    cards.extend(disabled_cards);
-    if !cards.is_empty() {
-        root = root.with(ui.grid(COLUMNS, 12.0, cards));
+    let mut rows = enabled_rows;
+    rows.extend(disabled_rows);
+    if !rows.is_empty() {
+        root = root.with(plugin_list(ui, rows));
     }
     root
 }
@@ -3460,12 +3441,11 @@ fn problem_card(ui: &Builders, (title, line, colour): (&str, String, [u32; 4])) 
 /// the same either way. Its switch is on the Plugins page; here there is
 /// only the way to turn on one that waits for the user, and what stopped
 /// one that stopped.
-fn extension_page(ui: &Builders, root: Rows, id: &'static str) -> Rows {
+fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog) -> Rows {
     let (page, running) = match super::shown_page(id) {
         Some((page, running)) => (Some(page), running),
         None => (None, false),
     };
-    let catalog = super::catalog();
     let plugin = catalog.plugins.iter().find(|plugin| plugin.id == id && plugin.name.is_some());
     let name = plugin.map(plugin_name).unwrap_or_else(|| id.to_owned());
     let about = plugin.map(|plugin| {
@@ -3488,15 +3468,8 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str) -> Rows {
     let back = ui.chip("protonncord-plugin-settings-back", "Back", false, Action::Show(Page::Plugins));
     let root = root.with(ui.child(ui.map(ui.flex, ui.div()), back));
 
-    // Compact header card combining title, toggle, description, version/author, and category tags.
-    let header_card = ui.card();
-    if let Some(plugin) = plugin
-        && plugin.enabled
-        && !matches!(plugin.state, "faulted" | "failed")
-    {
-        let accent = tone::chosen();
-        ui.outline(&header_card, 1.0, [accent[0], accent[1], accent[2], 0.45f32.to_bits()]);
-    }
+    // Use the page's own surface and heading, as on the Plugins list.
+    let header = ui.column(8.0);
     // Taffy's AlignItems::FlexStart: a heading keeps room under its text,
     // and the switch is level with the text, not with the middle of both.
     const START: u8 = 2;
@@ -3518,7 +3491,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str) -> Rows {
         ),
         None => top,
     };
-    let mut header_card = ui.child(header_card, top);
+    let mut header = ui.child(header, top);
     let about_text = about.unwrap_or_default();
     if !description.is_empty() || !about_text.is_empty() {
         let words = ui.words(&description, &about_text);
@@ -3526,14 +3499,14 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str) -> Rows {
         if let Some(margin) = ui.found.margin {
             ui.set_style(&words, margin, u64::from((-16.0f32).to_bits()) << 32);
         }
-        header_card = ui.child(header_card, words);
+        header = ui.child(header, words);
     }
     if let Some(plugin) = plugin
         && !plugin.tags.is_empty()
     {
-        header_card = ui.child(header_card, ui.tags(&plugin.tags, TAGS_WIDTH));
+        header = ui.child(header, ui.tags(&plugin.tags, TAGS_WIDTH));
     }
-    let mut root = root.with(header_card);
+    let mut root = root.with(header);
     let Some(plugin) = plugin else {
         return root;
     };
@@ -3777,8 +3750,8 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
         super::theme_editor::close();
     }
     root = match page {
-        Page::Extension(id) => extension_page(ui, root, id),
-        Page::Plugins => plugins_page(ui, root, catalog.plugins),
+        Page::Extension(id) => extension_page(ui, root, id, &catalog),
+        Page::Plugins => plugins_page(ui, root, &catalog.plugins),
         Page::Themes => themes_page(ui, root, &catalog),
         Page::Theme(id) => editor::page(ui, root, id, &catalog),
         Page::Developer => developer_page(ui, root),

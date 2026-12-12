@@ -72,7 +72,7 @@ pub(crate) use crate::theme::ThemeEntry;
 pub(crate) struct Catalog {
     plugins_folder: Option<PathBuf>,
     themes_folder: Option<PathBuf>,
-    pub(crate) plugins: Vec<PluginReport>,
+    pub(crate) plugins: Arc<Vec<PluginReport>>,
     pub(crate) themes: Vec<ThemeEntry>,
     /// The saved choice, which may refer to a missing or invalid theme.
     pub(crate) active_theme: Option<String>,
@@ -1250,11 +1250,14 @@ fn set_theme_enabled(id: &str, enabled: bool, cx: Option<*mut c_void>) -> Result
 }
 
 /// The plugins as the plugin manager last left them.
-pub(crate) fn set_plugins(plugins: Vec<PluginReport>) {
+pub(crate) fn set_plugins(mut plugins: Vec<PluginReport>) {
+    // Every settings render takes a snapshot. Sort once per update and
+    // share the reports until a switch needs an optimistic local change.
+    gpui::sort_plugins(&mut plugins);
     CATALOG
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .plugins = plugins;
+        .plugins = Arc::new(plugins);
 }
 
 pub(crate) fn catalog() -> Catalog {
@@ -1441,8 +1444,7 @@ pub(crate) fn themes_folder() -> Option<PathBuf> {
 /// have not approved already.
 pub(crate) fn set_plugin_enabled(id: &str, enabled: bool, shown: Option<&BTreeSet<String>>) -> Result<(), String> {
     let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
-    let plugin = catalog
-        .plugins
+    let plugin = Arc::make_mut(&mut catalog.plugins)
         .iter_mut()
         .find(|plugin| plugin.id == id && plugin.name.is_some())
         .ok_or_else(|| "The plugin is unavailable.".to_owned())?;
@@ -1457,8 +1459,7 @@ pub(crate) fn set_plugin_enabled(id: &str, enabled: bool, shown: Option<&BTreeSe
 /// on its page.
 pub(crate) fn set_plugin_permission(id: &str, key: &str, allow: bool) -> Result<(), String> {
     let mut catalog = CATALOG.write().unwrap_or_else(PoisonError::into_inner);
-    let plugin = catalog
-        .plugins
+    let plugin = Arc::make_mut(&mut catalog.plugins)
         .iter_mut()
         .find(|plugin| plugin.id == id && plugin.name.is_some())
         .ok_or_else(|| "The plugin is unavailable.".to_owned())?;
