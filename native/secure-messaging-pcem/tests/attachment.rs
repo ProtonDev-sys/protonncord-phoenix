@@ -360,24 +360,39 @@ fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn a_phone_videos_track_matrix_turns_its_preview() {
-    let video = |version: u8, a: i32, b: i32, c: i32, d: i32| {
-        // Track header up to the matrix. Version 1 has wider time fields.
+    // A track header's body, matrix and size. Version 1 has wider time fields.
+    let tkhd = |version: u8, [a, b, c, d]: [i32; 4], (width, height): (i32, i32)| {
         let mut header = vec![0; if version == 1 { 52 } else { 40 }];
         header[0] = version;
-        for value in [a, b, 0, c, d, 0, 1080, 0, 1 << 14, 1920, 1080] {
+        for value in [a, b, 0, c, d, 0, height, 0, 1 << 14, width, height] {
             header.extend_from_slice(&(value << 16).to_be_bytes());
         }
-        let track = boxed(b"trak", &[&boxed(b"tkhd", &[&header])]);
-        boxed(b"moov", &[&track])
+        header
+    };
+    let movie = |headers: &[&[u8]]| {
+        let tracks: Vec<Vec<u8>> =
+            headers.iter().map(|&header| boxed(b"trak", &[&boxed(b"tkhd", &[header])])).collect();
+        let parts: Vec<&[u8]> = tracks.iter().map(Vec::as_slice).collect();
+        boxed(b"moov", &parts)
     };
     let size = attachment::encoded_video_dimensions;
+    let (wide, turn) = ((1920, 1080), [0, 1, -1, 0]);
     for version in [0, 1] {
-        assert_eq!(size(&video(version, 1, 0, 0, 1)), Some((1920, 1080)));
-        assert_eq!(size(&video(version, -1, 0, 0, -1)), Some((1920, 1080)));
-        assert_eq!(size(&video(version, 0, 1, -1, 0)), Some((1080, 1920)));
-        assert_eq!(size(&video(version, 0, -1, 1, 0)), Some((1080, 1920)));
-        assert_eq!(size(&video(version, 0, 0, 0, 0)), Some((1920, 1080)));
-        let mut truncated = video(version, 0, 1, -1, 0);
+        let video = |matrix| movie(&[&tkhd(version, matrix, wide)]);
+        assert_eq!(size(&video([1, 0, 0, 1])), Some((1920, 1080)));
+        assert_eq!(size(&video([-1, 0, 0, -1])), Some((1920, 1080)));
+        assert_eq!(size(&video(turn)), Some((1080, 1920)));
+        assert_eq!(size(&video([0, -1, 1, 0])), Some((1080, 1920)));
+        assert_eq!(size(&video([0, 0, 0, 0])), Some((1920, 1080)));
+        // An audio track has no size: the video track after it is the one shown.
+        let audio = tkhd(version, [1, 0, 0, 1], (0, 0));
+        assert_eq!(size(&movie(&[&audio, &tkhd(version, turn, wide)])), Some((1080, 1920)));
+        assert_eq!(size(&movie(&[&audio])), None);
+        // Cut inside the track header, or past the movie's end.
+        let mut cut = tkhd(version, turn, wide);
+        cut.truncate(cut.len() - 4);
+        assert_eq!(size(&movie(&[&cut])), None);
+        let mut truncated = video(turn);
         truncated.pop();
         assert_eq!(size(&truncated), None);
     }
