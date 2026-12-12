@@ -2683,8 +2683,10 @@ impl Messaging {
     /// the end. The plaintext stays in the host under the returned handle
     /// until [`Messaging::serve_opened`] or [`Messaging::discard_opened`];
     /// the plugin is given its first `prefix` bytes (at most
-    /// [`MAX_OPENED_PREFIX`]) and the ciphertext's SHA-256. `UNSUPPORTED`
-    /// on hosts without it.
+    /// [`MAX_OPENED_PREFIX`]) and the ciphertext's SHA-256. `CONFLICT` when
+    /// the file was fetched but did not open under the key: it is not what
+    /// was sealed, and fetching it again does not change that. `ERROR` when
+    /// it could not be fetched. `UNSUPPORTED` on hosts without it.
     #[allow(clippy::too_many_arguments)]
     pub fn open_sealed(
         self,
