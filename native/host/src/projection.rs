@@ -1270,6 +1270,15 @@ pub(crate) fn reproject(channel: u64, message: u64) {
     window::refresh();
 }
 
+/// Redraw an already projected message after a local reaction. Preserve the
+/// current viewer and media until the row next draws using the updated source.
+pub(crate) fn reaction_changed(channel: u64, message: u64) {
+    let changed = CACHE.lock().unwrap_or_else(PoisonError::into_inner).mark_reaction(channel, message);
+    if changed {
+        window::refresh();
+    }
+}
+
 /// Drops cached projections for `message` when its decrypted media bytes are
 /// evicted from `media::CACHE`, preventing stale 404 loopback URLs from
 /// leaving permanent grey boxes when the user scrolls back.
@@ -1303,13 +1312,52 @@ struct Key {
 
 struct ReadyPayload {
     generation: u64,
-    json: String,
+    json: zeroize::Zeroizing<String>,
     /// `json` without its embeds, when it has any.
-    without_embeds: Option<String>,
+    without_embeds: Option<zeroize::Zeroizing<String>>,
     replace_attachments: bool,
     replace_embeds: bool,
     replace_stickers: bool,
     flags: u32,
+}
+
+impl ReadyPayload {
+    /// The same payload in a buffer of its own, erased when dropped, to
+    /// build a row from while the cache is unlocked.
+    fn copy(&self) -> Self {
+        Self {
+            generation: self.generation,
+            json: zeroize::Zeroizing::new(self.json.as_str().to_owned()),
+            without_embeds: self.without_embeds.as_deref().map(|json| zeroize::Zeroizing::new(json.to_owned())),
+            replace_attachments: self.replace_attachments,
+            replace_embeds: self.replace_embeds,
+            replace_stickers: self.replace_stickers,
+            flags: self.flags,
+        }
+    }
+}
+
+/// The most rows one projection keeps built from different native messages.
+const MOST_BUILT: usize = 3;
+/// How long a row built from a message other than the newest one is kept
+/// while no row draws it. A message Phoenix replaced is not drawn again; a
+/// copy another view holds goes on being drawn.
+const BUILT_KEPT: Duration = Duration::from_secs(2);
+
+/// A projected row built from one native message. A reaction changes that
+/// message, or Phoenix replaces it, without changing its envelope.
+#[derive(Debug)]
+struct Built {
+    /// The address of the native message's `Arc`: an identity only, never
+    /// dereferenced. Zero once a reaction of ours changed the message.
+    source: usize,
+    /// A weak reference on that message while the row is kept, so no later
+    /// message is given its address and mistaken for it.
+    pin: Option<Source>,
+    arc_msg: usize,
+    arc_prep: usize,
+    /// When a row last drew it.
+    drawn: Instant,
 }
 
 enum Entry {
@@ -1320,9 +1368,10 @@ enum Entry {
     Native { generation: u64 },
     ReadyJson(ReadyPayload),
     Ready {
-        generation: u64,
-        arc_msg: usize,
-        arc_prep: usize,
+        payload: ReadyPayload,
+        /// Never empty; the newest last. Each draws `payload` with the
+        /// reactions of the message it was built from.
+        built: Vec<Built>,
     },
 }
 
@@ -1331,9 +1380,8 @@ impl Entry {
         match *self {
             Self::Pending { generation, .. }
             | Self::Skip { generation, .. }
-            | Self::Native { generation }
-            | Self::Ready { generation, .. } => generation,
-            Self::ReadyJson(ref p) => p.generation,
+            | Self::Native { generation } => generation,
+            Self::ReadyJson(ref p) | Self::Ready { payload: ref p, .. } => p.generation,
         }
     }
 }
@@ -1353,6 +1401,74 @@ struct Cache {
 }
 
 impl Cache {
+    /// Rows built for `message` are built again when next drawn: a zero
+    /// source never matches a live message, so this holds when Phoenix
+    /// changes the message in place. Whether any row was marked: changes
+    /// before the next frame need just one rebuild.
+    fn mark_reaction(&mut self, channel: u64, message: u64) -> bool {
+        let mut marked = false;
+        for (_, entry) in self.entries.iter_mut().filter(|(key, _)| key.channel == channel && key.message == message) {
+            if let Entry::Ready { built, .. } = entry {
+                for row in built {
+                    marked |= std::mem::replace(&mut row.source, 0) != 0;
+                    row.pin = None;
+                }
+            }
+        }
+        marked
+    }
+
+    /// The row built from the native message at `source` for projection
+    /// `generation`, if it may be drawn: the newest one, or another a row
+    /// drew a moment ago. None when the row is built again from `source`,
+    /// with the same payload: the plugin is not asked again.
+    fn built(&mut self, key: Key, generation: u64, source: usize, now: Instant) -> Option<(usize, usize)> {
+        let Some(Entry::Ready { payload, built }) = self.entries.get_mut(&key) else {
+            return None;
+        };
+        if payload.generation != generation || source == 0 {
+            return None;
+        }
+        let newest = built.len().checked_sub(1)?;
+        let (index, row) = built.iter_mut().enumerate().find(|(_, row)| row.source == source)?;
+        if index != newest && now.saturating_duration_since(row.drawn) > BUILT_KEPT {
+            return None;
+        }
+        row.drawn = now;
+        Some((row.arc_msg, row.arc_prep))
+    }
+
+    /// Keeps `row`, built from the payload whose text is at `json`, as the
+    /// newest of `key`'s rows. False if a new projection replaced that
+    /// payload meanwhile. Rows marked or not drawn for a while are dropped.
+    fn add_built(&mut self, key: Key, generation: u64, json: *const u8, row: Built) -> bool {
+        let Some(Entry::Ready { payload, built }) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        if payload.generation != generation || payload.json.as_ptr() != json {
+            return false;
+        }
+        built.retain(|old| {
+            old.source != 0 && old.source != row.source && row.drawn.saturating_duration_since(old.drawn) <= BUILT_KEPT
+        });
+        built.push(row);
+        while built.len() > MOST_BUILT {
+            built.remove(0);
+        }
+        true
+    }
+
+    /// The rebuilt message and prepared message of the newest row of `key`'s
+    /// projection `generation`.
+    fn newest(&self, key: Key, generation: u64) -> Option<(usize, usize)> {
+        match self.entries.get(&key) {
+            Some(Entry::Ready { payload, built }) if payload.generation == generation => {
+                built.last().map(|row| (row.arc_msg, row.arc_prep))
+            }
+            _ => None,
+        }
+    }
+
     // Each job owns exactly one pending slot. An invalidation can remove and
     // requeue the same row while the previous callback is still running.
     fn begin(&mut self, key: Key, generation: u64) -> u64 {
@@ -1368,6 +1484,12 @@ impl Cache {
 
     fn pending(&self, key: Key, ticket: u64) -> bool {
         matches!(self.entries.get(&key), Some(Entry::Pending { ticket: current, .. }) if *current == ticket)
+    }
+
+    /// A file refresh can finish while the UI thread builds this row. Only
+    /// the same live projection can replace it.
+    fn refreshed(&self, key: Key, generation: u64) -> bool {
+        matches!(self.entries.get(&key), Some(Entry::ReadyJson(payload)) if payload.generation == generation)
     }
 
     /// Whether job `ticket` for `key` still counts: the row's pending
@@ -1698,7 +1820,9 @@ fn worker_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<Job>>>) {
 // only links in the text the row shows are.
 fn row_payload(generation: u64, key: Key, proj: &PluginProjection, embeds: &[Value]) -> ReadyPayload {
     let json = |embeds: &[Value]| {
-        build_synthetic_message_json(key.channel, key.message, key.author, &proj.text, &proj.attachments, embeds)
+        zeroize::Zeroizing::new(build_synthetic_message_json(
+            key.channel, key.message, key.author, &proj.text, &proj.attachments, embeds,
+        ))
     };
     ReadyPayload {
         generation,
@@ -2149,6 +2273,7 @@ pub(crate) struct SwapGuard {
 /// the copy is kept, and `Arc::make_mut` gives a changed message a new
 /// address instead of changing this one. The message is never read
 /// through it.
+#[derive(Debug)]
 struct Source(usize);
 
 impl Source {
@@ -2282,7 +2407,7 @@ pub(crate) unsafe fn rebuild_with_text(
 ) -> Option<RebuiltRow> {
     let payload = ReadyPayload {
         generation: 0,
-        json: build_synthetic_message_json(channel, message, author, text, &[], &[]),
+        json: zeroize::Zeroizing::new(build_synthetic_message_json(channel, message, author, text, &[], &[])),
         without_embeds: None,
         // The synthetic message has none: swapping its lists in leaves the
         // row without any.
@@ -2443,12 +2568,42 @@ unsafe fn prepare_row(
     let force_rebuild = cache.rebuild_once.remove(&key.message);
     let mut waited = false;
     loop {
+        let now = Instant::now();
+        if let Some((arc_msg, arc_prep)) = cache.built(key, generation, msg_orig, now) {
+            cache.touch(key);
+            cache.refresh_if_stale(key, generation, content_bytes);
+            drop(cache);
+            return (Some(swap(arc_msg, arc_prep)), force_rebuild);
+        }
         match cache.entries.get(&key) {
-            Some(&Entry::Ready { generation: g, arc_msg, arc_prep }) if g == generation => {
+            Some(Entry::Ready { payload, .. }) if payload.generation == generation => {
+                // A reaction changed the message, Phoenix replaced it, or
+                // another view holds a copy of its own: build this row from
+                // it with the same payload. Rows already built, and the
+                // media viewer, keep theirs meanwhile.
+                let json = payload.json.as_ptr();
+                let copy = payload.copy();
+                drop(cache);
+                let made = unsafe { materialize(ops, msg, row_ctx, app_cx, &copy) };
+                drop(copy);
+                cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                // A row that cannot be built from this message draws the
+                // newest one rather than trying again on every frame.
+                let Some((arc_msg, arc_prep)) = made.or_else(|| {
+                    cache.newest(key, generation)
+                }) else {
+                    continue;
+                };
+                // SAFETY: `msg` is the data of the row's live `Arc<Message>`.
+                let pin = unsafe { Source::take(msg) };
+                if !cache.add_built(key, generation, json, Built { source: msg_orig, pin, arc_msg, arc_prep, drawn: now }) {
+                    // A new projection replaced the payload meanwhile.
+                    continue;
+                }
                 cache.touch(key);
                 cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
-                return (Some(swap(arc_msg, arc_prep)), force_rebuild);
+                return (Some(swap(arc_msg, arc_prep)), true);
             }
             Some(Entry::Pending { generation: g, .. }) if *g == generation => {
                 return (None, force_rebuild);
@@ -2472,15 +2627,23 @@ unsafe fn prepare_row(
                 } else {
                     None
                 };
-                let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
                 if !cache.pending(key, ticket) {
+                    // Draw the newer payload immediately instead of flashing
+                    // the placeholder until the next frame.
+                    if cache.refreshed(key, generation) {
+                        continue;
+                    }
                     return (None, true);
                 }
                 let Some((arc_msg, arc_prep)) = made else {
                     cache.insert(key, Entry::Skip { generation, until: Instant::now() + RETRY_SKIP_TTL });
                     return (None, force_rebuild);
                 };
-                cache.insert(key, Entry::Ready { generation, arc_msg, arc_prep });
+                // SAFETY: `msg` is the data of the row's live `Arc<Message>`.
+                let pin = unsafe { Source::take(msg) };
+                let built = vec![Built { source: msg_orig, pin, arc_msg, arc_prep, drawn: Instant::now() }];
+                cache.insert(key, Entry::Ready { payload, built });
                 cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
                 return (Some(swap(arc_msg, arc_prep)), true);
@@ -2623,13 +2786,17 @@ unsafe fn projected_message(msg: *const u8) -> Option<*const u8> {
     let (key, _, generation) = unsafe { envelope_key(msg)? };
     let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     match cache.entries.get(&key)? {
-        Entry::Ready {
-            generation: owner,
-            arc_msg,
-            ..
-        } if *owner == generation => Some((*arc_msg + 16) as *const u8),
+        Entry::Ready { payload, built } if payload.generation == generation => {
+            viewed(built, msg as usize - 16).map(|row| (row.arc_msg + 16) as *const u8)
+        }
         _ => None,
     }
+}
+
+/// Of a projection's rows, the one built from the `Arc` at `source`, or
+/// else the newest.
+fn viewed(built: &[Built], source: usize) -> Option<&Built> {
+    built.iter().rev().find(|row| row.source == source).or(built.last())
 }
 
 /// The media viewer builds what it shows from the stored message, which for
@@ -2672,6 +2839,159 @@ mod tests {
             author: 2,
             digest: [0; 32],
         }
+    }
+
+    fn built(source: usize, arc: usize, drawn: Instant) -> Built {
+        Built { source, pin: None, arc_msg: arc, arc_prep: arc + 1, drawn }
+    }
+
+    #[test]
+    fn reactions_rebuild_the_native_row_without_reopening_the_envelope() {
+        let mut cache = Cache::default();
+        let key = key(30);
+        let projection = parse_projection(r#"{
+            "text":"hi 👋", "row_only":true, "replace_attachments":true,
+            "attachments":[{"filename":"hello.ogg"}], "flags":8192
+        }"#).unwrap();
+        let embed = serde_json::json!({"type":"link","url":"https://example.org/a","title":"A"});
+        let payload = row_payload(7, key, &projection, std::slice::from_ref(&embed));
+        let json = payload.json.as_ptr();
+        let start = Instant::now();
+        cache.insert(key, Entry::Ready { payload, built: vec![built(10, 40, start)] });
+        cache.refreshing.insert(key, 77);
+        // Drawing another frame keeps the row; a different envelope, or a
+        // stale plugin generation, has none.
+        let later = start + Duration::from_secs(60);
+        assert_eq!(cache.built(key, 7, 10, later), Some((40, 41)));
+        assert_eq!(cache.built(Key { digest: [8; 32], ..key }, 7, 10, later), None);
+        assert_eq!(cache.built(key, 6, 10, later), None);
+
+        let mut now = later;
+        for (source, arc) in [(11, 50), (12, 60)] {
+            // Phoenix replaced the message for an add or removal: built again
+            // from the new one, with the same plugin output.
+            now += 2 * BUILT_KEPT;
+            assert_eq!(cache.built(key, 7, source, now), None);
+            let Some(Entry::Ready { payload, .. }) = cache.entries.get(&key) else { panic!("the row is gone") };
+            assert_eq!(payload.json.as_ptr(), json);
+            let copy = payload.copy();
+            assert_ne!(copy.json.as_ptr(), json);
+            assert!(copy.json.contains("hello.ogg") && copy.json.contains("hi 👋") && copy.json.contains("example.org/a"));
+            let plain = copy.without_embeds.as_deref().expect("the row without its previews too");
+            assert!(plain.contains("hi 👋") && !plain.contains("example.org/a"));
+            assert_ne!(Some(plain.as_ptr()), payload.without_embeds.as_deref().map(|json| json.as_ptr()));
+            assert!(copy.replace_attachments && copy.replace_embeds);
+            assert_eq!((copy.generation, copy.flags), (7, 8192));
+            assert!(!cache.add_built(key, 6, json, built(source, arc, now)), "another generation");
+            assert!(!cache.add_built(key, 7, copy.json.as_ptr(), built(source, arc, now)), "another payload");
+            assert!(cache.add_built(key, 7, json, built(source, arc, now)));
+            assert_eq!(cache.built(key, 7, source, now), Some((arc, arc + 1)));
+            // The plugin's file refresh still counts.
+            assert!(cache.live(key, 77, true));
+        }
+        // The messages Phoenix replaced are drawn no more and were dropped.
+        let Some(Entry::Ready { built: rows, .. }) = cache.entries.get(&key) else { panic!("the row is gone") };
+        assert_eq!(rows.iter().map(|row| row.source).collect::<Vec<_>>(), [12]);
+        assert_eq!(cache.built(key, 7, 10, now), None);
+        assert_eq!(cache.built(key, 7, 11, now), None);
+    }
+
+    #[test]
+    fn two_views_of_one_message_keep_their_own_rows() {
+        let mut cache = Cache::default();
+        let key = key(32);
+        let parsed = parse_projection(r#"{"text":"pinned","row_only":true}"#).unwrap();
+        let payload = row_payload(7, key, &parsed, &[]);
+        let json = payload.json.as_ptr();
+        let start = Instant::now();
+        cache.insert(key, Entry::Ready { payload, built: vec![built(10, 40, start)] });
+        // The conversation draws its copy, another view its own: each is built
+        // once and then drawn frame after frame without being built again.
+        assert!(cache.add_built(key, 7, json, built(20, 50, start)));
+        for frame in 1..100u64 {
+            let now = start + Duration::from_millis(16 * frame);
+            assert_eq!(cache.built(key, 7, 10, now), Some((40, 41)));
+            assert_eq!(cache.built(key, 7, 20, now), Some((50, 51)));
+        }
+        // Closed: the newest row stays; the other is built
+        // again once it has not been drawn for a while.
+        let idle = start + Duration::from_millis(1600) + BUILT_KEPT + Duration::from_millis(1);
+        assert_eq!(cache.built(key, 7, 10, idle), None);
+        assert_eq!(cache.built(key, 7, 20, idle), Some((50, 51)));
+        // However many copies there are, a few rows are kept.
+        for source in 30..40 {
+            assert!(cache.add_built(key, 7, json, built(source, source, idle)));
+        }
+        let Some(Entry::Ready { built: rows, .. }) = cache.entries.get(&key) else { panic!("the row is gone") };
+        assert_eq!(rows.len(), MOST_BUILT);
+        assert_eq!(rows.last().map(|row| row.source), Some(39));
+        // The media viewer gets the row built from the message it was
+        // given, or else the newest.
+        assert_eq!(viewed(rows, 38).map(|row| row.arc_msg), Some(38));
+        assert_eq!(viewed(rows, 10).map(|row| row.arc_msg), Some(39));
+        assert!(viewed(&[], 10).is_none());
+    }
+
+    #[test]
+    fn a_local_reaction_updates_a_row_even_if_the_source_address_does_not_change() {
+        let mut cache = Cache::default();
+        let key = key(34);
+        let parsed = parse_projection(r#"{"text":"caption","row_only":true}"#).unwrap();
+        let payload = row_payload(7, key, &parsed, &[]);
+        let json = payload.json.as_ptr();
+        let source = 0x12340;
+        let now = Instant::now();
+        cache.insert(key, Entry::Ready { payload, built: vec![built(source, 40, now), built(0x56780, 50, now)] });
+        cache.insert(Key { message: 35, ..key }, Entry::Native { generation: 7 });
+        cache.refreshing.insert(key, 77);
+        assert!(!cache.mark_reaction(9, 34));
+        assert!(!cache.mark_reaction(1, 35));
+        assert!(!cache.mark_reaction(1, 36));
+        assert!(cache.mark_reaction(1, 34));
+        // Marked once: more changes before the next frame redraw nothing more.
+        assert!(!cache.mark_reaction(1, 34));
+        // Every view builds its row again, even from the same message. Until
+        // then the media viewer keeps one.
+        assert_eq!(cache.built(key, 7, source, now), None);
+        assert_eq!(cache.built(key, 7, 0x56780, now), None);
+        assert_eq!(cache.built(key, 7, 0, now), None);
+        let Some(Entry::Ready { built: rows, .. }) = cache.entries.get(&key) else { panic!("the row is gone") };
+        assert_eq!(viewed(rows, source).map(|row| row.arc_msg), Some(50));
+        assert!(cache.add_built(key, 7, json, built(source, 60, now)));
+        assert_eq!(cache.built(key, 7, source, now), Some((60, 61)));
+        let Some(Entry::Ready { built: rows, .. }) = cache.entries.get(&key) else { panic!("the row is gone") };
+        assert_eq!(rows.len(), 1, "marked rows are dropped");
+        assert!(cache.live(key, 77, true));
+        assert!(cache.mark_reaction(1, 34));
+    }
+
+    #[test]
+    fn a_file_refresh_wins_a_race_with_building_a_row() {
+        let mut cache = Cache::default();
+        let key = key(31);
+        cache.refreshing.insert(key, 55);
+        let rebuilding = cache.begin(key, 7);
+        assert!(cache.live(key, 55, true));
+        assert!(!cache.refreshed(key, 7));
+        let ready = parse_projection(r#"{"text":"opened","row_only":true}"#).unwrap();
+        cache.refreshing.remove(&key);
+        cache.insert(key, Entry::ReadyJson(row_payload(7, key, &ready, &[])));
+        assert!(!cache.pending(key, rebuilding));
+        assert!(cache.refreshed(key, 7));
+        assert!(!cache.refreshed(key, 8));
+
+        // Building a row again for a reaction: the refresh's payload is
+        // drawn, not the row built from the old one.
+        let Some(Entry::ReadyJson(old)) = cache.entries.remove(&key) else { panic!("not ready") };
+        let json = old.json.as_ptr();
+        cache.insert(key, Entry::Ready { payload: old, built: vec![built(10, 40, Instant::now())] });
+        let fresh = row_payload(7, key, &ready, &[]);
+        cache.insert(key, Entry::ReadyJson(fresh));
+        assert!(!cache.add_built(key, 7, json, built(11, 50, Instant::now())));
+        assert!(cache.refreshed(key, 7));
+        cache.entries.clear();
+        assert!(!cache.refreshed(key, 7));
+        assert!(!cache.add_built(key, 7, json, built(11, 50, Instant::now())));
     }
 
     #[test]

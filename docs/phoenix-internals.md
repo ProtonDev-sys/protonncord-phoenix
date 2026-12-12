@@ -31,6 +31,7 @@ What ProtonnCord knows about Discord's native client and how each site is found.
 
 - Routes are built with `format!`, and Rust's compact format templates are stored as literal-length bytes with `0xc0` marking each argument: `0a "/channels/" c0 09 "/messages"` is `"/channels/{}/messages"`. Each codegen unit has its own copy (eight copies of that template in this build), each loaded by one `lea`.
 - The copy loaded at RVA `0x6c8bfe2` belongs to history fetching (`around` query). Which copy belongs to sending is still to be determined; the send operation found earlier is at RVA `0x6c9c240`, a caller of the serializer.
+- Reactions (2.0.101321): the emoji's route is `"/channels/{}/messages/{}/reactions/{}"`, the emoji encoded. Adding the account's own is `"{}/@me"` on it with a `type` query; removing it is `"{}/{}/@me"` with the burst flag (`0` or `1`) between and a `burst` query; removing someone else's is `"{}/{}/{}"`. The transport gate takes the account's own add or removal as a sign to draw that message's projected row again (native/host/src/send.rs, projection.rs).
 
 ### Request description (observed at runtime)
 
@@ -84,6 +85,7 @@ Confirmed on a live test Phoenix with the send probe (the `probe-send` command, 
 
 - Clicking media in a message opens the viewer through a content builder in `media_viewer.rs`: `fn(out, store, message: &Message, source, context)`. Anchor: among the callees of the function that loads the format template `"message {} is not cached"`, the one whose panic locations name `media_viewer.rs` and that reads the message and channel IDs of its third argument before calling anything.
 - The builder reads attachments and embeds from the stored message, which for a projected row is still the envelope: the viewer then refuses the click and Phoenix hands the URL to the system browser. The detour passes the projected `Message` for that one call; the store keeps the envelope.
+- A projected row is a copy of Phoenix's message with the projection's text and files, so it has that message's reactions. It is built again, with the same projection, when a row draws another `Arc<Message>` for it (Phoenix replaced the message, or another view holds a copy of its own) and after the account adds or removes a reaction on it, which Phoenix may apply in place. A few copies are kept, so two views of one message are not built again on every frame. Each copy holds a weak reference to the message it was built from, as rendered rows do, so no later message takes its address while the copy is kept.
 
 ## Drafts and uploads (implemented: native/host/src/drafts.rs)
 
