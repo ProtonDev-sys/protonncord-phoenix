@@ -226,7 +226,7 @@ Discord no longer ends a DM call after you have been alone in it for a few minut
 
 ## MultiVoice
 
-Each of your signed-in accounts can be in a voice call at the same time. Phoenix normally hangs up one account's call when another account joins one; with MultiVoice on, switching accounts and joining a call leaves the other account's call as it is. Switching the plugin off leaves calls going on alone; after that, joining a call hangs up another account's call again.
+Each of your signed-in accounts can be in a voice call at the same time. Phoenix normally hangs up one account's call when another account joins one; with MultiVoice on, switching accounts and joining a call leaves the other account's call as it is. Switching the plugin off leaves calls going on as they are; from then on, joining a call can hang up another account's call again.
 
 ## NoRPC
 
