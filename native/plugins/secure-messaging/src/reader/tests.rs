@@ -273,10 +273,27 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     let mut elsewhere = original.clone();
     elsewhere.channel_id = Some(user.into());
     let counter = counter + 1; // the detached message above
+    // A second desktop using the same identity may have reached our next
+    // counter already. A refused edit must not make a retry succeed.
+    let ahead = pcem::encrypt(
+        &account.state.identity, user, channel, std::slice::from_ref(&bob_public), "other desktop", &[], now, counter + 1,
+    )
+    .unwrap();
+    let other = row("1250000000000000017", user, &ahead, 0);
+    let revision = account.revision;
+    for _ in 0..2 {
+        assert_eq!(
+            account.seal_edit(channel, &other, "replacement", dm).err(),
+            Some("This message was sent with a newer counter, so it cannot be edited here")
+        );
+        assert_eq!(account.state.send_counter, counter);
+        assert_eq!(account.revision, revision);
+    }
     // The editor is not offered the text of a message whose edit is refused.
     for (id, unopened) in [
         (1250000000000000013, &detached),
         (1250000000000000014, &mobile),
+        (1250000000000000017, &ahead),
         (1250000000000000015, &from_bob),
         (1250000000000000016, &"plain text".to_owned()),
         (1250000000000000010, &tampered.content),
