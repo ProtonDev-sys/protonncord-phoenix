@@ -1,7 +1,7 @@
 {
   "id": "protonncord.discord-mcp",
   "name": "DiscordMCP",
-  "version": "0.4.9",
+  "version": "0.4.10",
   "library": "protonncord_discord_mcp_plugin.dll",
   "programs": ["protonncord-discord-mcp.exe"],
   "abi_major": 1,
