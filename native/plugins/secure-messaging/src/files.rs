@@ -161,6 +161,29 @@ fn opening_cards(
     Some(cards)
 }
 
+fn opening_row(
+    bundle: &Bundle,
+    channel: u64,
+    detached: Option<usize>,
+    mut text: String,
+    stickers: &[String],
+    cached: Option<&[reader::RemoteFile]>,
+    history: Option<&[reader::RemoteFile]>,
+) -> String {
+    // A targeted refresh updates the metadata cache, not the open history
+    // page. Until the list matches, hide the original opaque file cards.
+    let cards = cached.or(history).and_then(|rows| opening_cards(bundle, rows, channel, detached));
+    if detached.is_some() && text.is_empty() {
+        text.push_str("Decrypting message…");
+    } else if cards.is_none() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("Decrypting attachments…");
+    }
+    row_json(&with_stickers(text, stickers), Some(cards.unwrap_or_default()), 0)
+}
+
 impl Shared {
     /// The row's files if they are open, or else its text with a card for
     /// each file while they are opened. Starts opening them if nothing is.
@@ -174,7 +197,7 @@ impl Shared {
         stickers: &[String],
         bundle: Bundle,
         detached: Option<usize>,
-        cached: Option<Vec<reader::RemoteFile>>,
+        history: Option<Vec<reader::RemoteFile>>,
     ) -> Option<String> {
         let key = (channel, message, bundle.root_hash());
         let bundle = Arc::new(bundle);
@@ -205,12 +228,8 @@ impl Shared {
             }
             Some(Finished::Failed) => Some(failed_row(message, text, stickers, detached.is_some())),
             None => {
-                let text = if text.is_empty() && detached.is_some() { "Decrypting message…".to_owned() } else { text };
-                let text = with_stickers(text, stickers);
-                // The files' Discord attachments give the cards their sizes;
-                // until they are known, the row keeps its own.
-                let cards = cached.as_deref().and_then(|rows| opening_cards(&bundle, rows, channel, detached));
-                Some(row_json(&text, cards, 0))
+                let cached = self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).get(channel, message);
+                Some(opening_row(&bundle, channel, detached, text, stickers, cached.as_deref(), history.as_deref()))
             }
         }
     }
@@ -262,8 +281,8 @@ impl Shared {
         *job.opened.lock().unwrap_or_else(PoisonError::into_inner) = (0..count).map(|_| None).collect();
         job.left.store(count, Ordering::Release);
         let _ = job.rows.set(ordered);
-        if cached.is_none() && job.attempt == 0 {
-            // The row can show the files' cards now.
+        if rows != cached {
+            // A fresh list can also replace stale cards on the second attempt.
             let _ = self.messaging.reproject(channel, job.message);
         }
         let mut jobs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
@@ -555,6 +574,18 @@ mod tests {
             assert_eq!(visible[0]["filename"], "Decrypting file…");
         }
         assert!(opening_cards(&bundle, &rows[..1], channel, None).is_none());
+        let stale = Some(&rows[..1]);
+        let loading = |cached| -> Value {
+            serde_json::from_str(&opening_row(&bundle, channel, None, "hi".into(), &[], cached, stale)).unwrap()
+        };
+        let waiting = loading(None);
+        assert_eq!(waiting["replace_attachments"], true);
+        assert_eq!(waiting["attachments"], serde_json::json!([]));
+        assert_eq!(waiting["text"], "hi\nDecrypting attachments…");
+        let refreshed = loading(Some(&rows));
+        assert_eq!(refreshed["text"], "hi");
+        assert_eq!(refreshed["attachments"][0]["filename"], "Decrypting file 1 of 2…");
+        assert!(refreshed.get("menu").is_none());
     }
 
     #[test]
