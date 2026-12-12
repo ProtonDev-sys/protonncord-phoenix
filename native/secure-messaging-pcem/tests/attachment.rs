@@ -358,6 +358,31 @@ fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
     [&(8 + body.len() as u32).to_be_bytes()[..], kind, &body].concat()
 }
 
+#[test]
+fn a_phone_videos_track_matrix_turns_its_preview() {
+    let video = |version: u8, a: i32, b: i32, c: i32, d: i32| {
+        // Track header up to the matrix. Version 1 has wider time fields.
+        let mut header = vec![0; if version == 1 { 52 } else { 40 }];
+        header[0] = version;
+        for value in [a, b, 0, c, d, 0, 1080, 0, 1 << 14, 1920, 1080] {
+            header.extend_from_slice(&(value << 16).to_be_bytes());
+        }
+        let track = boxed(b"trak", &[&boxed(b"tkhd", &[&header])]);
+        boxed(b"moov", &[&track])
+    };
+    let size = attachment::encoded_video_dimensions;
+    for version in [0, 1] {
+        assert_eq!(size(&video(version, 1, 0, 0, 1)), Some((1920, 1080)));
+        assert_eq!(size(&video(version, -1, 0, 0, -1)), Some((1920, 1080)));
+        assert_eq!(size(&video(version, 0, 1, -1, 0)), Some((1080, 1920)));
+        assert_eq!(size(&video(version, 0, -1, 1, 0)), Some((1080, 1920)));
+        assert_eq!(size(&video(version, 0, 0, 0, 0)), Some((1920, 1080)));
+        let mut truncated = video(version, 0, 1, -1, 0);
+        truncated.pop();
+        assert_eq!(size(&truncated), None);
+    }
+}
+
 fn ispe(width: u32, height: u32) -> Vec<u8> {
     boxed(b"ispe", &[&[0; 4], &width.to_be_bytes(), &height.to_be_bytes()])
 }
