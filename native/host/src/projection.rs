@@ -1268,6 +1268,15 @@ pub(crate) fn reproject(channel: u64, message: u64) {
     window::refresh();
 }
 
+/// Redraw an already projected message after a local reaction. Preserve the
+/// current viewer and media until the row next draws using the updated source.
+pub(crate) fn reaction_changed(channel: u64, message: u64) {
+    let changed = CACHE.lock().unwrap_or_else(PoisonError::into_inner).mark_reaction(channel, message);
+    if changed {
+        window::refresh();
+    }
+}
+
 /// Drops cached projections for `message` when its decrypted media bytes are
 /// evicted from `media::CACHE`, preventing stale 404 loopback URLs from
 /// leaving permanent grey boxes when the user scrolls back.
@@ -1351,6 +1360,18 @@ struct Cache {
 }
 
 impl Cache {
+    /// A zero source never matches a live message. Multiple changes before
+    /// the next frame need just one rebuild, including in-place updates.
+    fn mark_reaction(&mut self, channel: u64, message: u64) -> bool {
+        let Some(Entry::Ready { source, .. }) = self.entries.iter_mut()
+            .find(|(key, _)| key.channel == channel && key.message == message)
+            .map(|(_, entry)| entry)
+        else {
+            return false;
+        };
+        std::mem::replace(source, 0) != 0
+    }
+
     /// Rebuild from Phoenix's current message on a reaction add/remove. The
     /// decrypted payload and its media URLs belong to the same envelope.
     /// Do not queue the plugin or interrupt a pending file refresh.
@@ -2514,6 +2535,28 @@ mod tests {
             assert!(cache.live(key, 77, true));
             payload = next;
         }
+    }
+
+    #[test]
+    fn a_local_reaction_updates_a_row_even_if_the_source_address_does_not_change() {
+        let mut cache = Cache::default();
+        let key = key(34);
+        let parsed = parse_projection(r#"{"text":"caption","row_only":true}"#).unwrap();
+        let payload = row_payload(7, key, &parsed);
+        let original = payload.json.as_ptr();
+        let source = 0x12340;
+        cache.insert(key, Entry::Ready { source, payload, arc_msg: 42, arc_prep: 43 });
+        cache.refreshing.insert(key, 77);
+        assert!(!cache.mark_reaction(9, 34));
+        assert!(!cache.mark_reaction(1, 35));
+        assert!(cache.mark_reaction(1, 34));
+        assert!(!cache.mark_reaction(1, 34));
+        assert!(matches!(cache.entries[&key], Entry::Ready { arc_msg: 42, .. }));
+        cache.update_source(key, 7, source);
+        let Entry::ReadyJson(payload) = &cache.entries[&key] else { panic!("stale reaction") };
+        assert_eq!(payload.json.as_ptr(), original);
+        assert!(cache.live(key, 77, true));
+        assert!(!cache.mark_reaction(1, 34));
     }
 
     #[test]
