@@ -851,7 +851,7 @@ enum Action {
     /// "Run checks" on the Developer page.
     RunChecks,
     CheckUpdates,
-    PermissionDetails(&'static str),
+    PermissionDetails(&'static str, &'static str),
     /// The "Discord default" switch: on clears the active theme.
     DefaultTheme,
     /// A theme switch: on makes it the active theme, off clears it.
@@ -1212,9 +1212,11 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 set_action_error(result.err());
             }
         }
-        Some(Action::PermissionDetails(id)) => {
+        Some(Action::PermissionDetails(id, key)) => {
             let mut open = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner);
-            *open = (*open != Some(id)).then_some(id);
+            if !open.insert((id, key)) {
+                open.remove(&(id, key));
+            }
         }
         Some(Action::CheckUpdates) => crate::update::check_now(),
         Some(Action::RunChecks) => {
@@ -2795,6 +2797,25 @@ static PLUGIN_COLUMNS: LazyLock<AtomicUsize> = LazyLock::new(|| {
     AtomicUsize::new(saved.unwrap_or(2))
 });
 
+/// The label and its arrow share one native button. Keep the adjacent
+/// switch outside this hit target so inspecting access never changes it.
+fn disclosure(ui: &Builders, id: &str, title: &str, expanded: bool, action: Action) -> Div {
+    let arrow = if expanded { "⌄" } else { "›" };
+    let Some(full) = ui.full_width else {
+        return ui.chip(id, &format!("{title} {arrow}"), false, action);
+    };
+    let mut button = ui.button(id, title, action);
+    button.write(full, 1u8);
+    if let Some(size) = ui.size { button.write(size, 1u8); }
+    let holder = ui.child_button(ui.column(0.0), button);
+    let layer = ui.row(4.0);
+    ui.set_style(&layer, ui.found.position, 1u8);
+    ui.set_style(&layer, ui.found.inset, [0u64; 4]);
+    ui.paint(&layer, tone::floating());
+    let layer = ui.child(layer, ui.words(title, ""));
+    ui.child(holder, ui.child(layer, ui.words(arrow, "")))
+}
+
 fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
     let name = plugin_name_str(plugin);
     let tile = ui.column(6.0);
@@ -2821,24 +2842,13 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         2 => 26,
         _ => 60,
     });
-    // Keep the native button's keyboard and pointer behavior. Draw the
-    // name and chevron on the tile surface, without a second box.
-    let id = format!("protonncord-plugin-settings-{}", plugin.id);
-    let show = Action::Show(Page::Extension(intern(&plugin.id)));
-    let open = if let Some(full) = ui.full_width {
-        let mut button = ui.button(&id, &title, show);
-        button.write(full, 1u8);
-        if let Some(size) = ui.size { button.write(size, 1u8); }
-        let holder = ui.child_button(ui.column(0.0), button);
-        let layer = ui.row(4.0);
-        ui.set_style(&layer, ui.found.position, 1u8);
-        ui.set_style(&layer, ui.found.inset, [0u64; 4]);
-        ui.paint(&layer, tone::floating());
-        let layer = ui.child(layer, ui.words(&title, ""));
-        ui.child(holder, ui.child(layer, ui.words("›", "")))
-    } else {
-        ui.chip(&id, &title, false, show)
-    };
+    let open = disclosure(
+        ui,
+        &format!("protonncord-plugin-settings-{}", plugin.id),
+        &title,
+        false,
+        Action::Show(Page::Extension(intern(&plugin.id))),
+    );
     let toggle = ui.toggle(
         &format!("protonncord-plugin-{}", plugin.id),
         plugin.enabled,
@@ -3445,10 +3455,12 @@ fn lined(ui: &Builders, card: Div, rows: Vec<Div>) -> Div {
     ui.stack(card, lined)
 }
 
-static PERMISSION_DETAILS: Mutex<Option<&'static str>> = Mutex::new(None);
+type PermissionKey = (&'static str, &'static str);
+static PERMISSION_DETAILS: LazyLock<Mutex<HashSet<PermissionKey>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// A single action per switch. Named resources are always listed before
-/// approval, and can be expanded together on a previously approved page.
+/// approval, and can be expanded independently after approval.
 fn permission_label(permission: &Permission) -> String {
     let count = permission.items.len();
     let (verb, noun) = match permission.key {
@@ -3466,30 +3478,37 @@ fn permission_label(permission: &Permission) -> String {
 
 fn permission_list(ui: &Builders, mut root: Rows, plugin: &PluginReport, review: bool) -> Rows {
     let id = intern(&plugin.id);
-    let expanded = review || *PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner) == Some(id);
     if review {
         root = root.with(review_card(ui, plugin));
     } else {
         let allowed = plugin.permissions.iter().filter(|item| item.allowed).count();
-        let count = ui.small(&format!("{allowed} of {} allowed", plugin.permissions.len()));
-        let mut header = ui.child(ui.row(8.0), count);
-        if plugin.permissions.iter().any(|item| !item.items.is_empty()) {
-            let label = if expanded { "Hide details" } else { "Show details" };
-            header = ui.child(header, ui.chip("plugin-access-details", label, false, Action::PermissionDetails(id)));
-        }
-        root = root.with(header);
+        root = root.with(ui.small(&format!("{allowed} of {} allowed", plugin.permissions.len())));
     }
     let rows = plugin.permissions.iter().map(|permission| {
-        let detail = if expanded { permission.items.join("  ·  ") } else { String::new() };
-        ui.switch(
-            &format!("protonncord-permission-{id}-{}", permission.key),
-            &permission_label(permission),
-            &detail,
-            permission.allowed,
-            Action::Permit { id: plugin.id.clone(), key: permission.key },
-        )
+        let key = permission.key;
+        let title = permission_label(permission);
+        let switch_id = format!("protonncord-permission-{id}-{key}");
+        let permit = Action::Permit { id: plugin.id.clone(), key };
+        if review || permission.items.is_empty() {
+            return ui.switch(&switch_id, &title, &permission.items.join("  ·  "), permission.allowed, permit);
+        }
+        let expanded = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner).contains(&(id, key));
+        let show = disclosure(ui, &format!("{switch_id}-details"), &title, expanded, Action::PermissionDetails(id, key));
+        ui.fill(&show);
+        let toggle = ui.toggle(&switch_id, permission.allowed, permit);
+        let row = ui.child(ui.child(ui.row(8.0), show), toggle);
+        if !expanded { return row; }
+        let detail = ui.text("", &permission.items.join("  ·  "));
+        if let Some(margin) = ui.found.margin {
+            ui.set_style(&detail, margin, u64::from((-22.0f32).to_bits()) << 32);
+        }
+        ui.child(ui.child(ui.column(4.0), row), detail)
     }).collect();
-    root.with(plugin_section(ui, None, rows))
+    let panel = ui.column(8.0);
+    ui.set_edges(&panel, ui.found.corner_radii, 10.0);
+    ui.set_edges(&panel, ui.found.padding, 12.0);
+    ui.paint(&panel, tone::floating());
+    root.with(lined(ui, panel, rows))
 }
 
 /// What turns on a plugin that is waiting for the user, above what it

@@ -1510,10 +1510,30 @@ pub fn shots() -> Result {
     ui.wait_for(|text| text.contains("Version "), "plugin information", "translate-about")?;
     ui.press("Permissions", "translate-permissions-open")?;
     ui.wait_for(|text| text == "Read 4 environment variables", "permission summary", "translate-permissions")?;
-    ui.press("Show details", "translate-permissions")?;
-    ui.wait_for(|text| text.contains("googleapis.com"), "sites covered by the permission", "translate-access")?;
-    ui.press("Hide details", "translate-access")?;
-    ui.wait_for(|text| text == "Show details", "collapsed permissions", "translate-permissions")?;
+    let sites = "Connect to 6 sites";
+    let variables = "Read 4 environment variables";
+    let details = |name: &str, sites_open: bool, variables_open: bool| -> Result {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, lines) = ui.read(name)?;
+            let has = |part: &str| lines.iter().any(|line| loose(&line.text).contains(&loose(part)));
+            if has("5 of 5 allowed") && has("googleapis.com") == sites_open && has("OPENAI") == variables_open {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(ui.failure("permission details changed another row or its switch", name, &lines));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    };
+    ui.press(sites, "translate-permissions")?;
+    details("translate-sites", true, false)?;
+    ui.press(variables, "translate-sites")?;
+    details("translate-both", true, true)?;
+    ui.press(sites, "translate-both")?;
+    details("translate-variables", false, true)?;
+    ui.press(variables, "translate-variables")?;
+    details("translate-summary", false, false)?;
     // OCR can miss the selected tab on its accent fill. Check the
     // contents of the open Permissions page throughout the restart.
     let watched = ["Read messages you select", "Change messages before they are sent", "Read 4 environment variables"];
