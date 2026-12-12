@@ -13,6 +13,7 @@ mod disable_call_idle;
 mod expand_roles;
 mod image_quality;
 mod long_messages;
+mod multi_voice;
 mod experiments;
 mod no_f1;
 mod no_rpc;
@@ -38,6 +39,7 @@ pub(crate) use disable_call_idle::TWEAK as DISABLE_CALL_IDLE_TWEAK;
 pub(crate) use expand_roles::TWEAK as EXPAND_ROLES_TWEAK;
 pub(crate) use image_quality::TWEAK as IMAGE_QUALITY_TWEAK;
 pub(crate) use long_messages::TWEAK as LONG_MESSAGES_TWEAK;
+pub(crate) use multi_voice::{JOIN as MULTI_VOICE_JOIN, LOCKS as MULTI_VOICE_LOCKS, TWEAK as MULTI_VOICE_TWEAK};
 pub(crate) use experiments::TWEAK as EXPERIMENTS_TWEAK;
 pub(crate) use no_f1::{
     FOCUS_KEY, FOCUS_PRESS, KEY_TEST as NO_F1_KEY_TEST, TWEAK as NO_F1_TWEAK, focus_answer,
@@ -77,6 +79,7 @@ const CLIENT_TWEAKS: &[&ClientTweak] = &[
     &no_system_badge::CLIENT,
     &custom_idle::CLIENT,
     &disable_call_idle::CLIENT,
+    &multi_voice::CLIENT,
     &no_rpc::CLIENT,
     &platform_spoofer::CLIENT,
     &no_middle_click_open::CLIENT,
