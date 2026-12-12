@@ -58,6 +58,15 @@ struct Entry {
     built: Option<Built>,
 }
 
+impl Entry {
+    /// The message built with the translation from the message at `msg`,
+    /// the one its row is given now, if it is kept. A new message from
+    /// Phoenix (a reaction) is built again with the same translation.
+    fn built_from(&self, msg: *const u8) -> Option<&Built> {
+        self.built.as_ref().filter(|row| row.matches(msg))
+    }
+}
+
 #[derive(Default)]
 struct State {
     handler: Option<(u64, Handler)>,
@@ -238,35 +247,41 @@ fn invoke(key: Message, source: Arc<str>) {
     }
 }
 
-/// The translation the row of message `id`, whose text is `source`, draws
-/// in `channel`, and the message already built with it, if there is one.
-fn row_translation(id: u64, channel: u64, source: &str) -> Option<(Arc<str>, Option<Built>)> {
+/// What `draw` makes of the translation the row of message `id`, whose
+/// text is `source`, draws in `channel`, and of its entry, if there is one.
+fn row_translation<T>(id: u64, channel: u64, source: &str, draw: impl FnOnce(&Arc<str>, &Entry) -> T) -> Option<T> {
     if !registered() {
         return None;
     }
     let account = send::account()?;
     let state = state();
-    state.entries.iter().find_map(|(key, entry)| {
+    let (translation, entry) = state.entries.iter().find_map(|(key, entry)| {
+        let translation = entry.translation.as_ref()?;
         (key.id == id
             && key.account == account
             && key.channel == channel
             && entry.source.as_ref() == source
             && !policy::channel_protected(key.channel))
-        .then(|| entry.translation.clone().map(|translation| (translation, entry.built)))
-        .flatten()
-    })
+        .then_some((translation, entry))
+    })?;
+    Some(draw(translation, entry))
 }
 
 /// Keeps `built`, made with `translation`, for the row of message `id`.
 fn keep_built(id: u64, translation: &Arc<str>, built: Built) {
-    let mut state = state();
-    if let Some(entry) = state
-        .entries
-        .iter_mut()
-        .find(|(key, entry)| key.id == id && entry.translation.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, translation)))
-        .map(|(_, entry)| entry)
-    {
-        entry.built = Some(built);
+    state().keep_built(id, translation, built);
+}
+
+impl State {
+    fn keep_built(&mut self, id: u64, translation: &Arc<str>, built: Built) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|(key, entry)| key.id == id && entry.translation.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, translation)))
+            .map(|(_, entry)| entry)
+        {
+            entry.built = Some(built);
+        }
     }
 }
 
@@ -288,4 +303,36 @@ fn replacement(id: u64, source: &str) -> Option<Arc<str>> {
         .then(|| entry.translation.clone())
         .flatten()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projection::TestMessage;
+
+    #[test]
+    fn a_translated_row_is_built_again_when_phoenix_gives_it_a_new_message() {
+        let original = TestMessage::new();
+        let reacted = TestMessage::new();
+        let translation: Arc<str> = Arc::from("hello");
+        let mut state = State::default();
+        let key = Message { account: 1, channel: 2, id: 3 };
+        state.entries.insert(
+            key,
+            Entry { source: Arc::from("hola"), request: 1, translation: Some(Arc::clone(&translation)), built: None },
+        );
+        state.keep_built(3, &translation, original.rebuilt());
+        let entry = &state.entries[&key];
+        assert!(entry.built_from(original.ptr()).is_some());
+        // A reaction: the copy has the old message's reactions.
+        assert!(entry.built_from(reacted.ptr()).is_none());
+        state.keep_built(3, &translation, reacted.rebuilt());
+        let entry = &state.entries[&key];
+        assert!(entry.built_from(reacted.ptr()).is_some());
+        assert!(entry.translation.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &translation)));
+        assert_eq!((original.weak(), reacted.weak()), (1, 2));
+        // A row built with an older translation is not kept.
+        state.keep_built(3, &Arc::from("hello"), original.rebuilt());
+        assert!(state.entries[&key].built_from(reacted.ptr()).is_some());
+    }
 }

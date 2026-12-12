@@ -500,6 +500,19 @@ struct LateRow {
     built: Option<Option<projection::RebuiltRow>>,
 }
 
+impl LateRow {
+    /// The message rebuilt for this row from the message at `msg`, the one
+    /// it is given now: `Some(None)` if rebuilding failed, `None` if it is
+    /// to be rebuilt. A new message from Phoenix (a reaction) is rebuilt
+    /// with the plaintext kept.
+    fn built_from(&self, msg: *const u8) -> Option<Option<&projection::RebuiltRow>> {
+        match &self.built {
+            Some(Some(row)) if !row.matches(msg) => None,
+            built => built.as_ref().map(Option::as_ref),
+        }
+    }
+}
+
 /// Most envelopes revealed late that are kept.
 const MOST_LATE: usize = 256;
 
@@ -603,23 +616,21 @@ pub(crate) unsafe fn prepare_row(
         let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
         let digest = late_digest(&late, content)?;
         let entry = late.get_mut(&digest)?;
-        let built = entry.rows.entry(id).or_default().built;
-        match built {
-            Some(Some(row)) if row.matches(msg) => {
-                drop(late);
-                return unsafe { row.swap(this, prepared) };
-            }
+        match entry.rows.entry(id).or_default().built_from(msg) {
+            Some(Some(row)) => return unsafe { row.swap(this, prepared) },
             Some(None) => return None,
-            _ => (digest, entry.text.clone()),
+            None => {}
         }
+        (digest, entry.text.clone())
     };
     let built = unsafe {
         projection::rebuild_with_text(ops, msg, row_ctx, app_cx, channel, id, author, &text, projection::Leave::default())
     };
+    let guard = built.as_ref().and_then(|row| unsafe { row.swap(this, prepared) });
     if let Some(entry) = LATE.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&digest) {
         entry.rows.entry(id).or_default().built = Some(built);
     }
-    unsafe { built?.swap(this, prepared) }
+    guard
 }
 
 /// Replaces any cached placeholder (such as `"📎 Decrypting…"`) for `envelope`
@@ -1017,5 +1028,23 @@ mod tests {
         );
         assert!(whole.ends_with(b"\0tail"));
         assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn a_late_row_is_rebuilt_when_phoenix_gives_it_a_new_message() {
+        let original = projection::TestMessage::new();
+        let reacted = projection::TestMessage::new();
+        let mut row = LateRow::default();
+        assert!(row.built_from(original.ptr()).is_none());
+        row.built = Some(Some(original.rebuilt()));
+        assert!(matches!(row.built_from(original.ptr()), Some(Some(_))));
+        // A reaction: the copy has the old message's reactions.
+        assert!(row.built_from(reacted.ptr()).is_none());
+        row.built = Some(Some(reacted.rebuilt()));
+        assert_eq!(original.weak(), 1);
+        assert!(matches!(row.built_from(reacted.ptr()), Some(Some(_))));
+        // A failed rebuild is not tried again on every draw.
+        row.built = Some(None);
+        assert!(matches!(row.built_from(reacted.ptr()), Some(None)));
     }
 }

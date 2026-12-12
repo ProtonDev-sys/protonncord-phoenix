@@ -412,6 +412,19 @@ struct Entry {
     used: u64,
 }
 
+impl Entry {
+    /// The message rebuilt with `answer` from the message at `msg`, the one
+    /// its row is given now, if it is kept. A new message from Phoenix (a
+    /// reaction) is rebuilt with the same answer: renderers are not asked
+    /// again for what they already answered.
+    fn drawn_from(&self, answer: &Arc<Answer>, msg: *const u8) -> Option<&projection::RebuiltRow> {
+        self.drawn
+            .as_ref()
+            .filter(|(shown, row)| Arc::ptr_eq(shown, answer) && row.matches(msg))
+            .map(|(_, row)| row)
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     entries: HashMap<u64, Entry>,
@@ -738,44 +751,35 @@ pub(crate) unsafe fn prepare_row(
     let (id, answer) = unsafe { observe(msg)? };
     let answer = answer?;
     let text = answer.text.as_deref()?;
-    let drawn = {
+    {
         let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        cache
-            .entries
-            .get(&id)
-            .and_then(|entry| entry.drawn.as_ref())
-            .filter(|(shown, row)| Arc::ptr_eq(shown, &answer) && row.matches(msg))
-            .map(|&(_, row)| row)
-    };
-    let row = match drawn {
-        Some(drawn) => drawn,
-        None => {
-            let layout = projection::message_layout();
-            let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
-            let author = unsafe {
-                msg.add(layout.author).cast::<*const u8>().read().add(layout.user_id).cast::<u64>().read()
-            };
-            let built = unsafe {
-                projection::rebuild_with_text(
-                    ops,
-                    msg,
-                    row_ctx,
-                    app_cx,
-                    channel,
-                    id,
-                    author,
-                    text,
-                    projection::Leave { media: answer.hide_media, stickers: answer.hide_stickers },
-                )?
-            };
-            let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = cache.entries.get_mut(&id) {
-                entry.drawn = Some((Arc::clone(&answer), built));
-            }
-            built
+        if let Some(row) = cache.entries.get(&id).and_then(|entry| entry.drawn_from(&answer, msg)) {
+            return unsafe { row.swap(this, prepared) };
         }
+    }
+    let layout = projection::message_layout();
+    let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
+    let author =
+        unsafe { msg.add(layout.author).cast::<*const u8>().read().add(layout.user_id).cast::<u64>().read() };
+    let built = unsafe {
+        projection::rebuild_with_text(
+            ops,
+            msg,
+            row_ctx,
+            app_cx,
+            channel,
+            id,
+            author,
+            text,
+            projection::Leave { media: answer.hide_media, stickers: answer.hide_stickers },
+        )?
     };
-    unsafe { row.swap(this, prepared) }
+    let guard = unsafe { built.swap(this, prepared) };
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = cache.entries.get_mut(&id) {
+        entry.drawn = Some((Arc::clone(&answer), built));
+    }
+    guard
 }
 
 #[cfg(test)]
@@ -952,5 +956,29 @@ mod tests {
     fn the_revision_follows_the_text() {
         assert_ne!(fnv(1, b"a"), fnv(1, b"b"));
         assert_eq!(fnv(1, b"a"), fnv(1, b"a"));
+    }
+
+    #[test]
+    fn a_rendered_row_is_rebuilt_with_the_same_answer_when_phoenix_gives_it_a_new_message() {
+        let original = projection::TestMessage::new();
+        let reacted = projection::TestMessage::new();
+        let answer = Arc::new(Answer { text: Some("drawn".into()), ..Answer::default() });
+        let mut entry = Entry {
+            revision: 1,
+            asked: 0,
+            pending: false,
+            answer: Some(Arc::clone(&answer)),
+            drawn: Some((Arc::clone(&answer), original.rebuilt())),
+            used: 0,
+        };
+        assert!(entry.drawn_from(&answer, original.ptr()).is_some());
+        // A reaction: the copy has the old message's reactions.
+        assert!(entry.drawn_from(&answer, reacted.ptr()).is_none());
+        entry.drawn = Some((Arc::clone(&answer), reacted.rebuilt()));
+        assert!(entry.drawn_from(&answer, reacted.ptr()).is_some());
+        assert_eq!(original.weak(), 1);
+        // A new answer is drawn rebuilt too.
+        let other = Arc::new(Answer { text: Some("drawn".into()), ..Answer::default() });
+        assert!(entry.drawn_from(&other, reacted.ptr()).is_none());
     }
 }
