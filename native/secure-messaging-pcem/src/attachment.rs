@@ -81,41 +81,140 @@ fn valid_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
     ((1..=32_768).contains(&width) && (1..=32_768).contains(&height)).then_some((width, height))
 }
 
-/// Identify photos before treating an ISO media container as a movie.
+/// A big-endian number of at most 8 bytes.
+fn number(bytes: &[u8]) -> usize {
+    usize::try_from(bytes.iter().fold(0u64, |n, &byte| (n << 8) | u64::from(byte))).unwrap_or(usize::MAX)
+}
+
+/// The boxes of ISO media data, as `(type, body)`. A box whose size is 0
+/// ("to the end") or runs past the data ends with the data: a file may be
+/// given by its first bytes only.
+fn boxes(mut data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    std::iter::from_fn(move || {
+        let kind: [u8; 4] = data.get(4..8)?.try_into().ok()?;
+        let (header, size) = match number(data.get(..4)?) {
+            0 => (8, usize::MAX),
+            // Size 1: a 64-bit size follows the type, unless the data ends first.
+            1 => data.get(8..16).map_or((data.len(), usize::MAX), |large| (16, number(large))),
+            size => (8, size),
+        };
+        if size < header {
+            return None;
+        }
+        let end = size.min(data.len());
+        let body = data.get(header..end)?;
+        data = &data[end..];
+        Some((kind, body))
+    })
+}
+
+/// The body of the first `kind` box in `data`.
+fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    boxes(data).find(|(found, _)| found == kind).map(|(_, body)| body)
+}
+
+/// The major and compatible brands of the `ftyp` box an ISO media file starts with.
+fn ftyp(bytes: &[u8]) -> Option<([u8; 4], &[[u8; 4]])> {
+    let (kind, body) = boxes(bytes).next()?;
+    let major: [u8; 4] = body.get(..4)?.try_into().ok()?;
+    // A 4-byte minor version comes between them.
+    (&kind == b"ftyp").then(|| (major, body.get(8..).unwrap_or_default().as_chunks::<4>().0))
+}
+
+/// Photos in an ISO media container, which would otherwise be taken for a movie.
 fn iso_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.get(4..8)? != b"ftyp" {
-        return None;
-    }
-    match bytes.get(8..12)? {
+    let (major, compatible) = ftyp(bytes)?;
+    let has = |brand: &[u8; 4]| compatible.contains(brand);
+    match &major {
         b"avif" | b"avis" => Some("image/avif"),
         b"heic" | b"heix" => Some("image/heic"),
-        b"mif1" => {
-            // Generic HEIF brand. Compatible brands follow the minor version.
-            let end = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
-            let mut brands = bytes.get(16..end)?.chunks_exact(4);
-            if brands.clone().any(|b| matches!(b, b"avif" | b"avis")) {
-                Some("image/avif")
-            } else if brands.any(|b| matches!(b, b"heic" | b"heix")) {
-                Some("image/heic")
-            } else {
-                Some("image/heif")
-            }
-        }
+        // The generic HEIF brand: the compatible brands name the codec.
+        b"mif1" if has(b"avif") || has(b"avis") => Some("image/avif"),
+        b"mif1" if has(b"heic") || has(b"heix") => Some("image/heic"),
+        b"mif1" => Some("image/heif"),
         _ => None,
     }
 }
 
-/// The upload host and the plugin must agree on the type sealed in file metadata.
+/// The type of an ISO media file (MP4, MOV, M4A, HEIF or AVIF) from its
+/// brands. The host types uploads and the plugin types opened files with it,
+/// so the type a file is sealed with is the one it is shown as.
 pub fn iso_media_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.get(4..8)? != b"ftyp" {
-        return None;
-    }
-    let brand = bytes.get(8..12)?;
-    Some(iso_image_mime(bytes).unwrap_or(match brand {
+    let (major, _) = ftyp(bytes)?;
+    Some(iso_image_mime(bytes).unwrap_or(match &major {
         b"M4A " | b"M4B " => "audio/mp4",
         b"qt  " => "video/quicktime",
         _ => "video/mp4",
     }))
+}
+
+/// A HEIF or AVIF picture's `(width, height)` as shown: its primary item's
+/// size, turned by that item's rotation. iPhone photos list their tiles' and
+/// thumbnail's sizes before it. A file whose primary item cannot be followed
+/// is taken to be its largest size.
+fn heif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // `meta` is a full box: a version and flags come before its children.
+    let meta = child(bytes, b"meta")?.get(4..)?;
+    let iprp = child(meta, b"iprp")?;
+    let ipco = child(iprp, b"ipco")?;
+    let shown = primary_item(meta).and_then(|item| {
+        let indices = boxes(iprp)
+            .filter(|(kind, _)| kind == b"ipma")
+            .find_map(|(_, ipma)| properties(ipma, item))?;
+        let (mut size, mut turned) = (None, false);
+        // Indices count `ipco`'s children from 1.
+        for (kind, body) in indices.filter_map(|index| boxes(ipco).nth(index.checked_sub(1)?)) {
+            match &kind {
+                b"ispe" => size = size.or(ispe(body)),
+                // Angles 1 and 3 are quarter turns.
+                b"irot" => turned = body.first().is_some_and(|angle| angle & 1 == 1),
+                _ => {}
+            }
+        }
+        size.map(|(width, height)| if turned { (height, width) } else { (width, height) })
+    });
+    shown.or_else(|| {
+        boxes(ipco)
+            .filter(|(kind, _)| kind == b"ispe")
+            .filter_map(|(_, body)| ispe(body))
+            .max_by_key(|&(width, height)| u64::from(width) * u64::from(height))
+    })
+}
+
+/// The ID `pitm` gives the primary item: 16 bits in version 0, 32 in version 1.
+fn primary_item(meta: &[u8]) -> Option<usize> {
+    let pitm = child(meta, b"pitm")?;
+    match pitm.first()? {
+        0 => pitm.get(4..6).map(number),
+        1 => pitm.get(4..8).map(number),
+        _ => None,
+    }
+}
+
+/// The `ipco` indices of the properties `ipma` gives `item`. Item IDs are 16
+/// bits before version 1. An index is 7 bits, or 15 with flag 1, under a bit
+/// that marks the property essential.
+fn properties(ipma: &[u8], item: usize) -> Option<impl Iterator<Item = usize>> {
+    let id_len = if *ipma.first()? < 1 { 2 } else { 4 };
+    let index_len = if ipma.get(3)? & 1 == 1 { 2 } else { 1 };
+    let mut entries = ipma.get(8..)?;
+    for _ in 0..number(ipma.get(4..8)?) {
+        let (id, rest) = entries.split_at_checked(id_len)?;
+        let (count, rest) = rest.split_first()?;
+        let (indices, rest) = rest.split_at_checked(usize::from(*count) * index_len)?;
+        if number(id) == item {
+            let essential: usize = 1 << (8 * index_len - 1);
+            return Some(indices.chunks_exact(index_len).map(move |index| number(index) & !essential));
+        }
+        entries = rest;
+    }
+    None
+}
+
+/// The size an `ispe` property gives, after its version and flags.
+fn ispe(body: &[u8]) -> Option<(u32, u32)> {
+    let side = |at: usize| Some(u32::from_be_bytes(body.get(at..at + 4)?.try_into().ok()?));
+    valid_dimensions(side(4)?, side(8)?)
 }
 
 /// Extracts `(width, height)` from PNG, GIF, WebP, JPEG, BMP, AVIF or HEIF headers without decoding pixels.
@@ -161,7 +260,7 @@ pub fn encoded_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     if iso_image_mime(bytes).is_some() {
-        return ispe_dimensions(bytes, 0);
+        return heif_dimensions(bytes);
     }
     if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
         let mut offset = 2usize;
@@ -358,50 +457,6 @@ fn webm_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         None
     }
     scan(&bytes[..bytes.len().min(256 * 1024)], 0)
-}
-
-fn ispe_dimensions(mut slice: &[u8], depth: u8) -> Option<(u32, u32)> {
-    if depth > 6 {
-        return None;
-    }
-    while slice.len() >= 8 {
-        let mut size = u32::from_be_bytes(slice[0..4].try_into().ok()?) as usize;
-        let kind = &slice[4..8];
-        let header = if size == 1 {
-            if slice.len() < 16 {
-                return None;
-            }
-            size = usize::try_from(u64::from_be_bytes(slice[8..16].try_into().ok()?)).ok()?;
-            16
-        } else if size == 0 {
-            size = slice.len();
-            8
-        } else {
-            8
-        };
-        if size < header || size > slice.len() {
-            return None;
-        }
-        let body = &slice[header..size];
-        if kind == b"ispe" && body.len() >= 12 {
-            let w = u32::from_be_bytes(body[4..8].try_into().ok()?);
-            let h = u32::from_be_bytes(body[8..12].try_into().ok()?);
-            if let Some(dims) = valid_dimensions(w, h) {
-                return Some(dims);
-            }
-        } else if kind == b"meta" && body.len() >= 4 {
-            // `meta` is a FullBox (4-byte version+flags) before child boxes.
-            if let Some(dims) = ispe_dimensions(&body[4..], depth + 1) {
-                return Some(dims);
-            }
-        } else if matches!(kind, b"iprp" | b"ipco") {
-            if let Some(dims) = ispe_dimensions(body, depth + 1) {
-                return Some(dims);
-            }
-        }
-        slice = &slice[size..];
-    }
-    None
 }
 
 #[derive(Deserialize, Serialize)]

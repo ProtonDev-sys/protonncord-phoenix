@@ -2192,7 +2192,7 @@ fn effective_mime(declared: &str, name: &str, bytes: &[u8]) -> String {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    // Older hosts tagged HEIF photos as MP4 before sealing them.
+    // Older hosts sealed HEIF photos and M4A audio as MP4 video.
     if matches!(base.as_str(), "" | "application/octet-stream" | "binary/octet-stream" | "video/mp4")
         && let Some(mime) = pcem::attachment::iso_media_mime(bytes)
     {
@@ -2545,7 +2545,10 @@ mod menu_tests {
 
     #[test]
     fn encrypted_photo_keeps_its_type_and_dimensions_even_with_an_old_mp4_label() {
-        let mut photo = *b"\0\0\0\x14ftypheix\0\0\0\0mif1\0\0\0\x14ispe\0\0\0\0\0\0\x02\x80\0\0\x01\xe0";
+        // `meta` > `iprp` > `ipco` > one 640x480 `ispe`.
+        let ipco = b"\0\0\0\x1cipco\0\0\0\x14ispe\0\0\0\0\0\0\x02\x80\0\0\x01\xe0";
+        let meta = [b"\0\0\0\x30meta\0\0\0\0\0\0\0\x24iprp".as_slice(), ipco].concat();
+        let mut photo = [b"\0\0\0\x14ftypheix\0\0\0\0mif1".as_slice(), &meta].concat();
         for (brand, expected) in [(b"heix", "image/heic"), (b"heic", "image/heic"), (b"avif", "image/avif")] {
             photo[8..12].copy_from_slice(brand);
             let mime = effective_mime("video/mp4", "photo.bin", &photo);
@@ -2557,7 +2560,7 @@ mod menu_tests {
             assert_eq!(opened[0].mime, expected);
             assert_eq!(opened[0].width.zip(opened[0].height), Some((640, 480)));
             assert!(opened[0].spoiler);
-            assert_eq!(opened[0].data.as_slice(), photo);
+            assert_eq!(opened[0].data.as_slice(), &photo[..]);
         }
     }
 

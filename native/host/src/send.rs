@@ -2713,5 +2713,19 @@ mod tests {
         assert_eq!(request_paths(request.as_ptr() as usize), [path.as_str()]);
     }
 
+    #[test]
+    fn photos_and_audio_in_iso_media_are_not_taken_for_movies() {
+        assert_eq!(sniff(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic"), Some("image/heic"));
+        assert_eq!(sniff(b"\0\0\0\x14ftypmif1\0\0\0\0heic"), Some("image/heic"));
+        assert_eq!(sniff(b"\0\0\0\x14ftypmif1\0\0\0\0mif1"), Some("image/heif"));
+        assert_eq!(sniff(b"\0\0\0\x18ftypavif\0\0\0\0mif1avif"), Some("image/avif"));
+        assert_eq!(sniff(b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif"), Some("image/avif"));
+        assert_eq!(sniff(b"\0\0\0\x18ftypM4A \0\0\0\0M4A isom"), Some("audio/mp4"));
+        assert_eq!(sniff(b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2"), Some("video/mp4"));
+        assert_eq!(sniff(b"\0\0\0\x14ftypqt  \0\0\x02\0qt  "), Some("video/quicktime"));
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), Some("image/png"));
+        assert_eq!(sniff(b"\0\0\0\x07ftypheic"), None);
+    }
+
 
 }
