@@ -25,7 +25,7 @@
 //! `sub rsp, 0x28; cmp dword [rcx], 1; jne; cmp [rcx + 8], rdx; jne;
 //! mov [rsp + 0x20], r9; mov r9b, 1; call`, in 0.1.0.2208 and 0.1.0.2498.
 
-use crate::{policy, session, sites::Site, tweaks::Tweak};
+use crate::{policy, session, tweaks::Tweak};
 use protoncord_hook::Image;
 use protoncord_phoenix_api::{
     DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, MAX_CHAT_EDIT, NOT_FOUND, OK, Status, UNSUPPORTED,
@@ -41,8 +41,26 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const TWEAK: Tweak =
-    Tweak { title: "Moving chat", sites: &["chat_pane_jump", "chat_pane_render"], find, check, install };
+pub(crate) const TWEAK: Tweak = Tweak {
+    title: "Moving chat",
+    sites: &["chat_pane_jump"],
+    find: |image| vec![locate(image)],
+    check: check_jump,
+    install: |_, sites| {
+        PANE_JUMP.store(sites[0], Ordering::Release);
+        Ok(())
+    },
+};
+
+// Reactions can use the rendered pane even on a build where jumping to a
+// message is unavailable. Keep the two sites in their original cache order.
+pub(crate) const PANE: Tweak = Tweak {
+    title: "Chat pane",
+    sites: &["chat_pane_render"],
+    find: |image| vec![locate_render(image)],
+    check: check_render,
+    install: install_render,
+};
 
 /// The end of the name of the closure the pane's jump spawns; the name
 /// starts with `<` and the pane's crate, which moved between builds.
@@ -83,6 +101,12 @@ pub(crate) fn shown() -> Option<u64> {
 thread_local! {
     /// The pane and its context the render was last given, on the UI thread.
     static RENDERED: Cell<Option<(usize, [usize; 5])>> = const { Cell::new(None) };
+}
+
+/// The same UI-thread context for plugin reactions and navigation. Callers
+/// must still check that the pane is alive before using it.
+pub(crate) fn rendered_context() -> Option<[usize; 5]> {
+    RENDERED.with(Cell::get).map(|(_, context)| context)
 }
 
 /// The functions that call `function`.
@@ -144,33 +168,30 @@ fn locate_render(image: &Image) -> Result<usize, String> {
     only(functions, "function naming the chat pane")
 }
 
-fn find(image: &Image) -> Vec<Site> {
-    vec![locate(image), locate_render(image)]
-}
-
-/// The code at the cached sites: the jump guarded as it was, and the
-/// render a function that names the pane. The cache is of this very build,
-/// so a search again would only find the same two.
-fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let &[jump, render] = sites else { return Err("moving chat has 2 sites".into()) };
+fn check_jump(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let &[jump] = sites else { return Err("expected a chat jump".into()) };
     let guarded = image.read(jump, GUARDED.len()).is_some_and(|bytes| {
         bytes.iter().zip(GUARDED).all(|(&byte, wanted)| wanted.is_none_or(|wanted| wanted == byte))
     });
     if !guarded {
         return Err("the pane's jump changed".into());
     }
+    Ok(())
+}
+
+fn check_render(image: &Image, sites: &[usize]) -> Result<(), String> {
+    let &[render] = sites else { return Err("expected a chat pane render".into()) };
     if crate::code::loads_text(image, render, PANE_ID).is_none() {
         return Err("the pane's render changed".into());
     }
     Ok(())
 }
 
-unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
+unsafe fn install_render(image: &Image, sites: &[usize]) -> Result<(), String> {
     // SAFETY: the caller guarantees no thread runs the render; the detour
     // has its signature.
-    let original = unsafe { protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(render_detour, 4))? };
+    let original = unsafe { protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(render_detour, 4))? };
     RENDER.store(original, Ordering::Release);
-    PANE_JUMP.store(sites[0], Ordering::Release);
     Ok(())
 }
 
@@ -178,11 +199,9 @@ type Render = unsafe extern "C" fn(usize, usize, usize, *const [usize; 5]) -> us
 
 /// The pane's render: keeps the pane and its context, then renders.
 unsafe extern "C" fn render_detour(out: usize, pane: usize, window: usize, context: *const [usize; 5]) -> usize {
-    if !context.is_null() {
-        // SAFETY: Phoenix's own `&mut Context`, five words.
-        let words = unsafe { context.read() };
-        RENDERED.with(|rendered| rendered.set(Some((pane, words))));
-    }
+    // SAFETY: Phoenix's own `&mut Context`, five words, if present.
+    let rendered = unsafe { context.as_ref() }.map(|words| (pane, *words));
+    RENDERED.with(|last| last.set(rendered));
     SHOWN.store(shown_channel(pane).unwrap_or(0), Ordering::Release);
     // SAFETY: installed only once RENDER holds the original.
     let original: Render = unsafe { std::mem::transmute(RENDER.load(Ordering::Acquire)) };
@@ -483,6 +502,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reactions_see_only_the_last_pane_rendered_on_this_thread() {
+        let first = [1, 2, 3, 4, 5];
+        let second = [1, 6, 7, 8, 9];
+        RENDERED.with(|last| {
+            let previous = last.replace(Some((10, first)));
+            assert_eq!(rendered_context(), Some(first));
+            assert_eq!(std::thread::spawn(rendered_context).join().unwrap(), None);
+            last.set(Some((11, second)));
+            assert_eq!(rendered_context(), Some(second));
+            last.set(None);
+            assert_eq!(rendered_context(), None);
+            last.set(previous);
+        });
+    }
+
+    #[test]
     fn history_queries_become_paths() {
         assert_eq!(history_path(5, "{}"), Ok("/channels/5/messages?limit=50".into()));
         assert_eq!(history_path(5, r#"{"after":"7","limit":10}"#), Ok("/channels/5/messages?limit=10&after=7".into()));
@@ -549,7 +584,8 @@ mod tests {
             let image = Image::open(&path, None).unwrap();
             let jump = locate(&image).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             let render = locate_render(&image).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-            check(&image, &[jump, render]).unwrap();
+            (TWEAK.check)(&image, &[jump]).unwrap();
+            (PANE.check)(&image, &[render]).unwrap();
             eprintln!("{}: pane jump {:#x}, render {:#x}", path.display(), jump - image.base(), render - image.base());
         }
     }
