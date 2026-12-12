@@ -393,6 +393,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 | `no-system-badge` | none | `discord: notifications` | No unread badge on the taskbar button. Turned off, the badge comes back with Discord's next change to it. |
 | `custom-idle` | minutes | `discord: interface` | Discord shows the account as idle after this many minutes without input, from 10 (Discord's own) to 1440, or never for `0`. |
 | `disable-call-idle` | none | `discord: interface` | A DM call is not ended after a few minutes alone in it. |
+| `multi-voice` | none | `discord: interface` | Each signed-in account can be in a voice call at once: joining a call on one account no longer hangs up another account's. Calls going on are left as they are when it is turned off. |
 | `no-rpc` | none | `discord: interface` | Other programs cannot reach Discord's local RPC: connections to its port are closed at once and its `discord-ipc` pipe takes no new clients. |
 | `platform` | `web`, `android`, `ios`, `xbox`, `playstation` or `vr` | `discord: requests` | Discord tells its servers it is that platform, from its next connection, so others see the account there. |
 | `always-trust` | none | `discord: interface` | Links to websites and applications open without the "Leaving Discord" dialog. The list of trusted sites is not changed. |
