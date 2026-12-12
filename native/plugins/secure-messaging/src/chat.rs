@@ -495,6 +495,12 @@ mod tests {
         assert!(state.conversations[CHAT].snapshot == current);
         assert_eq!(selected(&state), [BOB, CAROL]);
         assert_eq!(state.channel_status(CHAT), ChannelStatus::Off);
+        // That explicit choice was made against the current roster. Turning
+        // encryption back on keeps it, without adding Dan by default.
+        let mut enabled = state.clone();
+        enabled.enable_chat(CHAT, current).unwrap();
+        assert_eq!(enabled.channel_status(CHAT), ChannelStatus::On);
+        assert_eq!(selected(&enabled), [BOB, CAROL]);
         // Bob left: he drops out, and Dan, never chosen, stays out.
         state.change_recipient(CHAT, group(&[CAROL, DAN]), CAROL, true).unwrap();
         assert_eq!(selected(&state), [CAROL]);
