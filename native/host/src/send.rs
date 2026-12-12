@@ -822,16 +822,8 @@ fn mime_of(entry: usize, data: &[u8]) -> String {
 /// The type of an uploaded file, from its first bytes: Phoenix may have
 /// converted an image to another format than its name says.
 fn sniff(data: &[u8]) -> Option<&'static str> {
-    if data.get(4..8) == Some(b"ftyp") {
-        if let Some(brand) = data.get(8..12) {
-            if matches!(brand, b"avif" | b"avis") {
-                return Some("image/avif");
-            }
-            if brand == b"qt  " {
-                return Some("video/quicktime");
-            }
-        }
-        return Some("video/mp4");
+    if let Some(mime) = protonncord_pcem::attachment::iso_media_mime(data) {
+        return Some(mime);
     }
     let signatures: [(&[u8], usize, &str); 7] = [
         (b"\x89PNG\r\n\x1a\n", 0, "image/png"),

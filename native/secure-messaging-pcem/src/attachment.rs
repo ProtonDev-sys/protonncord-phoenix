@@ -81,7 +81,44 @@ fn valid_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
     ((1..=32_768).contains(&width) && (1..=32_768).contains(&height)).then_some((width, height))
 }
 
-/// Extracts `(width, height)` from PNG, GIF, WebP, JPEG, BMP, or AVIF headers without decoding pixels.
+/// Identify photos before treating an ISO media container as a movie.
+fn iso_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    match bytes.get(8..12)? {
+        b"avif" | b"avis" => Some("image/avif"),
+        b"heic" | b"heix" => Some("image/heic"),
+        b"mif1" => {
+            // Generic HEIF brand. Compatible brands follow the minor version.
+            let end = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
+            let mut brands = bytes.get(16..end)?.chunks_exact(4);
+            if brands.clone().any(|b| matches!(b, b"avif" | b"avis")) {
+                Some("image/avif")
+            } else if brands.any(|b| matches!(b, b"heic" | b"heix")) {
+                Some("image/heic")
+            } else {
+                Some("image/heif")
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The upload host and the plugin must agree on the type sealed in file metadata.
+pub fn iso_media_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    let brand = bytes.get(8..12)?;
+    Some(iso_image_mime(bytes).unwrap_or(match brand {
+        b"M4A " | b"M4B " => "audio/mp4",
+        b"qt  " => "video/quicktime",
+        _ => "video/mp4",
+    }))
+}
+
+/// Extracts `(width, height)` from PNG, GIF, WebP, JPEG, BMP, AVIF or HEIF headers without decoding pixels.
 pub fn encoded_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
@@ -123,13 +160,8 @@ pub fn encoded_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             return valid_dimensions(w, h);
         }
     }
-    if bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1" | b"heic")
-    {
-        if let Some(dims) = ispe_dimensions(bytes, 0) {
-            return Some(dims);
-        }
+    if iso_image_mime(bytes).is_some() {
+        return ispe_dimensions(bytes, 0);
     }
     if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
         let mut offset = 2usize;
