@@ -539,6 +539,10 @@ pub type DecryptFn = unsafe extern "C" fn(*mut c_void, u64, PcStr, *const TextSi
 pub type EditFn = unsafe extern "C" fn(*mut c_void, u64, u64, u64, PcStr, *const TextSinkV1) -> u8;
 pub type ProjectFn =
     unsafe extern "C" fn(*mut c_void, u64, u64, u64, PcStr, *const TextSinkV1) -> u8;
+/// Writes plain text for one notification and returns 1, or returns 0 for
+/// no preview. The IDs are the account, channel, message and author.
+pub type NotificationPreviewFn =
+    unsafe extern "C" fn(*mut c_void, u64, u64, u64, u64, PcStr, *const TextSinkV1) -> u8;
 /// A file the user attached to a message, as handed to a [`SealFilesFn`].
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -594,6 +598,8 @@ pub type MessagingSetDecryptorFn =
     unsafe extern "C" fn(*mut c_void, Option<DecryptFn>, *mut c_void) -> Status;
 pub type MessagingSetProjectorFn =
     unsafe extern "C" fn(*mut c_void, Option<ProjectFn>, *mut c_void) -> Status;
+pub type MessagingSetNotificationPreviewFn =
+    unsafe extern "C" fn(*mut c_void, Option<NotificationPreviewFn>, *mut c_void) -> Status;
 pub type MessagingServeMediaFn = unsafe extern "C" fn(
     *mut c_void,
     u64,
@@ -673,6 +679,8 @@ pub struct MessagingApiV1 {
     pub serve_opened: MessagingServeOpenedFn,
     pub discard_opened: MessagingDiscardOpenedFn,
     pub reproject: MessagingReprojectFn,
+    /// Appended after `reproject`. Check `struct_size` first.
+    pub set_notification_preview: MessagingSetNotificationPreviewFn,
 }
 
 #[repr(C)]
@@ -2236,6 +2244,7 @@ struct Editor {
 }
 type Decryptor = Box<dyn Fn(u64, &str) -> Option<String> + Send + Sync>;
 type Projector = Box<dyn Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync>;
+type NotificationPreview = Box<dyn Fn(u64, u64, u64, u64, &str) -> Option<String> + Send + Sync>;
 type FileSealer = Box<dyn Fn(u64, u64, &str, &[FileToSeal]) -> Option<SealedFiles> + Send + Sync>;
 type Forwarder = Box<dyn Fn(u64, u64, &str) -> Option<SealedFiles> + Send + Sync>;
 
@@ -2275,6 +2284,42 @@ unsafe extern "C" fn project_trampoline(
             }
             _ => 0,
         }
+    })
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn notification_preview_trampoline(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: u64,
+    author: u64,
+    envelope: PcStr,
+    sink: *const TextSinkV1,
+) -> u8 {
+    catch_boundary(|| {
+        // SAFETY: the host returns the registered user pointer and lends
+        // the envelope and sink for this call.
+        let preview = unsafe { &*user.cast::<NotificationPreview>() };
+        let Some(sink) = (unsafe { sink.as_ref() }) else {
+            return 0;
+        };
+        let Ok(envelope) = (unsafe { envelope.as_str() }) else {
+            return 0;
+        };
+        let Some(text) = preview(account, channel, message, author, envelope) else {
+            return 0;
+        };
+        // SAFETY: the text stays alive through the write.
+        unsafe { (sink.write)(sink.context, PcStr::from_borrowed(&text)) };
+        // It is a decrypted message: nothing of it is left once it is written.
+        let mut text = text.into_bytes();
+        for byte in &mut text {
+            // SAFETY: every byte of the vector is writable.
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+        1
     })
     .unwrap_or(0)
 }
@@ -2809,6 +2854,45 @@ impl Messaging {
         status_result(unsafe { (self.table().reproject)(self.table().context, channel, message) })
     }
 
+    /// Registers a synchronous preview for one notification. The callback
+    /// receives the account, channel, message, author and encrypted envelope.
+    /// Return plain text only for that message, or `None` for no preview.
+    /// Use in-memory state only. Older hosts return `UNSUPPORTED`.
+    pub fn set_notification_preview(
+        self,
+        preview: impl Fn(u64, u64, u64, u64, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> Result<(), Status> {
+        if !self.holds(
+            std::mem::offset_of!(MessagingApiV1, set_notification_preview)
+                + size_of::<MessagingSetNotificationPreviewFn>(),
+        ) {
+            return Err(UNSUPPORTED);
+        }
+        // SAFETY: the table reaches this optional slot. Check that it was
+        // filled before reading it as a function pointer.
+        let register = unsafe {
+            (&raw const (*self.table).set_notification_preview)
+                .cast::<Option<MessagingSetNotificationPreviewFn>>()
+                .read()
+        }
+        .ok_or(UNSUPPORTED)?;
+        let boxed: Box<NotificationPreview> = Box::new(Box::new(preview));
+        let user = Box::into_raw(boxed);
+        // SAFETY: a successful registration keeps the callback alive for
+        // the plugin's lifetime. On failure the host retains no callback.
+        let status = unsafe {
+            register(
+                (*self.table).context,
+                Some(notification_preview_trampoline),
+                user.cast(),
+            )
+        };
+        if status != OK {
+            unsafe { drop(Box::from_raw(user)) };
+        }
+        status_result(status)
+    }
+
     /// Clears cached projections so visible encrypted messages re-project
     /// (for example after verifying a peer key).
     pub fn invalidate_projections(self) -> Result<(), Status> {
@@ -2946,6 +3030,63 @@ mod tests {
     }
 
     #[test]
+    fn notification_previews_require_a_present_and_populated_slot() {
+        unsafe extern "C" fn refuse(
+            _: *mut c_void,
+            _: Option<NotificationPreviewFn>,
+            _: *mut c_void,
+        ) -> Status {
+            DENIED
+        }
+
+        // Only the size and optional slot are read. Never form a reference
+        // to the other fields of this deliberately incomplete table.
+        let mut raw = std::mem::MaybeUninit::<MessagingApiV1>::zeroed();
+        let table = raw.as_mut_ptr();
+        let messaging = Messaging { table };
+        let register = || messaging.set_notification_preview(|_, _, _, _, _| None);
+        let full = size_of::<MessagingApiV1>() as u32;
+        let old = std::mem::offset_of!(MessagingApiV1, set_notification_preview) as u32;
+        // SAFETY: the storage covers the entire table. The callback must
+        // only be used once both the length and the pointer are valid.
+        unsafe { (&raw mut (*table).struct_size).write(full) };
+        assert_eq!(register(), Err(UNSUPPORTED));
+        unsafe {
+            (&raw mut (*table).set_notification_preview).write(refuse);
+            (&raw mut (*table).struct_size).write(old);
+        }
+        assert_eq!(register(), Err(UNSUPPORTED));
+        unsafe { (&raw mut (*table).struct_size).write(full) };
+        assert_eq!(register(), Err(DENIED));
+    }
+
+    #[test]
+    fn notification_previews_pass_the_row_identity_and_write_only_on_success() {
+        unsafe extern "C" fn collect(context: *mut c_void, text: PcStr) {
+            // SAFETY: the trampoline lends text to the String below.
+            unsafe { (*context.cast::<String>()).push_str(text.as_str().unwrap_or_default()) };
+        }
+        let mut output = String::new();
+        let sink = TextSinkV1 {
+            context: (&raw mut output).cast(),
+            write: collect,
+        };
+        let mut preview: NotificationPreview = Box::new(|account, channel, message, author, text| match text {
+            "missing" => None,
+            "panic" => panic!("preview failed"),
+            _ => Some(format!("{account}/{channel}/{message}/{author} {text}")),
+        });
+        // SAFETY: the callback, text and sink stay live for every call.
+        let mut show = |text| unsafe {
+            notification_preview_trampoline((&raw mut preview).cast(), 1, 2, 3, 4, PcStr::from_static(text), &sink)
+        };
+        assert_eq!(show("missing"), 0);
+        assert_eq!(show("panic"), 0);
+        assert_eq!(show("hello"), 1);
+        assert_eq!(output, "1/2/3/4 hello");
+    }
+
+    #[test]
     fn static_strings_round_trip() {
         // SAFETY: the string is static.
         assert_eq!(
@@ -2976,7 +3117,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MessagingApiV1, set_forwarder), 152);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, open_sealed), 160);
         assert_eq!(std::mem::offset_of!(MessagingApiV1, reproject), 184);
-        assert_eq!(size_of::<MessagingApiV1>(), 192);
+        assert_eq!(std::mem::offset_of!(MessagingApiV1, set_notification_preview), 192);
+        assert_eq!(size_of::<MessagingApiV1>(), 200);
         assert_eq!(size_of::<TranslationApiV1>(), 40);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, hide_bar), 16);
         assert_eq!(std::mem::offset_of!(QuestsApiV1, account), 24);

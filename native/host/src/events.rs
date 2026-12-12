@@ -1310,20 +1310,44 @@ fn events(raw: &Raw, account: u64, names: &mut Names, directory: &mut Directory)
 /// The tray icon notifications are shown from; Questify has its own.
 const NOTIFY_ICON: u32 = 0x4556_4e54;
 
+/// When each plugin, by its generation, showed its latest notifications.
+static SHOWN: Mutex<BTreeMap<u64, VecDeque<Instant>>> = Mutex::new(BTreeMap::new());
+
+/// The notifications `owner` showed within the last `BURST_WINDOW`.
+fn recent(shown: &mut BTreeMap<u64, VecDeque<Instant>>, owner: u64) -> &mut VecDeque<Instant> {
+    let times = shown.entry(owner).or_default();
+    while times.front().is_some_and(|time| time.elapsed() > BURST_WINDOW) {
+        times.pop_front();
+    }
+    times
+}
+
+/// Whether `owner` may show a notification now. Nothing is counted: only
+/// `notify` and `notify_quietly` count one.
+pub(crate) fn may_notify(owner: u64) -> bool {
+    recent(&mut SHOWN.lock().unwrap_or_else(PoisonError::into_inner), owner).len() < BURST
+}
+
 /// Shows a notification for a plugin and plays a sound of Windows' own.
 /// Under a test it is only logged: a notification shows on the user's
 /// desktop, not the test's.
 pub(crate) fn notify(owner: u64, plugin: &str, title: &str, body: &str, sound: &str, volume: u32) -> Result<(), i32> {
-    static SHOWN: Mutex<BTreeMap<u64, VecDeque<Instant>>> = Mutex::new(BTreeMap::new());
+    show(owner, plugin, title, body, sound, volume, false)
+}
+
+/// As `notify`, with no sound at all, for a notification shown in place of
+/// one of Phoenix's own: Phoenix plays its sound for the message itself.
+pub(crate) fn notify_quietly(owner: u64, plugin: &str, title: &str, body: &str) -> Result<(), i32> {
+    show(owner, plugin, title, body, "", 0, true)
+}
+
+fn show(owner: u64, plugin: &str, title: &str, body: &str, sound: &str, volume: u32, quiet: bool) -> Result<(), i32> {
     if title.len() > 256 || body.len() > 4096 || sound.len() > 64 {
         return Err(protoncord_phoenix_api::INVALID_ARGUMENT);
     }
     {
         let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        let times = shown.entry(owner).or_default();
-        while times.front().is_some_and(|time| time.elapsed() > BURST_WINDOW) {
-            times.pop_front();
-        }
+        let times = recent(&mut shown, owner);
         if times.len() >= BURST {
             return Err(protoncord_phoenix_api::CONFLICT);
         }
@@ -1342,7 +1366,8 @@ pub(crate) fn notify(owner: u64, plugin: &str, title: &str, body: &str, sound: &
         );
         return Ok(());
     }
-    crate::window::balloon(NOTIFY_ICON, "ProtonnCord", title, body).map_err(|_| protoncord_phoenix_api::ERROR)?;
+    let balloon = if quiet { crate::window::quiet_balloon } else { crate::window::balloon };
+    balloon(NOTIFY_ICON, "ProtonnCord", title, body).map_err(|_| protoncord_phoenix_api::ERROR)?;
     if let Some(path) = path {
         play(&path);
     }
@@ -1359,6 +1384,17 @@ fn play(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_whether_a_plugin_may_notify_counts_nothing() {
+        let owner = u64::MAX - 0x4556;
+        for _ in 0..=BURST {
+            assert!(may_notify(owner));
+        }
+        SHOWN.lock().unwrap().entry(owner).or_default().extend([Instant::now(); BURST]);
+        assert!(!may_notify(owner));
+        assert!(may_notify(owner - 1));
+    }
 
     /// The host's state while it turns dispatches into events.
     #[derive(Default)]

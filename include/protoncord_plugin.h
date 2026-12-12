@@ -359,6 +359,12 @@ typedef uint8_t (PC_CALL *pc_encrypt_fn)(
 typedef uint8_t (PC_CALL *pc_decrypt_fn)(
     void *user, uint64_t channel_hint, pc_str envelope, const pc_text_sink_v1 *sink);
 
+/* Writes plain text for this notification and returns 1, or returns 0 for
+ * no preview. Runs synchronously, using only in-memory state. */
+typedef uint8_t (PC_CALL *pc_notification_preview_fn)(
+    void *user, uint64_t account, uint64_t channel, uint64_t message,
+    uint64_t author, pc_str envelope, const pc_text_sink_v1 *sink);
+
 /* Lookup "protoncord.messaging", minimum version 2, with the "messaging" capability.
  * The v1 layout is preserved. In v2, account, recipients, channel_info,
  * fetch and post return PC_UNSUPPORTED when no authorized provider exists.
@@ -447,6 +453,9 @@ typedef struct pc_messaging_api_v1 {
     /* Projects one message's row again; the row keeps what it shows until
      * the new projection is ready. */
     pc_status (PC_CALL *reproject)(void *context, uint64_t channel, uint64_t message);
+    /* Appended after reproject. Check struct_size first. Pass NULL to clear. */
+    pc_status (PC_CALL *set_notification_preview)(
+        void *context, pc_notification_preview_fn preview, void *user);
 } pc_messaging_api_v1;
 
 #define PC_MAX_OPENED_PREFIX (1u << 20)
@@ -1600,7 +1609,8 @@ static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layou
 static_assert(offsetof(pc_messaging_api_v1, set_editor) == 144, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, set_forwarder) == 152, "unexpected messaging v1 prefix size");
 static_assert(offsetof(pc_messaging_api_v1, open_sealed) == 160, "unexpected messaging v1 prefix size");
-static_assert(sizeof(pc_messaging_api_v1) == 192, "unexpected pc_messaging_api_v1 layout");
+static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
+static_assert(sizeof(pc_messaging_api_v1) == 200, "unexpected pc_messaging_api_v1 layout");
 static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");
@@ -1661,7 +1671,8 @@ _Static_assert(sizeof(pc_tasks_api_v1) == 40, "unexpected pc_tasks_api_v1 layout
 _Static_assert(sizeof(pc_storage_api_v1) == 72, "unexpected pc_storage_api_v1 layout");
 _Static_assert(sizeof(pc_text_sink_v1) == 16, "unexpected pc_text_sink_v1 layout");
 _Static_assert(sizeof(pc_bytes_sink_v1) == 16, "unexpected pc_bytes_sink_v1 layout");
-_Static_assert(sizeof(pc_messaging_api_v1) == 144, "unexpected pc_messaging_api_v1 layout");
+_Static_assert(offsetof(pc_messaging_api_v1, set_notification_preview) == 192, "unexpected messaging v1 prefix size");
+_Static_assert(sizeof(pc_messaging_api_v1) == 200, "unexpected pc_messaging_api_v1 layout");
 _Static_assert(sizeof(pc_translation_api_v1) == 40, "unexpected pc_translation_api_v1 layout");
 _Static_assert(offsetof(pc_quests_api_v1, account) == 24, "unexpected quests v1 prefix size");
 _Static_assert(sizeof(pc_quests_api_v1) == 64, "unexpected pc_quests_api_v1 layout");

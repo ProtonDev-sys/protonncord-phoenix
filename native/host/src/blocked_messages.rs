@@ -1941,6 +1941,9 @@ unsafe extern "C" fn should_notify_detour(store: *const c_void, msg: *const u8) 
     match unsafe { original(store, msg) } {
         0 => 0,
         _ if unsafe { plugins_mute(crate::notifications::Path::Notify, msg) } => 0,
+        // Replace an allowed desktop notification only after Windows accepts
+        // the preview. Sound, badges and other message surfaces are separate.
+        _ if unsafe { crate::projection::preview::shown(msg) } => 0,
         shown => shown,
     }
 }

@@ -16,6 +16,7 @@
   "permissions": {
     "messages": ["read", "send", "rewrite", "display", "files"],
     "account": ["identity", "conversations"],
+    "discord": ["notifications"],
     "desktop": ["dialogs", "save", "protected"],
     "read": [
       "%APPDATA%\\ProtonnCord\\secure-messaging",
