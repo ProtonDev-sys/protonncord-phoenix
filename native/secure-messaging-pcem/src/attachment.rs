@@ -774,6 +774,14 @@ pub struct Content {
     pub stickers: Vec<String>,
 }
 
+/// The most stickers a message carries.
+pub const MAX_STICKERS: usize = 3;
+
+/// A sticker name a body may carry: one line of at most 100 UTF-16 units.
+pub fn sticker_name(name: &str) -> bool {
+    !name.is_empty() && name.encode_utf16().count() <= 100 && !name.chars().any(char::is_control)
+}
+
 /// Reserved namespaces are never displayed as raw strings, including future versions.
 pub fn reserved(s: &str) -> bool {
     ["PCEA", "PCER", "PCET"].iter().any(|p| {
@@ -831,7 +839,7 @@ pub fn parse(s: &str) -> Result<Content> {
     if let Some(stickers) = parts.get(2) {
         let rows = stickers
             .as_array()
-            .filter(|s| (1..=3).contains(&s.len()))
+            .filter(|s| (1..=MAX_STICKERS).contains(&s.len()))
             .ok_or(Error::Format)?;
         let mut ids = std::collections::BTreeSet::new();
         for row in rows {
@@ -845,11 +853,7 @@ pub fn parse(s: &str) -> Result<Content> {
                 .ok_or(Error::Format)?;
             let name = cols[1]
                 .as_str()
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.encode_utf16().count() <= 100
-                        && !s.chars().any(char::is_control)
-                })
+                .filter(|s| sticker_name(s))
                 .ok_or(Error::Format)?;
             if !ids.insert(id) || !cols[2].as_u64().is_some_and(|f| (1..=4).contains(&f)) {
                 return Err(Error::Format);
