@@ -850,6 +850,7 @@ enum Action {
     OpenFolder(Folder),
     /// "Run checks" on the Developer page.
     RunChecks,
+    CheckUpdates,
     /// The "Discord default" switch: on clears the active theme.
     DefaultTheme,
     /// A theme switch: on makes it the active theme, off clears it.
@@ -1210,6 +1211,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 set_action_error(result.err());
             }
         }
+        Some(Action::CheckUpdates) => crate::update::check_now(),
         Some(Action::RunChecks) => {
             let found = crate::home_directory()
                 .map(|home| crate::plugins::run_checks(&home))
@@ -2793,7 +2795,7 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
     let tile = ui.column(6.0);
     ui.set_edges(&tile, ui.found.padding, 10.0);
     ui.set_edges(&tile, ui.found.corner_radii, 10.0);
-    ui.paint(&tile, hsla(0.0, 0.0, 0.5, 0.075));
+    ui.paint(&tile, tone::floating());
     let flag = plugin_flag(plugin);
     let edge = if plugin.name.is_none() {
         soft(tone::problem())
@@ -2809,23 +2811,51 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         let error = plugin.error.as_deref().unwrap_or("unknown error");
         return ui.child(tile, ui.text(name, &format!("Broken plugin.json · {error}")));
     }
-    let title = shortened(name, if columns == 3 { 16 } else if columns == 2 { 29 } else { 60 });
-    let open = ui.chip(
-        &format!("protonncord-plugin-settings-{}", plugin.id),
-        &title,
-        false,
-        Action::Show(Page::Extension(intern(&plugin.id))),
-    );
+    let title = shortened(name, match columns {
+        3 => 14,
+        2 => 26,
+        _ => 60,
+    });
+    // Keep the native button's keyboard and pointer behavior. Draw the
+    // name and chevron on the tile surface, without a second box.
+    let id = format!("protonncord-plugin-settings-{}", plugin.id);
+    let show = Action::Show(Page::Extension(intern(&plugin.id)));
+    let open = if let Some(full) = ui.full_width {
+        let mut button = ui.button(&id, &title, show);
+        button.write(full, 1u8);
+        if let Some(size) = ui.size { button.write(size, 1u8); }
+        let holder = ui.child_button(ui.column(0.0), button);
+        let layer = ui.row(4.0);
+        ui.set_style(&layer, ui.found.position, 1u8);
+        ui.set_style(&layer, ui.found.inset, [0u64; 4]);
+        ui.paint(&layer, tone::floating());
+        let layer = ui.child(layer, ui.words(&title, ""));
+        ui.child(holder, ui.child(layer, ui.words("›", "")))
+    } else {
+        ui.chip(&id, &title, false, show)
+    };
     let toggle = ui.toggle(
         &format!("protonncord-plugin-{}", plugin.id),
         plugin.enabled,
         Action::TogglePlugin { id: plugin.id.clone() },
     );
-    let top = ui.child(ui.child(ui.row(6.0), open), ui.level(toggle, 32.0));
+    // Reserve the switch before laying out the button. Phoenix includes a
+    // 24 px lead on switches, most of which a narrow tile doesn't need.
+    ui.fill(&open);
+    let switch = ui.level(toggle, 32.0);
+    if columns == 3 && let Some(margin) = ui.found.margin {
+        let left = u64::from((-18.0f32).to_bits()) << 32;
+        ui.set_style(&switch, margin, [0u64, 0, 0, left]);
+    }
+    let top = ui.child(ui.child(ui.row(6.0), open), switch);
     let mut tile = ui.child(tile, top);
     let line = plugin_line(plugin);
     if !line.is_empty() {
-        let line = summary(&line, match columns { 3 => 52, 2 => 86, _ => 160 });
+        let line = match columns {
+            3 => summary(&line, 52),
+            2 => summary(&line, 86),
+            _ => line,
+        };
         let about = ui.text("", &line);
         if let Some(margin) = ui.found.margin {
             ui.set_style(&about, margin, u64::from((-22.0f32).to_bits()) << 32);
@@ -3485,7 +3515,7 @@ fn plugin_section(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>) 
     ui.child(block, lined(ui, panel, rows))
 }
 
-fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog) -> Rows {
+fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog, selected: Page) -> Rows {
     let (page, running) = match super::shown_page(id) {
         Some((page, running)) => (Some(page), running),
         None => (None, false),
@@ -3525,18 +3555,57 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
     let Some(plugin) = plugin else {
         return root.with(ui.words("Not installed", ""));
     };
-    if asks(plugin) {
+    let items = page.map(|page| page.items).unwrap_or_default();
+    let shortcuts = crate::shortcuts::listed(id);
+    let has_settings = !items.is_empty() || !shortcuts.is_empty();
+    let review = asks(plugin);
+    let active = match selected {
+        Page::Permissions(_) if !plugin.permissions.is_empty() => Page::Permissions(id),
+        Page::About(_) => Page::About(id),
+        _ if has_settings => Page::Extension(id),
+        _ if !plugin.permissions.is_empty() => Page::Permissions(id),
+        _ => Page::About(id),
+    };
+    if review {
         root = root.with(review_card(ui, plugin));
     } else if let Some(problem) = plugin_problem(plugin) {
         root = root.with(problem_card(ui, problem));
     }
-    let items = page.map(|page| page.items).unwrap_or_default();
+    if has_settings || !plugin.permissions.is_empty() {
+        let mut tabs = ui.map(ui.flex, ui.div());
+        ui.gap(&tabs, 8.0);
+        for (label, target, visible) in [
+            ("Settings", Page::Extension(id), has_settings),
+            ("Permissions", Page::Permissions(id), !plugin.permissions.is_empty()),
+            ("About", Page::About(id), true),
+        ] {
+            if visible {
+                let tab = ui.chip(&format!("plugin-{id}-{label}"), label, target == active, Action::Show(target));
+                tabs = ui.child(tabs, tab);
+            }
+        }
+        root = root.with(tabs);
+    }
+    if review || active == Page::Permissions(id) {
+        let rows = plugin.permissions.iter().map(|permission| permission_row(ui, plugin, permission)).collect();
+        root = root.with(plugin_section(ui, Some(("Access", "Choose what this plugin can access.")), rows));
+        if active == Page::Permissions(id) { return root; }
+    }
+    if active == Page::About(id) {
+        let mut info = ui.child(ui.column(8.0), ui.words(&title, &description));
+        if let Some(about) = about.filter(|text| !text.is_empty()) {
+            info = ui.child(info, ui.words("", &about));
+        }
+        if !plugin.tags.is_empty() {
+            info = ui.child(info, ui.tags(&plugin.tags, TAGS_WIDTH));
+        }
+        return root.with(info);
+    }
     for (heading, rows) in groups(&items) {
         let rows = rows.iter().map(|item| page_item(ui, id, 0, item, running)).collect();
         root = root.with(plugin_section(ui, heading, rows));
     }
     // The keys it has, while it runs: what each does beside its chord.
-    let shortcuts = crate::shortcuts::listed(id);
     if !shortcuts.is_empty() {
         let rows = shortcuts
             .iter()
@@ -3548,18 +3617,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
             .collect();
         root = root.with(plugin_section(ui, Some(("Shortcuts", "Pressed in Phoenix's window")), rows));
     }
-    if !plugin.permissions.is_empty() {
-        let rows = plugin.permissions.iter().map(|permission| permission_row(ui, plugin, permission)).collect();
-        root = root.with(plugin_section(ui, Some(("Permissions", "Choose what this plugin can access.")), rows));
-    }
-    let mut info = ui.child(ui.column(8.0), ui.words("About", &description));
-    if let Some(about) = about.filter(|text| !text.is_empty()) {
-        info = ui.child(info, ui.small(&about));
-    }
-    if !plugin.tags.is_empty() {
-        info = ui.child(info, ui.tags(&plugin.tags, TAGS_WIDTH));
-    }
-    root.with(info)
+    root
 }
 
 /// What "Run checks" last found, until Discord closes.
@@ -3583,89 +3641,69 @@ fn hooks_row(ui: &Builders, what: &str, names: &[String]) -> Div {
     ui.child(row, ui.tags(names, TAGS_WIDTH))
 }
 
-/// The Developer page: this build, what it found in Phoenix, and the
-/// host's own checks of what it gives plugins.
+/// Keep the common actions visible and build the technical inventory only
+/// when requested. Problems are always visible.
 fn developer_page(ui: &Builders, root: Rows) -> Rows {
+    use crate::update::{self, Status};
     use protoncord_phoenix_api::{ABI_MAJOR, ABI_MINOR};
-    let root = root.with(ui.heading(ui.column(0.0), "Diagnostics"));
-    let hooks = crate::startup::hooks();
-    let api = format!("Plugin API {ABI_MAJOR}.{ABI_MINOR}");
-    let detail = match &hooks {
-        Ok(found) => format!(
-            "{api} · Phoenix prepared in {:.1} ms, {}",
-            found.elapsed.as_secs_f64() * 1000.0,
-            if found.cached { "from the cache" } else { "by a full search" }
-        ),
-        Err(_) => api,
+
+    let logs = ui.chip("protonncord-developer-logs", "Open logs", false, Action::OpenFolder(Folder::Logs));
+    let mut root = root.with(ui.child(ui.heading(ui.row(12.0), "Diagnostics"), logs));
+    let version = format!("ProtonnCord {}", env!("CARGO_PKG_VERSION"));
+    let status = update::status();
+    let detail = match status {
+        Status::Portable => "Updates are available in installed copies.",
+        Status::Idle => "Automatic updates are on.",
+        Status::Checking => "Checking for updates…",
+        Status::Current => "You’re up to date.",
+        Status::Failed => "Couldn’t check for updates. Try again or open the logs.",
     };
-    let logs = ui.button("protonncord-developer-logs", "Open logs", Action::OpenFolder(Folder::Logs));
-    let build_card = ui.child(
-        ui.card(),
-        ui.header(&format!("ProtonnCord {}", env!("CARGO_PKG_VERSION")), &detail, logs),
-    );
-    let mut root = root.with(build_card);
-
-    match hooks {
-        Ok(found) => {
-            let missing = found.hooks.iter().filter(|(_, state)| matches!(state, Some(Err(_)))).count();
-            let summary = match missing {
-                0 => "Everything ProtonnCord changes in this Phoenix build was found.".to_owned(),
-                count => format!(
-                    "{count} of {} could not be found in this Phoenix build. What depends on them is off; the rest runs.",
-                    found.hooks.len()
-                ),
-            };
-            let named = |wanted: fn(&Option<Result<(), String>>) -> bool| -> Vec<String> {
-                found.hooks.iter().filter(|(_, state)| wanted(state)).map(|(name, _)| (*name).to_owned()).collect()
-            };
-            // What went wrong first, each with its reason.
-            let mut rows: Vec<Div> = found
-                .hooks
-                .iter()
-                .filter_map(|(name, state)| match state {
-                    Some(Err(error)) => Some(outcome_row(ui, name, error, "Unavailable", true)),
-                    _ => None,
-                })
-                .collect();
-            let installed = named(|state| matches!(state, Some(Ok(()))));
-            let skipped = named(Option::is_none);
-            let show_all = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
-            let count_title = format!("{} installed", installed.len());
-            let count_sub = if !skipped.is_empty() {
-                format!("{} not asked for at startup", skipped.len())
-            } else if missing == 0 {
-                "All hooks active".to_owned()
-            } else {
-                String::new()
-            };
-            let words = ui.words(&count_title, &count_sub);
-            ui.fill(&words);
-            let label = if show_all { "Hide hooks" } else { "Show hooks" };
-            let toggle = ui.button("protonncord-developer-toggle-hooks", label, Action::ToggleHooks);
-            rows.push(ui.child(ui.child(ui.row(16.0), words), ui.child_button(ui.map(ui.flex, ui.div()), toggle)));
-            if show_all {
-                if !installed.is_empty() {
-                    rows.push(hooks_row(ui, "installed", &installed));
-                }
-                if !skipped.is_empty() {
-                    rows.push(hooks_row(ui, "not asked for at startup", &skipped));
-                }
-            }
-            root = root.with(section(ui, Some(("Phoenix hooks", &summary)), rows));
-        }
-        Err(error) => root = root.with(problem_card(ui, ("Phoenix was not prepared", error, tone::problem()))),
-    }
-
-    let run = ui.button("protonncord-developer-checks", "Run checks", Action::RunChecks);
-    let mut rows = vec![ui.header("Runtime checks", "Plugin storage, Windows encryption and the plugin sandbox", run)];
+    let update = if let Some(ready) = update::ready() {
+        ui.words(&version, &format!("Version {ready} is ready to install."))
+    } else if matches!(status, Status::Checking | Status::Portable) {
+        ui.words(&version, detail)
+    } else {
+        let check = ui.primary("protonncord-update-check", "Check for updates", Action::CheckUpdates);
+        ui.header(&version, detail, check)
+    };
     let checks = CHECKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let run = ui.button("protonncord-developer-checks", "Run checks", Action::RunChecks);
+    let mut rows = vec![update, ui.header("Health check", "Storage, encryption and plugin isolation", run)];
     for check in checks.iter().flatten() {
         rows.push(match &check.result {
-            Ok(found) => outcome_row(ui, check.name, found, "Passed", false),
+            Ok(_) => outcome_row(ui, check.name, "", "Passed", false),
             Err(error) => outcome_row(ui, check.name, error, "Failed", true),
         });
     }
-    root.with(section(ui, Some(("Plugin runtime", "What the host gives every plugin, tried here without one.")), rows))
+    root = root.with(plugin_section(ui, None, rows));
+    let found = match crate::startup::hooks() {
+        Ok(found) => found,
+        Err(error) => return root.with(problem_card(ui, ("Phoenix was not prepared", error, tone::problem()))),
+    };
+    let show = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
+    let issues: Vec<_> = found.hooks.iter().filter_map(|(name, state)| match state {
+        Some(Err(error)) => Some(outcome_row(ui, name, error, "Unavailable", true)),
+        _ => None,
+    }).collect();
+    let summary = if issues.is_empty() { "No compatibility issues found." } else { "Some features are unavailable." };
+    let toggle = ui.button("protonncord-developer-toggle-hooks", if show { "Hide details" } else { "Show details" }, Action::ToggleHooks);
+    root = root.with(ui.header("Phoenix compatibility", summary, toggle));
+    if !issues.is_empty() {
+        root = root.with(plugin_section(ui, None, issues));
+    }
+    if show {
+        let detail = format!("Plugin API {ABI_MAJOR}.{ABI_MINOR} · Startup {:.1} ms · {}",
+            found.elapsed.as_secs_f64() * 1000.0, if found.cached { "Cached" } else { "Full scan" });
+        let mut rows = Vec::new();
+        for (label, installed) in [("installed", true), ("not requested", false)] {
+            let names: Vec<_> = found.hooks.iter()
+                .filter(|(_, state)| if installed { matches!(state, Some(Ok(()))) } else { state.is_none() })
+                .map(|(name, _)| (*name).to_owned()).collect();
+            if !names.is_empty() { rows.push(hooks_row(ui, label, &names)); }
+        }
+        root = root.with(plugin_section(ui, Some(("Phoenix hooks", &detail)), rows));
+    }
+    root
 }
 
 pub(crate) fn quest_home(output: *mut c_void, plugin: &str, view: &crate::quests::View) -> bool {
@@ -3769,7 +3807,7 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
         super::theme_editor::close();
     }
     root = match page {
-        Page::Extension(id) => extension_page(ui, root, id, &catalog),
+        Page::Extension(id) | Page::Permissions(id) | Page::About(id) => extension_page(ui, root, id, &catalog, page),
         Page::Plugins => plugins_page(ui, root, &catalog.plugins),
         Page::Themes => themes_page(ui, root, &catalog),
         Page::Theme(id) => editor::page(ui, root, id, &catalog),
