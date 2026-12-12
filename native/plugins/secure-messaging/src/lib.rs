@@ -268,7 +268,6 @@ impl Account {
         text: &str,
         group_membership: impl FnOnce() -> Result<Snapshot>,
     ) -> Result<String> {
-        self.require_sending(channel)?;
         self.check_membership(channel, group_membership)?;
         self.seal_text(channel, text)
     }
@@ -314,19 +313,19 @@ impl Account {
         self.seal_body(id, &pcem::attachment::escape_text(text), &mentioned)
     }
 
-    fn require_sending(&self, id: &str) -> Result<()> {
+    fn blocked_reason(&self, id: &str) -> &'static str {
         if self.write_failed {
-            return Err("Sending blocked. Secure Messaging could not save your settings");
+            "Sending blocked. Secure Messaging could not save your settings"
+        } else {
+            self.state.blocked_reason(id)
         }
-        if self.state.channel_status(id) != ChannelStatus::On {
-            return Err(self.state.blocked_reason(id));
-        }
-        Ok(())
     }
 
     /// Seals `body` exactly: escaped text, or an attachment descriptor.
     fn seal_body(&mut self, id: &str, body: &str, mentioned: &[String]) -> Result<String> {
-        self.require_sending(id)?;
+        if self.write_failed || self.state.channel_status(id) != ChannelStatus::On {
+            return Err(self.blocked_reason(id));
+        }
         let local = self.user.to_string();
         let recipients = self
             .state
@@ -1352,7 +1351,12 @@ impl Shared {
     /// checks again after the work, under the same lock as the counter write.
     fn check_destination(&self, user: u64, channel: u64) -> Result<()> {
         let mut slot = self.lock();
-        self.open(&mut slot, user)?.require_sending(&channel.to_string())
+        let account = self.open(&mut slot, user)?;
+        let id = channel.to_string();
+        if account.write_failed || account.state.channel_status(&id) != ChannelStatus::On {
+            return Err(account.blocked_reason(&id));
+        }
+        Ok(())
     }
 
     /// Seals a message the user sends with attachments from Phoenix's
