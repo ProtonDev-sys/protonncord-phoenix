@@ -49,7 +49,7 @@ enum Action {
 
 /// The `Arc<Message>` and `Arc<PreparedMessage>` built with a translation
 /// for its message's row, kept for the life of Phoenix.
-type Built = (usize, usize);
+type Built = crate::projection::RebuiltRow;
 
 struct Entry {
     source: Arc<str>,

@@ -408,7 +408,7 @@ struct Entry {
     answer: Option<Arc<Answer>>,
     /// The rebuilt `Arc<Message>` and `Arc<PreparedMessage>` drawing
     /// `answer`'s text, kept for the life of Phoenix (see projection.rs).
-    drawn: Option<(Arc<Answer>, usize, usize)>,
+    drawn: Option<(Arc<Answer>, projection::RebuiltRow)>,
     used: u64,
 }
 
@@ -744,10 +744,10 @@ pub(crate) unsafe fn prepare_row(
             .entries
             .get(&id)
             .and_then(|entry| entry.drawn.as_ref())
-            .filter(|(shown, _, _)| Arc::ptr_eq(shown, &answer))
-            .map(|&(_, message, prepared)| (message, prepared))
+            .filter(|(shown, row)| Arc::ptr_eq(shown, &answer) && row.matches(msg))
+            .map(|&(_, row)| row)
     };
-    let (message, prepared_message) = match drawn {
+    let row = match drawn {
         Some(drawn) => drawn,
         None => {
             let layout = projection::message_layout();
@@ -770,12 +770,12 @@ pub(crate) unsafe fn prepare_row(
             };
             let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = cache.entries.get_mut(&id) {
-                entry.drawn = Some((Arc::clone(&answer), built.0, built.1));
+                entry.drawn = Some((Arc::clone(&answer), built));
             }
             built
         }
     };
-    unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) }
+    unsafe { row.swap(this, prepared) }
 }
 
 #[cfg(test)]

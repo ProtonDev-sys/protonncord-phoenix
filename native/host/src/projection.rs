@@ -2043,7 +2043,20 @@ pub(crate) struct SwapGuard {
     prep_orig: usize,
 }
 
-impl SwapGuard {
+/// A text replacement also copies the original message's reactions. Keep
+/// the source address only as an identity, never dereference it later.
+#[derive(Clone, Copy)]
+pub(crate) struct RebuiltRow {
+    source: usize,
+    message: usize,
+    prepared: usize,
+}
+
+impl RebuiltRow {
+    pub(crate) fn matches(&self, msg: *const u8) -> bool {
+        self.source == msg as usize
+    }
+
     /// Gives the row of `this` the `Arc<Message>` and `Arc<PreparedMessage>`
     /// given, until the guard is dropped.
     ///
@@ -2052,19 +2065,22 @@ impl SwapGuard {
     /// # Safety
     /// `this` and `prepared` are the row renderer's own arguments, both
     /// holding live arcs, and the arcs given outlive the draw.
-    pub(crate) unsafe fn swap(this: Ptr, prepared: Ptr, message: usize, prepared_message: usize) -> Option<Self> {
+    pub(crate) unsafe fn swap(self, this: Ptr, prepared: Ptr) -> Option<SwapGuard> {
         let (msg_slot, msg_orig) = row_message_slot(this)?;
+        if !self.matches((msg_orig + 16) as *const u8) {
+            return None;
+        }
         let msg_slot = msg_slot as *mut usize;
         let prep_slot = prepared.cast::<usize>();
-        let guard = Self {
+        let guard = SwapGuard {
             msg_slot,
             msg_orig,
             prep_slot,
             prep_orig: unsafe { prep_slot.read() },
         };
         unsafe {
-            msg_slot.write(message);
-            prep_slot.write(prepared_message);
+            msg_slot.write(self.message);
+            prep_slot.write(self.prepared);
         }
         Some(guard)
     }
@@ -2097,7 +2113,7 @@ pub(crate) unsafe fn rebuild_with_text(
     author: u64,
     text: &str,
     leave: Leave,
-) -> Option<(usize, usize)> {
+) -> Option<RebuiltRow> {
     let payload = ReadyPayload {
         generation: 0,
         json: build_synthetic_message_json(channel, message, author, text, &[]),
@@ -2108,7 +2124,8 @@ pub(crate) unsafe fn rebuild_with_text(
         replace_stickers: leave.stickers,
         flags: 0,
     };
-    unsafe { materialize(ops, src_msg, row_ctx, app_cx, &payload) }
+    let (message, prepared) = unsafe { materialize(ops, src_msg, row_ctx, app_cx, &payload) }?;
+    Some(RebuiltRow { source: src_msg as usize, message, prepared })
 }
 
 impl Drop for SwapGuard {
@@ -2471,6 +2488,18 @@ mod tests {
         assert!(!cache.entries.contains_key(&key(2)));
         assert!(cache.entries.contains_key(&key(MAX_CACHE as u64)));
         assert!(cache.used.len() <= cache.entries.len());
+    }
+
+    #[test]
+    fn a_rebuilt_row_tracks_which_message_supplied_its_reactions() {
+        let sources = [0u8; 3];
+        let row = |index: usize| RebuiltRow { source: (&sources[index] as *const u8) as usize, message: 1, prepared: 2 };
+        let original = row(0);
+        assert!(original.matches(&sources[0]));
+        assert!(!original.matches(&sources[1]));
+        let reacted = row(1);
+        assert!(reacted.matches(&sources[1]));
+        assert!(!reacted.matches(&sources[2]));
     }
 
     #[test]

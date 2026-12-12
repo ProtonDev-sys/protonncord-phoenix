@@ -497,7 +497,7 @@ struct LateRow {
     forced: bool,
     /// The message and prepared message rebuilt with the plaintext, once
     /// tried: `Some(None)` if that failed. Kept for the life of Phoenix.
-    built: Option<Option<(usize, usize)>>,
+    built: Option<Option<projection::RebuiltRow>>,
 }
 
 /// Most envelopes revealed late that are kept.
@@ -605,12 +605,12 @@ pub(crate) unsafe fn prepare_row(
         let entry = late.get_mut(&digest)?;
         let built = entry.rows.entry(id).or_default().built;
         match built {
-            Some(built) => {
+            Some(Some(row)) if row.matches(msg) => {
                 drop(late);
-                let (message, prepared_message) = built?;
-                return unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) };
+                return unsafe { row.swap(this, prepared) };
             }
-            None => (digest, entry.text.clone()),
+            Some(None) => return None,
+            _ => (digest, entry.text.clone()),
         }
     };
     let built = unsafe {
@@ -619,8 +619,7 @@ pub(crate) unsafe fn prepare_row(
     if let Some(entry) = LATE.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&digest) {
         entry.rows.entry(id).or_default().built = Some(built);
     }
-    let (message, prepared_message) = built?;
-    unsafe { projection::SwapGuard::swap(this, prepared, message, prepared_message) }
+    unsafe { built?.swap(this, prepared) }
 }
 
 /// Replaces any cached placeholder (such as `"📎 Decrypting…"`) for `envelope`
