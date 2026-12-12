@@ -757,11 +757,11 @@ pub(crate) fn phoenix_alloc(size: usize) -> Option<*mut u8> {
     BUILDERS.get().map(|builders| builders.alloc(size))
 }
 
-/// `row`, the element a message row drew, in a box tinted `tint` with a
-/// 2-pixel bar of `bar` down its left side (both `0xRRGGBBAA`), as the
+/// `row`, the element a message row drew, in a box tinted `tint` with an
+/// outline or left bar in `edge` (both `0xRRGGBBAA`), as the
 /// element in `output`. False, with `row` not taken, until the builders and
 /// `Div::child::<AnyElement>` are located.
-pub(crate) fn banded(row: &mut [u8; 32], tint: u32, bar: u32, output: *mut RawAnyElement) -> bool {
+pub(crate) fn banded(row: &mut [u8; 32], tint: u32, edge: u32, outlined: bool, output: *mut RawAnyElement) -> bool {
     /// How wide the bar is.
     const BAR: f32 = 2.0;
     let Some(ui) = BUILDERS.get() else {
@@ -772,13 +772,15 @@ pub(crate) fn banded(row: &mut [u8; 32], tint: u32, bar: u32, output: *mut RawAn
     };
     let band = ui.column(0.0);
     ui.paint(&band, rgba_to_hsla(tint));
-    // The left of an `EdgesRefinement` (top, right, bottom, left) alone:
-    // `Some(Pixels(BAR))`.
-    ui.set_style(&band, ui.found.border_widths + 24, u64::from(BAR.to_bits()) << 32);
-    // Some(Hsla) as Option<Hsla>: the tag, then the colour.
-    let mut border = [1u32; 5];
-    border[1..].copy_from_slice(&rgba_to_hsla(bar));
-    ui.set_style(&band, ui.found.border_color, border);
+    if outlined {
+        ui.outline(&band, 1.0, rgba_to_hsla(edge));
+    } else {
+        // Only the left edge of an EdgesRefinement (top, right, bottom, left).
+        ui.set_style(&band, ui.found.border_widths + 24, u64::from(BAR.to_bits()) << 32);
+        let mut border = [1u32; 5];
+        border[1..].copy_from_slice(&rgba_to_hsla(edge));
+        ui.set_style(&band, ui.found.border_color, border);
+    }
     let band = ui.child_any(child_any, band, row);
     ui.finish(band, output);
     true

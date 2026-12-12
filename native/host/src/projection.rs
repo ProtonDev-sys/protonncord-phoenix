@@ -1487,8 +1487,7 @@ impl RowItem {
     }
 }
 
-/// How a projected row is set apart: a tint behind it and a bar down its
-/// left side, in the theme's colour for what the row is.
+/// Secure rows get individual outlines. Alerts retain a left accent bar.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Tone {
@@ -1501,7 +1500,7 @@ pub(crate) enum Tone {
 }
 
 impl Tone {
-    /// The theme token the bar is drawn in, and its colour where the theme
+    /// The theme token the border is drawn in, and its colour where the theme
     /// has none.
     fn token(self) -> (&'static str, u32) {
         match self {
@@ -1511,12 +1510,15 @@ impl Tone {
         }
     }
 
-    /// The bar's colour and the tint's, `0xRRGGBBAA`: the tint is the bar's
-    /// colour at 7%.
+    /// Border and background in `0xRRGGBBAA`.
     fn colours(self) -> (u32, u32) {
         let (token, fallback) = self.token();
-        let bar = settings::colour(token).unwrap_or(fallback) | 0xff;
-        (bar, (bar & !0xff) | 0x12)
+        let rgb = settings::colour(token).unwrap_or(fallback) & !0xff;
+        match self {
+            // A soft outline with a barely visible mint wash, even on dark themes.
+            Self::Secure => (rgb | 0x73, 0x86ef_ac0d),
+            Self::Warning | Self::Danger => (rgb | 0xff, rgb | 0x12),
+        }
     }
 }
 
@@ -1605,8 +1607,7 @@ thread_local! {
 
 /// Draws the row of message `message` in `channel`, which the row renderer
 /// wrote into `out`, in its tone, if its projection has one: its element in
-/// a box tinted the tone's colour, with a bar of it down the left side. Rows
-/// next to each other join into one band.
+/// a tinted box with an outline for secure messages or a left bar for alerts.
 ///
 /// # Safety
 /// `out` is the `AnyElement` the row renderer wrote.
@@ -1615,12 +1616,12 @@ unsafe fn band_row(channel: u64, message: u64, out: Ptr) {
         return;
     }
     let Some(tone) = row_tone(channel, message) else { return };
-    let (bar, tint) = tone.colours();
+    let (border, tint) = tone.colours();
     let element = out.cast::<settings::RawAnyElement>();
     // SAFETY: `out` holds the 32-byte `AnyElement` the row wrote; `banded`
     // moves it into the band and writes the band's element in its place.
     let mut row = unsafe { element.cast::<[u8; 32]>().read() };
-    if !settings::banded(&mut row, tint, bar, element) {
+    if !settings::banded(&mut row, tint, border, tone == Tone::Secure, element) {
         // Nothing was taken: the row's own element stays where it was.
         unsafe { element.cast::<[u8; 32]>().write(row) };
     }
@@ -2529,15 +2530,20 @@ mod tests {
     }
 
     #[test]
-    fn a_tone_is_one_of_three_and_tints_with_its_bar() {
+    fn secure_rows_have_a_faint_mint_fill_and_alerts_keep_their_colours() {
         let toned = parse_projection(r#"{"text":"k","tone":"secure"}"#).unwrap();
         assert_eq!(toned.tone, Some(Tone::Secure));
         assert!(parse_projection(r#"{"text":"k","tone":"loud"}"#).is_none(), "an unknown tone");
         assert_eq!(parse_projection(r#"{"text":"k"}"#).unwrap().tone, None);
-        let (bar, tint) = Tone::Danger.colours();
-        assert_eq!(bar & 0xff, 0xff);
-        assert_eq!(tint & !0xff, bar & !0xff);
-        assert_eq!(tint & 0xff, 0x12, "7%");
+        let (border, tint) = Tone::Secure.colours();
+        assert_eq!(border & 0xff, 0x73, "45% outline");
+        assert_eq!(tint, 0x86ef_ac0d, "5% mint");
+        for alert in [Tone::Warning, Tone::Danger] {
+            let (bar, tint) = alert.colours();
+            assert_eq!(bar & 0xff, 0xff);
+            assert_eq!(tint & !0xff, bar & !0xff);
+            assert_eq!(tint & 0xff, 0x12, "7%");
+        }
     }
 
     #[test]

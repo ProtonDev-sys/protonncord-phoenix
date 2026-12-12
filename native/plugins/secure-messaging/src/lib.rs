@@ -2057,7 +2057,7 @@ fn inline_label(wire: &str) -> Option<String> {
 
 /// Keep all decrypted content scoped to its authenticated row, including
 /// captions, detached text and files. An empty replacement clears the PCAF.
-/// The row is drawn in the green band of an opened encrypted message.
+/// The row is drawn in the green outline of an opened encrypted message.
 fn row_json(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32) -> String {
     toned_row_json(text, files, flags, "secure")
 }
