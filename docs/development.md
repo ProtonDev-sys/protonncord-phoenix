@@ -59,6 +59,14 @@ cargo xtask release
 
 That builds `target\dist\ProtonnCord-Setup.exe`, `update.json` and `update.json.sig` and prints the `gh release create` command that uploads the three.
 
+### Four-hour Windows publisher
+
+On the signing PC, run `powershell -NoProfile -File scripts\install-publisher.ps1` once as the account with the existing release key, Git, GitHub CLI authenticated for this repository, Python 3.11+ and the Rust build environment. It copies the publisher into `%USERPROFILE%\.protonncord` and registers **ProtonnCord Phoenix Release** in Task Scheduler. Run the installer again to adopt publisher changes. The account must be logged in. Missed runs can start when the PC is available again.
+
+Every four hours it checks the latest stable tag against main. Once a PR has merged since that tag, it builds all of main in a temporary clone, including any direct commits. Treat a merge as permission to run the code on the signing PC and ship it. It never merges PRs. It uses the next patch version or a higher version already in Cargo.toml. Automatic bumps apply only to the build copy. The tag points at the main commit, so use the tag version when reproducing that build.
+
+The publisher runs workspace tests, packages and signs with xtask, checks the installer hash, and checks main and the latest release again before uploading. If either moved, the next run starts over. See `%USERPROFILE%\.protonncord\publish-phoenix.log` for results. Disable the task with `Disable-ScheduledTask -TaskName 'ProtonnCord Phoenix Release'`. Run `python -B scripts/test_publish.py` to exercise the release decisions without uploading.
+
 ## Tests
 
 ```text

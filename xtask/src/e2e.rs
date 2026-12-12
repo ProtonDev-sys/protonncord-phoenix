@@ -759,8 +759,7 @@ impl Ui<'_> {
         }
     }
 
-    /// Clicks Settings on the plugin titled `title`: the button in its card's
-    /// footer, below and to the right of its title.
+    /// Clicks Settings on the plugin titled `title`: the button beside its description.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
         // OCR reads a capital I as l now and then, as in "SaveFavoriteGlFs".
         let title = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
@@ -771,12 +770,11 @@ impl Ui<'_> {
             .filter(|line| {
                 loose(&line.text) == "settings"
                     && line.x > title.x
-                    && line.x - title.x < 420
-                    && line.y >= title.y - 16
-                    && line.y - title.y < 180
+                    && line.y >= title.y - 12
+                    && line.y - title.y < 48
             })
-            .min_by_key(|line| (line.y - title.y).abs() + (line.x - title.x))
-            .ok_or_else(|| self.failure(&format!("no Settings button under {}", title.text), name, &lines))?
+            .min_by_key(|line| (line.y - title.y).abs())
+            .ok_or_else(|| self.failure(&format!("no Settings button beside {}", title.text), name, &lines))?
             .center();
         screen::click(self.window, x, y);
         Ok(())
@@ -1317,7 +1315,7 @@ pub fn shots() -> Result {
     ui.group_in_view("settings")?;
     ui.open("Plugins")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins")?;
-    // The categories are a dropdown under the search; picking one lists
+    // The categories are a dropdown beside the search; picking one lists
     // its plugins, and its first option lists them all again.
     let all = |text: &str| loose(text).starts_with(&loose("All categories"));
     let categories = ui.wait_for(all, "the categories dropdown", "plugins-all")?;
