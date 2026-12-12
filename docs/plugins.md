@@ -4,7 +4,7 @@ The setup program installs these into `%APPDATA%\ProtonnCord\plugins`, switched 
 
 ## Secure Messaging
 
-End-to-end encrypted DMs and group DMs, compatible with the Electron ProtonnCord client. See [Secure Messaging in Phoenix](secure-messaging.md).
+End-to-end encrypted DMs and group DMs, compatible with the Electron ProtonnCord client. **Link previews** in its settings shows previews of links in encrypted messages; it sends those links to Discord and is off until you turn it on. See [Secure Messaging in Phoenix](secure-messaging.md).
 
 ## Translate
 

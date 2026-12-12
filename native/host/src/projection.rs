@@ -12,7 +12,7 @@
 //! stored message rather than the row, so its content builder is handed the
 //! same projection for the length of that one call.
 
-use crate::{code, log, media, settings, sites::Site, window};
+use crate::{code, log, media, settings, sites::Site, unfurl, window};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use serde::Deserialize;
@@ -1202,6 +1202,7 @@ pub(crate) fn revoke_generation(generation: u64) {
     });
     drop(cache);
     media::revoke_generation(generation);
+    unfurl::clear_cache();
     if rebuild {
         window::refresh();
     }
@@ -1223,6 +1224,7 @@ pub(crate) fn invalidate_all() {
     cache.stale.clear();
     cache.refreshing.clear();
     media::clear_decrypted();
+    unfurl::clear_cache();
     drop(cache);
     window::refresh();
 }
@@ -1311,6 +1313,8 @@ struct Key {
 struct ReadyPayload {
     generation: u64,
     json: zeroize::Zeroizing<String>,
+    /// `json` without its embeds, when it has any.
+    without_embeds: Option<zeroize::Zeroizing<String>>,
     replace_attachments: bool,
     replace_embeds: bool,
     replace_stickers: bool,
@@ -1324,6 +1328,7 @@ impl ReadyPayload {
         Self {
             generation: self.generation,
             json: zeroize::Zeroizing::new(self.json.as_str().to_owned()),
+            without_embeds: self.without_embeds.as_deref().map(|json| zeroize::Zeroizing::new(json.to_owned())),
             replace_attachments: self.replace_attachments,
             replace_embeds: self.replace_embeds,
             replace_stickers: self.replace_stickers,
@@ -1770,6 +1775,11 @@ struct PluginProjection {
     /// How the row is set apart, if it is.
     #[serde(default)]
     tone: Option<Tone>,
+    /// The account opening the row turned link previews on: the links in
+    /// `text` go to Discord's link preview service and the row shows the
+    /// embeds it makes.
+    #[serde(default)]
+    link_previews: bool,
 }
 
 /// The longest text a projection may put on a row. A message's own text is
@@ -1798,18 +1808,85 @@ fn worker_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<Job>>>) {
     }
 }
 
-// Decrypted links stay in the text. In particular, never extract URLs or
-// submit a plugin's legacy embed_urls to Discord for preview generation.
-fn row_payload(generation: u64, key: Key, proj: &PluginProjection) -> ReadyPayload {
+// Decrypted links go to Discord for previews only when the projection says
+// its account turned them on. A plugin's legacy `embed_urls` are never sent:
+// only links in the text the row shows are.
+fn row_payload(generation: u64, key: Key, proj: &PluginProjection, embeds: &[Value]) -> ReadyPayload {
+    let json = |embeds: &[Value]| {
+        zeroize::Zeroizing::new(build_synthetic_message_json(
+            key.channel, key.message, key.author, &proj.text, &proj.attachments, embeds,
+        ))
+    };
     ReadyPayload {
         generation,
-        json: zeroize::Zeroizing::new(build_synthetic_message_json(
-            key.channel, key.message, key.author, &proj.text, &proj.attachments,
-        )),
+        json: json(embeds),
+        // Phoenix may not parse an embed from Discord: the row is then
+        // drawn without its previews rather than not at all.
+        without_embeds: (!embeds.is_empty()).then(|| json(&[])),
         replace_attachments: proj.replace_attachments,
-        replace_embeds: false,
+        replace_embeds: !embeds.is_empty(),
         replace_stickers: false,
         flags: proj.flags,
+    }
+}
+
+/// The links whose previews a row shows: none unless its account turned
+/// previews on.
+fn preview_urls(proj: &PluginProjection) -> Vec<String> {
+    if proj.link_previews { unfurl::extract_urls(&proj.text) } else { Vec::new() }
+}
+
+/// The links of a row whose previews are being fetched.
+struct UnfurlJob {
+    /// `unfurl::epoch()` when it was queued: previews turned off since
+    /// stop it.
+    epoch: u64,
+    channel: u64,
+    message: u64,
+    urls: Vec<String>,
+}
+
+/// A link preview takes Discord a few seconds at most; two at a time keep
+/// a conversation full of links from queueing behind one slow site.
+const UNFURL_WORKERS: usize = 2;
+
+static UNFURL_TX: OnceLock<Mutex<mpsc::Sender<UnfurlJob>>> = OnceLock::new();
+
+fn enqueue_unfurl(job: UnfurlJob) {
+    let tx = UNFURL_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<UnfurlJob>();
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for idx in 0..UNFURL_WORKERS {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("protoncord-unfurl-{idx}"))
+                .stack_size(256 * 1024)
+                .spawn(move || unfurl_loop(rx));
+        }
+        Mutex::new(tx)
+    });
+    if let Ok(sender) = tx.lock() {
+        let _ = sender.send(job);
+    }
+}
+
+fn unfurl_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<UnfurlJob>>>) {
+    loop {
+        let job = {
+            let guard = rx.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            }
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The row is projected again, now with its previews cached: what
+            // it shows is then the plugin's current projection, never this
+            // job's copy of an older one.
+            if unfurl::fetch(&job.urls, job.epoch) {
+                reproject(job.channel, job.message);
+            }
+        }));
     }
 }
 
@@ -1847,7 +1924,15 @@ fn process_job(job: Job) {
         return;
     };
 
+    // Previews already fetched show at once. The rest are fetched apart from
+    // the row, which is drawn meanwhile and projected again when they come.
+    let urls = preview_urls(&proj);
+    let (embeds, missing) = match unfurl::cached_embeds(&urls) {
+        Some(embeds) => (embeds, None),
+        None => (Vec::new(), Some(urls)),
+    };
     let native = !proj.row_only
+        && embeds.is_empty()
         && proj.attachments.is_empty()
         && !proj.replace_attachments
         && proj.flags == 0
@@ -1855,7 +1940,7 @@ fn process_job(job: Job) {
     let entry = if native {
         Entry::Native { generation }
     } else {
-        Entry::ReadyJson(row_payload(generation, key, &proj))
+        Entry::ReadyJson(row_payload(generation, key, &proj, &embeds))
     };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if !cache.live(key, job.ticket, job.refresh) {
@@ -1872,6 +1957,11 @@ fn process_job(job: Job) {
     }
     cache.insert(key, entry);
     READY.notify_all();
+    if let Some(urls) = missing {
+        // Queued with the entry in place, so the row it projects again is
+        // this one.
+        enqueue_unfurl(UnfurlJob { epoch: unfurl::epoch(), channel: key.channel, message: key.message, urls });
+    }
     if !native || job.refresh {
         cache.rebuild_once.insert(key.message);
         drop(cache);
@@ -1885,6 +1975,7 @@ fn build_synthetic_message_json(
     author: u64,
     content: &str,
     attachments: &[Value],
+    embeds: &[Value],
 ) -> String {
     serde_json::json!({
         "id": message.to_string(),
@@ -1899,7 +1990,7 @@ fn build_synthetic_message_json(
             "global_name": Value::Null,
         },
         "attachments": attachments,
-        "embeds": [],
+        "embeds": embeds,
         "mentions": [],
         "mention_roles": [],
         "pinned": false,
@@ -2041,9 +2132,18 @@ unsafe fn materialize(
     if (ctx_info as usize) < 0x10000 {
         return None;
     }
-    let Some(mut dummy) = (unsafe { try_parse(ops, &payload.json) }) else {
-        log("projection", "WARN", "synthetic Message JSON failed to parse");
-        return None;
+    let (mut dummy, replace_embeds) = match unsafe { try_parse(ops, &payload.json) } {
+        Some(parsed) => (parsed, payload.replace_embeds),
+        None => match payload.without_embeds.as_deref().and_then(|json| unsafe { try_parse(ops, json) }) {
+            Some(parsed) => {
+                log("projection", "WARN", "Phoenix could not read a link preview; the row is drawn without it");
+                (parsed, false)
+            }
+            None => {
+                log("projection", "WARN", "synthetic Message JSON failed to parse");
+                return None;
+            }
+        },
     };
     let layout = message_layout();
     let mut cloned = MessageBuf([0u8; MAX_MESSAGE_SIZE]);
@@ -2064,7 +2164,7 @@ unsafe fn materialize(
             );
         }
         // Swap `embeds: Vec<Embed>` (24 bytes).
-        if payload.replace_embeds {
+        if replace_embeds {
             std::ptr::swap_nonoverlapping(
                 cloned.0.as_mut_ptr().add(layout.embeds),
                 dummy.0.as_mut_ptr().add(layout.embeds),
@@ -2214,7 +2314,8 @@ pub(crate) unsafe fn rebuild_with_text(
 ) -> Option<(usize, usize)> {
     let payload = ReadyPayload {
         generation: 0,
-        json: zeroize::Zeroizing::new(build_synthetic_message_json(channel, message, author, text, &[])),
+        json: zeroize::Zeroizing::new(build_synthetic_message_json(channel, message, author, text, &[], &[])),
+        without_embeds: None,
         // The synthetic message has none: swapping its lists in leaves the
         // row without any.
         replace_attachments: leave.media,
@@ -2619,7 +2720,8 @@ mod tests {
             "text":"hi 👋", "row_only":true, "replace_attachments":true,
             "attachments":[{"filename":"hello.ogg"}], "flags":8192
         }"#).unwrap();
-        let payload = row_payload(7, key, &projection);
+        let embed = serde_json::json!({"type":"link","url":"https://example.org/a","title":"A"});
+        let payload = row_payload(7, key, &projection, std::slice::from_ref(&embed));
         let json = payload.json.as_ptr();
         let start = Instant::now();
         cache.insert(key, Entry::Ready { payload, built: vec![built(10, 40, start)] });
@@ -2641,8 +2743,11 @@ mod tests {
             assert_eq!(payload.json.as_ptr(), json);
             let copy = payload.copy();
             assert_ne!(copy.json.as_ptr(), json);
-            assert!(copy.json.contains("hello.ogg") && copy.json.contains("hi 👋"));
-            assert!(copy.replace_attachments && !copy.replace_embeds);
+            assert!(copy.json.contains("hello.ogg") && copy.json.contains("hi 👋") && copy.json.contains("example.org/a"));
+            let plain = copy.without_embeds.as_deref().expect("the row without its previews too");
+            assert!(plain.contains("hi 👋") && !plain.contains("example.org/a"));
+            assert_ne!(Some(plain.as_ptr()), payload.without_embeds.as_deref().map(|json| json.as_ptr()));
+            assert!(copy.replace_attachments && copy.replace_embeds);
             assert_eq!((copy.generation, copy.flags), (7, 8192));
             assert!(!cache.add_built(key, 6, json, built(source, arc, now)), "another generation");
             assert!(!cache.add_built(key, 7, copy.json.as_ptr(), built(source, arc, now)), "another payload");
@@ -2663,7 +2768,7 @@ mod tests {
         let mut cache = Cache::default();
         let key = key(32);
         let parsed = parse_projection(r#"{"text":"pinned","row_only":true}"#).unwrap();
-        let payload = row_payload(7, key, &parsed);
+        let payload = row_payload(7, key, &parsed, &[]);
         let json = payload.json.as_ptr();
         let start = Instant::now();
         cache.insert(key, Entry::Ready { payload, built: vec![built(10, 40, start)] });
@@ -2699,7 +2804,7 @@ mod tests {
         let mut cache = Cache::default();
         let key = key(34);
         let parsed = parse_projection(r#"{"text":"caption","row_only":true}"#).unwrap();
-        let payload = row_payload(7, key, &parsed);
+        let payload = row_payload(7, key, &parsed, &[]);
         let json = payload.json.as_ptr();
         let source = 0x12340;
         let now = Instant::now();
@@ -2737,7 +2842,7 @@ mod tests {
         assert!(!cache.refreshed(key, 7));
         let ready = parse_projection(r#"{"text":"opened","row_only":true}"#).unwrap();
         cache.refreshing.remove(&key);
-        cache.insert(key, Entry::ReadyJson(row_payload(7, key, &ready)));
+        cache.insert(key, Entry::ReadyJson(row_payload(7, key, &ready, &[])));
         assert!(!cache.pending(key, rebuilding));
         assert!(cache.refreshed(key, 7));
         assert!(!cache.refreshed(key, 8));
@@ -2747,7 +2852,7 @@ mod tests {
         let Some(Entry::ReadyJson(old)) = cache.entries.remove(&key) else { panic!("not ready") };
         let json = old.json.as_ptr();
         cache.insert(key, Entry::Ready { payload: old, built: vec![built(10, 40, Instant::now())] });
-        let fresh = row_payload(7, key, &ready);
+        let fresh = row_payload(7, key, &ready, &[]);
         cache.insert(key, Entry::ReadyJson(fresh));
         assert!(!cache.add_built(key, 7, json, built(11, 50, Instant::now())));
         assert!(cache.refreshed(key, 7));
@@ -2809,14 +2914,34 @@ mod tests {
             "embed_urls":["https://example.org/also-private"],
             "attachments":[{"filename":"voice.ogg"}], "replace_attachments":true, "flags":8192
         }"#).unwrap();
-        let payload = row_payload(1, key(9), &proj);
+        assert!(preview_urls(&proj).is_empty());
+        let payload = row_payload(1, key(9), &proj, &[]);
         let json: Value = serde_json::from_str(&payload.json).unwrap();
         assert_eq!(json["content"], "https://example.org/private");
         assert_eq!(json["attachments"][0]["filename"], "voice.ogg");
         assert_eq!(json["embeds"], serde_json::json!([]));
         assert!(!payload.json.contains("also-private"));
         assert!(payload.replace_attachments && !payload.replace_embeds);
+        assert!(payload.without_embeds.is_none());
         assert_eq!(payload.flags, 8192);
+    }
+
+    #[test]
+    fn a_row_whose_account_wants_previews_shows_those_of_its_own_links() {
+        let proj = parse_projection(r#"{
+            "text":"see https://example.org/a and `https://example.org/code`", "row_only":true,
+            "embed_urls":["https://example.org/not-in-the-text"], "link_previews":true
+        }"#).unwrap();
+        assert_eq!(preview_urls(&proj), vec!["https://example.org/a".to_owned()]);
+        let embed = serde_json::json!({"type":"link","url":"https://example.org/a","title":"A"});
+        let payload = row_payload(1, key(9), &proj, std::slice::from_ref(&embed));
+        let json: Value = serde_json::from_str(&payload.json).unwrap();
+        assert_eq!(json["embeds"], serde_json::json!([embed]));
+        assert!(payload.replace_embeds);
+        // Drawn without its previews if Phoenix cannot read them.
+        let plain: Value = serde_json::from_str(payload.without_embeds.as_deref().unwrap()).unwrap();
+        assert_eq!(plain["embeds"], serde_json::json!([]));
+        assert_eq!(plain["content"], json["content"]);
     }
 
     #[test]

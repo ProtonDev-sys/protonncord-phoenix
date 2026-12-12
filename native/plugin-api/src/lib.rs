@@ -2577,10 +2577,12 @@ impl Messaging {
     }
 
     /// Registers a background message projector invoked when Phoenix renders a
-    /// PCEM message row. Return JSON `{ text, attachments, replace_attachments, flags, row_only }`.
+    /// PCEM message row. Return JSON `{ text, attachments, replace_attachments, flags, row_only, link_previews }`.
     /// Set `row_only` to true for private text so it stays on the authenticated
-    /// row, including captions and files. Text is limited to 256 KiB.
-    /// Legacy `embed_urls` are ignored. The host requests no link previews.
+    /// row, including captions and files. Text is limited to 256 KiB. Set
+    /// `link_previews` to true only when the user asked for previews: the host
+    /// then sends the links in `text` to Discord's link preview service and
+    /// shows the embeds it makes. Legacy `embed_urls` are ignored.
     pub fn set_projector(
         self,
         projector: impl Fn(u64, u64, u64, &str) -> Option<String> + Send + Sync + 'static,
