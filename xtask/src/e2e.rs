@@ -759,23 +759,10 @@ impl Ui<'_> {
         }
     }
 
-    /// Clicks Settings on the plugin titled `title`: the button beside its description.
+    /// The plugin name itself opens the detail page.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
-        // OCR reads a capital I as l now and then, as in "SaveFavoriteGlFs".
         let title = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
-        let (capture, mut lines) = self.read(name)?;
-        lines.extend(self.read_closely(&capture)?);
-        let (x, y) = lines
-            .iter()
-            .filter(|line| {
-                loose(&line.text) == "settings"
-                    && line.x > title.x
-                    && line.y >= title.y - 12
-                    && line.y - title.y < 48
-            })
-            .min_by_key(|line| (line.y - title.y).abs())
-            .ok_or_else(|| self.failure(&format!("no Settings button beside {}", title.text), name, &lines))?
-            .center();
+        let (x, y) = title.center();
         screen::click(self.window, x, y);
         Ok(())
     }
@@ -1315,6 +1302,11 @@ pub fn shots() -> Result {
     ui.group_in_view("settings")?;
     ui.open("Plugins")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins")?;
+    let layout = ui.wait_for(|text| loose(text) == loose("2 columns"), "two columns", "plugins-grid")?;
+    ui.choose_from(&layout, "layout", "", "3 columns", "plugins-layout")?;
+    let three = ui.label_at(&layout, "3 columns", "plugins-three")?;
+    ui.choose_from(&three, "layout", "", "2 columns", "plugins-layout-reset")?;
+    ui.label_at(&layout, "2 columns", "plugins-two")?;
     // The categories are a dropdown beside the search; picking one lists
     // its plugins, and its first option lists them all again.
     let all = |text: &str| loose(text).starts_with(&loose("All categories"));
@@ -1611,7 +1603,7 @@ pub fn shots() -> Result {
     saved_has("\"provider\": \"deepl-pro\"", "the service chosen while it was off")?;
     println!("A choice made on a switched-off plugin's page is kept, and the keyboard chooses from an open list.");
     ui.back("translate-off")?;
-    ui.search("transl", "questify", "plugins-back")?;
+    ui.search("transl", "questif", "plugins-back")?;
     ui.plugin_settings("Questify", "plugins-questify")?;
     // Questify has never run here: its page is the one its manifest
     // declares, and a switch on it can be changed for when it does run.
@@ -1641,7 +1633,7 @@ pub fn shots() -> Result {
     // clipboard is the user's.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     // Not its whole name: the search box would then read as the plugin's row.
-    ui.search("questify", "discordm", "plugins-back")?;
+    ui.search("questif", "discordm", "plugins-back")?;
     ui.wait_for(|text| loose(text) == loose("DiscordMCP"), "DiscordMCP found by the search", "plugins-mcp")?;
     ui.toggle("DiscordMCP", "plugins-mcp")?;
     ui.phoenix.wait_for_log("[protonncord.discord-mcp] active", 1, Duration::from_secs(20))?;
