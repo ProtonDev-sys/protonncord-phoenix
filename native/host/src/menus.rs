@@ -139,9 +139,10 @@ pub(crate) fn revoke(owner: u64) {
     update(&mut registrations);
 }
 
-/// Whether any plugin adds to menus of this kind.
+/// Whether any plugin adds to menus of this kind: with items of its own,
+/// or a message's with items its projected row has.
 pub(crate) fn wanted(menu: u32) -> bool {
-    KINDS.load(Ordering::Acquire) & 1 << menu != 0
+    KINDS.load(Ordering::Acquire) & 1 << menu != 0 || (menu == MENU_MESSAGE && crate::projection::has_row_items())
 }
 
 /// One item to add to a menu being built.
@@ -152,6 +153,9 @@ pub(crate) struct Shown {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) icon: u32,
+    /// The message's projected row added it: a click goes to the projecting
+    /// plugin (`projection::click_row`), not to a menu handler.
+    pub(crate) row: bool,
 }
 
 /// The items to add to a menu opened on `target` that takes items of these
@@ -170,7 +174,7 @@ pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
                 _ => true,
             }
     };
-    registrations()
+    let mut shown: Vec<Shown> = registrations()
         .iter()
         .flat_map(|registration| {
             registration
@@ -183,9 +187,23 @@ pub(crate) fn items(kinds: &[u32], target: &Target) -> Vec<Shown> {
                     id: item.id.clone(),
                     label: item.label.clone(),
                     icon: item.icon,
+                    row: false,
                 })
         })
-        .collect()
+        .collect();
+    if kinds.contains(&MENU_MESSAGE)
+        && let Some(message) = &target.message
+    {
+        shown.extend(crate::projection::row_items(message.channel_id, message.id).into_iter().map(|(id, label)| Shown {
+            menu: MENU_MESSAGE,
+            owner: 0,
+            id,
+            label,
+            icon: 0,
+            row: true,
+        }));
+    }
+    shown
 }
 
 /// Tells the plugin that owns the item that it was clicked. Called on

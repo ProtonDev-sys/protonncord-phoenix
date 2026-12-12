@@ -51,6 +51,7 @@ mod theme_edit;
 mod render;
 mod requests;
 mod reveal;
+mod sealed;
 mod send;
 mod send_wait;
 mod session;

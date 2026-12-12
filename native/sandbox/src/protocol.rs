@@ -93,10 +93,15 @@ pub mod host {
     pub const MESSAGING_INVALIDATE_PROJECTIONS: u16 = 85;
     pub const MESSAGING_SET_EDITOR: u16 = 86;
     pub const MESSAGING_SET_FORWARDER: u16 = 87;
+    pub const MESSAGING_OPEN_SEALED: u16 = 88;
+    pub const MESSAGING_SERVE_OPENED: u16 = 89;
 
     pub const TRANSLATION_SET_HANDLER: u16 = 90;
     pub const TRANSLATION_ACTIVE: u16 = 91;
     pub const TRANSLATION_FINISH: u16 = 92;
+    // Messaging again: its own run of numbers is full.
+    pub const MESSAGING_DISCARD_OPENED: u16 = 93;
+    pub const MESSAGING_REPROJECT: u16 = 94;
 
     pub const QUESTS_HIDE_BAR: u16 = 100;
     pub const QUESTS_ACCOUNT: u16 = 101;

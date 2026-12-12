@@ -36,8 +36,12 @@ use windows_sys::Win32::{
 use windows_sys::core::GUID;
 use zeroize::Zeroizing;
 
-const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 64;
+/// What decrypted files are kept for, at most. A 500 MiB video fits with
+/// the pictures around it: a smaller store dropped every picture of the
+/// conversation for one large file, and they were fetched again on the next
+/// frame, which dropped the file.
+const MAX_CACHE_BYTES: usize = 1 << 30;
+const MAX_CACHE_ENTRIES: usize = 512;
 /// The longest request, header or chunk-size line the server reads.
 const MAX_LINE: usize = 8 * 1024;
 /// The most header lines one request may carry.

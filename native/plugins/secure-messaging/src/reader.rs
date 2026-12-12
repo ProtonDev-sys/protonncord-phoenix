@@ -10,10 +10,10 @@ mod tests;
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 pub(super) struct RemoteFile {
-    id: String,
-    filename: String,
-    size: usize,
-    url: String,
+    pub(super) id: String,
+    pub(super) filename: String,
+    pub(super) size: usize,
+    pub(super) url: String,
 }
 
 /// The newest page of the conversation, at most 50 records.
@@ -81,7 +81,7 @@ pub(super) fn accept_history(
     (changed, messages)
 }
 
-fn validate_and_order<'a>(
+pub(super) fn validate_and_order<'a>(
     bundle: &Bundle,
     rows: &'a [RemoteFile],
     channel: u64,

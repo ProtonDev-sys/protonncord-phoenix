@@ -47,11 +47,14 @@ const UPLOAD_LIMIT: Duration = Duration::from_secs(20);
 const CLOSE_LIMIT: Duration = Duration::from_secs(4);
 /// The most a plugin may ask the host to hold for one result.
 const LARGEST_RESULT: usize = 64 << 20;
+/// The largest attachment a plugin may download through the host: an
+/// encrypted bundle's limit.
+const LARGEST_DOWNLOAD: usize = 500 << 20;
 const LARGEST_COUNT: usize = 4096;
 const LARGEST_USB_READ: u32 = 1 << 20;
 /// The most a plugin may have the host hold at once in what it has sent
 /// and not yet been answered.
-const LARGEST_HELD: usize = 384 << 20;
+const LARGEST_HELD: usize = 1088 << 20;
 /// How many of a plugin's threads may each have a link, and so a thread
 /// here answering it.
 const MOST_LINKS: usize = 64;
@@ -860,7 +863,7 @@ impl Inner {
             }
             host::MESSAGING_DOWNLOAD_ATTACHMENT => {
                 let (channel, attachment, url) = (call.u64()?, call.u64()?, call.str()?);
-                let max_bytes = (call.u64()? as usize).min(LARGEST_RESULT);
+                let max_bytes = (call.u64()? as usize).min(LARGEST_DOWNLOAD);
                 let mut output = Gathered(Vec::new());
                 let sink = output.sink();
                 let status = self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
@@ -897,6 +900,61 @@ impl Inner {
             host::MESSAGING_INVALIDATE_PROJECTIONS => {
                 reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
                     (table.invalidate_projections)(table.context)
+                }));
+            }
+            host::MESSAGING_OPEN_SEALED => {
+                let (channel, attachment, url, size) = (call.u64()?, call.u64()?, call.str()?, call.u64()? as usize);
+                let (key, nonce, aad) = (call.bytes()?, call.bytes()?, call.bytes()?);
+                let prefix = (call.u64()? as usize).min(protoncord_phoenix_api::MAX_OPENED_PREFIX);
+                let mut output = Gathered(Vec::new());
+                let sink = output.sink();
+                let status = self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    (table.open_sealed)(
+                        table.context,
+                        channel,
+                        attachment,
+                        PcStr::from_borrowed(url),
+                        size,
+                        PcBytes::from_borrowed(key),
+                        PcBytes::from_borrowed(nonce),
+                        PcBytes::from_borrowed(aad),
+                        prefix,
+                        &sink,
+                    )
+                });
+                reply.i32(status).bytes(&output.0);
+                // What it holds is the start of a decrypted file.
+                erase(std::mem::take(&mut output.0));
+            }
+            host::MESSAGING_SERVE_OPENED => {
+                let (handle, message, index, offset) = (call.u64()?, call.u64()?, call.u64()? as usize, call.u64()? as usize);
+                let (name, mime) = (call.str()?, call.str()?);
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    (table.serve_opened)(
+                        table.context,
+                        handle,
+                        message,
+                        index,
+                        offset,
+                        PcStr::from_borrowed(name),
+                        PcStr::from_borrowed(mime),
+                        &sink,
+                    )
+                });
+                reply.i32(status).str(&output.0);
+            }
+            host::MESSAGING_DISCARD_OPENED => {
+                let handle = call.u64()?;
+                reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    (table.discard_opened)(table.context, handle)
+                }));
+            }
+            host::MESSAGING_REPROJECT => {
+                let (channel, message) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
+                    (table.reproject)(table.context, channel, message)
                 }));
             }
             host::TRANSLATION_SET_HANDLER => {
