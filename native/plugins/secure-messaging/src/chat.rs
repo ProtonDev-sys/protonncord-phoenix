@@ -14,19 +14,21 @@ impl ChannelMeta {
 }
 
 impl State {
-    /// A manual pause requests the same explicit recipient review as a changed
-    /// key. Older clients understand this persisted state and also block sends.
-    pub(super) fn pause_for_review(&mut self, channel: &str) -> Result<()> {
+    /// Blocks sends until Resume and keeps protection. The review it also
+    /// sets blocks them in Phoenix builds that do not know `paused`.
+    pub(super) fn pause(&mut self, channel: &str) -> Result<()> {
         if self.channel_status(channel) != ChannelStatus::On {
             return Err("Only an active encrypted chat can be paused");
         }
-        let chat = self.conversations.get_mut(channel).unwrap();
+        let chat = self.conversations.get_mut(channel).expect("an active chat is configured");
+        chat.paused = true;
         chat.review_required = Some(Review::UnverifiedRecipients);
         chat.updated_at = pcem::now();
         Ok(())
     }
 
-    /// Keep explicit exclusions. A new member is never selected by a roster refresh.
+    /// A protected group's members changed: those who left are dropped from
+    /// the selection, newcomers are never added, and sending waits for review.
     pub(super) fn review_membership(&mut self, channel: &str, snapshot: Snapshot) -> bool {
         let Some(chat) = self.conversations.get_mut(channel) else {
             return false;
@@ -42,6 +44,9 @@ impl State {
         true
     }
 
+    /// Includes or leaves out `peer` in a group, against its live members
+    /// `snapshot`: chosen recipients still there stay chosen. Only Resume
+    /// lets a blocked chat send again, whoever is left out.
     pub(super) fn change_recipient(
         &mut self,
         channel: &str,
@@ -49,17 +54,25 @@ impl State {
         peer: &str,
         include: bool,
     ) -> Result<()> {
-        let chat = self
-            .conversations
-            .get(channel)
-            .ok_or("Open the lock to set up this group")?;
-        if snapshot.kind != Kind::GroupDm || chat.snapshot != snapshot {
-            return Err("Group members changed. Refresh the conversation first");
+        if snapshot.kind != Kind::GroupDm {
+            return Err("Recipients are chosen in group DMs only");
         }
         if include && !self.trusted_peers.get(peer).is_some_and(|p| !p.key_changed) {
             return Err("Verify this participant before selecting them");
         }
-        let mut selected: BTreeSet<_> = chat.selected_recipients.iter().map(|r| r.user_id.clone()).collect();
+        // A protected chat whose members changed is reviewed as a send would.
+        self.review_membership(channel, snapshot.clone());
+        let status = self.channel_status(channel);
+        let chat = self
+            .conversations
+            .get(channel)
+            .ok_or("Open the lock to set up this group")?;
+        let mut selected: BTreeSet<_> = chat
+            .selected_recipients
+            .iter()
+            .filter(|r| snapshot.participant_user_ids.contains(&r.user_id))
+            .map(|r| r.user_id.clone())
+            .collect();
         if include {
             selected.insert(peer.to_owned());
         } else {
@@ -68,15 +81,17 @@ impl State {
         if selected.is_empty() {
             return Err("Select another recipient before removing the last one");
         }
-        let enabled = chat.enabled;
+        let (enabled, paused) = (chat.enabled, chat.paused);
         let review = chat.review_required.or_else(|| {
-            (self.channel_status(channel) == ChannelStatus::NeedsReview).then_some(Review::UnverifiedRecipients)
+            matches!(status, ChannelStatus::NeedsReview | ChannelStatus::Unverified)
+                .then_some(Review::UnverifiedRecipients)
         });
         let selected: Vec<_> = selected.into_iter().collect();
         self.configure(channel, snapshot, &selected)?;
-        let chat = self.conversations.get_mut(channel).unwrap();
+        let chat = self.conversations.get_mut(channel).expect("configured above");
         chat.enabled = enabled;
         chat.review_required = review;
+        chat.paused = paused;
         Ok(())
     }
 
@@ -101,7 +116,26 @@ impl State {
         match chat.review_required {
             Some(Review::ParticipantChanged) => "Group members changed. Check who will receive your messages",
             Some(Review::LocalIdentityChanged) => "Your key changed. Share it and review the recipients",
+            _ if chat.paused => "Sending is paused. Resume it from the lock",
             _ => "Review the selected recipients and their verified keys",
+        }
+    }
+
+    /// Why sending waits for Resume, in a few words.
+    pub(super) fn resume_tag(&self, channel: &str) -> &'static str {
+        let replaced = |chat: &crate::state::Conversation| {
+            chat.selected_recipients.iter().any(|entry| {
+                self.trusted_peers
+                    .get(&entry.user_id)
+                    .is_some_and(|peer| peer.identity.fingerprint != entry.fingerprint)
+            })
+        };
+        match self.conversations.get(channel) {
+            Some(chat) if matches!(chat.review_required, Some(Review::ParticipantChanged)) => "Members changed",
+            Some(chat) if matches!(chat.review_required, Some(Review::LocalIdentityChanged)) => "Your key changed",
+            Some(chat) if replaced(chat) => "Keys changed",
+            Some(chat) if chat.paused => "Paused",
+            _ => "Recipients changed",
         }
     }
 
@@ -128,7 +162,7 @@ impl State {
         }
         let chat = &self.conversations[id];
         if chat.snapshot != snapshot {
-            return Err("Group members changed. Refresh the conversation first");
+            return Err("Group members changed. Review the recipients again");
         }
         let selected: Vec<_> = chat.selected_recipients.iter().map(|r| r.user_id.clone()).collect();
         self.configure(id, snapshot, &selected)
@@ -141,7 +175,7 @@ impl Shared {
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let mut next = account.state.clone();
-        next.pause_for_review(&channel.to_string())?;
+        next.pause(&channel.to_string())?;
         account.save(next)?;
         Ok(String::new())
     }
@@ -152,15 +186,32 @@ impl Shared {
         if self.user()? != user {
             return Err("The signed-in account changed");
         }
+        let id = channel.to_string();
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let mut next = account.state.clone();
-        next.resume(user, &channel.to_string(), snapshot, action)?;
+        // Members that changed since the menu was drawn are reviewed as a
+        // send would review them, not resumed.
+        if next.review_membership(&id, snapshot.clone()) {
+            account.save(next)?;
+            drop(slot);
+            return self.members_checked(user, channel, Err(MEMBERS_CHANGED));
+        }
+        next.resume(user, &id, snapshot, action)?;
         self.messaging
             .set_protected(user, channel, true)
             .map_err(|_| "Cannot protect this conversation")?;
         account.save(next)?;
         Ok(String::new())
+    }
+
+    /// A send or Resume that found the group's members changed has saved
+    /// the review; the open menu then lists the members as they are now.
+    pub(super) fn members_checked<T>(&self, user: u64, channel: u64, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(MEMBERS_CHANGED)) {
+            let _ = self.refresh_channel_meta(user, channel);
+        }
+        result
     }
 }
 
@@ -204,8 +255,7 @@ mod tests {
         assert_eq!(state.selected(CHAT).unwrap()[0].user_id, BOB);
         let stale = state.resume_id(USER, CHAT).unwrap();
         assert!(stale.len() <= 64 && stale.bytes().all(|b| b.is_ascii_graphic()));
-        assert!(state.resume(USER, CHAT, original.clone(), &stale).is_err());
-        assert!(state.change_recipient(CHAT, original, CAROL, true).is_err());
+        assert!(state.resume(USER, CHAT, original, &stale).is_err());
         state.change_recipient(CHAT, current.clone(), DAN, true).unwrap();
         assert!(state.resume(USER, CHAT, current.clone(), &stale).is_err());
         let action = state.resume_id(USER, CHAT).unwrap();
@@ -238,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_keys_can_be_excluded_but_never_selected_without_verification() {
+    fn members_without_keys_are_left_out_by_switch_and_only_resume_sends() {
         let mut state = State::new(identity());
         let current = group(&[BOB, CAROL]);
         state
@@ -248,6 +298,11 @@ mod tests {
         assert_eq!(state.channel_status(CHAT), ChannelStatus::Unverified);
         assert!(state.resume_id(USER, CHAT).is_none());
         state.change_recipient(CHAT, current.clone(), CAROL, false).unwrap();
+        // Leaving Carol out does not resume sending by itself.
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::Unverified);
+        assert_eq!(state.resume_tag(CHAT), "Recipients changed");
+        let action = state.resume_id(USER, CHAT).unwrap();
+        state.resume(USER, CHAT, current.clone(), &action).unwrap();
         assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
         assert!(state.change_recipient(CHAT, current.clone(), CAROL, true).is_err());
         state.conversations.get_mut(CHAT).unwrap().enabled = false;
@@ -274,5 +329,74 @@ mod tests {
         let fresh = state.resume_id(USER, CHAT).unwrap();
         state.resume(USER, CHAT, current, &fresh).unwrap();
         assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+    }
+
+    #[test]
+    fn switches_keep_working_when_an_off_groups_members_changed() {
+        let mut state = State::new(identity());
+        for peer in [BOB, CAROL, DAN] {
+            trust(&mut state, peer);
+        }
+        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into()]).unwrap();
+        // As turning encryption off leaves it: the selection kept, unprotected.
+        state.conversations.get_mut(CHAT).unwrap().enabled = false;
+        let selected = |state: &State| -> Vec<String> {
+            state.conversations[CHAT].selected_recipients.iter().map(|r| r.user_id.clone()).collect()
+        };
+        let current = group(&[BOB, CAROL, DAN]);
+        assert!(!state.review_membership(CHAT, current.clone()));
+        state.change_recipient(CHAT, current.clone(), CAROL, true).unwrap();
+        assert!(state.conversations[CHAT].snapshot == current);
+        assert_eq!(selected(&state), [BOB, CAROL]);
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::Off);
+        // Bob left: he drops out, and Dan, never chosen, stays out.
+        state.change_recipient(CHAT, group(&[CAROL, DAN]), CAROL, true).unwrap();
+        assert_eq!(selected(&state), [CAROL]);
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::Off);
+        state.validate(&USER.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_pause_keeps_protection_is_no_key_problem_and_only_resume_ends_it() {
+        let mut state = State::new(identity());
+        trust(&mut state, BOB);
+        trust(&mut state, CAROL);
+        let current = group(&[BOB, CAROL]);
+        state.configure(CHAT, current.clone(), &[BOB.into(), CAROL.into()]).unwrap();
+        state.pause(CHAT).unwrap();
+        assert!(state.pause(CHAT).is_err());
+        assert!(state.conversations[CHAT].protected());
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::Paused);
+        assert_eq!(state.blocked_reason(CHAT), "Sending is paused. Resume it from the lock");
+        assert_eq!(state.resume_tag(CHAT), "Paused");
+        // Leaving someone out keeps it paused.
+        state.change_recipient(CHAT, current.clone(), CAROL, false).unwrap();
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::Paused);
+        // Kept on save. A build that does not know the field still blocks
+        // sends, as a review.
+        let saved = serde_json::to_value(&state).unwrap();
+        assert_eq!(saved["conversations"][CHAT]["paused"], true);
+        let restored: State = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(restored.channel_status(CHAT), ChannelStatus::Paused);
+        let mut older = saved;
+        older["conversations"][CHAT].as_object_mut().unwrap().remove("paused");
+        let older: State = serde_json::from_value(older).unwrap();
+        assert_eq!(older.channel_status(CHAT), ChannelStatus::Unverified);
+        // A key that changes during a pause shows as a key problem.
+        let mut changed = state.clone();
+        let now = pcem::now();
+        let key = identity().public(BOB).unwrap();
+        changed.observe_announcement(key.clone(), now, now + 100, now);
+        assert_eq!(changed.channel_status(CHAT), ChannelStatus::Unverified);
+        assert_eq!(changed.blocked_reason(CHAT), "A selected key changed. Compare fingerprints before verifying");
+        assert!(changed.resume_id(USER, CHAT).is_none());
+        changed.verify(BOB, &key.fingerprint).unwrap();
+        assert_eq!(changed.channel_status(CHAT), ChannelStatus::Unverified);
+        assert_eq!(changed.resume_tag(CHAT), "Keys changed");
+        let action = state.resume_id(USER, CHAT).unwrap();
+        state.resume(USER, CHAT, current, &action).unwrap();
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+        // A chat that is not paused is written as before.
+        assert!(serde_json::to_value(&state).unwrap()["conversations"][CHAT].get("paused").is_none());
     }
 }

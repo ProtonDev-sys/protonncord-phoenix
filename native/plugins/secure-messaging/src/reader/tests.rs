@@ -128,7 +128,7 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     // attachment descriptor without spending a counter, even after restart.
     account.state.conversations.get_mut(channel).unwrap().snapshot.kind = Kind::Dm;
     let mut paused = account.state.clone();
-    paused.pause_for_review(channel).unwrap();
+    paused.pause(channel).unwrap();
     account.save(paused).unwrap();
     assert!(account.seal_text(channel, "paused").is_err());
     assert!(account.seal_body(channel, "PCEA2:attachment", &[]).is_err());
@@ -138,7 +138,7 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     let state = stored.unwrap();
     assert_eq!(state.send_counter, 2);
     assert!(state.conversations[channel].protected());
-    assert_eq!(state.channel_status(channel), ChannelStatus::Unverified);
+    assert_eq!(state.channel_status(channel), ChannelStatus::Paused);
     let mut state = state;
     let action = state.resume_id(user.parse().unwrap(), channel).unwrap();
     state.resume(user.parse().unwrap(), channel, snapshot, &action).unwrap();

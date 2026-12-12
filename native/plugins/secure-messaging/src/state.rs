@@ -22,6 +22,8 @@ pub enum ChannelStatus {
     Unverified = 3,
     Locked = 4,
     Failed = 5,
+    /// Protected, with sending paused by the user until Resume.
+    Paused = 6,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -100,11 +102,16 @@ pub struct Conversation {
     pub review_required: Option<Review>,
     pub selected_recipients: Vec<Selected>,
     pub updated_at: u64,
+    /// Sending paused by the user. Phoenix's alone: the old client's vault
+    /// is only read, and a pause also sets `review_required`, which blocks
+    /// sends in Phoenix builds that do not know this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 impl Conversation {
     pub fn protected(&self) -> bool {
-        self.enabled || self.review_required.is_some()
+        self.enabled || self.review_required.is_some() || self.paused
     }
 }
 
@@ -329,6 +336,15 @@ impl State {
             Some(Review::LocalIdentityChanged | Review::ParticipantChanged) => {
                 return ChannelStatus::NeedsReview;
             }
+            // A pause hides no key problem: a selected key that changed, or
+            // is no longer the one pinned, shows as one.
+            _ if c.paused => {
+                return if self.selected(channel).is_some() {
+                    ChannelStatus::Paused
+                } else {
+                    ChannelStatus::Unverified
+                };
+            }
             Some(Review::UnverifiedRecipients) => return ChannelStatus::Unverified,
             None => {}
         }
@@ -406,6 +422,7 @@ impl State {
                 review_required: None,
                 selected_recipients,
                 updated_at: pcem::now(),
+                paused: false,
             },
         );
         Ok(())
