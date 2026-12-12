@@ -9,6 +9,24 @@ const CHANNEL: &str = "100000000000000001";
 const AUTHOR: &str = "100000000000000002";
 
 #[test]
+fn opening_in_place_preserves_short_and_overlapping_payloads() {
+    let data: Vec<u8> = (0..=255).cycle().take(128 * 1024 + 7).collect();
+    let files = [1, 16, 129, data.len()].map(|size| File {
+        name: "sample.bin",
+        mime: "application/octet-stream",
+        data: &data[..size],
+        spoiler: false,
+    });
+    let (body, blobs) = attachment::seal(CHANNEL, AUTHOR, "", &files).unwrap();
+    let bundle = attachment::parse(&body).unwrap().bundle.unwrap();
+    let opened = bundle.open(CHANNEL, AUTHOR, &blobs).unwrap();
+    assert_eq!(opened.len(), files.len());
+    for (file, original) in opened.iter().zip(files) {
+        assert_eq!(file.data.as_slice(), original.data);
+    }
+}
+
+#[test]
 fn complete_bundles_commit_to_order_context_and_metadata() {
     let files = [
         File {

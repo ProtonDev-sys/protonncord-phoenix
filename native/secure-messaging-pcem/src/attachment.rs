@@ -1,10 +1,7 @@
 //! Electron-compatible PCAF files. A PCEM-authenticated descriptor commits to
 //! the ordered ciphertexts. Only complete, verified bundles yield file bytes.
 use super::{Error, Result, aes_open, decode_fixed, encode, snowflake};
-use aes_gcm::{
-    Aes256Gcm, KeyInit,
-    aead::{Aead, Payload},
-};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInPlace};
 use hkdf::Hkdf;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -50,7 +47,6 @@ pub struct FileInfo {
 /// in place: on success `blob` holds the plaintext. A large file is never
 /// copied. On failure `blob` is cleared.
 pub fn open_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], blob: &mut Vec<u8>) -> Result<()> {
-    use aes_gcm::aead::AeadInPlace;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Format)?;
     if blob.len() < 16 {
         blob.clear();
@@ -822,26 +818,21 @@ pub fn seal(
         };
         meta.validate()?;
         let json = Zeroizing::new(serde_json::to_vec(&meta).map_err(|_| Error::Format)?);
+        // Length prefix, metadata, file and the 16-byte GCM tag.
+        let sealed_size = 4 + json.len() + meta.s + 16;
         remaining = remaining
-            .checked_sub(20 + json.len() + meta.s)
+            .checked_sub(sealed_size)
             .ok_or(Error::TooLong)?;
-        let mut frame = Zeroizing::new(Vec::with_capacity(4 + json.len() + meta.s));
+        let mut frame = Zeroizing::new(Vec::with_capacity(sealed_size));
         frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
         frame.extend_from_slice(&json);
         frame.extend_from_slice(file.data);
         let (aad, material) = bundle.material(channel, author, index)?;
         let cipher = Aes256Gcm::new_from_slice(&material[..32]).map_err(|_| Error::Format)?;
-        blobs.push(
-            cipher
-                .encrypt(
-                    material[32..].try_into().unwrap(),
-                    Payload {
-                        msg: &frame,
-                        aad: aad.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::Authentication)?,
-        );
+        cipher
+            .encrypt_in_place(material[32..].into(), aad.as_bytes(), &mut *frame)
+            .map_err(|_| Error::Authentication)?;
+        blobs.push(std::mem::take(&mut *frame));
     }
     let root = root(
         &bundle.id,
@@ -868,6 +859,14 @@ pub struct Content {
     pub bundle: Option<Bundle>,
     pub detached: Option<usize>,
     pub stickers: Vec<String>,
+}
+
+/// The most stickers a message carries.
+pub const MAX_STICKERS: usize = 3;
+
+/// A sticker name a body may carry: one line of at most 100 UTF-16 units.
+pub fn sticker_name(name: &str) -> bool {
+    !name.is_empty() && name.encode_utf16().count() <= 100 && !name.chars().any(char::is_control)
 }
 
 /// Reserved namespaces are never displayed as raw strings, including future versions.
@@ -927,7 +926,7 @@ pub fn parse(s: &str) -> Result<Content> {
     if let Some(stickers) = parts.get(2) {
         let rows = stickers
             .as_array()
-            .filter(|s| (1..=3).contains(&s.len()))
+            .filter(|s| (1..=MAX_STICKERS).contains(&s.len()))
             .ok_or(Error::Format)?;
         let mut ids = std::collections::BTreeSet::new();
         for row in rows {
@@ -941,11 +940,7 @@ pub fn parse(s: &str) -> Result<Content> {
                 .ok_or(Error::Format)?;
             let name = cols[1]
                 .as_str()
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.encode_utf16().count() <= 100
-                        && !s.chars().any(char::is_control)
-                })
+                .filter(|s| sticker_name(s))
                 .ok_or(Error::Format)?;
             if !ids.insert(id) || !cols[2].as_u64().is_some_and(|f| (1..=4).contains(&f)) {
                 return Err(Error::Format);
