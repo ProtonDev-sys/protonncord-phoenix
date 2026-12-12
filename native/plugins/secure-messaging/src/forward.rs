@@ -11,6 +11,11 @@ const GONE: &str = "The forwarded content is no longer available";
 const UNAUTHENTICATED: &str = "The encrypted message could not be authenticated for forwarding";
 const UNLOADED: &str = "A forwarded file could not be loaded from Discord";
 
+/// Keep the same sticker labels as the decrypted row, even for a sticker-only copy.
+fn copy_text(mut text: Zeroizing<String>, stickers: &[String]) -> Zeroizing<String> {
+    Zeroizing::new(files::with_stickers(std::mem::take(&mut *text), stickers))
+}
+
 /// A file of the copy, as it is sealed again.
 struct Copied {
     name: String,
@@ -174,9 +179,9 @@ impl Shared {
         };
         drop(state);
         let content = pcem::attachment::parse(&plain).map_err(|_| UNAUTHENTICATED)?;
-        let mut text = Zeroizing::new(content.text.clone());
+        let mut text = Zeroizing::new(content.text);
         let Some(bundle) = &content.bundle else {
-            return Ok((text, Vec::new()));
+            return Ok((copy_text(text, &content.stickers), Vec::new()));
         };
         let rows: Vec<reader::RemoteFile> =
             serde_json::from_value(original.body["attachments"].clone()).map_err(|_| UNAUTHENTICATED)?;
@@ -187,13 +192,13 @@ impl Shared {
         let mut files = Vec::with_capacity(opened.len());
         for (index, (_, file)) in opened.into_iter().enumerate() {
             if content.detached == Some(index) {
-                *text = String::from_utf8(file.data.to_vec()).map_err(|_| UNAUTHENTICATED)?;
+                text = Zeroizing::new(detached_text(&file).ok_or(UNAUTHENTICATED)?.to_owned());
                 continue;
             }
             let mime = effective_mime(&file.mime, &file.name, &file.data);
             files.push(Copied { name: file.name, mime, data: file.data, spoiler: file.spoiler });
         }
-        Ok((text, files))
+        Ok((copy_text(text, &content.stickers), files))
     }
 
     /// The files of a message that is not encrypted, downloaded from
@@ -244,6 +249,37 @@ mod tests {
             "timestamp": "2023-11-14T22:13:20.999000+00:00",
             "mentions": [{ "id": "555555555555555555", "username": "bob", "global_name": null }],
         })
+    }
+
+    #[test]
+    fn encrypted_copies_keep_stickers_with_or_without_text() {
+        for (caption, expected) in [
+            ("", "Sticker · wave\nSticker · smile"),
+            ("hello", "hello\nSticker · wave\nSticker · smile"),
+        ] {
+            let body = json!([caption, null, [[AUTHOR, "wave", 1], [HERE, "smile", 2]]]);
+            let content = pcem::attachment::parse(&format!("PCER2:{body}")).unwrap();
+            let text = copy_text(Zeroizing::new(content.text), &content.stickers);
+            let copy = forward::compose("Ada", None, &text, &[], &|_, _| None);
+            assert_eq!(forward::parse(&copy).unwrap().content, expected);
+        }
+    }
+
+    #[test]
+    fn only_a_detached_message_file_is_read_as_forwarded_text() {
+        let file = pcem::attachment::File {
+            name: "message.txt", mime: pcem::attachment::DETACHED_MIME, data: b"hello", spoiler: false,
+        };
+        let (body, blobs) = pcem::attachment::seal(HERE, AUTHOR, "", &[file]).unwrap();
+        let bundle = pcem::attachment::parse(&body).unwrap().bundle.unwrap();
+        let mut opened = bundle.open(HERE, AUTHOR, &blobs).unwrap();
+        let file = &mut opened[0];
+        assert_eq!(detached_text(file), Some("hello"));
+        file.name = "other.txt".into();
+        assert_eq!(detached_text(file), None);
+        file.name = "message.txt".into();
+        file.mime = "text/plain".into();
+        assert_eq!(detached_text(file), None);
     }
 
     #[test]
