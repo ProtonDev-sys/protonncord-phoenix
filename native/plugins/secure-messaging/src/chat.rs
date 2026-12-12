@@ -13,7 +13,62 @@ impl ChannelMeta {
     }
 }
 
+impl state::Conversation {
+    fn review_group(&mut self, snapshot: Snapshot) {
+        self.selected_recipients.retain(|r| snapshot.participant_user_ids.contains(&r.user_id));
+        self.snapshot = snapshot;
+        self.review_required = Some(Review::ParticipantChanged);
+        self.updated_at = pcem::now();
+    }
+}
+
 impl State {
+    /// Use the members shown in the lock menu for a group that is off.
+    /// Its saved snapshot still records who the last selection was for.
+    pub(super) fn history_participants(&self, channel: &str, meta: Option<&ChannelMeta>) -> Option<Vec<String>> {
+        let chat = self.conversations.get(channel);
+        if let Some(meta) = meta
+            && chat.is_none_or(|c| !c.protected() && c.snapshot.kind == Kind::GroupDm && meta.group)
+        {
+            return Some(meta.participants.iter().map(|p| p.id.clone()).collect());
+        }
+        chat.map(|c| c.snapshot.participant_user_ids.clone())
+    }
+
+    /// Only a group's first setup chooses defaults. Re-enabling a group
+    /// after a roster change follows the same review as an active chat.
+    pub(super) fn enable_chat(&mut self, channel: &str, snapshot: Snapshot) -> Result<()> {
+        if let Some(chat) = self.conversations.get_mut(channel) {
+            if chat.protected() {
+                return Err("Encryption is already requested. Review the lock menu to resume sending");
+            }
+            if chat.snapshot.kind == Kind::GroupDm
+                && snapshot.kind == Kind::GroupDm
+                && (chat.snapshot != snapshot || chat.selected_recipients.is_empty())
+            {
+                chat.enabled = true;
+                chat.review_group(snapshot);
+                return Ok(());
+            }
+            if chat.snapshot == snapshot && !chat.selected_recipients.is_empty() {
+                let selected: Vec<_> = chat.selected_recipients.iter().map(|r| r.user_id.clone()).collect();
+                return self.configure(channel, snapshot, &selected);
+            }
+        }
+        let mut selected = snapshot.participant_user_ids.clone();
+        if snapshot.kind == Kind::GroupDm {
+            let verified: Vec<_> = selected
+                .iter()
+                .filter(|id| self.trusted_peers.get(*id).is_some_and(|p| !p.key_changed))
+                .cloned()
+                .collect();
+            if !verified.is_empty() {
+                selected = verified;
+            }
+        }
+        self.configure(channel, snapshot, &selected)
+    }
+
     /// Blocks sends until Resume and keeps protection. The review it also
     /// sets blocks them in Phoenix builds that do not know `paused`.
     pub(super) fn pause(&mut self, channel: &str) -> Result<()> {
@@ -36,11 +91,7 @@ impl State {
         if !chat.protected() || chat.snapshot.kind != Kind::GroupDm || chat.snapshot == snapshot {
             return false;
         }
-        chat.selected_recipients
-            .retain(|r| snapshot.participant_user_ids.contains(&r.user_id));
-        chat.snapshot = snapshot;
-        chat.review_required = Some(Review::ParticipantChanged);
-        chat.updated_at = pcem::now();
+        chat.review_group(snapshot);
         true
     }
 
@@ -329,6 +380,101 @@ mod tests {
         let fresh = state.resume_id(USER, CHAT).unwrap();
         state.resume(USER, CHAT, current, &fresh).unwrap();
         assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+    }
+
+    #[test]
+    fn first_setup_without_verified_keys_waits_for_the_dm_or_group_recipients() {
+        for snapshot in [
+            Snapshot { kind: Kind::Dm, participant_user_ids: vec![BOB.into()] },
+            group(&[BOB, CAROL]),
+        ] {
+            let mut state = State::new(identity());
+            state.enable_chat(CHAT, snapshot.clone()).unwrap();
+            assert_eq!(state.channel_status(CHAT), ChannelStatus::Unverified);
+            assert!(state.resume_id(USER, CHAT).is_none());
+            let chat = &state.conversations[CHAT];
+            assert!(chat.protected());
+            let selected: Vec<_> = chat.selected_recipients.iter().map(|r| r.user_id.clone()).collect();
+            assert_eq!(selected, snapshot.participant_user_ids);
+        }
+    }
+
+    #[test]
+    fn re_enabling_keeps_exclusions_and_waits_for_review_after_a_join() {
+        let mut state = State::new(identity());
+        for id in [BOB, CAROL, DAN] {
+            trust(&mut state, id);
+        }
+        let old = group(&[BOB, CAROL]);
+        state.configure(CHAT, old.clone(), &[BOB.into()]).unwrap();
+        state.conversations.get_mut(CHAT).unwrap().enabled = false;
+        state.enable_chat(CHAT, old).unwrap();
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+        assert_eq!(state.selected(CHAT).unwrap().len(), 1);
+        state.conversations.get_mut(CHAT).unwrap().enabled = false;
+        let now = group(&[BOB, CAROL, DAN]);
+        state.enable_chat(CHAT, now.clone()).unwrap();
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::NeedsReview);
+        assert!(state.enable_chat(CHAT, now.clone()).is_err());
+        assert_eq!(state.resume_tag(CHAT), "Members changed");
+        let action = state.resume_id(USER, CHAT).unwrap();
+        state.resume(USER, CHAT, now, &action).unwrap();
+        let selected: Vec<_> = state.selected(CHAT).unwrap().into_iter().map(|r| r.user_id).collect();
+        assert_eq!(selected, [BOB]);
+        state.validate(&USER.to_string()).unwrap();
+    }
+
+    #[test]
+    fn re_enabling_never_replaces_the_last_recipient_who_left() {
+        let mut state = State::new(identity());
+        trust(&mut state, BOB);
+        state.enable_chat(CHAT, group(&[BOB, CAROL])).unwrap();
+        assert_eq!(state.selected(CHAT).unwrap().len(), 1);
+        trust(&mut state, CAROL);
+        for _ in 0..2 {
+            let chat = state.conversations.get_mut(CHAT).unwrap();
+            chat.enabled = false;
+            chat.review_required = None;
+            state.enable_chat(CHAT, group(&[CAROL])).unwrap();
+            assert!(state.conversations[CHAT].protected());
+            assert_eq!(state.channel_status(CHAT), ChannelStatus::NeedsReview);
+            assert!(state.resume_id(USER, CHAT).is_none());
+            assert!(state.conversations[CHAT].selected_recipients.is_empty());
+            state.validate(&USER.to_string()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_off_groups_history_uses_the_members_in_the_menu_without_changing_the_selection() {
+        let mut state = State::new(identity());
+        let old = group(&[BOB, CAROL]);
+        state.configure(CHAT, old.clone(), &[BOB.into()]).unwrap();
+        let meta = ChannelMeta {
+            group: true,
+            name: None,
+            participants: [CAROL, DAN].map(|id| Participant { id: id.into(), name: id.into() }).to_vec(),
+        };
+        assert_eq!(state.history_participants(CHAT, Some(&meta)).unwrap(), [BOB, CAROL]);
+        state.conversations.get_mut(CHAT).unwrap().enabled = false;
+        assert_eq!(state.history_participants(CHAT, None).unwrap(), [BOB, CAROL]);
+        let participants = state.history_participants(CHAT, Some(&meta)).unwrap();
+        assert_eq!(participants, [CAROL, DAN]);
+        let now = (pcem::now() - 1_420_070_400_000) << 22;
+        let announcement = |id: &str, mid: u64| DiscordMessage {
+            attachments: Vec::new(),
+            channel_id: Some(CHAT.into()),
+            id: mid.to_string(),
+            author: DiscordAuthor { id: id.into() },
+            content: pcem::announce(&identity(), id).unwrap(),
+            edited_timestamp: None,
+        };
+        let rows = vec![announcement(BOB, now), announcement(DAN, now + 1)];
+        reader::accept_history(&mut state, &USER.to_string(), CHAT, &participants, rows);
+        assert!(state.candidate(BOB).is_none());
+        assert!(state.candidate(DAN).is_some());
+        assert!(state.conversations[CHAT].snapshot == old);
+        assert_eq!(state.conversations[CHAT].selected_recipients[0].user_id, BOB);
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::Off);
     }
 
     #[test]
