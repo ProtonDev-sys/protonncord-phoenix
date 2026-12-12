@@ -3,7 +3,7 @@
 use super::{PAGE_OFFSET, PAGE_READY, Pages, SIDEBAR_TITLE, gpui, protonncord_page};
 use protoncord_hook::{Image, Pattern};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     mem::MaybeUninit,
     slice,
@@ -18,11 +18,14 @@ pub(super) enum Page {
     /// What ProtonnCord found in this Phoenix, and its own checks.
     Developer,
     Extension(&'static str),
+    Permissions(&'static str),
+    About(&'static str),
     /// The editor for the theme with this ID.
     Theme(&'static str),
 }
 
 thread_local! {
+    static HISTORY: RefCell<History> = RefCell::new(History::default());
     static SELECTED: Cell<Option<Page>> = const { Cell::new(None) };
     static REQUESTED: Cell<Option<Page>> = const { Cell::new(None) };
 }
@@ -31,14 +34,83 @@ pub(super) fn selected() -> Option<Page> {
     SELECTED.get()
 }
 
+#[derive(Default)]
+struct History {
+    back: Vec<Page>,
+    forward: Vec<Page>,
+}
+
+impl History {
+    fn visit(&mut self, current: Page, next: Page) {
+        if current == next { return; }
+        if self.back.last() == Some(&next) {
+            self.step(current, false);
+        } else {
+            if self.back.len() == 64 { self.back.remove(0); }
+            self.back.push(current);
+            self.forward.clear();
+        }
+    }
+
+    fn step(&mut self, current: Page, forward: bool) -> Option<Page> {
+        let (from, to) = if forward {
+            (&mut self.forward, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.forward)
+        };
+        let next = from.pop()?;
+        to.push(current);
+        Some(next)
+    }
+}
+
+// The selected page alone can outlive a closed settings modal. Its own
+// sidebar callbacks are released when Phoenix discards the rendered rows.
+static LIVE_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn navigate(forward: bool) -> bool {
+    if LIVE_ROWS.load(Ordering::Relaxed) == 0 { return false; }
+    let Some(current) = REQUESTED.get().or_else(selected) else { return false };
+    let Some(next) = HISTORY.with_borrow_mut(|history| history.step(current, forward)) else { return false };
+    super::field::blur();
+    super::native::shut();
+    request(next, std::ptr::null_mut());
+    true
+}
+
+#[test]
+fn history_retraces_pages_and_discards_a_branch_after_a_new_visit() {
+    use Page::*;
+    let mut history = History::default();
+    history.visit(Plugins, Extension("one"));
+    history.visit(Extension("one"), Permissions("one"));
+    assert_eq!(history.step(Permissions("one"), false), Some(Extension("one")));
+    assert_eq!(history.step(Extension("one"), false), Some(Plugins));
+    assert_eq!(history.step(Plugins, false), None);
+    assert_eq!(history.step(Plugins, true), Some(Extension("one")));
+    history.visit(Extension("one"), Developer);
+    assert_eq!(history.step(Developer, true), None);
+}
+
 /// Shows `page` on the next frame. Runs on the UI thread, like the sidebar's
 /// own clicks.
 pub(super) fn open(page: Page, app: *mut c_void) {
+    if let Some(current) = REQUESTED.get().or_else(selected) {
+        HISTORY.with_borrow_mut(|history| history.visit(current, page));
+    }
+    request(page, app);
+}
+
+fn request(page: Page, app: *mut c_void) {
     super::set_action_error(super::refresh_catalog_on_open(page).err());
     // A dropdown left open on the page before is not open on this one.
     super::gpui::close_select();
     REQUESTED.set(Some(page));
-    crate::palette::refresh_windows(app);
+    if app.is_null() {
+        crate::palette::refresh_windows_ui();
+    } else {
+        crate::palette::refresh_windows(app);
+    }
     crate::window::refresh();
 }
 
@@ -100,6 +172,7 @@ impl NavRow {
         // SAFETY: the native Box owns storage with Page's size and alignment.
         // Page is Copy and needs no destructor.
         unsafe { data.write(link.page) };
+        LIVE_ROWS.fetch_add(1, Ordering::Relaxed);
         row.set(0x50, data);
         row.set(0x58, &raw const CLICK_VTABLE);
         row.set(0xa0, link.icon);
@@ -169,8 +242,9 @@ static CLICK_VTABLE: CallbackVtable = CallbackVtable {
     call: click,
 };
 
-/// Page is Copy, so the boxed row data needs no cleanup beyond its free.
-unsafe extern "C" fn drop_page(_: *mut Page) {}
+unsafe extern "C" fn drop_page(_: *mut Page) {
+    LIVE_ROWS.fetch_sub(1, Ordering::Relaxed);
+}
 
 unsafe extern "C" fn click(data: *const Page, _window: *mut c_void, app: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
@@ -787,7 +861,9 @@ pub(super) unsafe fn resolve_page(state: *mut u8) -> (u8, bool) {
         page = protonncord;
         unsafe { slot.write(page) };
     } else if page != protonncord {
-        SELECTED.set(None);
+        if SELECTED.take().is_some() {
+            HISTORY.with_borrow_mut(|history| *history = History::default());
+        }
     } else if SELECTED.get().is_none() {
         SELECTED.set(Some(Page::Plugins));
     }
@@ -880,7 +956,7 @@ unsafe fn insert_group(rows: *mut NavRows, backend: &Backend) {
     for link in links {
         // A plugin's page is reached from the Plugins page and is part of it.
         let here = match selected() {
-            Some(Page::Extension(_)) => link.page == Page::Plugins,
+            Some(Page::Extension(_) | Page::Permissions(_) | Page::About(_)) => link.page == Page::Plugins,
             // And a theme's editor from the Themes page.
             Some(Page::Theme(_)) => link.page == Page::Themes,
             page => page == Some(link.page),

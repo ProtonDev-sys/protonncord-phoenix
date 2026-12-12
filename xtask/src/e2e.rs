@@ -741,6 +741,12 @@ impl Ui<'_> {
             // a letter in the reading of the whole window now and then.
             let (capture, mut lines) = self.read(&open)?;
             lines.extend(self.read_closely(&capture)?);
+            // A tile title alongside the open menu can be read as part
+            // of an option. Read the dropdown column separately as well.
+            if !lines.iter().any(|line| loose(&line.text) == loose(option)) {
+                let area = (dropdown.x - 8, dropdown.bottom, dropdown.x + 145, dropdown.bottom + 260);
+                lines.extend(screen::read_text_in(&capture, area, 2)?);
+            }
             let options = || lines.iter().filter(|line| line.right > dropdown.x - 260 && loose(&line.text) == loose(option));
             // Under its button, or over it where there is no room under.
             let listed = options()
@@ -759,23 +765,10 @@ impl Ui<'_> {
         }
     }
 
-    /// Clicks Settings on the plugin titled `title`: the button beside its description.
+    /// The plugin name itself opens the detail page.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
-        // OCR reads a capital I as l now and then, as in "SaveFavoriteGlFs".
         let title = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
-        let (capture, mut lines) = self.read(name)?;
-        lines.extend(self.read_closely(&capture)?);
-        let (x, y) = lines
-            .iter()
-            .filter(|line| {
-                loose(&line.text) == "settings"
-                    && line.x > title.x
-                    && line.y >= title.y - 12
-                    && line.y - title.y < 48
-            })
-            .min_by_key(|line| (line.y - title.y).abs())
-            .ok_or_else(|| self.failure(&format!("no Settings button beside {}", title.text), name, &lines))?
-            .center();
+        let (x, y) = title.center();
         screen::click(self.window, x, y);
         Ok(())
     }
@@ -1043,7 +1036,7 @@ pub fn run() -> Result {
     // The Developer page: what was found in this Phoenix, and the host's
     // own checks of what it gives plugins.
     ui.open("Diagnostics")?;
-    ui.expect(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;
+    ui.expect(|text| loose(text) == loose("Phoenix compatibility"), "the Developer page", "developer")?;
     let (_, lines) = ui.read("developer")?;
     if lines.iter().any(|line| loose(&line.text) == loose("unavailable")) {
         return Err(ui.failure("the Developer page reports a hook that is not installed", "developer", &lines));
@@ -1185,7 +1178,7 @@ pub fn run() -> Result {
     }
     println!("A plugin dropped in switched on waited: its switch showed what it asks for, and allowing that approved it.");
     // Each permission has a switch of its own on the plugin's page.
-    ui.toggle("Internet", "dropped-permission")?;
+    ui.toggle("Connect to 1 site", "dropped-permission")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while approved() || !listed("denied") {
         if Instant::now() > deadline {
@@ -1258,7 +1251,10 @@ fn on_of(text: &str) -> Option<usize> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let (on, rest) = text.split_once("of")?;
     number(on)?;
-    number(rest.strip_suffix("on")?)
+    // OCR sometimes joins the layout selector to the count.
+    let (count, suffix) = rest.split_once("on")?;
+    if !matches!(suffix, "" | "1column" | "2columns" | "3columns") { return None; }
+    number(count)
 }
 
 /// `shots`: captures the ProtonnCord settings pages for looking at, with
@@ -1302,7 +1298,13 @@ pub fn shots() -> Result {
     // Installing approved them all; one is left for the user to look at.
     protoncord_sandbox::grants::forget(&home.join("data"), "protonncord.secure-messaging")
         .map_err(|error| format!("cannot forget an approval: {error}"))?;
-    let phoenix = Phoenix::launch(&home, &[])?;
+    // Give the manual check a signed fixture only after the scheduled
+    // startup check failed. No real release is fetched or installed.
+    let fixture = home.join("fixture");
+    let key = crate::release::for_a_test(&fixture, env!("CARGO_PKG_VERSION"), b"fixture")?;
+    let release = home.join("release");
+    let from = release.to_string_lossy().into_owned();
+    let phoenix = Phoenix::launch(&home, &[("PROTONCORD_UPDATE_FROM", &from), ("PROTONCORD_UPDATE_KEY", &key)])?;
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(45))?;
     screen::send_to_back(window);
     let ui = Ui {
@@ -1315,6 +1317,11 @@ pub fn shots() -> Result {
     ui.group_in_view("settings")?;
     ui.open("Plugins")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page", "plugins")?;
+    let layout = ui.wait_for(|text| loose(text) == loose("2 columns"), "two columns", "plugins-grid")?;
+    ui.choose_from(&layout, "layout", "", "3 columns", "plugins-layout")?;
+    let three = ui.label_at(&layout, "3 columns", "plugins-three")?;
+    ui.choose_from(&three, "layout", "", "2 columns", "plugins-layout-reset")?;
+    ui.label_at(&layout, "2 columns", "plugins-two")?;
     // The categories are a dropdown beside the search; picking one lists
     // its plugins, and its first option lists them all again.
     let all = |text: &str| loose(text).starts_with(&loose("All categories"));
@@ -1485,40 +1492,47 @@ pub fn shots() -> Result {
     println!("Text an input method finished composing is typed into the focused field.");
     println!("A click puts a field's caret where it lands, Shift+click and a drag select, a double click takes a word and a third everything.");
     ui.open("Diagnostics")?;
-    ui.wait_for(|text| loose(text) == loose("Phoenix hooks"), "the Developer page", "developer")?;
+    ui.wait_for(|text| loose(text) == loose("Phoenix compatibility"), "the Developer page", "developer")?;
+    ui.phoenix.wait_for_log("no update check", 1, Duration::from_secs(10))?;
+    fs::rename(&fixture, &release).map_err(|error| error.to_string())?;
+    ui.press("Check for updates", "diagnostics-update")?;
+    ui.wait_for(|text| loose(text).contains("uptodate"), "manual update check", "diagnostics-current")?;
     ui.press("Run checks", "developer")?;
     ui.wait_for(|text| text == "Plugin sandbox", "what the checks found", "developer-checked")?;
     ui.open("Plugins")?;
     ui.plugin_settings("Translate", "plugins")?;
     ui.wait_for(|text| text == "Permissions", "Translate's page", "translate-settings")?;
-    // Taking a permission away restarts the plugin. Its page stays as it
-    // is the whole time: the settings it published are not taken down and
-    // put back.
-    // The permissions are under the settings, further down the page:
-    // the rows of its settings in view beside them are the ones watched.
-    ui.scroll_to("Environment", true, "translate-settings")?;
-    let (_, lines) = ui.read("translate-settings")?;
-    let watched: Vec<&str> = ["Translate with", "Messages you read", "Messages you send", "Translate what I send"]
-        .into_iter()
-        .filter(|row| lines.iter().any(|line| line.text == *row))
-        .collect();
-    if watched.is_empty() {
-        return Err(ui.failure("none of Translate's settings is in view beside its permissions", "translate-settings", &lines));
-    }
-    ui.toggle("Environment", "translate-settings")?;
+    screen::mouse_history(ui.window, false);
+    ui.wait_for(|text| on_of(text).is_some(), "mouse Back to Plugins", "plugins-mouse-back")?;
+    screen::mouse_history(ui.window, true);
+    ui.wait_for(|text| text == "Translate with", "mouse Forward to Translate", "plugins-mouse-forward")?;
+    ui.press("About", "translate-about-open")?;
+    ui.wait_for(|text| text.contains("Version "), "plugin information", "translate-about")?;
+    ui.press("Permissions", "translate-permissions-open")?;
+    ui.wait_for(|text| text == "Read 4 environment variables", "permission summary", "translate-permissions")?;
+    ui.press("Show details", "translate-permissions")?;
+    ui.wait_for(|text| text.contains("googleapis.com"), "sites covered by the permission", "translate-access")?;
+    ui.press("Hide details", "translate-access")?;
+    ui.wait_for(|text| text == "Show details", "collapsed permissions", "translate-permissions")?;
+    // OCR can miss the selected tab on its accent fill. Check the
+    // contents of the open Permissions page throughout the restart.
+    let watched = ["Read messages you select", "Change messages before they are sent", "Read 4 environment variables"];
+    ui.toggle("Read 4 environment variables", "translate-permissions")?;
     for frame in 0..8 {
         let name = format!("translate-restarting-{frame}");
         let (_, lines) = ui.read(&name)?;
-        for row in watched.iter().copied().chain(["Permissions"]) {
+        for row in watched {
             if !lines.iter().any(|line| line.text == row) {
                 return Err(ui.failure(&format!("{row} left Translate's page while the plugin restarted"), &name, &lines));
             }
         }
     }
     ui.phoenix.wait_for_log("[protonncord.translate] active", 2, Duration::from_secs(20))?;
-    ui.toggle("Environment", "translate-restarted")?;
+    ui.toggle("Read 4 environment variables", "translate-restarted")?;
     ui.phoenix.wait_for_log("[protonncord.translate] active", 3, Duration::from_secs(20))?;
-    ui.scroll_to("Translate with", false, "translate-top")?;
+    let (x, y) = ui.scroll_to("Settings", false, "translate-tabs")?.center();
+    screen::click(ui.window, x, y);
+    ui.wait_for(|text| text == "Translate with", "Translate controls after restart", "translate-top")?;
     println!("Translate's settings stayed on its page while a permission change restarted it.");
     // Its settings are chosen on its page, from dropdowns: a provider's
     // key field comes with it, and a language is found by typing.
@@ -1611,7 +1625,7 @@ pub fn shots() -> Result {
     saved_has("\"provider\": \"deepl-pro\"", "the service chosen while it was off")?;
     println!("A choice made on a switched-off plugin's page is kept, and the keyboard chooses from an open list.");
     ui.back("translate-off")?;
-    ui.search("transl", "questify", "plugins-back")?;
+    ui.search("transl", "questif", "plugins-back")?;
     ui.plugin_settings("Questify", "plugins-questify")?;
     // Questify has never run here: its page is the one its manifest
     // declares, and a switch on it can be changed for when it does run.
@@ -1641,7 +1655,7 @@ pub fn shots() -> Result {
     // clipboard is the user's.
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     // Not its whole name: the search box would then read as the plugin's row.
-    ui.search("questify", "discordm", "plugins-back")?;
+    ui.search("questif", "discordm", "plugins-back")?;
     ui.wait_for(|text| loose(text) == loose("DiscordMCP"), "DiscordMCP found by the search", "plugins-mcp")?;
     ui.toggle("DiscordMCP", "plugins-mcp")?;
     ui.phoenix.wait_for_log("[protonncord.discord-mcp] active", 1, Duration::from_secs(20))?;
@@ -1649,8 +1663,10 @@ pub fn shots() -> Result {
     ui.wait_for(|text| loose(text) == loose("What tools may do"), "DiscordMCP's switches", "discord-mcp")?;
     ui.scroll_to("Connect a tool", true, "discord-mcp-connect")?;
     ui.wait_for(|text| loose(text) == loose("No tool is connected"), "whether a tool is connected", "discord-mcp-connect")?;
+    let (x, y) = ui.scroll_to("Permissions", false, "discord-mcp-tabs")?.center();
+    screen::click(ui.window, x, y);
     // Not its last row, Clipboard: the reader takes that word for another.
-    ui.scroll_to("Interface", true, "discord-mcp-permissions")?;
+    ui.scroll_to("Add to Discord's interface", true, "discord-mcp-permissions")?;
     ui.back("discord-mcp")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     ui.toggle("DiscordMCP", "plugins-mcp-off")?;

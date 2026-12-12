@@ -85,6 +85,10 @@ const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MOUSEWHEEL: u32 = 0x020a;
 const WM_XBUTTONDOWN: u32 = 0x020b;
+const WM_XBUTTONUP: u32 = 0x020c;
+thread_local! {
+    static NAV_BUTTON: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 const WM_MOUSELEAVE: u32 = 0x02a3;
 /// The left button, among the buttons a mouse message says are down.
 const MK_LBUTTON: usize = 0x0001;
@@ -1172,6 +1176,18 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     if crate::test_input::composes(message) {
         let _ = std::panic::catch_unwind(|| crate::test_input::compose(window, wparam, lparam));
         return 0;
+    }
+    if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+        let button = (wparam >> 16) & 0xffff;
+        if matches!(button, 1 | 2) {
+            if message == WM_XBUTTONDOWN {
+                let handled = std::panic::catch_unwind(|| super::sidebar::navigate(button == 2)).unwrap_or(false);
+                NAV_BUTTON.set(if handled { button } else { 0 });
+                if handled { return 1; }
+            } else if NAV_BUTTON.take() == button {
+                return 1;
+            }
+        }
     }
     let pressed = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN);
     // So may the mouse: dragged, let go, or its wheel turned.

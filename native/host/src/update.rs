@@ -182,41 +182,73 @@ fn source() -> Option<(Source, VerifyingKey)> {
     Some((Source::Folder(folder.into()), key(&test_key)?))
 }
 
-/// Starts looking for updates, for as long as Discord runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    Portable,
+    Idle,
+    Checking,
+    Current,
+    Failed,
+}
+
+static STATUS: Mutex<Status> = Mutex::new(Status::Portable);
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+pub(crate) fn status() -> Status {
+    *STATUS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wake the same worker that checks at startup. A second click during
+/// verification cannot start another download or overwrite a staged file.
+pub(crate) fn check_now() {
+    let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !matches!(*status, Status::Portable | Status::Checking) {
+        *status = Status::Checking;
+        WAKE.notify_one();
+    }
+}
+
 pub(crate) fn start(local: &Path) {
-    let Some((source, key)) = source() else {
-        return;
-    };
+    let Some((source, key)) = source() else { return };
     let updates = local.join("updates");
-    let testing = matches!(source, Source::Folder(_));
-    let _ = std::thread::Builder::new()
+    let mut delay = if matches!(source, Source::Folder(_)) { Duration::from_secs(1) } else { FIRST_CHECK };
+    *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = Status::Idle;
+    let worker = std::thread::Builder::new()
         .name("protoncord-update".into())
         .stack_size(256 * 1024)
-        .spawn(move || {
-        std::thread::sleep(if testing { Duration::from_secs(1) } else { FIRST_CHECK });
-        loop {
-            match stage(&source, &key, VERSION, &updates) {
+        .spawn(move || loop {
+            let guard = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+            let (mut status, _) = WAKE.wait_timeout_while(guard, delay, |s| *s != Status::Checking)
+                .unwrap_or_else(PoisonError::into_inner);
+            *status = Status::Checking;
+            drop(status);
+            delay = BETWEEN_CHECKS;
+            let result = stage(&source, &key, VERSION, &updates);
+            let next = if result.is_ok() { Status::Current } else { Status::Failed };
+            match result {
                 Ok(Some(release)) => {
                     let new = READY.lock().unwrap_or_else(PoisonError::into_inner).replace(release.clone()).as_ref()
                         != Some(&release);
                     if new {
                         crate::log("update", "INFO", &format!("ProtonnCord {release} is ready and installs when Discord next starts"));
-                        crate::window::refresh();
                         let _ = crate::window::balloon(
                             0x5550_4454,
                             "ProtonnCord",
                             &format!("ProtonnCord {release} is ready"),
-                            "It installs the next time Discord starts. To restart now: Settings, Plugins.",
+                            "It installs the next time Discord starts. To restart now: Settings, Diagnostics.",
                         );
                     }
                 }
                 Ok(None) => {}
-                // Being offline is no news; anything else may be.
                 Err(error) => crate::log("update", "WARN", &format!("no update check: {error}")),
             }
-            std::thread::sleep(BETWEEN_CHECKS);
-        }
-    });
+            *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = next;
+            crate::window::refresh();
+        });
+    if let Err(error) = worker {
+        *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = Status::Portable;
+        crate::log("update", "WARN", &format!("could not start update worker: {error}"));
+    }
 }
 
 /// Closes this Discord and starts it again, which installs the update on

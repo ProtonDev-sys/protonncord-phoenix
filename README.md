@@ -18,11 +18,15 @@ Discord's own updates need nothing from you: ProtonnCord is loaded into whicheve
 
 ### Updates
 
-ProtonnCord checks for a newer signed GitHub release about 45 seconds after Discord starts and every six hours after that. Merging a pull request alone does not publish an update. When a download is ready, a notification and a banner in **ProtonnCord** settings offer **Restart Discord**. The next launch applies the update.
+ProtonnCord checks for a newer signed GitHub release about 45 seconds after Discord starts and every six hours after that. To check now, open **ProtonnCord > Diagnostics** and choose **Check for updates**. The release publisher checks for merged changes every four hours while the signing PC is available. When a download is ready, a notification and a banner in **ProtonnCord** settings offer **Restart Discord**. The next launch applies the update.
 
 On Discord's integrated Windows install, **Ctrl+R** in the main Phoenix window and **Restart Discord** both ask Phoenix to finish writing its account data before starting Discord through its launcher. If you are upgrading from 0.4.6 or earlier, quit Discord from the tray and open it normally once to pick up the fix.
 
 ## Plugins and themes
+
+Click a plugin name to open its page. Use **Settings** to change options, **Permissions** to review access and **About** for the full description and version. Use **Show details** in Permissions to see the exact sites, files or devices covered. When a plugin asks for approval, those details are shown automatically. The switch on each tile turns the plugin on or off. You can use your mouse's Back and Forward buttons to revisit ProtonnCord pages.
+
+Choose one, two or three columns above the grid. Search matches words in the name, ID, description and categories. **Clear filters** resets search, category and on/off filters while keeping the layout.
 
 Everything of yours lives in `%APPDATA%\ProtonnCord`:
 

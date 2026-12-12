@@ -461,6 +461,15 @@ pub fn middle_click(window: HWND, x: i32, y: i32) {
     }
 }
 
+pub fn mouse_history(window: HWND, forward: bool) {
+    let button = WPARAM(if forward { 2 << 16 } else { 1 << 16 });
+    // SAFETY: post the XBUTTON pair only to the test window.
+    unsafe {
+        let _ = PostMessageW(Some(window), 0x020b, button, LPARAM(0));
+        let _ = PostMessageW(Some(window), 0x020c, button, LPARAM(0));
+    }
+}
+
 /// Posts a left click at a point of a capture; the real cursor never moves.
 /// The move comes first, as a mouse's would: Phoenix takes a click only
 /// while it believes the mouse is over its window. The host's test input

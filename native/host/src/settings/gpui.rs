@@ -19,7 +19,7 @@ use std::{
     ptr,
     sync::{
         LazyLock, Mutex, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
     },
 };
 
@@ -850,6 +850,8 @@ enum Action {
     OpenFolder(Folder),
     /// "Run checks" on the Developer page.
     RunChecks,
+    CheckUpdates,
+    PermissionDetails(&'static str),
     /// The "Discord default" switch: on clears the active theme.
     DefaultTheme,
     /// A theme switch: on makes it the active theme, off clears it.
@@ -886,6 +888,7 @@ enum Action {
     },
     /// One of All, On and Off above the plugins.
     ShowPlugins(Shown),
+    PluginColumns(usize),
     /// A dropdown, clicked: its list opens, or closes when it was open.
     /// It takes the keyboard as it opens: the arrow keys move through the
     /// list, Enter takes an option, Escape closes it.
@@ -1073,7 +1076,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             // Nothing is allowed by a switch: what the plugin asks for is
             // put in front of the user first.
             if enabled && catalog().plugins.iter().any(|plugin| plugin.id == id && asks(plugin)) {
-                sidebar::open(Page::Extension(intern(&id)), app);
+                sidebar::open(Page::Permissions(intern(&id)), app);
                 return;
             }
             let result = set_plugin_enabled(&id, enabled, None);
@@ -1166,6 +1169,14 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 set_action_error(Some("The plugin is not responding to its settings.".into()));
             }
         }
+        Some(Action::PluginColumns(columns)) => {
+            close_select();
+            let columns = columns.clamp(1, 3);
+            PLUGIN_COLUMNS.store(columns, AtomicOrdering::Relaxed);
+            if let Err(error) = layout_path().and_then(|path| std::fs::write(path, columns.to_string())) {
+                set_action_error(Some(format!("Could not save the grid layout: {error}")));
+            }
+        }
         Some(Action::ShowPlugins(shown)) => {
             close_select();
             FILTER.lock().unwrap_or_else(PoisonError::into_inner).shown = shown;
@@ -1201,6 +1212,11 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 set_action_error(result.err());
             }
         }
+        Some(Action::PermissionDetails(id)) => {
+            let mut open = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner);
+            *open = (*open != Some(id)).then_some(id);
+        }
+        Some(Action::CheckUpdates) => crate::update::check_now(),
         Some(Action::RunChecks) => {
             let found = crate::home_directory()
                 .map(|home| crate::plugins::run_checks(&home))
@@ -1411,6 +1427,13 @@ fn restart_notice(catalog: &super::Catalog, palette_deferred: bool) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_summaries_keep_whole_words_and_unicode() {
+        assert_eq!(summary("One sentence. More details.", 20), "One sentence.");
+        assert_eq!(summary("Café chat messages", 10), "Café chat…");
+        assert_eq!(summary("日本語", 2), "日本…");
+    }
 
     #[test]
     fn a_plugins_row_is_short_and_what_it_asks_for_is_shown_before_it_is_on() {
@@ -2751,37 +2774,103 @@ fn plugin_problem(plugin: &PluginReport) -> Option<(&'static str, String, [u32; 
 /// The width a card's rows have for tags under their text.
 const TAGS_WIDTH: f32 = 600.0;
 
-/// Keep Settings and the switch aligned across rows. Categories remain
-/// searchable and are shown in full on the detail page.
-fn plugin_row(ui: &Builders, plugin: &PluginReport) -> Div {
-    let title = plugin_name(plugin);
-    let row = ui.row(12.0);
+/// Keep the first complete sentence when it fits. Never cut a word in
+/// half when the rest of the explanation belongs on the detail page.
+fn summary(line: &str, limit: usize) -> String {
+    let first = line.split_once(". ").map_or(line, |(first, _)| &line[..first.len() + 1]);
+    let Some((end, _)) = first.char_indices().nth(limit) else { return first.to_owned() };
+    let prefix = &first[..end];
+    let words = prefix.rsplit_once(char::is_whitespace).map_or(prefix, |(words, _)| words);
+    format!("{}…", words.trim_end_matches([',', ':', ';', ' ']))
+}
+
+fn layout_path() -> std::io::Result<std::path::PathBuf> {
+    Ok(crate::home_directory()?.join("data").join(".plugin-columns"))
+}
+
+static PLUGIN_COLUMNS: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    let saved = layout_path().and_then(std::fs::read_to_string).ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|n| (1..=3).contains(n));
+    AtomicUsize::new(saved.unwrap_or(2))
+});
+
+fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
+    let name = plugin_name_str(plugin);
+    let tile = ui.column(6.0);
+    ui.set_edges(&tile, ui.found.padding, 10.0);
+    ui.set_edges(&tile, ui.found.corner_radii, 10.0);
+    ui.paint(&tile, tone::floating());
+    let flag = plugin_flag(plugin);
+    let edge = if plugin.name.is_none() {
+        soft(tone::problem())
+    } else if let Some((_, colour)) = flag {
+        soft(colour)
+    } else if plugin.enabled {
+        tone::seen_through(tone::chosen(), 0.55)
+    } else {
+        hsla(0.0, 0.0, 0.5, 0.15)
+    };
+    ui.outline(&tile, 1.0, edge);
     if plugin.name.is_none() {
         let error = plugin.error.as_deref().unwrap_or("unknown error");
-        let text = ui.text(&title, &format!("plugin.json: {error}"));
-        ui.fill(&text);
-        return ui.child(ui.child(row, text), ui.tag("Broken", soft(tone::problem())));
+        return ui.child(tile, ui.text(name, &format!("Broken plugin.json · {error}")));
     }
-    let text = ui.words(&title, &plugin_line(plugin));
-    ui.fill(&text);
-    let mut row = ui.child(row, text);
-    if let Some((label, colour)) = plugin_flag(plugin) {
-        row = ui.child(row, ui.tag(label, soft(colour)));
-    }
+    let title = shortened(name, match columns {
+        3 => 14,
+        2 => 26,
+        _ => 60,
+    });
+    // Keep the native button's keyboard and pointer behavior. Draw the
+    // name and chevron on the tile surface, without a second box.
+    let id = format!("protonncord-plugin-settings-{}", plugin.id);
+    let show = Action::Show(Page::Extension(intern(&plugin.id)));
+    let open = if let Some(full) = ui.full_width {
+        let mut button = ui.button(&id, &title, show);
+        button.write(full, 1u8);
+        if let Some(size) = ui.size { button.write(size, 1u8); }
+        let holder = ui.child_button(ui.column(0.0), button);
+        let layer = ui.row(4.0);
+        ui.set_style(&layer, ui.found.position, 1u8);
+        ui.set_style(&layer, ui.found.inset, [0u64; 4]);
+        ui.paint(&layer, tone::floating());
+        let layer = ui.child(layer, ui.words(&title, ""));
+        ui.child(holder, ui.child(layer, ui.words("›", "")))
+    } else {
+        ui.chip(&id, &title, false, show)
+    };
     let toggle = ui.toggle(
         &format!("protonncord-plugin-{}", plugin.id),
         plugin.enabled,
-        Action::TogglePlugin {
-            id: plugin.id.clone(),
-        },
+        Action::TogglePlugin { id: plugin.id.clone() },
     );
-    let settings = ui.chip(
-        &format!("protonncord-plugin-settings-{}", plugin.id),
-        "Settings",
-        false,
-        Action::Show(Page::Extension(intern(&plugin.id))),
-    );
-    ui.child(ui.child(row, settings), toggle)
+    // Reserve the switch before laying out the button. Phoenix includes a
+    // 24 px lead on switches, most of which a narrow tile doesn't need.
+    ui.fill(&open);
+    let switch = ui.level(toggle, 32.0);
+    if columns == 3 && let Some(margin) = ui.found.margin {
+        let left = u64::from((-18.0f32).to_bits()) << 32;
+        ui.set_style(&switch, margin, [0u64, 0, 0, left]);
+    }
+    let top = ui.child(ui.child(ui.row(6.0), open), switch);
+    let mut tile = ui.child(tile, top);
+    let line = plugin_line(plugin);
+    if !line.is_empty() {
+        let line = match columns {
+            3 => summary(&line, 52),
+            2 => summary(&line, 86),
+            _ => line,
+        };
+        let about = ui.text("", &line);
+        if let Some(margin) = ui.found.margin {
+            ui.set_style(&about, margin, u64::from((-22.0f32).to_bits()) << 32);
+        }
+        tile = ui.child(tile, about);
+    }
+    if let Some((label, colour)) = flag {
+        tile = ui.child(tile, ui.child(ui.row(0.0), ui.tag(label, soft(colour))));
+    }
+    tile
 }
 
 /// `colour` as a background for words.
@@ -2985,24 +3074,6 @@ fn tags_in_use(plugins: &[PluginReport]) -> Vec<&'static str> {
         .collect()
 }
 
-fn plugin_list(ui: &Builders, rows: Vec<Div>) -> Div {
-    // These lists may contain the whole catalogue. Add dividers directly
-    // instead of buffering another two Divs per plugin.
-    let mut list = ui.column(8.0);
-    for (index, row) in rows.into_iter().enumerate() {
-        if index != 0 {
-            list = ui.child(list, ui.divider());
-        }
-        list = ui.child(list, row);
-    }
-    list
-}
-
-fn plugin_group(ui: &Builders, title: &str, rows: Vec<Div>) -> Div {
-    let block = ui.child(ui.column(8.0), ui.words(title, ""));
-    ui.child(block, plugin_list(ui, rows))
-}
-
 pub(super) fn sort_plugins(plugins: &mut [PluginReport]) {
     // A stable order, so cards never trade places.
     plugins.sort_by(|a, b| cmp_ascii_ci(plugin_name_str(a), plugin_name_str(b)));
@@ -3021,7 +3092,24 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
     };
     ui.fill(&heading_row);
     let folder = ui.chip("protonncord-plugins-folder", "Open folder", false, Action::OpenFolder(Folder::Plugins));
-    let root = root.with(ui.child(ui.child(ui.row(16.0), heading_row), folder));
+    let columns = PLUGIN_COLUMNS.load(AtomicOrdering::Relaxed);
+    let layouts = ["1 column", "2 columns", "3 columns"].map(str::to_owned);
+    let layout = Select {
+        key: "plugins-columns",
+        options: &layouts,
+        chosen: Some(columns - 1),
+        width: 138.0,
+        floats: true,
+    };
+    let mut heading = ui.child(ui.row(12.0), heading_row);
+    if let Some((button, list)) = ui.select(&layout, |index| Action::PluginColumns(index + 1)) {
+        let mut picker = ui.child(ui.column(8.0), button);
+        if let Some(list) = list {
+            picker = ui.child(picker, list);
+        }
+        heading = ui.child(heading, picker);
+    }
+    let root = root.with(ui.child(heading, folder));
     if plugins.is_empty() {
         return root.with(ui.words("None installed", "Plugins dropped in their folder show up here."));
     }
@@ -3104,20 +3192,10 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
         root = root.with(ui.chip_lines(chips, TAGS_WIDTH));
     }
 
-    let mut broken = Vec::new();
-    let mut enabled_rows = Vec::new();
-    let mut disabled_rows = Vec::new();
-    for plugin in plugins.iter().filter(|plugin| listed(plugin, &folded_query, &filter)) {
-        let rows = if plugin.name.is_none() {
-            &mut broken
-        } else if plugin.enabled {
-            &mut enabled_rows
-        } else {
-            &mut disabled_rows
-        };
-        rows.push(plugin_row(ui, plugin));
-    }
-    if broken.is_empty() && enabled_rows.is_empty() && disabled_rows.is_empty() {
+    // Keep tiles in place when a switch changes. A lone search result
+    // can use the entire width for its description.
+    let matches: Vec<_> = plugins.iter().filter(|plugin| listed(plugin, &folded_query, &filter)).collect();
+    if matches.is_empty() {
         // What narrowed the list to nothing, and one button that undoes it.
         let line = match (query.trim().is_empty(), tag, shown) {
             (false, _, _) => format!("Nothing matches “{}”.", query.trim()),
@@ -3131,26 +3209,16 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
         return root.with(ui.header("No plugins", &line, clear));
     }
 
-    if !broken.is_empty() {
-        let label = format!("Broken ({})", broken.len());
-        root = root.with(plugin_group(ui, &label, broken));
+    let narrowed = !folded_query.is_empty() || tag.is_some() || shown != Shown::All;
+    if narrowed {
+        let count = matches.len();
+        let line = if count == 1 { "1 match".to_owned() } else { format!("{count} matches") };
+        let reset = ui.chip("protonncord-plugins-reset", "Clear filters", false, Action::ClearFilters);
+        root = root.with(ui.child(ui.child(ui.row(8.0), ui.small(&line)), reset));
     }
-
-    let split_sections = shown == Shown::All && !enabled_rows.is_empty() && !disabled_rows.is_empty();
-    if split_sections {
-        let on_label = format!("Enabled ({})", enabled_rows.len());
-        let off_label = format!("Available ({})", disabled_rows.len());
-        root = root.with(plugin_group(ui, &on_label, enabled_rows));
-        root = root.with(plugin_group(ui, &off_label, disabled_rows));
-        return root;
-    }
-
-    let mut rows = enabled_rows;
-    rows.extend(disabled_rows);
-    if !rows.is_empty() {
-        root = root.with(plugin_list(ui, rows));
-    }
-    root
+    let columns = columns.min(matches.len());
+    let tiles = matches.into_iter().map(|plugin| plugin_tile(ui, plugin, columns)).collect();
+    root.with(ui.grid(columns, 10.0, tiles))
 }
 
 /// What a theme's card shows.
@@ -3377,28 +3445,51 @@ fn lined(ui: &Builders, card: Div, rows: Vec<Div>) -> Div {
     ui.stack(card, lined)
 }
 
-/// One thing a plugin asks to be allowed, with its switch: what it is,
-/// what kind of thing it is in a tag, and exactly what it is limited to
-/// where the plugin had to name that.
-fn permission_row(ui: &Builders, plugin: &PluginReport, permission: &Permission) -> Div {
-    let words = ui.words(permission.title, permission.detail);
-    ui.fill(&words);
-    let row = ui.child(ui.child(ui.row(16.0), words), ui.tag(permission.group, hsla(0.0, 0.0, 0.5, 0.16)));
-    let row = ui.child(
-        row,
-        ui.toggle(
-            &format!("protonncord-permission-{}-{}", plugin.id, permission.key),
-            permission.allowed,
-            Action::Permit {
-                id: plugin.id.clone(),
-                key: permission.key,
-            },
-        ),
-    );
-    if permission.items.is_empty() {
-        return row;
+static PERMISSION_DETAILS: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// A single action per switch. Named resources are always listed before
+/// approval, and can be expanded together on a previously approved page.
+fn permission_label(permission: &Permission) -> String {
+    let count = permission.items.len();
+    let (verb, noun) = match permission.key {
+        "net" => ("Connect to", "site"),
+        "read" => ("Read", "file"),
+        "environment" => ("Read", "environment variable"),
+        "security_key" => ("Use your security key on", "site"),
+        "usb" => ("Use", "USB device"),
+        "messages:read_selected" => return "Read messages you select".into(),
+        _ => return permission.detail.into(),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{verb} {count} {noun}{plural}")
+}
+
+fn permission_list(ui: &Builders, mut root: Rows, plugin: &PluginReport, review: bool) -> Rows {
+    let id = intern(&plugin.id);
+    let expanded = review || *PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner) == Some(id);
+    if review {
+        root = root.with(review_card(ui, plugin));
+    } else {
+        let allowed = plugin.permissions.iter().filter(|item| item.allowed).count();
+        let count = ui.small(&format!("{allowed} of {} allowed", plugin.permissions.len()));
+        let mut header = ui.child(ui.row(8.0), count);
+        if plugin.permissions.iter().any(|item| !item.items.is_empty()) {
+            let label = if expanded { "Hide details" } else { "Show details" };
+            header = ui.child(header, ui.chip("plugin-access-details", label, false, Action::PermissionDetails(id)));
+        }
+        root = root.with(header);
     }
-    ui.child(ui.child(ui.column(8.0), row), ui.tags(&permission.items, TAGS_WIDTH))
+    let rows = plugin.permissions.iter().map(|permission| {
+        let detail = if expanded { permission.items.join("  ·  ") } else { String::new() };
+        ui.switch(
+            &format!("protonncord-permission-{id}-{}", permission.key),
+            &permission_label(permission),
+            &detail,
+            permission.allowed,
+            Action::Permit { id: plugin.id.clone(), key: permission.key },
+        )
+    }).collect();
+    root.with(plugin_section(ui, None, rows))
 }
 
 /// What turns on a plugin that is waiting for the user, above what it
@@ -3407,12 +3498,7 @@ fn review_card(ui: &Builders, plugin: &PluginReport) -> Div {
     let card = ui.card();
     ui.outline(&card, 1.0, tone::waiting());
     // What saying yes allows is said, not left to be found out.
-    let asked = plugin.permissions.len();
-    let line = format!(
-        "It asks for {asked} permission{}, listed under Permissions below. It gets the ones left switched on there.",
-        if asked == 1 { "" } else { "s" }
-    );
-    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), &line);
+    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "Only the access you leave on will be granted.");
     ui.fill(&text);
     let row = ui.child(ui.row(8.0), text);
     let later = ui.button("protonncord-plugin-not-now", "Not now", Action::Show(Page::Plugins));
@@ -3435,13 +3521,24 @@ fn problem_card(ui: &Builders, (title, line, colour): (&str, String, [u32; 4])) 
     ui.child(card, ui.words(title, &line))
 }
 
-/// A plugin's own page: what it is beside the way back, its settings in
-/// groups, and its permissions, each with a switch. The settings are the
-/// ones it last published, whether or not it is running, so the page is
-/// the same either way. Its switch is on the Plugins page; here there is
-/// only the way to turn on one that waits for the user, and what stopped
-/// one that stopped.
-fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog) -> Rows {
+/// Plugin controls stay in the same place whether the plugin is running
+/// or disabled. Permissions and metadata follow the settings.
+fn plugin_section(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>) -> Div {
+    let mut block = ui.column(10.0);
+    if let Some((title, detail)) = heading {
+        block = ui.child(block, ui.words(title, detail));
+    }
+    if rows.is_empty() {
+        return block;
+    }
+    let panel = ui.column(8.0);
+    ui.set_edges(&panel, ui.found.corner_radii, 10.0);
+    ui.set_edges(&panel, ui.found.padding, 12.0);
+    ui.paint(&panel, hsla(0.0, 0.0, 0.5, 0.075));
+    ui.child(block, lined(ui, panel, rows))
+}
+
+fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog, selected: Page) -> Rows {
     let (page, running) = match super::shown_page(id) {
         Some((page, running)) => (Some(page), running),
         None => (None, false),
@@ -3460,68 +3557,74 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         parts.join(" · ")
     });
     let (title, description) = match (&page, plugin) {
+        (Some(page), Some(plugin)) if page.description.is_empty() => (page.title.clone(), plugin.description.clone()),
         (Some(page), _) => (page.title.clone(), page.description.clone()),
         (None, Some(plugin)) => (name, plugin.description.clone()),
         (None, None) => (name, "Not installed".to_owned()),
     };
-    // The way back above everything, small, as a crumb.
     let back = ui.chip("protonncord-plugin-settings-back", "Back", false, Action::Show(Page::Plugins));
-    let root = root.with(ui.child(ui.map(ui.flex, ui.div()), back));
-
-    // Use the page's own surface and heading, as on the Plugins list.
-    let header = ui.column(8.0);
-    // Taffy's AlignItems::FlexStart: a heading keeps room under its text,
-    // and the switch is level with the text, not with the middle of both.
-    const START: u8 = 2;
-    let top = ui.row(16.0);
-    ui.align(&top, START);
-    let top = ui.heading(top, &title);
-    let top = match plugin {
-        // Level with the title, and taking no more room than its line.
-        Some(plugin) => ui.child(
-            top,
-            ui.level(
-                ui.toggle(
-                    &format!("protonncord-plugin-page-{}", plugin.id),
-                    plugin.enabled,
-                    Action::TogglePlugin { id: plugin.id.clone() },
-                ),
-                28.0,
-            ),
-        ),
-        None => top,
-    };
-    let mut header = ui.child(header, top);
-    let about_text = about.unwrap_or_default();
-    if !description.is_empty() || !about_text.is_empty() {
-        let words = ui.words(&description, &about_text);
-        // Up into the room a heading keeps under its text.
-        if let Some(margin) = ui.found.margin {
-            ui.set_style(&words, margin, u64::from((-16.0f32).to_bits()) << 32);
-        }
-        header = ui.child(header, words);
+    let heading = ui.heading(ui.row(8.0), &title);
+    ui.fill(&heading);
+    let mut top = ui.child(ui.child(ui.row(14.0), back), heading);
+    if let Some(plugin) = plugin {
+        let toggle = ui.toggle(
+            &format!("protonncord-plugin-page-{}", plugin.id),
+            plugin.enabled,
+            Action::TogglePlugin { id: plugin.id.clone() },
+        );
+        top = ui.child(top, toggle);
     }
-    if let Some(plugin) = plugin
-        && !plugin.tags.is_empty()
-    {
-        header = ui.child(header, ui.tags(&plugin.tags, TAGS_WIDTH));
-    }
-    let mut root = root.with(header);
+    let mut root = root.with(top);
     let Some(plugin) = plugin else {
-        return root;
+        return root.with(ui.words("Not installed", ""));
     };
-    if asks(plugin) {
-        root = root.with(review_card(ui, plugin));
-    } else if let Some(problem) = plugin_problem(plugin) {
+    let items = page.map(|page| page.items).unwrap_or_default();
+    let shortcuts = crate::shortcuts::listed(id);
+    let has_settings = !items.is_empty() || !shortcuts.is_empty();
+    let review = asks(plugin);
+    let active = match selected {
+        Page::Permissions(_) if !plugin.permissions.is_empty() => Page::Permissions(id),
+        Page::About(_) => Page::About(id),
+        _ if has_settings => Page::Extension(id),
+        _ if !plugin.permissions.is_empty() => Page::Permissions(id),
+        _ => Page::About(id),
+    };
+    if let Some(problem) = plugin_problem(plugin) {
         root = root.with(problem_card(ui, problem));
     }
-    let items = page.map(|page| page.items).unwrap_or_default();
+    if has_settings || !plugin.permissions.is_empty() {
+        let mut tabs = ui.map(ui.flex, ui.div());
+        ui.gap(&tabs, 8.0);
+        for (label, target, visible) in [
+            ("Settings", Page::Extension(id), has_settings),
+            ("Permissions", Page::Permissions(id), !plugin.permissions.is_empty()),
+            ("About", Page::About(id), true),
+        ] {
+            if visible {
+                let tab = ui.chip(&format!("plugin-{id}-{label}"), label, target == active, Action::Show(target));
+                tabs = ui.child(tabs, tab);
+            }
+        }
+        root = root.with(tabs);
+    }
+    if active == Page::Permissions(id) {
+        return permission_list(ui, root, plugin, review);
+    }
+    if active == Page::About(id) {
+        let mut info = ui.child(ui.column(8.0), ui.words(&title, &description));
+        if let Some(about) = about.filter(|text| !text.is_empty()) {
+            info = ui.child(info, ui.words("", &about));
+        }
+        if !plugin.tags.is_empty() {
+            info = ui.child(info, ui.tags(&plugin.tags, TAGS_WIDTH));
+        }
+        return root.with(info);
+    }
     for (heading, rows) in groups(&items) {
         let rows = rows.iter().map(|item| page_item(ui, id, 0, item, running)).collect();
-        root = root.with(section(ui, heading, rows));
+        root = root.with(plugin_section(ui, heading, rows));
     }
     // The keys it has, while it runs: what each does beside its chord.
-    let shortcuts = crate::shortcuts::listed(id);
     if !shortcuts.is_empty() {
         let rows = shortcuts
             .iter()
@@ -3531,16 +3634,9 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
                 ui.child(ui.child(ui.row(16.0), words), ui.tag(keys, hsla(0.0, 0.0, 0.5, 0.16)))
             })
             .collect();
-        root = root.with(section(ui, Some(("Shortcuts", "Pressed in Phoenix's window")), rows));
+        root = root.with(plugin_section(ui, Some(("Shortcuts", "Pressed in Phoenix's window")), rows));
     }
-    if plugin.permissions.is_empty() {
-        return root;
-    }
-    // One section like the plugin's own, in one card: a card for each kind
-    // of permission was mostly cards of one row under a heading as large
-    // as the page's.
-    let rows = plugin.permissions.iter().map(|permission| permission_row(ui, plugin, permission)).collect();
-    root.with(section(ui, Some(("Permissions", "What this plugin may do. Switch one off to take it away")), rows))
+    root
 }
 
 /// What "Run checks" last found, until Discord closes.
@@ -3564,89 +3660,69 @@ fn hooks_row(ui: &Builders, what: &str, names: &[String]) -> Div {
     ui.child(row, ui.tags(names, TAGS_WIDTH))
 }
 
-/// The Developer page: this build, what it found in Phoenix, and the
-/// host's own checks of what it gives plugins.
+/// Keep the common actions visible and build the technical inventory only
+/// when requested. Problems are always visible.
 fn developer_page(ui: &Builders, root: Rows) -> Rows {
+    use crate::update::{self, Status};
     use protoncord_phoenix_api::{ABI_MAJOR, ABI_MINOR};
-    let root = root.with(ui.heading(ui.column(0.0), "Diagnostics"));
-    let hooks = crate::startup::hooks();
-    let api = format!("Plugin API {ABI_MAJOR}.{ABI_MINOR}");
-    let detail = match &hooks {
-        Ok(found) => format!(
-            "{api} · Phoenix prepared in {:.1} ms, {}",
-            found.elapsed.as_secs_f64() * 1000.0,
-            if found.cached { "from the cache" } else { "by a full search" }
-        ),
-        Err(_) => api,
+
+    let logs = ui.chip("protonncord-developer-logs", "Open logs", false, Action::OpenFolder(Folder::Logs));
+    let mut root = root.with(ui.child(ui.heading(ui.row(12.0), "Diagnostics"), logs));
+    let version = format!("ProtonnCord {}", env!("CARGO_PKG_VERSION"));
+    let status = update::status();
+    let detail = match status {
+        Status::Portable => "Updates are available in installed copies.",
+        Status::Idle => "Automatic updates are on.",
+        Status::Checking => "Checking for updates…",
+        Status::Current => "You’re up to date.",
+        Status::Failed => "Couldn’t check for updates. Try again or open the logs.",
     };
-    let logs = ui.button("protonncord-developer-logs", "Open logs", Action::OpenFolder(Folder::Logs));
-    let build_card = ui.child(
-        ui.card(),
-        ui.header(&format!("ProtonnCord {}", env!("CARGO_PKG_VERSION")), &detail, logs),
-    );
-    let mut root = root.with(build_card);
-
-    match hooks {
-        Ok(found) => {
-            let missing = found.hooks.iter().filter(|(_, state)| matches!(state, Some(Err(_)))).count();
-            let summary = match missing {
-                0 => "Everything ProtonnCord changes in this Phoenix build was found.".to_owned(),
-                count => format!(
-                    "{count} of {} could not be found in this Phoenix build. What depends on them is off; the rest runs.",
-                    found.hooks.len()
-                ),
-            };
-            let named = |wanted: fn(&Option<Result<(), String>>) -> bool| -> Vec<String> {
-                found.hooks.iter().filter(|(_, state)| wanted(state)).map(|(name, _)| (*name).to_owned()).collect()
-            };
-            // What went wrong first, each with its reason.
-            let mut rows: Vec<Div> = found
-                .hooks
-                .iter()
-                .filter_map(|(name, state)| match state {
-                    Some(Err(error)) => Some(outcome_row(ui, name, error, "Unavailable", true)),
-                    _ => None,
-                })
-                .collect();
-            let installed = named(|state| matches!(state, Some(Ok(()))));
-            let skipped = named(Option::is_none);
-            let show_all = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
-            let count_title = format!("{} installed", installed.len());
-            let count_sub = if !skipped.is_empty() {
-                format!("{} not asked for at startup", skipped.len())
-            } else if missing == 0 {
-                "All hooks active".to_owned()
-            } else {
-                String::new()
-            };
-            let words = ui.words(&count_title, &count_sub);
-            ui.fill(&words);
-            let label = if show_all { "Hide hooks" } else { "Show hooks" };
-            let toggle = ui.button("protonncord-developer-toggle-hooks", label, Action::ToggleHooks);
-            rows.push(ui.child(ui.child(ui.row(16.0), words), ui.child_button(ui.map(ui.flex, ui.div()), toggle)));
-            if show_all {
-                if !installed.is_empty() {
-                    rows.push(hooks_row(ui, "installed", &installed));
-                }
-                if !skipped.is_empty() {
-                    rows.push(hooks_row(ui, "not asked for at startup", &skipped));
-                }
-            }
-            root = root.with(section(ui, Some(("Phoenix hooks", &summary)), rows));
-        }
-        Err(error) => root = root.with(problem_card(ui, ("Phoenix was not prepared", error, tone::problem()))),
-    }
-
-    let run = ui.button("protonncord-developer-checks", "Run checks", Action::RunChecks);
-    let mut rows = vec![ui.header("Runtime checks", "Plugin storage, Windows encryption and the plugin sandbox", run)];
+    let update = if let Some(ready) = update::ready() {
+        ui.words(&version, &format!("Version {ready} is ready to install."))
+    } else if matches!(status, Status::Checking | Status::Portable) {
+        ui.words(&version, detail)
+    } else {
+        let check = ui.primary("protonncord-update-check", "Check for updates", Action::CheckUpdates);
+        ui.header(&version, detail, check)
+    };
     let checks = CHECKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let run = ui.button("protonncord-developer-checks", "Run checks", Action::RunChecks);
+    let mut rows = vec![update, ui.header("Health check", "Storage, encryption and plugin isolation", run)];
     for check in checks.iter().flatten() {
         rows.push(match &check.result {
-            Ok(found) => outcome_row(ui, check.name, found, "Passed", false),
+            Ok(_) => outcome_row(ui, check.name, "", "Passed", false),
             Err(error) => outcome_row(ui, check.name, error, "Failed", true),
         });
     }
-    root.with(section(ui, Some(("Plugin runtime", "What the host gives every plugin, tried here without one.")), rows))
+    root = root.with(plugin_section(ui, None, rows));
+    let found = match crate::startup::hooks() {
+        Ok(found) => found,
+        Err(error) => return root.with(problem_card(ui, ("Phoenix was not prepared", error, tone::problem()))),
+    };
+    let show = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
+    let issues: Vec<_> = found.hooks.iter().filter_map(|(name, state)| match state {
+        Some(Err(error)) => Some(outcome_row(ui, name, error, "Unavailable", true)),
+        _ => None,
+    }).collect();
+    let summary = if issues.is_empty() { "No compatibility issues found." } else { "Some features are unavailable." };
+    let toggle = ui.button("protonncord-developer-toggle-hooks", if show { "Hide details" } else { "Show details" }, Action::ToggleHooks);
+    root = root.with(ui.header("Phoenix compatibility", summary, toggle));
+    if !issues.is_empty() {
+        root = root.with(plugin_section(ui, None, issues));
+    }
+    if show {
+        let detail = format!("Plugin API {ABI_MAJOR}.{ABI_MINOR} · Startup {:.1} ms · {}",
+            found.elapsed.as_secs_f64() * 1000.0, if found.cached { "Cached" } else { "Full scan" });
+        let mut rows = Vec::new();
+        for (label, installed) in [("installed", true), ("not requested", false)] {
+            let names: Vec<_> = found.hooks.iter()
+                .filter(|(_, state)| if installed { matches!(state, Some(Ok(()))) } else { state.is_none() })
+                .map(|(name, _)| (*name).to_owned()).collect();
+            if !names.is_empty() { rows.push(hooks_row(ui, label, &names)); }
+        }
+        root = root.with(plugin_section(ui, Some(("Phoenix hooks", &detail)), rows));
+    }
+    root
 }
 
 pub(crate) fn quest_home(output: *mut c_void, plugin: &str, view: &crate::quests::View) -> bool {
@@ -3750,7 +3826,7 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
         super::theme_editor::close();
     }
     root = match page {
-        Page::Extension(id) => extension_page(ui, root, id, &catalog),
+        Page::Extension(id) | Page::Permissions(id) | Page::About(id) => extension_page(ui, root, id, &catalog, page),
         Page::Plugins => plugins_page(ui, root, &catalog.plugins),
         Page::Themes => themes_page(ui, root, &catalog),
         Page::Theme(id) => editor::page(ui, root, id, &catalog),
