@@ -632,6 +632,7 @@ typedef struct pc_send_api_v1 {
 #define PC_TWEAK_NO_SYSTEM_BADGE "no-system-badge" /* No unread badge on the taskbar button; discord: notifications. */
 #define PC_TWEAK_CUSTOM_IDLE "custom-idle" /* Idle after the value's minutes (10 to 1440), "0" never; discord: interface. */
 #define PC_TWEAK_DISABLE_CALL_IDLE "disable-call-idle" /* DM calls are not ended when idle; discord: interface. */
+#define PC_TWEAK_MULTI_VOICE "multi-voice" /* Each account can be in a call at once; discord: interface. */
 #define PC_TWEAK_NO_RPC "no-rpc" /* Other programs cannot reach the local RPC; discord: interface. */
 #define PC_TWEAK_PLATFORM "platform" /* Shown as web, android, ios, xbox, playstation or vr; discord: requests. */
 #define PC_TWEAK_NO_MIDDLE_CLICK_OPEN "no-middle-click-open" /* A middle click does not open links or images; discord: interface. */

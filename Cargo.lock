@@ -1555,6 +1555,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-multi-voice-plugin"
+version = "0.4.12"
+dependencies = [
+ "protoncord-phoenix-api",
+]
+
+[[package]]
 name = "protonncord-mutual-group-dms-plugin"
 version = "0.4.12"
 dependencies = [

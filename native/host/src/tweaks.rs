@@ -35,6 +35,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::commands::TWEAK,
     &crate::client::CUSTOM_IDLE_TWEAK,
     &crate::client::DISABLE_CALL_IDLE_TWEAK,
+    &crate::client::MULTI_VOICE_TWEAK,
     &crate::client::NO_RPC_TWEAK,
     &crate::client::PLATFORM_TWEAK,
     &crate::client::OPEN_IN_APP_TWEAK,
@@ -90,6 +91,7 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
     let mut needles: Vec<&'static [u8]> = vec![
         b"libdiscord.masked_link.trusted",
         b"call_idle_disconnect",
+        crate::client::MULTI_VOICE_JOIN,
         b"TOGGLE_HELP",
         &CLSID_TASKBAR_LIST,
         b"notification sound: playing",
@@ -126,7 +128,9 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
 /// Static code patterns used across tweaks, pre-scanned in a single pass by
 /// [`Sites::find`].
 pub(crate) fn search_patterns() -> Vec<protoncord_hook::Pattern> {
-    vec![crate::client::NO_F1_KEY_TEST, crate::members::ID_HASH]
+    let mut patterns = vec![crate::client::NO_F1_KEY_TEST, crate::members::ID_HASH];
+    patterns.extend(crate::client::MULTI_VOICE_LOCKS);
+    patterns
 }
 
 /// Searches for every tweak's sites, in the order of [`names`].
