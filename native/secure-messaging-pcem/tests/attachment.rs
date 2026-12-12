@@ -351,3 +351,124 @@ fn a_host_opens_each_file_alone_as_the_bundle_does() {
     assert!(attachment::open_in_place(&[0; 32], &[0; 12], b"", &mut short).is_err());
     assert!(short.is_empty());
 }
+
+/// An ISO media box around `parts`.
+fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    [&(8 + body.len() as u32).to_be_bytes()[..], kind, &body].concat()
+}
+
+fn ispe(width: u32, height: u32) -> Vec<u8> {
+    boxed(b"ispe", &[&[0; 4], &width.to_be_bytes(), &height.to_be_bytes()])
+}
+
+/// A HEIC laid out as an iPhone writes one: the sizes of two 512x512 tiles
+/// and a 320x240 thumbnail come before the 4032x3024 grid that is the
+/// primary item, which `angle` quarter turns rotate. `wide` writes version 1
+/// item IDs and 16-bit property indices.
+fn iphone_heic(angle: u8, primary: bool, wide: bool) -> Vec<u8> {
+    let ipco = boxed(
+        b"ipco",
+        &[
+            &boxed(b"hvcC", &[&[1; 23]]),
+            &ispe(512, 512),
+            &boxed(b"hvcC", &[&[1; 23]]),
+            &ispe(320, 240),
+            &ispe(4032, 3024),
+            &boxed(b"irot", &[&[angle]]),
+            &boxed(b"pixi", &[&[0, 0, 0, 0, 3, 8, 8, 8]]),
+        ],
+    );
+    // Items 1 and 2 are tiles, 49 the grid and 50 its thumbnail. 0x80 marks
+    // a property essential.
+    let items: [(u32, &[u8]); 4] = [(1, &[0x81, 2]), (2, &[0x81, 2]), (49, &[5, 0x86, 7]), (50, &[0x83, 4])];
+    let version = u8::from(wide);
+    let mut ipma = vec![version, 0, 0, version];
+    ipma.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for (item, properties) in items {
+        let id = item.to_be_bytes();
+        ipma.extend_from_slice(if wide { &id[..] } else { &id[2..] });
+        ipma.push(properties.len() as u8);
+        for &property in properties {
+            if wide {
+                ipma.extend_from_slice(&[property & 0x80, property & 0x7f]);
+            } else {
+                ipma.push(property);
+            }
+        }
+    }
+    let id = 49u32.to_be_bytes();
+    let pitm = boxed(b"pitm", &[&[version, 0, 0, 0], if wide { &id[..] } else { &id[2..] }]);
+    let hdlr = boxed(b"hdlr", &[&[0; 8], b"pict", &[0; 13]]);
+    let iprp = boxed(b"iprp", &[&ipco, &boxed(b"ipma", &[&ipma])]);
+    let meta = if primary {
+        boxed(b"meta", &[&[0; 4], &hdlr, &pitm, &iprp])
+    } else {
+        boxed(b"meta", &[&[0; 4], &hdlr, &iprp])
+    };
+    [boxed(b"ftyp", &[b"heic", &[0; 4], b"mif1heic"]), meta, boxed(b"mdat", &[&[7; 64]])].concat()
+}
+
+/// The size the metadata of `data`, sealed as `mime`, carries once opened.
+fn sealed_size(mime: &str, data: &[u8]) -> Option<(u32, u32)> {
+    let file = File { name: "photo.heic", mime, data, spoiler: false };
+    let (secret, blobs) = attachment::seal(CHANNEL, AUTHOR, "", &[file]).unwrap();
+    let bundle = attachment::parse(&secret).unwrap().bundle.unwrap();
+    let opened = bundle.open(CHANNEL, AUTHOR, &blobs).unwrap();
+    opened[0].width.zip(opened[0].height)
+}
+
+#[test]
+fn heif_photos_are_sealed_at_their_primary_items_size_as_shown() {
+    for wide in [false, true] {
+        let photo = iphone_heic(0, true, wide);
+        assert_eq!(attachment::iso_media_mime(&photo), Some("image/heic"));
+        assert_eq!(sealed_size("image/heic", &photo), Some((4032, 3024)));
+        assert_eq!(sealed_size("image/heic", &iphone_heic(1, true, wide)), Some((3024, 4032)));
+        assert_eq!(attachment::encoded_image_dimensions(&iphone_heic(2, true, wide)), Some((4032, 3024)));
+        assert_eq!(attachment::encoded_image_dimensions(&iphone_heic(3, true, wide)), Some((3024, 4032)));
+    }
+    // Without `pitm`, the largest size, unturned.
+    assert_eq!(sealed_size("image/heic", &iphone_heic(1, false, false)), Some((4032, 3024)));
+    // AVIF is read the same way.
+    let mut avif = iphone_heic(1, true, false);
+    avif[8..12].copy_from_slice(b"avif");
+    assert_eq!(attachment::iso_media_mime(&avif), Some("image/avif"));
+    assert_eq!(sealed_size("image/avif", &avif), Some((3024, 4032)));
+}
+
+#[test]
+fn an_ftyp_that_runs_to_or_past_the_end_is_read_to_the_end() {
+    let mime = attachment::iso_media_mime;
+    assert_eq!(mime(b"\0\0\0\0ftypmif1\0\0\0\0heic"), Some("image/heic"));
+    assert_eq!(mime(b"\0\0\x01\0ftypmif1\0\0\0\0avif"), Some("image/avif"));
+    assert_eq!(mime(b"\0\0\0\x01ftyp\0\0\0\0\0\0\0\x1cmif1\0\0\0\0heic"), Some("image/heic"));
+    assert_eq!(mime(b"\0\0\0\x10ftypmif1\0\0\0\0heic"), Some("image/heif"), "a brand past the box");
+    assert_eq!(mime(b"\0\0\0\x14ftypM4A \0\0\0\0isom"), Some("audio/mp4"));
+    assert_eq!(mime(b"\0\0\0\x01ftyp\0\0\0\0"), None, "a cut 64-bit size");
+    assert_eq!(mime(b"\0\0\0\x07ftypheic"), None, "no box is smaller than its header");
+    assert_eq!(mime(b"\0\0\0\x14moovheic\0\0\0\0"), None);
+}
+
+#[test]
+fn cut_or_corrupt_iso_media_is_read_without_panicking() {
+    let photo = iphone_heic(1, true, true);
+    for end in 0..=photo.len() {
+        let _ = (attachment::iso_media_mime(&photo[..end]), attachment::encoded_image_dimensions(&photo[..end]));
+    }
+    for at in 0..photo.len() {
+        for byte in [0x00, 0x01, 0x07, 0x10, 0x7f, 0x80, 0xff] {
+            let mut bad = photo.clone();
+            bad[at] = byte;
+            let _ = (attachment::iso_media_mime(&bad), attachment::encoded_image_dimensions(&bad));
+        }
+    }
+    // Garbage after a valid `ftyp`, and a `meta` holding only garbage.
+    let ftyp = boxed(b"ftyp", &[b"heic", &[0; 4]]);
+    for tail in [&[0xffu8; 40][..], &[0; 40], &[0, 0, 0, 1, b'm', b'e', b't', b'a', 0xff, 0xff]] {
+        let garbage = [&ftyp[..], tail].concat();
+        assert_eq!(attachment::encoded_image_dimensions(&garbage), None);
+        let wrapped = [&ftyp[..], &boxed(b"meta", &[&[0; 4], tail])].concat();
+        assert_eq!(attachment::encoded_image_dimensions(&wrapped), None);
+    }
+}
