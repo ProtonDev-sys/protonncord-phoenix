@@ -592,16 +592,29 @@ pub(crate) unsafe fn identify(msg: *const u8) -> Option<(u64, u64)> {
     Some((id, revision))
 }
 
+/// The username and optional display name from the message itself.
+///
+/// # Safety
+/// `msg` must be a live message with a valid author, as checked by
+/// [`identify`] or [`projection::message_text`].
+pub(crate) unsafe fn author_names(msg: *const u8) -> (String, Option<String>) {
+    let layout = projection::message_layout();
+    let user = unsafe { msg.add(layout.author).cast::<*const u8>().read() };
+    let text = |bytes: Option<&[u8]>| bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let username = text(unsafe { arc_str(user.add(layout.user_name), 256) }).unwrap_or_default();
+    let global_name = text(unsafe { arc_str(user.add(layout.user_global_name), 256) });
+    (username, global_name)
+}
+
 /// # Safety
 /// As [`identify`].
 pub(crate) unsafe fn snapshot(msg: *const u8, id: u64) -> Option<Snapshot> {
     let layout = projection::message_layout();
     let channel = unsafe { msg.add(layout.channel_id).cast::<u64>().read() };
     let user = unsafe { msg.add(layout.author).cast::<*const u8>().read() };
-    let text = |bytes: Option<&[u8]>| bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-    let content = text(unsafe { arc_str(msg.add(layout.content), MAX_TEXT) }).unwrap_or_default();
-    let username = text(unsafe { arc_str(user.add(layout.user_name), 256) }).unwrap_or_default();
-    let global_name = text(unsafe { arc_str(user.add(layout.user_global_name), 256) });
+    let content = unsafe { arc_str(msg.add(layout.content), MAX_TEXT) }
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default();
+    let (username, global_name) = unsafe { author_names(msg) };
     let bot = blocked_messages::arc_user_bot_offset().is_some_and(|offset| unsafe { user.add(offset).read() } != 0);
     let count = |offset: usize| {
         let count = unsafe { msg.add(offset).cast::<usize>().read() };

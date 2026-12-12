@@ -75,10 +75,21 @@ pub(crate) fn client_size() -> Option<(f32, f32)> {
 /// Shows a notification from Windows' notification area, under an icon
 /// that is this window's and `id`'s. `tip` is what the icon says of itself.
 pub(crate) fn balloon(id: u32, tip: &str, title: &str, body: &str) -> Result<(), &'static str> {
+    show_balloon(id, tip, title, body, false)
+}
+
+/// As [`balloon`], but Windows plays no sound for it: for one shown in
+/// place of Phoenix's own notification, whose sound Phoenix plays itself.
+pub(crate) fn quiet_balloon(id: u32, tip: &str, title: &str, body: &str) -> Result<(), &'static str> {
+    show_balloon(id, tip, title, body, true)
+}
+
+fn show_balloon(id: u32, tip: &str, title: &str, body: &str, quiet: bool) -> Result<(), &'static str> {
     use windows_sys::Win32::UI::{
-        Shell::{NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
+        Shell::{NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
         WindowsAndMessaging::{IDI_APPLICATION, LoadIconW},
     };
+    use zeroize::Zeroize;
     /// As much of `source` as fits, cut between characters.
     fn copy<const N: usize>(target: &mut [u16; N], source: &str) {
         let mut index = 0;
@@ -100,19 +111,20 @@ pub(crate) fn balloon(id: u32, tip: &str, title: &str, body: &str) -> Result<(),
         return Err("Phoenix window is unavailable");
     }
     data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
-    data.dwInfoFlags = NIIF_INFO;
+    data.dwInfoFlags = if quiet { NIIF_INFO | NIIF_NOSOUND } else { NIIF_INFO };
     copy(&mut data.szTip, tip);
     copy(&mut data.szInfoTitle, title);
     copy(&mut data.szInfo, body);
     // SAFETY: the data is whole and names a live window; the icon is one
     // of Windows' own.
-    unsafe {
+    let shown = unsafe {
         data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-        if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 && Shell_NotifyIconW(NIM_ADD, &data) == 0 {
-            return Err("could not display the notification");
-        }
-    }
-    Ok(())
+        Shell_NotifyIconW(NIM_MODIFY, &data) != 0 || Shell_NotifyIconW(NIM_ADD, &data) != 0
+    };
+    // The text can be a decrypted message: no copy of it stays behind.
+    data.szInfoTitle.zeroize();
+    data.szInfo.zeroize();
+    shown.then_some(()).ok_or("could not display the notification")
 }
 static REFRESH_TOKEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
 

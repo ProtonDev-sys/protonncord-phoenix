@@ -23,6 +23,8 @@ pub mod plugin {
     pub const SEAL_FILES: u16 = 16;
     /// Making the sealed copy of a forwarded message.
     pub const FORWARD: u16 = 19;
+    /// A notification's account, channel, message, author and envelope.
+    pub const NOTIFICATION_PREVIEW: u16 = 20;
     pub const TRANSLATE: u16 = 17;
     /// Whether the thread that is waiting on a dialog still wants it.
     pub const ACTIVE: u16 = 18;
@@ -102,6 +104,7 @@ pub mod host {
     // Messaging again: its own run of numbers is full.
     pub const MESSAGING_DISCARD_OPENED: u16 = 93;
     pub const MESSAGING_REPROJECT: u16 = 94;
+    pub const MESSAGING_SET_NOTIFICATION_PREVIEW: u16 = 95;
 
     pub const QUESTS_HIDE_BAR: u16 = 100;
     pub const QUESTS_ACCOUNT: u16 = 101;

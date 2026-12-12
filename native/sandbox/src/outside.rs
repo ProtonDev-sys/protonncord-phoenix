@@ -780,6 +780,7 @@ impl Inner {
             host::MESSAGING_SET_ENCRYPTOR
             | host::MESSAGING_SET_DECRYPTOR
             | host::MESSAGING_SET_PROJECTOR
+            | host::MESSAGING_SET_NOTIFICATION_PREVIEW
             | host::MESSAGING_SET_FILE_SEALER => {
                 let (callback, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::MESSAGING, |table: &MessagingApiV1| unsafe {
@@ -795,6 +796,11 @@ impl Inner {
                         host::MESSAGING_SET_PROJECTOR => {
                             (table.set_projector)(table.context, set.then_some(remote_rewrite as ProjectFn), user)
                         }
+                        host::MESSAGING_SET_NOTIFICATION_PREVIEW => (table.set_notification_preview)(
+                            table.context,
+                            set.then_some(remote_notification_preview as NotificationPreviewFn),
+                            user,
+                        ),
                         _ => (table.set_file_sealer)(
                             table.context,
                             set.then_some(remote_seal_files as SealFilesFn),
@@ -2035,7 +2041,16 @@ unsafe fn pass_text(reply: Option<Vec<u8>>, sink: *const TextSinkV1) -> u8 {
 /// As for `pass_text`.
 unsafe fn pass_answer(reply: Option<Vec<u8>>, sink: *const TextSinkV1) -> u8 {
     let Some(reply) = reply else { return 0 };
-    let mut reply = Reader::new(&reply);
+    // SAFETY: guaranteed by the caller.
+    unsafe { answer_from(&reply, sink) }
+}
+
+/// As `pass_answer`, from a reply the caller keeps.
+///
+/// # Safety
+/// As for `pass_text`.
+unsafe fn answer_from(reply: &[u8], sink: *const TextSinkV1) -> u8 {
+    let mut reply = Reader::new(reply);
     let (Ok(done), Ok(written)) = (reply.u8(), parts(&mut reply)) else {
         return 0;
     };
@@ -2125,6 +2140,40 @@ unsafe extern "C" fn remote_rewrite(
 ) -> u8 {
     // SAFETY: as in `remote_encrypt`.
     unsafe { rewrite(0, user, [first, second, third], message, sink) }
+}
+
+/// A notification may wait only as long as a UI callback. On failure
+/// there is no preview.
+unsafe extern "C" fn remote_notification_preview(
+    user: *mut c_void,
+    account: u64,
+    channel: u64,
+    message: u64,
+    author: u64,
+    envelope: PcStr,
+    sink: *const TextSinkV1,
+) -> u8 {
+    contained(0, || {
+        // SAFETY: as in `remote_encrypt`.
+        unsafe {
+            let (Some(remote), Ok(envelope)) = (remote(user), envelope.as_str()) else {
+                return 0;
+            };
+            let Some(sandbox) = remote.sandbox.upgrade() else {
+                return 0;
+            };
+            let Ok(reply) = sandbox.ask(plugin::NOTIFICATION_PREVIEW, Some(UI_LIMIT), |request| {
+                request.u64(remote.functions[0]).u64(remote.user);
+                request.u64(account).u64(channel).u64(message).u64(author).str(envelope);
+            }) else {
+                return 0;
+            };
+            let done = u8::from(answer_from(&reply, sink) != 0);
+            // What the plugin wrote is a decrypted message.
+            erase(reply);
+            done
+        }
+    })
 }
 
 /// A send hook. Phoenix waits on it to send, so a plugin that keeps it

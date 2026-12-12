@@ -29,6 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod preview;
+
 pub(crate) const MESSAGE_FIELDS_ANCHOR: &[u8] =
     b"Messagemembertimestampttsreactionsnoncewebhook_id";
 /// The element ID format of a message row; only the row renderer loads it.
@@ -1140,6 +1142,7 @@ struct RegisteredProjector {
     /// The plugin's ID, which its UI events are sent by.
     plugin: String,
     project: ProjectHandler,
+    preview: Option<preview::Preview>,
 }
 
 static PROJECTOR: RwLock<Option<RegisteredProjector>> = RwLock::new(None);
@@ -1164,6 +1167,7 @@ pub(crate) fn set_projector(
         generation,
         plugin: plugin.to_owned(),
         project,
+        preview: None,
     });
     drop(slot);
     // Clear any prior Skip entries so newly loaded plugin projects visible rows.

@@ -183,6 +183,9 @@ pub struct State {
     /// sends those links to Discord. Off in older vaults.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_previews: bool,
+    /// Local to this Phoenix account. Older vaults keep Windows previews off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notification_previews: bool,
 }
 
 pub struct Incoming<'a> {
@@ -225,6 +228,7 @@ impl State {
             candidates: BTreeMap::new(),
             shared_identity: false,
             link_previews: false,
+            notification_previews: false,
         }
     }
 
@@ -549,6 +553,7 @@ impl State {
         // decisions require review before any associated conversation sends.
         imported.shared_identity = true;
         imported.link_previews = self.link_previews;
+        imported.notification_previews = self.notification_previews;
         imported.send_counter = imported.send_counter.max(self.send_counter);
         for (fingerprint, historical) in &self.identity_history {
             imported
