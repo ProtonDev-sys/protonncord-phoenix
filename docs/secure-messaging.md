@@ -38,7 +38,7 @@ Phoenix requires explicit fingerprint approval on first use. A new signed key an
 
 Phoenix writes the outgoing counter before releasing ciphertext to the host. For an imported or OneKey-derived identity, Phoenix advances the counter to a clock-based floor when needed to reduce collisions with an independent old-client counter. A shared identity has independent stores across both clients. Use one sender at a time for that identity if the two clients might generate overlapping counters.
 
-Phoenix authenticates incoming messages against the sender, conversation and trusted keys. The history worker checks the latest 50 records of the conversation whose lock menu was opened and up to three conversations needing review. It keeps up to 4,096 replay records per account. A verified message can be fetched again. A copy under another message ID, a reused counter or envelope ID, or an older version of a verified edit is rejected.
+Phoenix authenticates incoming messages against the sender, conversation and trusted keys. The history worker checks the latest 50 records of the conversation whose lock menu was opened and of three conversations needing review at a time, taking turns so every one is checked. It keeps up to 4,096 replay records per account. A verified message can be fetched again. A copy under another message ID, a reused counter or envelope ID, or an older version of a verified edit is rejected.
 
 Phoenix uses two display paths.
 
