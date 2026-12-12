@@ -981,6 +981,27 @@ fn route(path: &str) -> Option<Route> {
     }
 }
 
+/// An add/remove of our own reaction. This is only a local redraw hint.
+/// Phoenix adds with `/reactions/{emoji}/@me?type=…` and removes with
+/// `/reactions/{emoji}/{burst}/@me?burst=…`, `{burst}` 0 or 1. The emoji
+/// can be Unicode or a custom name and ID, with either encoded.
+fn reaction_target(path: &str) -> Option<(u64, u64)> {
+    let path = path.split('?').next()?;
+    let (channel, rest) = path.strip_prefix("/channels/")?.split_once("/messages/")?;
+    let (message, rest) = rest.split_once("/reactions/")?;
+    let (emoji, user) = rest.split_once('/')?;
+    let user = match user.split_once('/') {
+        Some((burst, user)) if !burst.is_empty() && burst.bytes().all(|byte| byte.is_ascii_digit()) => user,
+        Some(_) => return None,
+        None => user,
+    };
+    if emoji.is_empty() || !matches!(user, "@me" | "%40me") {
+        return None;
+    }
+    let id = |s: &str| s.parse::<u64>().ok().filter(|&n| n != 0);
+    Some((id(channel)?, id(message)?))
+}
+
 /// The text at a pointer and length, if it can be a request's route.
 fn path_at(pointer: usize, length: usize) -> Option<String> {
     if pointer < 0x10000 || pointer >> 47 != 0 || !(1..=2048).contains(&length) {
@@ -1046,7 +1067,10 @@ fn future_routes(future: usize) -> Vec<(usize, String)> {
 /// The protected conversation a request sends content into, from any of
 /// its possible routes.
 fn protected_route(request: usize) -> Result<Option<Route>, Unrouted> {
-    let paths = request_paths(request);
+    protected_route_from_paths(&request_paths(request))
+}
+
+fn protected_route_from_paths(paths: &[String]) -> Result<Option<Route>, Unrouted> {
     if paths.is_empty() {
         return Err(Unrouted);
     }
@@ -1418,9 +1442,17 @@ fn guard_request(out: usize, request: usize) {
     // A request the serialized-body gate settled has nothing left to find:
     // a search by content can then only come upon another request's JSON.
     let settled = take_settled();
-    let route = match protected_route(request) {
+    let paths = request_paths(request);
+    let route = match protected_route_from_paths(&paths) {
         Ok(Some(route)) => route,
-        Ok(None) => return,
+        Ok(None) => {
+            // Phoenix has already changed the reaction locally. Its message
+            // can keep both its original address and encrypted text.
+            if let Some((channel, message)) = paths.iter().find_map(|path| reaction_target(path)) {
+                crate::projection::reaction_changed(channel, message);
+            }
+            return;
+        }
         Err(Unrouted) if settled.is_some() => return,
         Err(Unrouted) => return guard_unrouted(out),
     };
@@ -2361,6 +2393,38 @@ mod tests {
         assert_eq!(route("/channels/12/messages/34/ack"), None);
         assert_eq!(route("/channels/12/typing"), None);
         assert_eq!(route("/users/@me"), None);
+    }
+
+    #[test]
+    fn only_our_own_reaction_operations_signal_a_redraw() {
+        for path in [
+            "/channels/12/messages/34/reactions/✅/@me",
+            "/channels/12/messages/34/reactions/%F0%9F%98%AD/%40me?type=0",
+            "/channels/12/messages/34/reactions/party%3A123/@me?type=1",
+            "/channels/12/messages/34/reactions/party:123/@me",
+            // Removals, as Phoenix sends them: the burst flag before the user.
+            "/channels/12/messages/34/reactions/%E2%9C%85/0/%40me?burst=false",
+            "/channels/12/messages/34/reactions/party%3A123/1/@me?burst=true",
+        ] {
+            assert_eq!(reaction_target(path), Some((12, 34)), "{path}");
+            assert_eq!(route(path), None);
+        }
+        for path in [
+            "/channels/12/messages/34", "/channels/12/messages/34/ack",
+            "/channels/12/messages/34/reactions",
+            "/channels/12/messages/34/reactions/✅?limit=25",
+            "/channels/12/messages/34/reactions/✅/56",
+            "/channels/12/messages/34/reactions/✅/0/56",
+            "/channels/12/messages/34/reactions/✅/@me/extra",
+            "/channels/12/messages/34/reactions/✅/x/@me",
+            "/channels/12/messages/34/reactions/✅//@me",
+            "/channels/12/messages/34/reactions/✅/0/@me/extra",
+            "/channels/12/messages/34/reactions//@me",
+            "/channels/0/messages/34/reactions/✅/@me",
+            "/channels/12/messages/0/reactions/✅/@me",
+        ] {
+            assert_eq!(reaction_target(path), None, "{path}");
+        }
     }
 
     #[test]
