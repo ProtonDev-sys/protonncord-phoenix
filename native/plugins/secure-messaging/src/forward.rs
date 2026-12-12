@@ -16,6 +16,32 @@ fn copy_text(mut text: Zeroizing<String>, stickers: &[String]) -> Zeroizing<Stri
     Zeroizing::new(files::with_stickers(std::mem::take(&mut *text), stickers))
 }
 
+/// The text of a message that is not encrypted, with a line for each of its
+/// stickers as an encrypted one has. Its names are Discord's, so they are
+/// held to what a sealed body may carry.
+fn plain_text(body: &Value) -> Zeroizing<String> {
+    let stickers: Vec<String> = body["sticker_items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|sticker| sticker["name"].as_str())
+        .filter(|name| pcem::attachment::sticker_name(name))
+        .take(pcem::attachment::MAX_STICKERS)
+        .map(str::to_owned)
+        .collect();
+    copy_text(Zeroizing::new(body["content"].as_str().unwrap_or("").to_owned()), &stickers)
+}
+
+/// The text of a message sent as a file. Only the file the Electron client
+/// writes for it is read as text, as its row reads it (`files.rs`): a copy
+/// never shows as the message's text a file the row refuses.
+fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
+    if file.name != "message.txt" || file.mime != pcem::attachment::DETACHED_MIME {
+        return None;
+    }
+    std::str::from_utf8(&file.data).ok()
+}
+
 /// A file of the copy, as it is sealed again.
 struct Copied {
     name: String,
@@ -139,7 +165,7 @@ impl Shared {
             (text, files, Vec::new())
         } else {
             let embeds = original.body["embeds"].as_array().cloned().unwrap_or_default();
-            (Zeroizing::new(content.to_owned()), self.plain_files(&original)?, embeds)
+            (plain_text(original.body), self.plain_files(&original)?, embeds)
         };
         if text.trim().is_empty() && files.is_empty() && forward::embed_text(&embeds).is_empty() {
             return Err(GONE);
@@ -262,6 +288,48 @@ mod tests {
             let text = copy_text(Zeroizing::new(content.text), &content.stickers);
             let copy = forward::compose("Ada", None, &text, &[], &|_, _| None);
             assert_eq!(forward::parse(&copy).unwrap().content, expected);
+        }
+    }
+
+    #[test]
+    fn plain_copies_keep_stickers_with_or_without_text() {
+        for (caption, expected) in [
+            ("", "Sticker · wave\nSticker · smile"),
+            ("hello", "hello\nSticker · wave\nSticker · smile"),
+        ] {
+            let mut message = message();
+            message["content"] = json!(caption);
+            message["sticker_items"] = json!([
+                { "id": "100000000000000001", "name": "wave", "format_type": 1 },
+                { "id": "100000000000000002", "name": "smile", "format_type": 2 },
+            ]);
+            let text = plain_text(Original::of(&message).unwrap().body);
+            let copy = forward::compose("Ada", None, &text, &[], &|_, _| None);
+            assert_eq!(forward::parse(&copy).unwrap().content, expected);
+        }
+    }
+
+    #[test]
+    fn plain_sticker_names_are_held_to_what_a_sealed_body_carries() {
+        let mut message = message();
+        message["content"] = json!("");
+        let long = "x".repeat(100);
+        message["sticker_items"] = json!([
+            { "name": "a\nb" },
+            { "name": "" },
+            { "name": "x".repeat(101) },
+            { "name": 5 },
+            "wave",
+            null,
+            { "name": long },
+            { "name": "b" },
+            { "name": "c" },
+            { "name": "d" },
+        ]);
+        assert_eq!(*plain_text(&message), format!("Sticker · {long}\nSticker · b\nSticker · c"));
+        for items in [json!({ "name": "wave" }), json!("wave"), json!(null)] {
+            message["sticker_items"] = items;
+            assert_eq!(*plain_text(&message), "");
         }
     }
 

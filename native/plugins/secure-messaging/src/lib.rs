@@ -2025,13 +2025,6 @@ fn editable_text(state: &State, local: &str, channel: &str, message: u64, wire: 
     content.detached.is_none().then_some(content.text)
 }
 
-fn detached_text(file: &pcem::attachment::OpenFile) -> Option<&str> {
-    if file.name != "message.txt" || file.mime != pcem::attachment::DETACHED_MIME {
-        return None;
-    }
-    std::str::from_utf8(&file.data).ok()
-}
-
 /// The most of a detached message text drawn in chat. A row is laid out on
 /// the UI thread and the host takes no text longer than 64 KiB; the reader
 /// saves the whole file.
