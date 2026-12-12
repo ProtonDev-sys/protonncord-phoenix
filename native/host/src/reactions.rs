@@ -14,14 +14,19 @@
 //! given a stack argument, the context, and that passes the emoji argument
 //! on to the writer.
 //!
-//! Plugin actions borrow the same last rendered context as chat navigation.
-//! Keep Phoenix's own picker, hover bar and reaction pills on their original
-//! call path. The lookup is called only to validate a saved pane context.
+//! A `Context<ChatPaneView>` is the `App`, the pane's entity ID, a `Weak` of
+//! the entity map's counts and the pane's `TypeId`, five words. A plugin's
+//! reaction uses the one the chat pane's render was last given (see
+//! `crate::chat`), on Phoenix's UI thread, after asking the pane's lookup
+//! (the read's first call; in 2.0.101321 a frameless stub every kind of
+//! entity shares) whether the pane is still there. Neither the read nor the
+//! lookup is hooked: Phoenix's own picker, hover bar and pills run as they
+//! are.
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
-use protoncord_phoenix_api::{INVALID_ARGUMENT, INVALID_STATE, OK, Status, UNSUPPORTED};
+use protoncord_phoenix_api::{CONFLICT, INVALID_ARGUMENT, INVALID_STATE, OK, Status, UNSUPPORTED};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -336,20 +341,30 @@ pub(crate) fn revoke(owner: u64) {
     RECENT.lock().unwrap_or_else(PoisonError::into_inner).remove(&owner);
 }
 
+/// The emoji of a plugin's reaction, once the call is valid and this build
+/// can react; only then does it count against `owner`'s quota.
+fn admit(owner: u64, channel: u64, message: u64, emoji: &str, supported: impl FnOnce() -> bool) -> Result<Emoji, Status> {
+    let emoji = parse_emoji(emoji).ok_or(INVALID_ARGUMENT)?;
+    if channel == 0 || message == 0 {
+        return Err(INVALID_ARGUMENT);
+    }
+    if !supported() {
+        return Err(UNSUPPORTED);
+    }
+    if !allow(owner) {
+        return Err(CONFLICT);
+    }
+    Ok(emoji)
+}
+
 /// Adds (or with `add` false removes) the account's reaction `emoji` to a
 /// message, through Phoenix's own action on its UI thread. Returns once the
 /// reaction is queued; the log says what became of it.
 pub(crate) fn react(owner: u64, channel: u64, message: u64, emoji: &str, add: bool) -> Status {
-    let Some(emoji) = parse_emoji(emoji) else { return INVALID_ARGUMENT };
-    if channel == 0 || message == 0 {
-        return INVALID_ARGUMENT;
-    }
-    if available().is_err() {
-        return UNSUPPORTED;
-    }
-    if !allow(owner) {
-        return protoncord_phoenix_api::CONFLICT;
-    }
+    let emoji = match admit(owner, channel, message, emoji, || available().is_ok()) {
+        Ok(emoji) => emoji,
+        Err(status) => return status,
+    };
     match crate::ui_thread::post(Box::new(move || run(channel, message, &emoji, add))) {
         Ok(()) => OK,
         Err(why) => {
@@ -443,17 +458,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn invalid_plugin_clicks_do_not_use_the_reaction_quota() {
+    fn only_reactions_that_can_be_made_use_the_quota() {
         let owner = u64::MAX - 5;
         for _ in 0..MOST_IN_WINDOW {
             assert_eq!(react(owner, 1, 2, ":unknown:", true), INVALID_ARGUMENT);
             assert_eq!(react(owner, 1, 0, "👍", false), INVALID_ARGUMENT);
             assert_eq!(react(owner, 0, 2, "party:123", true), INVALID_ARGUMENT);
+            // No tweak is installed in a test, so this build cannot react.
+            assert_eq!(react(owner, 1, 2, "👍", true), UNSUPPORTED);
+            assert_eq!(admit(owner, 1, 2, "👍", || false), Err(UNSUPPORTED));
         }
         for _ in 0..MOST_IN_WINDOW {
-            assert!(allow(owner));
+            assert!(admit(owner, 1, 2, "party:123", || true).is_ok());
         }
-        assert!(!allow(owner));
+        assert_eq!(admit(owner, 1, 2, "👍", || true), Err(CONFLICT));
+        assert_eq!(admit(owner, 1, 2, "x:0", || true), Err(INVALID_ARGUMENT));
+        revoke(owner);
+        assert!(admit(owner, 1, 2, "👍", || true).is_ok());
         revoke(owner);
     }
 
