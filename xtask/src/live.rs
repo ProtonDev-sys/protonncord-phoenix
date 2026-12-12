@@ -26,6 +26,13 @@ pub(crate) const CONVERSATION: &str = "Protonn";
 pub(crate) fn names_the_conversation(text: &str) -> bool {
     text.chars().filter(|c| !c.is_whitespace()).eq(CONVERSATION.chars())
 }
+
+/// Whether a line read from a capture holds the @Protonn message box's
+/// placeholder, "Message @Protonn": OCR sometimes reads it without its space.
+fn shows_placeholder(text: &str) -> bool {
+    let squeezed: String = text.split_whitespace().collect::<String>().to_lowercase();
+    squeezed.contains(&format!("message@{}", CONVERSATION.to_lowercase()))
+}
 const TAG: &str = "[protoncord.messaging-check] ";
 
 /// The test DM's ID, which is the tester's own and so not in the source:
@@ -107,14 +114,13 @@ pub fn run() -> Result {
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     screen::click(window, x, y);
-    let placeholder = format!("Message @{CONVERSATION}");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         thread::sleep(Duration::from_secs(2));
         let opened = screen::capture(window)?;
         opened.save(&captures.join("conversation.png"));
         let lines = screen::read_text(&opened)?;
-        if !lines.iter().any(|line| line.text.contains(&placeholder)) {
+        if !lines.iter().any(|line| shows_placeholder(&line.text)) {
             return Err(format!("the open conversation is not @{CONVERSATION}"));
         }
         // OCR splits and drops characters; the run's timestamp is distinctive.
@@ -205,13 +211,12 @@ pub fn image() -> Result {
         })?;
     let (x, y) = row.center();
     screen::click(window, x, y);
-    let placeholder = format!("Message @{CONVERSATION}");
     let deadline = Instant::now() + Duration::from_secs(40);
     let (before, block) = loop {
         thread::sleep(Duration::from_secs(2));
         let opened = screen::capture(window)?;
         opened.save(&captures.join("image-before.bmp"));
-        if !screen::read_text(&opened)?.iter().any(|line| line.text.contains(&placeholder)) {
+        if !screen::read_text(&opened)?.iter().any(|line| shows_placeholder(&line.text)) {
             return Err(format!("the open conversation is not @{CONVERSATION}"));
         }
         if let Some(block) = image_block(&opened) {
@@ -296,6 +301,16 @@ mod band_tests {
         assert!(!is_band_green([0xff, 0x00, 0xff]), "the fixture's image");
         assert!(!is_band_green([0x31, 0x33, 0x38]), "a dark surface");
         assert!(!is_band_green([0x40, 0x60, 0x50]), "a 7% tint is not the bar");
+    }
+
+    #[test]
+    fn the_placeholder_is_read_with_or_without_its_space() {
+        let placeholder = format!("Message @{CONVERSATION}");
+        assert!(shows_placeholder(&placeholder));
+        assert!(shows_placeholder(&placeholder.replace(' ', "")));
+        assert!(shows_placeholder(&format!("+ {placeholder}")));
+        assert!(!shows_placeholder("Message @someone"));
+        assert!(!shows_placeholder(CONVERSATION));
     }
 }
 
@@ -382,8 +397,7 @@ pub fn edit() -> Result {
     thread::sleep(Duration::from_secs(5));
     let opened = screen::capture(window)?;
     opened.save(&captures.join("edit-opened.bmp"));
-    let placeholder = format!("Message @{CONVERSATION}");
-    if !screen::read_text(&opened)?.iter().any(|line| line.text.contains(&placeholder)) {
+    if !screen::read_text(&opened)?.iter().any(|line| shows_placeholder(&line.text)) {
         return Err(format!("the open conversation is not @{CONVERSATION}; nothing was typed"));
     }
     // A draft would keep the Up arrow in the message box.
