@@ -982,12 +982,19 @@ fn route(path: &str) -> Option<Route> {
 }
 
 /// An add/remove of our own reaction. This is only a local redraw hint.
-/// The emoji can be Unicode or a custom name and ID, with either encoded.
+/// Phoenix adds with `/reactions/{emoji}/@me?type=…` and removes with
+/// `/reactions/{emoji}/{burst}/@me?burst=…`, `{burst}` 0 or 1. The emoji
+/// can be Unicode or a custom name and ID, with either encoded.
 fn reaction_target(path: &str) -> Option<(u64, u64)> {
     let path = path.split('?').next()?;
     let (channel, rest) = path.strip_prefix("/channels/")?.split_once("/messages/")?;
     let (message, rest) = rest.split_once("/reactions/")?;
     let (emoji, user) = rest.split_once('/')?;
+    let user = match user.split_once('/') {
+        Some((burst, user)) if !burst.is_empty() && burst.bytes().all(|byte| byte.is_ascii_digit()) => user,
+        Some(_) => return None,
+        None => user,
+    };
     if emoji.is_empty() || !matches!(user, "@me" | "%40me") {
         return None;
     }
@@ -2386,15 +2393,23 @@ mod tests {
             "/channels/12/messages/34/reactions/%F0%9F%98%AD/%40me?type=0",
             "/channels/12/messages/34/reactions/party%3A123/@me?type=1",
             "/channels/12/messages/34/reactions/party:123/@me",
+            // Removals, as Phoenix sends them: the burst flag before the user.
+            "/channels/12/messages/34/reactions/%E2%9C%85/0/%40me?burst=false",
+            "/channels/12/messages/34/reactions/party%3A123/1/@me?burst=true",
         ] {
-            assert_eq!(reaction_target(path), Some((12, 34)));
+            assert_eq!(reaction_target(path), Some((12, 34)), "{path}");
             assert_eq!(route(path), None);
         }
         for path in [
             "/channels/12/messages/34", "/channels/12/messages/34/ack",
+            "/channels/12/messages/34/reactions",
             "/channels/12/messages/34/reactions/✅?limit=25",
             "/channels/12/messages/34/reactions/✅/56",
+            "/channels/12/messages/34/reactions/✅/0/56",
             "/channels/12/messages/34/reactions/✅/@me/extra",
+            "/channels/12/messages/34/reactions/✅/x/@me",
+            "/channels/12/messages/34/reactions/✅//@me",
+            "/channels/12/messages/34/reactions/✅/0/@me/extra",
             "/channels/12/messages/34/reactions//@me",
             "/channels/0/messages/34/reactions/✅/@me",
             "/channels/12/messages/0/reactions/✅/@me",
