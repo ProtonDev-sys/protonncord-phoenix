@@ -67,6 +67,13 @@ impl AttachmentMetaCache {
             .is_none_or(|t| t.elapsed() >= CHANNEL_LATEST_TTL)
     }
 
+    fn forget(&mut self, channel: u64, message: u64) {
+        let key = (channel, message);
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|entry| *entry != key);
+        }
+    }
+
     fn insert_messages(&mut self, channel: u64, messages: &[DiscordMessage], mark_latest: bool) {
         let now = Instant::now();
         if mark_latest {
@@ -563,6 +570,13 @@ impl Shared {
     }
 
     fn event(&self, id: &str, channel: u64, value: u8) {
+        if channel != 0 && let Some(message) = files::retry_target(id) {
+            // Reopen the row as it is now. The regular projector checks the
+            // envelope again and coalesces requests for the same bundle.
+            self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).forget(channel, message);
+            let _ = self.messaging.reproject(channel, message);
+            return;
+        }
         if id == COMPOSER_EVENT_ID && channel != 0 {
             // What an earlier visit left is not said again on opening.
             self.feedback
@@ -2785,6 +2799,13 @@ mod menu_tests {
         assert!(!cache.needs_latest(42));
         let hit = cache.get(42, 999999999999999999).unwrap();
         assert_eq!(hit.len(), 1);
+        cache.insert_messages(43, std::slice::from_ref(&msg), true);
+        cache.forget(42, 999999999999999999);
+        cache.forget(42, 999999999999999999);
+        assert!(cache.get(42, 999999999999999999).is_none());
+        assert!(cache.get(43, 999999999999999999).is_some());
+        assert_eq!(cache.order.len(), 1);
+        assert!(!cache.needs_latest(42));
         cache.clear();
         assert!(cache.get(42, 999999999999999999).is_none());
         assert!(cache.needs_latest(42));
