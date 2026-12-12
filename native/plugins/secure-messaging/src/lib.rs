@@ -124,6 +124,12 @@ struct RecentSentBundles {
 }
 
 impl RecentSentBundles {
+    /// Whether files of these sizes can be kept at all: checked before
+    /// they are copied for the cache, so a large send copies nothing.
+    fn fits(mut sizes: impl Iterator<Item = usize>) -> bool {
+        sizes.try_fold(RECENT_SENT_MAX_BYTES, |left, size| left.checked_sub(size)).is_some()
+    }
+
     fn insert(
         &mut self,
         channel: u64,
@@ -131,10 +137,10 @@ impl RecentSentBundles {
         root_hash: [u8; 32],
         files: Vec<SentFile>,
     ) {
-        let bytes: usize = files.iter().map(|f| f.data.len()).sum();
-        if bytes > RECENT_SENT_MAX_BYTES {
+        if !Self::fits(files.iter().map(|f| f.data.len())) {
             return;
         }
+        let bytes: usize = files.iter().map(|f| f.data.len()).sum();
         while self.bundles.len() >= RECENT_SENT_MAX_BUNDLES
             || self.total_bytes.saturating_add(bytes) > RECENT_SENT_MAX_BYTES
         {
@@ -315,6 +321,8 @@ impl Account {
         self.seal_after(id, body, mentioned, 0)
     }
 
+    /// Seals `body` for conversation `id` under a counter above `previous`
+    /// (0 for a new message), spending the counter only once it is sealed.
     fn seal_after(&mut self, id: &str, body: &str, mentioned: &[String], previous: u64) -> Result<String> {
         if self.write_failed || self.state.channel_status(id) != ChannelStatus::On {
             return Err("Secure Messaging is waiting for conversation review");
@@ -324,8 +332,10 @@ impl Account {
             .state
             .selected(id)
             .ok_or("Secure Messaging recipients need verification")?;
-        // Check the exact counter we will seal before spending it. The editor's
-        // earlier preview may be stale, especially for a clock-based counter.
+        // A reader keeps the newest counter of a message and refuses to go
+        // back, so an edit needs a higher one. Check the exact counter we
+        // will seal before spending it: the editor's earlier preview may be
+        // stale, especially for a clock-based counter.
         let counter = self.state.next_counter()?;
         if counter <= previous {
             return Err("This message was sent with a newer counter, so it cannot be edited here");
@@ -1394,7 +1404,11 @@ impl Shared {
                 .unwrap_or_default();
             account.seal_body(&id, &descriptor, &mentioned)?
         };
-        if parsed.detached.is_none() && pcem_files.len() == bundle.count() {
+        // Skip the plaintext copy entirely when the cache would reject it.
+        if parsed.detached.is_none()
+            && pcem_files.len() == bundle.count()
+            && RecentSentBundles::fits(files.iter().map(|file| file.data.len()))
+        {
             let sent: Vec<SentFile> = files
                 .iter()
                 .zip(normalized_mimes)
@@ -2609,6 +2623,13 @@ mod menu_tests {
         cache.clear();
         assert!(cache.get(42, 999999999999999999).is_none());
         assert!(cache.needs_latest(42));
+    }
+
+    #[test]
+    fn sent_cache_checks_the_whole_bundle_before_copying() {
+        assert!(RecentSentBundles::fits([1, RECENT_SENT_MAX_BYTES - 1].into_iter()));
+        assert!(!RecentSentBundles::fits([1, RECENT_SENT_MAX_BYTES].into_iter()));
+        assert!(!RecentSentBundles::fits([usize::MAX].into_iter()));
     }
 
     #[test]
