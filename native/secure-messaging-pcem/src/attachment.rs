@@ -336,8 +336,15 @@ fn mp4_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 if body.len() >= offset + 8 {
                     let w = u32::from_be_bytes(body[offset..offset + 4].try_into().ok()?) >> 16;
                     let h = u32::from_be_bytes(body[offset + 4..offset + 8].try_into().ok()?) >> 16;
-                    if (1..=32_768).contains(&w) && (1..=32_768).contains(&h) {
-                        return Some((w, h));
+                    if valid_dimensions(w, h).is_some() {
+                        // A phone can store a landscape frame and turn it for
+                        // display. The nine matrix entries precede the size in
+                        // both tkhd versions. The axis terms use 16.16 units.
+                        let (matrix, _) = body[offset - 36..offset].as_chunks::<4>();
+                        let [a, b, c, d] = [0, 1, 3, 4].map(|i| i32::from_be_bytes(matrix[i]));
+                        let turned = a == 0 && d == 0
+                            && b.unsigned_abs() == 1 << 16 && c.unsigned_abs() == 1 << 16;
+                        return Some(if turned { (h, w) } else { (w, h) });
                     }
                 }
             } else if matches!(kind, b"moov" | b"trak")
