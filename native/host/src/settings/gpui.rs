@@ -851,6 +851,7 @@ enum Action {
     /// "Run checks" on the Developer page.
     RunChecks,
     CheckUpdates,
+    PermissionDetails(&'static str),
     /// The "Discord default" switch: on clears the active theme.
     DefaultTheme,
     /// A theme switch: on makes it the active theme, off clears it.
@@ -1075,7 +1076,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             // Nothing is allowed by a switch: what the plugin asks for is
             // put in front of the user first.
             if enabled && catalog().plugins.iter().any(|plugin| plugin.id == id && asks(plugin)) {
-                sidebar::open(Page::Extension(intern(&id)), app);
+                sidebar::open(Page::Permissions(intern(&id)), app);
                 return;
             }
             let result = set_plugin_enabled(&id, enabled, None);
@@ -1210,6 +1211,10 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 }
                 set_action_error(result.err());
             }
+        }
+        Some(Action::PermissionDetails(id)) => {
+            let mut open = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner);
+            *open = (*open != Some(id)).then_some(id);
         }
         Some(Action::CheckUpdates) => crate::update::check_now(),
         Some(Action::RunChecks) => {
@@ -3440,28 +3445,51 @@ fn lined(ui: &Builders, card: Div, rows: Vec<Div>) -> Div {
     ui.stack(card, lined)
 }
 
-/// One thing a plugin asks to be allowed, with its switch: what it is,
-/// what kind of thing it is in a tag, and exactly what it is limited to
-/// where the plugin had to name that.
-fn permission_row(ui: &Builders, plugin: &PluginReport, permission: &Permission) -> Div {
-    let words = ui.words(permission.title, permission.detail);
-    ui.fill(&words);
-    let row = ui.child(ui.child(ui.row(16.0), words), ui.tag(permission.group, hsla(0.0, 0.0, 0.5, 0.16)));
-    let row = ui.child(
-        row,
-        ui.toggle(
-            &format!("protonncord-permission-{}-{}", plugin.id, permission.key),
-            permission.allowed,
-            Action::Permit {
-                id: plugin.id.clone(),
-                key: permission.key,
-            },
-        ),
-    );
-    if permission.items.is_empty() {
-        return row;
+static PERMISSION_DETAILS: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// A single action per switch. Named resources are always listed before
+/// approval, and can be expanded together on a previously approved page.
+fn permission_label(permission: &Permission) -> String {
+    let count = permission.items.len();
+    let (verb, noun) = match permission.key {
+        "net" => ("Connect to", "site"),
+        "read" => ("Read", "file"),
+        "environment" => ("Read", "environment variable"),
+        "security_key" => ("Use your security key on", "site"),
+        "usb" => ("Use", "USB device"),
+        "messages:read_selected" => return "Read messages you select".into(),
+        _ => return permission.detail.into(),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{verb} {count} {noun}{plural}")
+}
+
+fn permission_list(ui: &Builders, mut root: Rows, plugin: &PluginReport, review: bool) -> Rows {
+    let id = intern(&plugin.id);
+    let expanded = review || *PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner) == Some(id);
+    if review {
+        root = root.with(review_card(ui, plugin));
+    } else {
+        let allowed = plugin.permissions.iter().filter(|item| item.allowed).count();
+        let count = ui.small(&format!("{allowed} of {} allowed", plugin.permissions.len()));
+        let mut header = ui.child(ui.row(8.0), count);
+        if plugin.permissions.iter().any(|item| !item.items.is_empty()) {
+            let label = if expanded { "Hide details" } else { "Show details" };
+            header = ui.child(header, ui.chip("plugin-access-details", label, false, Action::PermissionDetails(id)));
+        }
+        root = root.with(header);
     }
-    ui.child(ui.child(ui.column(8.0), row), ui.tags(&permission.items, TAGS_WIDTH))
+    let rows = plugin.permissions.iter().map(|permission| {
+        let detail = if expanded { permission.items.join("  ·  ") } else { String::new() };
+        ui.switch(
+            &format!("protonncord-permission-{id}-{}", permission.key),
+            &permission_label(permission),
+            &detail,
+            permission.allowed,
+            Action::Permit { id: plugin.id.clone(), key: permission.key },
+        )
+    }).collect();
+    root.with(plugin_section(ui, None, rows))
 }
 
 /// What turns on a plugin that is waiting for the user, above what it
@@ -3470,12 +3498,7 @@ fn review_card(ui: &Builders, plugin: &PluginReport) -> Div {
     let card = ui.card();
     ui.outline(&card, 1.0, tone::waiting());
     // What saying yes allows is said, not left to be found out.
-    let asked = plugin.permissions.len();
-    let line = format!(
-        "It asks for {asked} permission{}, listed under Permissions below. It gets the ones left switched on there.",
-        if asked == 1 { "" } else { "s" }
-    );
-    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), &line);
+    let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "Only the access you leave on will be granted.");
     ui.fill(&text);
     let row = ui.child(ui.row(8.0), text);
     let later = ui.button("protonncord-plugin-not-now", "Not now", Action::Show(Page::Plugins));
@@ -3566,9 +3589,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         _ if !plugin.permissions.is_empty() => Page::Permissions(id),
         _ => Page::About(id),
     };
-    if review {
-        root = root.with(review_card(ui, plugin));
-    } else if let Some(problem) = plugin_problem(plugin) {
+    if let Some(problem) = plugin_problem(plugin) {
         root = root.with(problem_card(ui, problem));
     }
     if has_settings || !plugin.permissions.is_empty() {
@@ -3586,10 +3607,8 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         }
         root = root.with(tabs);
     }
-    if review || active == Page::Permissions(id) {
-        let rows = plugin.permissions.iter().map(|permission| permission_row(ui, plugin, permission)).collect();
-        root = root.with(plugin_section(ui, Some(("Access", "Choose what this plugin can access.")), rows));
-        if active == Page::Permissions(id) { return root; }
+    if active == Page::Permissions(id) {
+        return permission_list(ui, root, plugin, review);
     }
     if active == Page::About(id) {
         let mut info = ui.child(ui.column(8.0), ui.words(&title, &description));

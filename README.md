@@ -24,7 +24,7 @@ On Discord's integrated Windows install, **Ctrl+R** in the main Phoenix window a
 
 ## Plugins and themes
 
-Click a plugin name to open its page. Use **Settings** to change options, **Permissions** to review access and **About** for the full description and version. Tabs appear when the plugin has relevant information. The switch on each tile turns the plugin on or off. You can use your mouse's Back and Forward buttons to revisit ProtonnCord pages.
+Click a plugin name to open its page. Use **Settings** to change options, **Permissions** to review access and **About** for the full description and version. Use **Show details** in Permissions to see the exact sites, files or devices covered. When a plugin asks for approval, those details are shown automatically. The switch on each tile turns the plugin on or off. You can use your mouse's Back and Forward buttons to revisit ProtonnCord pages.
 
 Choose one, two or three columns above the grid. Search matches words in the name, ID, description and categories. **Clear filters** resets search, category and on/off filters while keeping the layout.
 

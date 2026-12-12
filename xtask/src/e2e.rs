@@ -1178,7 +1178,7 @@ pub fn run() -> Result {
     }
     println!("A plugin dropped in switched on waited: its switch showed what it asks for, and allowing that approved it.");
     // Each permission has a switch of its own on the plugin's page.
-    ui.toggle("Internet", "dropped-permission")?;
+    ui.toggle("Connect to 1 site", "dropped-permission")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while approved() || !listed("denied") {
         if Instant::now() > deadline {
@@ -1509,11 +1509,15 @@ pub fn shots() -> Result {
     ui.press("About", "translate-about-open")?;
     ui.wait_for(|text| text.contains("Version "), "plugin information", "translate-about")?;
     ui.press("Permissions", "translate-permissions-open")?;
-    ui.scroll_to("Environment", true, "translate-permissions")?;
+    ui.wait_for(|text| text == "Read 4 environment variables", "permission summary", "translate-permissions")?;
+    ui.press("Show details", "translate-permissions")?;
+    ui.wait_for(|text| text.contains("googleapis.com"), "sites covered by the permission", "translate-access")?;
+    ui.press("Hide details", "translate-access")?;
+    ui.wait_for(|text| text == "Show details", "collapsed permissions", "translate-permissions")?;
     // OCR can miss the selected tab on its accent fill. Check the
     // contents of the open Permissions page throughout the restart.
-    let watched = ["Read picked messages", "Outgoing messages", "Environment"];
-    ui.toggle("Environment", "translate-permissions")?;
+    let watched = ["Read messages you select", "Change messages before they are sent", "Read 4 environment variables"];
+    ui.toggle("Read 4 environment variables", "translate-permissions")?;
     for frame in 0..8 {
         let name = format!("translate-restarting-{frame}");
         let (_, lines) = ui.read(&name)?;
@@ -1524,7 +1528,7 @@ pub fn shots() -> Result {
         }
     }
     ui.phoenix.wait_for_log("[protonncord.translate] active", 2, Duration::from_secs(20))?;
-    ui.toggle("Environment", "translate-restarted")?;
+    ui.toggle("Read 4 environment variables", "translate-restarted")?;
     ui.phoenix.wait_for_log("[protonncord.translate] active", 3, Duration::from_secs(20))?;
     let (x, y) = ui.scroll_to("Settings", false, "translate-tabs")?.center();
     screen::click(ui.window, x, y);
@@ -1662,7 +1666,7 @@ pub fn shots() -> Result {
     let (x, y) = ui.scroll_to("Permissions", false, "discord-mcp-tabs")?.center();
     screen::click(ui.window, x, y);
     // Not its last row, Clipboard: the reader takes that word for another.
-    ui.scroll_to("Interface", true, "discord-mcp-permissions")?;
+    ui.scroll_to("Add to Discord's interface", true, "discord-mcp-permissions")?;
     ui.back("discord-mcp")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     ui.toggle("DiscordMCP", "plugins-mcp-off")?;
