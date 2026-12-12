@@ -103,8 +103,12 @@ struct RuntimeFunction {
     unwind: u32,
 }
 
-/// A module mapped for the life of the process, such as Discord.exe.
+/// A loaded module or an owned offline copy. Addresses into an offline
+/// copy are valid only while the Image is alive.
 pub struct Image {
+    // Offline sections point into this allocation. Moving the Vec keeps
+    // the allocation stable. Live modules are owned by the OS loader.
+    _offline: Option<Vec<u8>>,
     base: usize,
     /// The linker timestamp, checksum and image size, which identify a build.
     build: (u32, u32, u32),
@@ -225,8 +229,8 @@ fn field<T: Copy>(bytes: &[u8], at: usize) -> Result<T, String> {
 impl Image {
     /// Reads the executable at `path` into memory laid out as the loader
     /// would map it, without running or relocating any of it, for searching
-    /// a build of any platform offline. The memory is kept for the rest of
-    /// the process. `arch` picks a slice of a universal Mach-O binary.
+    /// a build of any platform offline. Dropping the image frees its copy.
+    /// `arch` picks a slice of a universal Mach-O binary.
     pub fn open(path: &Path, arch: Option<Arch>) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let (layout, slice) = formats::parse(&bytes, arch)?;
@@ -246,7 +250,6 @@ impl Image {
                 word.copy_from_slice(&(base as u64).wrapping_add(target).to_le_bytes());
             }
         }
-        let base = memory.leak().as_ptr() as usize;
         for section in layout.sections.iter().filter(|section| section.read) {
             sections.push(Section {
                 address: base + section.rva,
@@ -261,6 +264,7 @@ impl Image {
             FunctionTable::Ranges(ranges) => Functions::Ranges(ranges),
         };
         Ok(Self {
+            _offline: Some(memory),
             base,
             build: layout.identity,
             arch: layout.arch,
@@ -353,6 +357,7 @@ impl Image {
             image_size as u32,
         );
         let mut image = Self {
+            _offline: None,
             base,
             build,
             arch: Arch::X86_64,
@@ -404,8 +409,8 @@ impl Image {
     }
 
     fn bytes(&self, section: &Section) -> &[u8] {
-        // SAFETY: the loader maps each readable section's virtual size for
-        // the life of the module.
+        // SAFETY: the loader or self._offline keeps each section mapped
+        // for at least the lifetime of this borrow.
         unsafe { slice::from_raw_parts(section.address as *const u8, section.len) }
     }
 

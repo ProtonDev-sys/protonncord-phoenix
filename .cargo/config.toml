@@ -1,2 +1,10 @@
 [alias]
 xtask = "run --quiet --release --package xtask --"
+
+# Several crates link large Windows binaries. Keep peak usage bounded on
+# machines with many logical processors. Explicit CLI/env overrides win.
+[build]
+jobs = 4
+
+[env]
+RUST_TEST_THREADS = "2"
