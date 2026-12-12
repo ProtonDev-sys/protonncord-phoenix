@@ -246,7 +246,7 @@ struct Account {
 #[derive(Default)]
 struct HistoryRequests {
     pending: BTreeMap<u64, Arc<()>>,
-    last_reviewed: String,
+    last_polled: String,
 }
 
 impl HistoryRequests {
@@ -260,14 +260,14 @@ impl HistoryRequests {
     ) -> BTreeSet<String> {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let focus = focus.map(|id| id.to_string());
-        let cursor = self.last_reviewed.as_str();
+        let cursor = self.last_polled.as_str();
         let ordered = chats
             .range::<str, _>((Excluded(cursor), Unbounded))
             .chain(chats.range::<str, _>((Unbounded, Included(cursor))));
         let mut batch = BTreeSet::new();
         for (id, _) in ordered {
             if Some(id) != focus.as_ref() && needs_review(id) {
-                self.last_reviewed.clone_from(id);
+                self.last_polled.clone_from(id);
                 batch.insert(id.clone());
                 if batch.len() == 3 {
                     break;
@@ -1536,8 +1536,7 @@ impl Shared {
         let local = user.to_string();
         // Only poll the focused conversation plus up to 3 unverified/review
         // channels so large migrated vaults never hit Discord's rate limit.
-        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
-        let channels = {
+        let (channels, focus) = {
             let mut slot = self.lock();
             let account = match self.open(&mut slot, user) {
                 Ok(account) => account,
@@ -1547,10 +1546,14 @@ impl Shared {
                     return;
                 }
             };
+            // Read after `open`: an account switch clears the previous
+            // account's focus, whose chat this account must not fetch.
+            let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
             let state = &account.state;
-            account.pending_history.poll_channels(&state.conversations, focus, |cid| {
+            let channels = account.pending_history.poll_channels(&state.conversations, focus, |cid| {
                 matches!(state.channel_status(cid), ChannelStatus::Unverified | ChannelStatus::NeedsReview)
-            })
+            });
+            (channels, focus)
         };
         self.publish_readiness(Ok(user));
         for channel in channels {
