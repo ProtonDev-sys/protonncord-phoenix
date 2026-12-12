@@ -236,22 +236,53 @@ struct Account {
 }
 
 #[derive(Default)]
-struct HistoryRequests(BTreeMap<u64, Arc<()>>);
+struct HistoryRequests {
+    pending: BTreeMap<u64, Arc<()>>,
+    last_reviewed: String,
+}
 
 impl HistoryRequests {
+    /// Resume after the previous batch, even if its last chat has since
+    /// disappeared or been verified. Visit each key at most once per poll.
+    fn poll_channels<T>(
+        &mut self,
+        chats: &BTreeMap<String, T>,
+        focus: Option<u64>,
+        needs_review: impl Fn(&str) -> bool,
+    ) -> BTreeSet<String> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let focus = focus.map(|id| id.to_string());
+        let cursor = self.last_reviewed.as_str();
+        let ordered = chats
+            .range::<str, _>((Excluded(cursor), Unbounded))
+            .chain(chats.range::<str, _>((Unbounded, Included(cursor))));
+        let mut batch = BTreeSet::new();
+        for (id, _) in ordered {
+            if Some(id) != focus.as_ref() && needs_review(id) {
+                self.last_reviewed.clone_from(id);
+                batch.insert(id.clone());
+                if batch.len() == 3 {
+                    break;
+                }
+            }
+        }
+        batch.extend(focus);
+        batch
+    }
+
     fn start(&mut self, channel: u64, background: bool) -> Option<Arc<()>> {
-        if background && self.0.contains_key(&channel) {
+        if background && self.pending.contains_key(&channel) {
             return None;
         }
         let ticket = Arc::new(());
-        self.0.insert(channel, ticket.clone());
+        self.pending.insert(channel, ticket.clone());
         Some(ticket)
     }
 
     // Called under the account lock before either clearing or publishing a page.
     fn finish(&mut self, channel: u64, ticket: &Arc<()>) -> bool {
-        if self.0.get(&channel).is_some_and(|pending| Arc::ptr_eq(pending, ticket)) {
-            self.0.remove(&channel);
+        if self.pending.get(&channel).is_some_and(|pending| Arc::ptr_eq(pending, ticket)) {
+            self.pending.remove(&channel);
             return true;
         }
         false
@@ -1500,7 +1531,8 @@ impl Shared {
         let local = user.to_string();
         // Only poll the focused conversation plus up to 3 unverified/review
         // channels so large migrated vaults never hit Discord's rate limit.
-        let mut channels: BTreeSet<String> = {
+        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
+        let channels = {
             let mut slot = self.lock();
             let account = match self.open(&mut slot, user) {
                 Ok(account) => account,
@@ -1510,24 +1542,11 @@ impl Shared {
                     return;
                 }
             };
-            account
-                .state
-                .conversations
-                .keys()
-                .filter(|cid| {
-                    matches!(
-                        account.state.channel_status(cid),
-                        ChannelStatus::Unverified | ChannelStatus::NeedsReview
-                    )
-                })
-                .take(3)
-                .cloned()
-                .collect()
+            let state = &account.state;
+            account.pending_history.poll_channels(&state.conversations, focus, |cid| {
+                matches!(state.channel_status(cid), ChannelStatus::Unverified | ChannelStatus::NeedsReview)
+            })
         };
-        let focus = *self.focus.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(channel) = focus {
-            channels.insert(channel.to_string());
-        }
         self.publish_readiness(Ok(user));
         for channel in channels {
             if let Ok(numeric) = channel.parse() {
@@ -2647,6 +2666,20 @@ mod inline_tests {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
+
+    #[test]
+    fn history_polls_rotate_without_spending_a_review_slot_on_focus() {
+        let mut requests = HistoryRequests::default();
+        let mut chats: BTreeMap<_, _> = (1..=8).map(|id| (id.to_string(), ())).collect();
+        let ids = |values: &[u64]| values.iter().map(u64::to_string).collect::<BTreeSet<_>>();
+        let review = |id: &str| id != "4";
+        assert_eq!(requests.poll_channels(&chats, Some(2), review), ids(&[1, 2, 3, 5]));
+        chats.remove("5");
+        assert_eq!(requests.poll_channels(&chats, Some(2), review), ids(&[2, 6, 7, 8]));
+        assert_eq!(requests.poll_channels(&chats, None, review), ids(&[1, 2, 3]));
+        assert_eq!(requests.poll_channels(&chats, Some(9), |_| false), ids(&[9]));
+        assert_eq!(requests.poll_channels(&chats, None, |id| id == "1"), ids(&[1]));
+    }
 
     #[test]
     fn late_history_reply_cannot_replace_or_clear_the_readers_page() {
