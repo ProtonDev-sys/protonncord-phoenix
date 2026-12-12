@@ -780,7 +780,7 @@ pub(super) unsafe extern "C" fn set_notification_preview(
             };
             (wrote == 1 && generation.is_active()).then_some(output)
         });
-        preview::set(context.generation.id(), Some(handler))
+        preview::set(context.generation.id(), Some((handler, &context.granted().name)))
     })
 }
 

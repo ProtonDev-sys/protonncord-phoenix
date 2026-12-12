@@ -2041,7 +2041,16 @@ unsafe fn pass_text(reply: Option<Vec<u8>>, sink: *const TextSinkV1) -> u8 {
 /// As for `pass_text`.
 unsafe fn pass_answer(reply: Option<Vec<u8>>, sink: *const TextSinkV1) -> u8 {
     let Some(reply) = reply else { return 0 };
-    let mut reply = Reader::new(&reply);
+    // SAFETY: guaranteed by the caller.
+    unsafe { answer_from(&reply, sink) }
+}
+
+/// As `pass_answer`, from a reply the caller keeps.
+///
+/// # Safety
+/// As for `pass_text`.
+unsafe fn answer_from(reply: &[u8], sink: *const TextSinkV1) -> u8 {
+    let mut reply = Reader::new(reply);
     let (Ok(done), Ok(written)) = (reply.u8(), parts(&mut reply)) else {
         return 0;
     };
@@ -2153,13 +2162,16 @@ unsafe extern "C" fn remote_notification_preview(
             let Some(sandbox) = remote.sandbox.upgrade() else {
                 return 0;
             };
-            let reply = sandbox
-                .ask(plugin::NOTIFICATION_PREVIEW, Some(UI_LIMIT), |request| {
-                    request.u64(remote.functions[0]).u64(remote.user);
-                    request.u64(account).u64(channel).u64(message).u64(author).str(envelope);
-                })
-                .ok();
-            pass_text(reply, sink)
+            let Ok(reply) = sandbox.ask(plugin::NOTIFICATION_PREVIEW, Some(UI_LIMIT), |request| {
+                request.u64(remote.functions[0]).u64(remote.user);
+                request.u64(account).u64(channel).u64(message).u64(author).str(envelope);
+            }) else {
+                return 0;
+            };
+            let done = u8::from(answer_from(&reply, sink) != 0);
+            // What the plugin wrote is a decrypted message.
+            erase(reply);
+            done
         }
     })
 }

@@ -1142,7 +1142,7 @@ struct RegisteredProjector {
     /// The plugin's ID, which its UI events are sent by.
     plugin: String,
     project: ProjectHandler,
-    preview: Option<preview::Handler>,
+    preview: Option<preview::Preview>,
 }
 
 static PROJECTOR: RwLock<Option<RegisteredProjector>> = RwLock::new(None);

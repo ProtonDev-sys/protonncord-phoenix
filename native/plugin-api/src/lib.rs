@@ -2312,6 +2312,13 @@ unsafe extern "C" fn notification_preview_trampoline(
         };
         // SAFETY: the text stays alive through the write.
         unsafe { (sink.write)(sink.context, PcStr::from_borrowed(&text)) };
+        // It is a decrypted message: nothing of it is left once it is written.
+        let mut text = text.into_bytes();
+        for byte in &mut text {
+            // SAFETY: every byte of the vector is writable.
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
         1
     })
     .unwrap_or(0)

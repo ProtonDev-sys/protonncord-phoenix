@@ -27,7 +27,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -481,7 +481,8 @@ struct Shared {
     /// Last account readiness reported by the background poller.
     settings_readiness: Mutex<Option<Result<u64>>>,
     hardware_pending: AtomicBool,
-    preview_available: AtomicBool,
+    /// How registering the notification preview went: OK, or why not.
+    preview_status: AtomicI32,
     /// The conversation whose lock menu was opened last.
     focus: Mutex<Option<u64>>,
     /// Current pagination page per channel for large group DMs.
@@ -2820,7 +2821,7 @@ impl Plugin for SecureMessaging {
                 feedback: Mutex::new(String::new()),
                 settings_readiness: Mutex::new(None),
                 hardware_pending: AtomicBool::new(false),
-                preview_available: AtomicBool::new(false),
+                preview_status: AtomicI32::new(protoncord_phoenix_api::UNSUPPORTED),
                 focus: Mutex::new(None),
                 member_page: Mutex::new(BTreeMap::new()),
                 channels: Mutex::new(BTreeMap::new()),

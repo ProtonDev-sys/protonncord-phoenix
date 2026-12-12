@@ -12,33 +12,38 @@ impl Shared {
                 keys.upgrade()?
                     .notification_preview(user, channel, message, author, wire)
             });
-        self.preview_available.store(registered.is_ok(), Ordering::Release);
+        let status = registered.err().unwrap_or(protoncord_phoenix_api::OK);
+        self.preview_status.store(status, Ordering::Release);
     }
 
     pub(super) fn preview_setting<'a>(&self, setting: Option<&'a (String, bool)>) -> SettingsItem<'a> {
         let title = "Show decrypted Windows notifications";
-        if !self.preview_available.load(Ordering::Acquire) {
-            return SettingsItem::Text {
-                title,
-                subtitle: "This host cannot show decrypted notifications. Discord keeps its usual preview.",
-            };
+        let unavailable = match self.preview_status.load(Ordering::Acquire) {
+            protoncord_phoenix_api::OK => None,
+            protoncord_phoenix_api::DENIED => {
+                Some("Secure Messaging may not show notifications. Turn on its Notifications permission to use this.")
+            }
+            _ => Some("This version of ProtonnCord cannot show them. Discord keeps its usual notifications."),
+        };
+        if let Some(subtitle) = unavailable {
+            return SettingsItem::Text { title, subtitle };
         }
         match setting {
             Some((id, checked)) => SettingsItem::Switch {
                 id,
                 title,
-                subtitle: "Windows may show messages on the lock screen and save them in notification history. Previews replace Discord’s quick actions.",
+                subtitle: "Message text can show on the lock screen and stays in Windows' notification history. They replace Discord's own notifications.",
                 checked: *checked,
             },
             None => SettingsItem::Text {
                 title,
-                subtitle: "Waiting for this account’s vault",
+                subtitle: "Waiting for this account's vault",
             },
         }
     }
 
     pub(super) fn set_previews(&self, id: &str, enabled: bool) -> Result<String> {
-        if !self.preview_available.load(Ordering::Acquire) {
+        if self.preview_status.load(Ordering::Acquire) != protoncord_phoenix_api::OK {
             return Err("Decrypted Windows notifications are unavailable");
         }
         // A click queued before an account switch must not opt in the next account.
@@ -47,7 +52,7 @@ impl Shared {
         let account = slot
             .as_mut()
             .filter(|a| a.user == user && id == format!("previews:{user}"))
-            .ok_or("The signed-in account changed. Check this account’s settings")?;
+            .ok_or("The signed-in account changed. Check this account's settings")?;
         let mut next = account.state.clone();
         next.notification_previews = enabled;
         account.save(next)?;
@@ -80,7 +85,9 @@ fn preview_line(text: &str) -> Option<String> {
     if text.contains("||") {
         return None;
     }
-    let mut line = String::new();
+    // At most 255 units of at most 3 bytes each: the line never grows past
+    // this, so no copy of its text is left behind by a reallocation.
+    let mut line = String::with_capacity(255 * 3);
     let mut space = false;
     let mut units = 0;
     for ch in text.chars() {

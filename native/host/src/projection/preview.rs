@@ -10,7 +10,14 @@ use zeroize::Zeroizing;
 pub(crate) type Handler =
     Arc<dyn Fn(u64, u64, u64, u64, &str) -> Option<Zeroizing<String>> + Send + Sync>;
 
-pub(crate) fn set(generation: u64, handler: Option<Handler>) -> Status {
+/// A plugin's preview, and its name, which its notifications are shown under.
+#[derive(Clone)]
+pub(crate) struct Preview {
+    handler: Handler,
+    name: Arc<str>,
+}
+
+pub(crate) fn set(generation: u64, preview: Option<(Handler, &str)>) -> Status {
     if HOOKS.get().is_none() || !blocked_messages::installed() {
         return UNSUPPORTED;
     }
@@ -18,7 +25,7 @@ pub(crate) fn set(generation: u64, handler: Option<Handler>) -> Status {
     let Some(projector) = slot.as_mut().filter(|p| p.generation == generation) else {
         return UNSUPPORTED;
     };
-    projector.preview = handler;
+    projector.preview = preview.map(|(handler, name)| Preview { handler, name: name.into() });
     OK
 }
 
@@ -40,38 +47,49 @@ pub(crate) unsafe fn shown(msg: *const u8) -> bool {
     }
     std::panic::catch_unwind(|| {
         // Never hold a registry lock while asking the plugin or Windows.
-        let handler = PROJECTOR.try_read().ok()?.as_ref()?.preview.clone()?;
+        let (owner, preview) = {
+            let slot = PROJECTOR.try_read().ok()?;
+            let projector = slot.as_ref()?;
+            (projector.generation, projector.preview.clone()?)
+        };
+        // Nothing is decrypted for a notification that could not be shown.
+        if !events::may_notify(owner) {
+            return None;
+        }
         // SAFETY: Phoenix is deciding whether to notify for this live message.
         let row = unsafe { message_text(msg) }?;
-        deliver(row, &handler, account, |body| {
-            let (owner, plugin) = {
+        deliver(row, &preview.handler, account, |body| {
+            {
                 let slot = PROJECTOR.try_read().ok()?;
-                let projector = slot.as_ref()?;
                 // A reload or replacement while the callback ran cancels it.
-                if !Arc::ptr_eq(projector.preview.as_ref()?, &handler) {
+                let now = slot.as_ref()?.preview.as_ref()?;
+                if !Arc::ptr_eq(&now.handler, &preview.handler) {
                     return None;
                 }
-                (projector.generation, projector.plugin.clone())
-            };
+            }
             // SAFETY: message_text checked this live message and author.
             let (username, display) = unsafe { crate::render::author_names(msg) };
-            let title = title(&username, display.as_deref());
-            events::notify(owner, &plugin, &title, body, "", 0).ok()
+            let title = title(&username, display.as_deref(), &preview.name);
+            events::notify_quietly(owner, &preview.name, &title, body).ok()
         })
     })
     .is_ok_and(|result| result.is_some())
 }
 
-fn title(username: &str, display: Option<&str>) -> String {
+/// The sender's name as the message gives it, then the plugin's. A name
+/// that could change how the rest of the title reads is not used.
+fn title(username: &str, display: Option<&str>, plugin: &str) -> String {
     display
         .into_iter()
         .chain([username])
         .map(str::trim)
-        .find(|name| !name.is_empty() && name.len() <= 200 && !name.contains(char::is_control))
-        .map_or_else(
-            || "🔒 Secure Messaging".to_owned(),
-            |name| format!("🔒 {name} · Secure Messaging"),
-        )
+        .find(|name| !name.is_empty() && name.len() <= 200 && !name.chars().any(breaks_title))
+        .map_or_else(|| format!("🔒 {plugin}"), |name| format!("🔒 {name} · {plugin}"))
+}
+
+/// A control character, or one that changes the direction text runs in.
+fn breaks_title(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn deliver(
@@ -111,15 +129,21 @@ mod tests {
 
     #[test]
     fn the_title_uses_the_message_sender_without_a_directory_lookup() {
+        let plugin = "Secure Messaging";
         assert_eq!(
-            title("jolly", Some("Jolly 🎉")),
+            title("jolly", Some("Jolly 🎉"), plugin),
             "🔒 Jolly 🎉 · Secure Messaging"
         );
         assert_eq!(
-            title("jolly", Some("bad\nname")),
+            title("jolly", Some("bad\nname"), plugin),
             "🔒 jolly · Secure Messaging"
         );
-        assert_eq!(title("", None), "🔒 Secure Messaging");
+        // A name that would turn the rest of the title around is not used.
+        for turned in ["\u{202e}evil", "a\u{2067}b", "x\u{200f}"] {
+            assert_eq!(title("jolly", Some(turned), plugin), "🔒 jolly · Secure Messaging");
+        }
+        assert_eq!(title("", None, plugin), "🔒 Secure Messaging");
+        assert_eq!(title("jolly", None, "Another"), "🔒 jolly · Another");
     }
 
     #[test]

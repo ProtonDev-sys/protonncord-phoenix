@@ -6,7 +6,7 @@ The setup program installs these into `%APPDATA%\ProtonnCord\plugins`, switched 
 
 End-to-end encrypted DMs and group DMs, compatible with the Electron ProtonnCord client. See [Secure Messaging in Phoenix](secure-messaging.md).
 
-For message text in desktop alerts, turn on **Show decrypted Windows notifications** in Secure Messaging settings for each account. This replaces Discord’s alert with a Windows preview that can appear on the lock screen and in notification history. To keep Discord’s reply, read and mute buttons, leave this setting off.
+For message text in desktop notifications, turn on **Show decrypted Windows notifications** in its settings, for each account. Windows can then show the text on the lock screen and keeps it in its notification history. These replace Discord's own notifications and have none of their buttons.
 
 ## Translate
 

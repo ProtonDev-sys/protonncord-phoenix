@@ -46,7 +46,7 @@ Phoenix authenticates incoming messages against the sender, conversation and tru
 
 Phoenix uses two display paths for messages in the app.
 
-- The **markdown hook** sees the envelope without a reliable author or message ID. It shows “🔒 Encrypted message” for well-formed encrypted text and a short label for a key announcement. This keeps plaintext out of reply previews, Discord’s original notifications and forwarded snapshots. Invalid wire text stays readable.
+- The **markdown hook** sees the envelope without a reliable author or message ID. It shows “🔒 Encrypted message” for well-formed encrypted text and a short label for a key announcement. This keeps plaintext out of reply previews, Discord's own notifications and forwarded snapshots. Invalid wire text stays readable.
 - The **row projection** checks the conversation, message ID, author and known replay records before displaying text or files, with the keys of each account signed in on this computer, the one Phoenix shows first. A copy that can be opened only under another identity or in another conversation gets a warning. A new row waits up to 8 ms for its projection on its first draw, so a message that opens is not drawn as “🔒 Encrypted message” first. The host discards cached rows and file URLs when trust changes, and tries again rows no account could open when Phoenix shows another account. If row projection is unavailable, the message stays encrypted.
 
 An opened encrypted message is drawn in a green band, a 7% tint of the theme's `status-positive` with a 2-pixel bar of it down the left, as the old client drew its encrypted messages; messages next to each other join into one band. A copy that is not shown because it was not written there by its sender is red.
@@ -55,9 +55,9 @@ The lock in a DM or group DM opens Secure Messaging for that conversation, a dia
 
 ## Windows notifications
 
-Open **ProtonnCord → Plugins → Secure Messaging → Settings** and turn on **Show decrypted Windows notifications** for the current account. This starts off for every account. The plugin requests the Notifications permission. Windows can display the plaintext on the lock screen and keep it in notification history. These previews replace Discord’s popup and omit its quick reply, mark as read and mute buttons.
+Open **ProtonnCord → Plugins → Secure Messaging → Settings** and turn on **Show decrypted Windows notifications**. It is set for each account and starts off, also after a vault is imported. It needs Secure Messaging's Notifications permission. Windows can show the text on the lock screen and keeps it in its notification history. These notifications replace Discord's own and have none of their buttons. Windows plays no sound for them; Discord plays its message sound as it would have.
 
-Only messages that Discord and plugin rules allow to notify are eligible. The plugin checks the sender, conversation, message ID and known replay records with the displayed account’s keys. A preview shows up to 255 UTF-16 units of text or a caption, or “Encrypted attachment” for a file without a caption. It never downloads files to build a preview. Spoilers, text stored in a separate file, unavailable keys and messages that fail verification keep Discord’s usual notification. The same applies if the host lacks preview support or Windows rejects the request.
+Only messages that Discord and plugins' notification rules would notify about are eligible. The plugin checks the sender, conversation, message ID and known replay records with the displayed account's keys. The title is the sender's name as the message gives it. The text is up to 255 UTF-16 units of the message or its caption, on one line, or “Encrypted attachment” for files without a caption; no file is downloaded for it. Discord's usual notification shows instead for a spoiler, text sent as a file, a message that cannot be opened or verified, more than 5 notifications in 10 seconds, or when Windows refuses.
 
 ## Attachments and limits
 
