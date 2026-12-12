@@ -157,6 +157,7 @@ impl Shared {
         if self.user()? != user {
             return Err("The signed-in account changed");
         }
+        self.check_destination(user, destination)?;
         let message: Value = serde_json::from_str(source).map_err(|_| GONE)?;
         let original = Original::of(&message)?;
         let content = original.body["content"].as_str().unwrap_or("");

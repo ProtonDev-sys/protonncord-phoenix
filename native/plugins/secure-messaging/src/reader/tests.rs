@@ -124,10 +124,25 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
         Err("no authorized roster")
     );
     assert_eq!(account.state.send_counter, counter);
+    // Pausing keeps the host protection request and blocks both text and an
+    // attachment descriptor without spending a counter, even after restart.
+    account.state.conversations.get_mut(channel).unwrap().snapshot.kind = Kind::Dm;
+    let mut paused = account.state.clone();
+    paused.pause(channel).unwrap();
+    account.save(paused).unwrap();
+    assert!(account.seal_text(channel, "paused").is_err());
+    assert!(account.seal_body(channel, "PCEA2:attachment", &[]).is_err());
+    assert_eq!(account.state.send_counter, counter);
     drop(account);
     let (vault, stored) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
     let state = stored.unwrap();
     assert_eq!(state.send_counter, 2);
+    assert!(state.conversations[channel].protected());
+    assert_eq!(state.channel_status(channel), ChannelStatus::Paused);
+    let mut state = state;
+    let action = state.resume_id(user.parse().unwrap(), channel).unwrap();
+    state.resume(user.parse().unwrap(), channel, snapshot, &action).unwrap();
+    assert_eq!(state.channel_status(channel), ChannelStatus::On);
     let mut account = Account {
         user: user.parse().unwrap(),
         vault,
