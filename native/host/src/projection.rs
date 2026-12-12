@@ -2140,28 +2140,112 @@ pub(crate) struct SwapGuard {
     prep_orig: usize,
 }
 
-impl SwapGuard {
-    /// Gives the row of `this` the `Arc<Message>` and `Arc<PreparedMessage>`
-    /// given, until the guard is dropped.
+/// The `Arc<Message>` a row was rebuilt from, known by its address. Phoenix
+/// gives a row a new message when a reaction is added or removed, with the
+/// same text: the copy rebuilt from the old one would keep its reactions.
+///
+/// The host holds a weak reference to it, as `Arc::downgrade` does. That
+/// keeps its memory, so no later message can be given its address while
+/// the copy is kept, and `Arc::make_mut` gives a changed message a new
+/// address instead of changing this one. The message is never read
+/// through it.
+struct Source(usize);
+
+impl Source {
+    /// # Safety
+    /// `msg` is the data of a live `Arc<Message>`.
+    unsafe fn take(msg: *const u8) -> Option<Self> {
+        let inner = (msg as usize).checked_sub(16)?;
+        // SAFETY: the weak count is the second word of the live `ArcInner`.
+        let weak = unsafe { &*((inner + 8) as *const AtomicUsize) };
+        let mut count = weak.load(Ordering::Relaxed);
+        loop {
+            // usize::MAX: locked by `Arc::get_mut`, briefly.
+            if count == usize::MAX {
+                std::hint::spin_loop();
+                count = weak.load(Ordering::Relaxed);
+                continue;
+            }
+            if count > isize::MAX as usize {
+                return None;
+            }
+            match weak.compare_exchange_weak(count, count + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return Some(Self(inner)),
+                Err(now) => count = now,
+            }
+        }
+    }
+
+    fn is(&self, msg: *const u8) -> bool {
+        (msg as usize).wrapping_sub(16) == self.0
+    }
+}
+
+impl Drop for Source {
+    /// Gives the weak reference back while the message, or another weak
+    /// reference, keeps the memory. Were it the last, the memory would have
+    /// to be freed, which only Phoenix can do: it is kept instead.
+    fn drop(&mut self) {
+        // SAFETY: the reference held keeps the `ArcInner`.
+        let weak = unsafe { &*((self.0 + 8) as *const AtomicUsize) };
+        let mut count = weak.load(Ordering::Relaxed);
+        loop {
+            if count == usize::MAX {
+                std::hint::spin_loop();
+                count = weak.load(Ordering::Relaxed);
+                continue;
+            }
+            if count <= 1 {
+                return;
+            }
+            match weak.compare_exchange_weak(count, count - 1, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(now) => count = now,
+            }
+        }
+    }
+}
+
+/// A message rebuilt with other text for its row, and the message it was
+/// rebuilt from.
+pub(crate) struct RebuiltRow {
+    source: Source,
+    message: usize,
+    prepared: usize,
+}
+
+impl RebuiltRow {
+    /// Whether it was rebuilt from the message at `msg`, the message its row
+    /// is given now: if not, it has an older message's reactions.
+    pub(crate) fn matches(&self, msg: *const u8) -> bool {
+        self.source.is(msg)
+    }
+
+    /// Gives the row of `this` the rebuilt `Arc<Message>` and
+    /// `Arc<PreparedMessage>`, until the guard is dropped.
     ///
-    /// `None` when the row holds no message where a message row does.
+    /// `None` when the row holds no message where a message row does, or
+    /// another message than the one this was rebuilt from.
     ///
     /// # Safety
     /// `this` and `prepared` are the row renderer's own arguments, both
     /// holding live arcs, and the arcs given outlive the draw.
-    pub(crate) unsafe fn swap(this: Ptr, prepared: Ptr, message: usize, prepared_message: usize) -> Option<Self> {
+    pub(crate) unsafe fn swap(&self, this: Ptr, prepared: Ptr) -> Option<SwapGuard> {
         let (msg_slot, msg_orig) = row_message_slot(this)?;
+        if !self.matches((msg_orig + 16) as *const u8) {
+            return None;
+        }
         let msg_slot = msg_slot as *mut usize;
         let prep_slot = prepared.cast::<usize>();
-        let guard = Self {
+        let guard = SwapGuard {
             msg_slot,
             msg_orig,
             prep_slot,
             prep_orig: unsafe { prep_slot.read() },
         };
         unsafe {
-            msg_slot.write(message);
-            prep_slot.write(prepared_message);
+            msg_slot.write(self.message);
+            prep_slot.write(self.prepared);
         }
         Some(guard)
     }
@@ -2182,7 +2266,8 @@ pub(crate) struct Leave {
 /// life of Phoenix.
 ///
 /// # Safety
-/// As `materialize`, on Phoenix's UI thread inside the row renderer.
+/// As `materialize`, on Phoenix's UI thread inside the row renderer;
+/// `src_msg` is the data of the row's live `Arc<Message>`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn rebuild_with_text(
     ops: MessageOps,
@@ -2194,7 +2279,7 @@ pub(crate) unsafe fn rebuild_with_text(
     author: u64,
     text: &str,
     leave: Leave,
-) -> Option<(usize, usize)> {
+) -> Option<RebuiltRow> {
     let payload = ReadyPayload {
         generation: 0,
         json: build_synthetic_message_json(channel, message, author, text, &[], &[]),
@@ -2206,7 +2291,43 @@ pub(crate) unsafe fn rebuild_with_text(
         replace_stickers: leave.stickers,
         flags: 0,
     };
-    unsafe { materialize(ops, src_msg, row_ctx, app_cx, &payload) }
+    // SAFETY: `src_msg` is the data of a live `Arc<Message>`.
+    let source = unsafe { Source::take(src_msg) }?;
+    let (message, prepared) = unsafe { materialize(ops, src_msg, row_ctx, app_cx, &payload) }?;
+    Some(RebuiltRow { source, message, prepared })
+}
+
+/// A message's counts and data, standing in for an `Arc<Message>` in tests.
+#[cfg(test)]
+pub(crate) struct TestMessage(Box<[AtomicUsize; 3]>);
+
+#[cfg(test)]
+impl TestMessage {
+    pub(crate) fn new() -> Self {
+        Self(Box::new([AtomicUsize::new(1), AtomicUsize::new(1), AtomicUsize::new(0)]))
+    }
+
+    /// Its data, past the counts.
+    pub(crate) fn ptr(&self) -> *const u8 {
+        (&raw const self.0[2]).cast()
+    }
+
+    pub(crate) fn weak(&self) -> usize {
+        self.0[1].load(Ordering::Relaxed)
+    }
+
+    /// Drops the last strong reference, as Phoenix would.
+    pub(crate) fn drop_last(&self) {
+        self.0[0].store(0, Ordering::Relaxed);
+        self.0[1].fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// A row as if rebuilt from it.
+    pub(crate) fn rebuilt(&self) -> RebuiltRow {
+        // SAFETY: the counts are this one's own.
+        let source = unsafe { Source::take(self.ptr()) }.expect("a weak reference");
+        RebuiltRow { source, message: 0x10_0000, prepared: 0x20_0000 }
+    }
 }
 
 impl Drop for SwapGuard {
@@ -2569,6 +2690,35 @@ mod tests {
         assert!(!cache.entries.contains_key(&key(2)));
         assert!(cache.entries.contains_key(&key(MAX_CACHE as u64)));
         assert!(cache.used.len() <= cache.entries.len());
+    }
+
+    #[test]
+    fn a_rebuilt_row_tracks_which_message_supplied_its_reactions() {
+        let original = TestMessage::new();
+        let reacted = TestMessage::new();
+        let row = original.rebuilt();
+        assert!(row.matches(original.ptr()));
+        assert!(!row.matches(reacted.ptr()));
+        let row = reacted.rebuilt();
+        assert!(row.matches(reacted.ptr()));
+        assert!(!row.matches(original.ptr()));
+    }
+
+    #[test]
+    fn a_rebuilt_row_keeps_its_source_s_memory_so_no_other_message_takes_its_address() {
+        let message = TestMessage::new();
+        let row = message.rebuilt();
+        assert_eq!(message.weak(), 2);
+        // Phoenix still holds the message: the reference is given back.
+        drop(row);
+        assert_eq!(message.weak(), 1);
+        // Phoenix dropped the message while the row was kept: its memory
+        // stays held, as only Phoenix could free it.
+        let row = message.rebuilt();
+        message.drop_last();
+        assert_eq!(message.weak(), 1);
+        drop(row);
+        assert_eq!(message.weak(), 1);
     }
 
     #[test]

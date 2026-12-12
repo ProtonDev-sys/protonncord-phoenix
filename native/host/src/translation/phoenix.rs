@@ -1426,21 +1426,23 @@ pub(crate) unsafe fn prepare_row(
     let msg = crate::projection::row_message(this.cast())?;
     let (channel, id, author, text) = unsafe { crate::projection::message_text(msg)? };
     let source = std::str::from_utf8(text).ok()?;
-    let (translation, built) = row_translation(id, channel, source)?;
-    let (message, prepared_message) = match built {
-        Some(built) => built,
-        None => {
-            let built = unsafe {
-                crate::projection::rebuild_with_text(
-                    ops, msg, row_ctx, app_cx, channel, id, author, &translation,
-                    crate::projection::Leave::default(),
-                )?
-            };
-            keep_built(id, &translation, built);
-            built
-        }
+    let kept = row_translation(id, channel, source, |translation, entry| match entry.built_from(msg) {
+        Some(row) => Ok(unsafe { row.swap(this, prepared) }),
+        None => Err(Arc::clone(translation)),
+    })?;
+    let translation = match kept {
+        Ok(guard) => return guard,
+        Err(translation) => translation,
     };
-    unsafe { crate::projection::SwapGuard::swap(this, prepared, message, prepared_message) }
+    let built = unsafe {
+        crate::projection::rebuild_with_text(
+            ops, msg, row_ctx, app_cx, channel, id, author, &translation,
+            crate::projection::Leave::default(),
+        )?
+    };
+    let guard = unsafe { built.swap(this, prepared) };
+    keep_built(id, &translation, built);
+    guard
 }
 
 pub(crate) fn should_force_row(this: Ptr) -> bool {
