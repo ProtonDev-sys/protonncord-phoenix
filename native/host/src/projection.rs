@@ -1346,11 +1346,14 @@ const BUILT_KEPT: Duration = Duration::from_secs(2);
 
 /// A projected row built from one native message. A reaction changes that
 /// message, or Phoenix replaces it, without changing its envelope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Built {
     /// The address of the native message's `Arc`: an identity only, never
     /// dereferenced. Zero once a reaction of ours changed the message.
     source: usize,
+    /// A weak reference on that message while the row is kept, so no later
+    /// message is given its address and mistaken for it.
+    pin: Option<Source>,
     arc_msg: usize,
     arc_prep: usize,
     /// When a row last drew it.
@@ -1408,6 +1411,7 @@ impl Cache {
             if let Entry::Ready { built, .. } = entry {
                 for row in built {
                     marked |= std::mem::replace(&mut row.source, 0) != 0;
+                    row.pin = None;
                 }
             }
         }
@@ -1454,10 +1458,13 @@ impl Cache {
         true
     }
 
-    /// The newest row of `key`'s projection `generation`.
-    fn newest(&self, key: Key, generation: u64) -> Option<Built> {
+    /// The rebuilt message and prepared message of the newest row of `key`'s
+    /// projection `generation`.
+    fn newest(&self, key: Key, generation: u64) -> Option<(usize, usize)> {
         match self.entries.get(&key) {
-            Some(Entry::Ready { payload, built }) if payload.generation == generation => built.last().copied(),
+            Some(Entry::Ready { payload, built }) if payload.generation == generation => {
+                built.last().map(|row| (row.arc_msg, row.arc_prep))
+            }
             _ => None,
         }
     }
@@ -2266,6 +2273,7 @@ pub(crate) struct SwapGuard {
 /// the copy is kept, and `Arc::make_mut` gives a changed message a new
 /// address instead of changing this one. The message is never read
 /// through it.
+#[derive(Debug)]
 struct Source(usize);
 
 impl Source {
@@ -2582,11 +2590,13 @@ unsafe fn prepare_row(
                 // A row that cannot be built from this message draws the
                 // newest one rather than trying again on every frame.
                 let Some((arc_msg, arc_prep)) = made.or_else(|| {
-                    cache.newest(key, generation).map(|row| (row.arc_msg, row.arc_prep))
+                    cache.newest(key, generation)
                 }) else {
                     continue;
                 };
-                if !cache.add_built(key, generation, json, Built { source: msg_orig, arc_msg, arc_prep, drawn: now }) {
+                // SAFETY: `msg` is the data of the row's live `Arc<Message>`.
+                let pin = unsafe { Source::take(msg) };
+                if !cache.add_built(key, generation, json, Built { source: msg_orig, pin, arc_msg, arc_prep, drawn: now }) {
                     // A new projection replaced the payload meanwhile.
                     continue;
                 }
@@ -2630,7 +2640,9 @@ unsafe fn prepare_row(
                     cache.insert(key, Entry::Skip { generation, until: Instant::now() + RETRY_SKIP_TTL });
                     return (None, force_rebuild);
                 };
-                let built = vec![Built { source: msg_orig, arc_msg, arc_prep, drawn: Instant::now() }];
+                // SAFETY: `msg` is the data of the row's live `Arc<Message>`.
+                let pin = unsafe { Source::take(msg) };
+                let built = vec![Built { source: msg_orig, pin, arc_msg, arc_prep, drawn: Instant::now() }];
                 cache.insert(key, Entry::Ready { payload, built });
                 cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
@@ -2830,7 +2842,7 @@ mod tests {
     }
 
     fn built(source: usize, arc: usize, drawn: Instant) -> Built {
-        Built { source, arc_msg: arc, arc_prep: arc + 1, drawn }
+        Built { source, pin: None, arc_msg: arc, arc_prep: arc + 1, drawn }
     }
 
     #[test]
@@ -2917,7 +2929,7 @@ mod tests {
         // given, or else the newest.
         assert_eq!(viewed(rows, 38).map(|row| row.arc_msg), Some(38));
         assert_eq!(viewed(rows, 10).map(|row| row.arc_msg), Some(39));
-        assert_eq!(viewed(&[], 10), None);
+        assert!(viewed(&[], 10).is_none());
     }
 
     #[test]
