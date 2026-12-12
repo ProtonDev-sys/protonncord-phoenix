@@ -1301,7 +1301,7 @@ struct Key {
 
 struct ReadyPayload {
     generation: u64,
-    json: String,
+    json: zeroize::Zeroizing<String>,
     replace_attachments: bool,
     replace_embeds: bool,
     replace_stickers: bool,
@@ -1316,7 +1316,10 @@ enum Entry {
     Native { generation: u64 },
     ReadyJson(ReadyPayload),
     Ready {
-        generation: u64,
+        // The source Arc's address is an identity only, never dereferenced.
+        // A reaction changes the native message without changing its envelope.
+        source: usize,
+        payload: ReadyPayload,
         arc_msg: usize,
         arc_prep: usize,
     },
@@ -1327,9 +1330,8 @@ impl Entry {
         match *self {
             Self::Pending { generation, .. }
             | Self::Skip { generation, .. }
-            | Self::Native { generation }
-            | Self::Ready { generation, .. } => generation,
-            Self::ReadyJson(ref p) => p.generation,
+            | Self::Native { generation } => generation,
+            Self::ReadyJson(ref p) | Self::Ready { payload: ref p, .. } => p.generation,
         }
     }
 }
@@ -1349,6 +1351,18 @@ struct Cache {
 }
 
 impl Cache {
+    /// Rebuild from Phoenix's current message on a reaction add/remove. The
+    /// decrypted payload and its media URLs belong to the same envelope.
+    /// Do not queue the plugin or interrupt a pending file refresh.
+    fn update_source(&mut self, key: Key, generation: u64, source: usize) {
+        if matches!(self.entries.get(&key), Some(Entry::Ready { source: old, payload, .. })
+            if payload.generation == generation && *old != source)
+            && let Some(Entry::Ready { payload, .. }) = self.entries.remove(&key)
+        {
+            self.entries.insert(key, Entry::ReadyJson(payload));
+        }
+    }
+
     // Each job owns exactly one pending slot. An invalidation can remove and
     // requeue the same row while the previous callback is still running.
     fn begin(&mut self, key: Key, generation: u64) -> u64 {
@@ -1689,9 +1703,9 @@ fn worker_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<Job>>>) {
 fn row_payload(generation: u64, key: Key, proj: &PluginProjection) -> ReadyPayload {
     ReadyPayload {
         generation,
-        json: build_synthetic_message_json(
+        json: zeroize::Zeroizing::new(build_synthetic_message_json(
             key.channel, key.message, key.author, &proj.text, &proj.attachments,
-        ),
+        )),
         replace_attachments: proj.replace_attachments,
         replace_embeds: false,
         replace_stickers: false,
@@ -2100,7 +2114,7 @@ pub(crate) unsafe fn rebuild_with_text(
 ) -> Option<(usize, usize)> {
     let payload = ReadyPayload {
         generation: 0,
-        json: build_synthetic_message_json(channel, message, author, text, &[]),
+        json: zeroize::Zeroizing::new(build_synthetic_message_json(channel, message, author, text, &[])),
         // The synthetic message has none: swapping its lists in leaves the
         // row without any.
         replace_attachments: leave.media,
@@ -2224,8 +2238,9 @@ unsafe fn prepare_row(
     let force_rebuild = cache.rebuild_once.remove(&key.message);
     let mut waited = false;
     loop {
+        cache.update_source(key, generation, msg_orig);
         match cache.entries.get(&key) {
-            Some(&Entry::Ready { generation: g, arc_msg, arc_prep }) if g == generation => {
+            Some(&Entry::Ready { ref payload, arc_msg, arc_prep, .. }) if payload.generation == generation => {
                 cache.touch(key);
                 cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
@@ -2261,7 +2276,7 @@ unsafe fn prepare_row(
                     cache.insert(key, Entry::Skip { generation, until: Instant::now() + RETRY_SKIP_TTL });
                     return (None, force_rebuild);
                 };
-                cache.insert(key, Entry::Ready { generation, arc_msg, arc_prep });
+                cache.insert(key, Entry::Ready { source: msg_orig, payload, arc_msg, arc_prep });
                 cache.refresh_if_stale(key, generation, content_bytes);
                 drop(cache);
                 return (Some(swap(arc_msg, arc_prep)), true);
@@ -2405,10 +2420,10 @@ unsafe fn projected_message(msg: *const u8) -> Option<*const u8> {
     let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     match cache.entries.get(&key)? {
         Entry::Ready {
-            generation: owner,
+            payload,
             arc_msg,
             ..
-        } if *owner == generation => Some((*arc_msg + 16) as *const u8),
+        } if payload.generation == generation => Some((*arc_msg + 16) as *const u8),
         _ => None,
     }
 }
@@ -2452,6 +2467,41 @@ mod tests {
             message,
             author: 2,
             digest: [0; 32],
+        }
+    }
+
+    #[test]
+    fn reactions_rebuild_the_native_row_without_reopening_the_envelope() {
+        let mut cache = Cache::default();
+        let key = key(30);
+        let projection = parse_projection(r#"{
+            "text":"hi 👋", "row_only":true, "replace_attachments":true,
+            "attachments":[{"filename":"hello.ogg"}], "flags":8192
+        }"#).unwrap();
+        let mut payload = row_payload(7, key, &projection);
+        let json = payload.json.as_ptr();
+        cache.refreshing.insert(key, 77);
+        for (source, changed) in [(10, 11), (11, 12)] {
+            cache.insert(key, Entry::Ready { source, payload, arc_msg: 42, arc_prep: 43 });
+            // Drawing another frame, a different envelope, or a stale plugin
+            // generation must leave the ready row alone.
+            cache.update_source(key, 7, source);
+            cache.update_source(Key { digest: [8; 32], ..key }, 7, changed);
+            cache.update_source(key, 6, changed);
+            assert!(matches!(cache.entries.get(&key), Some(Entry::Ready { .. })));
+
+            // Phoenix replaced the message for an add or removal. Keep the
+            // same plugin output for materialization against the new source.
+            cache.update_source(key, 7, changed);
+            let Some(Entry::ReadyJson(next)) = cache.entries.remove(&key) else {
+                panic!("a new source still draws stale reactions");
+            };
+            assert_eq!(next.json.as_ptr(), json);
+            assert!(next.json.contains("hello.ogg") && next.json.contains("hi 👋"));
+            assert!(next.replace_attachments);
+            assert_eq!(next.flags, 8192);
+            assert!(cache.live(key, 77, true));
+            payload = next;
         }
     }
 
