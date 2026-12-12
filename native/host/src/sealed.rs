@@ -101,6 +101,28 @@ impl Drop for Answer {
     }
 }
 
+/// Why a file did not open.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// Its size is out of bounds.
+    Size,
+    /// It could not be fetched; it may be later.
+    Fetch(String),
+    /// It was fetched and did not open under its key: it is not what was
+    /// sealed, and fetching it again does not change that.
+    NotSealed,
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Size => f.write_str("the file's size is out of bounds"),
+            Self::Fetch(error) => f.write_str(error),
+            Self::NotSealed => f.write_str("the file did not open: it is not what was sealed"),
+        }
+    }
+}
+
 /// Downloads attachment `attachment` of `channel` (exactly `size` bytes)
 /// and opens it with AES-256-GCM, keeping the plaintext for `owner`.
 #[allow(clippy::too_many_arguments)]
@@ -114,14 +136,13 @@ pub(crate) fn open(
     nonce: &[u8; 12],
     aad: &[u8],
     prefix: usize,
-) -> Result<Answer, String> {
+) -> Result<Answer, OpenError> {
     if !(17..=crate::net::MAX_DOWNLOAD).contains(&size) || aad.len() > MAX_AAD {
-        return Err("the file's size is out of bounds".into());
+        return Err(OpenError::Size);
     }
-    let mut blob = crate::net::download_cdn_exact(url, channel, attachment, size)?;
+    let mut blob = crate::net::download_cdn_exact(url, channel, attachment, size).map_err(OpenError::Fetch)?;
     let digest: [u8; 32] = Sha256::digest(&blob).into();
-    protonncord_pcem::attachment::open_in_place(key, nonce, aad, &mut blob)
-        .map_err(|_| "the file did not open: it is not what was sealed".to_owned())?;
+    protonncord_pcem::attachment::open_in_place(key, nonce, aad, &mut blob).map_err(|_| OpenError::NotSealed)?;
     let data = Zeroizing::new(blob);
     let length = data.len();
     let shown = data[..prefix.min(length)].to_vec();
@@ -225,6 +246,13 @@ mod tests {
         assert!(serve(904, handle, 1, 0, 0, "a.bin", "application/octet-stream").is_err());
         assert!(serve(903, handle, 1, 0, 8, "a.bin", "application/octet-stream").is_err());
         assert!(!discard(903, handle), "a refused serve still used the handle up");
+    }
+
+    #[test]
+    fn a_size_out_of_bounds_is_refused_before_anything_is_fetched() {
+        let url = "https://cdn.discordapp.com/attachments/1/2/a.bin";
+        let refused = open(905, 1, 2, url, 16, &[0; 32], &[0; 12], b"", 0);
+        assert!(matches!(refused, Err(OpenError::Size)));
     }
 
     #[test]

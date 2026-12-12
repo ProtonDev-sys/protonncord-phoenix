@@ -1018,7 +1018,11 @@ pub(super) unsafe extern "C" fn open_sealed(
                     "WARN",
                     &format!("cannot open attachment {attachment} in conversation {channel}: {error}"),
                 );
-                ERROR
+                match error {
+                    crate::sealed::OpenError::Size => INVALID_ARGUMENT,
+                    crate::sealed::OpenError::Fetch(_) => ERROR,
+                    crate::sealed::OpenError::NotSealed => CONFLICT,
+                }
             }
         }
     })

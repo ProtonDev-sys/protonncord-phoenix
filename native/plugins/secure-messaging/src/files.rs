@@ -6,7 +6,7 @@
 //! for the row again (`reproject`), which then projects with the files.
 use super::*;
 use pcem::attachment::Bundle;
-use protoncord_phoenix_api::Opened;
+use protoncord_phoenix_api::{CONFLICT, INVALID_STATE, Opened};
 use serde_json::{Map, Value};
 use std::{
     collections::HashSet,
@@ -38,7 +38,11 @@ pub(crate) enum Finished {
         /// It is a voice message.
         voice: bool,
     },
-    Failed,
+    Failed {
+        /// What was fetched is not what was sealed, or does not match the
+        /// bundle: opening it again cannot help, so no Retry is offered.
+        altered: bool,
+    },
 }
 
 struct Job {
@@ -52,7 +56,7 @@ struct Job {
     attempt: u8,
     /// The Discord attachments, in the bundle's order.
     rows: OnceLock<Vec<(u64, reader::RemoteFile)>>,
-    opened: Mutex<Vec<Option<std::result::Result<Opened, ()>>>>,
+    opened: Mutex<Vec<Option<std::result::Result<Opened, Status>>>>,
     left: AtomicUsize,
 }
 
@@ -104,25 +108,37 @@ pub(super) fn retry_target(id: &str) -> Option<u64> {
     (pcem::snowflake(raw) && message.to_string() == raw).then_some(message)
 }
 
-fn failed_row(message: u64, text: String, stickers: &[String], detached: bool) -> String {
+/// What a row's closed content is called: its text sent as a file, or its
+/// files.
+fn closed_noun(bundle: &Bundle, detached: Option<usize>) -> &'static str {
+    match (detached, bundle.count()) {
+        (Some(_), _) => "message",
+        (None, 1) => "file",
+        _ => "files",
+    }
+}
+
+fn failed_row(message: u64, text: String, stickers: &[String], noun: &str, altered: bool) -> String {
     let mut text = with_stickers(text, stickers);
     if !text.is_empty() {
         text.push('\n');
     }
-    let (note, label) = if detached {
-        ("Could not open this encrypted message.", "Retry opening message")
+    let mut row = if altered {
+        let was = if noun == "files" { "were" } else { "was" };
+        text.push_str(&format!("🔒 The encrypted {noun} {was} altered or damaged."));
+        serde_json::json!({ "tone": "danger" })
     } else {
-        ("Could not open the encrypted attachments.", "Retry opening attachments")
+        text.push_str(&format!("🔒 Could not open the encrypted {noun}. Retry from the message menu."));
+        serde_json::json!({
+            "tone": "warning",
+            "menu": [{ "id": format!("{RETRY}{message}"), "label": format!("Retry opening {noun}") }],
+        })
     };
-    text.push_str(&format!("🔒 {note} Choose **{label}** in the message menu."));
-    serde_json::json!({
-        "text": text,
-        "row_only": true,
-        "replace_attachments": true,
-        "attachments": [],
-        "tone": "warning",
-        "menu": [{ "id": format!("{RETRY}{message}"), "label": label }],
-    }).to_string()
+    row["text"] = Value::String(text);
+    row["row_only"] = Value::Bool(true);
+    row["replace_attachments"] = Value::Bool(true);
+    row["attachments"] = Value::Array(Vec::new());
+    row.to_string()
 }
 
 /// The label of file `index` of `count` while it is opened.
@@ -171,8 +187,11 @@ fn opening_row(
     history: Option<&[reader::RemoteFile]>,
 ) -> String {
     // A targeted refresh updates the metadata cache, not the open history
-    // page. Until the list matches, hide the original opaque file cards.
-    let cards = cached.or(history).and_then(|rows| opening_cards(bundle, rows, channel, detached));
+    // page, and either may be stale. Until one matches, hide the original
+    // opaque file cards.
+    let cards = cached
+        .and_then(|rows| opening_cards(bundle, rows, channel, detached))
+        .or_else(|| history.and_then(|rows| opening_cards(bundle, rows, channel, detached)));
     if detached.is_some() && text.is_empty() {
         text.push_str("Decrypting message…");
     } else if cards.is_none() {
@@ -226,7 +245,9 @@ impl Shared {
                 let text = with_stickers(own.unwrap_or(text), stickers);
                 Some(row_json(&text, Some(files), if voice { 1 << 13 } else { 0 }))
             }
-            Some(Finished::Failed) => Some(failed_row(message, text, stickers, detached.is_some())),
+            Some(Finished::Failed { altered }) => {
+                Some(failed_row(message, text, stickers, closed_noun(&bundle, detached), altered))
+            }
             None => {
                 let cached = self.attachment_cache.lock().unwrap_or_else(PoisonError::into_inner).get(channel, message);
                 Some(opening_row(&bundle, channel, detached, text, stickers, cached.as_deref(), history.as_deref()))
@@ -278,7 +299,9 @@ impl Shared {
                 // match would not match again.
                 return self.refresh_files(&job);
             }
-            return self.finish(&job, Finished::Failed);
+            // A fetched list that does not match the bundle stays so; a
+            // lookup that failed may work later.
+            return self.finish(&job, Finished::Failed { altered: rows.is_some() });
         };
         let count = ordered.len();
         *job.opened.lock().unwrap_or_else(PoisonError::into_inner) = (0..count).map(|_| None).collect();
@@ -317,15 +340,15 @@ impl Shared {
 
     fn open_file(&self, job: Arc<Job>, index: usize) {
         let result = (|| {
-            let (id, row) = job.rows.get()?.get(index)?;
-            let sealed = job.bundle.sealed(&job.channel.to_string(), &job.author, index).ok()?;
+            let (id, row) = job.rows.get().and_then(|rows| rows.get(index)).ok_or(INVALID_STATE)?;
+            // A bundle that cannot seal this file does not describe it.
+            let sealed = job.bundle.sealed(&job.channel.to_string(), &job.author, index).map_err(|_| CONFLICT)?;
             let prefix = if job.detached == Some(index) { DETACHED } else { SNIFF };
             self.messaging
                 .open_sealed(job.channel, *id, &row.url, row.size, &sealed.key, &sealed.nonce, sealed.aad.as_bytes(), prefix)
-                .ok()
         })();
         if let Some(slot) = job.opened.lock().unwrap_or_else(PoisonError::into_inner).get_mut(index) {
-            *slot = Some(result.ok_or(()));
+            *slot = Some(result);
         }
         if job.left.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.complete(&job);
@@ -335,19 +358,22 @@ impl Shared {
     /// Every file of the row is back from the host: check them against the
     /// bundle and serve them, or drop them all.
     fn complete(&self, job: &Arc<Job>) {
-        let opened: Vec<Option<std::result::Result<Opened, ()>>> =
+        let opened: Vec<Option<std::result::Result<Opened, Status>>> =
             std::mem::take(&mut *job.opened.lock().unwrap_or_else(PoisonError::into_inner));
-        let discard = |opened: &[Option<std::result::Result<Opened, ()>>]| {
+        let discard = |opened: &[Option<std::result::Result<Opened, Status>>]| {
             for file in opened.iter().flatten().flatten() {
                 let _ = self.messaging.discard_opened(file.handle);
             }
         };
         if opened.iter().any(|file| !matches!(file, Some(Ok(_)))) {
             discard(&opened);
-            if job.attempt == 0 {
+            // A download may work later; a file that was fetched and did not
+            // open under its key never will.
+            let altered = opened.iter().any(|file| matches!(file, Some(Err(CONFLICT))));
+            if job.attempt == 0 && !altered {
                 return self.refresh_files(job);
             }
-            return self.finish(job, Finished::Failed);
+            return self.finish(job, Finished::Failed { altered });
         }
         let files: Vec<Opened> = opened.into_iter().flatten().flatten().collect();
         let digests: Vec<[u8; 32]> = files.iter().map(|file| file.digest).collect();
@@ -366,17 +392,19 @@ impl Shared {
             for file in &files {
                 let _ = self.messaging.discard_opened(file.handle);
             }
-            return self.finish(job, Finished::Failed);
+            return self.finish(job, Finished::Failed { altered: true });
         };
         match self.serve(job, files, framed) {
-            Some(finished) => self.finish(job, finished),
-            None => self.finish(job, Finished::Failed),
+            Ok(finished) => self.finish(job, finished),
+            Err(altered) => self.finish(job, Finished::Failed { altered }),
         }
     }
 
-    /// Serves the checked files and describes them as Discord attachments.
-    fn serve(&self, job: &Job, files: Vec<Opened>, framed: Vec<(pcem::attachment::FileInfo, usize)>) -> Option<Finished> {
-        let rows = job.rows.get()?;
+    /// Serves the checked files and describes them as Discord attachments,
+    /// or says whether what failed was the files themselves.
+    fn serve(&self, job: &Job, files: Vec<Opened>, framed: Vec<(pcem::attachment::FileInfo, usize)>) -> std::result::Result<Finished, bool> {
+        let rows = job.rows.get().ok_or(false)?;
+        let mut altered = false;
         let mut text = None;
         let mut described = Vec::new();
         let mut handles: VecDeque<u64> = files.iter().map(|file| file.handle).collect();
@@ -387,6 +415,7 @@ impl Shared {
                 if job.detached == Some(index) {
                     let _ = self.messaging.discard_opened(file.handle);
                     if info.name != "message.txt" || info.mime != pcem::attachment::DETACHED_MIME {
+                        altered = true;
                         return None;
                     }
                     let whole = start + body.len() == file.length;
@@ -396,7 +425,10 @@ impl Shared {
                         Err(error) if !whole && error.error_len().is_none() => {
                             std::str::from_utf8(&body[..error.valid_up_to()]).ok()?
                         }
-                        Err(_) => return None,
+                        Err(_) => {
+                            altered = true;
+                            return None;
+                        }
                     };
                     let mut shown = shown_text(readable);
                     if !whole && !shown.ends_with("[First 48 KiB shown]") {
@@ -449,12 +481,12 @@ impl Shared {
             for handle in handles {
                 let _ = self.messaging.discard_opened(handle);
             }
-            return None;
+            return Err(altered);
         }
         let voice = described.len() == 1
             && described[0].get("duration_secs").is_some()
             && described[0].get("waveform").is_some();
-        Some(Finished::Opened { text, files: described, voice })
+        Ok(Finished::Opened { text, files: described, voice })
     }
 }
 
@@ -506,19 +538,26 @@ mod tests {
     #[test]
     fn only_a_failed_row_offers_retry_and_keeps_its_caption_and_stickers() {
         let message = 1250000000000000001;
-        let row: Value = serde_json::from_str(&failed_row(message, "hi".into(), &["wave".into()], false)).unwrap();
+        let row: Value = serde_json::from_str(&failed_row(message, "hi".into(), &["wave".into()], "files", false)).unwrap();
         assert_eq!(row["row_only"], true);
         assert_eq!(row["tone"], "warning");
         assert_eq!(row["replace_attachments"], true);
         assert_eq!(row["attachments"], serde_json::json!([]));
         assert!(row["text"].as_str().unwrap().starts_with("hi\nSticker · wave\n"));
         let action = &row["menu"][0];
-        assert_eq!(action["label"], "Retry opening attachments");
+        assert_eq!(action["label"], "Retry opening files");
         let id = action["id"].as_str().unwrap();
         assert!(id.len() <= 64 && id.bytes().all(|b| b.is_ascii_graphic()));
         assert_eq!(retry_target(id), Some(message));
-        let detached: Value = serde_json::from_str(&failed_row(message, String::new(), &[], true)).unwrap();
+        let detached: Value = serde_json::from_str(&failed_row(message, String::new(), &[], "message", false)).unwrap();
         assert_eq!(detached["menu"][0]["label"], "Retry opening message");
+        // Files that are not what was sealed say so, and offer no Retry:
+        // fetching them again cannot help.
+        let altered: Value = serde_json::from_str(&failed_row(message, "hi".into(), &[], "file", true)).unwrap();
+        assert_eq!(altered["text"], "hi\n🔒 The encrypted file was altered or damaged.");
+        assert_eq!(altered["tone"], "danger");
+        assert_eq!(altered["attachments"], serde_json::json!([]));
+        assert!(altered.get("menu").is_none());
         for id in [
             "other:1", "retry-files:", "retry-files:0", "retry-files:02", "retry-files:1:2",
             "retry-files:18446744073709551616",
@@ -535,19 +574,19 @@ mod tests {
         let key = (1, 2, [3; 32]);
         for _ in 0..MOST_DONE * 2 {
             assert!(jobs.running.insert(key));
-            assert!(jobs.finish(key, Finished::Failed));
-            assert!(matches!(jobs.take(key), Some(Finished::Failed)));
+            assert!(jobs.finish(key, Finished::Failed { altered: false }));
+            assert!(matches!(jobs.take(key), Some(Finished::Failed { altered: false })));
         }
         assert!(jobs.done.is_empty());
         for i in 0..=MOST_DONE {
             let key = (1, i as u64, [3; 32]);
             jobs.running.insert(key);
-            assert!(jobs.finish(key, Finished::Failed));
+            assert!(jobs.finish(key, Finished::Failed { altered: false }));
         }
         assert!(jobs.take((1, 0, [3; 32])).is_none());
         assert_eq!(jobs.done.len(), MOST_DONE);
         jobs.clear();
-        assert!(!jobs.finish(key, Finished::Failed));
+        assert!(!jobs.finish(key, Finished::Failed { altered: false }));
         assert!(jobs.done.is_empty());
     }
 
@@ -589,6 +628,13 @@ mod tests {
         assert_eq!(refreshed["text"], "hi");
         assert_eq!(refreshed["attachments"][0]["filename"], "Decrypting file 1 of 2…");
         assert!(refreshed.get("menu").is_none());
+        // A stale cached list falls back to the history page's.
+        let fallback: Value = serde_json::from_str(&opening_row(
+            &bundle, channel, None, "hi".into(), &[], Some(&rows[..1]), Some(&rows),
+        )).unwrap();
+        assert_eq!(fallback["attachments"][0]["filename"], "Decrypting file 1 of 2…");
+        assert_eq!(closed_noun(&bundle, None), "files");
+        assert_eq!(closed_noun(&bundle, Some(1)), "message");
     }
 
     #[test]
