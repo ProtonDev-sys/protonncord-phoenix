@@ -179,6 +179,10 @@ pub struct State {
     candidates: BTreeMap<String, Candidate>,
     #[serde(default)]
     pub shared_identity: bool,
+    /// This account shows previews of links in messages it opens, which
+    /// sends those links to Discord. Off in older vaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_previews: bool,
 }
 
 pub struct Incoming<'a> {
@@ -220,6 +224,7 @@ impl State {
             replay_cache: VecDeque::new(),
             candidates: BTreeMap::new(),
             shared_identity: false,
+            link_previews: false,
         }
     }
 
@@ -543,6 +548,7 @@ impl State {
         // keys remain available to read history. Existing conflicting peer
         // decisions require review before any associated conversation sends.
         imported.shared_identity = true;
+        imported.link_previews = self.link_previews;
         imported.send_counter = imported.send_counter.max(self.send_counter);
         for (fingerprint, historical) in &self.identity_history {
             imported
@@ -973,6 +979,20 @@ mod tests {
 
     fn identity() -> Identity {
         Identity::generate(pcem::now()).unwrap()
+    }
+
+    #[test]
+    fn link_previews_start_off_and_survive_a_vault_import() {
+        let mut state = State::new(identity());
+        assert!(!state.link_previews);
+        // A vault written before the switch existed reads as off, and one
+        // with it off does not name it.
+        let saved = serde_json::to_value(&state).unwrap();
+        assert!(saved.get("linkPreviews").is_none());
+        state.link_previews = true;
+        assert_eq!(serde_json::to_value(&state).unwrap()["linkPreviews"], true);
+        state.merge_import(State::new(identity()), ALICE).unwrap();
+        assert!(state.link_previews);
     }
 
     #[test]
