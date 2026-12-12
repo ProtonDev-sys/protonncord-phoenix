@@ -1,10 +1,7 @@
 //! Electron-compatible PCAF files. A PCEM-authenticated descriptor commits to
 //! the ordered ciphertexts. Only complete, verified bundles yield file bytes.
 use super::{Error, Result, aes_open, decode_fixed, encode, snowflake};
-use aes_gcm::{
-    Aes256Gcm, KeyInit,
-    aead::{Aead, Payload},
-};
+use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInPlace};
 use hkdf::Hkdf;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -50,7 +47,6 @@ pub struct FileInfo {
 /// in place: on success `blob` holds the plaintext. A large file is never
 /// copied. On failure `blob` is cleared.
 pub fn open_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], blob: &mut Vec<u8>) -> Result<()> {
-    use aes_gcm::aead::AeadInPlace;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::Format)?;
     if blob.len() < 16 {
         blob.clear();
@@ -735,26 +731,21 @@ pub fn seal(
         };
         meta.validate()?;
         let json = Zeroizing::new(serde_json::to_vec(&meta).map_err(|_| Error::Format)?);
+        // Length prefix, metadata, file and the 16-byte GCM tag.
+        let sealed_size = 4 + json.len() + meta.s + 16;
         remaining = remaining
-            .checked_sub(20 + json.len() + meta.s)
+            .checked_sub(sealed_size)
             .ok_or(Error::TooLong)?;
-        let mut frame = Zeroizing::new(Vec::with_capacity(4 + json.len() + meta.s));
+        let mut frame = Zeroizing::new(Vec::with_capacity(sealed_size));
         frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
         frame.extend_from_slice(&json);
         frame.extend_from_slice(file.data);
         let (aad, material) = bundle.material(channel, author, index)?;
         let cipher = Aes256Gcm::new_from_slice(&material[..32]).map_err(|_| Error::Format)?;
-        blobs.push(
-            cipher
-                .encrypt(
-                    material[32..].try_into().unwrap(),
-                    Payload {
-                        msg: &frame,
-                        aad: aad.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::Authentication)?,
-        );
+        cipher
+            .encrypt_in_place(material[32..].try_into().unwrap(), aad.as_bytes(), &mut *frame)
+            .map_err(|_| Error::Authentication)?;
+        blobs.push(std::mem::take(&mut *frame));
     }
     let root = root(
         &bundle.id,
