@@ -836,7 +836,7 @@ impl Shared {
         if enabled {
             // Turning encryption on posts nothing in the conversation: the
             // key is shared only with Share in the lock menu.
-            self.enable(user, channel, None)?;
+            self.enable(user, channel)?;
         } else {
             self.disable(user, channel)?;
         }
@@ -844,51 +844,13 @@ impl Shared {
         Ok(())
     }
 
-    fn enable(&self, user: u64, channel: u64, explicit: Option<Vec<String>>) -> Result<()> {
+    fn enable(&self, user: u64, channel: u64) -> Result<()> {
         let snapshot = self.snapshot(user, channel)?;
         let id = channel.to_string();
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
-        if account.state.conversations.get(&id).is_some_and(|chat| chat.protected()) {
-            return Err("Encryption is already requested. Review the lock menu to resume sending");
-        }
-        let selected = explicit.unwrap_or_else(|| {
-            account
-                .state
-                .conversations
-                .get(&id)
-                .filter(|c| c.snapshot == snapshot && !c.selected_recipients.is_empty())
-                .map_or_else(
-                    || {
-                        if snapshot.kind == Kind::GroupDm {
-                            let verified: Vec<String> = snapshot
-                                .participant_user_ids
-                                .iter()
-                                .filter(|uid| {
-                                    account
-                                        .state
-                                        .trusted_peers
-                                        .get(*uid)
-                                        .is_some_and(|p| !p.key_changed)
-                                })
-                                .cloned()
-                                .collect();
-                            if !verified.is_empty() {
-                                return verified;
-                            }
-                        }
-                        snapshot.participant_user_ids.clone()
-                    },
-                    |c| {
-                        c.selected_recipients
-                            .iter()
-                            .map(|r| r.user_id.clone())
-                            .collect()
-                    },
-                )
-        });
         let mut next = account.state.clone();
-        next.configure(&id, snapshot, &selected)?;
+        next.enable_chat(&id, snapshot)?;
         self.messaging
             .set_protected(user, channel, true)
             .map_err(|_| "Cannot install the host send gate")?;
@@ -1651,19 +1613,13 @@ impl Shared {
         {
             return true;
         }
-        let known_participants: Vec<String> =
-            if let Some(conversation) = account.state.conversations.get(channel_id) {
-                conversation.snapshot.participant_user_ids.clone()
-            } else if let Some(meta) = self
-                .channels
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&channel)
-            {
-                meta.participants.iter().map(|p| p.id.clone()).collect()
-            } else {
-                return false;
-            };
+        let known_participants = {
+            let channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
+            account.state.history_participants(channel_id, channels.get(&channel))
+        };
+        let Some(known_participants) = known_participants else {
+            return false;
+        };
         let mut next = account.state.clone();
         let (changed, accepted) =
             reader::accept_history(&mut next, local, channel_id, &known_participants, messages);
