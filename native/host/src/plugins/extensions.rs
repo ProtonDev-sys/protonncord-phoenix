@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{blocked_messages, quests, requests, spotify, translation};
 use protoncord_phoenix_api::{
-    BLOCKED_KNOWN_FLAGS, CONFLICT, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, OK, PcId, PcOp, PcStr,
+    BLOCKED_KNOWN_FLAGS, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, OK, PcId, PcOp, PcStr,
     Status, TextSinkV1, TranslateFn, RequestRuleV1, MAX_REQUEST_RULES, NOT_FOUND, UNSUPPORTED,
 };
 use std::{ffi::c_void, slice, sync::Arc};
@@ -1211,10 +1211,7 @@ pub(super) unsafe extern "C" fn expressions_react(
         if flags & !protoncord_phoenix_api::REACT_REMOVE != 0 {
             return INVALID_ARGUMENT;
         }
-        if !crate::reactions::allow(context.generation.id()) {
-            return CONFLICT;
-        }
-        crate::reactions::react(channel, message, emoji, flags & protoncord_phoenix_api::REACT_REMOVE == 0)
+        crate::reactions::react(context.generation.id(), channel, message, emoji, flags & protoncord_phoenix_api::REACT_REMOVE == 0)
     })
 }
 

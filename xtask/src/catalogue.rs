@@ -833,6 +833,7 @@ const CHECKS: &[Check] = &[Check {
     lines: &[
         "[protonncord.husk] active",
         "[tweaks] Reactions: installed",
+        "[tweaks] Chat pane: installed",
         "reacted with 💀",
         "asked Phoenix to add a reaction",
     ],
