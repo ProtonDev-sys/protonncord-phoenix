@@ -1387,6 +1387,7 @@ mod tests {
             &sites.composer_render,
             &sites.composer_when_apps,
             &sites.composer_apps_closure,
+            &sites.composer_references,
             &sites.composer_sticker_closure,
             &sites.composer_send_closure,
             &sites.composer_reply_mention,

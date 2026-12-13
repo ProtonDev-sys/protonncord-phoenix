@@ -3,7 +3,7 @@
 //!
 //! This runs on Phoenix's main thread before its entry point, so it adds
 //! directly to startup time. With cached sites it only decodes a handful of
-//! functions; a full search happens once per Phoenix build.
+//! functions. A healthy build normally needs just one full search.
 
 use crate::{
     compatibility::{self, Build, Record, check, task},
@@ -260,6 +260,7 @@ impl Plans {
                         &sites.composer_render,
                         &sites.composer_when_apps,
                         &sites.composer_apps_closure,
+                        &sites.composer_references,
                         &sites.composer_sticker_closure,
                         &sites.composer_send_closure,
                         &sites.composer_reply_mention,
@@ -325,6 +326,7 @@ impl Plans {
                     &sites.theme_init,
                     &sites.theme_sync,
                     &sites.theme_update_sat,
+                    &sites.theme_lookups,
                 ))
             });
             let fonts = ui.theme.then(|| check(|| crate::fonts::plan(image, &sites.font_resolve)));
@@ -475,10 +477,21 @@ pub(crate) fn plan_results(
     if image.format() == protoncord_hook::Format::Pe && image.arch() == protoncord_hook::Arch::X86_64 {
         let text = sites::format(image, target, sites, &plans.checks()).expect("every Windows site must be cacheable");
         let start = Instant::now();
-        let cached = sites::parse(&text, image, target).expect("a saved cache should reload");
+        let mut cached = sites::parse(&text, image, target).expect("a saved cache should reload");
         assert!(checked_plans(image, &cached, ui).is_some(), "{target}: warm and cold checks disagree");
         let passed = results.iter().filter(|(_, result)| result.is_ok()).count();
         eprintln!("{target}: {passed} of {} plan checks passed, cache verification {:?}", results.len(), start.elapsed());
+        // Model a changed relationship with an in-bounds, but wrong,
+        // location. Passing the record checksum alone must not suffice.
+        if matches!(&plans.palette, Some(Ok(_))) {
+            cached.sites.theme_lookups = vec![sites.theme_init.clone().unwrap()];
+            assert!(checked_plans(image, &cached, ui).is_none(), "{target}: stale theme lookup accepted");
+            cached.sites.theme_lookups.clone_from(&sites.theme_lookups);
+        }
+        if matches!(&plans.composer, Some(Ok(plan)) if plan.uses_registration()) {
+            cached.sites.composer_references = vec![sites.composer_apps_closure.clone().unwrap()];
+            assert!(checked_plans(image, &cached, ui).is_none(), "{target}: stale composer reference accepted");
+        }
     }
     results
 }

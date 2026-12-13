@@ -36,6 +36,10 @@ pub(crate) struct Sites {
     pub(crate) theme_init: Site,
     pub(crate) theme_sync: Site,
     pub(crate) theme_update_sat: Site,
+    /// Variable-length candidate sets found with the full search index.
+    /// The plan validates the actual instructions and relationships again.
+    pub(crate) theme_lookups: Vec<usize>,
+    pub(crate) composer_references: Vec<usize>,
     pub(crate) composer_render: Site,
     pub(crate) composer_when_apps: Site,
     pub(crate) composer_apps_closure: Site,
@@ -108,7 +112,7 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 32";
+const FORMAT: &str = "protoncord-sites 33";
 const NAMES: [&str; 78] = [
     "label",
     "visibility",
@@ -315,6 +319,8 @@ impl Sites {
             theme_init: selected_site(&theme, |sites| &sites.init),
             theme_sync: selected_site(&theme, |sites| &sites.sync),
             theme_update_sat: selected_site(&theme, |sites| &sites.update_sat),
+            theme_lookups: theme.as_ref().map(|sites| sites.lookups.clone()).unwrap_or_default(),
+            composer_references: comp.as_ref().map(|sites| sites.apps_references.clone()).unwrap_or_default(),
             composer_render: selected_site(&comp, |sites| &sites.render),
             composer_when_apps: selected_site(&comp, |sites| &sites.when_apps),
             composer_apps_closure: selected_site(&comp, |sites| &sites.apps_closure),
@@ -471,7 +477,11 @@ impl Sites {
         ]
     }
 
-    fn from_fields(mut fields: impl Iterator<Item = Site>) -> Option<Self> {
+    fn from_fields(
+        mut fields: impl Iterator<Item = Site>,
+        theme_lookups: Vec<usize>,
+        composer_references: Vec<usize>,
+    ) -> Option<Self> {
         let mut next = || fields.next();
         Some(Self {
             label: next()?,
@@ -491,6 +501,8 @@ impl Sites {
             theme_init: next()?,
             theme_sync: next()?,
             theme_update_sat: next()?,
+            theme_lookups,
+            composer_references,
             composer_render: next()?,
             composer_when_apps: next()?,
             composer_apps_closure: next()?,
@@ -615,6 +627,25 @@ fn valid_markers(image: &Image, sites: &Sites) -> bool {
     markers == 0 || markers == group.len()
 }
 
+/// Every candidate is saved as an image-relative offset. Never accept a
+/// partial list, a duplicate or a location outside executable sections.
+fn parse_locations(line: &str, name: &str, image: &Image) -> Option<Vec<usize>> {
+    let mut parts = line.split(' ');
+    if parts.next()? != name {
+        return None;
+    }
+    let count = parts.next()?.parse::<usize>().ok()?;
+    let mut locations = Vec::new();
+    for part in parts {
+        let address = image.base().checked_add(usize::from_str_radix(part, 16).ok()?)?;
+        if !image.is_code(address) || locations.last().is_some_and(|last| *last >= address) {
+            return None;
+        }
+        locations.push(address);
+    }
+    (locations.len() == count).then_some(locations)
+}
+
 pub(crate) fn parse(text: &str, image: &Image, key: &str) -> Option<Cached> {
     let mut lines = compatibility::verified(text)?.lines();
     if lines.next()? != FORMAT || lines.next()?.strip_prefix("build ")? != key {
@@ -624,6 +655,8 @@ pub(crate) fn parse(text: &str, image: &Image, key: &str) -> Option<Cached> {
     if checks.is_empty() || !checks.bytes().all(|b| matches!(b, b'0' | b'1')) {
         return None;
     }
+    let theme_lookups = parse_locations(lines.next()?, "theme-lookups", image)?;
+    let composer_references = parse_locations(lines.next()?, "composer-references", image)?;
     let mut incomplete = checks.contains('0');
     let mut values = Vec::new();
     for name in NAMES.iter().copied().chain(crate::tweaks::names()) {
@@ -639,7 +672,7 @@ pub(crate) fn parse(text: &str, image: &Image, key: &str) -> Option<Cached> {
     if lines.next().is_some() {
         return None;
     }
-    let sites = Sites::from_fields(values.into_iter())?;
+    let sites = Sites::from_fields(values.into_iter(), theme_lookups, composer_references)?;
     valid_markers(image, &sites).then(|| Cached { sites, checks: checks.to_owned(), incomplete })
 }
 
@@ -647,6 +680,22 @@ pub(crate) fn parse(text: &str, image: &Image, key: &str) -> Option<Cached> {
 /// after startup. Never convert a bad address into a cached "not found".
 pub(crate) fn format(image: &Image, key: &str, sites: &Sites, checks: &str) -> Option<String> {
     let mut text = format!("{FORMAT}\nbuild {key}\nchecks {checks}\n");
+    for (name, locations) in [
+        ("theme-lookups", &sites.theme_lookups),
+        ("composer-references", &sites.composer_references),
+    ] {
+        write!(text, "{name} {}", locations.len()).ok()?;
+        if !locations.is_sorted_by(|a, b| a < b) {
+            return None;
+        }
+        for &address in locations {
+            if !image.is_code(address) {
+                return None;
+            }
+            write!(text, " {:x}", address.checked_sub(image.base())?).ok()?;
+        }
+        text.push('\n');
+    }
     let names = NAMES.iter().copied().chain(crate::tweaks::names());
     let fields = sites.fields().into_iter().chain(&sites.tweaks);
     if sites.tweaks.len() != crate::tweaks::names().count() || !valid_markers(image, sites) {
@@ -674,7 +723,11 @@ mod tests {
     fn sample(image: &Image) -> Sites {
         let count = NAMES.len() + crate::tweaks::names().count();
         let section = image.sections().iter().find(|s| s.executable && s.len > count).unwrap();
-        Sites::from_fields((0..count).map(|offset| Ok(section.address + offset))).unwrap()
+        Sites::from_fields(
+            (0..count).map(|offset| Ok(section.address + offset)),
+            vec![section.address, section.address + 1],
+            vec![section.address + 2],
+        ).unwrap()
     }
 
     #[test]
@@ -686,6 +739,8 @@ mod tests {
         let backup = parse(&text).unwrap();
         assert_eq!(backup.sites.fields(), sites.fields());
         assert_eq!(backup.sites.tweaks, sites.tweaks);
+        assert_eq!(backup.sites.theme_lookups, sites.theme_lookups);
+        assert_eq!(backup.sites.composer_references, sites.composer_references);
         assert!(!backup.expired(None));
         assert!(super::parse(&text, &image, "canary").is_none());
         let label = format!("label {:x}", sites.label.clone().unwrap() - image.base());
@@ -694,6 +749,11 @@ mod tests {
         let payload = crate::compatibility::verified(&text).unwrap();
         for wrong in ["wrong 1", "label 0", "label 2", "label ffffffffffffffff", "label xyz", "label 1\nextra 1"] {
             assert!(parse(&crate::compatibility::checked(&payload.replace(&label, wrong))).is_none());
+        }
+        let lookups = payload.lines().find(|line| line.starts_with("theme-lookups ")).unwrap();
+        let first = sites.theme_lookups[0] - image.base();
+        for bad in ["theme-lookups 1 0".to_owned(), format!("theme-lookups 2 {first:x}"), format!("theme-lookups 2 {first:x} {first:x}")] {
+            assert!(parse(&crate::compatibility::checked(&payload.replace(lookups, &bad))).is_none());
         }
         sites.label = Ok(image.base() + image.build().2 as usize);
         assert!(super::format(&image, "stable", &sites, "11").is_none());
@@ -859,8 +919,9 @@ mod tests {
                 );
             }
             if target == "win-x64" {
-                let rvas: Vec<_> = found.into_iter().map(|site| site.ok().map(|addr| addr - image.base())).collect();
-                reference = Some((path, rvas));
+                // Only the locations matter here. The live plan comparison
+                // above already checked the full feature signature.
+                reference = Some((path, super::format(&image, target, &sites, "1").unwrap()));
             }
         }
         // Compare the reference with the Windows loader without opening
@@ -875,11 +936,15 @@ mod tests {
             // SAFETY: the module stays mapped until the image is dropped.
             let mapped = unsafe { Image::at(base as usize) }.unwrap();
             let sites = Sites::find(&mapped, ui);
+            let restored = super::parse(&opened, &mapped, "win-x64").expect("cache must rebase").sites;
             let names = NAMES.iter().copied().chain(crate::tweaks::names());
             let fields = sites.fields().into_iter().chain(&sites.tweaks);
-            for ((name, site), opened) in names.zip(fields).zip(opened) {
-                assert_eq!(site.as_ref().ok().map(|addr| addr - mapped.base()), opened, "{name}: mapped and offline disagree");
+            let saved = restored.fields().into_iter().chain(&restored.tweaks);
+            for ((name, site), previous) in names.zip(fields).zip(saved) {
+                assert_eq!(site.as_ref().ok(), previous.as_ref().ok(), "{name}: mapped and offline disagree");
             }
+            assert_eq!(sites.theme_lookups, restored.theme_lookups);
+            assert_eq!(sites.composer_references, restored.composer_references);
             drop(mapped);
             // SAFETY: balances this test's own handle, after all borrows.
             unsafe { windows_sys::Win32::Foundation::FreeLibrary(base) };
