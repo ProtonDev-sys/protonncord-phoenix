@@ -22,7 +22,9 @@ AI tools that speak MCP (Claude, Codex, Cursor and the like) use your Discord as
 
 ## Questify
 
-**ProtonnCord → Plugins → Questify → Settings → Hide Quest Bar** hides the Quest and Bounty bars above the account panel. The preference is saved across launches. Quests remain accessible through Discord's Quest Home.
+Questify's page lists your Quests, each with a **Complete** button. Nothing is accepted or reported until you press it; then Questify accepts the quest and finishes it in the background: video quests at real speed, play, stream and activity quests without the game or a stream. **Stop** pauses it, and **Retry** starts one again after Discord refused it. Claim the reward in Discord's own Quests page; **Notifications** says when one is ready.
+
+**Hide the Quest Bar** hides the Quest and Bounty bars above the account panel. The preference is saved across launches. Quests remain accessible through Discord's Quest Home.
 
 ## NoBlockedMessages
 

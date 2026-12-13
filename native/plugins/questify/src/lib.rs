@@ -1,10 +1,11 @@
-//! Questify: hides the Quest Bar and completes Discord Quests in the
-//! background, the way the old client's Questify did.
+//! Questify: hides the Quest Bar and completes the Discord Quests you pick.
 //!
 //! Quests are fetched as the signed-in account through the host's quest
-//! routes. Video quests report watch progress; play, stream and activity
-//! quests send heartbeats. Rewards are still claimed in Discord's own Quests
-//! page, which may ask for a captcha.
+//! routes and listed on the plugin's page, each with a Complete button.
+//! Nothing is accepted or reported until that button is pressed. Video
+//! quests then report watch progress; play, stream and activity quests send
+//! heartbeats. Rewards are still claimed in Discord's own Quests page, which
+//! may ask for a captcha.
 
 mod quest;
 
@@ -42,21 +43,15 @@ const ENROLL_LOCATION: u32 = 11;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pref {
     HideBar,
-    Video,
-    Play,
-    Stream,
     Notify,
 }
 
 impl Pref {
-    const ALL: [Self; 5] = [Self::HideBar, Self::Video, Self::Play, Self::Stream, Self::Notify];
+    const ALL: [Self; 2] = [Self::HideBar, Self::Notify];
 
     fn id(self) -> &'static str {
         match self {
             Self::HideBar => "hide-quest-bar",
-            Self::Video => "auto-video",
-            Self::Play => "auto-play",
-            Self::Stream => "auto-stream",
             Self::Notify => "notify",
         }
     }
@@ -68,9 +63,6 @@ impl Pref {
     fn title(self) -> &'static str {
         match self {
             Self::HideBar => "Hide the Quest Bar",
-            Self::Video => "Video quests",
-            Self::Play => "Play quests",
-            Self::Stream => "Stream, activity and achievement quests",
             Self::Notify => "Notifications",
         }
     }
@@ -78,21 +70,24 @@ impl Pref {
     fn subtitle(self) -> &'static str {
         match self {
             Self::HideBar => "Above your account panel",
-            Self::Video => "At real speed",
-            Self::Play => "No game needed",
-            Self::Stream => "No stream needed",
             Self::Notify => "When a quest is ready to claim",
         }
     }
-
-    fn for_kind(kind: &Kind) -> Self {
-        match kind {
-            Kind::Video => Self::Video,
-            Kind::Play { .. } => Self::Play,
-            Kind::Stream | Kind::Achievement { .. } => Self::Stream,
-        }
-    }
 }
+
+/// A quest row's button: `complete:<quest>` starts it, `stop:<quest>` stops it.
+const COMPLETE: &str = "complete:";
+const STOP: &str = "stop:";
+
+/// A row under Quests on the settings page.
+#[derive(PartialEq, Eq)]
+enum Row {
+    Text { title: String, subtitle: String },
+    Button { id: String, title: String, subtitle: String, label: &'static str },
+}
+
+/// The rows a page holds at most; see the host's settings item limit.
+const MAX_ITEMS: usize = 64;
 
 /// One quest being tracked.
 struct Entry {
@@ -104,6 +99,8 @@ struct Entry {
     stalls: u32,
     /// Finished this session (or already complete).
     done: bool,
+    /// Complete was pressed for it, and Stop has not been since.
+    active: bool,
     /// When this session saw it finish.
     finished: Option<Instant>,
     /// Why it stopped, when it failed.
@@ -168,42 +165,18 @@ impl Shared {
         self.publish();
     }
 
-    /// The settings page: the switches, then each quest's state.
+    /// The settings page: the switches, then each quest with its button.
     fn publish(&self) {
         let prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut rows: Vec<(String, String)> = Vec::new();
-        if runtime.account.is_none() {
-            rows.push(("Quests".into(), "Waiting for sign-in.".into()));
-        } else if let Some(error) = &runtime.fetch_error {
-            rows.push(("Couldn't load your quests".into(), error.clone()));
-        } else if runtime.fetched.is_none() {
-            rows.push(("Quests".into(), "Loading…".into()));
-        } else if runtime.entries.is_empty() {
-            rows.push(("No quests right now".into(), "Checked every 10 minutes.".into()));
-        }
-        for entry in runtime.entries.values() {
-            let quest = &entry.quest;
-            let enabled = prefs[&Pref::for_kind(&quest.kind)];
-            let progress = quest::format_progress(quest);
-            let state = if entry.done {
-                "Done · claim it in Quests".to_owned()
-            } else if let Some(error) = &entry.error {
-                format!("Stopped · {error}")
-            } else if !enabled {
-                format!("{progress} · off")
-            } else if quest.enrolled_at.is_none() {
-                "Starting…".to_owned()
-            } else {
-                progress
-            };
-            let reward = if quest.reward.is_empty() { String::new() } else { format!(" · {}", quest.reward) };
-            rows.push((quest.name.clone(), format!("{} · {state}{reward}", quest.kind.label())));
-        }
+        let rows = rows(&runtime);
         let key: Vec<String> = Pref::ALL
             .iter()
             .map(|pref| format!("{}={}", pref.id(), prefs[pref]))
-            .chain(rows.iter().map(|(title, subtitle)| format!("{title}\n{subtitle}")))
+            .chain(rows.iter().map(|row| match row {
+                Row::Text { title, subtitle } => format!("{title}\n{subtitle}"),
+                Row::Button { id, title, subtitle, label } => format!("{id}\n{title}\n{subtitle}\n{label}"),
+            }))
             .collect();
         if runtime.shown == key {
             return;
@@ -230,9 +203,10 @@ impl Shared {
             subtitle: "Every 10 minutes",
             label: "Check now",
         });
-        items.extend(rows.iter().take(56).map(|(title, subtitle)| SettingsItem::Text {
-            title,
-            subtitle,
+        let room = MAX_ITEMS - items.len();
+        items.extend(rows.iter().take(room).map(|row| match row {
+            Row::Text { title, subtitle } => SettingsItem::Text { title, subtitle },
+            Row::Button { id, title, subtitle, label } => SettingsItem::Button { id, title, subtitle, label },
         }));
         let _ = self.settings.set_items(&items);
     }
@@ -295,6 +269,8 @@ impl Shared {
                     // completion it has not caught up with yet.
                     let recent = entry.finished.is_some_and(|at| at.elapsed() < COMPLETION_GRACE);
                     entry.done = done || (entry.done && recent);
+                    // A quest finished elsewhere needs nothing more.
+                    entry.active &= !entry.done;
                     entry.failures = 0;
                     entry.stalls = 0;
                     entry.error = None;
@@ -306,6 +282,7 @@ impl Shared {
                     failures: 0,
                     stalls: 0,
                     done,
+                    active: false,
                     finished: None,
                     error: None,
                 },
@@ -315,21 +292,15 @@ impl Shared {
         runtime.entries = entries;
     }
 
-    /// Sends at most one request per quest that is due.
+    /// Sends at most one request per started quest that is due.
     fn step(&self, account: u64) {
-        let prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let due: Vec<Quest> = {
             let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
             let now = Instant::now();
             runtime
                 .entries
                 .values()
-                .filter(|entry| {
-                    !entry.done
-                        && entry.error.is_none()
-                        && entry.next <= now
-                        && prefs[&Pref::for_kind(&entry.quest.kind)]
-                })
+                .filter(|entry| entry.active && !entry.done && entry.error.is_none() && entry.next <= now)
                 .map(|entry| entry.quest.clone())
                 .collect()
         };
@@ -554,6 +525,7 @@ impl Shared {
                 Ok(Step::Done) => {
                     entry.quest.progress = entry.quest.target;
                     entry.done = true;
+                    entry.active = false;
                     entry.finished = Some(now);
                     finished = true;
                 }
@@ -592,6 +564,26 @@ impl Shared {
             self.rerender();
             return;
         }
+        let pressed = id
+            .strip_prefix(COMPLETE)
+            .map(|quest| (quest, true))
+            .or_else(|| id.strip_prefix(STOP).map(|quest| (quest, false)));
+        if let Some((quest, start)) = pressed {
+            let _work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = runtime.entries.get_mut(quest).filter(|entry| !entry.done) {
+                entry.active = start;
+                if start {
+                    entry.next = Instant::now();
+                    entry.failures = 0;
+                    entry.stalls = 0;
+                    entry.error = None;
+                }
+            }
+            drop(runtime);
+            self.rerender();
+            return;
+        }
         let Some(pref) = Pref::ALL.into_iter().find(|pref| pref.id() == id) else {
             return;
         };
@@ -615,6 +607,49 @@ enum Step {
     Wait(Duration),
     Progress(f64, Duration),
     Done,
+}
+
+/// The rows under Quests: where loading stands, then each quest with the
+/// button that starts or stops it.
+fn rows(runtime: &Runtime) -> Vec<Row> {
+    let text = |title: &str, subtitle: &str| Row::Text {
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+    };
+    let mut rows = Vec::new();
+    if runtime.account.is_none() {
+        rows.push(text("Quests", "Waiting for sign-in."));
+    } else if let Some(error) = &runtime.fetch_error {
+        rows.push(text("Couldn't load your quests", error));
+    } else if runtime.fetched.is_none() {
+        rows.push(text("Quests", "Loading…"));
+    } else if runtime.entries.is_empty() {
+        rows.push(text("No quests right now", "Checked every 10 minutes."));
+    }
+    for entry in runtime.entries.values() {
+        let quest = &entry.quest;
+        let progress = quest::format_progress(quest);
+        let reward = if quest.reward.is_empty() { String::new() } else { format!(" · {}", quest.reward) };
+        let subtitle = |state: &str| format!("{} · {state}{reward}", quest.kind.label());
+        let button = |prefix: &str, state: &str, label| Row::Button {
+            id: format!("{prefix}{}", quest.id),
+            title: quest.name.clone(),
+            subtitle: subtitle(state),
+            label,
+        };
+        rows.push(if entry.done {
+            text(&quest.name, &subtitle("Done · claim it in Quests"))
+        } else if let Some(error) = &entry.error {
+            button(COMPLETE, &format!("Stopped · {error}"), "Retry")
+        } else if !entry.active {
+            button(COMPLETE, &progress, "Complete")
+        } else if quest.enrolled_at.is_none() {
+            button(STOP, "Starting…", "Stop")
+        } else {
+            button(STOP, &format!("{progress} · completing"), "Stop")
+        });
+    }
+    rows
 }
 
 /// Up to a second of noise, so reports are not exact multiples.
@@ -653,7 +688,7 @@ impl Plugin for Questify {
         let shared = &self.shared;
         shared
             .settings
-            .publish_page("Questify", "Completes your Quests in the background.")?;
+            .publish_page("Questify", "Completes the Quests you pick.")?;
         shared.publish();
         // SAFETY: `shared` outlives the registration; the host drains events
         // before the plugin is dropped.
@@ -698,4 +733,96 @@ export_plugin! {
     name: "Questify",
     version: "0.4.10",
     capabilities: ["quests", "settings", "storage", "tasks"]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, enrolled: bool) -> Entry {
+        Entry {
+            quest: Quest {
+                id: id.to_owned(),
+                name: format!("Quest {id}"),
+                reward: "700 Orbs".to_owned(),
+                kind: Kind::Video,
+                task: "WATCH_VIDEO".to_owned(),
+                target: 900.0,
+                progress: 120.0,
+                enrolled_at: enrolled.then_some(1),
+                completed: false,
+                application: None,
+            },
+            next: Instant::now(),
+            failures: 0,
+            stalls: 0,
+            done: false,
+            active: false,
+            finished: None,
+            error: None,
+        }
+    }
+
+    fn signed_in(entries: Vec<Entry>) -> Runtime {
+        Runtime {
+            account: Some(1),
+            fetched: Some(Instant::now()),
+            entries: entries.into_iter().map(|entry| (entry.quest.id.clone(), entry)).collect(),
+            ..Runtime::default()
+        }
+    }
+
+    fn button(row: &Row) -> (&str, &str, &str) {
+        match row {
+            Row::Button { id, subtitle, label, .. } => (id, subtitle, label),
+            Row::Text { title, .. } => panic!("{title} has no button"),
+        }
+    }
+
+    #[test]
+    fn a_quest_waits_for_complete() {
+        let runtime = signed_in(vec![entry("100000000000000001", false)]);
+        let rows = rows(&runtime);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            button(&rows[0]),
+            ("complete:100000000000000001", "Video · 2:00 / 15:00 · 700 Orbs", "Complete")
+        );
+    }
+
+    #[test]
+    fn a_started_quest_can_be_stopped_and_a_failed_one_retried() {
+        let mut starting = entry("100000000000000001", false);
+        starting.active = true;
+        let mut running = entry("100000000000000002", true);
+        running.active = true;
+        let mut failed = entry("100000000000000003", true);
+        failed.active = true;
+        failed.error = Some("HTTP 429: slow down".into());
+        let rows = rows(&signed_in(vec![starting, running, failed]));
+        assert_eq!(button(&rows[0]), ("stop:100000000000000001", "Video · Starting… · 700 Orbs", "Stop"));
+        assert_eq!(
+            button(&rows[1]),
+            ("stop:100000000000000002", "Video · 2:00 / 15:00 · completing · 700 Orbs", "Stop")
+        );
+        assert_eq!(
+            button(&rows[2]),
+            ("complete:100000000000000003", "Video · Stopped · HTTP 429: slow down · 700 Orbs", "Retry")
+        );
+    }
+
+    #[test]
+    fn a_finished_quest_has_no_button() {
+        let mut done = entry("100000000000000001", true);
+        done.done = true;
+        let rows = rows(&signed_in(vec![done]));
+        assert!(matches!(&rows[0], Row::Text { subtitle, .. } if subtitle == "Video · Done · claim it in Quests · 700 Orbs"));
+    }
+
+    #[test]
+    fn button_ids_fit_the_host() {
+        // The host takes IDs of 1 to 64 printable ASCII bytes.
+        let id = format!("{COMPLETE}{}", u64::MAX);
+        assert!(id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_graphic()));
+    }
 }
