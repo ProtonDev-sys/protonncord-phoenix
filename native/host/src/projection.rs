@@ -260,10 +260,8 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Whether the media viewer's content builder was found but is not the
-    /// code this hook expects.
-    pub(crate) fn viewer_failed(&self) -> bool {
-        matches!(self.viewer, Some(Err(_)))
+    pub(crate) fn viewer_check(&self) -> Option<Result<(), &str>> {
+        self.viewer.as_ref().map(|viewer| viewer.as_ref().map(|_| ()).map_err(String::as_str))
     }
 }
 

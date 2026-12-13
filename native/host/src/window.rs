@@ -1,7 +1,6 @@
 use protoncord_hook::{Image, Pattern, memory};
 use protoncord_phoenix_api::{ERROR, INVALID_STATE, OK, Status};
 use std::{
-    io,
     mem::size_of,
     sync::{
         Condvar, LazyLock, Mutex, OnceLock, PoisonError,
@@ -280,8 +279,11 @@ fn is_gpui_window(window: HWND, expected_pid: u32) -> bool {
     // SAFETY: these are read-only Win32 queries with writable output buffers.
     unsafe {
         GetWindowThreadProcessId(window, &mut process);
+        if process != expected_pid {
+            return false;
+        }
         let size = GetClassNameW(window, name.as_mut_ptr(), name.len() as i32);
-        process == expected_pid && name.get(..size as usize) == Some(GPUI_WINDOW_CLASS)
+        name.get(..size as usize) == Some(GPUI_WINDOW_CLASS)
     }
 }
 
@@ -314,36 +316,41 @@ unsafe extern "system" fn find_window(window: HWND, parameter: LPARAM) -> i32 {
     1
 }
 
-pub(crate) fn wait_for_main_window(timeout: Duration) -> io::Result<HWND> {
-    let deadline = Instant::now() + timeout;
+/// The Discord updater and a start minimized to the tray can both delay
+/// the first visible window indefinitely. Keep listening for creation, with
+/// a low-frequency fallback when a build cannot signal it.
+fn poll_interval(elapsed: Duration) -> Duration {
+    Duration::from_millis(match elapsed.as_secs() {
+        0 => 10,
+        1..=4 => 50,
+        5..=44 => 250,
+        _ => 2_000,
+    })
+}
+
+pub(crate) fn wait_for_main_window() -> HWND {
+    let started = Instant::now();
     let (lock, condvar) = &WINDOW_SIGNAL;
     let mut seen = *lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut warned = false;
     loop {
-        FOUND.store(0, Ordering::Release);
         // SAFETY: callback obeys EnumWindows' contract; LPARAM carries a PID.
         unsafe { EnumWindows(Some(find_window), GetCurrentProcessId() as LPARAM) };
         let window = FOUND.load(Ordering::Acquire) as HWND;
         if !window.is_null() {
-            return Ok(window);
+            return window;
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        let slice = Duration::from_millis(5).min(remaining);
+        let elapsed = started.elapsed();
+        if elapsed.as_secs() >= 45 && !warned {
+            crate::log("host", "WARN", "still waiting for a visible Phoenix window");
+            warned = true;
+        }
         let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if *guard != seen {
-            seen = *guard;
-            continue;
-        }
         let (guard, _) = condvar
-            .wait_timeout(guard, slice)
+            .wait_timeout_while(guard, poll_interval(elapsed), |generation| *generation == seen)
             .unwrap_or_else(PoisonError::into_inner);
         seen = *guard;
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "timed out waiting for a visible top-level window",
-    ))
 }
 
 const DEFAULT_BORDER_COLOR: u32 = 0xffff_ffff;
@@ -502,6 +509,16 @@ pub(crate) fn revoke_generation_border_color(window: HWND, generation_id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_discovery_backs_off_without_expiring() {
+        use std::time::Duration;
+        let delay = |seconds| super::poll_interval(Duration::from_secs(seconds));
+        assert!(delay(0) <= Duration::from_millis(10));
+        assert!(delay(1) <= delay(5));
+        assert!(delay(45) >= Duration::from_secs(1));
+        assert_eq!(delay(45), delay(3600));
+    }
 
     #[test]
     fn border_tracker_recomputes_effective_color_per_generation() {

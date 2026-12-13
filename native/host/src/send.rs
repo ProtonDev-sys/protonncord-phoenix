@@ -301,12 +301,6 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Whether only the edit gate could not be planned.
-    pub(crate) fn serializer_failed(&self) -> bool {
-        self.serializer.is_err()
-    }
-
-    #[cfg(test)]
     pub(crate) fn serializer(&self) -> &Result<usize, String> {
         &self.serializer
     }

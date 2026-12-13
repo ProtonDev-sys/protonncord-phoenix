@@ -8,6 +8,7 @@ mod chat;
 mod client;
 mod code;
 mod commands;
+mod compatibility;
 mod composer;
 mod crash_guard;
 mod desktop;
@@ -88,7 +89,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HINSTANCE},
@@ -253,29 +254,12 @@ fn initialize_pre_entry() {
     std::panic::set_hook(Box::new(|info| {
         let _ = PANIC.set(info.to_string());
     }));
-    // After Discord crashed with ProtonnCord's hooks on its stack, the crash
-    // guard keeps what crashed it out, or all of ProtonnCord, so that a
-    // broken hook cannot crash Discord at every start.
-    if startup::guard() == crash_guard::Mode::Off {
-        // SAFETY: as below; the worker only writes the log.
-        unsafe {
-            let worker = CreateThread(null(), 0, Some(start_off), null_mut(), 0, null_mut());
-            if !worker.is_null() {
-                CloseHandle(worker);
-            }
-        }
-        return;
+    if startup::prepare() == crash_guard::Mode::On {
+        crash_guard::commit();
+        probe::install();
+        test_input::install();
+        test_account::install();
     }
-    // The open probe stands in for the shell, so it goes in first: a tweak
-    // that also replaces the shell's imports then calls it, not the shell.
-    probe_open::install();
-    // Phoenix builds its settings registry during startup. Install the
-    // guarded native settings hook before returning to its entry point.
-    startup::prepare();
-    crash_guard::commit();
-    probe::install();
-    test_input::install();
-    test_account::install();
     // SAFETY: starts the background worker thread; runs after pre-entry hooks
     // are in place and without holding the Windows loader lock.
     unsafe {
@@ -284,20 +268,6 @@ fn initialize_pre_entry() {
             CloseHandle(worker);
         }
     }
-}
-
-/// The worker while the crash guard has ProtonnCord off: it says so in the
-/// log, and nothing else.
-unsafe extern "system" fn start_off(_context: *mut c_void) -> u32 {
-    let _ = catch_unwind(|| {
-        let home = home_directory()?;
-        fs::create_dir_all(&home)?;
-        let logger = Logger::create(&home)?;
-        logger.line("host", "INFO", "ProtonCord host is off in this Discord process");
-        crash_guard::log(&logger);
-        io::Result::Ok(())
-    });
-    0
 }
 
 unsafe extern "system" fn start(_context: *mut c_void) -> u32 {
@@ -342,8 +312,11 @@ fn folder(variable: &str) -> io::Result<PathBuf> {
 }
 
 fn run() -> io::Result<()> {
-    let home = home_directory()?;
     let local = local_directory()?;
+    // A repair must still be able to arrive when a Discord update breaks
+    // the settings page, plugin manager or even the entire integration.
+    update::start(&local);
+    let home = home_directory()?;
     fs::create_dir_all(&home)?;
     let logger = std::sync::Arc::new(Logger::create(&home)?);
     let _ = LOGGER.set(logger.clone());
@@ -359,23 +332,34 @@ fn run() -> io::Result<()> {
             protoncord_phoenix_api::ABI_MINOR
         ),
     );
+    if startup::prepared() {
+        // A competing start can briefly own the state file. Finish the
+        // startup marker here only if the pre-entry write did not succeed.
+        crash_guard::commit();
+    }
     crash_guard::log(&logger);
     startup::log(&logger);
+    startup::write_summary(&home);
+    if !startup::prepared() {
+        // No native integration, policy changes or plugin loading in this
+        // process. Only a normal Windows notification and signed updates.
+        if env::var_os("PROTONCORD_HOME").is_none() {
+            window::wait_for_main_window();
+            startup::notify();
+        }
+        return Ok(());
+    }
     startup::flush_cache();
     // A search of all of Phoenix's data (instant when cached by build key):
     // nothing waits for it.
-    let had_cached_icon = settings::developer_icon() != 0;
-    let _ = std::thread::Builder::new()
-        .name("protoncord-icons".into())
-        .spawn(move || {
-            settings::find_icons();
-            if !had_cached_icon {
-                let icon = settings::developer_icon();
-                if icon != 0 {
-                    startup::save_developer_icon(icon);
-                }
-            }
-        });
+    if settings::is_available() && settings::developer_icon() == 0 {
+        let _ = std::thread::Builder::new()
+            .name("protoncord-icons".into())
+            .spawn(|| {
+                settings::find_icons();
+                startup::save_developer_icon(settings::developer_icon());
+            });
+    }
     // Until this loads, the send gates treat every conversation as protected.
     policy::load(
         &home
@@ -393,14 +377,9 @@ fn run() -> io::Result<()> {
     let (plugins_folder, themes_folder) = (home.join("plugins"), home.join("themes"));
     settings::set_folders(&plugins_folder, &themes_folder);
 
-    let window = window::wait_for_main_window(Duration::from_secs(45)).inspect_err(|error| {
-        logger.line(
-            "host",
-            "ERROR",
-            &format!("main window unavailable: {error}"),
-        );
-    })?;
+    let window = window::wait_for_main_window();
     logger.line("host", "INFO", "Phoenix main window is ready");
+    startup::notify();
     shortcuts::watch_restart();
     settings::watch_themes();
     // The check calls Phoenix's allocator, so it waits until Phoenix has
@@ -434,7 +413,6 @@ fn run() -> io::Result<()> {
         "INFO",
         "plugin manager is watching the plugins folder",
     );
-    update::start(&local);
     Ok(())
 }
 

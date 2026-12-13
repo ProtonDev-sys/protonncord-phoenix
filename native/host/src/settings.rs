@@ -663,9 +663,36 @@ impl Plan {
         (self.gpui.div_new, self.gpui.div_size)
     }
 
-    /// Whether what a dialog needs is no longer at its cached sites.
-    pub(crate) fn overlay_changed(&self, sites: &Sites) -> bool {
-        self.overlay.changed(&sites.deferred_any, &sites.hitbox_insert, &sites.button_render)
+    /// Optional controls have independent fallbacks. A missing slider
+    /// should not mask a new failure in a dropdown on the next launch.
+    pub(crate) fn control_checks(&self) -> [(&'static str, bool); 13] {
+        [
+            ("dialog layer", self.overlay.deferred.is_ok()),
+            ("dialog mouse input", self.overlay.hitbox_behavior.is_ok()),
+            ("field placement", self.overlay.insert_hitbox.is_ok()),
+            ("dialog scrolling", self.overlay.element_id.is_ok() && self.gpui.overflow.is_some()),
+            ("button width", self.overlay.full_width.is_ok()),
+            ("button size", self.overlay.button_size.is_ok()),
+            ("dropdown", self.native.select.is_ok()),
+            ("searchable dropdown", self.native.long_select.is_ok()),
+            ("search field", self.native.field.is_ok()),
+            ("field hint", self.native.hint.is_ok()),
+            ("text field", self.native.text.is_ok()),
+            ("colour picker", self.native.picker.is_ok()),
+            ("slider", self.native.slider.is_ok()),
+        ]
+    }
+}
+
+pub(crate) fn control_status() -> Result<(), String> {
+    let mut missing = native::fallbacks();
+    if !gpui::dialog_support() || !placed::available() {
+        missing.push("dialog controls");
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Limited support for {} in this Discord build.", missing.join(", ")))
     }
 }
 
@@ -708,6 +735,7 @@ pub(crate) fn find_overlay(image: &Image, sites: &Sites) -> (crate::sites::Site,
 
 pub(crate) fn plan(image: &Image, sites: &Sites) -> Result<Plan, String> {
     let (section, gpui) = builders_at(image, sites)?;
+    gpui::validate_layout(&gpui)?;
     let label = sidebar_label(image, sites.label.clone()?)?;
     Ok(Plan {
         visibility: locate::visibility_at(image, sites.visibility.clone()?, label.pages.protonncord)?,
