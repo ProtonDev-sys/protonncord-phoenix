@@ -16,7 +16,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
     path::PathBuf,
     sync::{Mutex, PoisonError},
 };
@@ -46,8 +45,14 @@ fn with<T>(use_store: impl FnOnce(&mut Store) -> T) -> T {
             return Store::default();
         }
         path()
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|path| crate::compatibility::read(&path, 64 * 1024).ok())
+            .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).ok())
+            .map(|mut store| {
+                for values in store.values.values_mut() {
+                    values.truncate(MOST_VALUES);
+                }
+                store
+            })
             .unwrap_or_default()
     });
     use_store(store)
@@ -101,13 +106,7 @@ pub(crate) fn save() {
         serde_json::to_vec_pretty(store).ok()
     });
     let Some(bytes) = bytes else { return };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let temporary = path.with_extension("json.new");
-    if fs::write(&temporary, bytes).is_ok() {
-        let _ = fs::rename(&temporary, &path);
-    }
+    let _ = crate::compatibility::write(&path, &bytes);
 }
 
 #[cfg(test)]

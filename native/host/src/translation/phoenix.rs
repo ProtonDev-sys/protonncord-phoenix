@@ -339,10 +339,8 @@ fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String>
 }
 
 impl Plan {
-    /// Whether one of the other menus was found but is not the code its hook
-    /// expects: the cached site is stale.
-    pub(crate) fn others_changed(&self, sites: [&Site; 5]) -> bool {
-        self.others.iter().zip(sites).any(|(plan, site)| plan.is_err() && site.is_ok())
+    pub(crate) fn menu_checks(&self) -> [bool; 5] {
+        self.others.each_ref().map(Result::is_ok)
     }
 }
 
@@ -569,9 +567,8 @@ fn message_id_store(body: &[iced_x86::Instruction], message_id: usize) -> Option
 
 impl Plan {
     /// Whether Translate's own half was found and checked, or why not.
-    #[cfg(test)]
-    pub(crate) fn translate(&self) -> Result<(), String> {
-        self.parse.as_ref().map(|_| ()).map_err(Clone::clone)
+    pub(crate) fn translate(&self) -> Result<(), &str> {
+        self.parse.as_ref().map(|_| ()).map_err(String::as_str)
     }
 }
 

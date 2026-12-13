@@ -200,13 +200,15 @@ unsafe impl Sync for Builders {}
 
 static BUILDERS: OnceLock<Builders> = OnceLock::new();
 
-pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
-    let fits = |offset: usize, len: usize, size: usize| {
-        offset.checked_add(len).is_some_and(|end| end <= size)
-    };
+fn fits(offset: usize, len: usize, size: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
+/// Validate before any dependent settings or composer plan is accepted.
+pub(super) fn validate_layout(found: &Gpui) -> Result<(), String> {
     // Every style field written is checked to lie in the style; the
     // locator checked each field's size.
-    let style_end = [
+    let style_fits = [
         (found.position, 1),
         (found.inset, 0x20),
         (found.size, 0x10),
@@ -219,10 +221,8 @@ pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
         (found.border_color, 0x14),
     ]
     .iter()
-    .map(|&(offset, size)| offset + size)
-    .max()
-    .unwrap_or(0);
-    if style_end > MAX_STYLE_SIZE
+    .all(|&(offset, size)| fits(offset, size, MAX_STYLE_SIZE));
+    if !style_fits
         || found.div_size > DIV_CAPACITY
         || found.button_size > LARGE_CAPACITY
         || found.switch_size > LARGE_CAPACITY
@@ -233,6 +233,17 @@ pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
     {
         return Err("Phoenix GPUI layouts exceed ProtonnCord's buffers".into());
     }
+    Ok(())
+}
+
+pub(super) fn dialog_support() -> bool {
+    BUILDERS.get().is_some_and(|ui| {
+        ui.deferred.is_some() && ui.hitbox_behavior.is_some() && ui.scroll.is_some()
+            && ui.full_width.is_some() && ui.size.is_some()
+    })
+}
+
+pub(super) fn install(found: Gpui, overlay: Overlay) -> Result<(), String> {
     let missing = |what: &str, error: &String| {
         crate::log("settings", "WARN", &format!("dialogs are drawn without {what}: {error}"));
     };
@@ -3723,15 +3734,15 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
         Some(Err(error)) => Some(outcome_row(ui, name, error, "Unavailable", true)),
         _ => None,
     }).collect();
-    let summary = if issues.is_empty() { "No compatibility issues found." } else { "Some features are unavailable." };
+    let summary = format!("{} · {}", crate::startup::build_label(), found.summary());
     let toggle = ui.button("protonncord-developer-toggle-hooks", if show { "Hide details" } else { "Show details" }, Action::ToggleHooks);
-    root = root.with(ui.header("Phoenix compatibility", summary, toggle));
+    root = root.with(ui.header("Phoenix compatibility", &summary, toggle));
     if !issues.is_empty() {
         root = root.with(plugin_section(ui, None, issues));
     }
     if show {
         let detail = format!("Plugin API {ABI_MAJOR}.{ABI_MINOR} · Startup {:.1} ms · {}",
-            found.elapsed.as_secs_f64() * 1000.0, if found.cached { "Cached" } else { "Full scan" });
+            found.elapsed.as_secs_f64() * 1000.0, found.cache);
         let mut rows = Vec::new();
         for (label, installed) in [("installed", true), ("not requested", false)] {
             let names: Vec<_> = found.hooks.iter()

@@ -658,6 +658,6 @@ Links matching your patterns get a background colour. Patterns are separated by 
 
 ## Checking the runtime
 
-**ProtonnCord → Diagnostics** is for whoever writes a plugin or wants to know why one does not run. It shows the version and plugin API of this build, each thing ProtonnCord changes in Phoenix and whether it was found in this Phoenix build (with the reason where it was not), and **Run checks**, which tries plugin storage, Windows encryption and the plugin sandbox from the host and says what it found. **Open logs** opens the folder with `latest.log`.
+**ProtonnCord → Diagnostics** shows which Discord build is running and which features are unavailable. **Show details** includes the startup time, cache result and plugin API version. **Run checks** tests plugin storage, Windows encryption and the plugin sandbox. **Open logs** opens the folder containing `compatibility.txt`, a short list of startup results, and `latest.log`, the detailed log.
 
 It replaces the Diagnostics plugin of earlier builds, which `cargo xtask install` removes from the plugins folder.

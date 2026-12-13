@@ -20,23 +20,42 @@ https://development.dl2.discordapp.net/distro/phoenix/development/<win|linux|osx
 
 A `.distro` file is a Brotli-compressed tar, so `brotli -d -c full.distro | tar -x` unpacks it. The executable is `files/Discord.exe`, `files/bin/discord-phoenix`, or `files/Discord Phoenix.app/Contents/MacOS/Discord`.
 
-Two tests use these builds:
+## Checking a Discord update
 
-- `cargo test -p protoncord-hook reads_every_target_build` checks that each build is read correctly.
-- `cargo test -p protoncord-phoenix-host --lib locates_every_target_build -- --nocapture` prints which sites each build's locators find. `windows-x64` must find every site and pass every check, and reading the file offline must give exactly the sites the Windows loader's mapping gives.
+`cargo test -p protoncord-hook reads_every_target_build` checks that the newest available build of each target is readable. A newer folder containing only one platform does not hide the others.
 
-## Status (Phoenix 0.1.0.2498)
+Run the compatibility check from the repository root on Windows. To check an unpacked candidate alongside your install, set `PROTONCORD_PHOENIX` to its executable for this command. Omit that variable for the usual installed-build check.
 
-| Target | Sites found | What stands in the way |
-|---|---|---|
-| windows-x64 | 122 of 122 | nothing: every feature's checks pass offline. It has not been run (see below) |
-| macos-x64 | 58 of 122 | code laid out for the System V calling convention; the Windows-only tweaks have nothing to find |
-| linux-x64 | 21 of 122 | the same as macos-x64 |
-| windows-arm64 | 27 of 122 | locators decode x86-64 only; arm64 code also reaches strings through `&str` tables rather than direct address loads |
-| macos-arm64 | 21 of 122 | the same as windows-arm64 |
-| linux-arm64 | 0 of 122 | the same as windows-arm64 |
+```powershell
+$env:PROTONCORD_PHOENIX = 'D:\fixtures\candidate\Discord.exe'
+cargo test --locked -p protoncord-phoenix-host --lib locates_every_target_build -- --nocapture
+Remove-Item Env:PROTONCORD_PHOENIX
+```
 
-The installed Phoenix (2208 at the time of writing) finds all 122 and passes every check; `locates_every_target_build` fails if it or `windows-x64` does not.
+The installed build and an explicit candidate must each pass all checks. If neither is supplied, the newest offline Windows x64 target is the required build. With no images at all the test reports a skip. A nonexistent explicit candidate fails the test.
+
+The test compares fresh and cached plans for every Windows x64 image and checks that reading the Windows reference offline agrees with the Windows loader’s mapping. It also covers earlier Windows releases in the build folders and, when using the default location, versioned folders under `~/.protonncord/phoenix-backup`. Missing features in historical builds are reported without making those releases the support baseline. No Discord code runs.
+
+### Offline results
+
+| Windows x64 build | Sites found | Plan checks passed |
+|---|---:|---:|
+| 2.0.101321 | 194 of 194 | 79 of 79 |
+| 2.0.100863 development | 194 of 194 | 79 of 79 |
+| 0.1.0.2498 | 192 of 194 | 73 of 79 |
+| 0.1.0.2208 | 190 of 194 | 71 of 78 |
+
+The earlier builds lack some of the current settings controls. The oldest build also fails checks for message projection and waiting sends. Without projection, its media viewer check cannot run, so it has one fewer check. A successful offline plan does not exercise the running client or a signed-in account.
+
+| Other 0.1.0.2498 target | Sites found |
+|---|---:|
+| macOS x64 | 78 of 194 |
+| Linux x64 | 37 of 194 |
+| Windows ARM64 | 37 of 194 |
+| macOS ARM64 | 28 of 194 |
+| Linux ARM64 | 6 of 194 |
+
+These targets remain unsupported. The current implementation depends on Windows x64 layouts and calling conventions.
 
 2498 is checked offline only. Started on a machine with Phoenix installed, it is not a separate test client: on every start it checks the install layout under `%LOCALAPPDATA%\DiscordPhoenix` (a fixed path, not the folder it runs from) and may move that install's files and rewrite its Apps & features entry and a `RunOnce` cleanup; it shares that folder's account, store and single-instance lock with the installed client; and signing a copy in elsewhere would mean handing it the account's token. So `xtask` has no switch to run it.
 

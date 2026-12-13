@@ -14,7 +14,15 @@ Download `ProtonnCord-Setup.exe` from the [latest release](https://github.com/Pr
 
 Run it again to reinstall or uninstall; it is also listed under Windows' installed apps. Uninstalling keeps your plugins, themes and their data unless you tick the box to remove them.
 
-Discord's own updates need nothing from you: ProtonnCord is loaded into whichever Phoenix build Discord starts. If you move Discord to another folder, run the setup program again. If a Phoenix update changes something ProtonnCord relies on, that one feature is skipped and the rest of Phoenix runs as stock, rather than crashing.
+Discord updates normally need no action. ProtonnCord checks the build Discord actually starts and skips features that fail their checks. If you move Discord to another folder, run the setup program again.
+
+### After a Discord update
+
+**ProtonnCord → Diagnostics** shows the running Discord version and any unavailable features. A first launch after an update takes longer while ProtonnCord checks the new build. A rollback to a recent build can reuse that build’s own checked results.
+
+Repeated startup failures can pause ProtonnCord for that build. **Secure Messaging cannot protect sends while ProtonnCord is paused.** If you see that warning, wait for a compatible version before sending anything private. Installed copies can still check for signed updates while paused. Quit Discord from the tray and reopen it to apply a downloaded fix.
+
+If Settings is missing, open `%APPDATA%\ProtonnCord\logs\compatibility.txt`. It lists the build and unavailable features without account information. The adjacent `latest.log` has the technical details.
 
 ### Updates
 

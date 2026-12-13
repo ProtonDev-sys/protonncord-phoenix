@@ -266,6 +266,8 @@ pub(crate) struct FoundSites {
     pub(crate) render: Site,
     pub(crate) when_apps: Site,
     pub(crate) apps_closure: Site,
+    /// References used to verify the registered toolbar layout on 2.0.101321+.
+    pub(crate) apps_references: Vec<usize>,
     pub(crate) sticker_closure: Site,
     pub(crate) send_closure: Site,
     pub(crate) reply_mention: Site,
@@ -281,19 +283,31 @@ fn unique(mut found: Vec<usize>, what: &str) -> Site {
     }
 }
 
+fn registration_references(image: &Image, function: usize) -> Vec<usize> {
+    image.lea_references(&[function]).into_iter().map(|(_, site)| site).collect()
+}
+
+fn registrars(image: &Image, function: usize) -> Vec<usize> {
+    registrars_at(image, function, &registration_references(image, function))
+}
+
 /// What `function` is registered with: the functions called just after
 /// its address is taken, as Discord registers each of the composer
 /// toolbar's buttons (2.0.101321 on).
-fn registrars(image: &Image, function: usize) -> Vec<usize> {
-    let mut found: Vec<usize> = image
-        .lea_references(&[function])
-        .into_iter()
-        .filter_map(|(_, site)| {
+fn registrars_at(image: &Image, function: usize, references: &[usize]) -> Vec<usize> {
+    let mut found: Vec<usize> = references
+        .iter()
+        .filter_map(|&site| {
             let (start, _) = image.function(site)?;
             let body = code::function(image, start)?;
-            let at = body
-                .iter()
-                .position(|ins| (ins.ip() as usize..ins.next_ip() as usize).contains(&site))?;
+            // A cached reference is only a hint. Decode the instruction
+            // again and check both its destination and the following call.
+            let at = body.iter().position(|ins| {
+                ins.ip() as usize == site
+                    && ins.mnemonic() == Mnemonic::Lea
+                    && ins.is_ip_rel_memory_operand()
+                    && ins.ip_rel_memory_address() as usize == function
+            })?;
             body[at + 1..]
                 .iter()
                 .take(8)
@@ -304,12 +318,6 @@ fn registrars(image: &Image, function: usize) -> Vec<usize> {
     found.sort_unstable();
     found.dedup();
     found
-}
-
-/// Whether `function` is registered with something, rather than only
-/// called.
-fn registered(image: &Image, function: usize) -> bool {
-    !registrars(image, function).is_empty()
 }
 
 fn intersect(a: Vec<usize>, b: Vec<usize>) -> Vec<usize> {
@@ -371,12 +379,18 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
         out
     };
 
+    let apps_references = apps_closure.as_ref()
+        .map(|&apps| registration_references(anchors.image, apps))
+        .unwrap_or_default();
+    let toolbar = apps_closure.as_ref()
+        .map(|&apps| registrars_at(anchors.image, apps, &apps_references))
+        .unwrap_or_default();
     let when_apps = apps_closure.as_ref().map_err(Clone::clone).and_then(|&apps| {
         let matches: Vec<usize> = callers_of(apps)
             .into_iter()
             .filter(|caller| render_callees.contains(caller))
             .collect();
-        if matches.is_empty() && registered(anchors.image, apps) {
+        if matches.is_empty() && !toolbar.is_empty() {
             // 2.0.101321 registers each toolbar button's own function, and
             // the toolbar calls them itself.
             return Ok(apps);
@@ -386,10 +400,6 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
 
     // 2.0.101321 also has a sticker button in another toolbar; the
     // composer's is registered with the toolbar the Apps button is.
-    let toolbar = apps_closure
-        .as_ref()
-        .map(|&apps| registrars(anchors.image, apps))
-        .unwrap_or_default();
     let sticker_closure = if sticker_candidates.len() > 1 && !toolbar.is_empty() {
         let registered: Vec<usize> = sticker_candidates
             .into_iter()
@@ -426,6 +436,7 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
         render,
         when_apps,
         apps_closure,
+        apps_references,
         sticker_closure,
         send_closure,
         reply_mention,
@@ -473,12 +484,20 @@ pub(crate) struct Plan {
     icons: Vec<String>,
 }
 
+#[cfg(test)]
+impl Plan {
+    pub(crate) fn uses_registration(&self) -> bool {
+        self.apps == Apps::Registered
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     image: &Image,
     render: &Site,
     when_apps: &Site,
     apps_closure: &Site,
+    apps_references: &[usize],
     sticker_closure: &Site,
     send_closure: &Site,
     reply_mention: &Site,
@@ -506,7 +525,7 @@ pub(crate) fn plan(
     let apps = if render_calls.iter().any(|call| call.target == when_apps) {
         Apps::Wrapper
     } else if when_apps == apps_closure
-        && registered(image, apps_closure)
+        && !registrars_at(image, apps_closure, apps_references).is_empty()
         // The detour passes on six arguments.
         && protoncord_hook::arguments::arguments(image, apps_closure).is_some_and(|count| count <= 6)
     {

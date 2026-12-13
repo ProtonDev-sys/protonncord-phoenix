@@ -126,6 +126,9 @@ pub(crate) struct FoundSites {
     pub(crate) init: Site,
     pub(crate) sync: Site,
     pub(crate) update_sat: Site,
+    /// All the colour lookup candidates, not just the first one that
+    /// agreed. Their token offsets must still be checked on each launch.
+    pub(crate) lookups: Vec<usize>,
 }
 
 fn unique(mut found: Vec<usize>, what: &str) -> Site {
@@ -149,11 +152,14 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|&sync_fn| find_update_sat(anchors.image, sync_fn));
-    FoundSites {
-        init,
-        sync,
-        update_sat,
-    }
+    // Keep the full-image part of token validation in the discovery pass,
+    // while the shared search index is available.
+    let lookups = init.as_ref().ok().and_then(|&address| {
+        let (offsets, _) = parse_embedded_tokens(anchors.image, address).ok()?;
+        let first = offsets.keys().next()?;
+        Some(token_lookups(anchors.image, first))
+    }).unwrap_or_default();
+    FoundSites { init, sync, update_sat, lookups }
 }
 
 fn find_sync_with_global(anchors: &Anchors) -> Site {
@@ -222,6 +228,7 @@ pub(crate) fn plan(
     init_site: &Site,
     sync_site: &Site,
     update_sat_site: &Site,
+    lookups: &[usize],
 ) -> Result<Plan, String> {
     let init_fn = init_site.clone()?;
     let sync_fn = sync_site.clone()?;
@@ -234,7 +241,7 @@ pub(crate) fn plan(
     let (token_offsets, builtins) = parse_embedded_tokens(image, init_fn)?;
     // Phoenix's own lookup of a token by name says where each one is; the
     // themes ProtonnCord writes go there, so every one must agree.
-    verify_token_offsets(image, &token_offsets)?;
+    verify_token_offsets(image, &token_offsets, lookups)?;
     let tokens_size = token_offsets.len().checked_mul(4).ok_or("token table size overflow")?;
 
     // 2. Validate `update_saturation_inner` and resolve the pipeline functions.
@@ -503,12 +510,7 @@ fn arc_inner_size(image: &Image, drop_slot: usize, tokens_size: usize) -> Result
     }
 }
 
-/// Checks each token's offset against Phoenix's lookup of a `Colors` field
-/// by its name: `lea r8, [name]; mov r9d, len; ...; add rsi, offset` (or
-/// `sub rsi, -offset`) for each, the first at 0. At least nine in ten
-/// tokens must be read there, and every one read must agree.
-fn verify_token_offsets(image: &Image, offsets: &BTreeMap<String, usize>) -> Result<(), String> {
-    let (first, _) = offsets.iter().next().ok_or("no colour tokens")?;
+fn token_lookups(image: &Image, first: &str) -> Vec<usize> {
     let names = image.find_data_all(&[first.as_bytes()]).pop().unwrap_or_default();
     let mut functions: Vec<usize> = image
         .lea_references(&names)
@@ -517,9 +519,24 @@ fn verify_token_offsets(image: &Image, offsets: &BTreeMap<String, usize>) -> Res
         .collect();
     functions.sort_unstable();
     functions.dedup();
+    functions
+}
+
+/// Checks each token's offset against Phoenix's lookup of a `Colors` field
+/// by its name: `lea r8, [name]; mov r9d, len; ...; add rsi, offset` (or
+/// `sub rsi, -offset`) for each, the first at 0. At least nine in ten
+/// tokens must be read there, and every one read must agree.
+fn verify_token_offsets(image: &Image, offsets: &BTreeMap<String, usize>, functions: &[usize]) -> Result<(), String> {
+    let (first, _) = offsets.iter().next().ok_or("no colour tokens")?;
     let mut best = 0;
-    for function in functions {
-        let Some(body) = code::function(image, function) else { continue };
+    for &function in functions {
+        let body = code::function(image, function).ok_or("colour lookup is unmapped")?;
+        if !body.iter().any(|ins| {
+            ins.code() == Code::Lea_r64_m && ins.is_ip_rel_memory_operand()
+                && image.read(ins.ip_rel_memory_address() as usize, first.len()) == Some(first.as_bytes())
+        }) {
+            return Err("colour lookup changed".into());
+        }
         let mut checked = 0;
         for (at, load) in body.iter().enumerate() {
             if load.code() != Code::Lea_r64_m || !load.is_ip_rel_memory_operand() {
@@ -1361,7 +1378,7 @@ mod tests {
                 },
             );
             let found = find_sites(&anchors);
-            let plan = plan(&image, &found.init, &found.sync, &found.update_sat)
+            let plan = plan(&image, &found.init, &found.sync, &found.update_sat, &found.lookups)
                 .unwrap_or_else(|why| panic!("{}: {why}", exe.display()));
             assert!(plan.refresh_windows.is_some(), "{}: App::refresh_windows was not located", exe.display());
             assert!(plan.finish_update.is_some(), "{}: App::finish_update was not located", exe.display());

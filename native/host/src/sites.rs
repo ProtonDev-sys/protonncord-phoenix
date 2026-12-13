@@ -11,7 +11,8 @@ use crate::{
     spotify, translation, window,
 };
 use protoncord_hook::Image;
-use std::{fmt::Write as _, fs, path::Path};
+use std::{fmt::Write as _, io, path::Path, time::Duration};
+use crate::compatibility::{self, check, task};
 
 /// A search result: the address, or why it was not found.
 pub(crate) type Site = Result<usize, String>;
@@ -35,6 +36,10 @@ pub(crate) struct Sites {
     pub(crate) theme_init: Site,
     pub(crate) theme_sync: Site,
     pub(crate) theme_update_sat: Site,
+    /// Variable-length candidate sets found with the full search index.
+    /// The plan validates the actual instructions and relationships again.
+    pub(crate) theme_lookups: Vec<usize>,
+    pub(crate) composer_references: Vec<usize>,
     pub(crate) composer_render: Site,
     pub(crate) composer_when_apps: Site,
     pub(crate) composer_apps_closure: Site,
@@ -107,7 +112,7 @@ pub(crate) struct Sites {
     pub(crate) tweaks: Vec<Site>,
 }
 
-const FORMAT: &str = "protoncord-sites 31";
+const FORMAT: &str = "protoncord-sites 33";
 const NAMES: [&str; 78] = [
     "label",
     "visibility",
@@ -195,11 +200,20 @@ pub(crate) fn fixed_names() -> &'static [&'static str] {
     &NAMES
 }
 
-fn selected_site<T>(group: Option<&T>, field: impl FnOnce(&T) -> &Site) -> Site {
-    group
-        .map(field)
-        .cloned()
-        .unwrap_or_else(|| Err("not selected at startup".into()))
+fn group<T>(selected: bool, find: impl FnOnce() -> T + std::panic::UnwindSafe) -> Result<T, String> {
+    if selected {
+        check(|| Ok(find()))
+    } else {
+        Err("not selected at startup".into())
+    }
+}
+
+fn selected_site<T>(group: &Result<T, String>, field: impl FnOnce(&T) -> &Site) -> Site {
+    group.as_ref().map_err(Clone::clone).and_then(|sites| field(sites).clone())
+}
+
+fn pair(find: impl FnOnce() -> (Site, Site) + std::panic::UnwindSafe) -> (Site, Site) {
+    group(true, find).unwrap_or_else(|error| (Err(error.clone()), Err(error)))
 }
 
 impl Sites {
@@ -232,129 +246,55 @@ impl Sites {
         let _calls = image.index_search(&patterns, &needles);
         let anchors = settings::Anchors::new(image, ui);
 
-        let parallel = protoncord_hook::image::parallel_enabled();
         let (
             (upload, switch, theme, comp, markdown, translation, spotify, blocked, send_rest, send_executor),
-            (label, visibility, section, style_debug, sidebar_call, refresh_check, send_body, quest_bar, bounty_bar, quest_home, button_render, font_resolve, viewer_content, edit_text),
+            (label, visibility, section, style_debug, sidebar_call, refresh_check, send_body, quest_bar,
+                bounty_bar, quest_home, button_render, font_resolve, viewer_content, edit_text),
             tweaks,
-        ) = if parallel {
-            std::thread::scope(|scope| {
-                let tweaks_h = scope.spawn(|| crate::tweaks::find(image));
-                let blocked_h = scope.spawn(|| blocked_messages::find(&anchors));
-                let comp_h = scope.spawn(|| ui.messaging.then(|| composer::find_sites(&anchors)));
-                let tr_h = scope.spawn(|| ui.translation.then(|| translation::find(&anchors)));
-                let spotify_h = scope.spawn(|| spotify::find(&anchors));
-                let theme_h = scope.spawn(|| ui.theme.then(|| palette::find_sites(&anchors)));
-                let misc_h = scope.spawn(|| {
-                    (
-                        settings::find_label(&anchors),
-                        settings::find_visibility(image),
-                        settings::find_section(&anchors),
-                        settings::find_style_debug(&anchors),
-                        settings::find_sidebar_call(image),
-                        window::find_refresh_check(image),
-                        send::find_body(&anchors),
-                        quests::find(&anchors, quests::ANCHOR),
-                        quests::find(&anchors, quests::BOUNTY_ANCHOR),
-                        quests::find_home(&anchors),
-                        settings::find_button_render(&anchors),
-                        if ui.theme {
-                            crate::fonts::find(&anchors)
-                        } else {
-                            Err("not selected at startup".into())
-                        },
-                        if ui.messaging {
-                            projection::find_viewer(&anchors)
-                        } else {
-                            Err("not selected at startup".into())
-                        },
-                        if ui.messaging {
-                            editing::find(image)
-                        } else {
-                            Err("not selected at startup".into())
-                        },
-                    )
-                });
-                let upload = settings::find_upload_row(&anchors);
-                let switch = settings::find_switch_row(&anchors);
-                let markdown = ui.messaging.then(|| reveal::find_markdown(&anchors));
-                let send_rest = send::find_rest(&anchors);
-                let send_executor = send::find_executor(image, &send_rest);
-                (
-                    (
-                        upload,
-                        switch,
-                        theme_h.join().unwrap(),
-                        comp_h.join().unwrap(),
-                        markdown,
-                        tr_h.join().unwrap(),
-                        spotify_h.join().unwrap(),
-                        blocked_h.join().unwrap(),
-                        send_rest,
-                        send_executor,
-                    ),
-                    misc_h.join().unwrap(),
-                    tweaks_h.join().unwrap(),
-                )
-            })
-        } else {
-            let upload = settings::find_upload_row(&anchors);
-            let switch = settings::find_switch_row(&anchors);
-            let theme = ui.theme.then(|| palette::find_sites(&anchors));
-            let comp = ui.messaging.then(|| composer::find_sites(&anchors));
-            let markdown = ui.messaging.then(|| reveal::find_markdown(&anchors));
-            let translation = ui.translation.then(|| translation::find(&anchors));
-            let spotify = spotify::find(&anchors);
-            let blocked = blocked_messages::find(&anchors);
-            let send_rest = send::find_rest(&anchors);
-            let send_executor = send::find_executor(image, &send_rest);
-            let misc = (
-                settings::find_label(&anchors),
-                settings::find_visibility(image),
-                settings::find_section(&anchors),
-                settings::find_style_debug(&anchors),
-                settings::find_sidebar_call(image),
-                window::find_refresh_check(image),
-                send::find_body(&anchors),
-                quests::find(&anchors, quests::ANCHOR),
-                quests::find(&anchors, quests::BOUNTY_ANCHOR),
-                quests::find_home(&anchors),
-                settings::find_button_render(&anchors),
-                if ui.theme {
-                    crate::fonts::find(&anchors)
-                } else {
-                    Err("not selected at startup".into())
-                },
-                if ui.messaging {
-                    projection::find_viewer(&anchors)
-                } else {
-                    Err("not selected at startup".into())
-                },
-                if ui.messaging {
-                    editing::find(image)
-                } else {
-                    Err("not selected at startup".into())
-                },
-            );
-            let tweaks = crate::tweaks::find(image);
+        ) = std::thread::scope(|scope| {
+            let tweaks = task(scope, || crate::tweaks::find(image));
+            let blocked = task(scope, || group(true, || blocked_messages::find(&anchors)));
+            let comp = task(scope, || group(ui.messaging, || composer::find_sites(&anchors)));
+            let translation = task(scope, || group(ui.translation, || translation::find(&anchors)));
+            let spotify = task(scope, || group(true, || spotify::find(&anchors)));
+            let theme = task(scope, || group(ui.theme, || palette::find_sites(&anchors)));
+            let misc = task(scope, || (
+                check(|| settings::find_label(&anchors)),
+                check(|| settings::find_visibility(image)),
+                check(|| settings::find_section(&anchors)),
+                check(|| settings::find_style_debug(&anchors)),
+                check(|| settings::find_sidebar_call(image)),
+                check(|| window::find_refresh_check(image)),
+                check(|| send::find_body(&anchors)),
+                check(|| quests::find(&anchors, quests::ANCHOR)),
+                check(|| quests::find(&anchors, quests::BOUNTY_ANCHOR)),
+                check(|| quests::find_home(&anchors)),
+                check(|| settings::find_button_render(&anchors)),
+                group(ui.theme, || crate::fonts::find(&anchors)).flatten(),
+                group(ui.messaging, || projection::find_viewer(&anchors)).flatten(),
+                group(ui.messaging, || editing::find(image)).flatten(),
+            ));
+            let upload = check(|| settings::find_upload_row(&anchors));
+            let switch = check(|| settings::find_switch_row(&anchors));
+            let markdown = group(ui.messaging, || reveal::find_markdown(&anchors));
+            let send_rest = check(|| send::find_rest(&anchors));
+            let send_executor = check(|| send::find_executor(image, &send_rest));
             (
-                (upload, switch, theme, comp, markdown, translation, spotify, blocked, send_rest, send_executor),
-                misc,
-                tweaks,
+                (upload, switch, theme(), comp(), markdown, translation(), spotify(), blocked(), send_rest, send_executor),
+                misc(),
+                tweaks(),
             )
-        };
+        });
 
-        let row_site = if let Some(ref tr) = translation {
-            tr.row.clone()
-        } else if ui.messaging {
-            projection::find_row(&anchors)
-        } else {
-            Err("not selected at startup".into())
+        let row_site = match &translation {
+            Ok(tr) => tr.row.clone(),
+            Err(_) if ui.messaging => check(|| projection::find_row(&anchors)),
+            Err(error) => Err(error.clone()),
         };
-        let proj = ui.messaging.then(|| {
-            let content = match translation {
-                Some(ref tr) => tr.content.clone(),
-                None => projection::find_content(&anchors),
+        let proj = group(ui.messaging, || {
+            let content = match &translation {
+                Ok(tr) => tr.content.clone(),
+                Err(_) => projection::find_content(&anchors),
             };
             projection::find(&anchors, row_site.clone(), content)
         });
@@ -373,82 +313,84 @@ impl Sites {
             sidebar_call,
             refresh_check,
             send_body,
-            send_serializer: send::find_serializer(&anchors, &send_executor),
+            send_serializer: check(|| send::find_serializer(&anchors, &send_executor)),
             send_rest,
             send_executor,
-            theme_init: selected_site(theme.as_ref(), |sites| &sites.init),
-            theme_sync: selected_site(theme.as_ref(), |sites| &sites.sync),
-            theme_update_sat: selected_site(theme.as_ref(), |sites| &sites.update_sat),
-            composer_render: selected_site(comp.as_ref(), |sites| &sites.render),
-            composer_when_apps: selected_site(comp.as_ref(), |sites| &sites.when_apps),
-            composer_apps_closure: selected_site(comp.as_ref(), |sites| &sites.apps_closure),
-            composer_sticker_closure: selected_site(comp.as_ref(), |sites| &sites.sticker_closure),
-            composer_send_closure: selected_site(comp.as_ref(), |sites| &sites.send_closure),
-            composer_reply_mention: selected_site(comp.as_ref(), |sites| &sites.reply_mention),
-            markdown_parse: selected_site(markdown.as_ref(), |sites| &sites.0),
-            markdown_old: selected_site(markdown.as_ref(), |sites| &sites.1),
+            theme_init: selected_site(&theme, |sites| &sites.init),
+            theme_sync: selected_site(&theme, |sites| &sites.sync),
+            theme_update_sat: selected_site(&theme, |sites| &sites.update_sat),
+            theme_lookups: theme.as_ref().map(|sites| sites.lookups.clone()).unwrap_or_default(),
+            composer_references: comp.as_ref().map(|sites| sites.apps_references.clone()).unwrap_or_default(),
+            composer_render: selected_site(&comp, |sites| &sites.render),
+            composer_when_apps: selected_site(&comp, |sites| &sites.when_apps),
+            composer_apps_closure: selected_site(&comp, |sites| &sites.apps_closure),
+            composer_sticker_closure: selected_site(&comp, |sites| &sites.sticker_closure),
+            composer_send_closure: selected_site(&comp, |sites| &sites.send_closure),
+            composer_reply_mention: selected_site(&comp, |sites| &sites.reply_mention),
+            markdown_parse: selected_site(&markdown, |sites| &sites.0),
+            markdown_old: selected_site(&markdown, |sites| &sites.1),
             quest_bar,
             bounty_bar,
             quest_home,
-            translation_menu: selected_site(translation.as_ref(), |sites| &sites.menu),
-            translation_content: selected_site(translation.as_ref(), |sites| &sites.content),
+            translation_menu: selected_site(&translation, |sites| &sites.menu),
+            translation_content: selected_site(&translation, |sites| &sites.content),
             translation_row: row_site,
-            menu_user: selected_site(translation.as_ref(), |sites| &sites.others[0]),
-            menu_channel: selected_site(translation.as_ref(), |sites| &sites.others[1]),
-            menu_guild: selected_site(translation.as_ref(), |sites| &sites.others[2]),
-            menu_role: selected_site(translation.as_ref(), |sites| &sites.others[3]),
-            menu_profile_role: selected_site(translation.as_ref(), |sites| &sites.others[4]),
-            message_parse: selected_site(proj.as_ref(), |sites| &sites.parse_message),
-            message_drop: selected_site(proj.as_ref(), |sites| &sites.drop_message),
-            message_clone: selected_site(proj.as_ref(), |sites| &sites.clone_message),
-            arc_message_new: selected_site(proj.as_ref(), |sites| &sites.arc_message_new),
-            arc_prepared_new: selected_site(proj.as_ref(), |sites| &sites.arc_prepared_new),
+            menu_user: selected_site(&translation, |sites| &sites.others[0]),
+            menu_channel: selected_site(&translation, |sites| &sites.others[1]),
+            menu_guild: selected_site(&translation, |sites| &sites.others[2]),
+            menu_role: selected_site(&translation, |sites| &sites.others[3]),
+            menu_profile_role: selected_site(&translation, |sites| &sites.others[4]),
+            message_parse: selected_site(&proj, |sites| &sites.parse_message),
+            message_drop: selected_site(&proj, |sites| &sites.drop_message),
+            message_clone: selected_site(&proj, |sites| &sites.clone_message),
+            arc_message_new: selected_site(&proj, |sites| &sites.arc_message_new),
+            arc_prepared_new: selected_site(&proj, |sites| &sites.arc_prepared_new),
             viewer_content,
             edit_text,
-            spotify_pause: spotify.auto_pause,
-            spotify_premium: spotify.premium,
-            blocked_spam_redaction: blocked.spam_redaction,
-            blocked_build_timeline: blocked.build_timeline,
-            blocked_as_slices: blocked.as_slices,
-            blocked_timeline_tick: blocked.timeline_tick,
-            blocked_prepare_row: blocked.prepare_row,
-            blocked_rel_type: blocked.rel_type,
-            blocked_is_ignored: blocked.is_ignored,
-            blocked_update_read_state: blocked.update_read_state,
-            blocked_update_last_msg: blocked.update_last_msg,
-            blocked_update_dm_unread: blocked.update_dm_unread,
-            blocked_should_notify: blocked.should_notify,
-            blocked_should_sound: blocked.should_sound,
-            blocked_user_serialize: blocked.user_serialize,
-            blocked_reply_quote: blocked.reply_quote,
-            blocked_reply_call: blocked.reply_call,
+            spotify_pause: selected_site(&spotify, |sites| &sites.auto_pause),
+            spotify_premium: selected_site(&spotify, |sites| &sites.premium),
+            blocked_spam_redaction: selected_site(&blocked, |sites| &sites.spam_redaction),
+            blocked_build_timeline: selected_site(&blocked, |sites| &sites.build_timeline),
+            blocked_as_slices: selected_site(&blocked, |sites| &sites.as_slices),
+            blocked_timeline_tick: selected_site(&blocked, |sites| &sites.timeline_tick),
+            blocked_prepare_row: selected_site(&blocked, |sites| &sites.prepare_row),
+            blocked_rel_type: selected_site(&blocked, |sites| &sites.rel_type),
+            blocked_is_ignored: selected_site(&blocked, |sites| &sites.is_ignored),
+            blocked_update_read_state: selected_site(&blocked, |sites| &sites.update_read_state),
+            blocked_update_last_msg: selected_site(&blocked, |sites| &sites.update_last_msg),
+            blocked_update_dm_unread: selected_site(&blocked, |sites| &sites.update_dm_unread),
+            blocked_should_notify: selected_site(&blocked, |sites| &sites.should_notify),
+            blocked_should_sound: selected_site(&blocked, |sites| &sites.should_sound),
+            blocked_user_serialize: selected_site(&blocked, |sites| &sites.user_serialize),
+            blocked_reply_quote: selected_site(&blocked, |sites| &sites.reply_quote),
+            blocked_reply_call: selected_site(&blocked, |sites| &sites.reply_call),
             deferred_any: Err("not searched for".into()),
             hitbox_insert: Err("not searched for".into()),
             button_render,
             button_size: Err("not searched for".into()),
             font_resolve,
-            native_select_row: settings::native::find_select_row(&anchors),
-            native_long_select_row: settings::native::find_long_select_row(&anchors),
-            native_long_hint_row: settings::native::find_long_hint_row(&anchors),
-            native_field_row: settings::native::find_field_row(&anchors),
+            native_select_row: check(|| settings::native::find_select_row(&anchors)),
+            native_long_select_row: check(|| settings::native::find_long_select_row(&anchors)),
+            native_long_hint_row: check(|| settings::native::find_long_hint_row(&anchors)),
+            native_field_row: check(|| settings::native::find_field_row(&anchors)),
             native_state_new: Err("not searched for".into()),
             native_state_insert: Err("not searched for".into()),
             native_state_hint: Err("not searched for".into()),
-            native_text_row: settings::native::find_text_row(&anchors),
-            native_hint_row: settings::native::find_hint_row(&anchors),
-            native_picker_row: settings::native::find_picker_row(&anchors),
+            native_text_row: check(|| settings::native::find_text_row(&anchors)),
+            native_hint_row: check(|| settings::native::find_hint_row(&anchors)),
+            native_picker_row: check(|| settings::native::find_picker_row(&anchors)),
             native_picker_new: Err("not searched for".into()),
-            native_slider_row: settings::native::find_slider_row(&anchors),
+            native_slider_row: check(|| settings::native::find_slider_row(&anchors)),
             native_slider_new: Err("not searched for".into()),
             tweaks,
         };
-        (sites.native_state_new, sites.native_state_insert) = settings::native::find_state(image);
-        sites.native_state_hint = sites.native_state_new.clone().and_then(|made| settings::native::find_state_hint(image, made));
-        sites.native_picker_new = settings::native::find_picker_new(image);
-        sites.native_slider_new = settings::native::find_slider_new(image);
+        (sites.native_state_new, sites.native_state_insert) = pair(|| settings::native::find_state(image));
+        sites.native_state_hint = sites.native_state_new.clone().and_then(|made| check(|| settings::native::find_state_hint(image, made)));
+        sites.native_picker_new = check(|| settings::native::find_picker_new(image));
+        sites.native_slider_new = check(|| settings::native::find_slider_new(image));
         // These start from the page builders, which the sites above place.
-        (sites.deferred_any, sites.hitbox_insert) = settings::find_overlay(image, &sites);
-        sites.button_size = settings::find_button_size(image, &sites);
+        (sites.deferred_any, sites.hitbox_insert) = pair(|| settings::find_overlay(image, &sites));
+        sites.button_size = check(|| settings::find_button_size(image, &sites));
         sites
     }
 
@@ -535,7 +477,11 @@ impl Sites {
         ]
     }
 
-    fn from_fields(mut fields: impl Iterator<Item = Site>) -> Option<Self> {
+    fn from_fields(
+        mut fields: impl Iterator<Item = Site>,
+        theme_lookups: Vec<usize>,
+        composer_references: Vec<usize>,
+    ) -> Option<Self> {
         let mut next = || fields.next();
         Some(Self {
             label: next()?,
@@ -555,6 +501,8 @@ impl Sites {
             theme_init: next()?,
             theme_sync: next()?,
             theme_update_sat: next()?,
+            theme_lookups,
+            composer_references,
             composer_render: next()?,
             composer_when_apps: next()?,
             composer_apps_closure: next()?,
@@ -621,86 +569,150 @@ impl Sites {
     }
 }
 
-/// The size and modification time of the file at `path`.
-fn file_identity(path: std::io::Result<std::path::PathBuf>) -> String {
-    path.and_then(fs::metadata)
-        .map(|metadata| {
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |time| time.as_nanos());
-            format!("{:x}-{modified:x}", metadata.len())
-        })
-        .unwrap_or_default()
+const MAX_CACHE: usize = 64 * 1024;
+const RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Miss {
+    New,
+    Invalid,
+    Retry,
 }
 
-/// What identifies a Phoenix build and the ProtonCord host searching it:
-/// Phoenix's PE header fields and executable file, and the host DLL file.
-/// A new host re-searches, so a locator fixed in a newer ProtonCord is not
-/// hidden by a cached "not found".
-pub(crate) fn build_key(image: &Image) -> String {
-    let (timestamp, checksum, size) = image.build();
-    let phoenix = file_identity(std::env::current_exe());
-    let host = file_identity(
-        crate::module_path().ok_or_else(|| std::io::Error::other("host path unavailable")),
-    );
-    format!("{timestamp:08x}-{checksum:08x}-{size:x}-{phoenix}-{host}")
+pub(crate) struct Cached {
+    pub(crate) sites: Sites,
+    pub(crate) checks: String,
+    incomplete: bool,
 }
 
-/// Cached sites for this build, if the cache file describes it.
-pub(crate) fn load(path: &Path, image: &Image, key: &str) -> Option<Sites> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
+impl Cached {
+    fn expired(&self, age: Option<Duration>) -> bool {
+        self.incomplete && age.is_none_or(|age| age >= RETRY_AFTER)
+    }
+}
+
+/// Cache hits still need every feature's normal checks. Missing sites and
+/// failed checks are retried periodically, not on every single restart.
+pub(crate) fn load(path: &Path, image: &Image, key: &str) -> Result<Cached, Miss> {
+    let bytes = compatibility::read(path, MAX_CACHE).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => Miss::New,
+        _ => Miss::Invalid,
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| Miss::Invalid)?;
+    let cached = parse(text, image, key).ok_or(Miss::Invalid)?;
+    if cached.incomplete {
+        let age = path.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok());
+        if cached.expired(age) {
+            return Err(Miss::Retry);
+        }
+    }
+    Ok(cached)
+}
+
+fn cache_address(image: &Image, name: &str, rva: usize) -> Option<usize> {
+    let address = image.base().checked_add(rva)?;
+    // Button size is a layout offset checked by the settings plan. Older
+    // builds use a group of zeroes for the absent member list layout.
+    // Real addresses must be in a section, not the header or a gap.
+    let marker = rva == 0 && crate::member_rows::ROWS_TWEAK.sites.contains(&name);
+    (rva < image.build().2 as usize && (marker || name == "button_size" || image.read(address, 1).is_some()))
+        .then_some(address)
+}
+
+fn valid_markers(image: &Image, sites: &Sites) -> bool {
+    let group = crate::member_rows::ROWS_TWEAK.sites;
+    let markers = crate::tweaks::names().zip(&sites.tweaks)
+        .filter(|(name, site)| group.contains(name) && site.as_ref().ok() == Some(&image.base()))
+        .count();
+    markers == 0 || markers == group.len()
+}
+
+/// Every candidate is saved as an image-relative offset. Never accept a
+/// partial list, a duplicate or a location outside executable sections.
+fn parse_locations(line: &str, name: &str, image: &Image) -> Option<Vec<usize>> {
+    let mut parts = line.split(' ');
+    if parts.next()? != name {
+        return None;
+    }
+    let count = parts.next()?.parse::<usize>().ok()?;
+    let mut locations = Vec::new();
+    for part in parts {
+        let address = image.base().checked_add(usize::from_str_radix(part, 16).ok()?)?;
+        if !image.is_code(address) || locations.last().is_some_and(|last| *last >= address) {
+            return None;
+        }
+        locations.push(address);
+    }
+    (locations.len() == count).then_some(locations)
+}
+
+pub(crate) fn parse(text: &str, image: &Image, key: &str) -> Option<Cached> {
+    let mut lines = compatibility::verified(text)?.lines();
     if lines.next()? != FORMAT || lines.next()?.strip_prefix("build ")? != key {
         return None;
     }
-    let names: Vec<&str> = NAMES.iter().copied().chain(crate::tweaks::names()).collect();
-    let values = names.iter().zip(&mut lines).map(|(name, line)| {
-        let value = line.strip_prefix(name)?.strip_prefix(' ')?;
-        Some(match value {
-            "-" => Err(format!("{name} is not in this Phoenix build")),
-            hex => Ok(image
-                .base()
-                .checked_add(usize::from_str_radix(hex, 16).ok()?)?),
-        })
-    });
-    let values: Option<Vec<Site>> = values.collect();
-    if lines.next().is_some() || values.as_ref().is_none_or(|values| values.len() != names.len()) {
+    let checks = lines.next()?.strip_prefix("checks ")?;
+    if checks.is_empty() || !checks.bytes().all(|b| matches!(b, b'0' | b'1')) {
         return None;
     }
-    Sites::from_fields(values?.into_iter())
+    let theme_lookups = parse_locations(lines.next()?, "theme-lookups", image)?;
+    let composer_references = parse_locations(lines.next()?, "composer-references", image)?;
+    let mut incomplete = checks.contains('0');
+    let mut values = Vec::new();
+    for name in NAMES.iter().copied().chain(crate::tweaks::names()) {
+        let value = lines.next()?.strip_prefix(name)?.strip_prefix(' ')?;
+        values.push(match value {
+            "-" => {
+                incomplete = true;
+                Err(format!("{name} is not in this Phoenix build"))
+            }
+            hex => Ok(cache_address(image, name, usize::from_str_radix(hex, 16).ok()?)?),
+        });
+    }
+    if lines.next().is_some() {
+        return None;
+    }
+    let sites = Sites::from_fields(values.into_iter(), theme_lookups, composer_references)?;
+    valid_markers(image, &sites).then(|| Cached { sites, checks: checks.to_owned(), incomplete })
 }
 
-/// Formats `sites` as a cache file for this build without touching the
-/// filesystem, so the write can be deferred off the loader path.
-pub(crate) fn format(image: &Image, key: &str, sites: &Sites) -> String {
-    let mut text = format!("{FORMAT}\nbuild {key}\n");
+/// Formats a complete snapshot without touching disk. The worker writes it
+/// after startup. Never convert a bad address into a cached "not found".
+pub(crate) fn format(image: &Image, key: &str, sites: &Sites, checks: &str) -> Option<String> {
+    let mut text = format!("{FORMAT}\nbuild {key}\nchecks {checks}\n");
+    for (name, locations) in [
+        ("theme-lookups", &sites.theme_lookups),
+        ("composer-references", &sites.composer_references),
+    ] {
+        write!(text, "{name} {}", locations.len()).ok()?;
+        if !locations.is_sorted_by(|a, b| a < b) {
+            return None;
+        }
+        for &address in locations {
+            if !image.is_code(address) {
+                return None;
+            }
+            write!(text, " {:x}", address.checked_sub(image.base())?).ok()?;
+        }
+        text.push('\n');
+    }
     let names = NAMES.iter().copied().chain(crate::tweaks::names());
     let fields = sites.fields().into_iter().chain(&sites.tweaks);
+    if sites.tweaks.len() != crate::tweaks::names().count() || !valid_markers(image, sites) {
+        return None;
+    }
     for (name, site) in names.zip(fields) {
-        let _ = match site {
-            Ok(address) => match address.checked_sub(image.base()) {
-                Some(rva) => writeln!(text, "{name} {rva:x}"),
-                None => writeln!(text, "{name} -"),
-            },
-            Err(_) => writeln!(text, "{name} -"),
-        };
+        match site {
+            Ok(address) => {
+                let rva = address.checked_sub(image.base())?;
+                cache_address(image, name, rva)?;
+                writeln!(text, "{name} {rva:x}").ok()?;
+            }
+            Err(_) => writeln!(text, "{name} -").ok()?,
+        }
     }
-    text
-}
-
-/// Persists formatted site cache contents to `path`. Failure only costs the
-/// next launch a scan.
-pub(crate) fn write(path: &Path, text: &str) {
-    if let Some(directory) = path.parent() {
-        let _ = fs::create_dir_all(directory);
-    }
-    // Write beside the target and rename, so a reader never sees half a file.
-    let partial = path.with_extension(format!("{}.partial", std::process::id()));
-    if fs::write(&partial, text).is_ok() && fs::rename(&partial, path).is_err() {
-        let _ = fs::remove_file(&partial);
-    }
+    let text = compatibility::checked(&text);
+    (text.len() <= MAX_CACHE).then_some(text)
 }
 
 #[cfg(test)]
@@ -708,51 +720,174 @@ mod tests {
     use super::{NAMES, Sites};
     use protoncord_hook::Image;
 
+    fn sample(image: &Image) -> Sites {
+        let count = NAMES.len() + crate::tweaks::names().count();
+        let section = image.sections().iter().find(|s| s.executable && s.len > count).unwrap();
+        Sites::from_fields(
+            (0..count).map(|offset| Ok(section.address + offset)),
+            vec![section.address, section.address + 1],
+            vec![section.address + 2],
+        ).unwrap()
+    }
+
+    #[test]
+    fn cache_rejects_damage_wrong_build_and_invalid_locations_before_planning() {
+        let image = Image::main_module().unwrap();
+        let mut sites = sample(&image);
+        let text = super::format(&image, "stable", &sites, "11").unwrap();
+        let parse = |text: &str| super::parse(text, &image, "stable");
+        let backup = parse(&text).unwrap();
+        assert_eq!(backup.sites.fields(), sites.fields());
+        assert_eq!(backup.sites.tweaks, sites.tweaks);
+        assert_eq!(backup.sites.theme_lookups, sites.theme_lookups);
+        assert_eq!(backup.sites.composer_references, sites.composer_references);
+        assert!(!backup.expired(None));
+        assert!(super::parse(&text, &image, "canary").is_none());
+        let label = format!("label {:x}", sites.label.clone().unwrap() - image.base());
+        assert!(parse(&text.replace(&label, "label 2")).is_none());
+        assert!(parse(&text[..text.len() - 1]).is_none());
+        let payload = crate::compatibility::verified(&text).unwrap();
+        for wrong in ["wrong 1", "label 0", "label 2", "label ffffffffffffffff", "label xyz", "label 1\nextra 1"] {
+            assert!(parse(&crate::compatibility::checked(&payload.replace(&label, wrong))).is_none());
+        }
+        let lookups = payload.lines().find(|line| line.starts_with("theme-lookups ")).unwrap();
+        let first = sites.theme_lookups[0] - image.base();
+        for bad in ["theme-lookups 1 0".to_owned(), format!("theme-lookups 2 {first:x}"), format!("theme-lookups 2 {first:x} {first:x}")] {
+            assert!(parse(&crate::compatibility::checked(&payload.replace(lookups, &bad))).is_none());
+        }
+        sites.label = Ok(image.base() + image.build().2 as usize);
+        assert!(super::format(&image, "stable", &sites, "11").is_none());
+        sites.label = Ok(image.base() - 1);
+        assert!(super::format(&image, "stable", &sites, "11").is_none());
+    }
+
+    #[test]
+    fn old_member_list_markers_must_be_complete_and_confined_to_their_group() {
+        let image = Image::main_module().unwrap();
+        let mut sites = sample(&image);
+        let group = crate::member_rows::ROWS_TWEAK.sites;
+        let mut changed = 0;
+        for (index, name) in crate::tweaks::names().enumerate() {
+            if group.contains(&name) {
+                sites.tweaks[index] = Ok(image.base());
+                changed += 1;
+                if changed < group.len() {
+                    assert!(super::format(&image, "older", &sites, "11").is_none());
+                }
+            }
+        }
+        assert_eq!(changed, group.len());
+        let text = super::format(&image, "older", &sites, "11").unwrap();
+        assert_eq!(super::parse(&text, &image, "older").unwrap().sites.tweaks, sites.tweaks);
+        sites.label = Ok(image.base());
+        assert!(super::format(&image, "older", &sites, "11").is_none());
+    }
+
+    #[test]
+    fn disk_cache_distinguishes_first_launch_damage_and_a_due_retry() {
+        use super::Miss;
+        use std::{fs, time::SystemTime};
+        let image = Image::main_module().unwrap();
+        let root = std::env::temp_dir().join(format!("pc-sites-cache-{}", std::process::id()));
+        let path = root.join("sites.txt");
+        let load = || super::load(&path, &image, "build");
+        assert_eq!(load().err(), Some(Miss::New));
+        let mut sites = sample(&image);
+        let old = SystemTime::now() - super::RETRY_AFTER - std::time::Duration::from_secs(1);
+        for incomplete in [false, true] {
+            if incomplete {
+                sites.viewer_content = Err("unavailable".into());
+            }
+            let text = super::format(&image, "build", &sites, "11").unwrap();
+            crate::compatibility::write(&path, text.as_bytes()).unwrap();
+            assert!(load().is_ok());
+            assert_eq!(super::load(&path, &image, "other").err(), Some(Miss::Invalid));
+            fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+            assert_eq!(load().err(), incomplete.then_some(Miss::Retry));
+        }
+        fs::write(&path, b"truncated").unwrap();
+        assert_eq!(load().err(), Some(Miss::Invalid));
+        fs::write(&path, vec![b'x'; super::MAX_CACHE + 1]).unwrap();
+        assert_eq!(load().err(), Some(Miss::Invalid));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn degraded_cache_retries_without_repeating_the_search_each_launch() {
+        let image = Image::main_module().unwrap();
+        let mut sites = sample(&image);
+        for bits in ["01", "11"] {
+            if bits == "11" {
+                sites.label = Err("missing".into());
+            }
+            let text = super::format(&image, "build", &sites, bits).unwrap();
+            let cached = super::parse(&text, &image, "build").unwrap();
+            assert_eq!(cached.checks, bits);
+            assert!(!cached.expired(Some(std::time::Duration::from_secs(60))));
+            assert!(cached.expired(Some(super::RETRY_AFTER)));
+            assert!(cached.expired(None));
+        }
+    }
+
     /// The send gates call Phoenix's functions on with the arguments they
     /// declare. One more in a new build, and the function reads it from
     /// wherever the gate left the stack: 2.0.100863's request builder then
     /// built requests without the account's authorization now and then.
-    #[test]
-    fn the_send_gates_pass_on_every_argument_of_the_installed_phoenix() {
-        let Some(path) = protoncord_hook::builds::installed() else { return };
-        let image = Image::open(&path, None).expect("the installed Phoenix");
-        let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
-        let sites = Sites::find(&image, ui);
+    fn check_arguments(image: &Image, sites: &Sites, failures: &mut Vec<String>, target: &str) {
         for (name, site, passes) in [
             ("message body builder", &sites.send_body, 4),
             ("REST request builder", &sites.send_rest, 5),
             ("REST executor", &sites.send_executor, 4),
             ("request body serializer", &sites.send_serializer, 4),
         ] {
-            let site = site.clone().unwrap_or_else(|why| panic!("{name}: {why}"));
-            let takes = protoncord_hook::arguments::arguments(&image, site)
-                .unwrap_or_else(|| panic!("the arguments of the {name} cannot be read"));
-            eprintln!("the {name} takes {takes} arguments; its gate passes on {passes}");
-            assert!(takes <= passes, "the {name} takes {takes} arguments and its gate passes on {passes}");
+            let Some(site) = site.as_ref().ok() else { continue };
+            match protoncord_hook::arguments::arguments(image, *site) {
+                Some(takes) if takes <= passes => {}
+                Some(takes) => failures.push(format!("{target}: {name} takes {takes} arguments, gate forwards {passes}")),
+                None => failures.push(format!("{target}: cannot check the arguments of {name}")),
+            }
         }
     }
 
-    /// Runs the whole search against the Phoenix of every target kept on disk
-    /// (see `protoncord_hook::builds`), and the installed Phoenix, and prints
-    /// which sites each finds and which features' checks pass. The installed
-    /// Phoenix, which is what runs, must find every site and pass every
-    /// check, and where none is installed the Windows x64 build kept
-    /// offline must; the other offline builds are reported, and
-    /// docs/platforms.md says what each lacks. The builds kept offline are
-    /// older than what is installed, and have none of the controls Discord
-    /// has made since. Reading the newest offline must find what the
-    /// Windows loader's mapping does.
+    /// The installed build and an explicitly supplied candidate must pass
+    /// every check. Archived builds exercise compatibility and cache
+    /// round trips even when they predate one of Discord's features.
     #[test]
     fn locates_every_target_build() {
-        let mut builds = protoncord_hook::builds::all();
-        let installed = protoncord_hook::builds::installed();
-        let runs = if installed.is_some() { "installed" } else { "win-x64" };
-        builds.extend(installed.map(|path| ("installed".to_owned(), path)));
+        use protoncord_hook::builds;
+        let installed = builds::installed();
+        let candidate = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from);
+        let mut builds: Vec<_> = builds::all().into_iter().map(|(target, path)| {
+            let required = target == "win-x64" && installed.is_none() && candidate.is_none();
+            (target, path, required)
+        }).collect();
+        for (version, path) in builds::windows_history() {
+            if !builds.iter().any(|(_, other, _)| *other == path) {
+                builds.push((format!("win-x64/{version}"), path, false));
+            }
+        }
+        for (name, path) in [("installed", installed), ("candidate", candidate)] {
+            if let Some(path) = path {
+                if let Some((_, _, required)) = builds.iter_mut().find(|(_, other, _)| *other == path) {
+                    *required = true;
+                } else {
+                    builds.push((name.to_owned(), path, true));
+                }
+            }
+        }
+        if builds.is_empty() {
+            eprintln!("no Phoenix images on disk, skipping the offline compatibility matrix");
+            return;
+        }
         let ui = crate::startup::UiFeatures { messaging: true, translation: true, theme: true };
-        let mut rows: Vec<(String, Vec<Result<usize, String>>)> = Vec::new();
+        let mut reference = None;
         let mut failures = Vec::new();
-        for (target, path) in &builds {
+        for (target, path, required) in &builds {
             let image = Image::open(path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            if *required {
+                assert_eq!(image.format(), protoncord_hook::Format::Pe, "{target}: expected Windows PE");
+                assert_eq!(image.arch(), protoncord_hook::Arch::X86_64, "{target}: expected Windows x64");
+            }
             let start = std::time::Instant::now();
             let sites = Sites::find(&image, ui);
             let found: Vec<_> = sites
@@ -767,67 +902,52 @@ mod tests {
                 found.len(),
                 start.elapsed()
             );
-            let required = target == runs;
-            for (feature, result) in crate::startup::plan_results(&image, &sites, ui) {
+            for (feature, result) in crate::startup::plan_results(&image, &sites, ui, target) {
                 if let Err(why) = result {
                     eprintln!("{target}: {feature} check fails: {why}");
-                    if required {
+                    if *required {
                         failures.push(format!("{target}: {feature}: {why}"));
                     }
                 }
             }
-            if required {
+            if *required {
+                check_arguments(&image, &sites, &mut failures, target);
                 let names = NAMES.iter().copied().chain(crate::tweaks::names());
                 failures.extend(
-                    names
-                        .zip(&found)
+                    names.zip(&found)
                         .filter_map(|(name, site)| Some(format!("{target}: {name}: {}", site.as_ref().err()?))),
                 );
             }
-            rows.push((target.clone(), found.into_iter().map(|site| site.map(|address| address.wrapping_sub(image.base()))).collect()));
+            if target == "win-x64" {
+                // Only the locations matter here. The live plan comparison
+                // above already checked the full feature signature.
+                reference = Some((path, super::format(&image, target, &sites, "1").unwrap()));
+            }
         }
-        let names: Vec<&str> = NAMES.iter().copied().chain(crate::tweaks::names()).collect();
-        for (index, name) in names.iter().enumerate() {
-            let cells: Vec<String> = rows
-                .iter()
-                .map(|(target, sites)| match sites.get(index) {
-                    Some(Ok(rva)) => format!("{target}:ok {rva:x}"),
-                    Some(Err(why)) => format!("{target}:MISSING ({})", why.chars().take(70).collect::<String>()),
-                    None => format!("{target}:-"),
-                })
-                .collect();
-            eprintln!("{name:<28} {}", cells.join(" | "));
-        }
-        // Read offline, the Windows x64 build finds exactly what it does
-        // mapped by the Windows loader, at the same RVAs.
-        if let Some((_, path)) = builds.iter().find(|(target, _)| target == "win-x64") {
+        // Compare the reference with the Windows loader without opening
+        // and scanning that 500 MB image a second time from disk.
+        if let Some((path, opened)) = reference {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             // SAFETY: maps and relocates the image without running any of it.
             let base = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES) };
             assert!(!base.is_null());
-            // SAFETY: the module stays mapped for the rest of the test.
+            // SAFETY: the module stays mapped until the image is dropped.
             let mapped = unsafe { Image::at(base as usize) }.unwrap();
-            let opened = Image::open(path, None).unwrap();
-            let rvas = |image: &Image| -> Vec<Result<usize, String>> {
-                let sites = Sites::find(image, ui);
-                sites
-                    .fields()
-                    .into_iter()
-                    .cloned()
-                    .chain(sites.tweaks.iter().cloned())
-                    .map(|site| site.map(|address| address.wrapping_sub(image.base())))
-                    .collect()
-            };
-            let (mapped, opened) = (rvas(&mapped), rvas(&opened));
-            for ((name, mapped), opened) in names.iter().zip(&mapped).zip(&opened) {
-                assert_eq!(
-                    mapped.as_ref().ok(),
-                    opened.as_ref().ok(),
-                    "{name}: mapped {mapped:x?}, read offline {opened:x?}"
-                );
+            let sites = Sites::find(&mapped, ui);
+            let restored = super::parse(&opened, &mapped, "win-x64").expect("cache must rebase").sites;
+            let names = NAMES.iter().copied().chain(crate::tweaks::names());
+            let fields = sites.fields().into_iter().chain(&sites.tweaks);
+            let saved = restored.fields().into_iter().chain(&restored.tweaks);
+            for ((name, site), previous) in names.zip(fields).zip(saved) {
+                assert_eq!(site.as_ref().ok(), previous.as_ref().ok(), "{name}: mapped and offline disagree");
             }
+            assert_eq!(sites.theme_lookups, restored.theme_lookups);
+            assert_eq!(sites.composer_references, restored.composer_references);
+            drop(mapped);
+            // SAFETY: balances this test's own handle, after all borrows.
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(base) };
         }
         assert!(failures.is_empty(), "the Windows x64 Phoenix that runs is not fully supported:\n{}", failures.join("\n"));
     }

@@ -1309,7 +1309,9 @@ mod tests {
             overlay.element_id.clone().unwrap(),
             gpui.overflow.unwrap(),
         );
-        assert!(!settings_plan.overlay_changed(&sites));
+        for (name, available) in settings_plan.control_checks() {
+            assert!(available, "the {name} failed its check");
+        }
         // Discord's own dropdown and text field.
         let native = settings_plan.native();
         let select = native.select.clone().unwrap();
@@ -1385,6 +1387,7 @@ mod tests {
             &sites.composer_render,
             &sites.composer_when_apps,
             &sites.composer_apps_closure,
+            &sites.composer_references,
             &sites.composer_sticker_closure,
             &sites.composer_send_closure,
             &sites.composer_reply_mention,
@@ -1419,7 +1422,7 @@ mod tests {
             [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role],
         )
         .unwrap();
-        assert!(!translation.others_changed([&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role]));
+        assert!(translation.menu_checks().into_iter().all(|available| available));
         let projection = crate::projection::plan(
             &image,
             &sites.translation_row,
@@ -1432,7 +1435,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(!projection.viewer_failed());
+        projection.viewer_check().expect("media viewer requested").unwrap();
         let editing = crate::editing::plan(&image, &sites.edit_text).unwrap();
         let spotify =
             crate::spotify::plan(&image, &sites.spotify_pause, &sites.spotify_premium).unwrap();
@@ -1455,7 +1458,7 @@ mod tests {
             &sites.blocked_reply_call,
         )
         .unwrap();
-        assert!(!blocked_messages.reply_changed([&sites.blocked_reply_quote, &sites.blocked_reply_call]));
+        blocked_messages.reply_check().unwrap();
         eprintln!(
             "spotify: auto pause {:#x} premium {:#x}",
             rva(sites.spotify_pause.clone().unwrap()),

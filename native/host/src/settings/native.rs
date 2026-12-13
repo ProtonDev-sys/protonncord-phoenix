@@ -1084,19 +1084,23 @@ pub(crate) struct Rows<'a> {
 
 /// Reads the builders from the cached sites.
 pub(crate) fn locate_at(image: &Image, div_size: usize, rows: &Rows<'_>) -> Located {
-    let select = rows.select.clone().and_then(|row| select_at(image, row, div_size));
-    let long_select = (|| long_select_at(image, rows.long_select.clone()?, rows.long_hint.clone()?))();
-    let field = (|| {
+    use crate::compatibility::check;
+    // Optional controls can fall back independently. In particular, a
+    // change to one picker must not take down the whole settings page.
+    let select = check(|| select_at(image, rows.select.clone()?, div_size));
+    let long_select = check(|| long_select_at(image, rows.long_select.clone()?, rows.long_hint.clone()?));
+    let made = check(|| state_new_at(image, rows.state_new.clone()?));
+    let field = check(|| {
         let parts = field_at(image, rows.field.clone()?)?;
-        let made = state_new_at(image, rows.state_new.clone()?)?;
+        let made = made.clone()?;
         let insert = rows.state_insert.clone()?;
         let get = state_insert_at(image, insert, made.map)?;
         Ok((parts, made, insert, get))
-    })();
-    let hint = (|| state_hint_at(image, rows.state_hint.clone()?, state_new_at(image, rows.state_new.clone()?)?.size))();
-    let text = (|| text_at(image, rows.text.clone()?, rows.hint.clone()?))();
-    let picker = (|| Ok((picker_at(image, rows.picker.clone()?)?, picker_new_at(image, rows.picker_new.clone()?)?)))();
-    let slider = (|| Ok((slider_at(image, rows.slider.clone()?)?, slider_new_at(image, rows.slider_new.clone()?)?)))();
+    });
+    let hint = check(|| state_hint_at(image, rows.state_hint.clone()?, made?.size));
+    let text = check(|| text_at(image, rows.text.clone()?, rows.hint.clone()?));
+    let picker = check(|| Ok((picker_at(image, rows.picker.clone()?)?, picker_new_at(image, rows.picker_new.clone()?)?)));
+    let slider = check(|| Ok((slider_at(image, rows.slider.clone()?)?, slider_new_at(image, rows.slider_new.clone()?)?)));
     Located { select, long_select, field, hint, text, picker, slider }
 }
 
@@ -1263,6 +1267,20 @@ unsafe impl Send for Controls {}
 unsafe impl Sync for Controls {}
 
 static CONTROLS: OnceLock<Controls> = OnceLock::new();
+/// Use actual installation results, including size constraints and controls
+/// that depend on other builders. The settings page provides fallbacks.
+pub(super) fn fallbacks() -> Vec<&'static str> {
+    let Some(controls) = CONTROLS.get() else { return vec!["settings fields"] };
+    [
+        ("dropdowns", controls.select.is_some()),
+        ("searchable dropdowns", controls.long_select.is_some()),
+        ("search fields", controls.search.is_some()),
+        ("text fields", controls.text.is_some()),
+        ("colour pickers", controls.picker.is_some()),
+        ("sliders", controls.slider.is_some()),
+    ].into_iter().filter_map(|(name, found)| (!found).then_some(name)).collect()
+}
+
 /// What was not found, to be said once the log is open: the controls are
 /// located before it is.
 static UNSAID: Mutex<Vec<String>> = Mutex::new(Vec::new());

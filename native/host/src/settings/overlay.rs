@@ -483,13 +483,14 @@ pub(crate) fn overlay_at(
     hitbox: &Site,
     (render, size): (&Site, &Site),
 ) -> Overlay {
+    use crate::compatibility::check;
     Overlay {
-        deferred: deferred.clone().and_then(|site| deferred_at(image, site)),
-        hitbox_behavior: hitbox.clone().and_then(|site| hitbox_at(image, site, gpui.div_new)),
-        insert_hitbox: hitbox.clone().and_then(|site| insert_hitbox_at(image, site, gpui.div_new)),
-        element_id: element_id(image, gpui.into_any, gpui.div_new),
-        full_width: render.clone().and_then(|site| {
-            let body = code::function(image, site).ok_or("the button render is unmapped")?;
+        deferred: check(|| deferred_at(image, deferred.clone()?)),
+        hitbox_behavior: check(|| hitbox_at(image, hitbox.clone()?, gpui.div_new)),
+        insert_hitbox: check(|| insert_hitbox_at(image, hitbox.clone()?, gpui.div_new)),
+        element_id: check(|| element_id(image, gpui.into_any, gpui.div_new)),
+        full_width: check(|| {
+            let body = code::function(image, render.clone()?).ok_or("the button render is unmapped")?;
             full_width_in(&body, gpui.button_size, gpui.button_variant)
         }),
         // The site is the offset past the image's base, so the cache moves
@@ -500,15 +501,6 @@ pub(crate) fn overlay_at(
                 .then_some(offset)
                 .ok_or_else(|| "the cached button size is outside the button".to_owned())
         }),
-    }
-}
-
-impl Overlay {
-    /// Whether what was found at a cached site no longer is what it was.
-    pub(crate) fn changed(&self, deferred: &Site, hitbox: &Site, render: &Site) -> bool {
-        (deferred.is_ok() && self.deferred.is_err())
-            || (hitbox.is_ok() && self.hitbox_behavior.is_err())
-            || (render.is_ok() && self.full_width.is_err())
     }
 }
 

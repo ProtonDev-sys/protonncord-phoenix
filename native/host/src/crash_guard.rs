@@ -12,13 +12,12 @@
 //!   at the next start whatever is on its stack, ProtonnCord turns itself
 //!   off entirely.
 //!
-//! Both hold until Discord or ProtonnCord changes build, which may fix it:
-//! the build key covers both. When the guard acts on a crash it also takes
-//! back the start Phoenix counted against it, so that Phoenix does not fall
-//! back to the Electron client for a crash ProtonnCord has already dealt
-//! with. A crash with ProtonnCord nowhere on the stack and none before it is
-//! Discord's own, and is left to Phoenix.
+//! Restrictions follow the exact pair of Discord and ProtonnCord builds,
+//! including on rollback. Two processes lost during preparation also pause
+//! the host, even if Discord had no opportunity to leave a dump. Discord
+//! owns its own boot state and remains in control of its recovery policy.
 
+use crate::compatibility::{self, Record};
 use protoncord_hook::{Image, hook::Footprint};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,7 +32,7 @@ use std::{
 const FEATURE_OFF: &str = "turned off because Discord crashed while it was running. \
 It comes back on after the next Discord or ProtonnCord update.";
 /// Why nothing is installed while the guard has ProtonnCord off.
-const ALL_OFF: &str = "ProtonnCord turned itself off because Discord crashed twice in a row with it running. \
+const ALL_OFF: &str = "ProtonnCord paused for this build after a crash or repeated startup failures. \
 It comes back on after the next Discord or ProtonnCord update.";
 /// The most Phoenix processes remembered at once (a second instance starts
 /// while the first runs).
@@ -42,6 +41,9 @@ const MOST_SESSIONS: usize = 8;
 const KEPT_DUMPS: usize = 3;
 /// How much of the crashed thread's stack is read, from where it crashed.
 const STACK_READ: usize = 1 << 20;
+const MAX_STATE: usize = 2 << 20;
+/// Never copy a full process dump while Discord is starting.
+const MAX_KEPT_BYTES: u64 = 32 << 20;
 
 #[derive(Serialize, Deserialize, Default)]
 struct State {
@@ -53,7 +55,7 @@ struct State {
     /// Features turned off, by name.
     #[serde(default)]
     disabled: BTreeSet<String>,
-    /// How many starts in a row found that Discord had crashed.
+    /// Consecutive crashes or processes lost during host preparation.
     #[serde(default)]
     crashes: u32,
     /// The Phoenix processes ProtonnCord ran in that have not been looked at
@@ -65,6 +67,10 @@ struct State {
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct Session {
     pid: u32,
+    /// Cleared as soon as preparation finishes, before Discord gets control.
+    /// A process that died here may have left no Discord crash dump at all.
+    #[serde(default)]
+    preparing: bool,
     /// When it started, in milliseconds since 1970.
     started: u64,
     /// Where Phoenix's image was mapped.
@@ -132,22 +138,88 @@ fn host_image() -> Option<&'static Image> {
     .as_ref()
 }
 
+impl State {
+    fn load(path: &Path, build: &str) -> Self {
+        compatibility::read(path, MAX_STATE)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok())
+            .filter(|state| state.build == build && state.sessions.len() <= MOST_SESSIONS)
+            .unwrap_or_else(|| State { build: build.to_owned(), ..Self::default() })
+    }
+
+    fn record(&mut self, session: Session) {
+        self.sessions.retain(|other| other.pid != session.pid);
+        self.sessions.push(session);
+        let excess = self.sessions.len().saturating_sub(MOST_SESSIONS);
+        self.sessions.drain(..excess);
+    }
+
+    /// A second live instance is not an ended session. A normal exit, even
+    /// before a window appears, breaks the sequence of failures.
+    fn observe(&mut self, ended: bool, failed: bool) -> bool {
+        if failed {
+            self.crashes = self.crashes.saturating_add(1);
+            if self.crashes >= 2 && !self.off {
+                self.off = true;
+                return true;
+            }
+        } else if ended {
+            self.crashes = 0;
+        }
+        false
+    }
+}
+
+/// Serialize state changes without waiting on another process under the
+/// loader lock. Release the lock *before* any search or hook installation.
+fn try_writer(path: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    fs::create_dir_all(path.parent()?).ok()?;
+    // An exclusive handle per build, released even if preparation crashes.
+    // Do not let another channel delay this one or accumulate lock files.
+    fs::File::options().create(true).truncate(false).write(true)
+        .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path.with_extension("lock")).ok()
+}
+
 /// Looks at how the Phoenix processes ProtonnCord last ran in ended, and
 /// decides what this one installs. Call once, before installing anything.
 pub(crate) fn begin(phoenix: &Image, build: &str) -> Mode {
-    let Some(path) = crate::local_directory().ok().map(|local| local.join("state").join("crash-guard.json")) else {
-        return Mode::On;
-    };
-    let mut state = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok())
-        .filter(|state| state.build == build)
-        .unwrap_or_else(|| State { build: build.to_owned(), ..State::default() });
+    let Ok(local) = crate::local_directory() else { return Mode::On };
+    let path = Record::Guard.path(&local, build);
+    let writer = try_writer(&path);
+    let mut state = State::load(&path, build);
     let mut notes = Vec::new();
-    let crash_dirs = crash_directories();
+    if writer.is_some() {
+        review(phoenix, &path, &mut state, &mut notes, &crash_directories());
+    } else {
+        notes.push("crash history is busy or unavailable, keeping existing restrictions".to_owned());
+    }
+    let mode = if state.off { Mode::Off } else { Mode::On };
+    let session = Session {
+        pid: std::process::id(),
+        preparing: true,
+        started: now(),
+        phoenix: phoenix.base(),
+        host: host_image().map_or((0, 0), |host| (host.base(), host.base() + host.build().2 as usize)),
+        features: Vec::new(),
+    };
+    let mut guard = Guard { path, state, session, notes };
+    if writer.is_some() {
+        if mode == Mode::On {
+            guard.state.record(guard.session.clone());
+        }
+        write(&mut guard);
+    }
+    *GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+    mode
+}
+
+fn review(phoenix: &Image, path: &Path, state: &mut State, notes: &mut Vec<String>, crash_dirs: &[PathBuf]) {
     let mut crashed = false;
+    let mut interrupted = false;
     let mut ended = false;
-    let mut acted = false;
     let mut still_running = Vec::new();
     for session in std::mem::take(&mut state.sessions) {
         if session.pid != std::process::id() && is_running(session.pid) {
@@ -155,14 +227,15 @@ pub(crate) fn begin(phoenix: &Image, build: &str) -> Mode {
             continue;
         }
         ended = true;
-        let Some(dump) = crash_dump(&crash_dirs, &session) else {
+        let Some(dump) = crash_dump(crash_dirs, &session) else {
+            interrupted |= session.preparing;
             continue;
         };
         crashed = true;
-        keep(&path, &dump);
-        let stack = fs::read(&dump).ok().and_then(|bytes| dump::crashed_stack(&bytes));
+        keep(path, &dump);
+        let stack = fs::File::open(&dump).ok().and_then(dump::crashed_stack);
         let Some(stack) = stack else {
-            notes.push(format!("Discord crashed ({}) and its stack could not be read", dump.display()));
+            notes.push("Discord crashed and its stack could not be read".to_owned());
             continue;
         };
         let (host, features) = implicated(phoenix, &session, &stack);
@@ -170,56 +243,23 @@ pub(crate) fn begin(phoenix: &Image, build: &str) -> Mode {
             let names = features.iter().cloned().collect::<Vec<_>>().join(", ");
             notes.push(format!("Discord crashed in {names}; turned off: {names}"));
             state.disabled.extend(features);
-            acted = true;
         } else if host {
             notes.push("Discord crashed in ProtonnCord, in no one feature; ProtonnCord turned itself off".to_owned());
             state.off = true;
-            acted = true;
         }
     }
     state.sessions = still_running;
-    if crashed {
-        state.crashes += 1;
-        if state.crashes >= 2 && !state.off {
-            notes.push(format!(
-                "Discord crashed at {} starts in a row with ProtonnCord running; ProtonnCord turned itself off",
-                state.crashes
-            ));
-            state.off = true;
-            acted = true;
-        }
-    } else if ended {
-        state.crashes = 0;
+    if interrupted {
+        notes.push("the previous process stopped during startup preparation".to_owned());
     }
-    if acted {
-        // Phoenix counted the start that crashed; ProtonnCord has dealt with
-        // it, so this start should not be the one that tips Phoenix over to
-        // the Electron client.
-        for directory in &crash_dirs {
-            if let Some(data) = directory.parent()
-                && take_back_a_start(&data.join("boot-state"))
-            {
-                notes.push("took back the unstable start Phoenix counted for that crash".to_owned());
-            }
-        }
+    if state.observe(ended, crashed || interrupted) {
+        notes.push("ProtonnCord paused after two failed starts in a row".to_owned());
     }
-    let mode = if state.off { Mode::Off } else { Mode::On };
-    let session = Session {
-        pid: std::process::id(),
-        started: now(),
-        phoenix: phoenix.base(),
-        host: host_image().map_or((0, 0), |host| (host.base(), host.base() + host.build().2 as usize)),
-        features: Vec::new(),
-    };
-    let mut guard = Guard { path, state, session, notes };
-    // Recorded now as well as when startup ends, so that a crash while
-    // installing is still found.
-    if mode == Mode::On {
-        guard.state.sessions.push(guard.session.clone());
-    }
-    write(&guard);
-    *GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
-    mode
+}
+
+/// Retry discovery after a crash without lifting any quarantines.
+pub(crate) fn recovering() -> bool {
+    GUARD.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|guard| guard.state.crashes > 0)
 }
 
 /// Why `feature` is not to be installed, if the guard has it off.
@@ -265,12 +305,28 @@ pub(crate) fn installed(phoenix: &Image, feature: &str, footprint: &Footprint) {
 pub(crate) fn commit() {
     let mut guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(guard) = guard.as_mut() else { return };
-    let pid = guard.session.pid;
-    guard.state.sessions.retain(|session| session.pid != pid);
-    guard.state.sessions.push(guard.session.clone());
-    let excess = guard.state.sessions.len().saturating_sub(MOST_SESSIONS);
-    guard.state.sessions.drain(..excess);
-    write(guard);
+    if guard.session.preparing {
+        finish(guard);
+    }
+}
+
+fn finish(guard: &mut Guard) {
+    let Some(_writer) = try_writer(&guard.path) else {
+        guard.notes.push("could not update the crash history".to_owned());
+        return;
+    };
+    // Another process may have started or quarantined a feature meanwhile.
+    // Replace just this process's marker, never the other process's work.
+    let mut current = State::load(&guard.path, &guard.state.build);
+    current.off |= guard.state.off;
+    current.disabled.append(&mut guard.state.disabled);
+    let mut session = guard.session.clone();
+    session.preparing = false;
+    current.record(session);
+    guard.state = current;
+    if write(guard) {
+        guard.session.preparing = false;
+    }
 }
 
 /// Writes what the guard decided, and has off, to the log.
@@ -288,21 +344,22 @@ pub(crate) fn log(logger: &crate::Logger) {
     }
 }
 
-fn write(guard: &Guard) {
-    let Ok(bytes) = serde_json::to_vec_pretty(&guard.state) else { return };
-    if let Some(parent) = guard.path.parent() {
-        let _ = fs::create_dir_all(parent);
+fn write(guard: &mut Guard) -> bool {
+    let Ok(bytes) = serde_json::to_vec(&guard.state) else { return false };
+    if bytes.len() > MAX_STATE || compatibility::write(&guard.path, &bytes).is_err() {
+        guard.notes.push("could not save the crash history".to_owned());
+        return false;
     }
-    let temporary = guard.path.with_extension("json.new");
-    if fs::write(&temporary, bytes).is_ok() {
-        let _ = fs::rename(&temporary, &guard.path);
-    }
+    true
 }
 
 /// Copies `dump` beside the guard's state at `state`, keeping the newest
 /// [`KEPT_DUMPS`]: Phoenix deletes its dumps once it has sent them.
 fn keep(state: &Path, dump: &Path) {
     let (Some(parent), Some(name)) = (state.parent(), dump.file_name()) else { return };
+    if !dump.metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_KEPT_BYTES) {
+        return;
+    }
     let kept = parent.join("crashes");
     if fs::create_dir_all(&kept).is_err() || fs::copy(dump, kept.join(name)).is_err() {
         return;
@@ -313,7 +370,7 @@ fn keep(state: &Path, dump: &Path) {
         .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "dmp"))
         .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
         .collect();
-    dumps.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    dumps.sort_unstable_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     for (_, old) in dumps.into_iter().skip(KEPT_DUMPS) {
         let _ = fs::remove_file(old);
     }
@@ -354,12 +411,11 @@ fn implicated(phoenix: &Image, session: &Session, stack: &[u64]) -> (bool, BTree
     let mut features = BTreeSet::new();
     let (host_start, host_end) = session.host;
     let this_host = host_image();
-    let phoenix_end = phoenix.base() + phoenix.build().2 as usize;
     for &value in stack {
         let value = value as usize;
         if (host_start..host_end).contains(&value) {
             let rva = value - host_start;
-            let returns = this_host.is_some_and(|image| returns_into(image.base() + rva, image.base(), image.base() + (host_end - host_start)));
+            let returns = this_host.is_some_and(|image| returns_into(image, rva));
             if !returns {
                 continue;
             }
@@ -372,25 +428,25 @@ fn implicated(phoenix: &Image, session: &Session, stack: &[u64]) -> (bool, BTree
             continue;
         }
         for feature in &session.features {
-            if feature.functions.iter().any(|&(start, end)| (start..end).contains(&value)) {
-                let here = value.wrapping_sub(session.phoenix).wrapping_add(phoenix.base());
-                if returns_into(here, phoenix.base(), phoenix_end) {
-                    features.insert(feature.name.clone());
-                }
+            if feature.functions.iter().any(|&(start, end)| (start..end).contains(&value))
+                && let Some(rva) = value.checked_sub(session.phoenix)
+                && returns_into(phoenix, rva)
+            {
+                features.insert(feature.name.clone());
             }
         }
     }
     (host, features)
 }
 
-/// Whether the code before `address`, in a module mapped at
-/// `[start, end)`, ends in a call: whether `address` is a return address.
-fn returns_into(address: usize, start: usize, end: usize) -> bool {
-    if address < start + 8 || address >= end {
-        return false;
-    }
-    // SAFETY: the 8 bytes before `address` lie inside a mapped module.
-    let before = unsafe { std::slice::from_raw_parts((address - 8) as *const u8, 8) };
+/// A previous process's addresses are untrusted, including the range in
+/// the saved state. Read only through the current image's checked sections.
+fn returns_into(image: &Image, rva: usize) -> bool {
+    let Some(address) = image.base().checked_add(rva) else { return false };
+    rva >= 8 && image.is_code(address - 8) && image.read(address - 8, 8).is_some_and(ends_in_call)
+}
+
+fn ends_in_call(before: &[u8]) -> bool {
     let at = |back: usize| before[8 - back];
     let modrm_is_call = |modrm: u8| modrm >> 3 & 7 == 2;
     // call rel32
@@ -437,114 +493,7 @@ fn is_running(pid: u32) -> bool {
     }
 }
 
-/// Takes one off the count of unstable starts in Phoenix's boot state
-/// (`{"attempts": n, ...}`), if it has one. Returns whether it did.
-fn take_back_a_start(path: &Path) -> bool {
-    let Some(mut state) = fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    else {
-        return false;
-    };
-    let Some(attempts) = state.get("attempts").and_then(serde_json::Value::as_u64).filter(|&attempts| attempts > 0)
-    else {
-        return false;
-    };
-    state["attempts"] = (attempts - 1).into();
-    let Ok(bytes) = serde_json::to_vec(&state) else { return false };
-    let temporary = path.with_extension("protonncord");
-    if fs::write(&temporary, bytes).is_ok() && fs::rename(&temporary, path).is_ok() {
-        return true;
-    }
-    let _ = fs::remove_file(&temporary);
-    false
-}
-
-/// Reads the stack of the thread that crashed out of a minidump.
-mod dump {
-    const SIGNATURE: u32 = 0x504d_444d; // "MDMP"
-    const THREAD_LIST: u32 = 3;
-    const MEMORY_LIST: u32 = 5;
-    const EXCEPTION: u32 = 6;
-    const MEMORY64_LIST: u32 = 9;
-    /// Where `Rsp` is in an x64 `CONTEXT`.
-    const CONTEXT_RSP: usize = 0x98;
-
-    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-    }
-
-    fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
-        Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
-    }
-
-    fn stream(bytes: &[u8], kind: u32) -> Option<(usize, usize)> {
-        if u32_at(bytes, 0)? != SIGNATURE {
-            return None;
-        }
-        let count = u32_at(bytes, 8)? as usize;
-        let directory = u32_at(bytes, 12)? as usize;
-        (0..count.min(4096)).find_map(|index| {
-            let entry = directory + index * 12;
-            (u32_at(bytes, entry)? == kind).then_some((u32_at(bytes, entry + 8)? as usize, u32_at(bytes, entry + 4)? as usize))
-        })
-    }
-
-    /// The memory captured at `address`, and from where.
-    fn memory(bytes: &[u8], address: u64) -> Option<(u64, &[u8])> {
-        if let Some((at, _)) = stream(bytes, MEMORY_LIST) {
-            let count = u32_at(bytes, at)? as usize;
-            for index in 0..count.min(1 << 20) {
-                let descriptor = at + 4 + index * 16;
-                let (start, size, rva) =
-                    (u64_at(bytes, descriptor)?, u32_at(bytes, descriptor + 8)? as usize, u32_at(bytes, descriptor + 12)? as usize);
-                if (start..start + size as u64).contains(&address) {
-                    return Some((start, bytes.get(rva..rva + size)?));
-                }
-            }
-        }
-        let (at, _) = stream(bytes, MEMORY64_LIST)?;
-        let count = u64_at(bytes, at)? as usize;
-        let mut rva = u64_at(bytes, at + 8)? as usize;
-        for index in 0..count.min(1 << 20) {
-            let descriptor = at + 16 + index * 16;
-            let (start, size) = (u64_at(bytes, descriptor)?, u64_at(bytes, descriptor + 8)? as usize);
-            if (start..start + size as u64).contains(&address) {
-                return Some((start, bytes.get(rva..rva + size)?));
-            }
-            rva += size;
-        }
-        None
-    }
-
-    /// The words on the stack of the thread that crashed, from where it
-    /// crashed upwards.
-    pub(super) fn crashed_stack(bytes: &[u8]) -> Option<Vec<u64>> {
-        let (exception, _) = stream(bytes, EXCEPTION)?;
-        let thread = u32_at(bytes, exception)?;
-        // ThreadId, alignment, a 152-byte MINIDUMP_EXCEPTION, then the
-        // context's location.
-        let context = u32_at(bytes, exception + 164)? as usize;
-        let rsp = u64_at(bytes, context + CONTEXT_RSP)?;
-        // The thread's own stack, if the thread list holds it.
-        let (threads, _) = stream(bytes, THREAD_LIST)?;
-        let count = u32_at(bytes, threads)? as usize;
-        let own = (0..count.min(1 << 16)).find_map(|index| {
-            let entry = threads + 4 + index * 48;
-            if u32_at(bytes, entry)? != thread {
-                return None;
-            }
-            let start = u64_at(bytes, entry + 24)?;
-            let (size, rva) = (u32_at(bytes, entry + 32)? as usize, u32_at(bytes, entry + 36)? as usize);
-            if rva == 0 || !(start..start + size as u64).contains(&rsp) {
-                return None;
-            }
-            Some((start, bytes.get(rva..rva + size)?))
-        });
-        let (start, stack) = own.or_else(|| memory(bytes, rsp))?;
-        let from = ((rsp - start) as usize) & !7;
-        let to = stack.len().min(from + super::STACK_READ);
-        Some(stack.get(from..to)?.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect())
-    }
-}
+mod dump;
 
 #[cfg(test)]
 mod tests {
@@ -567,9 +516,8 @@ mod tests {
             let mut bytes = vec![0x90u8; 16];
             bytes.extend_from_slice(code);
             bytes.extend_from_slice(&[0x90; 8]);
-            let start = bytes.as_ptr() as usize;
-            let after = start + 16 + code.len();
-            assert_eq!(returns_into(after, start, start + bytes.len()), expected, "{code:x?}");
+            let after = 16 + code.len();
+            assert_eq!(ends_in_call(&bytes[after - 8..after]), expected, "{code:x?}");
         }
     }
 
@@ -606,24 +554,136 @@ mod tests {
     #[test]
     fn reads_the_crashed_threads_stack_from_where_it_crashed() {
         let bytes = minidump(0x5000, &[1, 2, 3]);
-        assert_eq!(dump::crashed_stack(&bytes), Some(vec![1, 2, 3]));
-        assert_eq!(dump::crashed_stack(&bytes[..0x10]), None);
+        assert_eq!(dump::crashed_stack(std::io::Cursor::new(&bytes)), Some(vec![1, 2, 3]));
+        assert_eq!(dump::crashed_stack(std::io::Cursor::new(&bytes[..0x10])), None);
     }
 
     #[test]
-    fn takes_back_one_start() {
-        let directory = std::env::temp_dir().join(format!("protoncord-boot-state-{}", std::process::id()));
-        fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("boot-state");
-        fs::write(&path, br#"{"schema":1,"version":"2.0.1","attempts":2,"started_at":5}"#).unwrap();
-        assert!(take_back_a_start(&path));
-        let state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(state["attempts"], 1);
-        assert_eq!(state["version"], "2.0.1");
-        fs::write(&path, br#"{"attempts":0}"#).unwrap();
-        assert!(!take_back_a_start(&path));
-        assert_eq!(fs::read(&path).unwrap(), br#"{"attempts":0}"#);
-        fs::remove_dir_all(&directory).unwrap();
+    fn tracks_failed_preparation_without_mistaking_a_quick_exit_for_a_crash() {
+        let mut state = State::default();
+        assert!(!state.observe(true, true));
+        assert!(!state.observe(false, false));
+        assert_eq!(state.crashes, 1);
+        assert!(!state.observe(true, false));
+        assert_eq!(state.crashes, 0);
+        assert!(!state.observe(true, true));
+        assert!(state.observe(true, true));
+        assert!(state.off);
+        state.crashes = u32::MAX;
+        assert!(!state.observe(true, true));
+        assert_eq!(state.crashes, u32::MAX);
+    }
+
+    #[test]
+    fn rollback_preserves_restrictions_and_overlap_preserves_sibling_sessions() {
+        let local = std::env::temp_dir().join(format!("pc-guard-overlap-{}", std::process::id()));
+        let before = Record::Guard.path(&local, "earlier");
+        let after = Record::Guard.path(&local, "newer");
+        let mut guard = Guard {
+            path: before.clone(),
+            state: State { build: "earlier".into(), ..State::default() },
+            session: Session { pid: 11, preparing: true, ..Session::default() },
+            notes: Vec::new(),
+        };
+        guard.state.record(guard.session.clone());
+        write(&mut guard);
+        let mut sibling = State::load(&before, "earlier");
+        assert!(sibling.sessions[0].preparing);
+        sibling.record(Session { pid: 12, preparing: true, ..Session::default() });
+        sibling.disabled.insert("Example".into());
+        sibling.crashes = 1;
+        compatibility::write(&before, &serde_json::to_vec(&sibling).unwrap()).unwrap();
+        let busy = try_writer(&before).unwrap();
+        finish(&mut guard);
+        assert!(guard.session.preparing);
+        assert!(State::load(&before, "earlier").sessions.iter().all(|s| s.preparing));
+        drop(busy);
+        guard.notes.clear();
+        finish(&mut guard);
+        assert!(!guard.session.preparing);
+        assert!(guard.notes.is_empty());
+        assert_eq!(guard.state.crashes, 1);
+        assert_eq!(guard.state.sessions.len(), 2);
+        assert!(guard.state.sessions.iter().any(|s| s.pid == 11 && !s.preparing));
+        assert!(guard.state.sessions.iter().any(|s| s.pid == 12 && s.preparing));
+        assert!(State::load(&before, "newer").disabled.is_empty());
+        let mut fresh = State::load(&after, "newer");
+        assert!(fresh.disabled.is_empty() && fresh.sessions.is_empty());
+        fresh.off = true;
+        compatibility::write(&after, &serde_json::to_vec(&fresh).unwrap()).unwrap();
+        let rollback = State::load(&before, "earlier");
+        assert!(!rollback.off);
+        assert!(rollback.disabled.contains("Example"));
+        assert!(State::load(&after, "newer").off);
+        let writer = try_writer(&before).unwrap();
+        assert!(try_writer(&before).is_none());
+        assert!(try_writer(&after).is_some());
+        drop(writer);
+        assert!(try_writer(&before).is_some());
+        assert!(!before.with_extension("lock").exists());
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn reads_only_the_needed_ranges_and_rejects_bad_dumps_and_saved_ranges() {
+        use std::io::Cursor;
+        let mut bytes = minidump(0x5000, &[17, 18]);
+        for end in [0, 31, 48, 167, 511, 0x810] {
+            assert_eq!(dump::crashed_stack(Cursor::new(&bytes[..end])), None);
+        }
+        // Memory64 stream instead of a thread list. The first descriptor is
+        // unrelated. The second points at a region that includes the stack.
+        bytes[0x2c..0x30].copy_from_slice(&9u32.to_le_bytes());
+        bytes[0x200..0x208].copy_from_slice(&2u64.to_le_bytes());
+        bytes[0x208..0x210].copy_from_slice(&0x800u64.to_le_bytes());
+        bytes[0x210..0x218].copy_from_slice(&0x3000u64.to_le_bytes());
+        bytes[0x218..0x220].copy_from_slice(&16u64.to_le_bytes());
+        bytes[0x220..0x228].copy_from_slice(&0x5000u64.to_le_bytes());
+        bytes[0x228..0x230].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(dump::crashed_stack(Cursor::new(&bytes)), Some(vec![17, 18]));
+        bytes[0x218..0x220].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(dump::crashed_stack(Cursor::new(&bytes)), None);
+        bytes[0x30..0x34].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(dump::crashed_stack(Cursor::new(&bytes)), None);
+
+        let image = Image::main_module().unwrap();
+        assert!(!returns_into(&image, usize::MAX));
+        assert!(!returns_into(&image, 0));
+        let session = Session { host: (0, usize::MAX), ..Session::default() };
+        assert_eq!(implicated(&image, &session, &[u64::MAX - 1]), (false, BTreeSet::new()));
+    }
+
+    #[test]
+    fn two_losses_before_discord_starts_pause_only_this_build() {
+        let image = Image::main_module().unwrap();
+        let mut state = State::default();
+        let mut notes = Vec::new();
+        for (preparing, count) in [(true, 1), (false, 0), (true, 1), (true, 2)] {
+            state.record(Session { pid: std::process::id(), preparing, ..Session::default() });
+            review(&image, Path::new("unused"), &mut state, &mut notes, &[]);
+            assert!(state.sessions.is_empty());
+            assert_eq!(state.crashes, count);
+            assert_eq!(state.off, count == 2);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_dump_cannot_change_discords_own_recovery_state() {
+        let local = std::env::temp_dir().join(format!("pc-guard-recovery-{}", std::process::id()));
+        let crashes = local.join("phoenix/crashes");
+        fs::create_dir_all(&crashes).unwrap();
+        let boot = local.join("phoenix/boot-state");
+        let original = br#"{"schema":55,"attempts":2,"started_at":5}"#;
+        fs::write(&boot, original).unwrap();
+        let pid = std::process::id();
+        fs::write(crashes.join(format!("wer-{pid}-1000.dmp")), b"partial").unwrap();
+        let mut state = State { crashes: 1, ..State::default() };
+        state.record(Session { pid, started: 990, ..Session::default() });
+        let image = Image::main_module().unwrap();
+        review(&image, &local.join("state/guard.json"), &mut state, &mut Vec::new(), &[crashes]);
+        assert!(state.off);
+        assert_eq!(fs::read(boot).unwrap(), original);
+        fs::remove_dir_all(local).unwrap();
     }
 
     #[test]
@@ -658,10 +718,11 @@ mod tests {
         // `implicated` below returns somewhere after a call instruction.
         let detour = host.function(implicates_the_feature_whose_detour_is_on_the_stack as *const () as usize).unwrap();
         let (start, end) = (detour.0 - host.base(), detour.1 - host.base());
-        let returns = (detour.0 + 8..detour.1).find(|&address| returns_into(address, host.base(), host.base() + host.build().2 as usize));
+        let returns = (detour.0 + 8..detour.1).find(|&address| returns_into(host, address - host.base()));
         let returns = returns.expect("a call in this test");
         let session = Session {
             pid: 1,
+            preparing: false,
             started: 0,
             phoenix: phoenix.base(),
             host: (host.base(), host.base() + host.build().2 as usize),

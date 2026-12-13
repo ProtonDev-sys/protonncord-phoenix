@@ -3,9 +3,10 @@
 //!
 //! This runs on Phoenix's main thread before its entry point, so it adds
 //! directly to startup time. With cached sites it only decodes a handful of
-//! functions; a full search happens once per Phoenix build.
+//! functions. A healthy build normally needs just one full search.
 
 use crate::{
+    compatibility::{self, Build, Record, check, task},
     crash_guard,
     Logger, blocked_messages, composer, editing, palette, projection, quests, reveal, send,
     settings,
@@ -87,7 +88,7 @@ struct Report {
     /// How much of that went to finding and checking the sites, before
     /// anything was installed.
     planned: Duration,
-    cached: bool,
+    cache: CacheStatus,
     settings: Result<(), String>,
     redraw: Result<(), String>,
     send: Result<(), String>,
@@ -105,7 +106,7 @@ struct Report {
 }
 
 static REPORT: OnceLock<Result<Report, String>> = OnceLock::new();
-static BUILD_KEY: OnceLock<String> = OnceLock::new();
+static BUILD: OnceLock<Build> = OnceLock::new();
 /// Formatted cache write prepared during startup and flushed on the host's
 /// background worker thread so startup never blocks on filesystem writes.
 static PENDING_CACHE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
@@ -159,53 +160,74 @@ pub(crate) fn site_status(site: SiteKind) -> Result<(), String> {
     }
 }
 
-/// Called from DllMain.
-pub(crate) fn prepare() {
-    let result = std::panic::catch_unwind(run)
-        .map_err(|_| "startup preparation panicked".to_owned())
-        .and_then(|result| result);
-    let _ = REPORT.set(result);
+/// Identify the running image once. A failure to read it or prepare the
+/// host must not unwind into Phoenix or start a half-prepared plugin manager.
+pub(crate) fn prepare() -> crash_guard::Mode {
+    let result = std::panic::catch_unwind(|| {
+        let image = Image::main_module()?;
+        let build = BUILD.get_or_init(|| Build::running(&image));
+        if crash_guard::begin(&image, &build.id) == crash_guard::Mode::Off {
+            return Ok(None);
+        }
+        // The test shell must precede any feature that uses it.
+        crate::probe_open::install();
+        run(image, build).map(Some)
+    })
+    .unwrap_or_else(|_| Err("startup preparation panicked".to_owned()));
+    let report = match result {
+        Ok(Some(report)) => Ok(report),
+        Ok(None) => return crash_guard::Mode::Off,
+        Err(error) => Err(error),
+    };
+    let mode = if report.is_ok() { crash_guard::Mode::On } else { crash_guard::Mode::Off };
+    let _ = REPORT.set(report);
+    mode
 }
 
-fn cache_path(ui: UiFeatures) -> Option<PathBuf> {
-    Some(crate::local_directory().ok()?.join("cache").join(format!(
-        "phoenix-sites-ui-{}{}{}.txt",
-        u8::from(ui.messaging),
-        u8::from(ui.translation),
-        u8::from(ui.theme)
-    )))
+pub(crate) fn build_label() -> &'static str {
+    BUILD.get().map_or("Discord Phoenix", |build| build.label.as_str())
 }
 
-fn icon_cache_path() -> Option<PathBuf> {
-    Some(
-        crate::local_directory()
-            .ok()?
-            .join("cache")
-            .join("phoenix-icon.txt"),
-    )
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CacheStatus {
+    Verified,
+    New,
+    Rebuilt,
+    Retry,
+    Recovery,
+    Uncached,
 }
 
-fn load_cached_developer_icon(key: &str) -> Option<u16> {
-    let path = icon_cache_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
+impl CacheStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified cache",
+            Self::New => "First scan",
+            Self::Rebuilt => "Cache rebuilt",
+            Self::Retry => "Compatibility recheck",
+            Self::Recovery => "Rechecked after a crash",
+            Self::Uncached => "Uncached scan",
+        }
+    }
+}
+
+fn load_cached_developer_icon(local: &std::path::Path, key: &str) -> Option<u16> {
+    let path = Record::Icon.path(local, key);
+    let bytes = compatibility::read(&path, 256).ok()?;
+    let mut lines = compatibility::verified(std::str::from_utf8(&bytes).ok()?)?.lines();
     if lines.next()? != key {
         return None;
     }
-    let icon = lines.next()?.trim().parse::<u16>().ok()?;
-    (icon != 0).then_some(icon)
+    let icon = lines.next()?.parse::<u16>().ok()?;
+    (icon != 0 && lines.next().is_none()).then_some(icon)
 }
 
-/// Persists the Developer page icon index keyed by the current Phoenix build
-/// so future startups skip the full-image icon search.
 pub(crate) fn save_developer_icon(icon: u16) {
-    if icon == 0 {
-        return;
+    let (Some(build), Ok(local)) = (BUILD.get(), crate::local_directory()) else { return };
+    if icon != 0 && build.cacheable {
+        let text = compatibility::checked(&format!("{}\n{icon}\n", build.id));
+        let _ = compatibility::write(&Record::Icon.path(&local, &build.id), text.as_bytes());
     }
-    let (Some(key), Some(path)) = (BUILD_KEY.get(), icon_cache_path()) else {
-        return;
-    };
-    sites::write(&path, &format!("{key}\n{icon}\n"));
 }
 
 /// The per-feature plans for one set of sites.
@@ -229,22 +251,23 @@ struct Plans {
 impl Plans {
     fn new(image: &Image, sites: &Sites, ui: UiFeatures) -> Self {
         let plan_settings_and_composer = || {
-            let settings = settings::plan(image, sites);
+            let settings = check(|| settings::plan(image, sites));
             let composer = ui.messaging.then(|| match &settings {
                 Ok(plan) => {
                     let (div_new, div_size) = plan.div_info();
-                    composer::plan(
+                    check(|| composer::plan(
                         image,
                         &sites.composer_render,
                         &sites.composer_when_apps,
                         &sites.composer_apps_closure,
+                        &sites.composer_references,
                         &sites.composer_sticker_closure,
                         &sites.composer_send_closure,
                         &sites.composer_reply_mention,
                         &sites.style_debug,
                         div_new,
                         div_size,
-                    )
+                    ))
                 }
                 Err(error) => Err(format!("settings builders unavailable: {error}")),
             });
@@ -252,7 +275,7 @@ impl Plans {
         };
         let plan_projection = || {
             (ui.messaging || ui.translation).then(|| {
-                projection::plan(
+                check(|| projection::plan(
                     image,
                     &sites.translation_row,
                     &sites.message_parse,
@@ -262,11 +285,11 @@ impl Plans {
                     &sites.arc_prepared_new,
                     &sites.viewer_content,
                     ui.messaging,
-                )
+                ))
             })
         };
         let plan_blocked = || {
-            blocked_messages::plan(
+            check(|| blocked_messages::plan(
                 image,
                 &sites.blocked_spam_redaction,
                 &sites.blocked_build_timeline,
@@ -283,51 +306,52 @@ impl Plans {
                 &sites.blocked_user_serialize,
                 &sites.blocked_reply_quote,
                 &sites.blocked_reply_call,
-            )
+            ))
         };
         let plan_core = || {
             let redraw = sites
                 .refresh_check
                 .clone()
-                .and_then(|site| window::refresh_token_offset(image, site));
-            let send = send::plan(
+                .and_then(|site| check(|| window::refresh_token_offset(image, site)));
+            let send = check(|| send::plan(
                 image,
                 &sites.send_body,
                 &sites.send_rest,
                 &sites.send_executor,
                 &sites.send_serializer,
-            );
+            ));
             let palette = ui.theme.then(|| {
-                palette::plan(
+                check(|| palette::plan(
                     image,
                     &sites.theme_init,
                     &sites.theme_sync,
                     &sites.theme_update_sat,
-                )
+                    &sites.theme_lookups,
+                ))
             });
-            let fonts = ui.theme.then(|| crate::fonts::plan(image, &sites.font_resolve));
+            let fonts = ui.theme.then(|| check(|| crate::fonts::plan(image, &sites.font_resolve)));
             let reveal = ui
                 .messaging
-                .then(|| reveal::plan(image, &sites.markdown_parse, &sites.markdown_old));
+                .then(|| check(|| reveal::plan(image, &sites.markdown_parse, &sites.markdown_old)));
             let editing = ui
                 .messaging
-                .then(|| editing::plan(image, &sites.edit_text));
-            let quests = quests::plan(
+                .then(|| check(|| editing::plan(image, &sites.edit_text)));
+            let quests = check(|| quests::plan(
                 image,
                 &sites.quest_bar,
                 &sites.bounty_bar,
                 &sites.quest_home,
-            );
+            ));
             let translation = ui.translation.then(|| {
-                translation::plan(
+                check(|| translation::plan(
                     image,
                     &sites.translation_menu,
                     &sites.translation_content,
                     &sites.translation_row,
                     [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role],
-                )
+                ))
             });
-            let spotify = spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium);
+            let spotify = check(|| spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium));
             (
                 redraw,
                 send,
@@ -347,30 +371,14 @@ impl Plans {
             blocked_messages,
             (redraw, send, palette, fonts, reveal, editing, quests, translation, spotify),
             tweaks,
-        ) = if protoncord_hook::image::parallel_enabled() {
-            std::thread::scope(|scope| {
-                let h_settings = scope.spawn(plan_settings_and_composer);
-                let h_projection = scope.spawn(plan_projection);
-                let h_blocked = scope.spawn(plan_blocked);
-                let h_core = scope.spawn(plan_core);
-                let tweaks = crate::tweaks::plan(image, &sites.tweaks);
-                (
-                    h_settings.join().unwrap(),
-                    h_projection.join().unwrap(),
-                    h_blocked.join().unwrap(),
-                    h_core.join().unwrap(),
-                    tweaks,
-                )
-            })
-        } else {
-            (
-                plan_settings_and_composer(),
-                plan_projection(),
-                plan_blocked(),
-                plan_core(),
-                crate::tweaks::plan(image, &sites.tweaks),
-            )
-        };
+        ) = std::thread::scope(|scope| {
+            let settings = task(scope, plan_settings_and_composer);
+            let projection = task(scope, plan_projection);
+            let blocked = task(scope, plan_blocked);
+            let core = task(scope, plan_core);
+            let tweaks = crate::tweaks::plan(image, &sites.tweaks);
+            (settings(), projection(), blocked(), core(), tweaks)
+        });
         Self {
             settings,
             redraw,
@@ -390,140 +398,107 @@ impl Plans {
     }
 }
 
-/// Each feature's plan for `sites`: what startup checks before installing,
-/// for the tests that read every target's Phoenix.
-#[cfg(test)]
-pub(crate) fn plan_results(image: &Image, sites: &Sites, ui: UiFeatures) -> Vec<(String, Result<(), String>)> {
-    fn done<T>(result: &Result<T, String>) -> Result<(), String> {
-        result.as_ref().map(|_| ()).map_err(Clone::clone)
+impl Plans {
+    /// One list for both the runtime cache and the offline upgrade tests.
+    /// Report the parent first. A check that could not run because its
+    /// parent failed must never be counted as a pass.
+    fn visit_checks(&self, mut visit: impl FnMut(&'static str, Result<(), &str>)) {
+        fn done<T>(result: &Result<T, String>) -> Result<(), &str> {
+            result.as_ref().map(|_| ()).map_err(String::as_str)
+        }
+        let available = |present: bool| present.then_some(()).ok_or("unavailable");
+        visit("settings", done(&self.settings));
+        visit("redraw", done(&self.redraw));
+        visit("send", done(&self.send));
+        visit("quests", done(&self.quests));
+        visit("spotify", done(&self.spotify));
+        visit("blocked messages", done(&self.blocked_messages));
+        for (name, result) in [
+            ("palette", self.palette.as_ref().map(done)),
+            ("fonts", self.fonts.as_ref().map(done)),
+            ("composer", self.composer.as_ref().map(done)),
+            ("reveal", self.reveal.as_ref().map(done)),
+            ("projection", self.projection.as_ref().map(done)),
+            ("editing", self.editing.as_ref().map(done)),
+            ("translation", self.translation.as_ref().map(done)),
+        ] {
+            if let Some(result) = result {
+                visit(name, result);
+            }
+        }
+        if let Ok(plan) = &self.settings {
+            for (name, present) in plan.control_checks() {
+                visit(name, available(present));
+            }
+        }
+        if let Ok(plan) = &self.send {
+            visit("send serializer", done(plan.serializer()));
+        }
+        if let Ok(plan) = &self.blocked_messages {
+            visit("hidden replies", plan.reply_check());
+        }
+        if let Some(Ok(plan)) = &self.projection
+            && let Some(viewer) = plan.viewer_check()
+        {
+            visit("media viewer", viewer);
+        }
+        if let Some(Ok(plan)) = &self.translation {
+            visit("translate", plan.translate());
+            let names = ["user menu", "channel menu", "server menu", "role menu", "profile role menu"];
+            for (name, present) in names.into_iter().zip(plan.menu_checks()) {
+                visit(name, available(present));
+            }
+        }
+        for (title, result) in crate::tweaks::titles().zip(&self.tweaks) {
+            visit(title, done(result));
+        }
     }
+
+    /// An unchanged unsupported feature should not cost a fresh search
+    /// on every launch. The host build and selected UI are part of the key.
+    fn checks(&self) -> String {
+        let mut bits = String::with_capacity(96);
+        self.visit_checks(|_, result| bits.push(if result.is_ok() { '1' } else { '0' }));
+        bits
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn plan_results(
+    image: &Image,
+    sites: &Sites,
+    ui: UiFeatures,
+    target: &str,
+) -> Vec<(&'static str, Result<(), String>)> {
     let plans = Plans::new(image, sites, ui);
-    let mut results = vec![
-        ("settings".to_owned(), done(&plans.settings)),
-        ("redraw".to_owned(), done(&plans.redraw)),
-        ("send".to_owned(), done(&plans.send)),
-        (
-            "send serializer".to_owned(),
-            match &plans.send {
-                Ok(plan) => done(plan.serializer()),
-                Err(error) => Err(error.clone()),
-            },
-        ),
-        ("quests".to_owned(), done(&plans.quests)),
-        ("spotify".to_owned(), done(&plans.spotify)),
-        ("blocked messages".to_owned(), done(&plans.blocked_messages)),
-    ];
-    let optional = [
-        ("palette", plans.palette.as_ref().map(done)),
-        ("composer", plans.composer.as_ref().map(done)),
-        ("reveal", plans.reveal.as_ref().map(done)),
-        ("projection", plans.projection.as_ref().map(done)),
-        ("editing", plans.editing.as_ref().map(done)),
-        ("translation", plans.translation.as_ref().map(done)),
-        (
-            "translate",
-            plans
-                .translation
-                .as_ref()
-                .map(|plan| plan.as_ref().map_err(Clone::clone).and_then(|plan| plan.translate())),
-        ),
-    ];
-    results.extend(optional.into_iter().filter_map(|(name, result)| Some((name.to_owned(), result?))));
-    let names = crate::tweaks::report().into_iter().map(|(title, _)| title);
-    results.extend(names.zip(&plans.tweaks).map(|(name, result)| (name.to_owned(), done(result))));
+    let mut results = Vec::new();
+    plans.visit_checks(|name, result| results.push((name, result.map_err(str::to_owned))));
+    // The search index has already been dropped by Sites::find.
+    if image.format() == protoncord_hook::Format::Pe && image.arch() == protoncord_hook::Arch::X86_64 {
+        let text = sites::format(image, target, sites, &plans.checks()).expect("every Windows site must be cacheable");
+        let start = Instant::now();
+        let mut cached = sites::parse(&text, image, target).expect("a saved cache should reload");
+        assert!(checked_plans(image, &cached, ui).is_some(), "{target}: warm and cold checks disagree");
+        let passed = results.iter().filter(|(_, result)| result.is_ok()).count();
+        eprintln!("{target}: {passed} of {} plan checks passed, cache verification {:?}", results.len(), start.elapsed());
+        // Model a changed relationship with an in-bounds, but wrong,
+        // location. Passing the record checksum alone must not suffice.
+        if matches!(&plans.palette, Some(Ok(_))) {
+            cached.sites.theme_lookups = vec![sites.theme_init.clone().unwrap()];
+            assert!(checked_plans(image, &cached, ui).is_none(), "{target}: stale theme lookup accepted");
+            cached.sites.theme_lookups.clone_from(&sites.theme_lookups);
+        }
+        if matches!(&plans.composer, Some(Ok(plan)) if plan.uses_registration()) {
+            cached.sites.composer_references = vec![sites.composer_apps_closure.clone().unwrap()];
+            assert!(checked_plans(image, &cached, ui).is_none(), "{target}: stale composer reference accepted");
+        }
+    }
     results
 }
 
-/// Whether a plan failed although every site it needs was found: the code
-/// at a cached site no longer matches, so the cache is stale.
-fn stale(sites: &Sites, plans: &Plans) -> bool {
-    let found = |site: &sites::Site| site.is_ok();
-    let settings_sites = [
-        &sites.label,
-        &sites.visibility,
-        &sites.section,
-        &sites.upload_row,
-        &sites.upload_id,
-        &sites.switch_section,
-        &sites.switch_id,
-        &sites.style_debug,
-        &sites.sidebar_call,
-    ];
-    let theme_sites = [
-        &sites.theme_init,
-        &sites.theme_sync,
-        &sites.theme_update_sat,
-    ];
-    let composer_sites = [
-        &sites.composer_render,
-        &sites.composer_when_apps,
-        &sites.composer_apps_closure,
-        &sites.composer_sticker_closure,
-        &sites.composer_send_closure,
-        &sites.composer_reply_mention,
-    ];
-    (plans.redraw.is_err() && found(&sites.refresh_check))
-        || (plans.send.is_err()
-            && found(&sites.send_body)
-            && found(&sites.send_rest)
-            && found(&sites.send_executor))
-        || (matches!(&plans.send, Ok(plan) if plan.serializer_failed()) && found(&sites.send_serializer))
-        || (plans.settings.is_err() && settings_sites.into_iter().all(found))
-        || matches!(&plans.settings, Ok(plan) if plan.overlay_changed(sites))
-        || (plans.palette.as_ref().is_some_and(Result::is_err)
-            && theme_sites.into_iter().all(found))
-        || (plans.fonts.as_ref().is_some_and(Result::is_err) && found(&sites.font_resolve))
-        || (plans.composer.as_ref().is_some_and(Result::is_err)
-            && composer_sites.into_iter().all(found))
-        || (plans.reveal.as_ref().is_some_and(Result::is_err)
-            && found(&sites.markdown_parse)
-            && found(&sites.markdown_old))
-        || (plans.projection.as_ref().is_some_and(Result::is_err)
-            && found(&sites.translation_row)
-            && found(&sites.message_parse)
-            && found(&sites.message_drop)
-            && found(&sites.message_clone)
-            && found(&sites.arc_message_new)
-            && found(&sites.arc_prepared_new))
-        || (matches!(&plans.projection, Some(Ok(plan)) if plan.viewer_failed())
-            && found(&sites.viewer_content))
-        || (plans.editing.as_ref().is_some_and(Result::is_err) && found(&sites.edit_text))
-        || (plans.quests.is_err()
-            && [&sites.quest_bar, &sites.bounty_bar, &sites.quest_home]
-                .into_iter()
-                .all(found))
-        || (plans.translation.as_ref().is_some_and(Result::is_err)
-            && [
-                &sites.translation_menu,
-                &sites.translation_content,
-                &sites.translation_row,
-            ]
-            .into_iter()
-            .all(found))
-        || matches!(&plans.translation, Some(Ok(plan))
-            if plan.others_changed([&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role]))
-        || (plans.spotify.is_err() && found(&sites.spotify_pause) && found(&sites.spotify_premium))
-        || (plans.blocked_messages.is_err()
-            && [
-                &sites.blocked_spam_redaction,
-                &sites.blocked_build_timeline,
-                &sites.blocked_as_slices,
-                &sites.blocked_timeline_tick,
-                &sites.blocked_prepare_row,
-                &sites.blocked_rel_type,
-                &sites.blocked_is_ignored,
-                &sites.blocked_update_read_state,
-                &sites.blocked_update_last_msg,
-                &sites.blocked_update_dm_unread,
-                &sites.blocked_should_notify,
-                &sites.blocked_should_sound,
-                &sites.blocked_user_serialize,
-            ]
-            .into_iter()
-            .all(found))
-        || matches!(&plans.blocked_messages, Ok(plan)
-            if plan.reply_changed([&sites.blocked_reply_quote, &sites.blocked_reply_call]))
-        || crate::tweaks::stale(&sites.tweaks, &plans.tweaks)
+fn checked_plans(image: &Image, cached: &sites::Cached, ui: UiFeatures) -> Option<Plans> {
+    let plans = Plans::new(image, &cached.sites, ui);
+    (plans.checks() == cached.checks).then_some(plans)
 }
 
 fn install_ui<T, U>(
@@ -531,15 +506,6 @@ fn install_ui<T, U>(
     install: impl FnOnce(T) -> Result<U, String>,
 ) -> Option<Result<U, String>> {
     plan.map(|plan| plan.and_then(install))
-}
-
-/// Decides, from how Discord last ended with ProtonnCord running, whether
-/// ProtonnCord installs anything in this process (see [`crash_guard`]).
-pub(crate) fn guard() -> crash_guard::Mode {
-    match Image::main_module() {
-        Ok(image) => crash_guard::begin(&image, &sites::build_key(&image)),
-        Err(_) => crash_guard::Mode::On,
-    }
 }
 
 /// Installs the feature `name` wholly or not at all, unless the crash guard
@@ -564,43 +530,51 @@ pub(crate) unsafe fn guarded<T>(
     result
 }
 
-fn run() -> Result<Report, String> {
+fn run(image: Image, build: &Build) -> Result<Report, String> {
     let start = Instant::now();
     let ui = UiFeatures::ALL;
     let _ = SELECTED.set(ui);
-    let image = Image::main_module()?;
-    let key = sites::build_key(&image);
-    let _ = BUILD_KEY.set(key.clone());
-    if let Some(icon) = load_cached_developer_icon(&key) {
-        settings::set_cached_developer_icon(icon);
-    }
-    let path = cache_path(ui);
-    let cached = path
-        .as_deref()
-        .and_then(|path| sites::load(path, &image, &key));
-
-    let (sites, plans, from_cache) = match cached {
-        Some(sites) => {
-            let plans = Plans::new(&image, &sites, ui);
-            if stale(&sites, &plans) {
-                let sites = Sites::find(&image, ui);
-                let plans = Plans::new(&image, &sites, ui);
-                (sites, plans, false)
-            } else {
-                (sites, plans, true)
+    let local = crate::local_directory().ok().filter(|_| build.cacheable);
+    let path = local.as_ref().map(|root| Record::Sites.path(root, &build.id));
+    let key = format!("{}-{}{}{}", build.id, u8::from(ui.messaging), u8::from(ui.translation), u8::from(ui.theme));
+    let mut cache = CacheStatus::Uncached;
+    let cached = path.as_ref().and_then(|path| {
+        if crash_guard::recovering() {
+            cache = CacheStatus::Recovery;
+            return None;
+        }
+        match sites::load(path, &image, &key) {
+            Ok(entry) => {
+                let plans = checked_plans(&image, &entry, ui);
+                cache = if plans.is_some() { CacheStatus::Verified } else { CacheStatus::Rebuilt };
+                plans
+            }
+            Err(miss) => {
+                cache = match miss {
+                    sites::Miss::New => CacheStatus::New,
+                    sites::Miss::Invalid => CacheStatus::Rebuilt,
+                    sites::Miss::Retry => CacheStatus::Retry,
+                };
+                None
             }
         }
-        None => {
-            let sites = Sites::find(&image, ui);
-            let plans = Plans::new(&image, &sites, ui);
-            (sites, plans, false)
+    });
+    let plans = if let Some(plans) = cached {
+        if let Some(icon) = local.as_ref().and_then(|root| load_cached_developer_icon(root, &build.id)) {
+            settings::set_cached_developer_icon(icon);
         }
+        plans
+    } else {
+        let sites = Sites::find(&image, ui);
+        let plans = Plans::new(&image, &sites, ui);
+        if let Some(path) = path
+            && let Some(text) = sites::format(&image, &key, &sites, &plans.checks())
+        {
+            *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, text));
+        }
+        plans
     };
     let planned = start.elapsed();
-    if !from_cache && let Some(path) = path {
-        let formatted = sites::format(&image, &key, &sites);
-        *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, formatted));
-    }
 
     // Every feature reading messages uses the layout the row renderer
     // showed, whether or not the projection hook itself goes in.
@@ -662,7 +636,7 @@ fn run() -> Result<Report, String> {
     Ok(Report {
         elapsed: start.elapsed(),
         planned,
-        cached: from_cache,
+        cache,
         settings,
         redraw,
         send,
@@ -687,8 +661,15 @@ pub(crate) fn flush_cache() {
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some((path, text)) = pending {
-        sites::write(&path, &text);
+        if compatibility::write(&path, text.as_bytes()).is_err() {
+            crate::log("startup", "WARN", "could not save the Phoenix compatibility cache");
+        }
         crate::knowledge::save();
+        if let (Ok(local), Some(build)) = (crate::local_directory(), BUILD.get()) {
+            for record in [Record::Sites, Record::Icon, Record::Guard] {
+                record.prune(&local, &build.id);
+            }
+        }
     }
 }
 
@@ -696,11 +677,88 @@ pub(crate) fn flush_cache() {
 pub(crate) struct Hooks {
     /// How long preparing Phoenix took, on its main thread.
     pub(crate) elapsed: Duration,
-    /// Whether the sites were read from the cache rather than searched for.
-    pub(crate) cached: bool,
+    /// How this build's compatibility was checked.
+    pub(crate) cache: &'static str,
     /// Each thing ProtonnCord changes in Phoenix, by name: installed, or
     /// why not. `None` for one that was not asked for at startup.
     pub(crate) hooks: Vec<(&'static str, Option<Result<(), String>>)>,
+}
+
+pub(crate) fn prepared() -> bool {
+    matches!(REPORT.get(), Some(Ok(_)))
+}
+
+impl Hooks {
+    pub(crate) fn summary(&self) -> String {
+        let mut checked = 0;
+        let mut missing = 0;
+        for (_, result) in &self.hooks {
+            if let Some(result) = result {
+                checked += 1;
+                missing += usize::from(result.is_err());
+            }
+        }
+        match (checked, missing) {
+            (0, _) => "No compatibility checks ran".to_owned(),
+            (_, 0) => format!("All {checked} checks passed"),
+            (_, 1) => "1 feature unavailable".to_owned(),
+            _ => format!("{missing} features unavailable"),
+        }
+    }
+}
+
+/// Leave a small support report even when the settings page itself could
+/// not be loaded. Only fixed feature names, never raw errors, paths or IDs.
+fn summary_text(label: &str, found: Option<&Hooks>) -> String {
+    use std::fmt::Write as _;
+    let mut text = format!("{label}\nProtonnCord {}\n", env!("CARGO_PKG_VERSION"));
+    if let Some(found) = found {
+        let _ = writeln!(text, "{} · {:.1} ms", found.cache, found.elapsed.as_secs_f64() * 1000.0);
+        let _ = writeln!(text, "{}", found.summary());
+        for (name, status) in &found.hooks {
+            if matches!(status, Some(Err(_))) {
+                let _ = writeln!(text, "- {name}");
+            }
+        }
+    } else {
+        text.push_str("ProtonnCord is paused for this build. Secure Messaging is unavailable.\n");
+    }
+    text
+}
+
+pub(crate) fn write_summary(home: &std::path::Path) {
+    let text = summary_text(build_label(), hooks().ok().as_ref());
+    let _ = compatibility::write(&home.join("logs/compatibility.txt"), text.as_bytes());
+}
+
+fn notice(active: bool, settings: bool, send: bool, protected: bool) -> Option<(&'static str, &'static str)> {
+    if !active {
+        Some(("ProtonnCord is paused", "Discord is running without plugins or Secure Messaging. Quit and reopen Discord after a compatibility update."))
+    } else if !send && protected {
+        Some(("Secure Messaging is unavailable", "Discord can send messages without encryption. Avoid sending private messages until ProtonnCord is updated."))
+    } else if !settings {
+        Some(("ProtonnCord settings are unavailable", "A Discord change affected the settings page. Automatic update checks are still on."))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn notify() {
+    if std::env::var_os("PROTONCORD_HOME").is_some() {
+        return;
+    }
+    if let Some((title, body)) = notice(
+        prepared(),
+        settings::is_available(),
+        site_status(SiteKind::SendGuard).is_ok(),
+        crate::policy::any_protected(),
+    ) {
+        let _ = window::quiet_balloon(0x434f_4d50, "ProtonnCord", title, body);
+    }
+}
+
+fn dependent(parent: &Option<Result<(), String>>, child: Option<Result<(), String>>) -> Option<Result<(), String>> {
+    parent.clone().map(|result| result.and_then(|()| child.unwrap_or_else(|| Err("Not available in this Discord build".into()))))
 }
 
 /// What became of everything ProtonnCord looks for in this Phoenix.
@@ -711,28 +769,31 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
         None => return Err("startup preparation did not run".to_owned()),
     };
     let always = |result: &Result<(), String>| Some(result.clone());
-    let viewer = projection::viewer_status().and_then(Result::err);
+    let degraded = send::degraded();
+    let editing = if degraded.is_empty() { Ok(()) } else { Err(degraded.join(". ")) };
     // The other menus are hooked with the message menu, whose item builders
     // they use.
     let other_menu =
-        |kind| report.translation.clone().map(|menu| menu.and_then(|()| translation::menu_status(kind)));
+        |kind| report.translation.as_ref().map(|_| site_status(SiteKind::Menus).and_then(|()| translation::menu_status(kind)));
     Ok(Hooks {
         elapsed: report.elapsed,
-        cached: report.cached,
+        cache: report.cache.label(),
         hooks: vec![
             ("Settings pages", always(&report.settings)),
+            ("Discord settings controls", Some(report.settings.clone().and_then(|()| settings::control_status()))),
             ("Settings redraw", always(&report.redraw)),
             ("Message sending", always(&report.send)),
+            ("Protected drafts and edits", Some(report.send.clone().and(editing))),
             ("Theme colours", report.palette.clone().map(|tokens| tokens.map(drop))),
             ("Theme backgrounds", always(&report.backdrop)),
             ("Theme fonts", report.fonts.clone()),
             ("Composer button", report.composer.clone()),
             ("Message decryption", report.reveal.clone()),
             ("Attachments and embeds", report.projection.clone()),
-            ("Media viewer", report.projection.as_ref().map(|_| viewer.map_or(Ok(()), Err))),
+            ("Media viewer", dependent(&report.projection, projection::viewer_status())),
             ("Message editor", report.editing.clone()),
-            ("Translation", report.translation.clone().map(|menu| menu.and_then(|()| translation::translate_status()))),
-            ("Message menu", report.translation.clone()),
+            ("Translation", report.translation.as_ref().map(|_| site_status(SiteKind::Translation))),
+            ("Message menu", report.translation.as_ref().map(|_| site_status(SiteKind::Menus))),
             ("User menu", other_menu(protoncord_phoenix_api::MENU_USER)),
             ("Channel menu", other_menu(protoncord_phoenix_api::MENU_CHANNEL)),
             ("Server menu", other_menu(protoncord_phoenix_api::MENU_GUILD)),
@@ -740,9 +801,10 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
             ("Image items", other_menu(protoncord_phoenix_api::MENU_MEDIA)),
             ("Link items", other_menu(protoncord_phoenix_api::MENU_LINK)),
             ("Emoji items", other_menu(protoncord_phoenix_api::MENU_EMOJI)),
-            ("Quests", always(&report.quests)),
+            ("Quests", Some(site_status(SiteKind::QuestBar))),
             ("Spotify", always(&report.spotify)),
             ("Blocked messages", always(&report.blocked_messages)),
+            ("Hidden reply headers", dependent(&always(&report.blocked_messages), blocked_messages::reply_status().cloned())),
         ]
         .into_iter()
         .chain(crate::tweaks::report())
@@ -759,19 +821,16 @@ pub(crate) fn log(logger: &Logger) {
     let report = match REPORT.get() {
         Some(Ok(report)) => report,
         Some(Err(error)) => return logger.line("startup", "ERROR", error),
-        None => return logger.line("startup", "ERROR", "startup preparation did not run"),
+        None => return logger.line("startup", "WARN", &format!("ProtonnCord is paused for {}", build_label())),
     };
     logger.line(
         "startup",
         "INFO",
         &format!(
-            "prepared Phoenix in {:.1} ms ({}: {:.1} ms finding and checking, {:.1} ms installing)",
+            "prepared {} in {:.1} ms ({}: {:.1} ms finding and checking, {:.1} ms installing)",
+            build_label(),
             report.elapsed.as_secs_f64() * 1000.0,
-            if report.cached {
-                "cached sites"
-            } else {
-                "full search"
-            },
+            report.cache.label(),
             report.planned.as_secs_f64() * 1000.0,
             report.elapsed.saturating_sub(report.planned).as_secs_f64() * 1000.0
         ),
@@ -902,6 +961,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn icon_cache_rejects_other_builds_and_changed_ids() {
+        let root = std::env::temp_dir().join(format!("pc-compat-icon-{}", std::process::id()));
+        let path = Record::Icon.path(&root, "one");
+        let text = compatibility::checked("one\n67\n");
+        compatibility::write(&path, text.as_bytes()).unwrap();
+        assert_eq!(load_cached_developer_icon(&root, "one"), Some(67));
+        assert_eq!(load_cached_developer_icon(&root, "two"), None);
+        for bad in [text.replace("\n67\n", "\n68\n"), compatibility::checked("two\n67\n"), compatibility::checked("one\n0\n")] {
+            compatibility::write(&path, bad.as_bytes()).unwrap();
+            assert_eq!(load_cached_developer_icon(&root, "one"), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn diagnostics_do_not_claim_a_failed_dependency_is_available() {
+        let failed = Some(Err("parent unavailable".to_owned()));
+        assert_eq!(dependent(&failed, Some(Ok(()))), failed);
+        assert!(matches!(dependent(&Some(Ok(())), None), Some(Err(_))));
+        assert!(dependent(&None, None).is_none());
+        assert_eq!(dependent(&Some(Ok(())), Some(Ok(()))), Some(Ok(())));
+        let found = Hooks {
+            elapsed: Duration::from_millis(7),
+            cache: "Verified cache",
+            hooks: vec![
+                ("One", Some(Ok(()))),
+                ("Two", Some(Err("do not include private details".into()))),
+                ("Three", None),
+            ],
+        };
+        let text = summary_text("Discord 2.0.10", Some(&found));
+        assert!(text.contains("1 feature unavailable\n- Two\n"));
+        assert!(!text.contains("private details"));
+        assert!(!text.contains("Three"));
+        assert!(summary_text("Discord", None).contains("paused"));
+        assert!(notice(true, true, true, true).is_none());
+        assert!(notice(true, true, false, false).is_none());
+        assert!(notice(true, false, false, true).unwrap().0.contains("Secure Messaging"));
+        assert!(notice(false, false, false, true).unwrap().1.contains("without plugins"));
+    }
+
+    #[test]
     fn disabled_ui_skips_search_plan_and_install() {
         // The unit test executable contains none of the Phoenix UI sites.
         let image = Image::main_module().unwrap();
@@ -916,6 +1017,14 @@ mod tests {
             assert_eq!(site.as_ref().unwrap_err(), "not selected at startup");
         }
         let plans = Plans::new(&image, &sites, ui);
+        let checks = plans.checks();
+        let cache = sites::format(&image, "test", &sites, &checks).unwrap();
+        let mut cached = sites::parse(&cache, &image, "test").unwrap();
+        assert!(checked_plans(&image, &cached, ui).is_some());
+        // One *new* failed check must invalidate the cache, even if some
+        // other checks were already failing on this build.
+        cached.checks.replace_range(0..1, "1");
+        assert!(checked_plans(&image, &cached, ui).is_none());
         fn unexpected_install<T>(_: T) -> Result<(), String> {
             panic!("disabled UI reached its installer");
         }

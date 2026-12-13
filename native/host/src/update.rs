@@ -235,7 +235,7 @@ pub(crate) fn start(local: &Path) {
                             0x5550_4454,
                             "ProtonnCord",
                             &format!("ProtonnCord {release} is ready"),
-                            "It installs the next time Discord starts. To restart now: Settings, Diagnostics.",
+                            "Quit and reopen Discord to install the update.",
                         );
                     }
                 }
@@ -243,7 +243,9 @@ pub(crate) fn start(local: &Path) {
                 Err(error) => crate::log("update", "WARN", &format!("no update check: {error}")),
             }
             *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = next;
-            crate::window::refresh();
+            if crate::settings::is_available() && crate::startup::prepared() {
+                crate::window::refresh();
+            }
         });
     if let Err(error) = worker {
         *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = Status::Portable;
@@ -304,6 +306,43 @@ mod tests {
         fs::write(folder.join("update.json"), &manifest).unwrap();
         fs::write(folder.join("update.json.sig"), hex(&signer.sign(manifest.as_bytes()).to_bytes())).unwrap();
         fs::write(folder.join(SETUP), setup).unwrap();
+    }
+
+    /// A fresh test process has no prepared Phoenix image or window. Use a
+    /// disposable home and a locally signed fixture, never the live updater.
+    #[test]
+    fn paused_host_can_still_stage_a_compatibility_fix() {
+        const CHILD: &str = "PROTONCORD_RECOVERY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::var_os("PROTONCORD_HOME").is_some());
+            assert!(matches!(source(), Some((Source::Folder(_), _))));
+            assert!(!crate::startup::prepared());
+            crate::run().unwrap();
+            check_now();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while status() == Status::Checking && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(ready().as_deref(), Some("99.0.0"));
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("pc-paused-update-{}", std::process::id()));
+        let from = root.join("release");
+        let home = root.join("home");
+        let signer = SigningKey::from_bytes(&[33; 32]);
+        release(&from, &signer, "99.0.0", b"offline compatibility fixture");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::tests::paused_host_can_still_stage_a_compatibility_fix"])
+            .env(CHILD, "1")
+            .env("PROTONCORD_HOME", &home)
+            .env("PROTONCORD_UPDATE_FROM", &from)
+            .env("PROTONCORD_UPDATE_KEY", hex(&signer.verifying_key().to_bytes()))
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        assert!(home.join("updates/ready.json").is_file());
+        assert!(fs::read_to_string(home.join("logs/compatibility.txt")).unwrap().contains("paused"));
+        assert!(!home.join("plugins").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

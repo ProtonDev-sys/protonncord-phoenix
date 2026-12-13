@@ -75,6 +75,10 @@ const TWEAKS: &[&Tweak] = &[
 /// What became of each tweak at startup.
 static REPORT: OnceLock<Vec<Result<(), String>>> = OnceLock::new();
 
+pub(crate) fn titles() -> impl Iterator<Item = &'static str> {
+    TWEAKS.iter().map(|tweak| tweak.title)
+}
+
 /// Every tweak's site names, in order.
 pub(crate) fn names() -> impl Iterator<Item = &'static str> {
     TWEAKS.iter().flat_map(|tweak| tweak.sites.iter().copied())
@@ -134,114 +138,66 @@ pub(crate) fn search_patterns() -> Vec<protoncord_hook::Pattern> {
     patterns
 }
 
-/// Searches for every tweak's sites, in the order of [`names`].
-pub(crate) fn find(image: &Image) -> Vec<Site> {
-    let mut results: Vec<Vec<Site>> = vec![Vec::new(); TWEAKS.len()];
-    let results_ptr = results.as_mut_ptr() as usize;
-    let next = std::sync::atomic::AtomicUsize::new(0);
+/// Schedule independent features with a bounded number of workers. Each
+/// result keeps its registry slot even if another feature fails. The caller
+/// also takes work, so thread creation failure just reduces parallelism.
+fn each<T: Send + Sync>(limit: usize, work: impl Fn(usize, &Tweak) -> T + Sync) -> Vec<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let workers = if protoncord_hook::image::parallel_enabled() {
-        std::thread::available_parallelism()
-            .map(|n| n.get().min(TWEAKS.len()))
-            .unwrap_or(1)
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(limit).min(TWEAKS.len()))
     } else {
         1
     };
     if workers <= 1 {
-        for (index, tweak) in TWEAKS.iter().enumerate() {
-            let mut found = (tweak.find)(image);
-            found.resize_with(tweak.sites.len(), || {
-                Err("its finder returned too few sites".into())
-            });
-            found.truncate(tweak.sites.len());
-            results[index] = found;
-        }
-    } else {
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if index >= TWEAKS.len() {
-                            break;
-                        }
-                        let tweak = TWEAKS[index];
-                        let mut found = (tweak.find)(image);
-                        found.resize_with(tweak.sites.len(), || {
-                            Err("its finder returned too few sites".into())
-                        });
-                        found.truncate(tweak.sites.len());
-                        // SAFETY: each `index` is claimed by at most one worker.
-                        unsafe {
-                            *(results_ptr as *mut Vec<Site>).add(index) = found;
-                        }
-                    }
-                });
-            }
-        });
+        return TWEAKS.iter().enumerate().map(|(i, tweak)| work(i, tweak)).collect();
     }
-    results.into_iter().flatten().collect()
+    let next = AtomicUsize::new(0);
+    let results: Vec<_> = TWEAKS.iter().map(|_| OnceLock::new()).collect();
+    let run = || loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(tweak) = TWEAKS.get(index) else { break };
+        let _ = results[index].set(work(index, tweak));
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new().spawn_scoped(scope, run).is_err() {
+                break;
+            }
+        }
+        run();
+    });
+    results.into_iter().map(|slot| slot.into_inner().expect("each feature ran once")).collect()
+}
+
+fn find_one(image: &Image, tweak: &Tweak) -> Vec<Site> {
+    let expected = tweak.sites.len();
+    match crate::compatibility::check(|| Ok((tweak.find)(image))) {
+        Ok(found) if found.len() == expected => found,
+        Ok(_) => vec![Err("unexpected number of sites for this feature".into()); expected],
+        Err(error) => vec![Err(error); expected],
+    }
+}
+
+/// Searches for every tweak's sites, in the order of [`names`].
+pub(crate) fn find(image: &Image) -> Vec<Site> {
+    each(8, |_, tweak| find_one(image, tweak)).into_iter().flatten().collect()
 }
 
 /// Each tweak's sites, checked: the addresses, or why it cannot be made.
 pub(crate) fn plan(image: &Image, sites: &[Site]) -> Vec<Result<Vec<usize>, String>> {
-    let mut slices: Vec<&[Site]> = Vec::with_capacity(TWEAKS.len());
     let mut rest = sites;
-    for tweak in TWEAKS {
+    let slices: Vec<_> = TWEAKS.iter().map(|tweak| {
         let (own, next) = rest.split_at(tweak.sites.len().min(rest.len()));
-        slices.push(own);
         rest = next;
-    }
-    let check_one = |index: usize| -> Result<Vec<usize>, String> {
-        let tweak = TWEAKS[index];
-        let own = slices[index];
-        let addresses: Vec<usize> = own.iter().cloned().collect::<Result<_, _>>()?;
+        own
+    }).collect();
+    each(4, |index, tweak| {
+        let addresses: Vec<_> = slices[index].iter().cloned().collect::<Result<_, _>>()?;
         if addresses.len() != tweak.sites.len() {
             return Err("its sites are missing from the cache".into());
         }
-        (tweak.check)(image, &addresses)?;
+        crate::compatibility::check(|| (tweak.check)(image, &addresses))?;
         Ok(addresses)
-    };
-    if !protoncord_hook::image::parallel_enabled() || TWEAKS.len() <= 1 {
-        return (0..TWEAKS.len()).map(check_one).collect();
-    }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get().min(4).min(TWEAKS.len()))
-        .unwrap_or(1);
-    if workers <= 1 {
-        return (0..TWEAKS.len()).map(check_one).collect();
-    }
-    let mut results: Vec<Result<Vec<usize>, String>> =
-        (0..TWEAKS.len()).map(|_| Err(String::new())).collect();
-    let results_ptr = results.as_mut_ptr() as usize;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= TWEAKS.len() {
-                        break;
-                    }
-                    let outcome = check_one(index);
-                    // SAFETY: each `index` is claimed by at most one worker.
-                    unsafe {
-                        *(results_ptr as *mut Result<Vec<usize>, String>).add(index) = outcome;
-                    }
-                }
-            });
-        }
-    });
-    results
-}
-
-/// Whether a tweak failed its check although all its sites were found: the
-/// code at a cached site no longer matches.
-pub(crate) fn stale(sites: &[Site], plans: &[Result<Vec<usize>, String>]) -> bool {
-    let mut rest = sites;
-    TWEAKS.iter().zip(plans).any(|(tweak, plan)| {
-        let (own, next) = rest.split_at(tweak.sites.len().min(rest.len()));
-        rest = next;
-        plan.is_err() && own.len() == tweak.sites.len() && own.iter().all(Result::is_ok)
     })
 }
 
@@ -276,16 +232,35 @@ pub(crate) fn status(title: &str) -> Result<(), String> {
 /// Every tweak by title, with what became of it.
 pub(crate) fn report() -> Vec<(&'static str, Option<Result<(), String>>)> {
     let report = REPORT.get();
-    TWEAKS
-        .iter()
+    titles()
         .enumerate()
-        .map(|(index, tweak)| (tweak.title, report.and_then(|report| report.get(index).cloned())))
+        .map(|(index, title)| (title, report.and_then(|report| report.get(index).cloned())))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use protoncord_hook::Image;
+
+    #[test]
+    fn finder_failures_cannot_shift_or_enable_neighbouring_features() {
+        let image = Image::main_module().unwrap();
+        let mut broken = super::Tweak {
+            title: "test",
+            sites: &["first", "second"],
+            find: |_| panic!("unexpected layout"),
+            check: |_, _| unreachable!(),
+            install: |_, _| unreachable!(),
+        };
+        for _ in 0..2 {
+            let result = super::find_one(&image, &broken);
+            assert_eq!(result.len(), broken.sites.len());
+            assert!(result.iter().all(Result::is_err));
+            broken.find = |_| vec![Ok(0)];
+        }
+        let order = super::each(4, |index, _| index);
+        assert_eq!(order, (0..super::TWEAKS.len()).collect::<Vec<_>>());
+    }
 
     /// Each build's failing tweaks, and why; `PROTONCORD_TWEAKS_STRICT`
     /// fails the test on any.

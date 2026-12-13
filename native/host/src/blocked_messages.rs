@@ -1082,10 +1082,8 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Whether the reply header hook was refused although both its sites
-    /// were found: the cached sites no longer match this build.
-    pub(crate) fn reply_changed(&self, sites: [&Site; 2]) -> bool {
-        self.reply.is_err() && sites.iter().all(|site| site.is_ok())
+    pub(crate) fn reply_check(&self) -> Result<(), &str> {
+        self.reply.as_ref().map(|_| ()).map_err(String::as_str)
     }
 }
 
