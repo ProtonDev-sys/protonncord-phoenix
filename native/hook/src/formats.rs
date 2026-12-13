@@ -138,7 +138,18 @@ pub(crate) fn parse(bytes: &[u8], arch: Option<Arch>) -> Result<(Layout, usize),
     }
 }
 
-fn pe(bytes: &[u8]) -> Result<Layout, String> {
+struct PeHeader {
+    nt: usize,
+    arch: Arch,
+    count: usize,
+    optional: usize,
+    optional_size: usize,
+}
+
+fn pe_header(bytes: &[u8]) -> Result<PeHeader, String> {
+    if !bytes.starts_with(b"MZ") {
+        return Err("missing DOS header".into());
+    }
     let nt = u32le(bytes, 0x3c)? as usize;
     if bytes.get(nt..nt + 4) != Some(b"PE\0\0") {
         return Err("missing NT header".into());
@@ -154,6 +165,42 @@ fn pe(bytes: &[u8]) -> Result<Layout, String> {
     if u16le(bytes, optional)? != 0x20b {
         return Err("not a PE32+ image".into());
     }
+    Ok(PeHeader { nt, arch, count, optional, optional_size })
+}
+
+/// A file with just an MZ header can be an update still being unpacked.
+/// Check the file extent declared by the section and certificate tables
+/// using only the headers. This is a truncation check, not authentication.
+pub(crate) fn pe_file_extent(headers: &[u8]) -> Result<u64, String> {
+    let PeHeader { count, optional, optional_size, .. } = pe_header(headers)?;
+    let table = optional + optional_size;
+    let mut end = (table + count * 40) as u64;
+    let mut has_code = false;
+    for index in 0..count {
+        let entry = table + index * 40;
+        let size = u64::from(u32le(headers, entry + 16)?);
+        if size > 0 {
+            let offset = u64::from(u32le(headers, entry + 20)?);
+            end = end.max(offset + size);
+            has_code |= u32le(headers, entry + 36)? & 0x2000_0000 != 0;
+        }
+    }
+    if !has_code {
+        return Err("image has no code on disk".into());
+    }
+    // The certificate directory is the only one expressed as a file offset.
+    let certificate = optional + 0x70 + 4 * 8;
+    if certificate + 8 <= table && u32le(headers, optional + 0x6c)? > 4 {
+        let size = u64::from(u32le(headers, certificate + 4)?);
+        if size > 0 {
+            end = end.max(u64::from(u32le(headers, certificate)?) + size);
+        }
+    }
+    Ok(end)
+}
+
+fn pe(bytes: &[u8]) -> Result<Layout, String> {
+    let PeHeader { nt, arch, count, optional, optional_size } = pe_header(bytes)?;
     let size = u32le(bytes, optional + 0x38)? as usize;
     let directories = u32le(bytes, optional + 0x6c)? as usize;
     let (pdata_rva, pdata_len) = if directories > 3 && optional_size >= 0x70 + 4 * 8 {

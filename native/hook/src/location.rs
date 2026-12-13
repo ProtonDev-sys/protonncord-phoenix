@@ -16,7 +16,11 @@
 //!
 //! Standard library only: the launcher and setup program use it too.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 /// Known Discord Phoenix executable names on Windows.
 pub const EXECUTABLES: &[&str] = &[
@@ -55,44 +59,59 @@ pub fn installed() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").and_then(|local| installed_in(Path::new(&local)))
 }
 
-/// The Phoenix build an integrated install's launcher starts: the one
-/// `install-state\phoenix.toml` names, else the newest `phoenix-*` folder.
+/// The launcher can select an older build on rollback. When install-state
+/// is missing or being rewritten, skip incomplete folders left by an update.
 pub fn integrated_in(root: &Path) -> Option<PathBuf> {
-    let named = std::fs::read_to_string(root.join("install-state").join("phoenix.toml"))
-        .ok()
-        .and_then(|text| toml_string(&text, "next").map(str::to_owned))
-        .filter(|version| is_version(version))
-        .and_then(|version| executable_in(&root.join(format!("phoenix-{version}"))));
-    named.or_else(|| {
-        std::fs::read_dir(root)
-            .ok()?
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                let version = name.strip_prefix("phoenix-").filter(|version| is_version(version))?;
-                Some((version_key(version), entry.path()))
-            })
-            .filter(|(_, folder)| folder.is_dir())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .and_then(|(_, folder)| executable_in(&folder))
-    })
+    if let Some(state) = manifest(&root.join("install-state").join("phoenix.toml"))
+        && let Some(version) = toml_string(&state, "next").filter(|value| version_key(value).is_some())
+        && let Some(image) = executable_in(&root.join(format!("phoenix-{version}")))
+    {
+        return Some(image);
+    }
+
+    let mut folders: Vec<_> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some((version_key(version_suffix(&name)?)?, entry.path()))
+        })
+        .collect();
+    folders.sort_unstable();
+    folders.into_iter().rev().find_map(|(_, folder)| executable_in(&folder))
+}
+
+/// Install-state and packaging are small hints, never required to start.
+fn manifest(path: &Path) -> Option<String> {
+    const LIMIT: u64 = 64 * 1024;
+    let mut text = String::new();
+    File::open(path).ok()?.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= LIMIT as usize).then_some(text)
+}
+
+/// Check a bounded header, never read a whole Phoenix binary merely to
+/// decide which build the setup program should show.
+fn has_image(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else { return false };
+    let Ok(meta) = file.metadata() else { return false };
+    let mut headers = Vec::new();
+    meta.is_file() && file.take(64 * 1024).read_to_end(&mut headers).is_ok()
+        && crate::formats::pe_file_extent(&headers).is_ok_and(|end| end <= meta.len())
 }
 
 /// The Phoenix executable in one build's folder: the one
 /// `discord-packaging.json` names, else the first known name present.
 pub fn executable_in(folder: &Path) -> Option<PathBuf> {
-    if let Ok(text) = std::fs::read_to_string(folder.join("discord-packaging.json"))
+    if let Some(text) = manifest(&folder.join("discord-packaging.json"))
         && let Some(name) = json_string(&text, "runtime_executable")
         && is_executable(name)
     {
         let candidate = folder.join(name);
-        if candidate.is_file() {
+        if has_image(&candidate) {
             return Some(candidate);
         }
     }
-    EXECUTABLES.iter().map(|name| folder.join(name)).find(|path| path.is_file())
+    EXECUTABLES.iter().map(|name| folder.join(name)).find(|path| has_image(path))
 }
 
 /// Whether `image` has the shape of an installed Phoenix: a known executable
@@ -112,10 +131,7 @@ pub fn is_phoenix_image(image: &Path) -> bool {
     }
     let standalone = folder.eq_ignore_ascii_case(STANDALONE[1]) && root.eq_ignore_ascii_case(STANDALONE[0]);
     let integrated = INTEGRATED.iter().any(|(name, _)| root.eq_ignore_ascii_case(name))
-        && folder
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("phoenix-"))
-        && is_version(&folder[8..]);
+        && version_suffix(folder).and_then(version_key).is_some();
     standalone || integrated
 }
 
@@ -149,20 +165,31 @@ pub fn is_launcher_image(image: &Path) -> bool {
         .any(|(folder, launcher)| root.eq_ignore_ascii_case(folder) && exe.eq_ignore_ascii_case(launcher))
 }
 
-fn is_version(text: &str) -> bool {
-    !text.is_empty()
-        && text.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+fn version_suffix(folder: &str) -> Option<&str> {
+    folder.get(..8)?.eq_ignore_ascii_case("phoenix-").then(|| &folder[8..])
 }
 
-fn version_key(text: &str) -> Vec<u64> {
-    text.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+/// The running build's version, independent of any update pending in install-state.
+pub fn integrated_version(image: &Path) -> Option<&str> {
+    let version = version_suffix(image.parent()?.file_name()?.to_str()?)?;
+    version_key(version).map(|_| version)
 }
 
-/// `key = "value"` on a line of its own, as Discord's install-state writes it.
+pub(crate) fn version_key(text: &str) -> Option<Vec<u64>> {
+    text.split('.')
+        .map(|part| {
+            if part.bytes().all(|byte| byte.is_ascii_digit()) { part.parse().ok() } else { None }
+        })
+        .collect()
+}
+
+/// A quoted version on a line of its own, with an optional TOML comment.
 fn toml_string<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
+    text.trim_start_matches('\u{feff}').lines().find_map(|line| {
         let rest = line.trim().strip_prefix(key)?.trim_start().strip_prefix('=')?.trim();
-        rest.strip_prefix('"')?.split_once('"').map(|(value, _)| value)
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, tail) = rest[1..].split_once(quote)?;
+        (tail.trim().is_empty() || tail.trim_start().starts_with('#')).then_some(value)
     })
 }
 
@@ -185,7 +212,22 @@ mod tests {
 
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"MZ").unwrap();
+        // One section and a short certificate after it.
+        let mut bytes = [0u8; 0x420];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c] = 0x40;
+        bytes[0x40..0x48].copy_from_slice(b"PE\0\0\x64\x86\x01\0");
+        bytes[0x54] = 0xf0;
+        let optional = 0x58;
+        bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[optional + 0x6c] = 16;
+        bytes[optional + 0x90..optional + 0x94].copy_from_slice(&0x400u32.to_le_bytes());
+        bytes[optional + 0x94] = 0x20;
+        let section = optional + 0xf0;
+        bytes[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 39] = 0x20;
+        std::fs::write(path, bytes).unwrap();
     }
 
     #[test]
@@ -202,6 +244,60 @@ mod tests {
         // Without install-state, or when it names a build that is gone, the newest.
         std::fs::write(root.join("install-state").join("phoenix.toml"), "next = \"2.0.1\"\n").unwrap();
         assert_eq!(installed_in(&local), Some(root.join("phoenix-2.0.101321").join("Discord.exe")));
+        std::fs::remove_dir_all(&local).unwrap();
+    }
+
+    #[test]
+    fn skips_partial_updates_then_honours_a_rollback() {
+        let local = scratch("rolling");
+        let root = local.join("DiscordPTB");
+        let image = |version: &str| root.join(format!("phoenix-{version}")).join("DiscordPTB.exe");
+        for version in ["2.0.9", "2.0.10", "2.0.11", "2.0..99", "2.0.99.partial", "3.18446744073709551616"] {
+            touch(&image(version));
+        }
+        std::fs::write(image("2.0.11"), []).unwrap();
+        std::fs::create_dir_all(image("2.0.12").parent().unwrap()).unwrap();
+        let state = root.join("install-state").join("phoenix.toml");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        for hint in ["next = \"2.0.11\"", "next = \"2.0.9\"junk", "next = \"2.0.", "next = '../2.0.9'"] {
+            std::fs::write(&state, hint).unwrap();
+            assert_eq!(installed_in(&local), Some(image("2.0.10")), "{hint}");
+        }
+        touch(&image("2.0.11"));
+        assert_eq!(installed_in(&local), Some(image("2.0.11")));
+        std::fs::write(&state, "\u{feff}next = '2.0.9' # rollback\r\n").unwrap();
+        assert_eq!(installed_in(&local), Some(image("2.0.9")));
+        assert_eq!(integrated_version(&image("2.0.11")), Some("2.0.11"));
+        assert_eq!(integrated_version(&image("2.0.11.partial")), None);
+        std::fs::remove_dir_all(&local).unwrap();
+    }
+
+    #[test]
+    fn install_state_does_not_promote_a_half_written_image() {
+        let root = scratch("truncated");
+        let current = root.join("phoenix-2.0.5/Discord.exe");
+        let next = root.join("phoenix-2.0.6/Discord.exe");
+        touch(&current);
+        touch(&next);
+        std::fs::create_dir_all(root.join("install-state")).unwrap();
+        std::fs::write(root.join("install-state/phoenix.toml"), "next = \"2.0.6\"").unwrap();
+        assert_eq!(integrated_in(&root).as_deref(), Some(next.as_path()));
+        for length in [0x410, 0x300, 0x80, 2, 0] {
+            File::options().write(true).open(&next).unwrap().set_len(length).unwrap();
+            assert_eq!(integrated_in(&root).as_deref(), Some(current.as_path()));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn skips_incomplete_channels_and_unrecognised_package_paths() {
+        let local = scratch("channels");
+        touch(&local.join("Discord").join("phoenix-1").join("Update.exe"));
+        let folder = local.join("DiscordCanary").join("Phoenix-3.1");
+        touch(&folder.join("DiscordCanary.exe"));
+        touch(&folder.join("helper.exe"));
+        std::fs::write(folder.join("discord-packaging.json"), r#"{"runtime_executable":"helper.exe"}"#).unwrap();
+        assert_eq!(installed_in(&local), Some(folder.join("DiscordCanary.exe")));
         std::fs::remove_dir_all(&local).unwrap();
     }
 
