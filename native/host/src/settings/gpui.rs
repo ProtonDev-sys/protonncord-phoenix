@@ -4065,14 +4065,16 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
         Status::Idle => "Automatic updates are on.",
         Status::Checking => "Checking for updates…",
         Status::Current => "You’re up to date.",
-        Status::Failed => "Couldn’t check for updates. Try again or open the logs.",
+        Status::InstallFailed => "The last update could not install. Retry when you’re ready.",
+        Status::Failed => "Couldn’t check for updates. We’ll retry automatically.",
     };
     let update = if let Some(ready) = update::ready() {
         ui.words(&version, &format!("Version {ready} is ready to install."))
     } else if matches!(status, Status::Checking | Status::Portable) {
         ui.words(&version, detail)
     } else {
-        let check = ui.primary("protonncord-update-check", "Check for updates", Action::CheckUpdates);
+        let label = if status == Status::InstallFailed { "Retry update" } else { "Check for updates" };
+        let check = ui.primary("protonncord-update-check", label, Action::CheckUpdates);
         ui.header(&version, detail, check)
     };
     let checks = CHECKS.lock().unwrap_or_else(PoisonError::into_inner).clone();

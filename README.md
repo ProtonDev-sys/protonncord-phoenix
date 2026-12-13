@@ -26,7 +26,7 @@ If Settings is missing, open `%APPDATA%\ProtonnCord\logs\compatibility.txt`. It 
 
 ### Updates
 
-ProtonnCord checks for a newer signed GitHub release about 45 seconds after Discord starts and every six hours after that. To check now, open **ProtonnCord > Diagnostics** and choose **Check for updates**. The release publisher checks for merged changes every four hours while the signing PC is available. When a download is ready, a notification and a banner in **ProtonnCord** settings offer **Restart Discord**. The next launch applies the update.
+ProtonnCord checks for a newer signed GitHub release about 45 seconds after Discord starts and every six hours after that. To check now, open **ProtonnCord > Diagnostics** and choose **Check for updates**. The release publisher checks for merged changes every four hours while the signing PC is available. When a download is ready, a notification and a banner in **ProtonnCord** settings offer **Restart Discord**. The next launch applies the update. If it could not be installed, **Diagnostics** offers **Retry update**.
 
 On Discord's integrated Windows install, **Ctrl+R** in the main Phoenix window and **Restart Discord** both ask Phoenix to finish writing its account data before starting Discord through its launcher. If you are upgrading from 0.4.6 or earlier, quit Discord from the tray and open it normally once to pick up the fix.
 

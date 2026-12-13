@@ -21,6 +21,7 @@ name = "protoncord-router-fixture"
 path = "src/fixture.rs"
 
 [dependencies]
+protoncord-update.workspace = true
 protoncord-hook.workspace = true
 serde_json.workspace = true
 windows-sys = { workspace = true, features = [
@@ -38,3 +39,7 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell",
     "Wdk_System_Threading",
 ] }
+
+[dev-dependencies]
+ed25519-dalek = "2.2"
+sha2 = "0.11"
