@@ -27,7 +27,18 @@ cargo xtask plugin translate
 
 `install` builds everything and installs it as the setup program does. `plugin <name>` builds `native/plugins/<name>` straight into the plugins folder; a running ProtonnCord reloads it.
 
-Every change to Phoenix finds its code by what the code does, validates it, and is skipped if a Phoenix update changes it. Where each change lives is cached per Phoenix build. On Phoenix `0.1.0.2208`, cached pre-entry preparation measured 9 to 11 ms; the first full search measured 380 to 480 ms. A new Phoenix build, host build or startup UI feature combination needs that initial search once.
+## Compatibility across Discord updates
+
+Setup follows the version in Discord’s install state, including a rollback. If that hint is missing or incomplete, it tries version folders in descending numeric order. It checks the file length against the executable headers, so a later folder containing only part of the file cannot hide the previous build.
+
+At startup the host identifies the **running** executable. The cache key includes its image header, both executable and host paths, and their file sizes and modification times. The paths contribute to a digest and are absent from the saved key. Stable, PTB, Canary and rollbacks can coexist. Missing file identity disables cache reuse.
+
+- On a cache hit the host checks the record checksum, build, feature selection, field order and locations. It then runs the feature checks against the live image again. The cache contains discovery results, never permission to skip validation.
+- A damaged entry, a changed check result or a crash triggers fresh discovery. An unchanged missing feature can use the cache on the next launch. Incomplete entries are retried on the first launch after 24 hours. A different build gets an independent check.
+- A Rust panic during an individual read-only feature check reports that feature as unavailable. A shared preparation failure pauses the host. Native crashes are handled on a subsequent start. The crash guard can disable an implicated feature or pause integration after a host crash or two consecutive failed starts. An unfinished preparation counts even if the client produced no dump. An ordinary exit after preparation breaks the sequence, even if the client never showed a window.
+- The worker retains up to eight recent records of each kind under `%LOCALAPPDATA%\ProtonnCord\cache` and `state`. A rollback can recover both its original results and restrictions. Discord manages its own recovery counter. The installed host starts its signed update worker independently of feature, window and plugin availability.
+
+Use [the offline compatibility matrix](platforms.md#checking-a-discord-update) to check an upcoming build without running it. For a local support report see `%APPDATA%\ProtonnCord\logs\compatibility.txt`. It reports startup checks, not a guarantee of live behaviour. Use `latest.log` for failure reasons.
 
 ## What an install is
 
