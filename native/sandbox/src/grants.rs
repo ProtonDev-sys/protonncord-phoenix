@@ -672,11 +672,33 @@ fn store(data: &Path) -> PathBuf {
     data.join(HOST_FOLDER).join("permissions.json")
 }
 
-fn load(data: &Path) -> Store {
-    fs::read(store(data))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// The store; empty when there is none. A damaged one is `InvalidData`.
+fn load(data: &Path) -> io::Result<Store> {
+    match fs::read(store(data)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("permissions.json is damaged: {error}"))
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// What was decided for every plugin, read once for one scan of them. Never
+/// kept for the next.
+#[derive(Default)]
+pub struct Snapshot(Store);
+
+/// Reads what was decided for every plugin. A damaged store is an error of
+/// kind `InvalidData`; any other may pass.
+pub fn snapshot(data: &Path) -> io::Result<Snapshot> {
+    let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
+    load(data).map(Snapshot)
+}
+
+impl Snapshot {
+    pub fn decided(&self, id: &str) -> Decided {
+        self.0.of(id)
+    }
 }
 
 /// What the user has said about the plugin's permissions. `data` is the
@@ -684,21 +706,40 @@ fn load(data: &Path) -> Store {
 /// own folder there, which no plugin can reach. A store that cannot be read
 /// allows nothing.
 pub fn decided(data: &Path, id: &str) -> Decided {
-    let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
-    load(data).of(id)
+    snapshot(data).unwrap_or_default().decided(id)
 }
 
 fn change(data: &Path, change: impl FnOnce(&mut Store)) -> io::Result<()> {
     let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut all = load(data);
-    change(&mut all);
     let path = store(data);
-    fs::create_dir_all(path.parent().expect("a folder"))?;
+    let directory = path.parent().expect("a folder");
+    fs::create_dir_all(directory)?;
+    // The launcher, setup and every Phoenix running share the store.
+    let lock = fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(directory.join("permissions.lock"))?;
+    lock.lock()?;
+    // One that cannot be read now is not replaced by one with only this
+    // change. A damaged one would stay so: it is kept beside a new one.
+    let mut all = match load(data) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            fs::copy(&path, path.with_file_name("permissions.damaged.json"))?;
+            Store::default()
+        }
+        all => all?,
+    };
+    change(&mut all);
     let mut bytes = serde_json::to_vec_pretty(&all).map_err(io::Error::other)?;
     bytes.push(b'\n');
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, &path).inspect_err(|_| {
+    let write = || {
+        use std::io::Write;
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)
+    };
+    write().inspect_err(|_| {
         let _ = fs::remove_file(&temporary);
     })
 }
@@ -821,8 +862,10 @@ pub fn adopt(data: &Path, old: &str, new: &str) -> io::Result<bool> {
     let due = |all: &Store| all.of(old).known && !all.of(new).known;
     {
         let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
-        if !due(&load(data)) {
-            return Ok(false);
+        match load(data) {
+            Ok(all) if due(&all) => {}
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
+            _ => return Ok(false),
         }
     }
     let mut adopted = false;
@@ -984,8 +1027,10 @@ mod tests {
         settle(&data, "renamed.plugin", &nothing).unwrap();
         assert!(!adopt(&data, "a.plugin", "renamed.plugin").unwrap(), "what it has of its own stays");
         assert!(!decided(&data, "renamed.plugin").reviewed(&asks));
+        let first_scan = snapshot(&data).unwrap();
         forget(&data, "a.plugin").unwrap();
-        assert!(!decided(&data, "a.plugin").reviewed(&asks));
+        assert!(first_scan.decided("a.plugin").reviewed(&asks));
+        assert!(!snapshot(&data).unwrap().decided("a.plugin").reviewed(&asks));
         // What an earlier version stored as approved was all seen. The
         // interfaces it allowed then are no permissions now: a plugin
         // approved for "messaging" is asked again about messages.
@@ -996,6 +1041,12 @@ mod tests {
         // A store that cannot be read allows nothing.
         fs::write(store(&data), b"{ not json").unwrap();
         assert!(!decided(&data, "a.plugin").reviewed(&asks));
+        assert_eq!(snapshot(&data).err().map(|error| error.kind()), Some(io::ErrorKind::InvalidData));
+        assert!(!adopt(&data, "a.plugin", "renamed.plugin").unwrap());
+        // It is kept beside the new one that the next decision starts.
+        settle(&data, "other", &asks).unwrap();
+        assert!(decided(&data, "other").reviewed(&asks));
+        assert_eq!(fs::read(store(&data).with_file_name("permissions.damaged.json")).unwrap(), b"{ not json");
         fs::remove_dir_all(&data).unwrap();
     }
 

@@ -1143,8 +1143,8 @@ struct Manager {
     load_library_fn: LoadLibraryFn,
     resolve_query_fn: ResolveQueryFn,
     unload_module_fn: UnloadModuleFn,
-    /// What the user has said about a plugin's permissions.
-    decided_fn: fn(&Path, &str) -> grants::Decided,
+    #[cfg(test)]
+    approve_fixtures: bool,
 }
 
 // SAFETY: the HWND is an opaque handle; everything else is Send.
@@ -1938,7 +1938,8 @@ impl Manager {
             unload_module_fn: unload_module_sync,
             // Tests of loading and unloading are not about approval; the
             // ones that are put the real check back.
-            decided_fn: if cfg!(test) { |_, _| grants::Decided::everything() } else { grants::decided },
+            #[cfg(test)]
+            approve_fixtures: true,
         }
     }
 
@@ -2013,74 +2014,48 @@ impl Manager {
             decided: grants::Decided,
             stamp: u64,
         }
-        // Pre-read manifests and permission decisions once (in parallel when
-        // there are many plugin folders) so we never parse permissions.json
-        // twice per plugin on disk.
-        let decided_fn = self.decided_fn;
-        let data_root = &self.paths.data;
-        let read_entry = |directory: &Path| {
-            match read_manifest(directory) {
-                Ok(manifest) => {
-                    let decided = decided_fn(data_root, &manifest.id);
-                    Ok((manifest, decided))
-                }
-                Err(error) => Err(error),
+        // One parse per scan, including after a permission change. Keep
+        // the sorted directory order even when reading manifests in parallel.
+        let decisions = match grants::snapshot(&self.paths.data) {
+            Ok(decisions) => decisions,
+            // What was decided is lost, and trying again would not find it:
+            // plugins ask again.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                self.logger.line("plugins", "ERROR", &format!("plugins ask for their permissions again: {error}"));
+                grants::Snapshot::default()
+            }
+            // As when the folder cannot be read: nothing running is stopped
+            // for want of an approval the user already gave.
+            Err(error) => {
+                self.last_scan_failed = true;
+                self.logger.line("plugins", "ERROR", &format!("cannot read plugin permissions: {error}; preserving loaded plugins and retrying"));
+                return self.last_reports.clone();
             }
         };
-        let scanned: Vec<(PathBuf, Result<(Manifest, grants::Decided), String>)> =
-            if folders.len() >= 8 {
-                let workers = thread::available_parallelism()
-                    .map(|n| n.get().min(8).min(folders.len()))
-                    .unwrap_or(1);
-                if workers > 1 {
-                    let next = AtomicUsize::new(0);
-                    let mut out: Vec<Option<Result<(Manifest, grants::Decided), String>>> =
-                        (0..folders.len()).map(|_| None).collect();
-                    let out_ptr = out.as_mut_ptr() as usize;
-                    thread::scope(|scope| {
-                        for _ in 0..workers {
-                            scope.spawn(|| {
-                                loop {
-                                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= folders.len() {
-                                        break;
-                                    }
-                                    let entry = read_entry(&folders[idx]);
-                                    // SAFETY: each `idx` is claimed by at most one worker.
-                                    unsafe {
-                                        *(out_ptr
-                                            as *mut Option<
-                                                Result<(Manifest, grants::Decided), String>,
-                                            >)
-                                        .add(idx) = Some(entry);
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    folders
-                        .into_iter()
-                        .zip(out)
-                        .map(|(dir, res)| (dir, res.expect("every folder scanned")))
-                        .collect()
-                } else {
-                    folders
-                        .into_iter()
-                        .map(|dir| {
-                            let res = read_entry(&dir);
-                            (dir, res)
-                        })
-                        .collect()
+        #[cfg(test)]
+        let approve_fixtures = self.approve_fixtures;
+        let read_entry = |directory: &PathBuf| {
+            read_manifest(directory).map(|manifest| {
+                #[cfg(test)]
+                if approve_fixtures {
+                    return (manifest, grants::Decided::everything());
                 }
-            } else {
-                folders
-                    .into_iter()
-                    .map(|dir| {
-                        let res = read_entry(&dir);
-                        (dir, res)
-                    })
-                    .collect()
-            };
+                let decided = decisions.decided(&manifest.id);
+                (manifest, decided)
+            })
+        };
+        let workers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let scanned = if folders.len() >= 8 && workers > 1 {
+            thread::scope(|scope| {
+                let tasks: Vec<_> = folders.chunks(folders.len().div_ceil(workers))
+                    .map(|chunk| scope.spawn(|| chunk.iter().map(read_entry).collect::<Vec<_>>()))
+                    .collect();
+                tasks.into_iter().flat_map(|task| task.join().expect("manifest reader")).collect::<Vec<_>>()
+            })
+        } else {
+            folders.iter().map(read_entry).collect()
+        };
+        let scanned: Vec<_> = folders.into_iter().zip(scanned).collect();
         let present: BTreeSet<String> =
             scanned.iter().filter_map(|(_, entry)| Some(entry.as_ref().ok()?.0.id.clone())).collect();
         let mut reports: Vec<PluginReport> = Vec::new();
@@ -2113,7 +2088,7 @@ impl Manager {
                 }
                 continue;
             }
-            let decided = if self.take_over_former(&manifest.id) { decided_fn(&self.paths.data, &manifest.id) } else { decided };
+            let decided = if self.take_over_former(&manifest.id) { grants::decided(&self.paths.data, &manifest.id) } else { decided };
             if let Some(pinned) = self.pinned.get(&manifest.id) {
                 let mut report = PluginReport::from_manifest(&directory, &manifest, "faulted");
                 report.error = Some(pinned.reason.clone());
@@ -3201,7 +3176,8 @@ fn load_plugin_parallel(
         load_library_fn: env.load_library_fn,
         resolve_query_fn: env.resolve_query_fn,
         unload_module_fn: env.unload_module_fn,
-        decided_fn: grants::decided,
+        #[cfg(test)]
+        approve_fixtures: false,
     };
     let outcome = scratch.load(directory, manifest, allowed, stamp);
     (outcome, scratch.loader_degraded)
@@ -4987,7 +4963,7 @@ mod tests {
         let (root, paths, logger) = temp_workspace("approval");
         let (folder, _one) = fixture_plugin(&paths, "");
         let mut manager = Manager::new(paths.clone(), null_mut(), logger);
-        manager.decided_fn = grants::decided;
+        manager.approve_fixtures = false;
         *DATA.lock().unwrap_or_else(PoisonError::into_inner) = Some(paths.data.clone());
 
         // Dropped into the folder, enabled: nothing of it runs.
