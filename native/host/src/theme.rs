@@ -258,7 +258,7 @@ pub(crate) fn layers() -> Vec<Layer> {
 }
 
 /// The file, beside the theme folders, naming the active theme.
-const ACTIVE_FILE: &str = ".active";
+pub(crate) const ACTIVE_FILE: &str = ".active";
 /// Tokens a theme may set; Phoenix has about 750.
 const MAX_COLORS: usize = 2048;
 /// The largest `theme.json` read. A theme that sets every colour is under
@@ -536,6 +536,11 @@ fn parse_hex(text: &str) -> Option<u32> {
     Some(u32::from_be_bytes([r, g, b, a]))
 }
 
+/// Whether the catalogue considers this name at the themes root.
+pub(crate) fn visible_root_entry(name: &str) -> bool {
+    !name.starts_with('.')
+}
+
 /// Every theme in the themes folder, by name: each folder with a
 /// `theme.json`, whether it can be used or not, and what was dropped in
 /// that is not a theme but looks meant as one, with why.
@@ -544,7 +549,7 @@ pub(crate) fn load(root: &Path) -> io::Result<Vec<ThemeEntry>> {
     let mut themes = Vec::new();
     for entry in fs::read_dir(root)?.filter_map(Result::ok) {
         let id = entry.file_name().to_string_lossy().into_owned();
-        if id.starts_with('.') {
+        if !visible_root_entry(&id) {
             continue;
         }
         let theme = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
