@@ -17,7 +17,7 @@
     "api": ["quests"],
     "discord": ["interface", "notifications"]
   },
-  "description": "Completes the Discord Quests you pick and hides the Quest Bar.",
+  "description": "Puts a Complete button on Discord's quests and completes them one at a time; hides the Quest Bar.",
   "tags": ["Utility", "Customisation"],
   "authors": [
     "ProtonnCord",
@@ -25,10 +25,11 @@
   ],
   "settings": {
     "title": "Questify",
-    "description": "Completes the Quests you pick.",
+    "description": "Completes the Quests you pick, one at a time.",
     "items": [
       {"kind": "section", "title": "Options"},
       {"kind": "switch", "id": "hide-quest-bar", "title": "Hide the Quest Bar", "subtitle": "Above your account panel", "checked": false},
+      {"kind": "switch", "id": "auto-complete", "title": "Complete automatically", "subtitle": "Every quest, one at a time", "checked": false},
       {"kind": "switch", "id": "notify", "title": "Notifications", "subtitle": "When a quest is ready to claim", "checked": true},
       {"kind": "section", "title": "Quests"},
       {"kind": "button", "id": "check", "title": "Check for quests", "label": "Check now", "subtitle": "Every 10 minutes"}

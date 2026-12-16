@@ -260,7 +260,9 @@ Needs: `account` `account: identity`; `request` `api: quests`; `hide_bar`, `conf
 
 In Rust, `host.quests()?` requests version 2 and validates the table before use.
 
-Quest `request`s run as the signed-in account and are limited to the quest routes: `GET /quests/@me`, `/quests/@me/claimed`, `/quests/{id}` and `/users/@me/channels`; `POST /quests/{id}/enroll`, `video-progress`, `heartbeat` and `claim-reward`; and the OAuth and activity-proxy routes activity quests use.
+Quest `request`s run as the signed-in account and are limited to the quest routes: `GET /quests/@me`, `/quests/@me/claimed`, `/quests/{id}` and `/users/@me/channels`; `POST /quests/{id}/enroll`, `video-progress`, `heartbeat` and `claim-reward`; and the OAuth and activity-proxy routes activity quests use. Like every request the host makes to Discord for a plugin, they are sent one at a time with a short pause between them, and a route Discord answered 429 gets a 429 of the host's own, without being sent, until the `retry_after` Discord gave is over (a wait of five seconds or less is sat through instead).
+
+`publish(json)` takes `{"account": <user ID>, "tiles": [{"quest": "<quest ID>", "label": "Complete", "action": "complete:<quest ID>"}]}`: for each quest named, the primary button on its tile in Discord's Quest Home (Watch, Play, Accept Quest) shows `label` (1 to 32 characters) and, when clicked, sends `action` (1 to 64 printable ASCII bytes) to the plugin's settings handler instead of doing what Discord's would. A quest left out keeps Discord's button. A view that also has a `title`, `description`, `actions` or `cards` replaces Quest Home with a page of the plugin's. At most 100 tiles; a label is kept for the session, and at most 512 different ones are taken.
 
 ### `protoncord.spotify` v1 (`spotify`)
 

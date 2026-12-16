@@ -22,7 +22,11 @@ AI tools that speak MCP (Claude, Codex, Cursor and the like) use your Discord as
 
 ## Questify
 
-Questify's page lists your Quests, each with a **Complete** button. Nothing is accepted or reported until you press it; then Questify accepts the quest and finishes it in the background: video quests at real speed, play, stream and activity quests without the game or a stream. **Stop** pauses it, and **Retry** starts one again after Discord refused it. Claim the reward in Discord's own Quests page; **Notifications** says when one is ready.
+Each quest in Discord's Quests page gets a **Complete** button where Discord's own says Watch or Play, and Questify's page lists them too. Nothing is accepted or reported until you press it, or switch on **Complete automatically**, which asks for every quest. Questify then accepts the quest and finishes it in the background: video quests at real speed, play, stream and activity quests without the game or a stream.
+
+Quests run one at a time, in the order you asked for them; the others say **Queued**. Questify pauses a few seconds after accepting a quest and 10 to 20 seconds between quests, reports a video's progress every 8 to 12 seconds and sends a heartbeat every half minute. **Stop** pauses a quest and keeps its progress. A request Discord refuses is tried again later and later; after four failures the quest stops with **Retry**. Claim the reward with Discord's own button, which comes back once a quest is done; **Notifications** says when one is ready.
+
+Every request ProtonnCord makes to Discord itself, for any plugin, goes one at a time with a pause between them, and a route Discord rate limits waits until Discord says it may go again.
 
 **Hide the Quest Bar** hides the Quest and Bounty bars above the account panel. The preference is saved across launches. Quests remain accessible through Discord's Quest Home.
 

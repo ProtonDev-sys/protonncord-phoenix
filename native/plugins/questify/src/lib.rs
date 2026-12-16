@@ -1,11 +1,19 @@
 //! Questify: hides the Quest Bar and completes the Discord Quests you pick.
 //!
 //! Quests are fetched as the signed-in account through the host's quest
-//! routes and listed on the plugin's page, each with a Complete button.
-//! Nothing is accepted or reported until that button is pressed. Video
-//! quests then report watch progress; play, stream and activity quests send
-//! heartbeats. Rewards are still claimed in Discord's own Quests page, which
-//! may ask for a captcha.
+//! routes. Each one gets a Complete button where Discord's own tile in
+//! Quest Home has its Watch or Play button, and a row on the plugin's page.
+//! Nothing is accepted or reported until Complete is pressed, or until
+//! "Complete automatically" is switched on.
+//!
+//! Quests are completed one at a time, like a person would: the first one
+//! asked for runs, the others wait their turn, and there is a pause after
+//! accepting a quest and between one quest and the next. Video quests
+//! report watch progress no faster than the video plays; play, stream and
+//! activity quests send a heartbeat every half minute. A failed request is
+//! retried later and later, a rate limit is waited out, and after a few
+//! failures the quest stops until Retry. Rewards are still claimed in
+//! Discord's own Quests page, which may ask for a captcha.
 
 mod quest;
 
@@ -25,12 +33,23 @@ use std::{
 const NAMESPACE: &str = "settings";
 const TICK: Duration = Duration::from_secs(2);
 const REFETCH: Duration = Duration::from_secs(10 * 60);
-const RETRY_FETCH: Duration = Duration::from_secs(60);
+const RETRY_FETCH: Duration = Duration::from_secs(2 * 60);
+/// Check now does nothing more often than this.
+const CHECK_AGAIN: Duration = Duration::from_secs(30);
 /// Video progress may run at most this far ahead of real time since enrolling.
 const VIDEO_LEAD: f64 = 10.0;
-const VIDEO_STEP: f64 = 7.0;
-const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
-/// Consecutive failed requests before a quest is given up until the next fetch.
+/// How often watch progress is reported, as Discord's player does.
+const VIDEO_EVERY: (Duration, Duration) = (Duration::from_secs(8), Duration::from_secs(12));
+const HEARTBEAT_EVERY: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(35));
+/// The pause after accepting a quest before reporting on it.
+const AFTER_ACCEPTING: (Duration, Duration) = (Duration::from_secs(4), Duration::from_secs(8));
+/// The pause after one quest finishes or stops before the next one starts.
+const BETWEEN_QUESTS: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(20));
+/// The pause between the steps of an achievement quest.
+const BETWEEN_STEPS: (Duration, Duration) = (Duration::from_millis(1200), Duration::from_millis(2500));
+/// The first wait after a failed request; it doubles with each failure.
+const BACKOFF: Duration = Duration::from_secs(30);
+/// Consecutive failed requests before a quest stops until Retry.
 const MAX_FAILURES: u32 = 4;
 /// Consecutive heartbeats without progress before a quest is reported stuck.
 const MAX_STALLS: u32 = 6;
@@ -43,26 +62,29 @@ const ENROLL_LOCATION: u32 = 11;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pref {
     HideBar,
+    Auto,
     Notify,
 }
 
 impl Pref {
-    const ALL: [Self; 2] = [Self::HideBar, Self::Notify];
+    const ALL: [Self; 3] = [Self::HideBar, Self::Auto, Self::Notify];
 
     fn id(self) -> &'static str {
         match self {
             Self::HideBar => "hide-quest-bar",
+            Self::Auto => "auto-complete",
             Self::Notify => "notify",
         }
     }
 
     fn default(self) -> bool {
-        !matches!(self, Self::HideBar)
+        matches!(self, Self::Notify)
     }
 
     fn title(self) -> &'static str {
         match self {
             Self::HideBar => "Hide the Quest Bar",
+            Self::Auto => "Complete automatically",
             Self::Notify => "Notifications",
         }
     }
@@ -70,12 +92,14 @@ impl Pref {
     fn subtitle(self) -> &'static str {
         match self {
             Self::HideBar => "Above your account panel",
+            Self::Auto => "Every quest, one at a time",
             Self::Notify => "When a quest is ready to claim",
         }
     }
 }
 
-/// A quest row's button: `complete:<quest>` starts it, `stop:<quest>` stops it.
+/// A quest's button: `complete:<quest>` asks for it, `stop:<quest>` stops
+/// or unqueues it.
 const COMPLETE: &str = "complete:";
 const STOP: &str = "stop:";
 
@@ -99,12 +123,27 @@ struct Entry {
     stalls: u32,
     /// Finished this session (or already complete).
     done: bool,
-    /// Complete was pressed for it, and Stop has not been since.
-    active: bool,
+    /// Its place in the queue, from when it was asked for; `None` when it
+    /// is not wanted.
+    wanted: Option<u64>,
+    /// Stopped by hand: "Complete automatically" leaves it alone.
+    held: bool,
     /// When this session saw it finish.
     finished: Option<Instant>,
     /// Why it stopped, when it failed.
     error: Option<String>,
+}
+
+impl Entry {
+    fn new(quest: Quest, now: Instant) -> Self {
+        let done = quest.completed;
+        Self { quest, next: now, failures: 0, stalls: 0, done, wanted: None, held: false, finished: None, error: None }
+    }
+
+    /// Whether it could run: wanted, unfinished and not stopped by an error.
+    fn waiting(&self) -> bool {
+        self.wanted.is_some() && !self.done && self.error.is_none()
+    }
 }
 
 #[derive(Default)]
@@ -114,10 +153,74 @@ struct Runtime {
     fetch_now: bool,
     fetch_error: Option<String>,
     entries: BTreeMap<String, Entry>,
+    /// The next place in the queue.
+    order: u64,
+    /// No quest starts or reports before this: the pause between quests.
+    resume: Option<Instant>,
     /// A DM channel for stream heartbeats' keys.
     dm: Option<String>,
     /// What the settings page last showed, to skip identical updates.
     shown: Vec<String>,
+    /// The tile buttons last published, likewise.
+    tiles: Option<String>,
+}
+
+impl Runtime {
+    /// The quest that runs: the first in the queue that can.
+    fn runner(&self) -> Option<&str> {
+        self.entries
+            .values()
+            .filter(|entry| entry.waiting())
+            .min_by_key(|entry| entry.wanted)
+            .map(|entry| entry.quest.id.as_str())
+    }
+
+    /// Puts `id` at the end of the queue, unless it is in it.
+    fn want(&mut self, id: &str) {
+        let order = self.order;
+        if let Some(entry) = self.entries.get_mut(id).filter(|entry| !entry.done) {
+            if entry.wanted.is_none() {
+                entry.wanted = Some(order);
+                self.order += 1;
+            }
+            entry.held = false;
+            entry.failures = 0;
+            entry.stalls = 0;
+            entry.error = None;
+        }
+    }
+
+    /// Queues every quest not finished, failed or stopped by hand.
+    fn want_all(&mut self) {
+        let ids: Vec<String> = self
+            .entries
+            .values()
+            .filter(|entry| !entry.done && !entry.held && entry.error.is_none() && entry.wanted.is_none())
+            .map(|entry| entry.quest.id.clone())
+            .collect();
+        for id in ids {
+            self.want(&id);
+        }
+    }
+}
+
+/// Why a request failed, and how long Discord asked to wait when it
+/// limited it.
+struct Failure {
+    text: String,
+    retry_after: Option<Duration>,
+}
+
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        Self { text: text.to_owned(), retry_after: None }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self { text, retry_after: None }
+    }
 }
 
 struct Shared {
@@ -146,29 +249,55 @@ impl Shared {
         tx.commit()
     }
 
-    fn api(&self, account: u64, method: &str, path: &str, body: Value) -> Result<Value, String> {
+    fn api(&self, account: u64, method: &str, path: &str, body: Value) -> Result<Value, Failure> {
         let body = if body.is_null() { String::new() } else { body.to_string() };
         let (status, text) = self
             .quests
             .request(account, method, path, &body)
-            .map_err(|_| "Discord could not be reached as your account".to_owned())?;
+            .map_err(|_| Failure::from("Discord could not be reached as your account"))?;
         let value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if (200..300).contains(&status) {
             return Ok(value);
         }
+        if status == 429 {
+            let seconds = value["retry_after"].as_f64().filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+            return Err(Failure {
+                text: "Discord asked to slow down".into(),
+                retry_after: Some(Duration::from_secs_f64(seconds.unwrap_or(60.0).min(3600.0))),
+            });
+        }
         let message = value["message"].as_str().unwrap_or("request failed");
-        Err(format!("HTTP {status}: {message}"))
+        Err(format!("HTTP {status}: {message}").into())
     }
 
     fn rerender(&self) {
-        self.runtime.lock().unwrap_or_else(PoisonError::into_inner).shown.clear();
+        {
+            let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.shown.clear();
+            runtime.tiles = None;
+        }
         self.publish();
     }
 
-    /// The settings page: the switches, then each quest with its button.
+    /// The settings page and the buttons on Quest Home's tiles.
     fn publish(&self) {
         let prefs = self.prefs.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        let tiles = json!({
+            "account": runtime.account.unwrap_or(0),
+            "tiles": tiles(&runtime)
+                .into_iter()
+                .map(|(quest, label, action)| json!({ "quest": quest, "label": label, "action": action }))
+                .collect::<Vec<_>>(),
+        })
+        .to_string();
+        if runtime.tiles.as_ref() != Some(&tiles) {
+            if self.quests.publish(&tiles).is_ok() {
+                runtime.tiles = Some(tiles);
+            } else {
+                runtime.tiles = None;
+            }
+        }
         let rows = rows(&runtime);
         let key: Vec<String> = Pref::ALL
             .iter()
@@ -242,6 +371,7 @@ impl Shared {
 
     fn fetch(&self, account: u64) {
         let result = self.api(account, "GET", "/quests/@me", Value::Null);
+        let auto = self.pref(Pref::Auto);
         let now = Instant::now();
         let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         runtime.fetch_now = false;
@@ -251,18 +381,17 @@ impl Shared {
                 runtime.fetch_error = None;
                 quest::parse_list(&value, quest::now_unix())
             }
-            Err(error) => {
-                runtime.fetch_error = Some(error);
+            Err(failure) => {
+                runtime.fetch_error = Some(failure.text);
                 return;
             }
         };
         let mut entries = BTreeMap::new();
         for quest in quests {
-            let previous = runtime.entries.remove(&quest.id);
-            let done = quest.completed;
-            let entry = match previous {
+            let entry = match runtime.entries.remove(&quest.id) {
                 // Keep local progress: the server's value lags behind ours.
                 Some(mut entry) => {
+                    let done = quest.completed;
                     entry.quest.enrolled_at = quest.enrolled_at.or(entry.quest.enrolled_at);
                     entry.quest.progress = entry.quest.progress.max(quest.progress);
                     // Discord's answer is authoritative, except just after a
@@ -270,63 +399,50 @@ impl Shared {
                     let recent = entry.finished.is_some_and(|at| at.elapsed() < COMPLETION_GRACE);
                     entry.done = done || (entry.done && recent);
                     // A quest finished elsewhere needs nothing more.
-                    entry.active &= !entry.done;
-                    entry.failures = 0;
-                    entry.stalls = 0;
-                    entry.error = None;
+                    if entry.done {
+                        entry.wanted = None;
+                    }
                     entry
                 }
-                None => Entry {
-                    quest,
-                    next: now,
-                    failures: 0,
-                    stalls: 0,
-                    done,
-                    active: false,
-                    finished: None,
-                    error: None,
-                },
+                None => Entry::new(quest, now),
             };
             entries.insert(entry.quest.id.clone(), entry);
         }
         runtime.entries = entries;
-    }
-
-    /// Sends at most one request per started quest that is due.
-    fn step(&self, account: u64) {
-        let due: Vec<Quest> = {
-            let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            let now = Instant::now();
-            runtime
-                .entries
-                .values()
-                .filter(|entry| entry.active && !entry.done && entry.error.is_none() && entry.next <= now)
-                .map(|entry| entry.quest.clone())
-                .collect()
-        };
-        // Accept one quest per tick: enrollment is rate limited.
-        let mut enrolled_one = false;
-        for quest in due {
-            let outcome = if quest.enrolled_at.is_none() {
-                if enrolled_one {
-                    continue;
-                }
-                enrolled_one = true;
-                self.enroll(account, &quest)
-            } else {
-                match &quest.kind {
-                    Kind::Video => self.video(account, &quest),
-                    Kind::Play { .. } | Kind::Stream => self.heartbeat(account, &quest),
-                    Kind::Achievement { application } => {
-                        self.achievement(account, &quest, application)
-                    }
-                }
-            };
-            self.apply(&quest, outcome);
+        if auto {
+            runtime.want_all();
         }
     }
 
-    fn enroll(&self, account: u64, quest: &Quest) -> Result<Step, String> {
+    /// Sends the next request of the quest whose turn it is, when it is due.
+    fn step(&self, account: u64) {
+        let quest = {
+            let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if runtime.resume.is_some_and(|resume| now < resume) {
+                return;
+            }
+            let Some(entry) = runtime.runner().and_then(|id| runtime.entries.get(id)) else {
+                return;
+            };
+            if entry.next > now {
+                return;
+            }
+            entry.quest.clone()
+        };
+        let outcome = if quest.enrolled_at.is_none() {
+            self.enroll(account, &quest)
+        } else {
+            match &quest.kind {
+                Kind::Video => self.video(account, &quest),
+                Kind::Play { .. } | Kind::Stream => self.heartbeat(account, &quest),
+                Kind::Achievement { application } => self.achievement(account, &quest, application),
+            }
+        };
+        self.apply(&quest, outcome);
+    }
+
+    fn enroll(&self, account: u64, quest: &Quest) -> Result<Step, Failure> {
         let status = self.api(
             account,
             "POST",
@@ -340,18 +456,19 @@ impl Shared {
         Ok(Step::Enrolled(enrolled))
     }
 
-    fn video(&self, account: u64, quest: &Quest) -> Result<Step, String> {
+    /// Reports how far the video has played: never past real time since
+    /// the quest was accepted, and at most one report every few seconds.
+    fn video(&self, account: u64, quest: &Quest) -> Result<Step, Failure> {
         let enrolled = quest.enrolled_at.unwrap_or_else(quest::now_unix);
-        let allowed = (quest::now_unix() - enrolled) as f64 + VIDEO_LEAD;
-        let next = (quest.progress + VIDEO_STEP).min(quest.target);
-        let finishing = next >= quest.target;
-        if allowed - quest.progress < VIDEO_STEP && !finishing {
-            return Ok(Step::Wait(TICK));
+        let played = (quest::now_unix() - enrolled) as f64;
+        let allowed = (played + VIDEO_LEAD).min(quest.target);
+        // At the end, the last report is sent again: Discord sometimes
+        // completes a quest only on the report after it.
+        if allowed <= quest.progress && quest.progress < quest.target {
+            return Ok(Step::Wait(between(VIDEO_EVERY)));
         }
-        if finishing && allowed < quest.target {
-            return Ok(Step::Wait(TICK));
-        }
-        let reported = if finishing { quest.target } else { next + jitter() };
+        let finishing = allowed >= quest.target;
+        let reported = if finishing { quest.target } else { allowed - jitter() };
         let status = self.api(
             account,
             "POST",
@@ -361,14 +478,10 @@ impl Shared {
         if status["completed_at"].is_string() {
             return Ok(Step::Done);
         }
-        if finishing {
-            // Discord sometimes completes on the following report.
-            return Ok(Step::Progress(quest.target, TICK));
-        }
-        Ok(Step::Progress(next, TICK))
+        Ok(Step::Progress(reported, between(VIDEO_EVERY)))
     }
 
-    fn heartbeat(&self, account: u64, quest: &Quest) -> Result<Step, String> {
+    fn heartbeat(&self, account: u64, quest: &Quest) -> Result<Step, Failure> {
         let terminal = quest.progress >= quest.target;
         let by_application = |application: &str| {
             json!({ "application_id": application, "terminal": terminal })
@@ -389,10 +502,14 @@ impl Shared {
             Kind::Video | Kind::Achievement { .. } => unreachable!("not a heartbeat quest"),
         }
         let path = format!("/quests/{}/heartbeat", quest.id);
-        let mut result = Err("no heartbeat was sent".to_owned());
-        for body in bodies {
+        let mut result = Err(Failure::from("no heartbeat was sent"));
+        for (index, body) in bodies.into_iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(between(BETWEEN_STEPS));
+            }
             result = self.api(account, "POST", &path, body);
-            if result.is_ok() {
+            // A limit is waited out, not answered with the other form.
+            if result.as_ref().is_ok() || result.as_ref().is_err_and(|failure| failure.retry_after.is_some()) {
                 break;
             }
         }
@@ -403,13 +520,13 @@ impl Shared {
         if status["completed_at"].is_string() || (terminal && progress >= quest.target) {
             return Ok(Step::Done);
         }
-        Ok(Step::Progress(progress, HEARTBEAT_EVERY))
+        Ok(Step::Progress(progress, between(HEARTBEAT_EVERY)))
     }
 
     /// Authorizes the activity's app, reports the achievement to the
     /// activity's server through Discord's proxy, then removes the app's
-    /// authorization again.
-    fn achievement(&self, account: u64, quest: &Quest, application: &str) -> Result<Step, String> {
+    /// authorization again, pausing between the steps.
+    fn achievement(&self, account: u64, quest: &Quest, application: &str) -> Result<Step, Failure> {
         let authorized = self.api(
             account,
             "POST",
@@ -424,6 +541,7 @@ impl Shared {
             .map(|(_, rest)| rest.split('&').next().unwrap_or_default().to_owned())
             .filter(|code| !code.is_empty())
             .ok_or("Discord did not authorize the activity")?;
+        std::thread::sleep(between(BETWEEN_STEPS));
         // The ticket lets the request through the activity's proxy like the
         // activity itself; some activities work without one.
         let ticket = self
@@ -437,6 +555,7 @@ impl Shared {
             body
         };
         let result = (|| {
+            std::thread::sleep(between(BETWEEN_STEPS));
             let session = self.api(
                 account,
                 "POST",
@@ -446,6 +565,7 @@ impl Shared {
             let token = session["token"]
                 .as_str()
                 .ok_or("the activity did not accept the authorization")?;
+            std::thread::sleep(between(BETWEEN_STEPS));
             self.api(
                 account,
                 "POST",
@@ -457,6 +577,7 @@ impl Shared {
                 })),
             )
         })();
+        std::thread::sleep(between(BETWEEN_STEPS));
         self.deauthorize(account, application);
         result.map(|_| Step::Done)
     }
@@ -475,11 +596,12 @@ impl Shared {
                 .max_by_key(|id| id.parse::<u64>().unwrap_or(0))
         });
         if let Some(id) = newest {
+            std::thread::sleep(between(BETWEEN_STEPS));
             let _ = self.api(account, "DELETE", &format!("/oauth2/tokens/{id}"), Value::Null);
         }
     }
 
-    fn dm_channel(&self, account: u64) -> Result<String, String> {
+    fn dm_channel(&self, account: u64) -> Result<String, Failure> {
         if let Some(dm) = self.runtime.lock().unwrap_or_else(PoisonError::into_inner).dm.clone() {
             return Ok(dm);
         }
@@ -493,24 +615,27 @@ impl Shared {
         Ok(dm)
     }
 
-    fn apply(&self, quest: &Quest, outcome: Result<Step, String>) {
+    fn apply(&self, quest: &Quest, outcome: Result<Step, Failure>) {
         let mut finished = false;
         {
             let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
             let Some(entry) = runtime.entries.get_mut(&quest.id) else {
                 return;
             };
-            let now = Instant::now();
+            let mut ended = false;
             match outcome {
                 Ok(Step::Enrolled(at)) => {
                     entry.quest.enrolled_at = Some(at);
-                    entry.next = now + TICK;
+                    entry.next = now + between(AFTER_ACCEPTING);
                     entry.failures = 0;
                 }
                 Ok(Step::Wait(delay)) => entry.next = now + delay,
                 Ok(Step::Progress(progress, delay)) => {
-                    let heartbeat = !matches!(entry.quest.kind, Kind::Video);
-                    if heartbeat && progress <= entry.quest.progress {
+                    // A heartbeat that counts nothing, or a video's last
+                    // report sent again, makes no progress.
+                    let counted = matches!(entry.quest.kind, Kind::Video) && progress < entry.quest.target;
+                    if !counted && progress <= entry.quest.progress {
                         entry.stalls += 1;
                     } else {
                         entry.stalls = 0;
@@ -520,22 +645,29 @@ impl Shared {
                     entry.failures = 0;
                     if entry.stalls >= MAX_STALLS {
                         entry.error = Some("Discord is not counting progress for this quest".into());
+                        ended = true;
                     }
                 }
                 Ok(Step::Done) => {
                     entry.quest.progress = entry.quest.target;
                     entry.done = true;
-                    entry.active = false;
+                    entry.wanted = None;
                     entry.finished = Some(now);
                     finished = true;
+                    ended = true;
                 }
-                Err(error) => {
+                Err(failure) => {
                     entry.failures += 1;
-                    entry.next = now + HEARTBEAT_EVERY;
+                    let backoff = BACKOFF * 2u32.pow(entry.failures.saturating_sub(1).min(4));
+                    entry.next = now + failure.retry_after.map_or(backoff, |wait| wait.max(BACKOFF));
                     if entry.failures >= MAX_FAILURES {
-                        entry.error = Some(error);
+                        entry.error = Some(failure.text);
+                        ended = true;
                     }
                 }
+            }
+            if ended {
+                runtime.resume = Some(now + between(BETWEEN_QUESTS));
             }
         }
         if finished {
@@ -555,10 +687,8 @@ impl Shared {
         if id == "check" {
             let _work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
             let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            runtime.fetch_now = true;
-            for entry in runtime.entries.values_mut() {
-                entry.failures = 0;
-                entry.error = None;
+            if runtime.fetched.is_none_or(|at| at.elapsed() >= CHECK_AGAIN) {
+                runtime.fetch_now = true;
             }
             drop(runtime);
             self.rerender();
@@ -571,13 +701,17 @@ impl Shared {
         if let Some((quest, start)) = pressed {
             let _work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
             let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = runtime.entries.get_mut(quest).filter(|entry| !entry.done) {
-                entry.active = start;
-                if start {
-                    entry.next = Instant::now();
-                    entry.failures = 0;
-                    entry.stalls = 0;
-                    entry.error = None;
+            let running = runtime.runner() == Some(quest);
+            if start {
+                runtime.want(quest);
+                if let Some(entry) = runtime.entries.get_mut(quest) {
+                    entry.next = entry.next.min(Instant::now());
+                }
+            } else if let Some(entry) = runtime.entries.get_mut(quest) {
+                entry.wanted = None;
+                entry.held = true;
+                if running {
+                    runtime.resume = Some(Instant::now() + between(BETWEEN_QUESTS));
                 }
             }
             drop(runtime);
@@ -594,6 +728,21 @@ impl Shared {
         };
         if applied.and_then(|()| self.save(pref, value)).is_ok() {
             self.prefs.lock().unwrap_or_else(PoisonError::into_inner).insert(pref, value);
+            if pref == Pref::Auto {
+                let _work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+                if value {
+                    runtime.want_all();
+                } else {
+                    // The quest running now finishes; the rest wait for Complete.
+                    let running = runtime.runner().map(str::to_owned);
+                    for entry in runtime.entries.values_mut() {
+                        if Some(&entry.quest.id) != running.as_ref() {
+                            entry.wanted = None;
+                        }
+                    }
+                }
+            }
         } else if pref == Pref::HideBar {
             let _ = self.quests.hide_bar(self.pref(pref));
         }
@@ -607,6 +756,59 @@ enum Step {
     Wait(Duration),
     Progress(f64, Duration),
     Done,
+}
+
+/// Where a quest stands, for its row and its tile's button.
+#[derive(Debug, PartialEq, Eq)]
+enum State {
+    Done,
+    Failed,
+    Idle,
+    Queued,
+    Starting,
+    Running,
+}
+
+fn state(runtime: &Runtime, entry: &Entry) -> State {
+    if entry.done {
+        State::Done
+    } else if entry.error.is_some() {
+        State::Failed
+    } else if entry.wanted.is_none() {
+        State::Idle
+    } else if runtime.runner() != Some(entry.quest.id.as_str()) {
+        State::Queued
+    } else if entry.quest.enrolled_at.is_none() {
+        State::Starting
+    } else {
+        State::Running
+    }
+}
+
+fn percent(quest: &Quest) -> u32 {
+    (quest.progress / quest.target * 100.0).clamp(0.0, 99.0) as u32
+}
+
+/// The buttons on Quest Home's tiles: each unfinished quest's quest ID,
+/// label and action. A finished quest keeps Discord's own button, which
+/// claims the reward.
+fn tiles(runtime: &Runtime) -> Vec<(String, String, String)> {
+    runtime
+        .entries
+        .values()
+        .filter_map(|entry| {
+            let id = &entry.quest.id;
+            let (label, action) = match state(runtime, entry) {
+                State::Done => return None,
+                State::Failed => ("Retry".to_owned(), COMPLETE),
+                State::Idle => ("Complete".to_owned(), COMPLETE),
+                State::Queued => ("Queued · Cancel".to_owned(), STOP),
+                State::Starting => ("Starting · Stop".to_owned(), STOP),
+                State::Running => (format!("{}% · Stop", percent(&entry.quest)), STOP),
+            };
+            Some((id.clone(), label, format!("{action}{id}")))
+        })
+        .collect()
 }
 
 /// The rows under Quests: where loading stands, then each quest with the
@@ -637,27 +839,40 @@ fn rows(runtime: &Runtime) -> Vec<Row> {
             subtitle: subtitle(state),
             label,
         };
-        rows.push(if entry.done {
-            text(&quest.name, &subtitle("Done · claim it in Quests"))
-        } else if let Some(error) = &entry.error {
-            button(COMPLETE, &format!("Stopped · {error}"), "Retry")
-        } else if !entry.active {
-            button(COMPLETE, &progress, "Complete")
-        } else if quest.enrolled_at.is_none() {
-            button(STOP, "Starting…", "Stop")
-        } else {
-            button(STOP, &format!("{progress} · completing"), "Stop")
+        rows.push(match state(runtime, entry) {
+            State::Done => text(&quest.name, &subtitle("Done · claim it in Quests")),
+            State::Failed => button(COMPLETE, &format!("Stopped · {}", entry.error.as_deref().unwrap_or_default()), "Retry"),
+            State::Idle => button(COMPLETE, &progress, "Complete"),
+            State::Queued => button(STOP, &format!("{progress} · queued"), "Cancel"),
+            State::Starting => button(STOP, "Starting…", "Stop"),
+            State::Running => button(STOP, &format!("{progress} · completing"), "Stop"),
         });
     }
     rows
 }
 
-/// Up to a second of noise, so reports are not exact multiples.
-fn jitter() -> f64 {
+/// A few bits of noise from the clock, for pauses and reports that are
+/// not exact multiples of each other.
+fn noise() -> u64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.subsec_nanos());
-    f64::from(nanos % 1000) / 1000.0
+        .map_or(0, |since| since.as_nanos() as u64);
+    // splitmix64's finalizer.
+    let mut z = nanos.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Up to a second.
+fn jitter() -> f64 {
+    (noise() % 1000) as f64 / 1000.0
+}
+
+/// A duration from `low` to `high`.
+fn between((low, high): (Duration, Duration)) -> Duration {
+    let span = high.saturating_sub(low).as_millis() as u64;
+    low + Duration::from_millis(if span == 0 { 0 } else { noise() % (span + 1) })
 }
 
 impl Plugin for Questify {
@@ -688,7 +903,7 @@ impl Plugin for Questify {
         let shared = &self.shared;
         shared
             .settings
-            .publish_page("Questify", "Completes the Quests you pick.")?;
+            .publish_page("Questify", "Completes the Quests you pick, one at a time.")?;
         shared.publish();
         // SAFETY: `shared` outlives the registration; the host drains events
         // before the plugin is dropped.
@@ -740,8 +955,8 @@ mod tests {
     use super::*;
 
     fn entry(id: &str, enrolled: bool) -> Entry {
-        Entry {
-            quest: Quest {
+        let mut entry = Entry::new(
+            Quest {
                 id: id.to_owned(),
                 name: format!("Quest {id}"),
                 reward: "700 Orbs".to_owned(),
@@ -753,14 +968,10 @@ mod tests {
                 completed: false,
                 application: None,
             },
-            next: Instant::now(),
-            failures: 0,
-            stalls: 0,
-            done: false,
-            active: false,
-            finished: None,
-            error: None,
-        }
+            Instant::now(),
+        );
+        entry.next = Instant::now();
+        entry
     }
 
     fn signed_in(entries: Vec<Entry>) -> Runtime {
@@ -779,50 +990,91 @@ mod tests {
         }
     }
 
+    const A: &str = "100000000000000001";
+    const B: &str = "100000000000000002";
+    const C: &str = "100000000000000003";
+
     #[test]
     fn a_quest_waits_for_complete() {
-        let runtime = signed_in(vec![entry("100000000000000001", false)]);
+        let runtime = signed_in(vec![entry(A, false)]);
         let rows = rows(&runtime);
         assert_eq!(rows.len(), 1);
-        assert_eq!(
-            button(&rows[0]),
-            ("complete:100000000000000001", "Video · 2:00 / 15:00 · 700 Orbs", "Complete")
-        );
+        assert_eq!(button(&rows[0]), ("complete:100000000000000001", "Video · 2:00 / 15:00 · 700 Orbs", "Complete"));
+        assert_eq!(tiles(&runtime), [(A.to_owned(), "Complete".to_owned(), format!("complete:{A}"))]);
+        assert_eq!(runtime.runner(), None);
     }
 
     #[test]
-    fn a_started_quest_can_be_stopped_and_a_failed_one_retried() {
-        let mut starting = entry("100000000000000001", false);
-        starting.active = true;
-        let mut running = entry("100000000000000002", true);
-        running.active = true;
-        let mut failed = entry("100000000000000003", true);
-        failed.active = true;
-        failed.error = Some("HTTP 429: slow down".into());
-        let rows = rows(&signed_in(vec![starting, running, failed]));
-        assert_eq!(button(&rows[0]), ("stop:100000000000000001", "Video · Starting… · 700 Orbs", "Stop"));
-        assert_eq!(
-            button(&rows[1]),
-            ("stop:100000000000000002", "Video · 2:00 / 15:00 · completing · 700 Orbs", "Stop")
-        );
-        assert_eq!(
-            button(&rows[2]),
-            ("complete:100000000000000003", "Video · Stopped · HTTP 429: slow down · 700 Orbs", "Retry")
-        );
+    fn quests_run_one_at_a_time_in_the_order_they_were_asked_for() {
+        let mut runtime = signed_in(vec![entry(A, false), entry(B, true), entry(C, true)]);
+        runtime.want(C);
+        runtime.want(A);
+        runtime.want(C);
+        assert_eq!(runtime.runner(), Some(C));
+        let tiles = tiles(&runtime);
+        assert_eq!(tiles[0], (A.to_owned(), "Queued · Cancel".to_owned(), format!("stop:{A}")));
+        assert_eq!(tiles[1], (B.to_owned(), "Complete".to_owned(), format!("complete:{B}")));
+        assert_eq!(tiles[2], (C.to_owned(), "13% · Stop".to_owned(), format!("stop:{C}")));
+        // When it finishes, the next one asked for runs.
+        runtime.entries.get_mut(C).unwrap().done = true;
+        assert_eq!(runtime.runner(), Some(A));
+        assert_eq!(state(&runtime, &runtime.entries[A]), State::Starting);
     }
 
     #[test]
-    fn a_finished_quest_has_no_button() {
-        let mut done = entry("100000000000000001", true);
+    fn a_failed_quest_lets_the_next_run_and_can_be_retried() {
+        let mut runtime = signed_in(vec![entry(A, true), entry(B, true)]);
+        runtime.want(A);
+        runtime.want(B);
+        runtime.entries.get_mut(A).unwrap().error = Some("HTTP 403: nope".into());
+        assert_eq!(runtime.runner(), Some(B));
+        let rows = rows(&runtime);
+        assert_eq!(button(&rows[0]), ("complete:100000000000000001", "Video · Stopped · HTTP 403: nope · 700 Orbs", "Retry"));
+        assert_eq!(button(&rows[1]), ("stop:100000000000000002", "Video · 2:00 / 15:00 · completing · 700 Orbs", "Stop"));
+        // Retry clears the error and puts it back in the queue, keeping its place.
+        runtime.want(A);
+        assert_eq!(runtime.runner(), Some(A));
+    }
+
+    #[test]
+    fn complete_automatically_skips_quests_stopped_by_hand() {
+        let mut held = entry(B, false);
+        held.held = true;
+        let mut done = entry(C, true);
         done.done = true;
-        let rows = rows(&signed_in(vec![done]));
-        assert!(matches!(&rows[0], Row::Text { subtitle, .. } if subtitle == "Video · Done · claim it in Quests · 700 Orbs"));
+        let mut runtime = signed_in(vec![entry(A, false), held, done]);
+        runtime.want_all();
+        assert!(runtime.entries[A].wanted.is_some());
+        assert!(runtime.entries[B].wanted.is_none());
+        assert!(runtime.entries[C].wanted.is_none());
     }
 
     #[test]
-    fn button_ids_fit_the_host() {
-        // The host takes IDs of 1 to 64 printable ASCII bytes.
+    fn a_finished_quest_keeps_discords_button() {
+        let mut done = entry(A, true);
+        done.done = true;
+        let runtime = signed_in(vec![done]);
+        assert!(matches!(&rows(&runtime)[0], Row::Text { subtitle, .. } if subtitle == "Video · Done · claim it in Quests · 700 Orbs"));
+        assert!(tiles(&runtime).is_empty());
+    }
+
+    #[test]
+    fn pauses_fall_in_their_range() {
+        for _ in 0..100 {
+            let pause = between(BETWEEN_QUESTS);
+            assert!((BETWEEN_QUESTS.0..=BETWEEN_QUESTS.1).contains(&pause));
+        }
+        assert_eq!(between((Duration::from_secs(3), Duration::from_secs(3))), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn button_ids_and_labels_fit_the_host() {
+        // The host takes IDs of 1 to 64 printable ASCII bytes, and tile
+        // labels of 1 to 32 characters.
         let id = format!("{COMPLETE}{}", u64::MAX);
         assert!(id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_graphic()));
+        for label in ["Queued · Cancel", "Starting · Stop", "99% · Stop", "Complete", "Retry"] {
+            assert!(label.chars().count() <= 32);
+        }
     }
 }

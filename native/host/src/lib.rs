@@ -40,6 +40,7 @@ mod presence;
 mod probe;
 mod lists;
 mod overlay;
+mod pace;
 mod shortcuts;
 mod picks;
 mod probe_open;

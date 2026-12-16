@@ -447,50 +447,33 @@ fn base64(text: &[u8]) -> Option<Vec<u8>> {
 
 /// A Discord API call: one about a channel as the account that reaches it
 /// (see `account_for`), any other as the account Phoenix's window shows.
-/// One retry on a short rate limit; the response body is returned for any
-/// status.
+/// It is sent in its turn and waits out rate limits (see [`crate::pace`]);
+/// the response body is returned for any status.
 pub(crate) fn api(method: &str, path: &str, body: Option<&str>) -> Result<(u32, Vec<u8>), String> {
-    for attempt in 0..2 {
-        let headers = {
-            let store = store();
-            let session = match channel_route(path) {
-                Some((channel, _)) => store.of_channel(channel),
-                None => store.shown(),
-            }
-            .ok_or(crate::send::SESSION_UNAVAILABLE)?;
-            let mut headers = vec![(
-                "Authorization".to_owned(),
-                Zeroizing::new(session.token.as_str().to_owned()),
-            )];
-            if body.is_some() {
-                headers.push(("Content-Type".into(), Zeroizing::new("application/json".into())));
-            }
-            if let Some(properties) = &session.properties {
-                headers.push(("X-Super-Properties".into(), Zeroizing::new(properties.clone())));
-            }
-            let agent = session.agent.clone().unwrap_or_else(|| FALLBACK_AGENT.into());
-            headers.push(("User-Agent".into(), Zeroizing::new(agent)));
-            headers
-        };
-        let (status, response) = net::discord_api(
-            method,
-            &format!("{API}{path}"),
-            body.map(str::as_bytes),
-            &headers,
-        )?;
-        if status == 429 && attempt == 0 {
-            let wait = serde_json::from_slice::<Value>(&response)
-                .ok()
-                .and_then(|v| v["retry_after"].as_f64())
-                .unwrap_or(1.0);
-            if wait <= 5.0 {
-                std::thread::sleep(Duration::from_secs_f64(wait.max(0.1)));
-                continue;
-            }
+    let (account, headers) = {
+        let store = store();
+        let session = match channel_route(path) {
+            Some((channel, _)) => store.of_channel(channel),
+            None => store.shown(),
         }
-        return Ok((status, response));
-    }
-    unreachable!()
+        .ok_or(crate::send::SESSION_UNAVAILABLE)?;
+        let mut headers = vec![(
+            "Authorization".to_owned(),
+            Zeroizing::new(session.token.as_str().to_owned()),
+        )];
+        if body.is_some() {
+            headers.push(("Content-Type".into(), Zeroizing::new("application/json".into())));
+        }
+        if let Some(properties) = &session.properties {
+            headers.push(("X-Super-Properties".into(), Zeroizing::new(properties.clone())));
+        }
+        let agent = session.agent.clone().unwrap_or_else(|| FALLBACK_AGENT.into());
+        headers.push(("User-Agent".into(), Zeroizing::new(agent)));
+        (session.account, headers)
+    };
+    crate::pace::send(account, method, path, || {
+        net::discord_api(method, &format!("{API}{path}"), body.map(str::as_bytes), &headers)
+    })
 }
 
 /// `answer` without any signed-in account's token, should Discord have
