@@ -20,6 +20,12 @@ Use **Edit settings file** to change the source language, target language, model
 
 AI tools that speak MCP (Claude, Codex, Cursor and the like) use your Discord as you: read and search, send and react, organise the server bar, follow conversations as they happen and, if you allow it, moderate. Each kind of action has its own switch on the plugin's page, pings are off until you turn them on, and nothing ever signs in, changes the account's security or spends money. Copy the entry for your tool from **Connect a tool** on the page; the server it starts is installed with the plugin. Setup, the switches and all the tools are in [DiscordMCP](discord-mcp.md).
 
+## GrokIsThisTrue
+
+Start a message with a keyword and a question: reply to someone's message with `@claude who is this`, or to a claim with `@grok is this true`. The message goes as you typed it; then an AI reads the conversation, the message you replied to (with its pictures) and what Phoenix knows of the people in it, searches the web if it needs to, and its answer follows as your next message, replying to the same message without a ping. It writes as you, in your style, in at most 280 characters unless you change **Longest answer**. The keywords are `@grok` and `@claude` until you change them; a keyword alone asks whether the message you replied to is true.
+
+**Answer with** picks what answers. **Claude Code**, **Codex** and **Grok CLI** run that tool on this PC, signed in with your own subscription: install it and run it once to sign in. The plugin runs it with no tools but a web search, none of your files, MCP servers or settings, and gives it the question on its input, never its command line. The **Anthropic**, **OpenAI**, **xAI**, **OpenRouter** and **Gemini** APIs use your key: paste it into the page's key field, where it is sealed for your Windows account, or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`. **Model** names another model than the usual one. When no answer comes, a notification and the page say why. Secure Messaging conversations are never read or answered in.
+
 ## Questify
 
 Each quest in Discord's Quests page gets a **Complete** button where Discord's own says Watch or Play, and Questify's page lists them too. Nothing is accepted or reported until you press it, or switch on **Complete automatically**, which asks for every quest. Questify then accepts the quest and finishes it in the background: video quests at real speed, play, stream and activity quests without the game or a stream.

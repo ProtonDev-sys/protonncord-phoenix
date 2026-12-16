@@ -1867,6 +1867,45 @@ unsafe extern "C" fn desktop_open_link(_: *mut c_void, url_: PcStr) -> Status {
     })
 }
 
+unsafe extern "C" fn desktop_run(
+    _: *mut c_void,
+    request: *const RunRequestV1,
+    exit_code: *mut i32,
+    output: *const BytesSinkV1,
+    errors: *const BytesSinkV1,
+) -> Status {
+    if exit_code.is_null() || output.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the request and its sinks for this call; the
+    // pointers that must be there were checked.
+    unsafe {
+        let request = check!(lent(request));
+        let (program, arguments, input) =
+            (check!(text(request.program)), check!(text(request.arguments)), check!(bytes(request.input)));
+        if arguments.len() > MAX_RUN_ARGUMENTS {
+            return INVALID_ARGUMENT;
+        }
+        let Ok(reply) = ask(host::DESKTOP_RUN, |call| {
+            call.u32(request.timeout_ms).u64(request.max_output).str(program).str(arguments).bytes(input);
+        }) else {
+            return ERROR;
+        };
+        let mut reply = Reader::new(&reply);
+        let (Ok(status), Ok(code), Ok(printed), Ok(failed)) = (reply.i32(), reply.i32(), reply.bytes(), reply.bytes()) else {
+            return ERROR;
+        };
+        if status == OK {
+            *exit_code = code;
+            ((*output).write)((*output).context, PcBytes::from_borrowed(printed));
+            if !errors.is_null() {
+                ((*errors).write)((*errors).context, PcBytes::from_borrowed(failed));
+            }
+        }
+        status
+    }
+}
+
 unsafe extern "C" fn menus_set_items(_: *mut c_void, items: *const MenuItemV1, count: usize) -> Status {
     if (items.is_null() && count != 0) || count > MAX_MENU_ITEMS {
         return INVALID_ARGUMENT;
@@ -2453,6 +2492,7 @@ static TABLES: Tables = Tables {
         unprotect: desktop_unprotect,
         set_clipboard_text: desktop_set_clipboard_text,
         open_link: desktop_open_link,
+        run: desktop_run,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,

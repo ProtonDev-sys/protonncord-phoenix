@@ -331,6 +331,13 @@ fn ways_out(host: Host) -> Vec<String> {
             lines.push(format!("unprotect={:?}", desktop.unprotect(&[4], &[])));
             lines.push(format!("copy={:?}", desktop.set_clipboard_text("to copy")));
             lines.push(format!("link={:?}", desktop.open_link("https://example.com/a?b=1")));
+            let ran = desktop.run(&protoncord_phoenix_api::Run {
+                input: b"in",
+                max_output: 64,
+                timeout: std::time::Duration::from_millis(1500),
+                ..protoncord_phoenix_api::Run::new("tool", &["-p", "two words"])
+            });
+            lines.push(format!("run={ran:?}"));
         }
         Err(status) => lines.push(format!("desktop-missing={status}")),
     }

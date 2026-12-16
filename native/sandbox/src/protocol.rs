@@ -163,6 +163,7 @@ pub mod host {
     pub const MENUS_SET_HANDLER: u16 = 262;
     pub const DESKTOP_SET_CLIPBOARD_TEXT: u16 = 263;
     pub const DESKTOP_OPEN_LINK: u16 = 264;
+    pub const DESKTOP_RUN: u16 = 265;
     pub const COMMANDS_SET: u16 = 350;
     pub const SEND_INSERT_TEXT: u16 = 352;
     pub const SEND_SET_AHEAD: u16 = 353;
