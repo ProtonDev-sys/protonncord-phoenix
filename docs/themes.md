@@ -16,7 +16,7 @@ Select a theme on **ProtonnCord → Themes**, or restore Discord's colours there
 | Tab | What it changes |
 | --- | --- |
 | **Colours** | The three colours the whole theme is made from (background, accent, text), and the parts most worth setting by themselves: the sidebar, the chat, the message box, text, links, buttons, borders, the status colours. |
-| **Every colour** | Each of Phoenix's tokens, found by a search or by group. |
+| **Every colour** | Browse all colours or choose a category. Search is optional. Select **Show more colours** below the list to reveal more matches. **Changed in this theme** shows your explicit overrides. |
 | **Shape and text** | Corners, shadows, text size, saturation and the three fonts, chosen from the fonts installed. |
 | **Background** | An image behind the interface, how it fits, how strongly it shows, and how solid the panels over it stay. |
 
