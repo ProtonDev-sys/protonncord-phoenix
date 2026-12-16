@@ -514,6 +514,9 @@ fn add_display_warning(status: Status, items: &mut Vec<SettingsItem<'_>>) {
         protoncord_phoenix_api::UNSUPPORTED => {
             "Check for updates in ProtonnCord → Diagnostics, then restart Discord. Keep your existing keys."
         }
+        protoncord_phoenix_api::CONFLICT => {
+            "Another plugin is displaying encrypted messages. Turn it off in ProtonnCord → Plugins, then restart Discord."
+        }
         _ => "Restart Discord. If this continues, open the logs in ProtonnCord → Diagnostics.",
     };
     items.insert(0, SettingsItem::Text {
@@ -2554,9 +2557,10 @@ mod inline_tests {
 
     #[test]
     fn display_failures_preserve_vault_status_and_explain_what_to_check() {
-        use protoncord_phoenix_api::{DENIED, ERROR, OK, UNSUPPORTED};
+        use protoncord_phoenix_api::{CONFLICT, DENIED, ERROR, OK, UNSUPPORTED};
 
-        for (status, action) in [(UNSUPPORTED, "Diagnostics"), (DENIED, "Message display"), (ERROR, "logs")] {
+        let cases = [(UNSUPPORTED, "Check for updates"), (DENIED, "Message display"), (CONFLICT, "Plugins"), (ERROR, "logs")];
+        for (status, action) in cases {
             let mut items = vec![SettingsItem::Text { title: "Waiting", subtitle: "Opening vault" }];
             add_display_warning(status, &mut items);
             assert!(matches!(items.as_slice(), [

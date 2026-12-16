@@ -747,9 +747,13 @@ pub(super) unsafe extern "C" fn set_projector(
             handler,
         ) {
             Ok(()) => OK,
-            Err(error) => {
-                context.logger.line("messaging", "ERROR", &error);
-                UNSUPPORTED
+            Err(refused) => {
+                context.logger.line("messaging", "ERROR", &refused.to_string());
+                // Neither is about this Discord build, which `UNSUPPORTED` says.
+                match refused {
+                    crate::projection::Refused::Stopping => INVALID_STATE,
+                    crate::projection::Refused::Taken => CONFLICT,
+                }
             }
         }
     })
