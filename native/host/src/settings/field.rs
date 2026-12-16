@@ -372,7 +372,7 @@ fn key_edit(key: usize, held: Held, list: bool) -> Option<Edit> {
 /// The clipboard, as an edit uses it.
 trait Clipboard {
     fn text(&mut self) -> Option<String>;
-    fn set(&mut self, text: &str);
+    fn set(&mut self, text: &str) -> bool;
 }
 
 struct Desktop;
@@ -382,8 +382,8 @@ impl Clipboard for Desktop {
         crate::desktop::clipboard_text().map(|text| text.to_string())
     }
 
-    fn set(&mut self, text: &str) {
-        crate::desktop::set_clipboard_text(crate::window::handle(), text);
+    fn set(&mut self, text: &str) -> bool {
+        crate::desktop::set_clipboard_text(crate::window::handle(), text)
     }
 }
 
@@ -475,17 +475,21 @@ impl Focused {
             }
             Edit::Copy | Edit::Cut => {
                 if !self.kind.secret && !self.line.selection().is_empty() {
-                    clipboard.set(&self.line.selected());
-                    if *edit == Edit::Cut {
+                    if clipboard.set(&self.line.selected()) && *edit == Edit::Cut {
                         self.change(false, Line::remove_selection);
                     }
                 }
             }
             Edit::Paste => {
                 // One line: a field holds no line breaks.
-                let pasted = clipboard.text().unwrap_or_default();
+                let Some(pasted) = clipboard.text() else {
+                    return done;
+                };
                 let line = pasted.split(['\r', '\n']).map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
-                self.change(false, |text| text.insert(line.chars().filter(|character| !character.is_control())));
+                let chars = line.chars().filter(|character| !character.is_control());
+                if chars.clone().next().is_some() {
+                    self.change(false, |text| text.insert(chars));
+                }
             }
             Edit::Undo => {
                 if let Some(earlier) = self.undo.pop() {
@@ -1299,15 +1303,19 @@ mod tests {
     use super::*;
 
     /// A clipboard that holds what a test gave it.
-    struct Kept(Option<String>);
+    struct Kept(Option<String>, bool);
 
     impl Clipboard for Kept {
         fn text(&mut self) -> Option<String> {
             self.0.clone()
         }
 
-        fn set(&mut self, text: &str) {
+        fn set(&mut self, text: &str) -> bool {
+            if !self.1 {
+                return false;
+            }
             self.0 = Some(text.to_owned());
+            true
         }
     }
 
@@ -1321,7 +1329,7 @@ mod tests {
     /// between `[` and `]`.
     fn edited(text: &str, edits: &[Edit]) -> String {
         let mut field = Focused::new("field", SEARCH, text);
-        let mut clipboard = Kept(Some("  first line\r\nsecond\tline \n".to_owned()));
+        let mut clipboard = Kept(Some("  first line\r\nsecond\tline \n".to_owned()), true);
         for edit in edits {
             field.apply(edit, &mut clipboard);
         }
@@ -1383,9 +1391,16 @@ mod tests {
         assert_eq!(edited("one two", &[Edit::Move(WordLeft, true), Edit::Paste]), "one first line secondline|");
         assert_eq!(edited("one two", &[Edit::Move(WordLeft, true), Edit::Cut, Edit::Move(Start, false), Edit::Paste]), "two|one ");
         assert_eq!(edited("one two", &[Edit::Move(WordLeft, true), Edit::Copy, Edit::Move(End, false), Edit::Paste]), "one twotwo|");
+        // An unavailable clipboard must not replace the selection.
+        let mut field = Focused::new("field", SEARCH, "kept");
+        field.apply(&Edit::SelectAll, &mut Kept(None, true));
+        field.apply(&Edit::Paste, &mut Kept(None, false));
+        assert_eq!(marked(&field.line), "[kept]");
+        field.apply(&Edit::Cut, &mut Kept(None, false));
+        assert_eq!(marked(&field.line), "[kept]");
         // With nothing selected, the clipboard is left as it was.
         let mut field = Focused::new("field", SEARCH, "kept");
-        let mut clipboard = Kept(Some("before".into()));
+        let mut clipboard = Kept(Some("before".into()), true);
         field.apply(&Edit::Copy, &mut clipboard);
         field.apply(&Edit::Cut, &mut clipboard);
         assert_eq!((clipboard.0.as_deref(), marked(&field.line).as_str()), (Some("before"), "kept|"));
@@ -1394,7 +1409,7 @@ mod tests {
     #[test]
     fn a_secret_is_never_copied() {
         let mut field = Focused::new("field", Kind { secret: true, ..SEARCH }, "key one");
-        let mut clipboard = Kept(None);
+        let mut clipboard = Kept(None, true);
         field.apply(&Edit::SelectAll, &mut clipboard);
         field.apply(&Edit::Copy, &mut clipboard);
         field.apply(&Edit::Cut, &mut clipboard);
@@ -1420,24 +1435,24 @@ mod tests {
     #[test]
     fn escape_empties_a_search_and_gives_a_value_back() {
         let mut search = Focused::new("field", SEARCH, "text");
-        let done = search.apply(&Edit::Escape, &mut Kept(None));
+        let done = search.apply(&Edit::Escape, &mut Kept(None, true));
         assert_eq!((marked(&search.line).as_str(), done.leave), ("|", false));
-        assert!(search.apply(&Edit::Escape, &mut Kept(None)).leave);
+        assert!(search.apply(&Edit::Escape, &mut Kept(None, true)).leave);
         // Emptying it can be taken back.
-        search.apply(&Edit::Undo, &mut Kept(None));
+        search.apply(&Edit::Undo, &mut Kept(None, true));
         assert_eq!(search.line.text(), "text");
 
         let mut field = Focused::new("field", value(), "kept");
-        field.apply(&Edit::Insert('x'), &mut Kept(None));
-        let done = field.apply(&Edit::Escape, &mut Kept(None));
+        field.apply(&Edit::Insert('x'), &mut Kept(None, true));
+        let done = field.apply(&Edit::Escape, &mut Kept(None, true));
         assert_eq!((field.line.text().as_str(), done.leave), ("kept", true));
-        assert!(field.apply(&Edit::Leave, &mut Kept(None)).leave);
+        assert!(field.apply(&Edit::Leave, &mut Kept(None, true)).leave);
     }
 
     #[test]
     fn a_field_holds_at_most_its_length() {
         let mut field = Focused::new("field", SEARCH, &"x".repeat(MAX_LENGTH));
-        let mut clipboard = Kept(Some("more".into()));
+        let mut clipboard = Kept(Some("more".into()), true);
         assert!(!field.apply(&Edit::Insert('y'), &mut clipboard).shown);
         assert!(!field.apply(&Edit::Paste, &mut clipboard).shown);
         assert_eq!(field.line.chars.len(), MAX_LENGTH);
