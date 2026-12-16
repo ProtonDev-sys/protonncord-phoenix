@@ -103,7 +103,9 @@ type SvgNewFn = unsafe extern "C" fn(*mut Svg, *const c_void) -> *mut Svg;
 type SvgPathFn = unsafe extern "C" fn(*mut Svg, *mut Svg, *const u8, usize) -> *mut Svg;
 type SvgSizeFn = unsafe extern "C" fn(*mut Svg, *mut Svg, f32) -> *mut Svg;
 type SvgColorFn = unsafe extern "C" fn(*mut Svg, *mut Svg, *const [f32; 4]) -> *mut Svg;
-type UiScaleFn = unsafe extern "C" fn() -> f32;
+/// `scale(&KEY)`, reading the UI scale from a thread local. A getter that
+/// loads the key itself ignores the argument.
+type UiScaleFn = unsafe extern "C" fn(usize) -> f32;
 
 struct State {
     render_orig: ComposerRenderFn,
@@ -125,7 +127,7 @@ struct State {
     svg_path: SvgPathFn,
     svg_size: SvgSizeFn,
     svg_color: SvgColorFn,
-    ui_scale: Option<UiScaleFn>,
+    ui_scale: Option<(UiScaleFn, usize)>,
     svg_location: usize,
     div_size: usize,
     clickable_on_click: usize,
@@ -473,7 +475,8 @@ pub(crate) struct Plan {
     svg_path: usize,
     svg_size_fn: usize,
     svg_color: usize,
-    ui_scale: Option<usize>,
+    /// The UI scale getter and the argument it is called with.
+    ui_scale: Option<(usize, usize)>,
     svg_location: usize,
     div_size: usize,
     clickable_size: usize,
@@ -702,19 +705,18 @@ pub(crate) fn plan(
         })
         .ok_or("cannot locate Svg::size")?;
 
-    // Only call a no-argument scale getter. 2.0.101652 passes a static
-    // context here. Use the default scale when UiScaleFn cannot call it.
+    // The UI scale is read just before `Clickable::size`. A call of any
+    // other shape is not made, and the button has the default scale.
     let ui_scale = clickable_size_call_idx
         .and_then(|idx| idx.checked_sub(1))
-        .filter(|&prev| attach_calls[prev].args == [Value::Unknown; 4])
-        .map(|prev| attach_calls[prev].target)
-        .filter(|&target| {
-            target != clickable_relative
-                && target != clickable_new
-                && !copies_size(image, target, clickable_size)
-                && !copies_size(image, target, svg_size)
-                && protoncord_hook::arguments::arguments(image, target) == Some(0)
-        });
+        .map(|prev| attach_calls[prev])
+        .filter(|call| {
+            call.target != clickable_relative
+                && call.target != clickable_new
+                && !copies_size(image, call.target, clickable_size)
+                && !copies_size(image, call.target, svg_size)
+        })
+        .and_then(|call| scale_getter(image, &call));
 
     // 3. `Svg::text_color(Hsla)` inside `send_closure`.
     let send_callees =
@@ -824,6 +826,40 @@ fn touches_offset(body: &[iced_x86::Instruction], offset: usize) -> bool {
             && !matches!(ins.memory_base(), Register::RSP | Register::RBP)
             && usize::try_from(ins.memory_displacement64() as i64).ok() == Some(offset)
     })
+}
+
+/// The UI scale getter called at `call` and the argument to call it with.
+/// Phoenix reads the scale from a thread local, `scale(&KEY)`, and
+/// multiplies what it gets. Up to 2.0.101321 the call is to a thunk that
+/// loads the key itself; 2.0.101652 loads the key at the call.
+fn scale_getter(image: &Image, call: &code::Call) -> Option<(usize, usize)> {
+    let next = call.at + 5;
+    if !multiplies_result(image.read(next, 16)?, next) {
+        return None;
+    }
+    let takes = |count| protoncord_hook::arguments::arguments(image, call.target) == Some(count);
+    match call.args {
+        [Value::Unknown, Value::Unknown, Value::Unknown, Value::Unknown] => {
+            (loads_its_key(image.read(call.target, 8)?) || takes(0)).then_some((call.target, 0))
+        }
+        [Value::Static(key), Value::Unknown, Value::Unknown, Value::Unknown] => {
+            (image.read(key, 8).is_some() && takes(1)).then_some((call.target, key))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `bytes` start `lea rcx, [rip + KEY]; jmp scale`: a getter that
+/// takes nothing. It has no unwind entry to count arguments from.
+fn loads_its_key(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && bytes[..3] == [0x48, 0x8d, 0x0d] && bytes[7] == 0xe9
+}
+
+/// Whether the code after a call multiplies the `f32` it returned.
+fn multiplies_result(bytes: &[u8], ip: usize) -> bool {
+    code::instructions(bytes, ip)
+        .find(|ins| ins.mnemonic() != Mnemonic::Nop)
+        .is_some_and(|ins| ins.mnemonic() == Mnemonic::Mulss && ins.op0_register() == Register::XMM0)
 }
 
 fn find_icon_table(image: &Image, function: usize) -> Option<usize> {
@@ -1104,7 +1140,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             svg_path: f::<usize, SvgPathFn>(plan.svg_path),
             svg_size: f::<usize, SvgSizeFn>(plan.svg_size_fn),
             svg_color: f::<usize, SvgColorFn>(plan.svg_color),
-            ui_scale: plan.ui_scale.map(|addr| f::<usize, UiScaleFn>(addr)),
+            ui_scale: plan.ui_scale.map(|(scale, key)| (f::<usize, UiScaleFn>(scale), key)),
             svg_location: plan.svg_location,
             div_size: plan.div_size,
             clickable_on_click: plan.clickable_on_click,
@@ -1237,8 +1273,9 @@ fn build_button(
     let handler_mem = phoenix_alloc(size_of::<RcHandler>())?.cast::<RcHandler>();
     let scale = state
         .ui_scale
-        .map(|f| {
-            let s = unsafe { f() };
+        .map(|(scale, key)| {
+            // SAFETY: the plan checked this is the call Phoenix makes here.
+            let s = unsafe { scale(key) };
             if s.is_finite() && (0.5..=3.0).contains(&s) {
                 s
             } else {
@@ -1489,6 +1526,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recognizes_how_the_ui_scale_is_read() {
+        // lea rcx, [rip + KEY]; jmp scale
+        assert!(loads_its_key(&[0x48, 0x8d, 0x0d, 0x19, 0x52, 0x57, 0x0d, 0xe9, 0x20, 0x3a, 0x2f, 0x05]));
+        // sub rsp, 0x28; mov rax, [rcx]; xor ecx, ecx
+        assert!(!loads_its_key(&[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x01, 0x31, 0xc9]));
+        assert!(!loads_its_key(&[0x48, 0x8d, 0x0d]));
+        // nop; mulss xmm0, [rip + 0x0be0a373]
+        assert!(multiplies_result(&[0x90, 0xf3, 0x0f, 0x59, 0x05, 0x73, 0xa3, 0xe0, 0x0b], 0x1000));
+        assert!(multiplies_result(&[0xf3, 0x0f, 0x59, 0x05, 0x73, 0xa3, 0xe0, 0x0b], 0x1000));
+        // mulss xmm1, [rip + ...]: another value
+        assert!(!multiplies_result(&[0x90, 0xf3, 0x0f, 0x59, 0x0d, 0x73, 0xa3, 0xe0, 0x0b], 0x1000));
+        // mov byte ptr [rbp + 0x29a3], 0: the result is not used as a scale
+        assert!(!multiplies_result(&[0x90, 0xc6, 0x85, 0xa3, 0x29, 0x00, 0x00, 0x00], 0x1000));
+    }
+
+    #[test]
     fn recognizes_both_icon_table_strides() {
         let table = |stride: &[u8]| {
             // lea rcx, [rip + 0x20]
@@ -1546,9 +1599,10 @@ mod tests {
                 "{name}"
             );
         }
-        if let Some(scale) = plan.ui_scale {
-            assert_eq!(protoncord_hook::arguments::arguments(&image, scale), Some(0));
-        }
+        // The lock is sized by the UI scale, as the buttons beside it are.
+        let (scale, key) = plan.ui_scale.expect("the UI scale getter");
+        let takes = protoncord_hook::arguments::arguments(&image, scale);
+        assert!(if key == 0 { takes.is_none_or(|count| count == 0) } else { takes == Some(1) }, "{takes:?}");
     }
 
     #[test]

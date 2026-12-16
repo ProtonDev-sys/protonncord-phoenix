@@ -142,8 +142,17 @@ pub(crate) fn set_message_layout(v2: bool) {
 /// earlier slots and validate the contents of every candidate.
 const ROW_MESSAGE_101652: usize = 0x7c8;
 const ROW_MESSAGE_FIELDS: [usize; 4] = [ROW_MESSAGE_101652, 0x7b8, 0x7d0, 0x7c0];
-/// The field the last message row kept its message in, or 0 before any.
+/// The field message rows keep their message in: the one the row renderer
+/// reads, then the one the last row was found to use. 0 before either.
 static ROW_MESSAGE_FIELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Which of the known fields the row renderer reads its message from.
+/// Since 2.0.101321 it also reads `0x7d0`, by then an ID, so the fields a
+/// build moved the message to come first.
+fn row_message_field(body: &[Instruction]) -> Option<usize> {
+    let fields = code::argument_fields(body, Register::RDX);
+    ROW_MESSAGE_FIELDS.into_iter().find(|field| fields.contains(field))
+}
 
 /// The `Arc<Message>` the row `this` draws, as the address of the field
 /// holding it and the arc. Found by what the field holds, through reads
@@ -265,6 +274,8 @@ pub(crate) struct Plan {
     row: usize,
     equal: usize,
     pub(crate) layout: &'static MessageLayout,
+    /// The field of the row its renderer reads the message from.
+    row_field: Option<usize>,
     ops: Option<OpsAddrs>,
     /// Absent without projection. A failure leaves rows projecting and only
     /// the media viewer unable to open what they show.
@@ -1181,6 +1192,7 @@ pub(crate) fn plan(
         row,
         equal,
         layout,
+        row_field: row_message_field(&body),
         ops,
         viewer,
     })
@@ -1192,6 +1204,11 @@ pub(crate) fn plan(
 /// Must be called before Phoenix's entry point while no thread runs these functions.
 pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     set_message_layout(plan.layout.is_v2);
+    // Rows are looked in this field first, so a build is never read by
+    // another build's layout. The others stay as a checked fallback.
+    if let Some(field) = plan.row_field {
+        ROW_MESSAGE_FIELD.store(field, Ordering::Relaxed);
+    }
     let (row_orig, equal_orig) = unsafe {
         let row = protoncord_hook::hook(image, plan.row, protoncord_hook::detour!(row_detour, 11))?;
         let equal = protoncord_hook::hook::hook_with_scratch_rax(
@@ -1295,21 +1312,39 @@ pub(crate) fn available() -> bool {
     PROJECTION_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Why a projector was not registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The plugin asking is being stopped.
+    Stopping,
+    /// Another plugin holds the projector.
+    Taken,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stopping => "plugin is stopping",
+            Self::Taken => "another plugin already projects encrypted messages",
+        })
+    }
+}
+
 pub(crate) fn set_projector(
     generation: u64,
     plugin: &str,
     active: impl FnOnce() -> bool,
     project: ProjectHandler,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let mut slot = PROJECTOR.write().unwrap_or_else(PoisonError::into_inner);
     if !active() {
-        return Err("plugin is stopping".into());
+        return Err(Refused::Stopping);
     }
     if slot
         .as_ref()
         .is_some_and(|current| current.generation != generation)
     {
-        return Err("another plugin already projects encrypted messages".into());
+        return Err(Refused::Taken);
     }
     *slot = Some(RegisteredProjector {
         generation,
@@ -3006,6 +3041,24 @@ mod tests {
             assert_eq!(row_message_slot(pointer), Some((base + field, arc)));
             row[field / 8] = 1;
         }
+    }
+
+    #[test]
+    fn the_row_renderer_names_the_field_it_reads_its_message_from() {
+        // mov rax, [rdx + field]; mov rcx, [rdx + 0x7d0]
+        let reads = |field: u32, id: bool| {
+            let mut bytes = vec![0x48, 0x8b, 0x82];
+            bytes.extend_from_slice(&field.to_le_bytes());
+            if id {
+                bytes.extend_from_slice(&[0x48, 0x8b, 0x8a, 0xd0, 0x07, 0, 0]);
+            }
+            row_message_field(&code::instructions(&bytes, 0).collect::<Vec<_>>())
+        };
+        assert_eq!(reads(0x7c0, false), Some(0x7c0)); // 0.1.0.2498
+        assert_eq!(reads(0x7d0, false), Some(0x7d0)); // 2.0.100863
+        assert_eq!(reads(0x7b8, true), Some(0x7b8)); // 2.0.101321
+        assert_eq!(reads(0x7c8, true), Some(0x7c8)); // 2.0.101652
+        assert_eq!(reads(0x7a0, false), None);
     }
 
     #[test]
