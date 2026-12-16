@@ -515,25 +515,28 @@ fn answer(job: Job) {
         return; // a newer question is out
     }
     entry.pending = false;
-    let before = entry.answer.as_deref().cloned().unwrap_or_default();
+    let default = Answer::default();
+    let before = entry.answer.as_deref().unwrap_or(&default);
     let redraw = before.text != answer.text
         || before.hide_media != answer.hide_media
         || before.hide_stickers != answer.hide_stickers;
     let refilter = before.hide != answer.hide;
-    entry.answer = Some(Arc::new(answer.clone()));
+    let changed_text = answer.text.is_some();
+    let hidden = answer.hide;
+    entry.answer = Some(Arc::new(answer));
     if redraw {
         cache.rebuild.insert(id);
         REBUILDS.store(true, Ordering::Release);
     }
     drop(cache);
     if redraw {
-        if answer.text.is_some() {
+        if changed_text {
             note(&CHANGED, "a plugin changed how a message is drawn");
         }
         window::refresh();
     }
     if refilter {
-        if answer.hide {
+        if hidden {
             note(&HIDDEN, "a plugin hid a message");
         }
         blocked_messages::refilter();
