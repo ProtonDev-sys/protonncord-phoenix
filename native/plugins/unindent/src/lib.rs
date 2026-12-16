@@ -18,7 +18,16 @@ const OPTIONS: &[Opt] = &[
 /// `code` without the indentation all its lines share. Tabs count as four
 /// spaces: people cannot send tabs, but bots can.
 fn unindent(code: &str) -> String {
-    let code = code.replace('\t', "    ");
+    let mut normalized = String::with_capacity(code.len());
+    for line in code.split_inclusive('\n') {
+        let body = line.trim_start_matches([' ', '\t']);
+        let leading = &line[..line.len() - body.len()];
+        for byte in leading.bytes() {
+            normalized.push_str(if byte == b'\t' { "    " } else { " " });
+        }
+        normalized.push_str(body);
+    }
+    let code = normalized;
     let indent = code
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -126,6 +135,7 @@ mod tests {
 
     #[test]
     fn shared_indentation_goes() {
+        assert_eq!(unindent("\ta\tb\r\n\t\t\r\n\t  c\r\n"), "a\tb\r\n    \r\n  c\r\n");
         assert_eq!(unindent("    a\n      b\n    c"), "a\n  b\nc");
         assert_eq!(unindent("\ta\n\t\tb"), "a\n    b");
         assert_eq!(unindent("a\n  b"), "a\n  b");
