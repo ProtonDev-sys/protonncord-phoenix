@@ -481,6 +481,8 @@ struct Shared {
     /// Last account readiness reported by the background poller.
     settings_readiness: Mutex<Option<Result<u64>>>,
     hardware_pending: AtomicBool,
+    /// Whether the host can show verified messages and attachments in chat.
+    projector_status: AtomicI32,
     /// How registering the notification preview went: OK, or why not.
     preview_status: AtomicI32,
     /// The conversation whose lock menu was opened last.
@@ -501,6 +503,23 @@ struct Shared {
     announced: Mutex<keycard::Announcements>,
     /// This `Shared`, for events that queue work needing an `Arc`.
     this: Mutex<std::sync::Weak<Shared>>,
+}
+
+/// Keep display failures separate from the vault and per-conversation
+/// sending status. They persist across account changes and settings refreshes.
+fn add_display_warning(status: Status, items: &mut Vec<SettingsItem<'_>>) {
+    let subtitle = match status {
+        protoncord_phoenix_api::OK => return,
+        protoncord_phoenix_api::DENIED => "Check Read messages and Message display in Secure Messaging permissions.",
+        protoncord_phoenix_api::UNSUPPORTED => {
+            "Check for updates in ProtonnCord → Diagnostics, then restart Discord. Keep your existing keys."
+        }
+        _ => "Restart Discord. If this continues, open the logs in ProtonnCord → Diagnostics.",
+    };
+    items.insert(0, SettingsItem::Text {
+        title: "Encrypted messages and files can’t be displayed in chat",
+        subtitle,
+    });
 }
 
 // Owned row buffers so `SettingsItem` can borrow them cleanly.
@@ -1756,7 +1775,7 @@ impl Shared {
         };
         let owned = Self::composer_rows(account, &channel.to_string(), meta.as_ref(), status, feedback, page);
         drop(slot);
-        let items: Vec<SettingsItem<'_>> = owned
+        let mut items: Vec<SettingsItem<'_>> = owned
             .iter()
             .map(|item| match item {
                 OwnedItem::Text { title, subtitle } => SettingsItem::Text { title, subtitle },
@@ -1786,6 +1805,7 @@ impl Shared {
             })
             .collect();
 
+        add_display_warning(self.projector_status.load(Ordering::Acquire), &mut items);
         let _ = settings.set_composer_menu(channel, "Secure Messaging", &name, &items);
     }
 
@@ -1967,10 +1987,12 @@ impl Shared {
                 self.host.log(LogLevel::INFO, reason);
                 if let Ok(settings) = self.host.settings() {
                     let _ = settings.publish_page("Secure Messaging", "End-to-end encrypted conversations");
-                    let _ = settings.set_items(&[SettingsItem::Text {
+                    let mut items = vec![SettingsItem::Text {
                         title: "Waiting for the secure reader",
                         subtitle: reason,
-                    }]);
+                    }];
+                    add_display_warning(self.projector_status.load(Ordering::Acquire), &mut items);
+                    let _ = settings.set_items(&items);
                 }
             }
         }
@@ -2075,6 +2097,7 @@ impl Shared {
                 subtitle: &feedback,
             });
         }
+        add_display_warning(self.projector_status.load(Ordering::Acquire), &mut items);
         let _ = settings.set_items(&items);
         self.publish_composer();
     }
@@ -2530,6 +2553,24 @@ mod inline_tests {
     use super::*;
 
     #[test]
+    fn display_failures_preserve_vault_status_and_explain_what_to_check() {
+        use protoncord_phoenix_api::{DENIED, ERROR, OK, UNSUPPORTED};
+
+        for (status, action) in [(UNSUPPORTED, "Diagnostics"), (DENIED, "Message display"), (ERROR, "logs")] {
+            let mut items = vec![SettingsItem::Text { title: "Waiting", subtitle: "Opening vault" }];
+            add_display_warning(status, &mut items);
+            assert!(matches!(items.as_slice(), [
+                SettingsItem::Text { title, subtitle },
+                SettingsItem::Text { title: "Waiting", subtitle: "Opening vault" },
+            ] if title.contains("Encrypted messages") && subtitle.contains(action)));
+        }
+
+        let mut ready = vec![SettingsItem::Section { title: "Identity", subtitle: "" }];
+        add_display_warning(OK, &mut ready);
+        assert!(matches!(ready.as_slice(), [SettingsItem::Section { title: "Identity", .. }]));
+    }
+
+    #[test]
     fn a_row_asks_for_link_previews_only_when_its_account_wants_them() {
         let row = row_json("see https://example.org/a", None, 0);
         let plain: serde_json::Value = serde_json::from_str(&row).unwrap();
@@ -2897,6 +2938,7 @@ impl Plugin for SecureMessaging {
                 feedback: Mutex::new(String::new()),
                 settings_readiness: Mutex::new(None),
                 hardware_pending: AtomicBool::new(false),
+                projector_status: AtomicI32::new(protoncord_phoenix_api::UNSUPPORTED),
                 preview_status: AtomicI32::new(protoncord_phoenix_api::UNSUPPORTED),
                 focus: Mutex::new(None),
                 member_page: Mutex::new(BTreeMap::new()),
@@ -2925,19 +2967,20 @@ impl Plugin for SecureMessaging {
             self.shared.host.log(LogLevel::WARN, "Phoenix cannot label encrypted previews");
         }
         let projecting = Arc::downgrade(&self.shared);
-        if self
+        let registered = self
             .shared
             .messaging
             .set_projector(move |channel, message, author, envelope| {
                 projecting
                     .upgrade()?
                     .project_message(channel, message, author, envelope)
-            })
-            .is_err()
-        {
+            });
+        let status = registered.err().unwrap_or(protoncord_phoenix_api::OK);
+        self.shared.projector_status.store(status, Ordering::Release);
+        if status != protoncord_phoenix_api::OK {
             self.shared.host.log(
                 LogLevel::WARN,
-                "Phoenix has no native projection hook; encrypted messages will stay hidden",
+                &format!("Secure Messaging cannot display encrypted messages in chat (projector status {status})"),
             );
         }
         self.shared.register_previews();

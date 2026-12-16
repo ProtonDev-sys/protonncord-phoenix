@@ -700,14 +700,20 @@ pub(super) unsafe extern "C" fn set_projector(
     user: *mut c_void,
 ) -> Status {
     catch_host_status(|| {
-        let Ok((context, _guard)) = enter(context, &["messages:read", "messages:display"]) else {
-            return DENIED;
+        let (context, _guard) = match enter(context, &["messages:read", "messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
         };
         let generation = context.generation.clone();
         let Some(function) = function else {
             crate::projection::revoke_generation(generation.id());
             return OK;
         };
+        // The markdown label and translation hooks can work without the
+        // message renderer. In that case no row could call this projector.
+        if !crate::projection::available() {
+            return UNSUPPORTED;
+        }
         let projector = MessageProjector {
             function,
             user: user as usize,

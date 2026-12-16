@@ -572,13 +572,12 @@ pub(crate) fn plan(
         return Err("composer attach button chain is incomplete".into());
     }
 
-    // `Icon::path`: small leaf with `imul rax, rax, 0x50` and RIP-rel icon table.
-    let icon_idx = attach_calls
+    // `Icon::path` indexes an 80-byte entry in the RIP-relative icon table.
+    let (icon_idx, icon_table) = attach_calls
         .iter()
-        .position(|call| find_icon_table(image, call.target).is_some())
+        .enumerate()
+        .find_map(|(i, call)| find_icon_table(image, call.target).map(|table| (i, table)))
         .ok_or("cannot locate Icon::path in attach button")?;
-    let icon_table =
-        find_icon_table(image, attach_calls[icon_idx].target).ok_or("missing icon table")?;
     verify_icons(image, icon_table, &[ICON_LOCK, ICON_UNLOCKED, ICON_WARNING])?;
     let icons = icon_names(image, icon_table);
 
@@ -703,15 +702,18 @@ pub(crate) fn plan(
         })
         .ok_or("cannot locate Svg::size")?;
 
-    // Optional UI scale getter immediately before `Clickable::size`.
+    // Only call a no-argument scale getter. 2.0.101652 passes a static
+    // context here. Use the default scale when UiScaleFn cannot call it.
     let ui_scale = clickable_size_call_idx
         .and_then(|idx| idx.checked_sub(1))
+        .filter(|&prev| attach_calls[prev].args == [Value::Unknown; 4])
         .map(|prev| attach_calls[prev].target)
         .filter(|&target| {
             target != clickable_relative
                 && target != clickable_new
                 && !copies_size(image, target, clickable_size)
                 && !copies_size(image, target, svg_size)
+                && protoncord_hook::arguments::arguments(image, target) == Some(0)
         });
 
     // 3. `Svg::text_color(Hsla)` inside `send_closure`.
@@ -825,14 +827,27 @@ fn touches_offset(body: &[iced_x86::Instruction], offset: usize) -> bool {
 }
 
 fn find_icon_table(image: &Image, function: usize) -> Option<usize> {
-    let bytes = image.read(function, 48)?;
+    icon_table_in(image.read(function, 48)?, function)
+}
+
+fn icon_table_in(bytes: &[u8], function: usize) -> Option<usize> {
     let insns: Vec<_> = code::instructions(bytes, function)
         .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
         .collect();
     let has_stride = insns.iter().any(|ins| {
-        ins.mnemonic() == Mnemonic::Imul
-            && ins.op_count() == 3
-            && ins.immediate(2) == 0x50
+        ins.mnemonic() == Mnemonic::Imul && ins.op_count() == 3 && ins.immediate(2) == 0x50
+    }) || insns.windows(2).any(|pair| {
+        // 2.0.101652 computes the same stride as (id + id * 4) << 4.
+        let (mul, shift) = (&pair[0], &pair[1]);
+        mul.code() == Code::Lea_r64_m
+            && mul.memory_index() != Register::None
+            && mul.memory_base() == mul.memory_index()
+            && mul.memory_index_scale() == 4
+            && mul.memory_displacement64() == 0
+            && shift.code() == Code::Shl_rm32_imm8
+            && shift.op0_kind() == OpKind::Register
+            && shift.op0_register().full_register() == mul.op0_register()
+            && shift.immediate(1) == 4
     });
     if !has_stride {
         return None;
@@ -1472,6 +1487,69 @@ unsafe extern "C" fn apps_button_detour(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_both_icon_table_strides() {
+        let table = |stride: &[u8]| {
+            // lea rcx, [rip + 0x20]
+            let bytes = [stride, &[0x48, 0x8d, 0x0d, 0x20, 0, 0, 0, 0xc3]].concat();
+            icon_table_in(&bytes, 0x1000)
+        };
+        assert_eq!(table(&[0x48, 0x6b, 0xc0, 0x50]), Some(0x102b)); // imul rax, rax, 80
+        let mut stride = [0x48, 0x8d, 0x04, 0x80, 0xc1, 0xe0, 4]; // lea rax, [rax + rax*4]; shl eax, 4
+        assert_eq!(table(&stride), Some(0x102e));
+        stride[5] = 0xe1; // shl ecx, 4
+        assert_eq!(table(&stride), None);
+        stride[5] = 0xe0;
+        stride[6] = 3; // shl eax, 3
+        assert_eq!(table(&stride), None);
+    }
+
+    #[test]
+    fn checks_secure_message_display_and_lock_icons() {
+        let Some(path) = std::env::var_os("PROTONCORD_PHOENIX")
+            .map(std::path::PathBuf::from)
+            .or_else(protoncord_hook::builds::installed)
+        else {
+            return;
+        };
+        let image = Image::open(&path, None).unwrap();
+        let ui = crate::startup::UiFeatures { messaging: true, translation: false, theme: false };
+        let sites = crate::sites::Sites::find(&image, ui);
+        // Check the same fresh and cached startup plans as the full compatibility
+        // matrix, independently of unrelated features in a new Discord release.
+        let checks = crate::startup::plan_results(&image, &sites, ui, "messaging");
+        for feature in ["composer", "projection", "media viewer", "reveal"] {
+            let (_, result) = checks.iter().find(|(name, _)| *name == feature)
+                .unwrap_or_else(|| panic!("missing {feature} check"));
+            result.as_ref().unwrap_or_else(|why| panic!("{feature} failed: {why}"));
+        }
+        let (div_new, div_size) = settings::plan(&image, &sites).unwrap().div_info();
+        let plan = plan(
+            &image,
+            &sites.composer_render,
+            &sites.composer_when_apps,
+            &sites.composer_apps_closure,
+            &sites.composer_references,
+            &sites.composer_sticker_closure,
+            &sites.composer_send_closure,
+            &sites.composer_reply_mention,
+            &sites.style_debug,
+            div_new,
+            div_size,
+        )
+        .unwrap();
+        for name in ["Lock", "LockUnlocked", "Warning"] {
+            assert_eq!(
+                plan.icons.iter().filter(|icon| icon.as_str() == name).count(),
+                1,
+                "{name}"
+            );
+        }
+        if let Some(scale) = plan.ui_scale {
+            assert_eq!(protoncord_hook::arguments::arguments(&image, scale), Some(0));
+        }
+    }
 
     #[test]
     fn only_one_line_of_text_up_to_the_limit_is_typed() {
