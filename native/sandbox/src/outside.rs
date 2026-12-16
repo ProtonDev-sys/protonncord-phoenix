@@ -1655,6 +1655,30 @@ impl Inner {
                     (table.open_link)(table.context, PcStr::from_borrowed(url))
                 }));
             }
+            host::DESKTOP_RUN => {
+                let (timeout_ms, max_output) = (call.u32()?, call.u64()?);
+                let (program, arguments, input) = (call.str()?, call.str()?, call.bytes()?);
+                let request = RunRequestV1 {
+                    struct_size: size_of::<RunRequestV1>() as u32,
+                    timeout_ms,
+                    program: PcStr::from_borrowed(program),
+                    arguments: PcStr::from_borrowed(arguments),
+                    input: PcBytes::from_borrowed(input),
+                    max_output,
+                };
+                let (mut output, mut errors) = (Gathered(Vec::new()), Gathered(Vec::new()));
+                let (output_sink, errors_sink) = (output.sink(), errors.sink());
+                let mut code = 0i32;
+                // A host from before `run` has a shorter table: it cannot run
+                // anything.
+                let status = self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(DesktopApiV1, run) + 8 {
+                        return UNSUPPORTED;
+                    }
+                    (table.run)(table.context, &request, &mut code, &output_sink, &errors_sink)
+                });
+                reply.i32(status).i32(code).bytes(&output.0).bytes(&errors.0);
+            }
             host::MENUS_SET_ITEMS => {
                 // Three numbers and two lengths at the least.
                 let count = call.count(20)?;

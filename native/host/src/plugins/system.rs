@@ -8,11 +8,12 @@ use super::{
     generation::{catch_boundary, catch_host_status},
     pc_bytes, pc_str,
 };
-use crate::{desktop, devices, net};
+use crate::{desktop, devices, net, programs};
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DIALOG_BUTTON, DIALOG_CLOSED,
     DIALOG_INVALIDATED, DIALOG_MARKDOWN, DIALOG_MAX_BUTTONS, DesktopActiveFn, DesktopDialogV1, ERROR,
-    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, MAX_CLIPBOARD_TEXT, NOT_FOUND, NetRequestV1, OK, PcBytes, PcHandle, PcStr,
+    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, MAX_CLIPBOARD_TEXT, MAX_RUN_ARGUMENTS, NOT_FOUND, NetRequestV1, OK, PcBytes,
+    PcHandle, PcStr, RunRequestV1,
     SECURITY_KEY_HMAC_SECRET, SECURITY_KEY_LARGE_BLOB, SecurityKeyRequestV1, SecurityKeyResultV1, Status,
     TIMEOUT, TextSinkV1, UNSUPPORTED, USB_MAX_ENDPOINTS, UsbDeviceV1, UsbEndpointV1, UsbInterfaceV1,
 };
@@ -229,6 +230,88 @@ pub(super) unsafe extern "C" fn desktop_open_link(context: *mut c_void, url: PcS
             return DENIED;
         }
         if desktop::open_link(url) { OK } else { ERROR }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_run(
+    context: *mut c_void,
+    request: *const RunRequestV1,
+    exit_code: *mut i32,
+    output: *const BytesSinkV1,
+    errors: *const BytesSinkV1,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the request for this call.
+        let Some(request) = (unsafe { lent(request) }) else {
+            return INVALID_ARGUMENT;
+        };
+        if exit_code.is_null() || output.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let (Ok(program), Ok(arguments), Ok(input)) =
+            (pc_str(request.program, "program"), pc_str(request.arguments, "arguments"), pc_bytes(request.input))
+        else {
+            return INVALID_ARGUMENT;
+        };
+        if !protoncord_sandbox::grants::valid_program(program) || arguments.len() > MAX_RUN_ARGUMENTS {
+            return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_run(program) {
+            context.logger.line(&context.id, "WARN", "run refused: not a program this plugin was approved for");
+            return DENIED;
+        }
+        let arguments = match programs::arguments(arguments) {
+            Ok(arguments) => arguments,
+            Err(refused) => {
+                context.logger.line(&context.id, "WARN", &format!("run refused: {refused:?}"));
+                return INVALID_ARGUMENT;
+            }
+        };
+        let started = std::time::Instant::now();
+        let ran = programs::run(
+            context.generation.id(),
+            program,
+            &arguments,
+            input,
+            &context.data_dir,
+            request.timeout_ms,
+            request.max_output,
+        );
+        // What it was given and what it printed are the plugin's: only how
+        // it went is logged.
+        let took = started.elapsed().as_millis();
+        match ran {
+            Ok(ran) => {
+                context.logger.line(&context.id, "INFO", &format!("ran {program}: exit code {} after {took} ms", ran.code));
+                // SAFETY: the pointers were checked above, the error sink is
+                // optional, and all are the plugin's to write through for
+                // this call.
+                unsafe {
+                    exit_code.write(ran.code);
+                    let output = &*output;
+                    (output.write)(output.context, PcBytes::from_borrowed(&ran.output));
+                    if let Some(errors) = errors.as_ref() {
+                        (errors.write)(errors.context, PcBytes::from_borrowed(&ran.errors));
+                    }
+                }
+                OK
+            }
+            Err(refused) => {
+                context.logger.line(&context.id, "WARN", &format!("run of {program} ended without an answer after {took} ms: {refused:?}"));
+                match refused {
+                    programs::Refused::Invalid(_) => INVALID_ARGUMENT,
+                    programs::Refused::Missing => NOT_FOUND,
+                    programs::Refused::Timeout => TIMEOUT,
+                    programs::Refused::TooLarge => BUFFER_TOO_SMALL,
+                    programs::Refused::Revoked => INVALID_STATE,
+                    programs::Refused::Failed(_) => ERROR,
+                }
+            }
+        }
     })
 }
 

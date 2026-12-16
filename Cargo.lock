@@ -1308,6 +1308,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-grok-is-this-true-plugin"
+version = "0.4.13"
+dependencies = [
+ "base64",
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-guild-picker-dumper-plugin"
 version = "0.4.13"
 dependencies = [

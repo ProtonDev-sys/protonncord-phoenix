@@ -44,6 +44,7 @@ mod pace;
 mod shortcuts;
 mod picks;
 mod probe_open;
+mod programs;
 mod profiles;
 mod projection;
 mod quests;

@@ -112,6 +112,12 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_without_apostrophes),
 }, Check {
+    folder: "grok-is-this-true",
+    lines: &["[protonncord.grok-is-this-true] active", "ran claude: exit code 0"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(ask_for_an_answer),
+}, Check {
     folder: "clear-urls",
     lines: &["[protonncord.clear-urls] active", "a plugin changed a message before it was sent"],
     environment: &[],
@@ -4135,6 +4141,40 @@ fn send_without_apostrophes(phoenix: &Phoenix, captures: &Path) -> Result {
     // OCR may read the apostrophe as either quote.
     let fixed = ["don't stop", "don’t stop", "don‘t stop", "don`t stop"].iter().any(|fixed| shown.contains(fixed));
     if fixed { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", without the apostrophe")) }
+}
+
+/// Asks GrokIsThisTrue a question with Claude Code, as the plugin does by
+/// default, and checks its answer was sent after the question.
+fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = open_the_test_dm(phoenix, captures, "grok")?;
+    // The answer is a word the question does not have, so only an answer shows it.
+    let (line, _) = send_another(window, captures, "grok", "@claude which yellow fruit do monkeys love, one word")?;
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while !phoenix.log().contains("ran claude:") {
+        if Instant::now() > deadline {
+            return Err("Claude Code was never run".into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    // The answer is posted once Claude Code has answered.
+    thread::sleep(Duration::from_secs(8));
+    let capture = screen::capture(window)?;
+    capture.save(&captures.join("grok-answered.bmp"));
+    let lines = screen::read_text(&capture)?;
+    // Found by its words, not its stamp: in a DM of stamped lines the answer
+    // may copy the stamp too.
+    let asked = lines
+        .iter()
+        .filter(|shown| shown.text.contains("monkeys love"))
+        .map(|shown| shown.y)
+        .max()
+        .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
+    let below: Vec<&str> = lines.iter().filter(|shown| shown.y > asked).map(|shown| shown.text.as_str()).collect();
+    if below.iter().any(|text| text.to_lowercase().contains("banana")) {
+        Ok(())
+    } else {
+        Err(format!("no answer under the question; below it: {below:?}"))
+    }
 }
 
 /// Sends a link with a tracking parameter and checks ClearURLs removed it.

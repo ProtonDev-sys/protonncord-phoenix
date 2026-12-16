@@ -147,6 +147,46 @@ pub type DesktopOpenLinkFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
 /// The longest link a plugin may open.
 pub const MAX_LINK: usize = 4096;
 
+/// One run of a program listed under `run` in the manifest's `permissions`.
+/// It runs as the user, outside the sandbox, in the plugin's data folder,
+/// with Phoenix's environment and no window.
+#[repr(C)]
+pub struct RunRequestV1 {
+    pub struct_size: u32,
+    /// How long it may run; 0 for 60 seconds. At most `MAX_RUN_TIMEOUT_MS`.
+    pub timeout_ms: u32,
+    /// Its name under `run`, as `claude`.
+    pub program: PcStr,
+    /// One a line, each ended by `\n`; no other control characters.
+    pub arguments: PcStr,
+    /// Written to its standard input, which then closes.
+    pub input: PcBytes,
+    /// The most it may print; 0 for 1 MiB. At most 64 MiB.
+    pub max_output: u64,
+}
+
+/// The longest a program may run.
+pub const MAX_RUN_TIMEOUT_MS: u32 = 300_000;
+/// The most bytes of arguments, their line ends included.
+pub const MAX_RUN_ARGUMENTS: usize = 16 * 1024;
+/// What of a program's error output is kept.
+pub const MAX_RUN_ERRORS: usize = 64 * 1024;
+
+/// Runs a program and waits for it to end: its exit code, then what it
+/// printed and the start of its error output (the second sink may be null).
+/// `PC_NOT_FOUND` when no such program is installed, `PC_TIMEOUT` when it ran
+/// past its time and `PC_BUFFER_TOO_SMALL` when it printed more than allowed
+/// (it is ended either way), `PC_INVALID_STATE` when the plugin was stopped
+/// meanwhile. Appended to the 1.9 table after `open_link`: check
+/// `struct_size`.
+pub type DesktopRunFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const RunRequestV1,
+    *mut i32,
+    *const BytesSinkV1,
+    *const BytesSinkV1,
+) -> Status;
+
 #[repr(C)]
 pub struct DesktopApiV1 {
     pub struct_size: u32,
@@ -164,6 +204,37 @@ pub struct DesktopApiV1 {
     pub set_clipboard_text: DesktopSetClipboardTextFn,
     /// Appended to the 1.9 table: check `struct_size` first.
     pub open_link: DesktopOpenLinkFn,
+    /// Appended to the 1.9 table after `open_link`: check `struct_size`.
+    pub run: DesktopRunFn,
+}
+
+/// A program to run, for [`Desktop::run`].
+#[derive(Clone, Copy)]
+pub struct Run<'a> {
+    /// Its name under `run` in the manifest's `permissions`.
+    pub program: &'a str,
+    pub arguments: &'a [&'a str],
+    /// Given to it on its standard input.
+    pub input: &'a [u8],
+    pub timeout: std::time::Duration,
+    /// The most it may print.
+    pub max_output: usize,
+}
+
+impl<'a> Run<'a> {
+    pub fn new(program: &'a str, arguments: &'a [&'a str]) -> Self {
+        Self { program, arguments, input: &[], timeout: std::time::Duration::from_secs(60), max_output: 1 << 20 }
+    }
+}
+
+/// How a program ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran {
+    pub exit_code: i32,
+    /// What it printed.
+    pub output: Vec<u8>,
+    /// The start of its error output.
+    pub errors: Vec<u8>,
 }
 
 /// Read the credential's large blob.
@@ -509,6 +580,37 @@ impl Desktop {
             let table = &*self.table;
             status_result((table.open_link)(table.context, PcStr::from_borrowed(url)))
         }
+    }
+
+    /// Runs a program named under `run` in the manifest's `permissions` and
+    /// waits for it to end. An argument may not hold a line end.
+    /// `UNSUPPORTED` on hosts without it.
+    pub fn run(self, run: &Run<'_>) -> Result<Ran, Status> {
+        if run.arguments.iter().any(|argument| argument.contains(['\n', '\r'])) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let arguments: String = run.arguments.iter().flat_map(|argument| [*argument, "\n"]).collect();
+        let raw = RunRequestV1 {
+            struct_size: size_of::<RunRequestV1>() as u32,
+            timeout_ms: run.timeout.as_millis().min(u128::from(u32::MAX)) as u32,
+            program: PcStr::from_borrowed(run.program),
+            arguments: PcStr::from_borrowed(&arguments),
+            input: PcBytes::from_borrowed(run.input),
+            max_output: run.max_output as u64,
+        };
+        let (mut exit_code, mut output, mut errors) = (0i32, Vec::new(), Vec::new());
+        let (output_sink, errors_sink) = (bytes_sink(&mut output), bytes_sink(&mut errors));
+        // SAFETY: the validated table outlives the plugin, and the field is
+        // read only when it holds it; everything lent is readable until the
+        // call returns.
+        let status = unsafe {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, run) + 8 {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            (table.run)(table.context, &raw const raw, &raw mut exit_code, &raw const output_sink, &raw const errors_sink)
+        };
+        status_result(status).map(|()| Ran { exit_code, output, errors })
     }
 
     /// Opens a file from the plugin's data folder in Notepad.

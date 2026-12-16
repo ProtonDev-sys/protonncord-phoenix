@@ -73,6 +73,10 @@ pub struct Scopes {
     /// USB devices it may open, each `vendor:product` in hexadecimal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usb: Vec<String>,
+    /// Programs on this PC it may run, by the name they are found by on
+    /// `PATH`, as `claude`. They run as the user, outside the sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
 }
 
 impl Scopes {
@@ -95,6 +99,7 @@ impl Scopes {
             ("environment", &self.environment, None),
             ("security_key", &self.security_key, Some("devices")),
             ("usb", &self.usb, Some("devices")),
+            ("run", &self.run, Some("desktop")),
         ] {
             if let Some(capability) = capability
                 && !list.is_empty()
@@ -142,6 +147,9 @@ impl Scopes {
         if let Some(device) = self.usb.iter().find(|device| usb_device(device).is_none()) {
             return Err(format!("permissions.usb: {device:?} is not vendor:product in hexadecimal"));
         }
+        if let Some(program) = self.run.iter().find(|program| !valid_program(program)) {
+            return Err(format!("permissions.run: {program:?} is not a program's name"));
+        }
         Ok(())
     }
 
@@ -177,6 +185,11 @@ impl Scopes {
 
     pub fn allows_relying_party(&self, party: &str) -> bool {
         self.security_key.iter().any(|allowed| allowed == party)
+    }
+
+    /// Whether the plugin may run the program called `name`.
+    pub fn allows_run(&self, name: &str) -> bool {
+        self.run.iter().any(|allowed| allowed == name)
     }
 
     pub fn allows_usb(&self, vendor: u16, product: u16) -> bool {
@@ -244,6 +257,18 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
+/// A program's bare name, as it is typed in a console: lowercase letters,
+/// digits, `-`, `_` and `.` inside, no path and no extension Windows would
+/// add (`.exe`, `.cmd`): the host finds it on `PATH`.
+pub fn valid_program(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.'))
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && ![".exe", ".com", ".cmd", ".bat"].iter().any(|extension| name.ends_with(extension))
+}
+
 fn valid_variable(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
@@ -295,7 +320,7 @@ fn usb_device(text: &str) -> Option<(u16, u16)> {
 }
 
 /// The scopes of a manifest by name, in the order they are written.
-fn lists(scopes: &Scopes) -> [(&'static str, &Vec<String>); 10] {
+fn lists(scopes: &Scopes) -> [(&'static str, &Vec<String>); 11] {
     [
         ("messages", &scopes.messages),
         ("account", &scopes.account),
@@ -307,6 +332,7 @@ fn lists(scopes: &Scopes) -> [(&'static str, &Vec<String>); 10] {
         ("environment", &scopes.environment),
         ("security_key", &scopes.security_key),
         ("usb", &scopes.usb),
+        ("run", &scopes.run),
     ]
 }
 
@@ -337,7 +363,7 @@ const fn kind(key: &'static str, group: &'static str, title: &'static str, detai
 /// Every permission there is, in the order they are shown. What is not
 /// here every plugin may do: keep settings and data of its own, run in the
 /// background, colour the window's border, open its own files in Notepad.
-pub const KINDS: [Kind; 30] = [
+pub const KINDS: [Kind; 31] = [
     kind("messages:read", "Messages", "Read messages", "Read messages in the conversations you open"),
     kind("messages:read_selected", "Messages", "Read picked messages", "Read a message when you use it on one"),
     kind("messages:send", "Messages", "Send messages", "Send messages as you"),
@@ -366,6 +392,7 @@ pub const KINDS: [Kind; 30] = [
     kind("read", "This PC", "Files", "Read these files"),
     kind("desktop:protected", "This PC", "Windows encryption", "Lock and unlock data with your Windows sign-in"),
     kind("environment", "This PC", "Environment", "Read these environment variables"),
+    kind("run", "This PC", "Programs", "Run these programs as you, outside the sandbox, and read what they print"),
     kind("security_key", "Devices", "Security key", "Sign in to these sites with your security key"),
     kind("usb", "Devices", "USB", "Use these USB devices"),
 ];
@@ -488,6 +515,7 @@ impl Decided {
                 "environment" => &mut left.environment,
                 "security_key" => &mut left.security_key,
                 "usb" => &mut left.usb,
+                "run" => &mut left.run,
                 other => unreachable!("{other} is not a scope"),
             };
             match what {
@@ -711,6 +739,13 @@ mod tests {
         assert!(scopes.allows_desktop("clipboard") && !scopes.allows_desktop("dialogs"));
         assert!(scopes.allows_usb(0x1209, 0x53c1) && !scopes.allows_usb(0x1209, 0x53c2));
         assert!(scopes.allows_relying_party("localhost") && !scopes.allows_relying_party("example.com"));
+        let programs: Scopes = serde_json::from_str(r#"{"run":["claude","codex"]}"#).unwrap();
+        assert!(programs.validate(&held(&["desktop"])).is_ok());
+        assert!(programs.validate(&held(&["net"])).is_err(), "running a program is carried by desktop");
+        assert!(programs.allows_run("claude") && !programs.allows_run("Claude") && !programs.allows_run("cmd"));
+        for bad in ["", "claude.exe", "codex.cmd", r"C:\x\claude", "../claude", "a/b", "Claude", "-x", "a..b", "a.", "a b"] {
+            assert!(!valid_program(bad), "{bad}");
+        }
         let read = |path: &str| scopes.allows_read(Path::new(path));
         assert!(read(r"C:\Users\someone\AppData\Roaming\App\vault.bin"));
         assert!(read(r"D:\shared\folder\file.txt"));

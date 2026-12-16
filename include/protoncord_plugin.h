@@ -1410,8 +1410,8 @@ typedef struct pc_net_api_v1 {
 
 /* Lookup "protoncord.desktop" with the "desktop" capability. Each function
  * also needs its entry under permissions.desktop ("clipboard", "edit",
- * "dialogs", "save", "protected", "links") or permissions.read, and returns
- * PC_DENIED without. */
+ * "dialogs", "save", "protected", "links"), permissions.read or
+ * permissions.run, and returns PC_DENIED without. */
 #define PC_DIALOG_MARKDOWN 1u    /* Show the body's markdown as formatting. */
 #define PC_DIALOG_CLOSED 0u      /* Closed with Close, Escape or the title bar. */
 #define PC_DIALOG_INVALIDATED 1u /* Closed because active returned 0. */
@@ -1432,6 +1432,22 @@ typedef struct pc_desktop_dialog_v1 {
     pc_desktop_active_fn active; /* May be NULL. */
     void *user;
 } pc_desktop_dialog_v1;
+
+/* One run of a program listed under permissions.run. It runs as the user,
+ * outside the sandbox, in the plugin's data folder, with Phoenix's
+ * environment and no window. */
+typedef struct pc_run_request_v1 {
+    uint32_t struct_size;
+    uint32_t timeout_ms; /* 0 for 60 seconds; at most PC_MAX_RUN_TIMEOUT_MS. */
+    pc_str program;      /* Its name under permissions.run, as "claude". */
+    pc_str arguments;    /* One a line, each ended by LF; no other control
+                          * characters, at most PC_MAX_RUN_ARGUMENTS bytes. */
+    pc_bytes input;      /* Written to its standard input, which then closes. */
+    uint64_t max_output; /* 0 for 1 MiB; at most 64 MiB. */
+} pc_run_request_v1;
+#define PC_MAX_RUN_TIMEOUT_MS 300000u
+#define PC_MAX_RUN_ARGUMENTS 16384u
+#define PC_MAX_RUN_ERRORS 65536u /* What of its error output is kept. */
 
 typedef struct pc_desktop_api_v1 {
     uint32_t struct_size;
@@ -1481,6 +1497,17 @@ typedef struct pc_desktop_api_v1 {
      * seconds of the user clicking something of the plugin's.
      * PC_INVALID_ARGUMENT for anything but a web link. */
     pc_status (PC_CALL *open_link)(void *context, pc_str url);
+    /* Appended to the 1.9 table after open_link, so check struct_size: runs
+     * a program named under permissions.run, found on Phoenix's PATH, and
+     * waits for it to end. Writes its exit code, then what it printed to
+     * output and the first PC_MAX_RUN_ERRORS bytes of its error output to
+     * errors (which may be NULL). PC_NOT_FOUND when no such program is
+     * installed, PC_TIMEOUT when it ran past its time (it is ended),
+     * PC_BUFFER_TOO_SMALL when it printed more than max_output (likewise),
+     * PC_INVALID_STATE when the plugin was stopped meanwhile. */
+    pc_status (PC_CALL *run)(
+        void *context, const pc_run_request_v1 *request, int32_t *exit_code,
+        const pc_bytes_sink_v1 *output, const pc_bytes_sink_v1 *errors);
 } pc_desktop_api_v1;
 #define PC_MAX_CLIPBOARD_TEXT (1u << 20)
 
@@ -1620,7 +1647,8 @@ static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 lay
 static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-static_assert(sizeof(pc_desktop_api_v1) == 96, "unexpected pc_desktop_api_v1 layout");
+static_assert(sizeof(pc_run_request_v1) == 64, "unexpected pc_run_request_v1 layout");
+static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
 static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");
@@ -1682,7 +1710,8 @@ _Static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 la
 _Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 _Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 _Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-_Static_assert(sizeof(pc_desktop_api_v1) == 96, "unexpected pc_desktop_api_v1 layout");
+_Static_assert(sizeof(pc_run_request_v1) == 64, "unexpected pc_run_request_v1 layout");
+_Static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
 _Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 _Static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");

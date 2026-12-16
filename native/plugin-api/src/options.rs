@@ -113,6 +113,9 @@ pub enum Row {
     Section { title: String, subtitle: String },
     Button { id: String, title: String, subtitle: String, label: String },
     Switch { id: String, title: String, subtitle: String, checked: bool },
+    /// A text field the plugin answers itself, through its handler and
+    /// `input_text`. A secret one never shows what it holds.
+    Input { id: String, title: String, subtitle: String, value: String, secret: bool },
 }
 
 impl Row {
@@ -122,6 +125,9 @@ impl Row {
             Self::Section { title, subtitle } => SettingsItem::Section { title, subtitle },
             Self::Button { id, title, subtitle, label } => SettingsItem::Button { id, title, subtitle, label },
             Self::Switch { id, title, subtitle, checked } => SettingsItem::Switch { id, title, subtitle, checked: *checked },
+            Self::Input { id, title, subtitle, value, secret } => {
+                SettingsItem::Input { id, title, subtitle, value, secret: *secret }
+            }
         }
     }
 }

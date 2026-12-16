@@ -5,7 +5,7 @@ use protoncord_phoenix_api::{
     ABI_VERSION, BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, DENIED, DESKTOP_INTERFACE_NAME,
     DEVICES_INTERFACE_NAME,
     DIALOG_BUTTON, DesktopActiveFn, DesktopApiV1, DesktopDialogV1, DevicesApiV1, HostApiV1, LogLevel,
-    NET_INTERFACE_NAME, NOT_FOUND, NetApiV1, NetRequestV1, OK, PcBytes, PcHandle, PcStr, PluginDescriptorV1,
+    NET_INTERFACE_NAME, NOT_FOUND, NetApiV1, NetRequestV1, OK, RunRequestV1, PcBytes, PcHandle, PcStr, PluginDescriptorV1,
     SecurityKeyRequestV1, SecurityKeyResultV1, Status, TextSinkV1, UsbDeviceV1, UsbEndpointV1, UsbInterfaceV1,
 };
 use protoncord_sandbox::{
@@ -188,6 +188,30 @@ unsafe extern "C" fn open_link(_: *mut c_void, value: PcStr) -> Status {
     OK
 }
 
+unsafe extern "C" fn run_program(
+    _: *mut c_void,
+    request: *const RunRequestV1,
+    exit_code: *mut i32,
+    output: *const BytesSinkV1,
+    errors: *const BytesSinkV1,
+) -> Status {
+    let request = unsafe { &*request };
+    asked(format!(
+        "run {} {:?} {:?} {} {}",
+        text(request.program),
+        text(request.arguments),
+        bytes(request.input),
+        request.timeout_ms,
+        request.max_output
+    ));
+    unsafe {
+        exit_code.write(3);
+        give(output, b"printed");
+        give(errors, b"failed");
+    }
+    OK
+}
+
 unsafe extern "C" fn security_key(
     _: *mut c_void,
     request: *const SecurityKeyRequestV1,
@@ -311,6 +335,7 @@ static WAYS_OUT: WaysOut = WaysOut {
         unprotect,
         set_clipboard_text,
         open_link,
+        run: run_program,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,
@@ -628,6 +653,7 @@ fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
             "unprotect=Err(-4)",
             "copy=Ok(())",
             "link=Ok(())",
+            r#"run=Ok(Ran { exit_code: 3, output: [112, 114, 105, 110, 116, 101, 100], errors: [102, 97, 105, 108, 101, 100] })"#,
             "key=Ok(([1], [2, 2], [3, 3, 3], 32))",
             r#"usb=Ok("class 255 endpoints [(129, 3, 64), (1, 3, 64)] wrote 4 read [9, 8, 7]")"#,
             "usb-missing=Some(UsbError { status: -6, os_error: 2 })",
@@ -649,6 +675,7 @@ fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
             "unprotect [4] []",
             "copy to copy",
             "open https://example.com/a?b=1",
+            r#"run tool "-p\ntwo words\n" [105, 110] 1500 64"#,
             "key localhost {} [5, 5] 32 2 9000 2 1",
             "usb-open 1209:53c1 12b56302cb88364196135c8e109d8ef5 0",
             "usb-write 77 1 250 [1, 2, 3, 4]",
