@@ -85,6 +85,8 @@ struct MessageLayout {
     msg_kind: usize,
     msg_id: usize,
     msg_channel: usize,
+    /// `size_of::<Message>()`.
+    msg_size: usize,
     /// `Arc<Message>` inside the message row's `this` (see projection.rs).
     arc_user_id: usize,
     interaction_user_id: usize,
@@ -102,6 +104,7 @@ const LAYOUT_V1: MessageLayout = MessageLayout {
     msg_kind: 0x29d,
     msg_id: 0x1d8,
     msg_channel: 0x1e0,
+    msg_size: 0x2a0,
     arc_user_id: 0x50,
     interaction_user_id: 0x40,
 };
@@ -118,6 +121,7 @@ const LAYOUT_V2: MessageLayout = MessageLayout {
     msg_kind: 0x2ab,
     msg_id: 0x1e8,
     msg_channel: 0x1f0,
+    msg_size: 0x2b0,
     arc_user_id: 0x38,
     interaction_user_id: 0x28,
 };
@@ -166,6 +170,10 @@ type UpdateLastMsgFn = unsafe extern "C" fn(*mut c_void, *const u8);
 type UpdateDmUnreadFn = unsafe extern "C" fn(*mut c_void, *const u8);
 type ShouldNotifyFn = unsafe extern "C" fn(*const c_void, *const u8) -> u8;
 type ShouldSoundFn = unsafe extern "C" fn(*const c_void, *const u8, usize, u64) -> u8;
+/// `fn(&mut GroupState, &Message, day, status: u8, _: u8, _: u8) -> bool`:
+/// whether the message starts a new group of messages. The state keeps the
+/// group's first message at `+0`.
+type GroupStepFn = unsafe extern "C" fn(*mut usize, *const u8, usize, usize, usize, usize) -> u8;
 
 struct Hooks {
     build_timeline: BuildTimelineFn,
@@ -196,6 +204,9 @@ static REPLY_RETURN: AtomicUsize = AtomicUsize::new(0);
 /// bytes. Read by `reply_quote_entry`'s assembly.
 static REPLY_STORE: AtomicUsize = AtomicUsize::new(0);
 static REPLY_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
+/// The grouping step's trampoline, and whether it was hooked.
+static GROUP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static GROUP_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Config {
@@ -1079,12 +1090,77 @@ pub(crate) struct Plan {
     /// is the store, or why they cannot be hooked. Message filtering works
     /// without them.
     reply: Result<(usize, usize, usize), String>,
+    /// The step that decides whether a message starts a new group, or why
+    /// it cannot be hooked. Message filtering works without it.
+    group: Result<usize, String>,
 }
 
 impl Plan {
     pub(crate) fn reply_check(&self) -> Result<(), &str> {
         self.reply.as_ref().map(|_| ()).map_err(String::as_str)
     }
+
+    pub(crate) fn group_check(&self) -> Result<(), &str> {
+        self.group.as_ref().map(|_| ()).map_err(String::as_str)
+    }
+}
+
+/// The step `build_timeline_items` takes for each message to decide whether
+/// it starts a new group: `fn(&mut state, &Message, day, status: u8, u8, u8)
+/// -> bool`. The timeline calls it with the message (`lea rdx, [arc + 0x10]`)
+/// and its blocked or ignored status (`movzx r9d, byte`); up to 0.1.0.2498
+/// through a wrapper that only adds the sixth argument. The step tests the
+/// status against 1 and 2, and the message's type against 0.
+fn group_step(image: &Image, build_timeline: usize, layout: MessageLayout) -> Result<usize, String> {
+    let is_step = |function: usize| {
+        code::function(image, function).is_some_and(|body| {
+            let compares_status = |value: u64| {
+                body.iter().take(24).any(|ins| {
+                    ins.mnemonic() == Mnemonic::Cmp
+                        && ins.op0_kind() == OpKind::Register
+                        && ins.op0_register() == Register::R9L
+                        && ins.op1_kind() == OpKind::Immediate8
+                        && ins.immediate(1) == value
+                })
+            };
+            body.len() < 120
+                && compares_status(1)
+                && compares_status(2)
+                && checks_byte_imm(&body, layout.msg_kind as i64, 0)
+        })
+    };
+    let body = code::function(image, build_timeline).ok_or("build_timeline_items is unmapped")?;
+    let steps = body.iter().enumerate().filter_map(|(index, ins)| {
+        if ins.mnemonic() != Mnemonic::Call || ins.op0_kind() != OpKind::NearBranch64 {
+            return None;
+        }
+        let before = &body[index.saturating_sub(6)..index];
+        let status = before.iter().any(|arg| {
+            arg.mnemonic() == Mnemonic::Movzx
+                && arg.op0_register() == Register::R9D
+                && arg.op1_kind() == OpKind::Memory
+                && arg.memory_size().size() == 1
+        });
+        let message = before.iter().any(|arg| {
+            arg.mnemonic() == Mnemonic::Lea
+                && arg.op0_register() == Register::RDX
+                && arg.memory_index() == Register::None
+                && arg.memory_base() != Register::RBP
+                && arg.memory_displacement64() == ARC_INNER_HEADER as u64
+        });
+        if !status || !message {
+            return None;
+        }
+        let target = ins.near_branch64() as usize;
+        if is_step(target) {
+            return Some(target);
+        }
+        match code::call_targets(image, target).as_deref() {
+            Some(&[inner]) if fn_size(image, target).is_some_and(|size| size < 0x40) && is_step(inner) => Some(inner),
+            _ => None,
+        }
+    });
+    unique(steps, "message grouping step")
 }
 
 fn plan_reply(
@@ -1266,6 +1342,7 @@ pub(crate) fn plan(
         arc_user_bot_offset,
         layout,
         reply: plan_reply(image, reply_quote, reply_call, is_msg_blocked, is_msg_ignored),
+        group: group_step(image, build_timeline, layout),
     })
 }
 
@@ -1359,12 +1436,24 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         Ok(())
     });
     let _ = REPLY_STATUS.set(reply);
+    let group = plan.group.and_then(|step| {
+        // SAFETY: as above; `group_step` checked the step's arguments and body.
+        let original = unsafe { protoncord_hook::hook(image, step, protoncord_hook::detour!(group_step_detour, 6))? };
+        GROUP_ORIGINAL.store(original, Ordering::Release);
+        Ok(())
+    });
+    let _ = GROUP_STATUS.set(group);
     Ok(())
 }
 
 /// Whether replies to hidden messages are drawn without their header, or why not.
 pub(crate) fn reply_status() -> Option<&'static Result<(), String>> {
     REPLY_STATUS.get()
+}
+
+/// Whether replies to hidden messages are grouped as ordinary messages, or why not.
+pub(crate) fn group_status() -> Option<&'static Result<(), String>> {
+    GROUP_STATUS.get()
 }
 
 /// Replaces `owner`'s blocked-message filter configuration.
@@ -1963,11 +2052,6 @@ unsafe extern "C" fn should_sound_detour(
     }
 }
 
-/// The reply header builder's entry. Phoenix calls it from several places;
-/// only the message row's call, recognised by its return address, goes to
-/// the detour. Every other call continues straight into the original, so
-/// reply previews elsewhere are untouched. `rax` holds no argument on entry
-/// to a Win64 function, so it is free to use here.
 /// The reply header builder's entry. A call from anywhere but the message
 /// row goes straight on to the builder. From the row, it asks
 /// [`reply_hidden`] about the message and the store (the builder's argument
@@ -2012,21 +2096,127 @@ unsafe extern "C" fn reply_quote_entry() {
     )
 }
 
-/// Whether the reply `msg` answers a message the filter hides, so that it
-/// is drawn as an ordinary message. Without this, the reply shows a
-/// "Blocked message" header pointing at a message that is not there.
+/// Whether the reply `msg` answers a message the timeline leaves out, so
+/// that it is drawn as an ordinary message. Without this, the reply shows a
+/// "Blocked message" header pointing at a message that is not there, or
+/// quotes a message a plugin hid.
 unsafe extern "C" fn reply_hidden(msg: *const u8, store: *const c_void) -> bool {
     if msg.is_null() || store.is_null() {
         return false;
     }
-    let (Some(cfg), Some(hooks)) = (active_config(), HOOKS.get()) else {
+    let Some(hooks) = HOOKS.get() else {
         return false;
     };
+    unsafe { reply_target_hidden(hooks, store, msg) }
+}
+
+/// Whether the reply `msg` answers a message the timeline leaves out: one
+/// the filter hides or one a renderer hides.
+///
+/// # Safety
+/// `msg` must be a live `Message` and `store` Phoenix's message store.
+unsafe fn reply_target_hidden(hooks: &Hooks, store: *const c_void, msg: *const u8) -> bool {
+    let cfg = active_config();
+    let render_hides = crate::render::hiding();
+    if cfg.is_none() && !render_hides {
+        return false;
+    }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        resolve_referenced_message(hooks, store, msg)
-            .is_some_and(|target| !evaluate_message(hooks, store, &cfg, target).0)
+        resolve_referenced_message(hooks, store, msg).is_some_and(|target| {
+            cfg.as_ref().is_some_and(|cfg| !evaluate_message(hooks, store, cfg, target).0)
+                || (render_hides && crate::render::hidden_id(target.add(hooks.layout.msg_id).cast::<u64>().read()))
+        })
     }))
     .unwrap_or(false)
+}
+
+/// The largest `size_of::<Message>()` of the known layouts.
+const MAX_MESSAGE_SIZE: usize = 0x2b0;
+
+/// The grouping step's entry. Phoenix starts a new group at every reply,
+/// under its header. A reply to a message the timeline leaves out is drawn
+/// without that header (see `reply_quote_entry`), so it is grouped as the
+/// ordinary message it looks like: the step is shown a copy of it typed as
+/// one. Otherwise the author's message after a hidden message would start a
+/// group of its own when it answers the hidden one.
+unsafe extern "C" fn group_step_detour(
+    state: *mut usize,
+    msg: *const u8,
+    day: usize,
+    status: usize,
+    fifth: usize,
+    sixth: usize,
+) -> u8 {
+    // SAFETY: set before the hook could route here.
+    let original = unsafe { std::mem::transmute::<usize, GroupStepFn>(GROUP_ORIGINAL.load(Ordering::Acquire)) };
+    let mut plain = [0u64; MAX_MESSAGE_SIZE / 8];
+    if !state.is_null() && !msg.is_null() && unsafe { as_ordinary_message(msg, &mut plain) } {
+        let shown = plain.as_ptr().cast::<u8>();
+        // SAFETY: the step only reads the message. The copy's pointers are
+        // the stored message's, which lives on through the call, and the
+        // copy is never dropped.
+        let started = unsafe { original(state, shown, day, status, fifth, sixth) };
+        // A step that starts a group keeps its message as the group's
+        // first, which must be the stored message: the copy dies here.
+        // SAFETY: `state` is the step's state, whose first field is that.
+        unsafe {
+            if state.read() == shown as usize {
+                state.write(msg as usize);
+            }
+        }
+        return started;
+    }
+    unsafe { original(state, msg, day, status, fifth, sixth) }
+}
+
+/// Copies the reply `msg` into `plain`, typed as an ordinary message, when
+/// the timeline being built leaves out the message it answers. Only inside
+/// a filtered timeline build, which gives the store.
+unsafe fn as_ordinary_message(msg: *const u8, plain: &mut [u64; MAX_MESSAGE_SIZE / 8]) -> bool {
+    if !filtering() {
+        return false;
+    }
+    let Some(hooks) = HOOKS.get() else {
+        return false;
+    };
+    let layout = hooks.layout;
+    if layout.msg_size > MAX_MESSAGE_SIZE || unsafe { msg.add(layout.msg_kind).read() } != MSG_TYPE_REPLY {
+        return false;
+    }
+    // The filter stays disarmed while the answered message is looked up: a
+    // lookup that walks a message deque must not be filtered.
+    let Some((store, armed)) = TIMELINE_CTX
+        .try_with(|cell| {
+            let mut slot = cell.try_borrow_mut().ok()?;
+            let ctx = slot.as_mut()?;
+            Some((ctx.store, std::mem::replace(&mut ctx.armed, false)))
+        })
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let hidden = unsafe { reply_target_hidden(hooks, store, msg) };
+    if armed {
+        let _ = TIMELINE_CTX.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && let Some(ctx) = slot.as_mut()
+            {
+                ctx.armed = true;
+            }
+        });
+    }
+    if !hidden {
+        return false;
+    }
+    let bytes = plain.as_mut_ptr().cast::<u8>();
+    // SAFETY: `msg` is a whole `Message` of `layout.msg_size` bytes, which
+    // `plain` holds; the type byte is inside it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(msg, bytes, layout.msg_size);
+        bytes.add(layout.msg_kind).write(0);
+    }
+    true
 }
 
 /// Message IDs of reply rows, with the filter configuration they were last

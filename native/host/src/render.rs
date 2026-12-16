@@ -722,6 +722,21 @@ pub(crate) unsafe fn hidden(msg: *const u8) -> bool {
         .is_some_and(|answer| answer.hide)
 }
 
+/// Whether a renderer's last answer for message `id` hides it, without
+/// asking again. For a copy of a message, such as the one a reply embeds:
+/// its revision may differ from the stored message's, and observing it
+/// would replace that message's answer.
+pub(crate) fn hidden_id(id: u64) -> bool {
+    HIDING.load(Ordering::Acquire)
+        && CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.answer.as_ref())
+            .is_some_and(|answer| answer.hide)
+}
+
 /// Whether the row of `this` must draw again though its message is
 /// unchanged.
 pub(crate) fn should_force_row(this: *const c_void) -> bool {

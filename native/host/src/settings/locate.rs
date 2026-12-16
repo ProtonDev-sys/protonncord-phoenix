@@ -1459,6 +1459,7 @@ mod tests {
         )
         .unwrap();
         blocked_messages.reply_check().unwrap();
+        blocked_messages.group_check().unwrap();
         eprintln!(
             "spotify: auto pause {:#x} premium {:#x}",
             rva(sites.spotify_pause.clone().unwrap()),

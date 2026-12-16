@@ -2905,7 +2905,52 @@ fn draw_and_hide(phoenix: &Phoenix, captures: &Path) -> Result {
         Some(next) if next.text.contains("render accessory check") => {}
         next => return Err(format!("the line under the sent one reads {:?}, not the renderer's", next.map(|line| &line.text))),
     }
-    send_hidden(window, captures, "hide", "hide check")
+    send_hidden(window, captures, "hide", "hide check")?;
+    reply_to_a_line_hidden_later(window, captures)
+}
+
+/// Sends a line, then one the renderer hides once it has been answered,
+/// and answers that one with a reply, which makes the renderer hide it.
+/// The reply must then read as the next line of the first: no header
+/// quoting the hidden line, and no author line of its own, as a reply to a
+/// blocked user's message between two of someone's messages. Checked again
+/// with the mouse over the reply, which draws its row again.
+fn reply_to_a_line_hidden_later(window: HWND, captures: &Path) -> Result {
+    let (first, _) = send_another(window, captures, "group-first", "group check")?;
+    let (target, lines) = send_another(window, captures, "group-target", "late hide check")?;
+    pick_from_the_menu(window, captures, "group-reply", &target, &lines, "Reply")?;
+    let (reply, _) = send_another(window, captures, "group-reply", "hide now check")?;
+    let stamp = |line: &str| line.rsplit(' ').next().unwrap_or_default().to_owned();
+    let grouped = |name: &str| -> Result<screen::Line> {
+        let lines = shown(window, captures, name)?;
+        if lines.iter().any(|shown| shown.text.contains(&stamp(&target))) {
+            return Err(format!("the hidden line, or a header quoting it, is shown; see {name}.bmp"));
+        }
+        let find = |line: &str| {
+            lines
+                .iter()
+                .filter(|shown| shown.text.contains(&stamp(line)))
+                .max_by_key(|shown| shown.y)
+                .cloned()
+                .ok_or_else(|| format!("\"{line}\" is not shown; see {name}.bmp"))
+        };
+        let (first, reply) = (find(&first)?, find(&reply)?);
+        let between: Vec<&str> = lines
+            .iter()
+            .filter(|shown| shown.y > first.y + 4 && shown.y < reply.y - 4 && shown.right > first.x - 60)
+            .map(|shown| shown.text.as_str())
+            .collect();
+        if !between.is_empty() {
+            return Err(format!("{between:?} is drawn between the reply and the line before the hidden one; see {name}.bmp"));
+        }
+        Ok(reply)
+    };
+    let shown_reply = grouped("group-shown")?;
+    let (x, y) = shown_reply.center();
+    screen::hover(window, x, y);
+    grouped("group-hovered")?;
+    println!("A reply to a hidden line reads as the next line of the one before it.");
+    Ok(())
 }
 
 /// Sends `text`, which a plugin should hide, and then a line it leaves
