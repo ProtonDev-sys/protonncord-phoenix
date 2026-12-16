@@ -72,7 +72,7 @@ fn find(wanted: &Wanted, mut page: impl FnMut(u64) -> Result<Vec<Value>, Status>
             return Ok((Some(reply), read));
         }
         match messages.iter().filter_map(|message| id_of(&message["id"])).max() {
-            Some(newest) if messages.len() == 50 => after = newest,
+            Some(newest) if messages.len() == 50 && newest > after => after = newest,
             _ => break,
         }
     }
@@ -199,6 +199,13 @@ mod tests {
         });
         assert_eq!(found, Ok((Some(151), 51)));
         assert_eq!(asked, [100, 150]);
+        let stale: Vec<Value> = (51..101).map(|id| json!({"id": id.to_string()})).collect();
+        let mut asked = Vec::new();
+        assert_eq!(find(&wanted(false, false), |after| {
+            asked.push(after);
+            Ok(stale.clone())
+        }), Ok((None, 50)));
+        assert_eq!(asked, [100]);
         // A short page is the end.
         assert_eq!(find(&wanted(false, false), |_| Ok(vec![json!({"id": "101"})])), Ok((None, 1)));
     }
