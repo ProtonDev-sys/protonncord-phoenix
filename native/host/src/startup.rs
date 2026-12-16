@@ -436,6 +436,7 @@ impl Plans {
         }
         if let Ok(plan) = &self.blocked_messages {
             visit("hidden replies", plan.reply_check());
+            visit("grouped replies", plan.group_check());
         }
         if let Some(Ok(plan)) = &self.projection
             && let Some(viewer) = plan.viewer_check()
@@ -805,6 +806,7 @@ pub(crate) fn hooks() -> Result<Hooks, String> {
             ("Spotify", always(&report.spotify)),
             ("Blocked messages", always(&report.blocked_messages)),
             ("Hidden reply headers", dependent(&always(&report.blocked_messages), blocked_messages::reply_status().cloned())),
+            ("Grouped replies", dependent(&always(&report.blocked_messages), blocked_messages::group_status().cloned())),
         ]
         .into_iter()
         .chain(crate::tweaks::report())
@@ -903,6 +905,13 @@ pub(crate) fn log(logger: &Logger) {
             "blocked-messages",
             "WARN",
             &format!("replies to hidden messages keep their header: {error}"),
+        );
+    }
+    if let Some(Err(error)) = blocked_messages::group_status() {
+        logger.line(
+            "blocked-messages",
+            "WARN",
+            &format!("replies to hidden messages start a group of their own: {error}"),
         );
     }
     if let Some(Err(error)) = projection::viewer_status() {

@@ -115,6 +115,13 @@ Observed with a drop probe, since removed, which dropped a test PNG on the @Prot
 - The one that draws a chat message's header (call at RVA `0x46abfb5`) runs only for kind 19 (`cmp byte [rbp+kind], 0x13; jne none`), copies the 0xE8-byte result into the row's header slot, and the `none` branch writes `-1` into that slot's first qword: a header slot starting with `-1` means "no header". The other call boxes the header beside an interaction header and is left alone.
 - The hook routes on the return address, so only that call can be answered with `-1`; reply previews elsewhere (channel list, notifications) are separate functions.
 - Phoenix keeps a row's drawing while its message is unchanged, so after the filter changes, `projection.rs`'s row hook makes reply rows draw once more.
+- A header is left out when the answered message is one the timeline leaves out: hidden by the filter or by a renderer (BlockKeywords and the like). The renderer's answer is looked up by the answered message's ID, never asked for: a reply embeds its own copy of that message, with its own `Arc<User>`, so asking about the copy reads as a new revision and replaces the stored message's answer, and the two then take turns being asked about without end.
+
+## Message groups (implemented: native/host/src/blocked_messages.rs)
+
+- `build_timeline_items` decides for each message it walks whether it starts a group (author line shown) with one step, `fn(&mut state, &Message, day, status: u8, u8, u8) -> bool` (2.0.101321 RVA `0xf338f51`; in 0.1.0.2498 `0xbaa39c`, called through a wrapper `0xbaa380` that adds the sixth argument). The state is `{first: &Message, day, status==1, status==2, ..}`, the group's first message at `+0`, `+0x10 == 2` before any. The step starts a group when the day or the blocked (1) / ignored (2) status changes, else asks a predicate (2.0.101321 `0xf2cccf0`) comparing the group's first message with this one: same author, within 7 minutes (`0x6689f` ms) of the first, neither a thread starter, and the message's type 0 (a reply, type 19, always starts a group, under its header).
+- The step only sees the messages the timeline filter left, so a hidden message between two of one author's messages does not split them. A reply to a hidden message is the exception: its header is left out, but it would still start a group. The hook shows the step a byte copy of such a reply typed 0, and puts the stored message back if the step kept the copy as the group's first. The store comes from the filtered build the step runs in.
+- The group flag is part of the row's cache key (2.0.101321: `this+0x7d8`), so a row whose grouping changes is drawn again.
 
 ## Message rendering (implemented: native/host/src/render.rs)
 
