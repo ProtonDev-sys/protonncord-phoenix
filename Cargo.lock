@@ -1170,6 +1170,7 @@ version = "0.4.13"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
