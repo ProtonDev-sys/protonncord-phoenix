@@ -5323,10 +5323,11 @@ mod tests {
             assert_eq!(api.recipients(12), Err(DENIED));
             assert_eq!(api.channel_info(12), Err(DENIED));
             assert_eq!(api.fetch(12, 0), Err(DENIED));
+            assert_eq!(api.set_projector(|_, _, _, _| None), Err(DENIED));
             assert_eq!(api.post_file(12, "", "pc-x-0.pcaf", &[1]), Err(DENIED));
         }
         let scopes: Scopes =
-            serde_json::from_str(r#"{"messages":["read","send","files"],"account":["identity","conversations"]}"#).unwrap();
+            serde_json::from_str(r#"{"messages":["read","display","send","files"],"account":["identity","conversations"]}"#).unwrap();
         assert!(harness.ctx().as_ref().granted.set(Granted { name: "Messaging".into(), scopes }).is_ok());
         {
             let api = harness.host().messaging().unwrap();
@@ -5339,6 +5340,15 @@ mod tests {
             assert_eq!(api.post(12, "plaintext"), Err(DENIED));
             assert_eq!(api.post_file(12, "", "x", &[1]), Err(INVALID_ARGUMENT));
             assert_eq!(api.post_file(12, "", "pc-x-0.pcaf", &[]), Err(INVALID_ARGUMENT));
+            // The offline Phoenix test can install rows in this same process.
+            // Without them a plugin must never see a successful registration.
+            match api.set_projector(|_, _, _, _| None) {
+                Ok(()) => assert!(crate::projection::available()),
+                Err(status) => assert_eq!(status, UNSUPPORTED),
+            }
+            let table = &harness.ctx().as_ref().messaging;
+            // SAFETY: the harness owns this table. Clearing takes no user data.
+            assert_eq!(unsafe { (table.set_projector)(table.context, None, null_mut()) }, OK);
         }
         // Simulate a legacy host that returns its table despite a newer request.
         // SAFETY: the harness owns this table and has no running plugin.
