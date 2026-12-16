@@ -145,7 +145,7 @@ A layer over the whole window, such as User Settings, stays solid: the text of w
 
 A background shows in the windows Phoenix fills with its base colour, such as the main window; a window Phoenix leaves see-through gets none.
 
-Images are decoded off Phoenix's thread. One larger than 8192 pixels on a side is scaled down, a file over 64 MB is not read, and an animation keeps as many frames as fit in 512 MB once decoded. An image that cannot be decoded is not shown: the theme applies without it, and its card says why.
+Images are decoded off Phoenix's thread. Still images larger than 8192 pixels on a side are scaled down, and files over 64 MiB are not read. A GIF keeps up to 128 MiB of decoded frame pixels, not counting temporary decoding buffers. A GIF whose canvas alone exceeds that budget is not shown. An image that cannot be decoded is not shown: the theme applies without it, and its card says why.
 
 ## When a theme cannot be used
 
