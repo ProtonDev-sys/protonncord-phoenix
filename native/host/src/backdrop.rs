@@ -142,7 +142,7 @@ struct Active {
 
 /// Largest file read, and largest decoded animation kept.
 const MAX_FILE: u64 = 64 << 20;
-const MAX_PIXELS: usize = 128 << 20;
+const MAX_ANIMATION_BYTES: usize = 128 << 20;
 /// Larger images are scaled down to fit this.
 const MAX_SIDE: u32 = 8192;
 
@@ -3854,7 +3854,11 @@ fn decode(path: &std::path::Path) -> Result<Frames, String> {
             .unwrap_or(fh)
             .min(MAX_SIDE);
         let stride = width as usize * 4;
-        let mut canvas = vec![0u8; stride * height as usize];
+        let canvas_bytes = stride
+            .checked_mul(height as usize)
+            .filter(|&bytes| bytes <= MAX_ANIMATION_BYTES)
+            .ok_or_else(|| format!("the GIF canvas exceeds {} MiB decoded", MAX_ANIMATION_BYTES >> 20))?;
+        let mut canvas = vec![0u8; canvas_bytes];
         let mut frames = Frames {
             width,
             height,
@@ -3862,7 +3866,7 @@ fn decode(path: &std::path::Path) -> Result<Frames, String> {
             delays: Vec::new(),
         };
         for index in 0..count {
-            if (frames.pixels.len() + 1) * canvas.len() > MAX_PIXELS {
+            if (frames.pixels.len() + 1) * canvas.len() > MAX_ANIMATION_BYTES {
                 break;
             }
             let frame = decoder.GetFrame(index).map_err(fail("frame"))?;
