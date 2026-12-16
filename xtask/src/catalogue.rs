@@ -1294,6 +1294,15 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(120),
     action: Some(show_the_sessions_page),
 }, Check {
+    // Questify's Complete takes the place of Discord's own button on each
+    // quest's tile. The check opens Quest Home and reads the tiles; nothing
+    // is pressed, since Complete would accept a real quest on the account.
+    folder: "questify",
+    lines: &["[protonncord.questify] active", "[tweaks] Quest tile buttons: installed"],
+    environment: &[],
+    within: Duration::from_secs(120),
+    action: Some(show_quest_home),
+}, Check {
     folder: "always-expand-roles",
     lines: &["[protonncord.always-expand-roles] active", "[tweaks] Expand roles: installed", "expand-roles is on, as a plugin asked"],
     environment: &[],
@@ -1360,6 +1369,74 @@ fn show_the_sessions_page(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Checks", "sessions-page")?;
     Ok(())
+}
+
+/// Opens Discord's Quests page from the DM list and waits for Questify's
+/// button on the quests' tiles. Only the Quests row is clicked, and the
+/// page scrolled.
+fn show_quest_home(phoenix: &Phoenix, captures: &Path) -> Result {
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    // The Home button, then the Quests row above Direct Messages. Phoenix
+    // may still be settling into its main window: the button is pressed
+    // again until the DM list shows.
+    let mut found = None;
+    let mut read = Vec::new();
+    for _ in 0..6 {
+        screen::click(window, 44, 60);
+        thread::sleep(Duration::from_secs(4));
+        let home = screen::capture(window)?;
+        let lines = screen::read_text(&home)?;
+        found = lines
+            .iter()
+            .find(|line| crate::e2e::loose(&line.text) == "quests" && line.x < home.width / 3 && line.y > 60)
+            .map(screen::Line::center);
+        if found.is_some() {
+            break;
+        }
+        read = lines.iter().filter(|line| line.x < home.width / 3).map(|line| line.text.clone()).take(20).collect();
+    }
+    let (x, y) = found.ok_or_else(|| format!("no Quests row in the DM list, which reads {read:?}"))?;
+    screen::click(window, x, y);
+    // Read loosely, as `loose` reads them: "l" as "i", no spaces.
+    let ours = |text: &str| {
+        let text = crate::e2e::loose(text);
+        [crate::e2e::loose("Complete"), crate::e2e::loose("Retry")].contains(&text)
+            || text.ends_with(&crate::e2e::loose("%·Stop"))
+            || text.starts_with(&crate::e2e::loose("Queued"))
+    };
+    // Discord's own button reads "Watch 14s" or "Watch 1m"; the line under
+    // a quest's name, "Watch the video to win…", is not a button.
+    let discords = |text: &str| {
+        let text = crate::e2e::loose(text);
+        text.strip_prefix("watch").is_some_and(|wait| {
+            wait.starts_with(|c: char| c.is_ascii_digit()) && wait.chars().all(|c| c.is_ascii_digit() || "smh".contains(c))
+        })
+    };
+    let started = Instant::now();
+    let mut scrolled = 0;
+    loop {
+        thread::sleep(Duration::from_secs(3));
+        let shown = screen::capture(window)?;
+        let lines = screen::read_text(&shown)?;
+        let buttons = lines.iter().filter(|line| ours(&line.text)).count();
+        let watches = lines.iter().filter(|line| discords(&line.text)).count();
+        if buttons > 0 {
+            shown.save(&captures.join("questify-quest-home.bmp"));
+            println!("questify: {buttons} tiles show Questify's button, {watches} still Discord's Watch; see questify-quest-home.bmp");
+            return if watches == 0 { Ok(()) } else { Err(format!("{watches} tiles still say Watch").into()) };
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            shown.save(&captures.join("questify-quest-home.bmp"));
+            let read: Vec<&str> = lines.iter().filter(|line| line.x > shown.width / 3).map(|line| line.text.as_str()).take(40).collect();
+            return Err(format!("no tile shows Questify's button; Quest Home reads {read:?}").into());
+        }
+        // Questify fetches the quests first; then, if the tiles are under
+        // the banner, down a little at a time.
+        if started.elapsed() > Duration::from_secs(30) && scrolled < 4 {
+            screen::scroll(window, shown.width * 2 / 3, shown.height / 2, -2);
+            scrolled += 1;
+        }
+    }
 }
 
 /// Experiments: User Settings lists the three staff pages, and the

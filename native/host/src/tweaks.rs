@@ -70,6 +70,7 @@ const TWEAKS: &[&Tweak] = &[
     &crate::quick_reactions::TWEAK,
     &crate::spans::TWEAK,
     &crate::send_wait::TWEAK,
+    &crate::quests::TILE_TWEAK,
 ];
 
 /// What became of each tweak at startup.
@@ -125,6 +126,7 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
         &REACTION_KEY_TEMPLATE,
         b"\x1a/me/player/play?device_id=\xc0",
         b".SystemUIFont",
+        crate::quests::TILE_ANCHOR,
     ];
     needles.extend(crate::events::event_needles());
     needles

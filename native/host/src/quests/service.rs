@@ -12,6 +12,27 @@ pub(crate) struct View {
     pub description: String,
     pub actions: Vec<ViewAction>,
     pub cards: Vec<Card>,
+    /// Buttons that take the place of Discord's own on quests' tiles.
+    pub tiles: Vec<TileButton>,
+}
+
+impl View {
+    /// Whether the view is a page of its own, in place of Quest Home, and not
+    /// only buttons on Discord's.
+    fn is_page(&self) -> bool {
+        !self.title.is_empty() || !self.description.is_empty() || !self.actions.is_empty() || !self.cards.is_empty()
+    }
+}
+
+/// A plugin's button on one quest's tile in Quest Home.
+#[derive(Clone, Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct TileButton {
+    /// The quest's ID.
+    pub quest: String,
+    pub label: String,
+    /// What the plugin's settings handler is sent when it is clicked.
+    pub action: String,
 }
 
 #[derive(Clone, Deserialize, Default)]
@@ -45,6 +66,8 @@ struct Registration {
     plugin: String,
     options: Options,
     view: Option<View>,
+    /// The view's tile buttons, by quest: the label, then the action.
+    tiles: BTreeMap<u64, (&'static str, String)>,
 }
 
 static REGISTRY: LazyLock<Mutex<BTreeMap<u64, Registration>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
@@ -68,16 +91,76 @@ pub(crate) fn configure(owner: u64, plugin: &str, json: &str) -> Result<(), Stri
 
 pub(crate) fn publish(owner: u64, plugin: &str, json: &str) -> Result<(), String> {
     let view: View = serde_json::from_str(json).map_err(|_| "invalid Questify view")?;
-    if view.cards.len() > 100 || view.actions.len() > 24 || view.cards.iter().any(|card| card.actions.len() > 8) {
+    if view.cards.len() > 100
+        || view.actions.len() > 24
+        || view.cards.iter().any(|card| card.actions.len() > 8)
+        || view.tiles.len() > 100
+    {
         return Err("Questify view exceeds the row limit".into());
+    }
+    let mut tiles = BTreeMap::new();
+    for tile in &view.tiles {
+        let quest = tile.quest.parse::<u64>().ok().filter(|_| snowflake(&tile.quest)).ok_or("invalid quest ID on a tile button")?;
+        if !label_fits(&tile.label) {
+            return Err("a tile button's label must be 1 to 32 characters on one line".into());
+        }
+        if tile.action.is_empty() || tile.action.len() > 64 || !tile.action.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err("a tile button's action must be 1 to 64 printable ASCII bytes".into());
+        }
+        tiles.insert(quest, (intern_label(&tile.label)?, tile.action.clone()));
     }
     let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
     let state = registry.entry(owner).or_default();
     state.plugin = plugin.to_owned();
     state.view = Some(view);
+    state.tiles = tiles;
     drop(registry);
     window::refresh();
     Ok(())
+}
+
+fn label_fits(label: &str) -> bool {
+    let count = label.chars().count();
+    (1..=32).contains(&count) && !label.chars().any(char::is_control) && !label.trim().is_empty()
+}
+
+/// Most different labels tile buttons may have had: each is kept for good,
+/// since Phoenix holds on to the buttons it built with them.
+const MOST_LABELS: usize = 512;
+static LABELS: LazyLock<Mutex<std::collections::BTreeSet<&'static str>>> = LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+
+fn intern_label(label: &str) -> Result<&'static str, String> {
+    let mut labels = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&kept) = labels.get(label) {
+        return Ok(kept);
+    }
+    if labels.len() >= MOST_LABELS {
+        return Err("too many different tile button labels".into());
+    }
+    let kept = settings::intern(label);
+    labels.insert(kept);
+    Ok(kept)
+}
+
+/// The registration whose tile buttons Quest Home shows: the last that
+/// published a view for the signed-in account.
+fn with_tiles<T>(quest: u64, then: impl FnOnce(&Registration, &(&'static str, String)) -> T) -> Option<T> {
+    let account = send::account()?;
+    let registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = registry.values().rev().find(|state| state.view.as_ref().is_some_and(|view| view.account == account))?;
+    state.tiles.get(&quest).map(|tile| then(state, tile))
+}
+
+/// The label of the plugin's button on `quest`'s tile, if it has one.
+pub(super) fn tile_label(quest: u64) -> Option<&'static str> {
+    with_tiles(quest, |_, &(label, _)| label)
+}
+
+/// Sends the plugin the action of its button on `quest`'s tile.
+pub(super) fn tile_clicked(quest: u64) {
+    if let Some((plugin, action)) = with_tiles(quest, |state, (_, action)| (state.plugin.clone(), action.clone())) {
+        settings::dispatch(&plugin, &action, 0, 0);
+    }
 }
 
 pub(super) fn render_home(output: *mut c_void) -> bool {
@@ -88,7 +171,7 @@ pub(super) fn render_home(output: *mut c_void) -> bool {
         if state.options.disable_quests_everything {
             return settings::quest_home(output, &state.plugin, &View { title: "Quests disabled".into(), ..View::default() });
         }
-        state.view.as_ref().filter(|view| Some(view.account) == account).map(|view| (state.plugin.clone(), view.clone()))
+        state.view.as_ref().filter(|view| Some(view.account) == account && view.is_page()).map(|view| (state.plugin.clone(), view.clone()))
     };
     view.is_some_and(|(plugin, view)| settings::quest_home(output, &plugin, &view))
 }
@@ -138,7 +221,11 @@ pub(crate) fn request(account: u64, method: &str, path: &str, body: &str, active
             payload["code"].as_str().is_some_and(|code| !code.is_empty() && code.len() <= 4096 && !code.chars().any(char::is_control))
         } else { payload["progress"].as_u64().is_some_and(|target| target <= 86400) };
         if !valid { return Err("invalid activity payload".into()); }
-        return net::quest_request(&host, "POST", if route == "authorize" { "/.proxy/acf/authorize" } else { "/.proxy/acf/quest/progress" }, Some(&payload.to_string()), &headers);
+        let path = if route == "authorize" { "/.proxy/acf/authorize" } else { "/.proxy/acf/quest/progress" };
+        let (status, text) = crate::pace::send(account, "POST", &format!("/activity/{app}/{route}"), || {
+            net::quest_request(&host, "POST", path, Some(&payload.to_string()), &headers).map(|(status, text)| (status, text.into_bytes()))
+        })?;
+        return Ok((status, String::from_utf8_lossy(&text).into_owned()));
     }
     if !allowed(method, path) { return Err("invalid quest route".into()); }
     if !body.is_empty() && serde_json::from_str::<Value>(body).is_err() { return Err("invalid quest JSON".into()); }
@@ -190,6 +277,29 @@ mod tests {
         ] {
             assert_eq!(sound_file(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn tile_buttons_leave_quest_home_to_discord_and_are_checked() {
+        let tiles = |tiles: &str| format!(r#"{{"account": 1, "tiles": {tiles}}}"#);
+        let view: View = serde_json::from_str(&tiles(r#"[{"quest": "123456789012345678", "label": "Complete", "action": "complete:123456789012345678"}]"#)).unwrap();
+        assert!(!view.is_page());
+        assert!(serde_json::from_str::<View>(r#"{"account": 1, "title": "Quests"}"#).unwrap().is_page());
+        // A plugin generation of its own, so the registry is not shared.
+        let owner = u64::MAX - 7;
+        assert!(publish(owner, "test", &tiles(r#"[{"quest": "123456789012345678", "label": "45% · Stop", "action": "stop:123456789012345678"}]"#)).is_ok());
+        assert_eq!(REGISTRY.lock().unwrap()[&owner].tiles[&123_456_789_012_345_678].0, "45% · Stop");
+        for bad in [
+            r#"[{"quest": "12", "label": "Complete", "action": "complete:12"}]"#,
+            r#"[{"quest": "123456789012345678", "label": "", "action": "complete"}]"#,
+            r#"[{"quest": "123456789012345678", "label": "a label far too long for a tile button", "action": "complete"}]"#,
+            r#"[{"quest": "123456789012345678", "label": "Two
+lines", "action": "complete"}]"#,
+            r#"[{"quest": "123456789012345678", "label": "Complete", "action": "has space"}]"#,
+        ] {
+            assert!(publish(owner, "test", &tiles(bad)).is_err(), "{bad}");
+        }
+        revoke(owner);
     }
 
     #[test]

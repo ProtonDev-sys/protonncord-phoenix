@@ -1,7 +1,9 @@
 //! The account-panel quest bar can be hidden locally by a plugin.
 
 mod service;
+mod tile;
 pub(crate) use service::{View, ViewAction, configure, notify, publish, request, revoke, sound_file};
+pub(crate) use tile::{ANCHOR as TILE_ANCHOR, TWEAK as TILE_TWEAK};
 
 use crate::{code, settings, sites::Site, window};
 use protoncord_hook::{Image, Pattern};
