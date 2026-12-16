@@ -1183,9 +1183,12 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         Some(Action::PluginColumns(columns)) => {
             close_select();
             let columns = columns.clamp(1, 3);
-            PLUGIN_COLUMNS.store(columns, AtomicOrdering::Relaxed);
-            if let Err(error) = layout_path().and_then(|path| std::fs::write(path, columns.to_string())) {
-                set_action_error(Some(format!("Could not save the grid layout: {error}")));
+            match layout_path().and_then(|path| std::fs::write(path, columns.to_string())) {
+                Ok(()) => {
+                    PLUGIN_COLUMNS.store(columns, AtomicOrdering::Relaxed);
+                    set_action_error(None);
+                }
+                Err(error) => set_action_error(Some(format!("Could not save the grid layout: {error}"))),
             }
         }
         Some(Action::ShowPlugins(shown)) => {
