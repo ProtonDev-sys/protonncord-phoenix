@@ -95,6 +95,17 @@ struct Registration {
     handler: Option<Handler>,
 }
 
+impl Registration {
+    fn handler_for(&self, menu: u32, id: &str, target: &Target) -> Option<Handler> {
+        let has = target.has();
+        if self.items.iter().any(|item| item.menu == menu && item.id == id && item.flags & ITEM_FLAGS & !has == 0) {
+            self.handler.clone()
+        } else {
+            None
+        }
+    }
+}
+
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// A bit for each kind of menu some plugin has items for, so building a
 /// menu no plugin adds to costs nothing.
@@ -212,7 +223,7 @@ pub(crate) fn click(owner: u64, menu: u32, id: &str, target: &Arc<Target>) {
     let handler = registrations()
         .iter()
         .find(|registration| registration.owner == owner)
-        .and_then(|registration| registration.handler.clone());
+        .and_then(|registration| registration.handler_for(menu, id, target));
     let Some(handler) = handler else { return };
     let (id, target) = (id.to_owned(), Arc::clone(target));
     let _ = std::thread::Builder::new().name("protoncord-menu-click".into()).spawn(move || {
@@ -657,6 +668,21 @@ pub(crate) unsafe fn message_target(message: *const u8, account: u64) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn already_open_menu_cannot_dispatch_a_withdrawn_item() {
+        let target = Target::default();
+        let mut registration = Registration {
+            owner: 1,
+            items: vec![Item::new(MENU_MESSAGE, 0, "copy", "Copy").unwrap()],
+            handler: Some(Arc::new(|_, _, _| {})),
+        };
+        assert!(registration.handler_for(MENU_MESSAGE, "copy", &target).is_some());
+        registration.items[0].flags = MENU_ITEM_NEEDS_TEXT;
+        assert!(registration.handler_for(MENU_MESSAGE, "copy", &target).is_none());
+        registration.items.clear();
+        assert!(registration.handler_for(MENU_MESSAGE, "copy", &target).is_none());
+    }
 
     #[test]
     fn snowflakes_tell_their_time() {
