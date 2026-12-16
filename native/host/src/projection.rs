@@ -138,10 +138,10 @@ pub(crate) fn set_message_layout(v2: bool) {
     ACTIVE_V2.store(v2, Ordering::Release);
 }
 
-/// Where rows have kept their `Arc<Message>`: `0x7b8` since 2.0.101321,
-/// `0x7d0` in 2.0.100863 (since 2.0.101321 a snowflake ID), `0x7c0`
-/// before. Rows are told apart by what the field holds, not where it is.
-const ROW_MESSAGE_FIELDS: [usize; 3] = [0x7b8, 0x7d0, 0x7c0];
+/// 2.0.101652 moved the message from 0x7b8 to 0x7c8. Keep the
+/// earlier slots and validate the contents of every candidate.
+const ROW_MESSAGE_101652: usize = 0x7c8;
+const ROW_MESSAGE_FIELDS: [usize; 4] = [ROW_MESSAGE_101652, 0x7b8, 0x7d0, 0x7c0];
 /// The field the last message row kept its message in, or 0 before any.
 static ROW_MESSAGE_FIELD: AtomicUsize = AtomicUsize::new(0);
 
@@ -201,11 +201,14 @@ fn is_message_arc(arc: usize) -> bool {
 }
 
 fn has_arc_message_new(image: &Image, callee: usize, layout: &MessageLayout) -> bool {
-    if layout.is_v2 {
+    let inline = if layout.is_v2 {
         has(image, callee, ARC_COPY_2B0) && has(image, callee, ARC_ALLOC_2C0)
     } else {
         has(image, callee, ARC_COPY_2A0) && has(image, callee, ARC_ALLOC_2B0)
-    }
+    };
+    inline || (layout.is_v2
+        && image.function(callee).is_some_and(|(start, end)| start == callee && end - start < 160)
+        && code::function(image, callee).is_some_and(|body| copies_arc(&body, layout.message_size)))
 }
 
 const MAX_TEXT: usize = protonncord_pcem::MAX_TEXT;
@@ -238,6 +241,15 @@ type StampFn = unsafe extern "C" fn(Ptr) -> u64;
 type TypeIdFn = unsafe extern "C" fn(*mut [u8; 16], Ptr);
 /// Frees a `Box<PreparedMessage>` whose value was moved out: `fn(&box)`.
 type FreeBoxFn = unsafe extern "C" fn(*mut usize);
+type DeallocFn = unsafe extern "C" fn(*mut u8, usize, usize);
+
+/// Phoenix either passes the box by reference to a drop helper or
+/// deallocates the moved-out allocation with its size and alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release<B, A> {
+    Box(B),
+    Allocation(A),
+}
 /// `fn(out, store, &Message, &source, &context) -> out`.
 type ViewerFn = unsafe extern "C" fn(Ptr, Ptr, *const u8, Ptr, Ptr) -> Ptr;
 
@@ -302,7 +314,7 @@ enum PrepareAt {
         lookup: usize,
         type_id: [u8; 16],
         type_id_slot: usize,
-        free: usize,
+        free: Release<usize, usize>,
     },
 }
 
@@ -321,7 +333,7 @@ enum Prepare {
         lookup: usize,
         type_id: [u8; 16],
         type_id_slot: usize,
-        free: FreeBoxFn,
+        free: Release<FreeBoxFn, DeallocFn>,
     },
 }
 
@@ -443,6 +455,10 @@ fn row_argument(frame: usize, index: usize) -> u64 {
 /// Whether `register` holds the row context (the fifth argument) just
 /// before `body[index]`: loaded from its slot, directly or through copies.
 fn holds_row_context(body: &[Instruction], index: usize, register: Register, frame: usize) -> bool {
+    holds_argument(body, index, register, row_argument(frame, 4))
+}
+
+fn holds_argument(body: &[Instruction], index: usize, register: Register, slot: u64) -> bool {
     let Some(write) = code::last_write(body, index, register) else {
         return false;
     };
@@ -450,14 +466,14 @@ fn holds_row_context(body: &[Instruction], index: usize, register: Register, fra
     if load.code() == Code::Mov_r64_rm64 && load.op1_kind() == OpKind::Memory {
         return load.memory_base() == Register::RBP
             && load.memory_index() == Register::None
-            && load.memory_displacement64() == row_argument(frame, 4);
+            && load.memory_displacement64() == slot;
     }
     load.mnemonic() == Mnemonic::Mov
         && load.op0_kind() == OpKind::Register
         && load.op1_kind() == OpKind::Register
         && load.op1_register().is_gpr64()
         && load.op1_register() != register
-        && holds_row_context(body, write, load.op1_register(), frame)
+        && holds_argument(body, write, load.op1_register(), slot)
 }
 
 fn is_call(instruction: &Instruction) -> Option<usize> {
@@ -479,17 +495,30 @@ fn load(instruction: &Instruction) -> Option<(Register, Register, u64)> {
         })
 }
 
+/// The row passes the cache entry past its first word. Since 2.0.101652
+/// it keeps the cache in a separate register and uses a non-destructive lea.
+fn cache_argument(before: &Instruction) -> bool {
+    before.op0_register() == Register::RCX
+        && match before.code() {
+            Code::Add_rm64_imm8 => before.immediate(1) == 8,
+            Code::Lea_r64_m => {
+                before.memory_base() == Register::R14
+                    && before.memory_index() == Register::None
+                    && before.memory_displacement64() == 8
+            }
+            _ => false,
+        }
+}
+
 /// The row's comparison of its cached state with the row context: a call
 /// to a function with [`EQUAL_PROLOGUE`], given `&cache + 8`, whose result
 /// is tested at once.
 fn equality(image: &Image, body: &[Instruction]) -> Result<usize, String> {
     let found = body.iter().enumerate().filter_map(|(index, instruction)| {
         let target = is_call(instruction)?;
-        let adds = body[index.saturating_sub(3)..index].iter().any(|before| {
-            before.code() == Code::Add_rm64_imm8
-                && before.op0_register() == Register::RCX
-                && before.immediate(1) == 8
-        });
+        let before = &body[index.saturating_sub(3)..index];
+        let adds = code::last_write(before, before.len(), Register::RCX)
+            .is_some_and(|write| cache_argument(&before[write]));
         let tested = body[index + 1..(index + 3).min(body.len())].iter().any(|after| {
             after.code() == Code::Test_rm8_r8
                 && after.op0_register() == Register::AL
@@ -503,10 +532,34 @@ fn equality(image: &Image, body: &[Instruction]) -> Result<usize, String> {
     }
 }
 
+fn moves_pointer(op: &Instruction, dest: Register, src: Register) -> bool {
+    op.code() == Code::Mov_rm64_r64 && op.op0_register() == dest && op.op1_register() == src
+}
+
+/// 2.0.101652 moves a boxed PreparedMessage via memcpy, then releases
+/// exactly the same pointer with the same length and 8-byte alignment.
+fn boxed_copy(body: &[Instruction], copy: usize) -> Option<(usize, Register, usize)> {
+    let window = body.get(copy.checked_sub(3)?..copy + 5)?;
+    let size = &window[0];
+    if size.code() != Code::Mov_r32_imm32 || size.op0_register() != Register::R8D {
+        return None;
+    }
+    let size = size.immediate(1) as usize;
+    let source = Register::RDI;
+    let free = is_call(&window[7])?;
+    (moves_pointer(&window[1], Register::RCX, Register::R15)
+        && moves_pointer(&window[2], Register::RDX, source)
+        && is_call(&window[3]).is_some()
+        && sets_size(&window[4], Register::EDX, size)
+        && sets_size(&window[5], Register::R8D, 8)
+        && moves_pointer(&window[6], Register::RCX, source))
+        .then_some((size, source, free))
+}
+
 /// How the row renderer prepares a message when it does not take the one it
 /// is given. It hands the prepared media to `post_prepare_media(ptr, len)`
-/// and copies the whole `PreparedMessage` out with `mov ecx, size; rep
-/// movsb`. Before that it either calls `prepare(out, ...)` on a frame buffer
+/// and copies the whole `PreparedMessage` out with `rep movsb` or memcpy.
+/// Before that it either calls `prepare(out, ...)` on a frame buffer
 /// (2208), or gets a `Box<dyn Any>` from a lookup and checks its type ID
 /// (2498).
 fn prepared(image: &Image, body: &[Instruction], frame: usize) -> Result<Prepared, String> {
@@ -515,17 +568,26 @@ fn prepared(image: &Image, body: &[Instruction], frame: usize) -> Result<Prepare
     let copies: Vec<(usize, usize, usize, usize)> = body
         .iter()
         .enumerate()
-        .filter(|(_, instruction)| instruction.mnemonic() == Mnemonic::Movsb && instruction.has_rep_prefix())
-        .filter_map(|(copy, _)| {
+        .filter_map(|(copy, op)| {
             let window = copy.saturating_sub(8)..copy;
-            let size = body[window.clone()].iter().rev().find_map(|instruction| {
-                (instruction.code() == Code::Mov_r32_imm32 && instruction.op0_register() == Register::ECX)
-                    .then(|| instruction.immediate(1) as usize)
-            })?;
+            let (size, source) = if op.mnemonic() == Mnemonic::Movsb && op.has_rep_prefix() {
+                let size = body[window.clone()].iter().rev().find_map(|instruction| {
+                    (instruction.code() == Code::Mov_r32_imm32 && instruction.op0_register() == Register::ECX)
+                        .then(|| instruction.immediate(1) as usize)
+                })?;
+                (size, None)
+            } else {
+                is_call(op)?;
+                let (size, source, _) = boxed_copy(body, copy)?;
+                (size, Some(source))
+            };
             let post = window.rev().find(|&at| is_call(&body[at]).is_some())?;
             let rcx = load(&body[code::last_write(body, post, Register::RCX)?])?;
             let rdx = load(&body[code::last_write(body, post, Register::RDX)?])?;
-            (rcx.1 == rdx.1 && rdx.2 == rcx.2.wrapping_add(8) && (0x400..=MAX_PREPARED).contains(&size))
+            (source.is_none_or(|base| base == rcx.1)
+                && rcx.1 == rdx.1
+                && rdx.2 == rcx.2.wrapping_add(8)
+                && (0x400..=MAX_PREPARED).contains(&size))
                 .then_some((copy, post, size, rcx.2 as usize))
         })
         .collect();
@@ -540,14 +602,9 @@ fn prepared(image: &Image, body: &[Instruction], frame: usize) -> Result<Prepare
         _ => return Err(changed("prepare")),
     };
     // The prepare context comes from a method of the row context; the
-    // theme is copied out of it with `movdqu`.
-    let theme_load = body[first.saturating_sub(40)..first]
-        .iter()
-        .rposition(|instruction| {
-            instruction.code() == Code::Movdqu_xmm_xmmm128
-                && instruction.memory_base() == Register::RAX
-                && instruction.memory_index() == Register::None
-        })
+    // theme is copied out with movdqu or, in 2.0.101652, a pair of
+    // ascending movups loads. Take the start of the full 32-byte value.
+    let theme_load = theme_start(&body[first.saturating_sub(40)..first])
         .map(|at| at + first.saturating_sub(40))
         .ok_or(changed("prepare context"))?;
     let theme = body[theme_load].memory_displacement64() as usize;
@@ -570,6 +627,28 @@ fn prepared(image: &Image, body: &[Instruction], frame: usize) -> Result<Prepare
         theme,
         stamp,
         client,
+    })
+}
+
+fn theme_start(body: &[Instruction]) -> Option<usize> {
+    let context = |op: &Instruction| {
+        op.memory_base() == Register::RAX && op.memory_index() == Register::None
+    };
+    (0..body.len()).rev().find(|&at| {
+        let op = &body[at];
+        if !context(op) {
+            return false;
+        }
+        match op.code() {
+            Code::Movdqu_xmm_xmmm128 => true,
+            Code::Movups_xmm_xmmm128 => body.get(at + 1).is_some_and(|next| {
+                context(next)
+                    && next.code() == op.code()
+                    && next.op0_register() != op.op0_register()
+                    && op.memory_displacement64().checked_add(16) == Some(next.memory_displacement64())
+            }),
+            _ => false,
+        }
     })
 }
 
@@ -690,14 +769,19 @@ fn prepare_at(
             return Err(changed("prepared message lookup"));
         };
         // The box is freed once its value is copied out.
-        let free = body[copy + 1..]
-            .iter()
-            .find_map(is_call)
-            .filter(|&free| {
-                at(image, free, Pattern::new("48 8B 09 BA"))
-                    && image.read_u32(free + 4) == Some(size as u32)
-            })
-            .ok_or(changed("prepared message box"))?;
+        let free = if let Some((_, _, free)) = boxed_copy(body, copy) {
+            Release::Allocation(free)
+        } else {
+            let free = body[copy + 1..]
+                .iter()
+                .find_map(is_call)
+                .filter(|&free| {
+                    at(image, free, Pattern::new("48 8B 09 BA"))
+                        && image.read_u32(free + 4) == Some(size as u32)
+                })
+                .ok_or(changed("prepared message box"))?;
+            Release::Box(free)
+        };
         (
             PrepareAt::Boxed {
                 lookup: lookup_target,
@@ -750,12 +834,38 @@ fn stamp(body: &[Instruction], accessor: usize, first: usize, frame: usize) -> O
 fn client(image: &Image, body: &[Instruction], frame: usize) -> Option<usize> {
     let call = body.iter().enumerate().filter(|(_, instruction)| is_call(instruction).is_some()).nth(1)?.0;
     let target = is_call(&body[call])?;
-    let app = load(&body[code::last_write(body, call, Register::RCX)?])?;
     (at(image, target, Pattern::new("48 8D 41 ?? C3"))
-        && app.1 == Register::RBP
-        && app.2 == row_argument(frame, 7))
+        && holds_argument(body, call, Register::RCX, row_argument(frame, 7)))
     .then(|| image.read(target + 3, 1).map(|byte| byte[0] as usize))
     .flatten()
+}
+
+fn sets_size(op: &Instruction, reg: Register, size: usize) -> bool {
+    op.code() == Code::Mov_r32_imm32 && op.op0_register() == reg && op.immediate(1) as usize == size
+}
+
+/// The memcpy variant of Arc::new copies T into an ArcInner on the
+/// stack, allocates the aligned ArcInner, then copies it in full using
+/// the same routine. Check both copies and the allocation, in order.
+fn copies_arc(body: &[Instruction], size: usize) -> bool {
+    let Some(alloc) = body.windows(3).position(|w| {
+        sets_size(&w[0], Register::ECX, size + 16)
+            && sets_size(&w[1], Register::EDX, 8)
+            && is_call(&w[2]).is_some()
+    }) else {
+        return false;
+    };
+    let Some(copy) = body[..alloc].windows(2).find_map(|w| {
+        sets_size(&w[0], Register::R8D, size).then_some(())?;
+        is_call(&w[1])
+    }) else {
+        return false;
+    };
+    body[alloc + 3..].windows(3).any(|w| {
+        sets_size(&w[0], Register::R8D, size + 16)
+            && moves_pointer(&w[1], Register::RCX, Register::RAX)
+            && is_call(&w[2]) == Some(copy)
+    })
 }
 
 /// Whether `function` is `Arc::<T>::new` for a `T` of `size` bytes: a short
@@ -770,14 +880,26 @@ fn arc_new_of(image: &Image, function: usize, size: usize) -> bool {
     let Some(body) = code::function(image, function) else {
         return false;
     };
-    let moves = |register: Register, value: usize| {
-        body.iter().any(|instruction| {
-            instruction.code() == Code::Mov_r32_imm32
-                && instruction.op0_register() == register
-                && instruction.immediate(1) as usize == value
-        })
+    let moves = |reg, value| body.iter().any(|op| sets_size(op, reg, value));
+    (moves(Register::ECX, size) && moves(Register::EDX, size + 0x10)) || copies_arc(&body, size)
+}
+
+/// 2.0.101652 emits two copies of the same PreparedMessage constructor.
+/// Compare the decoded instructions with local jumps relative to the
+/// function start. Calls and all external references must still agree.
+fn same_constructor(left: &[Instruction], right: &[Instruction]) -> bool {
+    let local = |body: &[Instruction], op: &Instruction| {
+        let mut op = *op;
+        if op.op0_kind() == OpKind::NearBranch64 && op.mnemonic() != Mnemonic::Call {
+            let start = body[0].ip();
+            if (start..body[body.len() - 1].next_ip()).contains(&op.near_branch64()) {
+                op.set_near_branch64(op.near_branch64() - start);
+            }
+        }
+        op
     };
-    moves(Register::ECX, size) && moves(Register::EDX, size + 0x10)
+    !left.is_empty() && left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| local(left, a) == local(right, b))
 }
 
 /// The message content builder: it loads [`DELETED_REPLY`] and its
@@ -952,15 +1074,24 @@ pub(crate) fn find(anchors: &settings::Anchors, row: Site, content: Site) -> Fou
     let arc_prepared_new = row_info.as_ref().map_err(Clone::clone).and_then(|(_, body, frame, _)| {
         let size = prepared(image, body, *frame)?.size;
         let content = content.clone()?;
-        unique(
-            image
-                .call_references(&[content])
-                .into_iter()
-                .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
-                .flat_map(|caller| code::call_targets(image, caller).unwrap_or_default())
-                .filter(|&callee| arc_new_of(image, callee, size)),
-            "Arc::<PreparedMessage>::new",
-        )
+        let mut candidates: Vec<_> = image
+            .call_references(&[content])
+            .into_iter()
+            .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+            .flat_map(|caller| code::call_targets(image, caller).unwrap_or_default())
+            .filter(|&callee| arc_new_of(image, callee, size))
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        if let [a, b] = candidates.as_slice()
+            && let Some(left) = code::function(image, *a)
+            && let Some(right) = code::function(image, *b)
+            && copies_arc(&left, size)
+            && same_constructor(&left, &right)
+        {
+            return Ok(*a);
+        }
+        unique(candidates, "Arc::<PreparedMessage>::new")
     });
 
     Found {
@@ -1000,7 +1131,18 @@ pub(crate) fn plan(
         let code = |address: usize| image.is_code(address);
         let prepare_starts = match prepared.prepare {
             PrepareAt::Direct(prepare) => starts(prepare),
-            PrepareAt::Boxed { lookup, free, .. } => starts(lookup) && code(free),
+            PrepareAt::Boxed { lookup, free: Release::Box(free), .. } => starts(lookup) && code(free),
+            PrepareAt::Boxed { lookup, free: Release::Allocation(free), type_id_slot, .. } => {
+                // The new copy and release sequence belongs to the V2
+                // row with a relocated Arc. Check it on warm starts too.
+                layout.is_v2
+                    && code::argument_fields(&body, Register::RDX).contains(&ROW_MESSAGE_101652)
+                    && starts(lookup)
+                    && code(free)
+                    && type_id_slot == 24
+                    && protoncord_hook::arguments::arguments(image, lookup) == Some(6)
+                    && protoncord_hook::arguments::arguments(image, free).is_some_and(|args| args <= 3)
+            }
         };
         if image.function(p).is_none_or(|(s, e)| s != p || e - s >= 100)
             || image.function(d).is_none_or(|(s, e)| s != d || e - s <= 1800)
@@ -1084,7 +1226,10 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
                     lookup,
                     type_id,
                     type_id_slot,
-                    free: std::mem::transmute::<usize, FreeBoxFn>(free),
+                    free: match free {
+                        Release::Box(f) => Release::Box(std::mem::transmute::<usize, FreeBoxFn>(f)),
+                        Release::Allocation(f) => Release::Allocation(std::mem::transmute::<usize, DeallocFn>(f)),
+                    },
                 },
             },
             post_prepare: std::mem::transmute::<usize, PostPrepareMediaFn>(prepared.post),
@@ -1100,9 +1245,6 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             media: prepared.media,
         }
     });
-    if ops.is_some() {
-        PROJECTION_ACTIVE.store(true, Ordering::Release);
-    }
     HOOKS
         .set(Hooks {
             row_orig,
@@ -1110,6 +1252,9 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             ops,
         })
         .map_err(|_| "message row hook installed twice".to_owned())?;
+    if ops.is_some() {
+        PROJECTION_ACTIVE.store(true, Ordering::Release);
+    }
     if let Some(viewer) = plan.viewer {
         let installed = viewer.and_then(|site| {
             // SAFETY: as for the row hook, nothing runs this function yet,
@@ -1144,6 +1289,11 @@ struct RegisteredProjector {
 }
 
 static PROJECTOR: RwLock<Option<RegisteredProjector>> = RwLock::new(None);
+
+/// Whether the host can display verified message content in chat rows.
+pub(crate) fn available() -> bool {
+    PROJECTION_ACTIVE.load(Ordering::Acquire)
+}
 
 pub(crate) fn set_projector(
     generation: u64,
@@ -2104,7 +2254,10 @@ unsafe fn prepare_into(
                 return false;
             }
             std::ptr::copy_nonoverlapping(data as *const u8, out, ops.prepared_size);
-            free(&mut data);
+            match free {
+                Release::Box(f) => f(&mut data),
+                Release::Allocation(f) => f(data as *mut u8, ops.prepared_size, 8),
+            }
             true
         },
     }
@@ -2833,6 +2986,77 @@ unsafe extern "C" fn equal_detour(left: Ptr, right: Ptr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_slots_follow_the_valid_arc_across_layouts() {
+        let mut message = [0usize; (MAX_MESSAGE_SIZE + 16) / 8];
+        message[..2].fill(1);
+        for layout in [&LAYOUT_V1, &LAYOUT_V2] {
+            message[2 + layout.message_id / 8] = 1 << 40;
+            message[2 + layout.channel_id / 8] = 1 << 41;
+            message[2 + layout.author / 8] = 0x20000;
+        }
+        let arc = message.as_ptr() as usize;
+        let mut row = [0usize; 0x800 / 8];
+        let base = row.as_ptr() as usize;
+        for field in [0x7b8, 0x7c8, 0x7d0, 0x7c0] {
+            let pointer = row.as_ptr().cast();
+            assert_eq!(row_message_slot(pointer), None);
+            row[field / 8] = arc;
+            assert_eq!(row_message_slot(pointer), Some((base + field, arc)));
+            row[field / 8] = 1;
+        }
+    }
+
+    #[test]
+    fn comparison_and_theme_require_the_expected_fields() {
+        let cache = |bytes: &[u8]| cache_argument(&code::instructions(bytes, 0).next().unwrap());
+        assert!(cache(&[0x48, 0x83, 0xc1, 8])); // add rcx, 8
+        assert!(cache(&[0x49, 0x8d, 0x4e, 8])); // lea rcx, [r14 + 8]
+        assert!(!cache(&[0x49, 0x8d, 0x4e, 16]));
+        assert!(!cache(&[0x49, 0x8d, 0x56, 8]));
+        let theme = |bytes: &[u8]| theme_start(&code::instructions(bytes, 0).collect::<Vec<_>>());
+        assert_eq!(theme(&[0xf3, 0x0f, 0x6f, 0x40, 32]), Some(0));
+        let mut pair = [0x0f, 0x10, 0x40, 32, 0x0f, 0x10, 0x48, 48];
+        assert_eq!(theme(&pair), Some(0));
+        pair[7] = 40;
+        assert_eq!(theme(&pair), None);
+        assert_eq!(theme(&pair[..4]), None);
+    }
+
+    #[test]
+    fn boxed_copy_requires_the_same_source_size_and_alignment() {
+        let bytes = [
+            0x41, 0xb8, 0xb8, 8, 0, 0, // 0x8b8 bytes
+            0x4c, 0x89, 0xf9, 0x48, 0x89, 0xfa, // destination, source
+            0xe8, 0, 0, 0, 0, // copy
+            0xba, 0xb8, 8, 0, 0, // size
+            0x41, 0xb8, 8, 0, 0, 0, // alignment
+            0x48, 0x89, 0xf9, // same source
+            0xe8, 0, 0, 0, 0, // release
+        ];
+        let check = |bytes: &[u8]| boxed_copy(&code::instructions(bytes, 0).collect::<Vec<_>>(), 3);
+        assert_eq!(check(&bytes), Some((0x8b8, Register::RDI, bytes.len())));
+        for offset in [18, 24, 30] {
+            let mut other = bytes;
+            other[offset] ^= 8;
+            assert_eq!(check(&other), None);
+        }
+        assert_eq!(check(&bytes[..31]), None);
+    }
+
+    #[test]
+    fn equivalent_constructors_must_call_the_same_functions() {
+        let block = |ip: usize, delta: i32| {
+            let mut bytes = vec![0x74, 5, 0xe8]; // jump over call
+            bytes.extend_from_slice(&delta.to_le_bytes());
+            bytes.push(0xc3);
+            code::instructions(&bytes, ip).collect::<Vec<_>>()
+        };
+        let first = block(0x1000, 0x2000);
+        assert!(same_constructor(&first, &block(0x2000, 0x1000)));
+        assert!(!same_constructor(&first, &block(0x2000, 0x2000)));
+    }
 
     fn key(message: u64) -> Key {
         Key {
