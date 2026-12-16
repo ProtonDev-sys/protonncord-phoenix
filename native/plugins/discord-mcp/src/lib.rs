@@ -11,6 +11,7 @@
 
 mod queue;
 mod rules;
+mod wake;
 
 use protoncord_phoenix_api::{
     DENIED, EVENT_CALL_CREATE, EVENT_CHANNEL_DELETE, EVENT_CHANNEL_RECIPIENT_ADD, EVENT_CHANNEL_RECIPIENT_REMOVE,
@@ -71,10 +72,11 @@ const OPTIONS: &[Opt] = &[
 
 /// What of the account itself no tool is told.
 const PRIVATE: [&str; 3] = ["email", "phone", "token"];
-/// How often the folder is looked at for requests.
+/// How often the folder is looked at for requests where Windows cannot
+/// say when a file is put in it (see [`wake`]).
 const TICK: Duration = Duration::from_millis(60);
-/// How many ticks pass between sweeps of the folder.
-const SWEEP_EVERY: u64 = 1000;
+/// How often the folder is swept and forgotten subscriptions ended.
+const SWEEP: Duration = Duration::from_secs(60);
 /// How long a Copy button says it copied.
 const COPIED: Duration = Duration::from_secs(2);
 /// After how long without a request the page says no tool is connected.
@@ -263,7 +265,14 @@ struct Shared {
     connected: AtomicBool,
     /// The Copy button last pressed, which says so for a moment.
     copied: Mutex<Option<(String, Instant)>>,
-    ticks: AtomicU64,
+    /// When the folder was last swept.
+    swept: Mutex<Instant>,
+    /// What wakes the thread answering tools; `None` where Windows gave no
+    /// event, and a timer of the host's looks instead.
+    bell: Option<wake::Bell>,
+    /// Which start the thread answering tools belongs to: a thread of an
+    /// earlier one stops.
+    generation: AtomicU64,
 }
 
 impl Shared {
@@ -498,7 +507,7 @@ impl Shared {
     fn event(&self, event: &Event<'_>) {
         let account = self.account.load(Ordering::Acquire);
         let mut subscriptions = lock(&self.subscriptions);
-        let mut made = None;
+        let mut made: Option<Value> = None;
         for subscription in subscriptions.iter_mut() {
             if !subscription.wants(event.kind, event.channel, event.guild, event.user, account) {
                 continue;
@@ -522,6 +531,18 @@ impl Shared {
                 subscription.dropped += 1;
             }
             subscription.kept.push_back(value.clone());
+        }
+        drop(subscriptions);
+        // A tool waiting for it is answered now, not at the next look.
+        if made.is_some() && !lock(&self.waits).is_empty() {
+            self.ring();
+        }
+    }
+
+    /// Wakes the thread answering tools.
+    fn ring(&self) {
+        if let Some(bell) = &self.bell {
+            bell.ring();
         }
     }
 
@@ -644,13 +665,21 @@ impl Shared {
                 *lock(&self.copied) = Some((id.to_owned(), Instant::now()));
                 self.options.set_notice("");
                 let _ = self.options.set_extra(self.connection());
+                // Its "Copied" goes back to "Copy" in a moment.
+                self.ring();
             }
             Err(_) => self.options.set_notice("It could not be copied. Allow Clipboard under Permissions below."),
         }
     }
 
-    fn tick(self: &Arc<Self>) {
+    /// Answers what tools asked and what waits have, and keeps the page
+    /// and the folder up to date. `generation` is the start it is for:
+    /// requests are left to the next start once this one has stopped.
+    fn tick(self: &Arc<Self>, generation: u64) {
         for path in queue::waiting(&self.folder) {
+            if self.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             let Some(request) = queue::take(&path, &self.secret, now()) else { continue };
             *lock(&self.asked) = Some(Instant::now());
             if !self.connected.swap(true, Ordering::AcqRel) {
@@ -665,23 +694,76 @@ impl Shared {
         if stale {
             let _ = self.options.set_extra(self.connection());
         }
-        if self.ticks.fetch_add(1, Ordering::AcqRel) % SWEEP_EVERY != SWEEP_EVERY - 1 {
-            return;
-        }
-        queue::sweep(&self.folder);
-        let forgotten = {
-            let mut subscriptions = lock(&self.subscriptions);
-            let before = subscriptions.len();
-            subscriptions.retain(|subscription| subscription.asked.elapsed() < FORGOTTEN);
-            before != subscriptions.len()
+        let due = {
+            let mut swept = lock(&self.swept);
+            let due = swept.elapsed() >= SWEEP;
+            if due {
+                *swept = Instant::now();
+            }
+            due
         };
-        if forgotten {
-            let _ = self.listen();
+        if due {
+            queue::sweep(&self.folder);
+            let forgotten = {
+                let mut subscriptions = lock(&self.subscriptions);
+                let before = subscriptions.len();
+                subscriptions.retain(|subscription| subscription.asked.elapsed() < FORGOTTEN);
+                before != subscriptions.len()
+            };
+            if forgotten {
+                let _ = self.listen();
+            }
         }
         let idle = lock(&self.asked).is_none_or(|asked| asked.elapsed() > IDLE) && lock(&self.waits).is_empty();
         if idle && self.connected.swap(false, Ordering::AcqRel) {
             let _ = self.options.set_extra(self.connection());
         }
+    }
+
+    /// How long the thread may sleep before something is due without
+    /// anything waking it: a wait's time is up, the Copy button's "Copied"
+    /// ends, the page stops saying a tool is connected, or the next sweep.
+    fn next_look(&self) -> Duration {
+        let now = Instant::now();
+        let mut due = *lock(&self.swept) + SWEEP;
+        due = lock(&self.waits).iter().map(|wait| wait.until).fold(due, Instant::min);
+        if let Some((_, at)) = lock(&self.copied).as_ref() {
+            due = due.min(*at + COPIED);
+        }
+        if self.connected.load(Ordering::Acquire)
+            && let Some(asked) = *lock(&self.asked)
+        {
+            due = due.min(asked + IDLE);
+        }
+        // A moment past it, so that what is due is due when it wakes.
+        due.saturating_duration_since(now) + Duration::from_millis(5)
+    }
+
+    /// The thread answering tools for start `generation`: it looks when a
+    /// tool puts a request in the folder, when an event comes for a tool
+    /// waiting on one, and when something is due, and sleeps otherwise.
+    fn run(self: Arc<Self>, generation: u64) {
+        let Some(bell) = &self.bell else { return };
+        let requests = self.folder.join("requests");
+        let mut watch = None;
+        let mut warned = false;
+        while self.generation.load(Ordering::Acquire) == generation {
+            // Watched again where the watch was lost, as when the folder
+            // was removed and made again; looked at every 60 ms meanwhile.
+            if watch.is_none() {
+                watch = wake::Watch::new(&requests);
+                if watch.is_none() && !std::mem::replace(&mut warned, true) {
+                    self.host.log(LogLevel::WARN, "Windows does not say when a tool asks something: the folder is looked at every 60 ms");
+                }
+            }
+            self.tick(generation);
+            let sleep = if watch.is_some() { self.next_look() } else { self.next_look().min(TICK) };
+            wake::sleep(bell, &mut watch, Some(sleep));
+        }
+        // A wait the last request held after `stop` answered the waits
+        // there were is answered too: its subscription is gone by now, or
+        // `stop` has yet to answer it.
+        self.answer_waits();
     }
 }
 
@@ -712,7 +794,9 @@ impl Plugin for DiscordMcp {
                 asked: Mutex::new(None),
                 connected: AtomicBool::new(false),
                 copied: Mutex::new(None),
-                ticks: AtomicU64::new(0),
+                swept: Mutex::new(Instant::now()),
+                bell: wake::Bell::new(),
+                generation: AtomicU64::new(0),
             }),
             timer: None,
         })
@@ -729,24 +813,40 @@ impl Plugin for DiscordMcp {
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.
         unsafe { shared.options.settings().set_handler(Some(on_setting), user)? };
-        let ticking = Arc::clone(shared);
-        self.timer = Some(shared.host.tasks()?.every(TICK, TICK, move || {
-            ticking.tick();
-            TimerAction::Continue
-        })?);
+        let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let running = Arc::clone(shared);
+        let started = shared.bell.is_some()
+            && std::thread::Builder::new()
+                .name("discord-mcp-requests".into())
+                .spawn(move || running.run(generation))
+                .is_ok();
+        if !started {
+            // No thread to sleep on the folder: a timer looks instead.
+            let ticking = Arc::clone(shared);
+            self.timer = Some(shared.host.tasks()?.every(TICK, TICK, move || {
+                ticking.tick(generation);
+                TimerAction::Continue
+            })?);
+        }
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), Status> {
         self.timer = None;
-        if let Ok(events) = self.shared.host.events() {
+        // The thread finishes what it is doing and ends.
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.shared.ring();
+        // Only a plugin that subscribed has events to stop. Asking for the
+        // interface otherwise would have the host start reading every
+        // dispatch for names, for nothing.
+        let subscribed = !std::mem::take(&mut *lock(&self.shared.subscriptions)).is_empty();
+        if subscribed && let Ok(events) = self.shared.host.events() {
             let _ = events.unsubscribe();
         }
         // A tool still waiting is told now rather than left to time out.
         for wait in lock(&self.shared.waits).drain(..) {
             self.shared.answer(&wait.request, &Err("DiscordMCP was switched off.".into()));
         }
-        lock(&self.shared.subscriptions).clear();
         Ok(())
     }
 }
