@@ -668,6 +668,11 @@ pub(crate) fn builtin(id: &str) -> Option<&'static BTreeMap<String, u32>> {
     STATE.get()?.builtins.get(id)
 }
 
+/// Names this Phoenix build accepts, in token order.
+pub(crate) fn token_names() -> impl Iterator<Item = &'static str> {
+    STATE.get().into_iter().flat_map(|state| state.token_offsets.keys().map(String::as_str))
+}
+
 /// The tokens of `tokens` this Phoenix build does not have; none before the
 /// palette hook is installed.
 pub(crate) fn unknown_tokens<'a>(tokens: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {

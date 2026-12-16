@@ -974,6 +974,10 @@ enum Action {
     ChooseImage,
     /// Which colours the editor lists.
     TokenGroup(u8),
+    /// Show the next batch without replacing rows already shown.
+    MoreTokens,
+    /// Collapse the list to its initial batch.
+    FewerTokens,
 }
 
 /// Click handlers hold an index into this registry. O(1) lookup avoids scanning
@@ -1293,6 +1297,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             super::field::blur();
             close_select();
             ask(None);
+            editor::reset_token_browse();
             super::theme_editor::with(|editing| {
                 editing.tab = usize::from(tab);
                 editing.picker = None;
@@ -1332,7 +1337,14 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
         Some(Action::ChooseImage) => super::theme_editor::choose_image(),
         Some(Action::TokenGroup(group)) => {
             close_select();
+            super::theme_editor::with(|editing| editing.picker = None);
             editor::set_group(usize::from(group));
+        }
+        Some(Action::MoreTokens) => editor::show_more_tokens(),
+        Some(Action::FewerTokens) => {
+            super::field::blur();
+            super::theme_editor::with(|editing| editing.picker = None);
+            editor::reset_token_browse();
         }
         Some(Action::OpenFolder(folder)) => {
             let path = match folder {

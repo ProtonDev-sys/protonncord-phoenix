@@ -23,22 +23,63 @@ pub(super) const TOKEN_SEARCH: &str = "theme-token-search";
 const TOKEN_GROUP: &str = "theme-token-group";
 
 /// What the dropdown beside the search lists the colours by.
-const GROUPS: [&str; 9] = [
+const GROUPS: [&str; 17] = [
     "All colours",
     "Changed in this theme",
-    "Backgrounds",
-    "Text",
-    "Buttons and controls",
+    "Backgrounds and panels",
+    "Text and links",
+    "Buttons and tabs",
+    "Inputs and switches",
     "Borders and icons",
-    "Chat",
-    "Badges and status",
-    "Everything else",
+    "Chat and channels",
+    "Badges",
+    "Status and notices",
+    "Profiles and accounts",
+    "Quests",
+    "Charts and code",
+    "Mobile",
+    "Accents and decoration",
+    "Button overlays and alerts",
+    "Other colours",
 ];
 static GROUP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// How many colours the list shows at once: the search is how the rest
-/// are found.
-const LISTED: usize = 12;
+/// Build expensive editor rows in batches, inside the existing scroll pane.
+const BATCH: usize = 24;
+
+struct TokenBrowse {
+    theme: Option<&'static str>,
+    query: String,
+    limit: usize,
+}
+
+impl TokenBrowse {
+    const fn new() -> Self {
+        Self { theme: None, query: String::new(), limit: BATCH }
+    }
+
+    fn visible(&mut self, theme: &'static str, query: String, total: usize) -> (usize, bool) {
+        let changed = self.theme != Some(theme) || self.query != query;
+        if changed {
+            *self = Self { theme: Some(theme), query, ..Self::new() };
+        }
+        (self.limit.min(total), changed)
+    }
+
+    fn show_more(&mut self) {
+        self.limit = self.limit.saturating_add(BATCH);
+    }
+}
+
+static BROWSE: Mutex<TokenBrowse> = Mutex::new(TokenBrowse::new());
+
+pub(super) fn reset_token_browse() {
+    *BROWSE.lock().unwrap_or_else(PoisonError::into_inner) = TokenBrowse::new();
+}
+
+pub(super) fn show_more_tokens() {
+    BROWSE.lock().unwrap_or_else(PoisonError::into_inner).show_more();
+}
 
 /// How wide a slider is beside its words, and under a colour.
 const SLIDER: f32 = 220.0;
@@ -82,15 +123,28 @@ const PARTS: [(&str, &str); 20] = [
 
 /// Which of [`GROUPS`], after the first two, a colour is listed under.
 fn group_of(token: &str) -> usize {
-    match token.split('-').next().unwrap_or_default() {
+    let mut parts = token.split('-');
+    match parts.next().unwrap_or_default() {
         "background" | "bg" | "card" | "modal" | "home" | "panel" | "app" | "overlay" | "blur" => 0,
         "text" | "content" => 1,
-        "control" | "button" | "togglebutton" | "switch" | "checkbox" | "radio" | "slider" | "input" | "chip" | "tab" | "tabs" => 2,
-        "border" | "icon" | "interactive" | "scrollbar" => 3,
-        "chat" | "message" | "messages" | "mention" | "reaction" | "spoiler" | "embed" | "channeltextarea" | "textbox" | "channel"
-        | "channels" | "thread" | "polls" => 4,
-        "badge" | "status" | "notice" | "inlinenotice" | "toast" => 5,
-        _ => 6,
+        "control" => match parts.next() {
+            Some("critical" | "overlay") => 13,
+            Some("icon") => 4,
+            _ => 2,
+        },
+        "button" | "togglebutton" | "chip" | "tab" | "tabs" => 2,
+        "switch" | "checkbox" | "radio" | "slider" | "input" | "textbox" => 3,
+        "border" | "icon" | "interactive" | "scrollbar" => 4,
+        "chat" | "message" | "messages" | "mention" | "reaction" | "spoiler" | "embed" | "channeltextarea" | "channel"
+        | "channels" | "thread" | "polls" | "voice" => 5,
+        "badge" => 6,
+        "status" | "notice" | "inlinenotice" | "toast" | "progressbar" => 7,
+        "profile" | "user" | "guild" | "nitro" | "creator" | "collectibles" => 8,
+        "quest" => 9,
+        "chart" | "ansi" => 10,
+        "mobile" | "android" => 11,
+        "expressive" | "hexagon" | "global" => 12,
+        _ => 14,
     }
 }
 
@@ -151,6 +205,7 @@ fn families() -> Arc<Vec<String>> {
 /// The dropdown that says which colours are listed chose `group`.
 pub(super) fn set_group(group: usize) {
     GROUP.store(group.min(GROUPS.len() - 1), AtomicOrdering::Release);
+    reset_token_browse();
 }
 
 /// What a slider's track shows.
@@ -546,7 +601,7 @@ fn far_apart(one: u32, other: u32) -> bool {
 }
 
 /// Every colour Phoenix has, searched and listed a few at a time.
-fn every_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
+fn every_tab(ui: &Builders, view: &mut View, theme: &ThemeEntry, id: &'static str) -> Vec<Div> {
     let search = ui.field(TOKEN_SEARCH, "Search every colour", false, false, SEARCH_WIDTH);
     ui.fill(&search);
     let top = ui.child(ui.row(12.0), search);
@@ -561,7 +616,7 @@ fn every_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
     };
     let query = super::super::field::text(TOKEN_SEARCH);
     let own = view.manifest.get("colors").and_then(Value::as_object);
-    let mut tokens: BTreeSet<&str> = crate::palette::builtin("dark").into_iter().flat_map(|known| known.keys()).map(String::as_str).collect();
+    let mut tokens: BTreeSet<&str> = crate::palette::token_names().collect();
     tokens.extend(own.into_iter().flat_map(|own| own.keys()).map(String::as_str));
     let listed: Vec<&str> = tokens
         .into_iter()
@@ -572,17 +627,31 @@ fn every_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
         })
         .filter(|token| found_in(&[*token], &query))
         .collect();
-    if listed.is_empty() {
+    let total = listed.len();
+    let (visible, changed) = BROWSE.lock().unwrap_or_else(PoisonError::into_inner).visible(id, query, total);
+    if changed {
+        view.picker = None;
+        theme_editor::with(|editing| editing.picker = None);
+    }
+    if visible == 0 {
         return vec![top, ui.words("No colours", "Nothing matches. Try fewer letters, or All colours.")];
     }
-    let rows: Vec<Div> =
-        listed.iter().take(LISTED).map(|token| colour_row(ui, view, theme, token, "", intern(&format!("colors.{token}")))).collect();
-    let more = listed.len().saturating_sub(LISTED);
-    let line = match more {
-        0 => format!("{} colour{}", listed.len(), if listed.len() == 1 { "" } else { "s" }),
-        more => format!("{more} more. Search, or pick a kind, to find them."),
+    let rows = listed[..visible].iter().map(|token| colour_row(ui, view, theme, token, "", intern(&format!("colors.{token}")))).collect();
+    let line = ui.small(&format!("Showing {visible} of {total}"));
+    let footer = if total > BATCH {
+        // Keep the button's identity when the last batch is shown so that
+        // keyboard users do not lose focus when they reach the end.
+        let (label, action) = if visible < total {
+            ("Show more colours", Action::MoreTokens)
+        } else {
+            ("Show fewer colours", Action::FewerTokens)
+        };
+        let more = ui.button("theme-tokens-more", label, action);
+        ui.child_button(ui.child(ui.row(12.0), line), more)
+    } else {
+        line
     };
-    vec![top, section(ui, None, rows), ui.small(&line)]
+    vec![top, section(ui, None, rows), footer]
 }
 
 /// Corners, shadows, the size of text and how strong colours are, and the
@@ -707,13 +776,14 @@ fn background_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
 pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate::settings::Catalog) -> Rows {
     let back = ui.chip("protonncord-theme-back", "Themes", false, Action::Show(Page::Themes));
     let root = root.with(ui.child(ui.map(ui.flex, ui.div()), back));
-    if theme_editor::editing() != Some(id)
-        && let Err(error) = theme_editor::open(id)
-    {
-        return root.with(problem_card(ui, ("This theme cannot be edited here", error, tone::problem())));
+    if theme_editor::editing() != Some(id) {
+        reset_token_browse();
+        if let Err(error) = theme_editor::open(id) {
+            return root.with(problem_card(ui, ("This theme cannot be edited here", error, tone::problem())));
+        }
     }
     let view = theme_editor::with(|editing| View { manifest: editing.manifest.clone(), picker: editing.picker, tab: editing.tab.min(TABS.len() - 1) });
-    let (Some(view), Some(theme)) = (view, catalog.theme_by_id(id)) else {
+    let (Some(mut view), Some(theme)) = (view, catalog.theme_by_id(id)) else {
         return root.with(ui.words("This theme is no longer installed", ""));
     };
     let name = view.manifest.get("name").and_then(Value::as_str).unwrap_or(id);
@@ -752,7 +822,7 @@ pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate:
     root = root.with(tabs);
     let shown = match view.tab {
         0 => colours_tab(ui, &view, theme),
-        1 => every_tab(ui, &view, theme),
+        1 => every_tab(ui, &mut view, theme, id),
         2 => shape_tab(ui, &view, theme),
         _ => background_tab(ui, &view, theme),
     };
@@ -773,4 +843,23 @@ pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate:
         button(row, "remove", "Remove", Action::Ask(Asked::Remove(id.to_owned())))
     };
     root.with(section(ui, Some(("This theme", "Export packs it into a .zip in Downloads, to pass on.")), vec![whole]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BATCH, TokenBrowse};
+
+    #[test]
+    fn browsing_expands_until_all_matches_fit_and_new_filters_start_over() {
+        let mut browse = TokenBrowse::new();
+        let total = 2 * BATCH + 1;
+        assert_eq!(browse.visible("theme", String::new(), total), (BATCH, true));
+        browse.show_more();
+        assert_eq!(browse.visible("theme", String::new(), total), (2 * BATCH, false));
+        browse.show_more();
+        assert_eq!(browse.visible("theme", String::new(), total), (total, false));
+        assert_eq!(browse.visible("theme", "chat".into(), total), (BATCH, true));
+        browse.show_more();
+        assert_eq!(browse.visible("another", "chat".into(), total), (BATCH, true));
+    }
 }
