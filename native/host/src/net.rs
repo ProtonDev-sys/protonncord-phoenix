@@ -13,13 +13,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 use windows_sys::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_PROTOCOL_FLAG_HTTP2,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_AUTHENTICATION,
+    WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 
 /// Allowed Discord CDN hosts for encrypted attachment downloads.
@@ -463,6 +463,45 @@ fn parse_cdn_url(url: &str, channel: u64, attachment_id: u64) -> Result<(&str, &
     Ok((host, path_and_query))
 }
 
+/// Whether a request asks for its answer gzipped, which WinHTTP then
+/// unpacks as it is read: JSON from Discord's API, Spotify's and quests',
+/// and plugins' requests, unless a plugin asked for an encoding itself.
+/// Phoenix's own REST client asks for gzip too (it carries
+/// `async-compression`'s gzip decoder), so the host's requests look like
+/// its own. Files are left alone: attachments and parts of them are
+/// already compressed or encrypted, a `Range` must count the file's own
+/// bytes, and an upload's answer is empty.
+fn asks_for_gzip(host: &str, agent: &str, header_text: &str, public: bool) -> bool {
+    !public
+        && agent != PARTS_AGENT
+        && !CDN_HOSTS.contains(&host)
+        && !UPLOAD_HOSTS.contains(&host)
+        && !header_text.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("accept-encoding"))
+        })
+}
+
+/// The answer's `Content-Length`, if it gave one.
+///
+/// # Safety
+/// `request` must be an open WinHTTP request whose response was received.
+unsafe fn content_length(request: *mut core::ffi::c_void) -> Option<u64> {
+    let mut length = 0u64;
+    let mut size = size_of::<u64>() as u32;
+    // SAFETY: the caller's open request; the buffer is a u64 of `size` bytes.
+    let found = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+            null(),
+            (&raw mut length).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (found != 0).then_some(length)
+}
+
 /// Pooled WinHTTP session handles keyed by User-Agent so repeated Discord API
 /// and CDN calls reuse keep-alive TLS/HTTP2 connections instead of paying a
 /// cold handshake on every attachment or history page.
@@ -681,6 +720,13 @@ fn exchange(
                 return Err(last_error("cannot set the HTTP redirect policy"));
             }
         }
+        let gzip = asks_for_gzip(host_name, agent, header_text, public) && {
+            // WinHTTP adds `Accept-Encoding: gzip` and unpacks the answer.
+            // Where it cannot, nothing is asked for and the answer comes
+            // as before.
+            let mut flags = WINHTTP_DECOMPRESSION_FLAG_GZIP;
+            WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, (&raw mut flags).cast(), size_of::<u32>() as u32) != 0
+        };
         let header_wide = Zeroizing::new(wide(header_text));
         let (headers_ptr, headers_len) = if header_text.is_empty() {
             (null(), 0u32)
@@ -721,10 +767,17 @@ fn exchange(
             return Err(last_error("no status"));
         }
         let mut response = Vec::new();
-        if CDN_HOSTS.contains(&host_name) {
-            // A file's size is known; growing the buffer by doubling would
-            // copy a large one many times over.
-            response.reserve_exact(max_response.min(MAX_DOWNLOAD));
+        // An answer read as it was sent says how long it is: one longer
+        // than allowed is refused before any of it is read, and the
+        // buffer is made its size at once rather than grown by doubling,
+        // which would copy a large file many times over. Its length, not
+        // the most the caller would take: a small attachment read with a
+        // limit of hundreds of megabytes takes only what it needs.
+        if !gzip && let Some(length) = content_length(request) {
+            if length > max_response as u64 {
+                return Err(Failed { code: TOO_LARGE, text: "the response is too large".to_owned() });
+            }
+            response.reserve_exact(length as usize);
         }
         loop {
             // A large file may take long on a slow line; a stalled one still
@@ -791,6 +844,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn json_answers_come_gzipped_and_files_as_they_are() {
+        let session = "Authorization: x\r\nContent-Type: application/json\r\n";
+        assert!(asks_for_gzip(API_HOST, "Mozilla/5.0 Discord", session, false));
+        assert!(asks_for_gzip("api.spotify.com", AGENT, "Authorization: Bearer x\r\n", false));
+        assert!(asks_for_gzip("api.example.com", PLUGIN_AGENT, "", false));
+        // A plugin that asks for an encoding of its own gets what it asked for.
+        assert!(!asks_for_gzip("api.example.com", PLUGIN_AGENT, "Accept-Encoding: br\r\n", false));
+        assert!(!asks_for_gzip("api.example.com", PLUGIN_AGENT, "x: 1\r\naccept-ENCODING : identity\r\n", false));
+        // Attachments, their parts, uploads and public files are not.
+        assert!(!asks_for_gzip("cdn.discordapp.com", AGENT, "", false));
+        assert!(!asks_for_gzip("media.discordapp.net", AGENT, "", false));
+        assert!(!asks_for_gzip("cdn.discordapp.com", PARTS_AGENT, "Range: bytes=0-9\r\n", false));
+        assert!(!asks_for_gzip(UPLOAD_HOSTS[0], AGENT, "Content-Type: application/octet-stream\r\n", false));
+        assert!(!asks_for_gzip("github.com", AGENT, "", true));
+    }
+
+    /// The host's JSON requests ask for gzip on the wire, and Discord's
+    /// gzipped answer is read unpacked. Reaches httpbin.org (which echoes
+    /// the headers it was sent) and discord.com, so it runs only when
+    /// asked: `cargo test -p protoncord-phoenix-host --lib gzip -- --ignored`.
+    #[test]
+    #[ignore = "reaches httpbin.org and discord.com"]
+    fn json_is_asked_for_gzipped_and_read_unpacked() {
+        // WinHTTP adds the header when it sends, where a query of the
+        // request's headers does not show it: the echo does.
+        let (status, body) = request_host("httpbin.org", "GET", "/headers", None, "", AGENT, MAX_RESPONSE, 20_000).unwrap();
+        assert_eq!(status, 200);
+        let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(echoed["headers"]["Accept-Encoding"], "gzip", "{echoed}");
+        // Discord answers that gzipped; what is read is its JSON.
+        let (status, body) = request_host(API_HOST, "GET", "/api/v9/experiments", None, "", AGENT, MAX_RESPONSE, 20_000).unwrap();
+        assert_eq!(status, 200);
+        let json: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or_else(|_| panic!("not JSON: {:02x?}", &body[..body.len().min(8)]));
+        assert!(json.is_object(), "{json}");
+        // An answer longer than the caller takes is refused.
+        assert!(request_host(API_HOST, "GET", "/api/v9/experiments", None, "", AGENT, 8, 20_000).is_err());
+    }
 
     #[test]
     fn a_plugins_request_goes_only_where_its_url_says_in_plain_sight() {
