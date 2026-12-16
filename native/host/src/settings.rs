@@ -1316,7 +1316,11 @@ fn themes_signature(folder: &Path) -> Vec<(String, u64, Option<std::time::System
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .map(|entry| {
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != crate::theme::ACTIVE_FILE && !crate::theme::visible_root_entry(&name) {
+                return None;
+            }
             let path = entry.path();
             let (len, modified) = if path.is_dir() {
                 // Every file, so editing a background image reloads it too.
@@ -1331,7 +1335,7 @@ fn themes_signature(folder: &Path) -> Vec<(String, u64, Option<std::time::System
             } else {
                 stamp(&path)
             };
-            (entry.file_name().to_string_lossy().into_owned(), len, modified)
+            Some((name, len, modified))
         })
         .collect();
     signature.sort();
@@ -1562,6 +1566,23 @@ mod tests {
         assert!(toggle_composer_menu(plugin, channel));
         set_composer_menu(plugin, channel, None);
         close_composer_menu(plugin, channel);
+    }
+
+    #[test]
+    fn theme_signature_ignores_hidden_root_entries_but_tracks_assets_and_active_choice() {
+        let root = std::env::temp_dir().join(format!("protoncord-theme-signature-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("visible")).unwrap();
+        let original = themes_signature(&root);
+        fs::create_dir_all(root.join(".scratch")).unwrap();
+        fs::write(root.join(".scratch/cache"), b"temporary").unwrap();
+        assert_eq!(themes_signature(&root), original);
+        fs::write(root.join("visible/.background.png"), b"image").unwrap();
+        let with_asset = themes_signature(&root);
+        assert_ne!(with_asset, original);
+        fs::write(root.join(crate::theme::ACTIVE_FILE), b"visible").unwrap();
+        assert_ne!(themes_signature(&root), with_asset);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
