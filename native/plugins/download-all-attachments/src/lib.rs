@@ -10,9 +10,15 @@ use protonncord_plugin_kit::{Attachment, clicked_attachments, clicked_message, i
 use std::collections::HashSet;
 
 const ITEM: &str = "download-all-attachments";
-/// The most bytes downloaded for one message, as the archive is built in
-/// memory.
-const MAX_TOTAL: u64 = 256 * 1024 * 1024;
+/// Matches the host's desktop_save_file limit, including ZIP headers.
+const MAX_SAVE: u64 = 192 << 20;
+const ZIP_END: u64 = 22;
+const TOO_LARGE: &str = "those attachments exceed the 192 MiB save limit";
+
+fn with_zip_entry(total: u64, size: u64, name: &str) -> Option<u64> {
+    // Stored ZIP: local header, directory header, and the name in both.
+    total.checked_add(size)?.checked_add(76 + 2 * name.len() as u64).filter(|&bytes| bytes <= MAX_SAVE)
+}
 
 /// The files' names made unique, ignoring case, as `name_1.ext`, and
 /// stripped of what Windows does not allow in a name.
@@ -46,17 +52,29 @@ fn download(host: Host, target: &str) -> Result<String, String> {
     if attachments.is_empty() {
         return Err("that message has no attachment".into());
     }
-    if attachments.iter().map(|attachment| attachment.size).sum::<u64>() > MAX_TOTAL {
-        return Err("those attachments are larger than 256 MB together".into());
+    let names = unique_names(&attachments.iter().map(|attachment| attachment.filename.as_str()).collect::<Vec<_>>());
+    let archive_required = attachments.len() > 1;
+    let fits = if archive_required {
+        attachments.iter().zip(&names).try_fold(ZIP_END, |total, (attachment, name)| with_zip_entry(total, attachment.size, name)).is_some()
+    } else {
+        attachments[0].size <= MAX_SAVE
+    };
+    if !fits {
+        return Err(TOO_LARGE.into());
     }
     let messaging = host.messaging().map_err(|status| format!("cannot download: {status}"))?;
-    let names = unique_names(&attachments.iter().map(|attachment| attachment.filename.as_str()).collect::<Vec<_>>());
+    let mut archive_size = ZIP_END;
     let mut files = Vec::new();
     for (attachment, name) in attachments.iter().zip(names) {
         // Discord's size may be a little off; allow some room.
-        let most = (attachment.size + 1024 * 1024).min(MAX_TOTAL) as usize;
+        let most = (attachment.size + 1024 * 1024).min(MAX_SAVE) as usize;
         match messaging.download_attachment(channel, attachment.id, &attachment.url, most) {
-            Ok(bytes) => files.push((name, bytes)),
+            Ok(bytes) => {
+                if archive_required {
+                    archive_size = with_zip_entry(archive_size, bytes.len() as u64, &name).ok_or(TOO_LARGE)?;
+                }
+                files.push((name, bytes));
+            }
             Err(status) => host.log(LogLevel::WARN, &format!("could not download {name}: {status}")),
         }
     }
@@ -66,6 +84,9 @@ fn download(host: Host, target: &str) -> Result<String, String> {
     }
     let desktop = host.desktop().map_err(|status| format!("could not save: {status}"))?;
     let archive = |files: &[(String, Vec<u8>)]| {
+        if !archive_required && with_zip_entry(ZIP_END, files[0].1.len() as u64, &files[0].0).is_none() {
+            return Err(TOO_LARGE.to_owned());
+        }
         let bytes = zip::stored(files).ok_or("too much for one ZIP archive")?;
         desktop.save_file(&format!("attachments-{id}.zip"), &bytes).map_err(|status| format!("could not save: {status}"))
     };
@@ -137,6 +158,14 @@ export_plugin! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_budget_counts_headers_and_utf8_names() {
+        let limit = MAX_SAVE - ZIP_END - 76 - 4;
+        assert_eq!(with_zip_entry(ZIP_END, limit, "é"), Some(MAX_SAVE));
+        assert_eq!(with_zip_entry(ZIP_END, limit + 1, "é"), None);
+        assert_eq!(with_zip_entry(MAX_SAVE, 0, "é"), None);
+    }
 
     #[test]
     fn names_are_unique_and_windows_can_use_them() {
