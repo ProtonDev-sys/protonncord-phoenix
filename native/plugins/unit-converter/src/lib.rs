@@ -78,7 +78,7 @@ const METRIC: &[Unit] = &[
 fn compile(units: &'static [Unit]) -> Vec<(Regex, fn(f64, f64) -> String)> {
     units
         .iter()
-        .map(|unit| (Regex::new(&format!(r"(?i)(?:^|\b|\s|-){}", unit.pattern)).expect("unit pattern"), unit.convert))
+        .map(|unit| (Regex::new(&format!(r"(?i)(?:^|\b|[^\w-]|-){}", unit.pattern)).expect("unit pattern"), unit.convert))
         .collect()
 }
 
@@ -191,6 +191,7 @@ mod tests {
 
     #[test]
     fn metric_to_imperial() {
+        assert_eq!(shown("(-10°C), temp-20°C", false), "-10°C ≈ 14 °F · -20°C ≈ -4 °F");
         assert_eq!(shown("it is 20°C and 5 km away", false), "20°C ≈ 68 °F · 5 km ≈ 3.11 mi");
         assert_eq!(shown("I am 1.8m tall, 75kg", false), "1.8m ≈ 5 ft 11 in · 75kg ≈ 165.35 lb");
         assert_eq!(shown("going 100 km/h", false), "100 km/h ≈ 62.14 mph");
