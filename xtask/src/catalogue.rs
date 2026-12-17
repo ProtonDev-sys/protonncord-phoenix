@@ -4181,39 +4181,89 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     if !model.text.to_lowercase().contains("usual") {
         return Err(format!("@claude's model reads \"{}\", not its usual one; see grok-model.bmp", model.text));
     }
-    ui.scroll_to("Question", true, "grok-question")?;
-    ui.type_beside("Question", "@grok which yellow fruit do monkeys love, one word", "grok-typed")?;
-    thread::sleep(Duration::from_secs(1));
-    let (x, y) = ui.scroll_to("Ask", true, "grok-ask")?.center();
-    screen::click(window, x, y);
-    // The answer shows under its heading, on the page: the conversation
-    // behind the page has a banana of its own.
-    let deadline = Instant::now() + Duration::from_secs(150);
+    ask_on_the_page(&ui, "grok", "grok-tried")?;
+    if !phoenix.log().contains("ran grok:") {
+        return Err("the page's question was not asked of the Grok CLI".into());
+    }
+    // Let @claude act, the first keyword's switch: Claude Code's MCP
+    // servers are listed under Acting, and with none switched on it
+    // answers with a shell and nothing of the user's.
+    ui.scroll_to("Keywords", false, "grok-top")?;
+    ui.scroll_to("Let it act", true, "grok-act")?;
+    ui.toggle("Let it act", "grok-act")?;
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let (capture, lines) = ui.read("grok-tried")?;
-        let heading = lines.iter().find(|line| line.text.to_lowercase().contains("grok answered"));
+        let (capture, lines) = ui.read("grok-servers")?;
+        // "Claude Code's MCP servers": the act switch's description names
+        // MCP servers too, but not Claude Code.
+        let heading = lines.iter().find(|line| {
+            let text = line.text.to_lowercase();
+            text.contains("code") && text.trim_end().ends_with("mcp servers")
+        });
+        // Listed, or said why not: a row under the heading's description,
+        // and none still being found.
         if let Some(heading) = heading {
-            let under = lines.iter().any(|line| {
-                line.y > heading.y && line.y < heading.bottom + 80 && line.x >= heading.x - 20 && line.text.to_lowercase().contains("banana")
-            });
-            if under {
+            let rows: Vec<&str> = lines
+                .iter()
+                .filter(|line| line.y > heading.bottom + 25 && line.x.abs_diff(heading.x) < 40 && line.text != "Try it")
+                .map(|line| line.text.as_str())
+                .collect();
+            if !rows.is_empty() && !rows.iter().any(|row| row.to_lowercase().contains("finding")) {
+                println!("GrokIsThisTrue's page: {} lists {rows:?}", heading.text);
                 break;
             }
-            return Err(ui.failure("@grok's answer on the page is not banana", "grok-tried", &lines));
         }
         if Instant::now() > deadline {
-            return Err(ui.failure("the page never showed @grok's answer", "grok-tried", &lines));
+            return Err(ui.failure("Claude Code's MCP servers were never listed", "grok-servers", &lines));
         }
-        // The answer is below the Ask button: the page is scrolled to it.
         let (x, y) = (capture.width / 2 + 100, capture.height / 2);
         screen::hover(window, x, y);
         screen::scroll(window, x, y, -3);
         thread::sleep(Duration::from_secs(2));
     }
-    if !phoenix.log().contains("ran grok:") {
-        return Err("the page's question was not asked of the Grok CLI".into());
-    }
+    ask_on_the_page(&ui, "claude", "grok-acted")?;
     ui.back("grok-back")
+}
+
+/// Asks the page's question with `keyword` and checks the answer, shown
+/// under its heading on the page: the conversation behind the page has a
+/// banana of its own.
+fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
+    ui.scroll_to("Question", true, &format!("{name}-question"))?;
+    ui.type_beside("Question", &format!("@{keyword} which yellow fruit do monkeys love, one word"), &format!("{name}-typed"))?;
+    thread::sleep(Duration::from_secs(1));
+    let (x, y) = ui.scroll_to("Ask", true, &format!("{name}-ask"))?.center();
+    screen::click(ui.window, x, y);
+    // The page's own answer is headed "@grok answered in 9 s (Grok CLI)".
+    // The last answer in chat reads much the same, "@grok answered in 9 s
+    // with Grok CLI", and is not the one asked for here.
+    let answered = format!("{keyword} answered");
+    let headed = |text: &str| {
+        let text = text.to_lowercase();
+        text.contains(&answered) && !text.contains(" with ")
+    };
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let (capture, lines) = ui.read(name)?;
+        if let Some(heading) = lines.iter().find(|line| headed(&line.text)) {
+            let under = lines.iter().any(|line| {
+                line.y > heading.y && line.y < heading.bottom + 80 && line.x >= heading.x - 20 && line.text.to_lowercase().contains("banana")
+            });
+            if under {
+                println!("GrokIsThisTrue's page: {}", heading.text);
+                return Ok(());
+            }
+            return Err(ui.failure(&format!("@{keyword}'s answer on the page is not banana"), name, &lines));
+        }
+        if Instant::now() > deadline {
+            return Err(ui.failure(&format!("the page never showed @{keyword}'s answer"), name, &lines));
+        }
+        // The answer is below the Ask button: the page is scrolled to it.
+        let (x, y) = (capture.width / 2 + 100, capture.height / 2);
+        screen::hover(ui.window, x, y);
+        screen::scroll(ui.window, x, y, -3);
+        thread::sleep(Duration::from_secs(2));
+    }
 }
 
 /// Sends a link with a tracking parameter and checks ClearURLs removed it.

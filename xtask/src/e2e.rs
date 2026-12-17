@@ -408,7 +408,7 @@ impl Ui<'_> {
         }
     }
 
-    fn toggle(&self, title: &str, name: &str) -> Result {
+    pub(crate) fn toggle(&self, title: &str, name: &str) -> Result {
         let (x, y) = self.switch(title, name)?;
         screen::click(self.window, x, y);
         Ok(())
@@ -681,9 +681,10 @@ impl Ui<'_> {
         thread::sleep(Duration::from_millis(400));
         // A placeholder is not text: an empty field has nothing to erase.
         if !matches!(field.text.as_str(), "Type here" | "Paste it here") {
-            // The click put the caret where it landed in the text.
+            // The click put the caret where it landed in the text. A long
+            // text shows only its start, so more is erased than is read.
             screen::press_key(self.window, VK_END, 0x4f);
-            screen::press_backspace(self.window, field.text.chars().count() + 4);
+            screen::press_backspace(self.window, field.text.chars().count() + 80);
         }
         screen::type_text(self.window, text);
         thread::sleep(Duration::from_millis(300));
