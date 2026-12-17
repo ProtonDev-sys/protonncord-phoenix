@@ -17,7 +17,7 @@
 //! logged and never reaches Phoenix.
 
 use crate::{code, sites::Site, tweaks::Tweak};
-use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use protoncord_hook::{Image, memory};
 use std::{
     collections::HashMap,
@@ -110,16 +110,104 @@ fn request_poll_state(body: &[Instruction]) -> Option<usize> {
                 && code::argument_in(body, index, i.memory_base()) == Some(Register::RDX)
         })
     };
-    // Its first poll moves the body out: `mov rsi, future; rep movsb`.
+    // Its first poll moves the body out: `mov rsi, future; rep movsb` (or
+    // `movsq` since 2.0.101652), the future in a register or, since
+    // 2.0.101652, in the frame slot it was kept in at the entry.
     let moves_body = body.windows(2).enumerate().any(|(index, pair)| {
-        pair[0].mnemonic() == Mnemonic::Mov
+        let from_future = pair[0].mnemonic() == Mnemonic::Mov
+            && pair[0].op0_kind() == OpKind::Register
             && pair[0].op0_register() == Register::RSI
-            && pair[0].op1_kind() == OpKind::Register
-            && code::argument_in(body, index, pair[0].op1_register()) == Some(Register::RDX)
-            && pair[1].has_rep_prefix()
-            && pair[1].mnemonic() == Mnemonic::Movsb
+            && match pair[0].op1_kind() {
+                OpKind::Register => code::argument_in(body, index, pair[0].op1_register()) == Some(Register::RDX),
+                OpKind::Memory => kept_argument(body, index, &pair[0]) == Some(Register::RDX),
+                _ => false,
+            };
+        from_future && pair[1].has_rep_prefix() && matches!(pair[1].mnemonic(), Mnemonic::Movsb | Mnemonic::Movsq)
     });
     (reads(ROUTE) && reads(ROUTE + 8) && moves_body).then_some(state)
+}
+
+/// The incoming argument a frame slot `load` (`mov reg, [rbp + slot]`, at
+/// `body[index]`) reads back: the slot's last store before it, `mov [rbp +
+/// slot], reg`, of a register holding that argument.
+fn kept_argument(body: &[Instruction], index: usize, load: &Instruction) -> Option<Register> {
+    let slot = code::displacement(load, Register::RBP)?;
+    let (store, stored) = body[..index].iter().enumerate().rev().find(|(_, i)| {
+        i.op_count() == 2 && i.op0_kind() == OpKind::Memory && code::displacement(i, Register::RBP) == Some(slot)
+    })?;
+    (stored.code() == Code::Mov_rm64_r64)
+        .then(|| code::argument_in(body, store, stored.op1_register()))
+        .flatten()
+}
+
+/// Whether the code writes `text` into memory a piece at a time, as Rust
+/// spells a short literal it copies into a new `String` (since 2.0.101652
+/// for the play's keys): `mov r64, imm64` and stores of it and of
+/// immediates at offsets from one base register.
+fn spells(body: &[Instruction], text: &[u8]) -> bool {
+    const VOLATILE: [Register; 7] =
+        [Register::RAX, Register::RCX, Register::RDX, Register::R8, Register::R9, Register::R10, Register::R11];
+    let Some(&first) = text.first() else { return false };
+    let mut info = InstructionInfoFactory::new();
+    let mut values: HashMap<Register, u64> = HashMap::new();
+    let mut written: HashMap<Register, HashMap<u64, u8>> = HashMap::new();
+    for i in body {
+        if i.mnemonic() == Mnemonic::Mov
+            && i.op0_kind() == OpKind::Memory
+            && i.memory_index() == Register::None
+            && i.memory_base().is_gpr64()
+        {
+            let value = match i.op1_kind() {
+                OpKind::Register => values.get(&i.op1_register().full_register()).copied(),
+                OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 => {
+                    Some(i.immediate(1))
+                }
+                _ => None,
+            };
+            let bytes = written.entry(i.memory_base()).or_default();
+            let at = i.memory_displacement64();
+            for k in 0..i.memory_size().size() as u64 {
+                match value {
+                    Some(value) => bytes.insert(at.wrapping_add(k), (value >> (8 * k.min(7))) as u8),
+                    None => bytes.remove(&at.wrapping_add(k)),
+                };
+            }
+            let spelled = |start: u64| {
+                text.iter().enumerate().all(|(k, &byte)| bytes.get(&start.wrapping_add(k as u64)) == Some(&byte))
+            };
+            if bytes.iter().any(|(&start, &byte)| byte == first && spelled(start)) {
+                return true;
+            }
+            continue;
+        }
+        if i.mnemonic() == Mnemonic::Call {
+            for register in VOLATILE {
+                values.remove(&register);
+                written.remove(&register);
+            }
+            continue;
+        }
+        for used in info.info(i).used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+            ) {
+                let register = used.register().full_register();
+                values.remove(&register);
+                written.remove(&register);
+            }
+        }
+        match i.code() {
+            Code::Mov_r64_imm64 => {
+                values.insert(i.op0_register(), i.immediate64());
+            }
+            Code::Mov_r32_imm32 => {
+                values.insert(i.op0_register().full_register(), i.immediate32() as u64);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn find(image: &Image) -> Vec<Site> {
@@ -139,7 +227,10 @@ fn find_polls(image: &Image) -> Result<Vec<usize>, String> {
         .lea_references(&routes)
         .into_iter()
         .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
-        .filter(|&start| code::loads_text(image, start, POSITION).is_some())
+        .filter(|&start| {
+            code::loads_text(image, start, POSITION).is_some()
+                || code::function(image, start).is_some_and(|body| spells(&body, POSITION))
+        })
         .collect();
     players.sort_unstable();
     players.dedup();
@@ -405,7 +496,9 @@ mod tests {
     /// position, and each can be hooked. Opened offline, nothing runs.
     #[test]
     fn finds_and_hooks_the_installed_request_polls() {
-        let Some(path) = protoncord_hook::location::installed()
+        let Some(path) = std::env::var_os("PROTONCORD_PHOENIX")
+            .map(std::path::PathBuf::from)
+            .or_else(protoncord_hook::location::installed)
             .filter(|path| path.is_file())
         else {
             return;
