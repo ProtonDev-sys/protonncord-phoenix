@@ -73,13 +73,21 @@ impl Payload {
     /// The payload at the end of `image`, a setup program's whole file.
     /// `Ok(None)` when it carries none: it was built but not packaged.
     pub fn unpack(image: &[u8]) -> Result<Option<Self>, String> {
-        let Some(plain) = Self::decode(image)? else {
-            return Ok(None);
-        };
+        Self::decode(image)?.as_deref().map(Self::read_payload).transpose()
+    }
+
+    /// Unpacks an owned image, releasing it before copying files from the decoded payload.
+    pub fn unpack_owned(image: Vec<u8>) -> Result<Option<Self>, String> {
+        let plain = Self::decode(&image)?;
+        drop(image);
+        plain.as_deref().map(Self::read_payload).transpose()
+    }
+
+    fn read_payload(plain: &[u8]) -> Result<Self, String> {
         let mut files = Vec::new();
-        let version = Self::read(&plain, |name, bytes| files.push((name.to_owned(), bytes.to_vec())))
+        let version = Self::read(plain, |name, bytes| files.push((name.to_owned(), bytes.to_vec())))
             .ok_or_else(damaged)?;
-        Ok(Some(Self { version: version.to_owned(), files }))
+        Ok(Self { version: version.to_owned(), files })
     }
 
     /// Verifies the packaged bytes without making a second owned copy of the files.
