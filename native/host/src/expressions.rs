@@ -9,7 +9,8 @@
 //! of that one's callers the search is the one that calls it twice (once
 //! for unicode emojis, once for server emojis). It fills a `Vec` of results
 //! (`fn(out, ...) -> out`), each a fixed-size record whose size the search
-//! passes to its final collect (`push 8; pop rdx; mov r8d, size`).
+//! passes to its final collect (`push 8; pop rdx; mov r8d, size`, or since
+//! 2.0.101652 `mov qword [rsp + 0x20], size; mov r9d, 8`).
 //!
 //! Before mapping its matches to results the search sorts them and cuts
 //! them to the number the list shows, through a small function
@@ -22,7 +23,8 @@
 //! record, found where Phoenix consumes the results: a caller further up
 //! the search's chain collects them in place (`imul r8, [len], size`, then
 //! a call), and that collect's leftover-drop loop steps by the record size
-//! (`lea rdi, [rsi + size]`) around a call to it.
+//! around a call to it (`lea rdi, [rsi + size]` before the call, or since
+//! 2.0.101652 `add rbx, size` after it).
 //!
 //! A record starts with its kind (0 unicode, 1 a server's), the name as a
 //! `String` at 0x10, and the text the message gets as a `String` at 0x28:
@@ -270,18 +272,48 @@ fn find_search(image: &Image) -> Result<usize, String> {
     }
 }
 
-/// The result record's size: what the search's final collect is given.
+/// The fifth argument each call in `body` is given as an immediate
+/// (`mov qword [rsp + 0x20], imm`), by the call's address.
+fn fifth_immediates(body: &[iced_x86::Instruction]) -> BTreeMap<usize, u64> {
+    let mut fifth = None;
+    let mut found = BTreeMap::new();
+    for instruction in body {
+        if instruction.code() == Code::Mov_rm64_imm32
+            && instruction.memory_base() == Register::RSP
+            && instruction.memory_index() == Register::None
+            && instruction.memory_displacement64() == 0x20
+        {
+            fifth = Some(instruction.immediate(1));
+        } else if instruction.mnemonic() == Mnemonic::Call {
+            if let Some(value) = fifth.take() {
+                found.insert(instruction.ip() as usize, value);
+            }
+        }
+    }
+    found
+}
+
+/// The result record's size: what the search's final collect is given,
+/// as `with_capacity_in(capacity, 8, size)` or, on newer builds,
+/// `try_allocate_in(out, capacity, zeroed, 8, size)`.
 fn find_stride(image: &Image, search: usize) -> Result<usize, String> {
     let targets: BTreeSet<usize> = code::call_targets(image, search).ok_or("the emoji search is unreadable")?.into_iter().collect();
     let mut strides = BTreeSet::new();
     for target in targets {
         let Some(head) = image.read(target, 0x60) else { continue };
         let body: Vec<_> = code::instructions(head, target).collect();
+        let fifth = fifth_immediates(&body);
         for call in code::calls(&body) {
-            if let [_, code::Value::Immediate(8), code::Value::Immediate(size), _] = call.args {
-                if (0x80..=0x400).contains(&size) && size % 8 == 0 {
-                    strides.insert(size as usize);
-                }
+            let size = match call.args {
+                [_, code::Value::Immediate(8), code::Value::Immediate(size), _] => size,
+                [_, _, _, code::Value::Immediate(8)] => match fifth.get(&call.at) {
+                    Some(&size) => size,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if (0x80..=0x400).contains(&size) && size % 8 == 0 {
+                strides.insert(size as usize);
             }
         }
     }
@@ -322,6 +354,13 @@ fn steps_by(instruction: &iced_x86::Instruction, stride: usize) -> bool {
         && !instruction.is_ip_rel_memory_operand()
         && instruction.memory_index() == Register::None
         && instruction.memory_displacement64() == stride as u64
+}
+
+/// Whether `instruction` is `add reg, stride`.
+fn adds(instruction: &iced_x86::Instruction, stride: usize) -> bool {
+    instruction.code() == Code::Add_rm64_imm32
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.immediate(1) == stride as u64
 }
 
 /// Whether the function at `start` reads as the record's drop: it drops
@@ -384,10 +423,16 @@ fn find_drop(image: &Image, search: usize, stride: usize) -> Result<usize, Strin
         for leftover in leftovers {
             let Some(body) = code::function(image, leftover) else { continue };
             for (at, instruction) in body.iter().enumerate() {
-                if !steps_by(instruction, stride) {
+                let call = if steps_by(instruction, stride) {
+                    // The next record's address, then the drop of this one.
+                    body[at..].iter().take(8).find(|next| next.mnemonic() == Mnemonic::Call)
+                } else if adds(instruction, stride) {
+                    // Since 2.0.101652: the drop, then the step.
+                    body[at.saturating_sub(8)..at].iter().rev().find(|before| before.mnemonic() == Mnemonic::Call)
+                } else {
                     continue;
-                }
-                if let Some(call) = body[at..].iter().take(8).find(|next| next.mnemonic() == Mnemonic::Call)
+                };
+                if let Some(call) = call
                     && call.op0_kind() == OpKind::NearBranch64
                     && is_drop(image, call.near_branch64() as usize)
                 {

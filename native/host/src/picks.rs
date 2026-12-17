@@ -12,10 +12,13 @@
 //!
 //! The function is found by that insert: Phoenix's message box inserts the
 //! link from a small closure that checks whether the text ends with a space
-//! (`push 0x20; pop r8; call`) and inserts a one-byte `" "` (`lea rdx,
-//! [" "]; push 1; pop r8`) before the link. Of the functions that load that
-//! closure's vtable (the forum's new post box has one too), the pick is the
-//! one that tests a byte read from its first stack argument.
+//! (a call given `0x20` in `r8`) and, as its next call, inserts a one-byte
+//! text starting with a space (`rdx` a `lea` of it, `r8` 1) before the
+//! link. Builds before 2.0.101652 load those with `push; pop r8`, later
+//! ones with `mov r8d`, where the space may begin a longer text. Of the
+//! functions that load that closure's vtable (the forum's new post box has
+//! one too), the pick is the one that tests a byte read from its first
+//! stack argument.
 //!
 //! Stickers
 //!
@@ -33,9 +36,12 @@
 //! the click that lets it type.
 //!
 //! The check is found by its code (`sub rsp, 0x28; cmp dword [rcx], 1;
-//! jne; mov r8, rdx; mov rdx, [rcx + 8]; call; xor al, 1`); of its
-//! callers, the pick is the one that keeps its fourth argument's byte and
-//! ends in a jump to another function (the sticker's drop).
+//! jne; mov r8, rdx; mov rdx, [rcx + 8]; call; xor al, 1`). Since
+//! 2.0.101652 the pick inlines it: it tests the tag itself (`cmp dword
+//! [rcx], 1`) and makes the check's call. Of the functions whose first call
+//! is the check, or the check's call after that test, the pick is the one
+//! that keeps its fourth argument's byte and ends in a jump to another
+//! function (the sticker's drop).
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Register};
@@ -45,12 +51,15 @@ use std::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
-/// `lea rdx, [rip + text]; push 1; pop r8`: a one-byte `&str` in `rdx`, `r8`.
-const ONE_BYTE_TEXT: Pattern = Pattern::new("48 8D 15 ?? ?? ?? ?? 6A 01 41 58");
+/// `push 0x20; pop r8; call` or, since 2.0.101652, `mov r8d, 0x20; call`:
+/// a check for a trailing space.
+const SPACE_CHECKS: [Pattern; 2] = [Pattern::new("6A 20 41 58 E8"), Pattern::new("41 B8 20 00 00 00 E8")];
 /// Where a vtable's call methods sit, from its start.
 const CALL_SLOTS: [usize; 2] = [0x18, 0x20];
 /// Whether a chat pane has a channel it can send to.
 const CHANNEL_CHECK: Pattern = Pattern::new("48 83 EC 28 83 39 01 75 ?? 49 89 D0 48 8B 51 08 E8 ?? ?? ?? ?? 34 01");
+/// Where the check's call of its question is, from its start.
+const CHANNEL_CHECK_CALL: usize = 16;
 /// Where Discord serves stickers.
 const STICKER_LINK: &str = "https://media.discordapp.net/stickers/";
 
@@ -100,33 +109,36 @@ pub(crate) fn gif_available() -> Result<(), String> {
 /// The start of every function that inserts a space and then text into
 /// the message box.
 fn insert_closures(image: &Image) -> BTreeSet<usize> {
-    image
-        .scan(ONE_BYTE_TEXT)
-        .into_iter()
-        .filter(|&site| loads_a_space(image, site))
+    let starts: BTreeSet<usize> = SPACE_CHECKS
+        .iter()
+        .flat_map(|&pattern| image.scan(pattern))
         .filter_map(|site| image.function(site))
-        .filter(|&(start, _)| checks_for_a_space(image, start))
         .map(|(start, _)| start)
-        .collect()
+        .collect();
+    starts.into_iter().filter(|&start| loads_a_space(image, start) && checks_for_a_space(image, start)).collect()
 }
 
-/// Whether the `lea` at `site` loads a lone space.
-fn loads_a_space(image: &Image, site: usize) -> bool {
-    let Some(displacement) = image.read_u32(site + 3) else { return false };
-    let text = (site + 7).wrapping_add_signed(displacement as i32 as isize);
-    image.read(text, 1) == Some(b" ")
-}
-
-/// Whether the function at `start` checks for a trailing space and inserts
-/// a lone one.
-fn checks_for_a_space(image: &Image, start: usize) -> bool {
+/// Whether the function at `start` has a `lea rdx, [rip + text]` of a
+/// text starting with a space: a cheap look before decoding it.
+fn loads_a_space(image: &Image, start: usize) -> bool {
     let Some(bytes) = image.function_code(start) else { return false };
-    let contains = |pattern: &[u8]| bytes.windows(pattern.len()).any(|window| window == pattern);
-    let one_space = bytes.windows(11).enumerate().any(|(at, window)| {
-        window[..3] == [0x48, 0x8d, 0x15] && window[7..] == [0x6a, 0x01, 0x41, 0x58] && loads_a_space(image, start + at)
-    });
-    // `push 0x20; pop r8; call`: a check for a trailing space.
-    contains(&[0x6a, 0x20, 0x41, 0x58, 0xe8]) && one_space
+    bytes.windows(7).enumerate().any(|(at, window)| {
+        window[..3] == [0x48, 0x8d, 0x15] && {
+            let displacement = i32::from_le_bytes([window[3], window[4], window[5], window[6]]);
+            image.read((start + at + 7).wrapping_add_signed(displacement as isize), 1) == Some(b" ")
+        }
+    })
+}
+
+/// Whether the function at `start` checks for a trailing space and, as
+/// its next call, inserts a one-byte text that is a space.
+fn checks_for_a_space(image: &Image, start: usize) -> bool {
+    let Some(body) = code::function(image, start) else { return false };
+    let calls = code::calls(&body);
+    calls.windows(2).any(|pair| {
+        pair[0].args[2] == code::Value::Immediate(0x20)
+            && matches!(pair[1].args, [_, code::Value::Static(text), code::Value::Immediate(1), _] if image.read(text, 1) == Some(b" "))
+    })
 }
 
 /// Every function that loads a vtable calling one of `closures`.
@@ -270,14 +282,43 @@ fn reads_as_sticker_pick(image: &Image, start: usize) -> bool {
     keeps_flag && tail_call
 }
 
+/// What each can-send check asks, with the channel: whether it cannot be
+/// sent to.
+fn check_questions(image: &Image, checks: &BTreeSet<usize>) -> BTreeSet<usize> {
+    checks.iter().filter_map(|&check| image.call_target(check + CHANNEL_CHECK_CALL)).collect()
+}
+
+/// Whether the function at `start` first asks whether the pane can send:
+/// through the check, or, since 2.0.101652, with the check inlined (`cmp
+/// dword [rcx], 1` on the pane's channel tag, then its question).
+fn asks_whether_it_can_send(image: &Image, start: usize, checks: &BTreeSet<usize>, questions: &BTreeSet<usize>) -> bool {
+    let Some(body) = code::function(image, start) else { return false };
+    let Some(first) = body.iter().take(32).position(|instruction| instruction.code() == Code::Call_rel32_64) else { return false };
+    let target = body[first].near_branch64() as usize;
+    let tests_the_tag = body[..first].iter().any(|instruction| {
+        instruction.code() == Code::Cmp_rm32_imm8
+            && instruction.op0_kind() == iced_x86::OpKind::Memory
+            && instruction.memory_base() == Register::RCX
+            && instruction.memory_index() == Register::None
+            && instruction.memory_displacement64() == 0
+            && instruction.immediate(1) == 1
+    });
+    checks.contains(&target) || (questions.contains(&target) && tests_the_tag)
+}
+
 fn find_sticker_pick(image: &Image) -> Site {
-    let checks: Vec<usize> = channel_checks(image).into_iter().collect();
+    let checks = channel_checks(image);
     if checks.is_empty() {
         return Err("found no chat pane send check".into());
     }
+    let questions = check_questions(image, &checks);
+    let asked: Vec<usize> = checks.iter().chain(&questions).copied().collect();
     let callers: BTreeSet<usize> =
-        image.call_references(&checks).into_iter().filter_map(|(_, site)| image.function(site)).map(|(start, _)| start).collect();
-    let picks: Vec<usize> = callers.into_iter().filter(|&caller| reads_as_sticker_pick(image, caller)).collect();
+        image.call_references(&asked).into_iter().filter_map(|(_, site)| image.function(site)).map(|(start, _)| start).collect();
+    let picks: Vec<usize> = callers
+        .into_iter()
+        .filter(|&caller| asks_whether_it_can_send(image, caller, &checks, &questions) && reads_as_sticker_pick(image, caller))
+        .collect();
     match picks[..] {
         [pick] => Ok(pick),
         _ => Err(format!("found {} sticker picks, not 1", picks.len())),
@@ -290,9 +331,12 @@ fn find_stickers(image: &Image) -> Vec<Site> {
 
 fn check_stickers(image: &Image, sites: &[usize]) -> Result<(), String> {
     let [pick] = sites[..] else { return Err("sticker picks have 1 site".into()) };
-    let checks: BTreeSet<usize> = channel_checks(image);
-    let calls_check = code::call_targets(image, pick).is_some_and(|targets| targets.iter().any(|target| checks.contains(target)));
-    if image.function(pick).map(|(start, _)| start) != Some(pick) || !calls_check || !reads_as_sticker_pick(image, pick) {
+    let checks = channel_checks(image);
+    let questions = check_questions(image, &checks);
+    if image.function(pick).map(|(start, _)| start) != Some(pick)
+        || !asks_whether_it_can_send(image, pick, &checks, &questions)
+        || !reads_as_sticker_pick(image, pick)
+    {
         return Err("the sticker pick changed".into());
     }
     Ok(())
