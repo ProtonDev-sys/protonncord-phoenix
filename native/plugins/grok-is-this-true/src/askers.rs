@@ -17,18 +17,20 @@ pub struct Asker {
     pub backend: Backend,
     /// Empty for the backend's usual one.
     pub model: String,
-    /// Whether it may use its tools and the user's MCP servers, for a tool
+    /// Whether it may run commands and the MCP servers chosen, for a tool
     /// on this PC.
     pub act: bool,
+    /// How hard it thinks, as the backends take it: low, medium or high.
+    pub effort: &'static str,
 }
 
 impl Asker {
     pub fn new(keyword: &str, backend: Backend) -> Self {
-        Self { keyword: keyword.to_owned(), backend, model: String::new(), act: false }
+        Self { keyword: keyword.to_owned(), backend, model: String::new(), act: false, effort: "low" }
     }
 
     fn json(&self) -> Value {
-        json!({"keyword": self.keyword, "backend": self.backend.name(), "model": self.model, "act": self.act})
+        json!({"keyword": self.keyword, "backend": self.backend.name(), "model": self.model, "act": self.act, "effort": self.effort})
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -37,6 +39,9 @@ impl Asker {
             backend: Backend::named(value["backend"].as_str().unwrap_or_default()),
             model: value["model"].as_str().unwrap_or_default().trim().to_owned(),
             act: value["act"] == true,
+            // Quick unless another was chosen: askers kept before there was
+            // a choice answered at low effort.
+            effort: crate::backends::effort(value["effort"].as_str().unwrap_or_default()),
         })
     }
 
@@ -177,6 +182,7 @@ mod tests {
         let mut list = askers();
         list[1].model = "claude-sonnet-5-5".into();
         list[1].act = true;
+        list[2].effort = "high";
         assert_eq!(read(write(&list).as_bytes()), Some(list));
         assert_eq!(read(b"not json"), None);
         assert_eq!(keyword("  @my,\n  bot  "), "@my bot");

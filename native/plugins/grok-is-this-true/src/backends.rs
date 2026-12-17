@@ -7,6 +7,15 @@
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+/// How hard a model thinks, as the page names it and as the backends take
+/// it: quick answers come soonest.
+pub const EFFORTS: &[(&str, &str)] = &[("Quick", "low"), ("Balanced", "medium"), ("Deep", "high")];
+
+/// The effort `word` names, as the backends take it; low for anything else.
+pub fn effort(word: &str) -> &'static str {
+    EFFORTS.iter().map(|(_, effort)| *effort).find(|effort| *effort == word).unwrap_or("low")
+}
+
 /// The ways of answering, in the order the page lists them.
 pub const NAMES: &[&str] = &[
     "Claude Code",
@@ -84,6 +93,12 @@ impl Backend {
         }
     }
 
+    /// Whether how hard it thinks can be chosen. Grok's models think as
+    /// they do: the Grok CLI ignores an effort and xAI's take none.
+    pub fn thinks(self) -> bool {
+        !matches!(self, Self::GrokCli | Self::Xai)
+    }
+
     /// Whether it is shown the pictures in the message replied to.
     pub fn sees_images(self) -> bool {
         !matches!(self, Self::GrokCli)
@@ -129,9 +144,14 @@ pub struct Prompt {
     pub web: bool,
     /// Empty for the backend's own.
     pub model: String,
-    /// Whether a tool on this PC may use its tools and the user's MCP
-    /// servers first.
+    /// Whether a tool on this PC may run commands and the MCP servers
+    /// chosen first.
     pub act: bool,
+    /// How hard it thinks: low, medium or high.
+    pub effort: &'static str,
+    /// For one that acts, the arguments that keep it to the MCP servers
+    /// the user chose.
+    pub servers: Vec<String>,
 }
 
 impl Prompt {
@@ -171,7 +191,7 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
             HttpRequest {
                 url: "https://api.anthropic.com/v1/messages".into(),
                 headers: vec![("x-api-key", key.to_owned()), ("anthropic-version", "2026-10-21".into()), json_type],
-                body: anthropic_body(&model, &prompt.system, &[json!({"role": "user", "content": content})], prompt.web)
+                body: anthropic_body(&model, &prompt.system, &[json!({"role": "user", "content": content})], prompt.web, prompt.effort)
                     .to_string(),
             }
         }
@@ -186,6 +206,11 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
             });
             if prompt.web {
                 body["tools"] = json!([{"type": "web_search"}]);
+            }
+            // Only OpenAI's reasoning models take an effort; xAI's take none.
+            let reasons = model.starts_with("gpt-5") || model.starts_with('o') && model[1..].starts_with(|c: char| c.is_ascii_digit());
+            if backend == Backend::OpenAi && reasons {
+                body["reasoning"] = json!({"effort": prompt.effort});
             }
             let host = if backend == Backend::OpenAi { "api.openai.com" } else { "api.x.ai" };
             HttpRequest {
@@ -205,6 +230,9 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
             if prompt.web {
                 body["plugins"] = json!([{"id": "web"}]);
             }
+            // OpenRouter passes it to a model that reasons, and drops it
+            // for one that does not.
+            body["reasoning"] = json!({"effort": prompt.effort});
             HttpRequest {
                 url: "https://openrouter.ai/api/v1/chat/completions".into(),
                 headers: vec![("Authorization", format!("Bearer {key}")), json_type],
@@ -224,6 +252,19 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
             if prompt.web {
                 body["tools"] = json!([{"google_search": {}}]);
             }
+            // Gemini 2.5 thinks within a budget of tokens; later models by a
+            // level, low or high.
+            if model.starts_with("gemini-2.5") {
+                let budget = match prompt.effort {
+                    "high" => 16384,
+                    "medium" => 4096,
+                    _ => 512,
+                };
+                body["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": budget});
+            } else if model.starts_with("gemini-") && !model.starts_with("gemini-1") && !model.starts_with("gemini-2") {
+                let level = if prompt.effort == "low" { "low" } else { "high" };
+                body["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": level});
+            }
             // The model is part of the path: only what a model's name can be.
             if model.is_empty() || !model.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')) {
                 return None;
@@ -239,15 +280,14 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
 }
 
 /// The body of a Messages API request.
-pub fn anthropic_body(model: &str, system: &str, messages: &[Value], web: bool) -> Value {
+pub fn anthropic_body(model: &str, system: &str, messages: &[Value], web: bool, effort: &str) -> Value {
     let mut body = json!({"model": model, "max_tokens": 4096, "system": system, "messages": messages});
-    // The fifth generation answers a short reply best at low effort; older
-    // models do not all take it.
+    // The fifth generation takes an effort; older models do not all take it.
     if ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5"]
         .iter()
         .any(|family| model.starts_with(family))
     {
-        body["output_config"] = json!({"effort": "low"});
+        body["output_config"] = json!({"effort": effort});
     }
     if web {
         let older = model.starts_with("claude-3") || model.contains("-4-5") || model.contains("-4-1") || model.starts_with("claude-opus-4-0") || model.starts_with("claude-sonnet-4-0");
@@ -339,7 +379,7 @@ pub const SYSTEM_FILE: &str = "answer-instructions.txt";
 /// How a tool on this PC is run. Unless it may act, none of them gets a
 /// tool that reaches the PC: no shell, no files, no MCP servers, nothing of
 /// the user's own settings that could add them; at most a web search. One
-/// that may act has its usual tools and the user's MCP servers, each step
+/// that may act has a shell, and the MCP servers the user chose, each step
 /// approved by its own automatic review, which is told what the user asked.
 /// What it is asked goes in on its input, never on its command line.
 pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
@@ -360,10 +400,19 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 "--verbose",
                 "--append-system-prompt-file",
                 SYSTEM_FILE,
+                "--effort",
+                prompt.effort,
+                // A shell and a reader are enough to act; each tool more is
+                // more to read before every answer.
+                "--tools",
+                if prompt.web { "Bash,PowerShell,Read,WebSearch,WebFetch" } else { "Bash,PowerShell,Read" },
             ]);
-            if !prompt.web {
-                arguments.extend(["--disallowed-tools".to_owned(), "WebSearch,WebFetch".to_owned()]);
+            // A search is asked for, not a permission prompt answered:
+            // nobody is there to answer one.
+            if prompt.web {
+                arguments.extend(["--allowedTools".to_owned(), "WebSearch,WebFetch".to_owned()]);
             }
+            arguments.extend(prompt.servers.iter().cloned());
             if !prompt.model.is_empty() {
                 arguments.extend(["--model".to_owned(), prompt.model.clone()]);
             }
@@ -384,7 +433,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 "--tools",
                 if prompt.web { "WebSearch" } else { "" },
                 "--effort",
-                "low",
+                prompt.effort,
                 "--input-format",
                 "stream-json",
                 "--output-format",
@@ -393,6 +442,11 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 "--system-prompt-file",
                 SYSTEM_FILE,
             ]);
+            // The search the tool list names must also be allowed: with
+            // nobody to answer a permission prompt, it is refused otherwise.
+            if prompt.web {
+                arguments.extend(["--allowedTools".to_owned(), "WebSearch".to_owned()]);
+            }
             if !prompt.model.is_empty() {
                 arguments.extend(["--model".to_owned(), prompt.model.clone()]);
             }
@@ -404,8 +458,11 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
         }
         Backend::Codex => {
             let mut arguments = if prompt.act {
-                // Its own settings and MCP servers, each step reviewed.
-                owned(&["exec", "--skip-git-repo-check", "--ephemeral", "--approve-for-me", "--color", "never"])
+                // Its own settings, each step reviewed; of its MCP servers, the
+                // ones chosen only.
+                let mut arguments = owned(&["exec", "--skip-git-repo-check", "--ephemeral", "--approve-for-me", "--color", "never"]);
+                arguments.extend(prompt.servers.iter().cloned());
+                arguments
             } else {
                 let mut arguments = owned(&[
                     "exec",
@@ -424,6 +481,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 arguments
             };
             arguments.extend(["-c".to_owned(), format!("web_search='{}'", if prompt.web { "live" } else { "disabled" })]);
+            arguments.extend(["-c".to_owned(), format!("model_reasoning_effort='{}'", prompt.effort)]);
             if !prompt.model.is_empty() {
                 arguments.extend(["-m".to_owned(), prompt.model.clone()]);
             }
@@ -483,6 +541,13 @@ fn claude_input(prompt: &Prompt) -> Vec<u8> {
     format!("{line}\n").into_bytes()
 }
 
+/// What follows the last blank line of `text`.
+fn last_paragraph(text: &str) -> &str {
+    let text = text.trim();
+    let normalised = text.rfind("\n\n").or_else(|| text.rfind("\r\n\r\n"));
+    normalised.map_or(text, |at| text[at..].trim())
+}
+
 /// Reads what a tool on this PC printed.
 pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> Result<String, String> {
     let output = String::from_utf8_lossy(output);
@@ -512,6 +577,9 @@ pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> R
                 None => return Err(format!("Claude Code: {}", complaint())),
             }
         }
+        // The Grok CLI may say what it is about to do before it answers:
+        // the answer is what it printed last.
+        Backend::GrokCli => last_paragraph(&output).to_owned(),
         _ => output.trim().to_owned(),
     };
     if text.trim().is_empty() {
@@ -535,6 +603,8 @@ mod tests {
             web,
             model: String::new(),
             act: false,
+            effort: "low",
+            servers: Vec::new(),
         }
     }
 
@@ -558,10 +628,12 @@ mod tests {
         let content = &body["messages"][0]["content"];
         assert_eq!(content[0]["source"]["data"], "AQID");
         assert_eq!(content[1]["text"], "who is this");
-        let older: Value = anthropic_body("claude-haiku-4-5", "s", &[], true);
+        let deep: Value = serde_json::from_str(&http_request(Backend::Anthropic, &Prompt { effort: "high", ..prompt(false) }, "k").unwrap().body).unwrap();
+        assert_eq!(deep["output_config"]["effort"], "high");
+        let older: Value = anthropic_body("claude-haiku-4-5", "s", &[], true, "low");
         assert_eq!(older["tools"][0]["type"], "web_search_20250305");
         assert!(older.get("output_config").is_none());
-        assert!(anthropic_body("claude-opus-5-5", "s", &[], false).get("tools").is_none());
+        assert!(anthropic_body("claude-opus-5-5", "s", &[], false, "low").get("tools").is_none());
     }
 
     #[test]
@@ -640,19 +712,21 @@ mod tests {
 
     #[test]
     fn a_tool_that_may_act_has_its_tools_and_its_own_review() {
-        let acting = |backend, web| tool_run(backend, &Prompt { act: true, ..prompt(web) }).unwrap();
+        let servers = vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()];
+        let acting = |backend, web| tool_run(backend, &Prompt { act: true, servers: servers.clone(), ..prompt(web) }).unwrap();
         let claude = acting(Backend::ClaudeCode, false);
         let joined = claude.arguments.join(" ");
-        for needed in ["--permission-mode auto", "--permission-prompts none", "--append-system-prompt-file", "--disallowed-tools WebSearch,WebFetch"] {
+        for needed in ["--permission-mode auto", "--permission-prompts none", "--append-system-prompt-file", "--tools Bash,PowerShell,Read --restricted"] {
             assert!(joined.contains(needed), "{needed}");
         }
-        for gone in ["--restricted", "--strict-mcp-config", "--tools", "--system-prompt-file"] {
+        for gone in ["--system-prompt-file", "--allowedTools"] {
             assert!(!claude.arguments.iter().any(|argument| argument == gone), "{gone}");
         }
         assert!(!joined.contains("who is this"), "the question is not on the command line");
-        assert!(!acting(Backend::ClaudeCode, true).arguments.join(" ").contains("--disallowed-tools"));
+        let searching = acting(Backend::ClaudeCode, true).arguments.join(" ");
+        assert!(searching.contains("--tools Bash,PowerShell,Read,WebSearch,WebFetch") && searching.contains("--allowedTools WebSearch,WebFetch"));
         let codex = acting(Backend::Codex, true).arguments.join(" ");
-        assert!(codex.contains("--approve-for-me") && !codex.contains("--ignore-user-config") && !codex.contains("--disable"));
+        assert!(codex.contains("--approve-for-me") && !codex.contains("--ignore-user-config") && !codex.contains("--disable shell_tool"));
         let grok = acting(Backend::GrokCli, true).arguments;
         assert!(grok.join(" ").contains("--permission-mode auto") && !grok.contains(&"--tools".to_owned()));
     }
@@ -670,5 +744,7 @@ mod tests {
             Err("Codex: ERROR: You've hit your usage limit.".into())
         );
         assert_eq!(read_tool(Backend::GrokCli, 0, b"Three words here.\n", b""), Ok("Three words here.".into()));
+        let preamble = b"I'll check whether that is true first.\n\nnah thats not true\n";
+        assert_eq!(read_tool(Backend::GrokCli, 0, preamble, b""), Ok("nah thats not true".into()));
     }
 }

@@ -7,18 +7,20 @@
 //! Each keyword has its own backend and model: Claude Code, Codex or the
 //! Grok CLI installed on this PC, signed in with the user's own
 //! subscription, or the API of Anthropic, OpenAI, xAI, OpenRouter or Google
-//! with their own key. A tool on this PC may be let act first, with its own
-//! tools and the user's MCP servers. The page asks a keyword about the open
-//! conversation without sending anything, to try it.
+//! with their own key. A tool on this PC may be let act first, with a shell
+//! and the MCP servers the user switches on. The page asks a keyword about
+//! the open conversation without sending anything, to try it.
 
 mod askers;
 mod backends;
 mod context;
 mod models;
+mod servers;
 
 use askers::Asker;
 use backends::{Answer, Backend, Image, Prompt};
 use models::Listing;
+use servers::Servers;
 use protoncord_phoenix_api::{
     DENIED, Host, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT,
     UNSUPPORTED, export_plugin,
@@ -49,6 +51,8 @@ const OPTIONS: &[Opt] = &[
 /// Where the askers are kept, and the models each backend listed.
 const ASKERS: &str = "askers";
 const MODELS: &str = "models";
+/// Where each tool's MCP servers are kept, and those switched on.
+const SERVERS: &str = "servers";
 /// Where the options of before askers were kept.
 const OLD_OPTIONS: &str = "options";
 /// Where the API keys are kept, sealed for this plugin.
@@ -101,6 +105,12 @@ struct State {
     listing: Mutex<HashSet<Backend>>,
     /// What each asker's model dropdown listed when the page was shown.
     shown: Mutex<Vec<Vec<String>>>,
+    /// Each tool's MCP servers, why they could not be listed, the tools
+    /// listing them, and the names the page showed.
+    servers: Mutex<HashMap<Backend, Servers>>,
+    unserved: Mutex<HashMap<Backend, String>>,
+    finding: Mutex<HashSet<Backend>>,
+    shown_servers: Mutex<HashMap<Backend, Vec<String>>>,
     /// What the page says of the last answer.
     status: Mutex<String>,
     trial: Mutex<Trial>,
@@ -148,6 +158,13 @@ fn asker_row(id: &str) -> Option<(usize, &str)> {
 fn backend_row(id: &str, prefix: &str) -> Option<Backend> {
     let at: usize = id.strip_prefix(prefix)?.parse().ok()?;
     backends::NAMES.get(at).map(|name| Backend::named(name))
+}
+
+/// A server's switch, `mcp.0.3`, as its tool and its place in the list.
+fn server_row(id: &str) -> Option<(Backend, usize)> {
+    let (backend, at) = id.strip_prefix("mcp.")?.split_once('.')?;
+    let backend = backends::NAMES.get(backend.parse::<usize>().ok()?).map(|name| Backend::named(name))?;
+    Some((backend, at.parse().ok()?))
 }
 
 /// What a tool's run failing means for the user.
@@ -201,6 +218,98 @@ impl State {
                 Some((backend, models.into_iter().filter(|model| models::plain(model)).collect()))
             })
             .collect()
+    }
+
+    fn load_servers(host: Host) -> HashMap<Backend, Servers> {
+        let read = host.storage().and_then(|storage| storage.begin_read(SERVERS)).ok();
+        [Backend::ClaudeCode, Backend::Codex]
+            .into_iter()
+            .filter_map(|backend| Some((backend, Servers::read(&read.as_ref()?.get(backend.name()).ok()??))))
+            .collect()
+    }
+
+    fn servers(&self, backend: Backend) -> Servers {
+        self.servers.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned().unwrap_or_default()
+    }
+
+    /// Changes a tool's servers and keeps them.
+    fn change_servers(&self, backend: Backend, change: impl FnOnce(&mut Servers)) -> Result<(), Status> {
+        let mut all = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
+        let servers = all.entry(backend).or_default();
+        change(servers);
+        let text = servers.write();
+        drop(all);
+        let mut write = self.host.storage()?.begin_write(SERVERS)?;
+        write.put(backend.name(), text.as_bytes())?;
+        write.commit()
+    }
+
+    /// The tools with MCP servers that some keyword lets act.
+    fn acting_tools(&self) -> Vec<Backend> {
+        let mut tools: Vec<Backend> = self
+            .askers()
+            .iter()
+            .filter(|asker| asker.acts() && servers::listing(asker.backend).is_some())
+            .map(|asker| asker.backend)
+            .collect();
+        tools.sort_by_key(|backend| *backend as usize);
+        tools.dedup();
+        tools
+    }
+
+    /// Lists a tool's MCP servers and keeps the names.
+    fn list_servers_now(&self, backend: Backend) -> Result<Vec<String>, String> {
+        let program = backend.program().unwrap_or_default();
+        let arguments = servers::listing(backend).ok_or("It has no MCP servers")?;
+        let desktop = self.host.desktop().map_err(|_| format!("Allow Programs ({program}) first"))?;
+        let ran = desktop
+            .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
+            .map_err(|status| run_failed(backend, program, status))?;
+        if ran.exit_code != 0 {
+            return Err(backends::read_tool(backend, ran.exit_code, b"", &ran.errors).unwrap_err());
+        }
+        let found = servers::read_listed(backend, &ran.output);
+        let _ = self.change_servers(backend, |servers| servers.found.clone_from(&found));
+        self.unserved.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
+        Ok(found)
+    }
+
+    /// Lists a tool's MCP servers in the background, and shows them.
+    fn list_servers(&self, backend: Backend) {
+        let Some(state) = self.me.upgrade() else { return };
+        if servers::listing(backend).is_none() || !self.finding.lock().unwrap_or_else(PoisonError::into_inner).insert(backend) {
+            return;
+        }
+        let spawned = self.host.tasks().and_then(|tasks| {
+            tasks.spawn(move || {
+                if let Err(why) = state.list_servers_now(backend) {
+                    state.unserved.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, why);
+                }
+                state.finding.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
+                let _ = state.show();
+            })
+        });
+        match spawned {
+            Ok(task) => task.detach(),
+            Err(_) => {
+                self.finding.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
+            }
+        }
+    }
+
+    /// The arguments that keep a run that acts to the servers chosen. The
+    /// servers are listed again first, so that one added since is not let
+    /// in; Claude Code with none chosen needs no list.
+    fn server_arguments(&self, backend: Backend) -> Result<Vec<String>, String> {
+        if servers::listing(backend).is_none() {
+            return Ok(Vec::new());
+        }
+        let chosen = self.servers(backend).chosen;
+        if backend == Backend::ClaudeCode && chosen.is_empty() {
+            return Ok(servers::arguments(backend, &[], &[]));
+        }
+        let listed = self.list_servers_now(backend).map_err(|why| format!("Its MCP servers could not be listed: {why}"))?;
+        Ok(servers::arguments(backend, &listed, &chosen))
     }
 
     /// Changes the askers, keeps them and shows the page again.
@@ -303,11 +412,20 @@ impl State {
                 });
             }
             shown.push(choices);
+            if asker.backend.thinks() {
+                lead.push(Row::Choice {
+                    id: format!("a{at}.effort"),
+                    title: "Thinking".into(),
+                    subtitle: "Deeper answers take longer".into(),
+                    options: backends::EFFORTS.iter().map(|(name, _)| (*name).to_owned()).collect(),
+                    chosen: backends::EFFORTS.iter().position(|(_, effort)| *effort == asker.effort).unwrap_or(0),
+                });
+            }
             if asker.backend.program().is_some() {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
                     title: "Let it act".into(),
-                    subtitle: "It may use its tools and your MCP servers first, its auto mode approving each step. People in the chat can try to steer it".into(),
+                    subtitle: "It may run commands, and use the MCP servers you switch on, first, its auto mode approving each step. People in the chat can try to steer it".into(),
                     checked: asker.act,
                 });
             }
@@ -363,8 +481,38 @@ impl State {
             }
         }
 
+        let mut extra = Vec::new();
+        let mut shown_servers = HashMap::new();
+        for backend in self.acting_tools() {
+            let servers = self.servers(backend);
+            extra.push(Row::Section {
+                title: format!("{}'s MCP servers", backend.name()),
+                subtitle: "For keywords that act. Each stays off until you switch it on".into(),
+            });
+            let unserved = self.unserved.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned();
+            if servers.found.is_empty() {
+                let said = if self.finding.lock().unwrap_or_else(PoisonError::into_inner).contains(&backend) {
+                    "Finding them…".to_owned()
+                } else {
+                    unserved.unwrap_or_else(|| format!("{} lists none", backend.name()))
+                };
+                extra.push(Row::Text { title: "None yet".into(), subtitle: said });
+            }
+            let names: Vec<String> = servers.found.iter().take(servers::MOST).cloned().collect();
+            for (at, name) in names.iter().enumerate() {
+                extra.push(Row::Switch {
+                    id: format!("mcp.{}.{at}", backend as usize),
+                    title: name.clone(),
+                    subtitle: String::new(),
+                    checked: servers.chosen.contains(name),
+                });
+            }
+            shown_servers.insert(backend, names);
+        }
+        *self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner) = shown_servers;
+
         let trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut extra = vec![
+        extra.extend([
             Row::Section {
                 title: "Try it".into(),
                 subtitle: "Asks about the conversation you have open. The answer shows here and nothing is sent".into(),
@@ -382,7 +530,7 @@ impl State {
                 subtitle: String::new(),
                 label: "Ask".into(),
             },
-        ];
+        ]);
         if !trial.title.is_empty() {
             extra.push(Row::Text { title: trial.title.clone(), subtitle: trial.answer.clone() });
         }
@@ -402,6 +550,9 @@ impl State {
             typed.and_then(|typed| self.save_key(backend, typed.trim())).map(|()| self.list_models(backend))
         } else if let Some(backend) = backend_row(id, "forget.") {
             self.save_key(backend, "")
+        } else if let Some((backend, at)) = server_row(id) {
+            let name = self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).and_then(|names| names.get(at).cloned());
+            name.map_or(Ok(()), |name| self.change_servers(backend, |servers| servers.choose(&name, value != 0)))
         } else {
             match id {
                 "add" => self.change(|askers| {
@@ -455,6 +606,11 @@ impl State {
                     }
                 }
                 "act" => askers[at].act = value != 0,
+                "effort" => {
+                    if let Some((_, effort)) = backends::EFFORTS.get(usize::from(value)) {
+                        askers[at].effort = effort;
+                    }
+                }
                 "remove" if askers.len() > 1 => {
                     askers.remove(at);
                 }
@@ -463,6 +619,12 @@ impl State {
         })?;
         if let Some(backend) = listed {
             self.list_models(backend);
+        }
+        // A tool let act lists its servers, for the page to show.
+        if matches!(field, "act" | "backend") {
+            for backend in self.acting_tools() {
+                self.list_servers(backend);
+            }
         }
         Ok(())
     }
@@ -829,7 +991,16 @@ impl State {
                 system.push_str(context::T3_CODE);
             }
         }
-        let prompt = Prompt { system, text, images, web: self.options.on("web"), model: job.asker.model.clone(), act };
+        let prompt = Prompt {
+            system,
+            text,
+            images,
+            web: self.options.on("web"),
+            model: job.asker.model.clone(),
+            act,
+            effort: job.asker.effort,
+            servers: if act { self.server_arguments(backend)? } else { Vec::new() },
+        };
         Ok((prompt, my_name))
     }
 
@@ -859,7 +1030,7 @@ impl State {
                     let mut messages = sent["messages"].as_array().cloned().unwrap_or_default();
                     messages.push(json!({"role": "assistant", "content": content}));
                     let model = sent["model"].as_str().unwrap_or_default();
-                    request.body = backends::anthropic_body(model, &prompt.system, &messages, prompt.web).to_string();
+                    request.body = backends::anthropic_body(model, &prompt.system, &messages, prompt.web, prompt.effort).to_string();
                 }
             }
         }
@@ -902,6 +1073,10 @@ impl Plugin for GrokIsThisTrue {
             unlisted: Mutex::new(HashMap::new()),
             listing: Mutex::new(HashSet::new()),
             shown: Mutex::new(Vec::new()),
+            servers: Mutex::new(State::load_servers(host)),
+            unserved: Mutex::new(HashMap::new()),
+            finding: Mutex::new(HashSet::new()),
+            shown_servers: Mutex::new(HashMap::new()),
             status: Mutex::new(String::new()),
             trial: Mutex::new(Trial::default()),
             busy: Mutex::new(HashSet::new()),
@@ -921,6 +1096,9 @@ impl Plugin for GrokIsThisTrue {
         used.dedup();
         for backend in used {
             self.0.list_models(backend);
+        }
+        for backend in self.0.acting_tools() {
+            self.0.list_servers(backend);
         }
         let state = Arc::clone(&self.0);
         self.0.host.send_hooks()?.set(move |outgoing| {
@@ -945,7 +1123,7 @@ export_plugin! {
     type: GrokIsThisTrue,
     id: "protonncord.grok-is-this-true",
     name: "GrokIsThisTrue",
-    version: "0.2.0",
+    version: "0.3.0",
     capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation"]
 }
 
@@ -971,5 +1149,7 @@ mod tests {
         assert_eq!(backend_row("forget.7", "forget."), Some(Backend::Gemini));
         assert_eq!(backend_row("key.99", "key."), None);
         assert_eq!(backend_row("keywords", "key."), None);
+        assert_eq!(server_row("mcp.0.3"), Some((Backend::ClaudeCode, 3)));
+        assert_eq!(server_row("mcp.x.3"), None);
     }
 }
