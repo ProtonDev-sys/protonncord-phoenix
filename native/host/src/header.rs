@@ -229,6 +229,32 @@ fn lea_argument(body: &[Instruction], index: usize, register: Register) -> Optio
     None
 }
 
+/// An `Arc<str>` clone inlined at `index` (2.0.101652):
+/// `mov r,[base+off]; lock inc qword [r]; jle; mov _,[base+off+8]`.
+/// Returns `(base, off)`.
+fn inlined_arc_str_clone(body: &[Instruction], index: usize) -> Option<(Register, usize)> {
+    let load = &body[index];
+    if load.code() != Code::Mov_r64_rm64
+        || load.memory_index() != Register::None
+        || load.is_ip_rel_memory_operand()
+        || matches!(load.memory_base(), Register::None | Register::RSP | Register::RBP)
+    {
+        return None;
+    }
+    let (pointer, base, offset) = (load.op0_register(), load.memory_base(), load.memory_displacement64() as usize);
+    let after = &body[index + 1..(index + 4).min(body.len())];
+    let increment = after.iter().position(|next| {
+        next.code() == Code::Inc_rm64 && next.has_lock_prefix() && is_mem(next, pointer, 0)
+    })?;
+    if after[..increment].iter().any(|next| next.op_count() > 0 && next.op0_kind() == OpKind::Register && next.op0_register().full_register() == pointer) {
+        return None;
+    }
+    let rest = &body[index + 2 + increment..(index + 6 + increment).min(body.len())];
+    rest.iter()
+        .any(|next| next.code() == Code::Mov_r64_rm64 && is_mem(next, base, offset + 8))
+        .then_some((base, offset))
+}
+
 /// Whether `function` clones a `String`: it reads the length at
 /// `[rdx+0x10]` and allocates it with an alignment of 1.
 fn is_string_clone(image: &Image, function: usize) -> bool {
@@ -326,6 +352,12 @@ pub(crate) fn closure_layout(image: &Image, function: usize) -> Result<Layout, S
     let mut names = Vec::new();
     let mut times = Vec::new();
     for (index, instruction) in body.iter().enumerate() {
+        if let Some((base, offset)) = inlined_arc_str_clone(&body, index)
+            && let Some(&slot) = env.get(&base)
+        {
+            names.push((slot, offset));
+            continue;
+        }
         if instruction.mnemonic() != Mnemonic::Call || instruction.op0_kind() != OpKind::NearBranch64 {
             continue;
         }
