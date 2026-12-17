@@ -232,7 +232,8 @@ pub(super) fn published(id: &str, page: &ExtensionPage, heard: bool) -> Vec<(Str
 /// The page plugin `id` last published, as it is to be shown while the
 /// plugin is not running.
 pub(super) fn page(id: &str) -> Option<ExtensionPage> {
-    update(id, |entry| entry.as_ref().map(Remembered::shown))
+    let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+    pages.entry(id.to_owned()).or_insert_with(|| read(id)).as_ref().map(Remembered::shown)
 }
 
 /// Makes `change` to what is remembered of plugin `id`'s page while the
