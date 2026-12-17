@@ -104,6 +104,8 @@ pub struct Options {
     notice: Mutex<String>,
     /// The plugin's own rows after the options, as last published.
     extra: Mutex<Vec<Row>>,
+    /// The plugin's own rows before the options.
+    lead: Mutex<Vec<Row>>,
 }
 
 /// An owned settings row, kept to publish the page again.
@@ -116,11 +118,27 @@ pub enum Row {
     /// A text field the plugin answers itself, through its handler and
     /// `input_text`. A secret one never shows what it holds.
     Input { id: String, title: String, subtitle: String, value: String, secret: bool },
+    /// A dropdown the plugin answers itself: its handler is given the
+    /// number of the option picked. 2 to [`MAX_CHOICES`] options of up to
+    /// 60 characters, or the host refuses the page.
+    Choice { id: String, title: String, subtitle: String, options: Vec<String>, chosen: usize },
 }
 
 impl Row {
-    fn item(&self) -> SettingsItem<'_> {
+    /// The names a choice's dropdown lists, borrowed while its item is
+    /// published.
+    fn names(&self) -> Vec<&str> {
         match self {
+            Self::Choice { options, .. } => options.iter().take(MAX_CHOICES).map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn item<'a>(&'a self, names: &'a [&'a str]) -> SettingsItem<'a> {
+        match self {
+            Self::Choice { id, title, subtitle, chosen, .. } => {
+                SettingsItem::Choice { id, title, subtitle, options: names, chosen: (*chosen).min(names.len().saturating_sub(1)) }
+            }
             Self::Text { title, subtitle } => SettingsItem::Text { title, subtitle },
             Self::Section { title, subtitle } => SettingsItem::Section { title, subtitle },
             Self::Button { id, title, subtitle, label } => SettingsItem::Button { id, title, subtitle, label },
@@ -161,6 +179,7 @@ impl Options {
             values: Mutex::new(values),
             notice: Mutex::new(String::new()),
             extra: Mutex::new(Vec::new()),
+            lead: Mutex::new(Vec::new()),
         })
     }
 
@@ -197,6 +216,13 @@ impl Options {
         self.republish()
     }
 
+    /// Sets the plugin's own rows before the options, and the ones after
+    /// them, and publishes both at once.
+    pub fn set_rows(&self, lead: Vec<Row>, extra: Vec<Row>) -> Result<(), Status> {
+        *self.lead.lock().unwrap_or_else(PoisonError::into_inner) = lead;
+        self.set_extra(extra)
+    }
+
     /// The settings interface, for the plugin's handler and composer button.
     pub fn settings(&self) -> Settings {
         self.settings
@@ -204,10 +230,14 @@ impl Options {
 
     /// Publishes the rows again as they are now.
     pub fn republish(&self) -> Result<(), Status> {
+        let lead = self.lead.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let values = self.values.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let mut items = Vec::with_capacity(self.options.len() + extra.len() + 1);
+        let lead_names: Vec<Vec<&str>> = lead.iter().map(Row::names).collect();
+        let extra_names: Vec<Vec<&str>> = extra.iter().map(Row::names).collect();
+        let mut items = Vec::with_capacity(lead.len() + self.options.len() + extra.len() + 1);
+        items.extend(lead.iter().zip(&lead_names).map(|(row, names)| row.item(names)));
         for (index, option) in self.options.iter().enumerate() {
             items.push(match *option {
                 Opt::Section { title, subtitle } => SettingsItem::Section { title, subtitle },
@@ -230,7 +260,7 @@ impl Options {
                 }
             });
         }
-        items.extend(extra.iter().map(Row::item));
+        items.extend(extra.iter().zip(&extra_names).map(|(row, names)| row.item(names)));
         if !notice.is_empty() {
             items.push(SettingsItem::Text { title: "Could not do that", subtitle: &notice });
         }

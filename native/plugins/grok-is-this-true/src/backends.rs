@@ -19,7 +19,7 @@ pub const NAMES: &[&str] = &[
     "Gemini API",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Backend {
     ClaudeCode,
     Codex,
@@ -129,6 +129,9 @@ pub struct Prompt {
     pub web: bool,
     /// Empty for the backend's own.
     pub model: String,
+    /// Whether a tool on this PC may use its tools and the user's MCP
+    /// servers first.
+    pub act: bool,
 }
 
 impl Prompt {
@@ -333,13 +336,43 @@ pub struct ToolRun {
 /// folder, where the tools run.
 pub const SYSTEM_FILE: &str = "answer-instructions.txt";
 
-/// How a tool on this PC is run. None of them gets a tool that reaches the
-/// PC: no shell, no files, no MCP servers, nothing of the user's own
-/// settings that could add them; at most a web search. What it is asked
-/// goes in on its input, never on its command line.
+/// How a tool on this PC is run. Unless it may act, none of them gets a
+/// tool that reaches the PC: no shell, no files, no MCP servers, nothing of
+/// the user's own settings that could add them; at most a web search. One
+/// that may act has its usual tools and the user's MCP servers, each step
+/// approved by its own automatic review, which is told what the user asked.
+/// What it is asked goes in on its input, never on its command line.
 pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
     let owned = |list: &[&str]| list.iter().map(|&argument| argument.to_owned()).collect::<Vec<_>>();
     let mut run = match backend {
+        Backend::ClaudeCode if prompt.act => {
+            let mut arguments = owned(&[
+                "-p",
+                "--no-session-persistence",
+                "--permission-mode",
+                "auto",
+                "--permission-prompts",
+                "none",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--append-system-prompt-file",
+                SYSTEM_FILE,
+            ]);
+            if !prompt.web {
+                arguments.extend(["--disallowed-tools".to_owned(), "WebSearch,WebFetch".to_owned()]);
+            }
+            if !prompt.model.is_empty() {
+                arguments.extend(["--model".to_owned(), prompt.model.clone()]);
+            }
+            ToolRun {
+                arguments,
+                input: claude_input(prompt),
+                files: vec![(SYSTEM_FILE.to_owned(), prompt.system.clone().into_bytes())],
+            }
+        }
         Backend::ClaudeCode => {
             let mut arguments = owned(&[
                 "-p",
@@ -363,36 +396,33 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             if !prompt.model.is_empty() {
                 arguments.extend(["--model".to_owned(), prompt.model.clone()]);
             }
-            let mut content: Vec<Value> = prompt
-                .images
-                .iter()
-                .map(|image| {
-                    json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.base64()}})
-                })
-                .collect();
-            content.push(json!({"type": "text", "text": prompt.text}));
-            let line = json!({"type": "user", "message": {"role": "user", "content": content}});
             ToolRun {
                 arguments,
-                input: format!("{line}\n").into_bytes(),
+                input: claude_input(prompt),
                 files: vec![(SYSTEM_FILE.to_owned(), prompt.system.clone().into_bytes())],
             }
         }
         Backend::Codex => {
-            let mut arguments = owned(&[
-                "exec",
-                "--skip-git-repo-check",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--sandbox",
-                "read-only",
-                "--color",
-                "never",
-            ]);
-            for feature in ["shell_tool", "unified_exec", "apps", "plugins", "browser_use", "in_app_browser", "image_generation"] {
-                arguments.extend(["--disable".to_owned(), feature.to_owned()]);
-            }
+            let mut arguments = if prompt.act {
+                // Its own settings and MCP servers, each step reviewed.
+                owned(&["exec", "--skip-git-repo-check", "--ephemeral", "--approve-for-me", "--color", "never"])
+            } else {
+                let mut arguments = owned(&[
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--sandbox",
+                    "read-only",
+                    "--color",
+                    "never",
+                ]);
+                for feature in ["shell_tool", "unified_exec", "apps", "plugins", "browser_use", "in_app_browser", "image_generation"] {
+                    arguments.extend(["--disable".to_owned(), feature.to_owned()]);
+                }
+                arguments
+            };
             arguments.extend(["-c".to_owned(), format!("web_search='{}'", if prompt.web { "live" } else { "disabled" })]);
             if !prompt.model.is_empty() {
                 arguments.extend(["-m".to_owned(), prompt.model.clone()]);
@@ -407,17 +437,21 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             ToolRun { arguments, input: prompt.whole().into_bytes(), files }
         }
         Backend::GrokCli => {
-            let mut arguments = owned(&[
-                "-p",
-                "--tools",
-                "",
-                "--no-subagents",
-                "--no-memory",
-                "--permission-mode",
-                "dontAsk",
-                "--output-format",
-                "plain",
-            ]);
+            let mut arguments = if prompt.act {
+                owned(&["-p", "--no-memory", "--permission-mode", "auto", "--output-format", "plain"])
+            } else {
+                owned(&[
+                    "-p",
+                    "--tools",
+                    "",
+                    "--no-subagents",
+                    "--no-memory",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--output-format",
+                    "plain",
+                ])
+            };
             if !prompt.web {
                 arguments.push("--disable-web-search".to_owned());
             }
@@ -435,6 +469,18 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
     }
     run.arguments.shrink_to_fit();
     Some(run)
+}
+
+/// Claude Code's input: one user message, the pictures first.
+fn claude_input(prompt: &Prompt) -> Vec<u8> {
+    let mut content: Vec<Value> = prompt
+        .images
+        .iter()
+        .map(|image| json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.base64()}}))
+        .collect();
+    content.push(json!({"type": "text", "text": prompt.text}));
+    let line = json!({"type": "user", "message": {"role": "user", "content": content}});
+    format!("{line}\n").into_bytes()
 }
 
 /// Reads what a tool on this PC printed.
@@ -488,6 +534,7 @@ mod tests {
             images: vec![Image { media_type: "image/png".into(), bytes: vec![1, 2, 3] }],
             web,
             model: String::new(),
+            act: false,
         }
     }
 
@@ -587,7 +634,27 @@ mod tests {
 
         let odd = Prompt { model: "x --dangerously-skip-permissions".into(), ..prompt(false) };
         assert!(tool_run(Backend::ClaudeCode, &odd).is_none());
+        assert!(tool_run(Backend::ClaudeCode, &Prompt { act: true, ..odd }).is_none());
         assert!(tool_run(Backend::Anthropic, &prompt(false)).is_none());
+    }
+
+    #[test]
+    fn a_tool_that_may_act_has_its_tools_and_its_own_review() {
+        let acting = |backend, web| tool_run(backend, &Prompt { act: true, ..prompt(web) }).unwrap();
+        let claude = acting(Backend::ClaudeCode, false);
+        let joined = claude.arguments.join(" ");
+        for needed in ["--permission-mode auto", "--permission-prompts none", "--append-system-prompt-file", "--disallowed-tools WebSearch,WebFetch"] {
+            assert!(joined.contains(needed), "{needed}");
+        }
+        for gone in ["--restricted", "--strict-mcp-config", "--tools", "--system-prompt-file"] {
+            assert!(!claude.arguments.iter().any(|argument| argument == gone), "{gone}");
+        }
+        assert!(!joined.contains("who is this"), "the question is not on the command line");
+        assert!(!acting(Backend::ClaudeCode, true).arguments.join(" ").contains("--disallowed-tools"));
+        let codex = acting(Backend::Codex, true).arguments.join(" ");
+        assert!(codex.contains("--approve-for-me") && !codex.contains("--ignore-user-config") && !codex.contains("--disable"));
+        let grok = acting(Backend::GrokCli, true).arguments;
+        assert!(grok.join(" ").contains("--permission-mode auto") && !grok.contains(&"--tools".to_owned()));
     }
 
     #[test]
