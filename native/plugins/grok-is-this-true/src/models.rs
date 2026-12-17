@@ -30,6 +30,7 @@ pub fn listing(backend: Backend, key: Option<&str>) -> Listing {
         (Backend::ClaudeCode, _) => Listing::Known(CLAUDE_CODE),
         (Backend::Codex, _) => Listing::Printed(&["debug", "models"]),
         (Backend::GrokCli, _) => Listing::Printed(&["models"]),
+        (Backend::AntigravityCli, _) => Listing::Printed(&["models"]),
         // OpenRouter lists its models to anyone.
         (Backend::OpenRouter, key) => Listing::Asked {
             url: "https://openrouter.ai/api/v1/models",
@@ -76,6 +77,16 @@ pub fn read_printed(backend: Backend, output: &[u8]) -> Vec<String> {
                 let line = line.trim();
                 let rest = line.strip_prefix("* ").or_else(|| line.strip_prefix("- "))?;
                 rest.split_whitespace().next().map(str::to_owned)
+            })
+            .collect(),
+        // `gemini-4-neon-low<tab>Gemini 4 Neon (Low)`, a line each, a model
+        // for each level of thinking: the page's Thinking picks the level.
+        Backend::AntigravityCli => String::from_utf8_lossy(output)
+            .lines()
+            .filter_map(|line| {
+                let (model, _) = line.trim().split_once('\t')?;
+                let base = ["-low", "-medium", "-high", "-xhigh", "-max"].iter().find_map(|level| model.strip_suffix(level));
+                Some(base.unwrap_or(model).to_owned())
             })
             .collect(),
         _ => Vec::new(),
@@ -172,6 +183,9 @@ mod tests {
         assert_eq!(read_printed(Backend::Codex, codex), ["gpt-6.3-astra", "gpt-6-sol"]);
         let grok = b"You are logged in with someone.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6\n  - composer-2.5\n";
         assert_eq!(read_printed(Backend::GrokCli, grok), ["grok-4.7", "grok-4.6", "composer-2.5"]);
+        let agy = b"Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n\
+gemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
+        assert_eq!(read_printed(Backend::AntigravityCli, agy), ["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"]);
         assert!(read_printed(Backend::Codex, b"not json").is_empty());
     }
 
