@@ -69,7 +69,7 @@ struct Entry {
     data: Zeroizing<Vec<u8>>,
     /// Lazily extracted PNG thumbnail for `video/*` entries when Phoenix
     /// requests `?format=webp` (its video poster URL convention).
-    poster: Mutex<Option<Option<Arc<Zeroizing<Vec<u8>>>>>>,
+    poster: OnceLock<Option<Arc<Zeroizing<Vec<u8>>>>>,
 }
 
 #[derive(Default)]
@@ -230,7 +230,7 @@ pub(crate) fn register(
         name: safe_name.clone(),
         mime: safe_mime,
         data: Zeroizing::new(bytes),
-        poster: Mutex::new(None),
+        poster: OnceLock::new(),
     });
     let evicted = CACHE
         .lock()
@@ -483,20 +483,13 @@ fn query_wants_image_format(query: Option<&str>) -> bool {
 }
 
 fn entry_poster(entry: &Entry) -> Option<Arc<Zeroizing<Vec<u8>>>> {
-    {
-        let guard = entry.poster.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = &*guard {
-            return cached.clone();
-        }
-    }
-    let generated = extract_video_poster_png(&entry.data, &entry.name, &entry.mime)
-        .map(|bytes| Arc::new(Zeroizing::new(bytes)));
-    let mut guard = entry.poster.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(cached) = &*guard {
-        return cached.clone();
-    }
-    *guard = Some(generated.clone());
-    generated
+    entry
+        .poster
+        .get_or_init(|| {
+            extract_video_poster_png(&entry.data, &entry.name, &entry.mime)
+                .map(|bytes| Arc::new(Zeroizing::new(bytes)))
+        })
+        .clone()
 }
 
 fn handle_connection(mut stream: TcpStream, expected_token: &str) -> std::io::Result<()> {
