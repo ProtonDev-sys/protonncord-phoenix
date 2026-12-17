@@ -32,7 +32,8 @@ const COMMON: &[&[u8]] = &[
     super::native::LONG_HINT_ANCHOR,
     super::native::TEXT_ANCHOR,
     super::native::HINT_ANCHOR,
-    super::native::PICKER_ANCHOR,
+    super::native::PICKER_ANCHORS[0],
+    super::native::PICKER_ANCHORS[1],
     super::native::SLIDER_ANCHOR,
     b"StyleRefinement",
     b"SizeRefinement",
@@ -1313,13 +1314,15 @@ mod tests {
         for (name, available) in settings_plan.control_checks() {
             assert!(available, "the {name} failed its check");
         }
+        eprintln!("button size {:#x}", overlay.button_size.clone().unwrap());
         // Discord's own dropdown and text field.
         let native = settings_plan.native();
         let select = native.select.clone().unwrap();
         eprintln!(
-            "select: new {:#x} options {:#x} selected {:#x} into_any {:#x} size {:#x} on_change {:#x} child_any {:#x}",
+            "select: new {:#x} options {:#x} {:?} selected {:#x} into_any {:#x} size {:#x} on_change {:#x} child_any {:#x}",
             rva(select.new),
             rva(select.options),
+            select.adding,
             rva(select.selected),
             rva(select.into_any),
             select.size,
@@ -1343,9 +1346,10 @@ mod tests {
         );
         let long = native.long_select.clone().unwrap();
         eprintln!(
-            "searchable select: new {:#x} options {:#x} selected {:#x} hints {:#x} {:#x} into_any {:#x} size {:#x} on_change {:#x}",
+            "searchable select: new {:#x} options {:#x} {:?} selected {:#x} hints {:#x} {:#x} into_any {:#x} size {:#x} on_change {:#x}",
             rva(long.new),
             rva(long.options),
+            long.adding,
             rva(long.selected),
             rva(long.hints[0]),
             rva(long.hints[1]),

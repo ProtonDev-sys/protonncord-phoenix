@@ -67,9 +67,10 @@ pub(crate) const HINT_ANCHOR: &[u8] = b"CREATE_POLL_ANSWER_PLACEHOLDER";
 /// in Phoenix's table of translations: the report hands it to the dropdown
 /// with a search twice, as what it shows and as what it is called.
 pub(crate) const LONG_HINT_ANCHOR: &[u8] = b"OVERLAY_BUG_REPORT_GAME_PLACEHOLDER";
-/// The ID of the colour picker of a server folder's settings: made of its
-/// ID and its state, and nothing else.
-pub(crate) const PICKER_ANCHOR: &[u8] = b"folder-custom-color-picker";
+/// The IDs of colour pickers made of their ID and their state, and nothing
+/// else: an official message's in a server's settings, and before
+/// 2.0.101652 a server folder's, which became Phoenix's own custom picker.
+pub(crate) const PICKER_ANCHORS: [&[u8]; 2] = [b"official-color-picker", b"folder-custom-color-picker"];
 /// The ID of a slider on Phoenix's noise suppression tester.
 pub(crate) const SLIDER_ANCHOR: &[u8] = b"devtools-krisp-suppression-level";
 /// What Phoenix calls its controls where it turns one into an element.
@@ -92,8 +93,23 @@ fn index_of(body: &[Instruction], address: usize) -> Option<usize> {
     body.iter().position(|instruction| instruction.ip() as usize == address)
 }
 
+/// How the C runtime's `memcpy` starts: `mov rax, rcx; lea r10, [table];
+/// cmp r8, 15`. Since 2.0.101652 Phoenix moves a control from one builder
+/// to the next with it, where it used an inline `rep movsb` before.
+const MEMCPY: Pattern = Pattern::new("48 8B C1 4C 8D 15 ?? ?? ?? ?? 49 83 F8 0F");
+
+/// The calls of `body` but those to `memcpy`: what builds a control,
+/// without the moves between its builders.
+fn builder_calls(image: &Image, body: &[Instruction]) -> Vec<Call> {
+    code::calls(body)
+        .into_iter()
+        .filter(|call| !image.read(call.target, MEMCPY.span()).is_some_and(|bytes| MEMCPY.matches(bytes)))
+        .collect()
+}
+
 /// How many bytes the function moves out as its result: the count of its
-/// `rep movsb`, or of the `memcpy` it calls.
+/// `rep movsb` (or, a multiple of eight since 2.0.101652, of its
+/// `rep movsq`, counted in words), or of the `memcpy` it calls.
 pub(super) fn moved_size(body: &[Instruction]) -> Option<usize> {
     let count = |register: Register| {
         move |instruction: &Instruction| {
@@ -112,10 +128,14 @@ pub(super) fn moved_size(body: &[Instruction]) -> Option<usize> {
     body.windows(6)
         .find_map(|window| {
             let size = count(Register::ECX)(&window[0]).or_else(|| pushed(window))?;
-            window[1..]
-                .iter()
-                .any(|instruction| instruction.code() == Code::Movsb_m8_m8 && instruction.has_rep_prefix())
-                .then_some(size)
+            window[1..].iter().find_map(|instruction| {
+                let unit = match instruction.code() {
+                    Code::Movsb_m8_m8 => 1,
+                    Code::Movsq_m64_m64 => 8,
+                    _ => return None,
+                };
+                instruction.has_rep_prefix().then(|| size * unit)
+            })
         })
         .or_else(|| {
             body.windows(4).find_map(|window| {
@@ -481,7 +501,7 @@ pub(crate) struct FieldParts {
 pub(crate) fn field_at(image: &Image, row: usize) -> Result<FieldParts, String> {
     let site = code::loads_text(image, row, FIELD_ANCHOR).ok_or("Phoenix's analytics search field changed")?;
     let body = body_of(image, row, "Phoenix's analytics search field")?;
-    let calls = code::calls(&body);
+    let calls = builder_calls(image, &body);
     let new = calls.iter().rev().find(|call| call.at < site).ok_or("the search field is not made before its ID")?;
     let after: Vec<&Call> = calls.iter().filter(|call| call.at > site).collect();
     // id, the placeholder's translation, placeholder, on_change, into_any.
@@ -556,8 +576,9 @@ pub(crate) fn find_long_hint_row(anchors: &Anchors) -> Result<usize, String> {
 pub(crate) struct LongSelectParts {
     /// `SearchableSelect::new(out, id, len)`.
     pub(crate) new: usize,
-    /// `SearchableSelect::options(out, self, first, end)`, over [`Name`]s.
+    /// What gives it its [`Name`]s, as [`Adding`] says.
     pub(crate) options: usize,
+    pub(crate) adding: Adding,
     /// `SearchableSelect::selected(out, self, value, len)`; a null value
     /// is none.
     pub(crate) selected: usize,
@@ -574,10 +595,10 @@ pub(crate) struct LongSelectParts {
 pub(crate) fn long_select_at(image: &Image, row: usize, hint_row: usize) -> Result<LongSelectParts, String> {
     let site = code::loads_text(image, row, LONG_SELECT_ANCHOR).ok_or("Phoenix's dropdown of kinds of toast changed")?;
     let body = body_of(image, row, "Phoenix's dropdown of kinds of toast")?;
-    let calls = code::calls(&body);
+    let calls = builder_calls(image, &body);
     let after: Vec<&Call> = calls.iter().filter(|call| call.at > site).collect();
     // new, label, options, selected, on_change, and the element it becomes.
-    let [new, _label, options, selected, on_change, into_any, ..] = after[..] else {
+    let [new, label, options, selected, on_change, into_any, ..] = after[..] else {
         return Err(format!("the dropdown with a search is built in {} calls, not six", after.len()));
     };
     if !matches!(new.args[1], Value::Static(text) if image.read(text, LONG_SELECT_ANCHOR.len()) == Some(LONG_SELECT_ANCHOR)) {
@@ -586,26 +607,11 @@ pub(crate) fn long_select_at(image: &Image, row: usize, hint_row: usize) -> Resu
     let size = code::function(image, selected.target)
         .and_then(|body| moved_size(&body))
         .ok_or("SearchableSelect::selected does not move the dropdown")?;
-    if !moves(image, options.target, size) || !moves(image, on_change.target, size) {
+    if !moves(image, on_change.target, size) {
         return Err("the builders of the dropdown with a search disagree on its size".into());
     }
-    // `options` hands the slice to what makes an option of each name: a
-    // word and a string, twenty-four bytes apart.
-    let listed = code::call_targets(image, options.target)
-        .and_then(|targets| targets.first().copied())
-        .and_then(|each| code::function(image, each))
-        .is_some_and(|body| {
-            body.iter().any(|instruction| {
-                instruction.mnemonic() == Mnemonic::Add
-                    && instruction.op0_kind() == OpKind::Register
-                    && instruction.op1_kind() != OpKind::Register
-                    && instruction.op1_kind() != OpKind::Memory
-                    && instruction.immediate(1) as usize == size_of::<Name>()
-            })
-        });
-    if !listed {
-        return Err("the options of the dropdown with a search are not names".into());
-    }
+    // Its options are a word and a string, twenty-four bytes apart.
+    let adding = adding(image, label, options, size, size_of::<Name>()).map_err(|error| format!("the dropdown with a search: {error}"))?;
     let on_change = handler_slot(image, on_change.target).ok_or("the dropdown with a search has no on_change")?;
     if on_change + 16 > size {
         return Err("the on_change of the dropdown with a search lies outside it".into());
@@ -615,7 +621,7 @@ pub(crate) fn long_select_at(image: &Image, row: usize, hint_row: usize) -> Resu
     }
     // The report translates the text once for each of the two it is given
     // to, and hands it over as soon as it is translated.
-    let told = code::calls(&body_of(image, hint_row, "Phoenix's dropdown of games")?);
+    let told = builder_calls(image, &body_of(image, hint_row, "Phoenix's dropdown of games")?);
     let hints: Vec<usize> = code::function_loads(image, hint_row)
         .unwrap_or_default()
         .into_iter()
@@ -636,6 +642,7 @@ pub(crate) fn long_select_at(image: &Image, row: usize, hint_row: usize) -> Resu
     Ok(LongSelectParts {
         new: new.target,
         options: options.target,
+        adding,
         selected: selected.target,
         hints: [first, second],
         into_any: into_any.target,
@@ -654,9 +661,22 @@ pub(crate) fn find_hint_row(anchors: &Anchors) -> Result<usize, String> {
     unique(anchors.functions_loading(HINT_ANCHOR), "Phoenix's poll answer field")
 }
 
-/// The function that builds a server folder's colour picker.
+/// The function that builds a colour picker of its ID and its state, by
+/// the first of [`PICKER_ANCHORS`] that one function builds so.
 pub(crate) fn find_picker_row(anchors: &Anchors) -> Result<usize, String> {
-    unique(anchors.functions_loading(PICKER_ANCHOR), "Phoenix's folder colour picker")
+    let mut errors = Vec::new();
+    for anchor in PICKER_ANCHORS {
+        let built: Vec<usize> = anchors
+            .functions_loading(anchor)
+            .into_iter()
+            .filter(|&row| named_at(anchors.image, row, anchor, PICKER_NAME, PICKER_WHAT).is_ok())
+            .collect();
+        match unique(built, PICKER_WHAT) {
+            Ok(row) => return Ok(row),
+            Err(error) => errors.push(error),
+        }
+    }
+    Err(errors.join("; "))
 }
 
 /// The function that builds the noise suppression tester's sliders.
@@ -724,7 +744,7 @@ pub(crate) struct NamedParts {
 fn named_at(image: &Image, row: usize, anchor: &[u8], name: &[u8], what: &str) -> Result<NamedParts, String> {
     let site = code::loads_text(image, row, anchor).ok_or_else(|| format!("{what} changed"))?;
     let body = body_of(image, row, what)?;
-    let calls = code::calls(&body);
+    let calls = builder_calls(image, &body);
     let mut after = calls.iter().filter(|call| call.at > site);
     let new = after.next().ok_or_else(|| format!("{what} is not made after its ID"))?;
     if !matches!(new.args[1], Value::Static(text) if image.read(text, anchor.len()) == Some(anchor))
@@ -739,8 +759,14 @@ fn named_at(image: &Image, row: usize, anchor: &[u8], name: &[u8], what: &str) -
     Ok(NamedParts { new: new.target, into_any: into_any.target })
 }
 
+const PICKER_WHAT: &str = "Phoenix's colour picker of an ID";
+
 pub(crate) fn picker_at(image: &Image, row: usize) -> Result<NamedParts, String> {
-    named_at(image, row, PICKER_ANCHOR, PICKER_NAME, "Phoenix's folder colour picker")
+    let anchor = PICKER_ANCHORS
+        .into_iter()
+        .find(|anchor| code::loads_text(image, row, anchor).is_some())
+        .ok_or_else(|| format!("{PICKER_WHAT} changed"))?;
+    named_at(image, row, anchor, PICKER_NAME, PICKER_WHAT)
 }
 
 pub(crate) fn slider_at(image: &Image, row: usize) -> Result<NamedParts, String> {
@@ -907,8 +933,9 @@ pub(crate) fn find_slider_new(image: &Image) -> Result<usize, String> {
 pub(crate) struct SelectParts {
     /// `Select::new(out, id, len)`.
     pub(crate) new: usize,
-    /// `Select::options(out, self, first, end)`, over [`Choice`]s.
+    /// What gives it its [`Choice`]s, as [`Adding`] says.
     pub(crate) options: usize,
+    pub(crate) adding: Adding,
     /// `Select::selected(out, self, value, len)`; a null value is none.
     pub(crate) selected: usize,
     /// `Select -> AnyElement`: `(out, &select)`.
@@ -918,6 +945,54 @@ pub(crate) struct SelectParts {
     pub(crate) on_change: usize,
     /// `Div::child::<AnyElement>(out, div, &element)`.
     pub(crate) child_any: usize,
+}
+
+/// How a dropdown is given its options. Up to 2.0.101321 by a builder,
+/// `options(out, self, first, end)`, that extends the dropdown's list of
+/// options and moves the dropdown on. Since 2.0.101652 that builder is
+/// inlined: the page extends the list where it lies in the dropdown,
+/// `extend(&mut list, first, end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Adding {
+    Builder,
+    /// The offset of the list in the dropdown.
+    InPlace(usize),
+}
+
+/// How the call `options` gives a dropdown of `size` bytes, which the call
+/// `before` built, its options of `stride` bytes each: what extends the
+/// list steps through the options by their size, and is either called by
+/// a builder of the dropdown or handed the list inside the dropdown.
+fn adding(image: &Image, before: &Call, options: &Call, size: usize, stride: usize) -> Result<Adding, String> {
+    let steps = |function: usize| {
+        code::function(image, function).is_some_and(|body| {
+            body.iter().any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Add
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() != OpKind::Register
+                    && instruction.op1_kind() != OpKind::Memory
+                    && instruction.immediate(1) as usize == stride
+            })
+        })
+    };
+    if moves(image, options.target, size) {
+        let each = code::call_targets(image, options.target).and_then(|targets| targets.first().copied());
+        return if each.is_some_and(steps) { Ok(Adding::Builder) } else { Err("options are not what Phoenix lists".into()) };
+    }
+    // A `Vec`: its capacity, its pointer and its length.
+    const LIST: usize = 24;
+    let offset = match (before.args[0], options.args[0]) {
+        (Value::Frame(base, built), Value::Frame(other, list)) if base == other => {
+            list.checked_sub(built).and_then(|offset| usize::try_from(offset).ok())
+        }
+        _ => None,
+    }
+    .filter(|&offset| offset > 0 && offset + LIST <= size)
+    .ok_or("options are given neither by a builder nor in place")?;
+    if protoncord_hook::arguments::arguments(image, options.target) != Some(3) || !steps(options.target) {
+        return Err("options are not what Phoenix lists".into());
+    }
+    Ok(Adding::InPlace(offset))
 }
 
 /// Whether the code at `function` only moves an `AnyElement`, 32 bytes,
@@ -965,11 +1040,11 @@ fn is_child_any(image: &Image, function: usize, div_size: usize) -> bool {
 pub(crate) fn select_at(image: &Image, row: usize, div_size: usize) -> Result<SelectParts, String> {
     let site = code::loads_text(image, row, SELECT_ANCHOR).ok_or("Phoenix's developer options dropdown changed")?;
     let body = body_of(image, row, "Phoenix's developer options dropdown")?;
-    let calls = code::calls(&body);
+    let calls = builder_calls(image, &body);
     let after: Vec<&Call> = calls.iter().filter(|call| call.at > site).collect();
     // new, label, description, options, selected, on_change, a second
     // handler, then the settings row that holds it.
-    let [new, _label, _description, options, selected, on_change, _, row_of, ..] = after[..] else {
+    let [new, _label, description, options, selected, on_change, _, row_of, ..] = after[..] else {
         return Err(format!("the dropdown is built in {} calls, not eight", after.len()));
     };
     if !matches!(new.args[1], Value::Static(text) if image.read(text, SELECT_ANCHOR.len()) == Some(SELECT_ANCHOR))
@@ -982,26 +1057,11 @@ pub(crate) fn select_at(image: &Image, row: usize, div_size: usize) -> Result<Se
     let size = code::function(image, selected.target)
         .and_then(|body| moved_size(&body))
         .ok_or("Select::selected does not move the dropdown")?;
-    if !moves(image, options.target, size) || !moves(image, on_change.target, size) {
+    if !moves(image, on_change.target, size) {
         return Err("the dropdown's builders disagree on its size".into());
     }
-    // `options` hands the slice to what makes an option of each element:
-    // two strings and a word, forty bytes apart.
-    let listed = code::call_targets(image, options.target)
-        .and_then(|targets| targets.first().copied())
-        .and_then(|each| code::function(image, each))
-        .is_some_and(|body| {
-            body.iter().any(|instruction| {
-                instruction.mnemonic() == Mnemonic::Add
-                    && instruction.op0_kind() == OpKind::Register
-                    && instruction.op1_kind() != OpKind::Register
-                    && instruction.op1_kind() != OpKind::Memory
-                    && instruction.immediate(1) as usize == size_of::<Choice>()
-            })
-        });
-    if !listed {
-        return Err("the dropdown's options are not pairs of strings".into());
-    }
+    // Its options are two strings and a word, forty bytes apart.
+    let adding = adding(image, description, options, size, size_of::<Choice>()).map_err(|error| format!("the dropdown's {error}"))?;
     let on_change = handler_slot(image, on_change.target).ok_or("the dropdown has no on_change")?;
     if on_change + 16 > size {
         return Err("the dropdown's on_change lies outside it".into());
@@ -1041,6 +1101,7 @@ pub(crate) fn select_at(image: &Image, row: usize, div_size: usize) -> Result<Se
     Ok(SelectParts {
         new: new.target,
         options: options.target,
+        adding,
         selected: selected.target,
         into_any,
         size,
@@ -1179,8 +1240,48 @@ type FieldNew = unsafe extern "C" fn(*mut u8, *const Entity) -> *mut u8;
 type Placeholder = unsafe extern "C" fn(*mut u8, *mut u8, *mut SharedString) -> *mut u8;
 type IntoAny = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 type SelectNew = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-type Options = unsafe extern "C" fn(*mut u8, *mut u8, *const Choice, *const Choice) -> *mut u8;
-type LongOptions = unsafe extern "C" fn(*mut u8, *mut u8, *const Name, *const Name) -> *mut u8;
+/// What gives a dropdown its options of `T`, as [`Adding`] says.
+enum Give<T> {
+    /// `options(out, self, first, end)`.
+    Builder(unsafe extern "C" fn(*mut u8, *mut u8, *const T, *const T) -> *mut u8),
+    /// `extend(&mut list, first, end)`, and the list's offset.
+    InPlace(unsafe extern "C" fn(*mut u8, *const T, *const T), usize),
+}
+
+impl<T> Give<T> {
+    /// # Safety
+    /// `function` gives a dropdown its options of `T` as `adding` says.
+    unsafe fn found(function: usize, adding: Adding) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            match adding {
+                Adding::Builder => Self::Builder(std::mem::transmute::<usize, _>(function)),
+                Adding::InPlace(offset) => Self::InPlace(std::mem::transmute::<usize, _>(function), offset),
+            }
+        }
+    }
+
+    /// Gives the dropdown in `first` the options in `options`, and leaves
+    /// it in `second`.
+    ///
+    /// # Safety
+    /// `first` holds a dropdown this gives options to, and `options` are
+    /// what it reads.
+    unsafe fn give(&self, first: &mut Box<Built>, second: &mut Box<Built>, options: std::ops::Range<*const T>) {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            match self {
+                Self::Builder(build) => {
+                    build(second.at(), first.at(), options.start, options.end);
+                }
+                Self::InPlace(extend, offset) => {
+                    extend(first.at().add(*offset), options.start, options.end);
+                    std::mem::swap(first, second);
+                }
+            }
+        }
+    }
+}
 type MakeState = unsafe extern "C" fn(*mut Entity, *mut c_void, *mut c_void) -> *mut Entity;
 type Insert = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut c_void, *mut Context);
 type EntityGet = unsafe extern "C" fn(*mut u8, u32, u32) -> *mut u8;
@@ -1196,7 +1297,7 @@ type MakeSlider = unsafe extern "C" fn(*mut Entity, *mut c_void, *const f32) -> 
 
 struct SelectFns {
     new: SelectNew,
-    options: Options,
+    options: Give<Choice>,
     selected: Setter,
     into_any: IntoAny,
     on_change: usize,
@@ -1205,7 +1306,7 @@ struct SelectFns {
 
 struct LongSelectFns {
     new: SelectNew,
-    options: LongOptions,
+    options: Give<Name>,
     hints: [Placeholder; 2],
     selected: Setter,
     into_any: IntoAny,
@@ -1315,7 +1416,7 @@ pub(super) fn install(located: Located) {
             Some(unsafe {
                 SelectFns {
                     new: function::<usize, SelectNew>(parts.new),
-                    options: function::<usize, Options>(parts.options),
+                    options: Give::found(parts.options, parts.adding),
                     selected: function::<usize, Setter>(parts.selected),
                     into_any: function::<usize, IntoAny>(parts.into_any),
                     on_change: parts.on_change,
@@ -1413,7 +1514,7 @@ pub(super) fn install(located: Located) {
         Ok(parts) if select.is_some() && parts.size <= CAPACITY => Some(unsafe {
             LongSelectFns {
                 new: function::<usize, SelectNew>(parts.new),
-                options: function::<usize, LongOptions>(parts.options),
+                options: Give::found(parts.options, parts.adding),
                 hints: parts.hints.map(|hint| function::<usize, Placeholder>(hint)),
                 selected: function::<usize, Setter>(parts.selected),
                 into_any: function::<usize, IntoAny>(parts.into_any),
@@ -2314,8 +2415,7 @@ impl LongSelectFns {
         unsafe {
             handler.write(Chosen { strong: 1, weak: 1, actions, count, names });
             (self.new)(first.at(), id.as_ptr(), id.len());
-            let range = listed.as_ptr_range();
-            (self.options)(second.at(), first.at(), range.start, range.end);
+            self.options.give(&mut first, &mut second, listed.as_ptr_range());
             // The dropdown is in `second`, and is left there. While the
             // user is in it the choice is what it shows with nothing
             // typed, and what it is called; otherwise its chosen option.
@@ -2393,8 +2493,7 @@ impl Controls {
         unsafe {
             handler.write(Chosen { strong: 1, weak: 1, actions, count, names: std::ptr::null_mut() });
             (fns.new)(first.at(), id.as_ptr(), id.len());
-            let range = choices.as_ptr_range();
-            (fns.options)(second.at(), first.at(), range.start, range.end);
+            fns.options.give(&mut first, &mut second, choices.as_ptr_range());
             let shown = chosen.filter(|&chosen| chosen < options.len()).map(place);
             (fns.selected)(first.at(), second.at(), shown.map_or(std::ptr::null(), str::as_ptr), shown.map_or(0, str::len));
             // A new dropdown has no handler to drop.
