@@ -28,13 +28,22 @@ fn words(list: &str) -> Vec<String> {
 /// whitespace.
 fn capitalized(text: &str, blocked: &[String]) -> String {
     let mut out = String::with_capacity(text.len());
+    let ascii = text.is_ascii();
     let mut start = true;
     let mut ended = false;
     for (at, ch) in text.char_indices() {
         if start && !ch.is_whitespace() {
             start = false;
-            let rest = text[at..].to_lowercase();
-            if !blocked.iter().any(|word| rest.starts_with(word.as_str())) {
+            let rest = &text[at..];
+            let skip = if blocked.is_empty() {
+                false
+            } else if ascii {
+                blocked.iter().any(|word| rest.get(..word.len()).is_some_and(|s| s.eq_ignore_ascii_case(word)))
+            } else {
+                let lower = rest.to_lowercase();
+                blocked.iter().any(|word| lower.starts_with(word.as_str()))
+            };
+            if !skip {
                 out.extend(ch.to_uppercase());
                 continue;
             }
