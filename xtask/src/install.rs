@@ -52,7 +52,7 @@ pub fn package() -> Result<PathBuf> {
         .map_err(|error| format!("cannot read the setup program: {error}"))?;
     setup.extend(payload.pack()?);
     // What a user downloads must come back out as what went in.
-    if Payload::unpack(&setup)?.as_ref() != Some(&payload) {
+    if !payload.matches_image(&setup)? {
         return Err("the packaged setup program does not hold what was put in it".into());
     }
     let dist = files::root().join("target").join("dist");
