@@ -30,11 +30,12 @@ const TOKENS: [&str; 22] = [
 
 /// `moment` written as `format` says.
 fn format(moment: &Moment, format: &str) -> String {
+    use std::fmt::Write;
     let hour12 = match moment.hour % 12 {
         0 => 12,
         hour => hour,
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(format.len());
     let mut rest = format;
     while let Some(first) = rest.chars().next() {
         if first == '[' {
@@ -50,45 +51,48 @@ fn format(moment: &Moment, format: &str) -> String {
         };
         let month = (moment.month as usize).clamp(1, 12) - 1;
         let day = moment.weekday as usize % 7;
-        let text = match *token {
-            "YYYY" => format!("{:04}", moment.year),
-            "YY" => format!("{:02}", moment.year.rem_euclid(100)),
-            "MMMM" => MONTHS[month].to_owned(),
-            "MMM" => MONTHS[month][..3].to_owned(),
-            "MM" => format!("{:02}", moment.month),
-            "M" => moment.month.to_string(),
-            "DD" => format!("{:02}", moment.day),
-            "D" => moment.day.to_string(),
-            "Do" => ordinal(moment.day),
-            "dddd" => DAYS[day].to_owned(),
-            "ddd" => DAYS[day][..3].to_owned(),
-            "HH" => format!("{:02}", moment.hour),
-            "H" => moment.hour.to_string(),
-            "hh" => format!("{hour12:02}"),
-            "h" => hour12.to_string(),
-            "mm" => format!("{:02}", moment.minute),
-            "m" => moment.minute.to_string(),
-            "ss" => format!("{:02}", moment.second),
-            "s" => moment.second.to_string(),
-            "SSS" => format!("{:03}", moment.millisecond),
-            "A" => if moment.hour < 12 { "AM" } else { "PM" }.to_owned(),
-            _ => if moment.hour < 12 { "am" } else { "pm" }.to_owned(),
+        match *token {
+            "YYYY" => write!(&mut out, "{:04}", moment.year).unwrap(),
+            "YY" => write!(&mut out, "{:02}", moment.year.rem_euclid(100)).unwrap(),
+            "MMMM" => out.push_str(MONTHS[month]),
+            "MMM" => out.push_str(&MONTHS[month][..3]),
+            "MM" => write!(&mut out, "{:02}", moment.month).unwrap(),
+            "M" => write!(&mut out, "{}", moment.month).unwrap(),
+            "DD" => write!(&mut out, "{:02}", moment.day).unwrap(),
+            "D" => write!(&mut out, "{}", moment.day).unwrap(),
+            "Do" => write!(&mut out, "{}{}", moment.day, suffix(moment.day)).unwrap(),
+            "dddd" => out.push_str(DAYS[day]),
+            "ddd" => out.push_str(&DAYS[day][..3]),
+            "HH" => write!(&mut out, "{:02}", moment.hour).unwrap(),
+            "H" => write!(&mut out, "{}", moment.hour).unwrap(),
+            "hh" => write!(&mut out, "{hour12:02}").unwrap(),
+            "h" => write!(&mut out, "{}", hour12).unwrap(),
+            "mm" => write!(&mut out, "{:02}", moment.minute).unwrap(),
+            "m" => write!(&mut out, "{}", moment.minute).unwrap(),
+            "ss" => write!(&mut out, "{:02}", moment.second).unwrap(),
+            "s" => write!(&mut out, "{}", moment.second).unwrap(),
+            "SSS" => write!(&mut out, "{:03}", moment.millisecond).unwrap(),
+            "A" => out.push_str(if moment.hour < 12 { "AM" } else { "PM" }),
+            _ => out.push_str(if moment.hour < 12 { "am" } else { "pm" }),
         };
-        out.push_str(&text);
         rest = &rest[token.len()..];
     }
     out
 }
 
-fn ordinal(day: u32) -> String {
-    let suffix = match (day % 10, day % 100) {
+fn suffix(day: u32) -> &'static str {
+    match (day % 10, day % 100) {
         (_, 11..=13) => "th",
         (1, _) => "st",
         (2, _) => "nd",
         (3, _) => "rd",
         _ => "th",
-    };
-    format!("{day}{suffix}")
+    }
+}
+
+#[cfg(test)]
+fn ordinal(day: u32) -> String {
+    format!("{day}{}", suffix(day))
 }
 
 struct CustomTimestamps {
