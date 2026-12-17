@@ -1307,11 +1307,18 @@ fn refresh_catalog_on_open(page: sidebar::Page) -> Result<(), String> {
 /// What the themes folder holds, cheaply: each entry's name with its
 /// `theme.json` size and time, and the active choice's time.
 fn themes_signature(folder: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
-    let stamp = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|meta| (meta.len(), meta.modified().ok()))
-            .unwrap_or((0, None))
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let metadata = |entry: &std::fs::DirEntry| {
+        let meta = entry.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            std::fs::metadata(entry.path())
+        } else {
+            Ok(meta)
+        }
     };
+    let stamp = |meta: std::fs::Metadata| (meta.len(), meta.modified().ok());
     let mut signature: Vec<_> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -1321,19 +1328,20 @@ fn themes_signature(folder: &Path) -> Vec<(String, u64, Option<std::time::System
             if name != crate::theme::ACTIVE_FILE && !crate::theme::visible_root_entry(&name) {
                 return None;
             }
-            let path = entry.path();
-            let (len, modified) = if path.is_dir() {
-                // Every file, so editing a background image reloads it too.
-                std::fs::read_dir(&path)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Result::ok)
-                    .map(|file| stamp(&file.path()))
-                    .fold((0, None), |(len, newest), (size, modified)| {
-                        (len + size, newest.max(modified))
-                    })
-            } else {
-                stamp(&path)
+            let (len, modified) = match metadata(&entry) {
+                Ok(meta) if meta.is_dir() => {
+                    // Every file, so editing a background image reloads it too.
+                    std::fs::read_dir(entry.path())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .map(|file| metadata(&file).map(&stamp).unwrap_or((0, None)))
+                        .fold((0, None), |(len, newest), (size, modified)| {
+                            (len + size, newest.max(modified))
+                        })
+                }
+                Ok(meta) => stamp(meta),
+                Err(_) => (0, None),
             };
             Some((name, len, modified))
         })
