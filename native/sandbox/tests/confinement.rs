@@ -197,12 +197,13 @@ unsafe extern "C" fn run_program(
 ) -> Status {
     let request = unsafe { &*request };
     asked(format!(
-        "run {} {:?} {:?} {} {}",
+        "run {} {:?} {:?} {} {} {:?}",
         text(request.program),
         text(request.arguments),
         bytes(request.input),
         request.timeout_ms,
-        request.max_output
+        request.max_output,
+        text(request.environment)
     ));
     unsafe {
         exit_code.write(3);
@@ -675,7 +676,7 @@ fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
             "unprotect [4] []",
             "copy to copy",
             "open https://example.com/a?b=1",
-            r#"run tool "-p\ntwo words\n" [105, 110] 1500 64"#,
+            r#"run tool "-p\ntwo words\n" [105, 110] 1500 64 "TOOL_MODE=quiet\nTOOL_HOME=a b\n""#,
             "key localhost {} [5, 5] 32 2 9000 2 1",
             "usb-open 1209:53c1 12b56302cb88364196135c8e109d8ef5 0",
             "usb-write 77 1 250 [1, 2, 3, 4]",

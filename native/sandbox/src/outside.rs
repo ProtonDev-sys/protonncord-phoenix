@@ -1657,7 +1657,7 @@ impl Inner {
             }
             host::DESKTOP_RUN => {
                 let (timeout_ms, max_output) = (call.u32()?, call.u64()?);
-                let (program, arguments, input) = (call.str()?, call.str()?, call.bytes()?);
+                let (program, arguments, input, environment) = (call.str()?, call.str()?, call.bytes()?, call.str()?);
                 let request = RunRequestV1 {
                     struct_size: size_of::<RunRequestV1>() as u32,
                     timeout_ms,
@@ -1665,6 +1665,7 @@ impl Inner {
                     arguments: PcStr::from_borrowed(arguments),
                     input: PcBytes::from_borrowed(input),
                     max_output,
+                    environment: PcStr::from_borrowed(environment),
                 };
                 let (mut output, mut errors) = (Gathered(Vec::new()), Gathered(Vec::new()));
                 let (output_sink, errors_sink) = (output.sink(), errors.sink());

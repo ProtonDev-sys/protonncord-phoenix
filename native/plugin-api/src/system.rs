@@ -149,7 +149,8 @@ pub const MAX_LINK: usize = 4096;
 
 /// One run of a program listed under `run` in the manifest's `permissions`.
 /// It runs as the user, outside the sandbox, in the plugin's data folder,
-/// with Phoenix's environment and no window.
+/// with Phoenix's environment, the variables of `environment` set over it,
+/// and no window.
 #[repr(C)]
 pub struct RunRequestV1 {
     pub struct_size: u32,
@@ -163,12 +164,57 @@ pub struct RunRequestV1 {
     pub input: PcBytes,
     /// The most it may print; 0 for 1 MiB. At most 64 MiB.
     pub max_output: u64,
+    /// Variables set for the run, `NAME=value`, one a line, each ended by
+    /// `\n`; no other control characters, at most `MAX_RUN_ENVIRONMENT`
+    /// bytes. Only the program's own: a name is the program's in capitals,
+    /// what is not a letter or digit as `_`, then `_` and more (`GROK_HOME`
+    /// for `grok`); `PC_INVALID_ARGUMENT` for any other. Appended to the
+    /// first request: a host reads it when `struct_size` covers it, and a
+    /// host from before it runs the program without them.
+    pub environment: PcStr,
 }
 
+/// The size of a run request from before `environment`.
+pub const RUN_REQUEST_FIRST_SIZE: usize = std::mem::offset_of!(RunRequestV1, environment);
+
+impl RunRequestV1 {
+    /// A request as a plugin lent it, of whichever size it was built with:
+    /// one from before `environment` has none. `None` for a null or
+    /// misaligned pointer, or a request smaller than the first.
+    ///
+    /// # Safety
+    /// `pointer` is null or points to a request that is as large as its own
+    /// `struct_size` says and readable, as what it lends is, for as long as
+    /// the answer is used.
+    pub unsafe fn lent(pointer: *const Self) -> Option<Self> {
+        if pointer.is_null() || !pointer.is_aligned() {
+            return None;
+        }
+        // SAFETY: every such structure starts with its own size, and the
+        // fields read are within it.
+        unsafe {
+            let size = pointer.cast::<u32>().read() as usize;
+            if size >= size_of::<Self>() {
+                return Some(pointer.read());
+            }
+            (size >= RUN_REQUEST_FIRST_SIZE).then(|| Self {
+                struct_size: size as u32,
+                timeout_ms: (&raw const (*pointer).timeout_ms).read(),
+                program: (&raw const (*pointer).program).read(),
+                arguments: (&raw const (*pointer).arguments).read(),
+                input: (&raw const (*pointer).input).read(),
+                max_output: (&raw const (*pointer).max_output).read(),
+                environment: PcStr::from_borrowed(""),
+            })
+        }
+    }
+}
 /// The longest a program may run.
 pub const MAX_RUN_TIMEOUT_MS: u32 = 300_000;
 /// The most bytes of arguments, their line ends included.
 pub const MAX_RUN_ARGUMENTS: usize = 16 * 1024;
+/// The most bytes of variables, their line ends included.
+pub const MAX_RUN_ENVIRONMENT: usize = 4 * 1024;
 /// What of a program's error output is kept.
 pub const MAX_RUN_ERRORS: usize = 64 * 1024;
 
@@ -219,11 +265,22 @@ pub struct Run<'a> {
     pub timeout: std::time::Duration,
     /// The most it may print.
     pub max_output: usize,
+    /// Variables set for the run over Phoenix's own, by name. Only the
+    /// program's own settings: each name starts with the program's in
+    /// capitals and `_`, as `GROK_HOME` does for `grok`.
+    pub environment: &'a [(&'a str, &'a str)],
 }
 
 impl<'a> Run<'a> {
     pub fn new(program: &'a str, arguments: &'a [&'a str]) -> Self {
-        Self { program, arguments, input: &[], timeout: std::time::Duration::from_secs(60), max_output: 1 << 20 }
+        Self {
+            program,
+            arguments,
+            input: &[],
+            timeout: std::time::Duration::from_secs(60),
+            max_output: 1 << 20,
+            environment: &[],
+        }
     }
 }
 
@@ -583,13 +640,18 @@ impl Desktop {
     }
 
     /// Runs a program named under `run` in the manifest's `permissions` and
-    /// waits for it to end. An argument may not hold a line end.
-    /// `UNSUPPORTED` on hosts without it.
+    /// waits for it to end. An argument or a variable may not hold a line
+    /// end, nor a variable's name a `=`. `UNSUPPORTED` on hosts without it;
+    /// a host from before `environment` sets none of the variables.
     pub fn run(self, run: &Run<'_>) -> Result<Ran, Status> {
-        if run.arguments.iter().any(|argument| argument.contains(['\n', '\r'])) {
+        let line_end = |text: &str| text.contains(['\n', '\r']);
+        if run.arguments.iter().any(|argument| line_end(argument))
+            || run.environment.iter().any(|(name, value)| name.is_empty() || name.contains('=') || line_end(name) || line_end(value))
+        {
             return Err(INVALID_ARGUMENT);
         }
         let arguments: String = run.arguments.iter().flat_map(|argument| [*argument, "\n"]).collect();
+        let environment: String = run.environment.iter().flat_map(|(name, value)| [*name, "=", *value, "\n"]).collect();
         let raw = RunRequestV1 {
             struct_size: size_of::<RunRequestV1>() as u32,
             timeout_ms: run.timeout.as_millis().min(u128::from(u32::MAX)) as u32,
@@ -597,6 +659,7 @@ impl Desktop {
             arguments: PcStr::from_borrowed(&arguments),
             input: PcBytes::from_borrowed(run.input),
             max_output: run.max_output as u64,
+            environment: PcStr::from_borrowed(&environment),
         };
         let (mut exit_code, mut output, mut errors) = (0i32, Vec::new(), Vec::new());
         let (output_sink, errors_sink) = (bytes_sink(&mut output), bytes_sink(&mut errors));
@@ -946,5 +1009,37 @@ impl Drop for Usb {
     fn drop(&mut self) {
         // SAFETY: the validated table outlives the plugin.
         unsafe { ((*self.table).usb_close)((*self.table).context, self.handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_request_is_read_at_either_size() {
+        let whole = RunRequestV1 {
+            struct_size: size_of::<RunRequestV1>() as u32,
+            timeout_ms: 7,
+            program: PcStr::from_borrowed("grok"),
+            arguments: PcStr::from_borrowed("-p\n"),
+            input: PcBytes::from_borrowed(b"in"),
+            max_output: 9,
+            environment: PcStr::from_borrowed("GROK_X=1\n"),
+        };
+        // SAFETY: both requests are whole and outlive what is read of them;
+        // the second only says it is the first size.
+        unsafe {
+            let read = RunRequestV1::lent(&raw const whole).unwrap();
+            assert_eq!(read.environment.as_str(), Ok("GROK_X=1\n"));
+            let first = RunRequestV1 { struct_size: RUN_REQUEST_FIRST_SIZE as u32, ..whole };
+            let read = RunRequestV1::lent(&raw const first).unwrap();
+            assert_eq!((read.timeout_ms, read.max_output), (7, 9));
+            assert_eq!((read.program.as_str(), read.arguments.as_str()), (Ok("grok"), Ok("-p\n")));
+            assert_eq!(read.environment.as_str(), Ok(""), "what lies past its size is not read");
+            let short = RunRequestV1 { struct_size: RUN_REQUEST_FIRST_SIZE as u32 - 1, ..whole };
+            assert!(RunRequestV1::lent(&raw const short).is_none());
+            assert!(RunRequestV1::lent(std::ptr::null()).is_none());
+        }
     }
 }

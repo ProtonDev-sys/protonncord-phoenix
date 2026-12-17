@@ -1880,14 +1880,21 @@ unsafe extern "C" fn desktop_run(
     // SAFETY: the plugin lends the request and its sinks for this call; the
     // pointers that must be there were checked.
     unsafe {
-        let request = check!(lent(request));
-        let (program, arguments, input) =
-            (check!(text(request.program)), check!(text(request.arguments)), check!(bytes(request.input)));
-        if arguments.len() > MAX_RUN_ARGUMENTS {
+        // A plugin built before `environment` lends a shorter request.
+        let Some(request) = RunRequestV1::lent(request) else {
+            return INVALID_ARGUMENT;
+        };
+        let (program, arguments, input, environment) = (
+            check!(text(request.program)),
+            check!(text(request.arguments)),
+            check!(bytes(request.input)),
+            check!(text(request.environment)),
+        );
+        if arguments.len() > MAX_RUN_ARGUMENTS || environment.len() > MAX_RUN_ENVIRONMENT {
             return INVALID_ARGUMENT;
         }
         let Ok(reply) = ask(host::DESKTOP_RUN, |call| {
-            call.u32(request.timeout_ms).u64(request.max_output).str(program).str(arguments).bytes(input);
+            call.u32(request.timeout_ms).u64(request.max_output).str(program).str(arguments).bytes(input).str(environment);
         }) else {
             return ERROR;
         };

@@ -18,7 +18,7 @@ mod models;
 mod servers;
 
 use askers::Asker;
-use backends::{Answer, Backend, Image, Prompt};
+use backends::{Answer, Backend, Image, Kept, Prompt};
 use models::Listing;
 use servers::Servers;
 use protoncord_phoenix_api::{
@@ -30,7 +30,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -69,6 +72,8 @@ const TOOL_TIME: Duration = Duration::from_secs(180);
 const ACT_TIME: Duration = Duration::from_secs(300);
 /// How long a tool may take to list its models.
 const LIST_TIME: Duration = Duration::from_secs(60);
+/// The number the next question's files carry.
+static NEXT_QUESTION: AtomicU32 = AtomicU32::new(1);
 
 /// One question asked.
 struct Job {
@@ -222,7 +227,7 @@ impl State {
 
     fn load_servers(host: Host) -> HashMap<Backend, Servers> {
         let read = host.storage().and_then(|storage| storage.begin_read(SERVERS)).ok();
-        [Backend::ClaudeCode, Backend::Codex]
+        [Backend::ClaudeCode, Backend::Codex, Backend::GrokCli]
             .into_iter()
             .filter_map(|backend| Some((backend, Servers::read(&read.as_ref()?.get(backend.name()).ok()??))))
             .collect()
@@ -266,7 +271,7 @@ impl State {
             .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
             .map_err(|status| run_failed(backend, program, status))?;
         if ran.exit_code != 0 {
-            return Err(backends::read_tool(backend, ran.exit_code, b"", &ran.errors).unwrap_err());
+            return Err(backends::failed(backend, ran.exit_code, &ran.errors));
         }
         let found = servers::read_listed(backend, &ran.output);
         let _ = self.change_servers(backend, |servers| servers.found.clone_from(&found));
@@ -297,19 +302,19 @@ impl State {
         }
     }
 
-    /// The arguments that keep a run that acts to the servers chosen. The
-    /// servers are listed again first, so that one added since is not let
-    /// in; Claude Code with none chosen needs no list.
-    fn server_arguments(&self, backend: Backend) -> Result<Vec<String>, String> {
+    /// What keeps a run that acts to the servers chosen. The servers are
+    /// listed again first, so that one added since is not let in; a tool
+    /// that is kept from all of them without their names needs no list.
+    fn servers_kept(&self, backend: Backend) -> Result<Kept, String> {
         if servers::listing(backend).is_none() {
-            return Ok(Vec::new());
+            return Ok(Kept::default());
         }
         let chosen = self.servers(backend).chosen;
-        if backend == Backend::ClaudeCode && chosen.is_empty() {
-            return Ok(servers::arguments(backend, &[], &[]));
+        if chosen.is_empty() && servers::needs_no_list(backend) {
+            return servers::kept(backend, &[], &[]);
         }
         let listed = self.list_servers_now(backend).map_err(|why| format!("Its MCP servers could not be listed: {why}"))?;
-        Ok(servers::arguments(backend, &listed, &chosen))
+        servers::kept(backend, &listed, &chosen)
     }
 
     /// Changes the askers, keeps them and shows the page again.
@@ -676,7 +681,7 @@ impl State {
                     .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
                     .map_err(|status| run_failed(backend, program, status))?;
                 if ran.exit_code != 0 {
-                    return Err(backends::read_tool(backend, ran.exit_code, b"", &ran.errors).unwrap_err());
+                    return Err(backends::failed(backend, ran.exit_code, &ran.errors));
                 }
                 models::read_printed(backend, &ran.output)
             }
@@ -954,8 +959,7 @@ impl State {
             .take(MOST_IMAGES)
             .collect();
         let mut images = Vec::new();
-        if backend.sees_images()
-            && !pictures.is_empty()
+        if !pictures.is_empty()
             && let Ok(messaging) = self.host.messaging()
         {
             for picture in &pictures {
@@ -999,7 +1003,8 @@ impl State {
             model: job.asker.model.clone(),
             act,
             effort: job.asker.effort,
-            servers: if act { self.server_arguments(backend)? } else { Vec::new() },
+            servers: if act { self.servers_kept(backend)? } else { Kept::default() },
+            number: NEXT_QUESTION.fetch_add(1, Ordering::Relaxed),
         };
         Ok((prompt, my_name))
     }
@@ -1049,9 +1054,11 @@ impl State {
             input: &run.input,
             timeout: if prompt.act { ACT_TIME } else { TOOL_TIME },
             max_output: 8 << 20,
+            environment: &run.environment,
             ..Run::new(program, &arguments)
         });
-        for (name, _) in run.files.iter().filter(|(name, _)| name.starts_with("image-")) {
+        // The question and its pictures do not stay on the disk.
+        for (name, _) in run.files.iter().filter(|(name, _)| name != backends::SYSTEM_FILE) {
             let _ = std::fs::remove_file(folder.join(name));
         }
         let ran = ran.map_err(|status| run_failed(backend, program, status))?;
@@ -1123,7 +1130,7 @@ export_plugin! {
     type: GrokIsThisTrue,
     id: "protonncord.grok-is-this-true",
     name: "GrokIsThisTrue",
-    version: "0.3.0",
+    version: "0.3.1",
     capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation"]
 }
 
