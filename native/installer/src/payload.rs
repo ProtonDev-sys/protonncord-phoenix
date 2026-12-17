@@ -83,6 +83,14 @@ impl Payload {
         plain.as_deref().map(Self::read_payload).transpose()
     }
 
+    /// Reads the version of a fully validated payload without copying its files.
+    pub fn embedded_version(image: &[u8]) -> Result<Option<String>, String> {
+        let Some(plain) = Self::decode(image)? else {
+            return Ok(None);
+        };
+        Self::read(&plain, |_, _| {}).map(|version| Some(version.to_owned())).ok_or_else(damaged)
+    }
+
     fn read_payload(plain: &[u8]) -> Result<Self, String> {
         let mut files = Vec::new();
         let version = Self::read(plain, |name, bytes| files.push((name.to_owned(), bytes.to_vec())))
