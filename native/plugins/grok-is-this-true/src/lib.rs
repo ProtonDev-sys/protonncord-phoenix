@@ -268,7 +268,7 @@ impl State {
             lead.push(Row::Input {
                 id: format!("a{at}.keyword"),
                 title: "Keyword".into(),
-                subtitle: "Such as @grok".into(),
+                subtitle: "Start a message with it".into(),
                 value: asker.keyword.clone(),
                 secret: false,
             });

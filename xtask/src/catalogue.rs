@@ -4186,15 +4186,28 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     thread::sleep(Duration::from_secs(1));
     let (x, y) = ui.scroll_to("Ask", true, "grok-ask")?.center();
     screen::click(window, x, y);
+    // The answer shows under its heading, on the page: the conversation
+    // behind the page has a banana of its own.
     let deadline = Instant::now() + Duration::from_secs(150);
     loop {
-        let (_, lines) = ui.read("grok-tried")?;
-        if lines.iter().any(|line| line.text.to_lowercase().contains("banana")) {
-            break;
+        let (capture, lines) = ui.read("grok-tried")?;
+        let heading = lines.iter().find(|line| line.text.to_lowercase().contains("grok answered"));
+        if let Some(heading) = heading {
+            let under = lines.iter().any(|line| {
+                line.y > heading.y && line.y < heading.bottom + 80 && line.x >= heading.x - 20 && line.text.to_lowercase().contains("banana")
+            });
+            if under {
+                break;
+            }
+            return Err(ui.failure("@grok's answer on the page is not banana", "grok-tried", &lines));
         }
         if Instant::now() > deadline {
             return Err(ui.failure("the page never showed @grok's answer", "grok-tried", &lines));
         }
+        // The answer is below the Ask button: the page is scrolled to it.
+        let (x, y) = (capture.width / 2 + 100, capture.height / 2);
+        screen::hover(window, x, y);
+        screen::scroll(window, x, y, -3);
         thread::sleep(Duration::from_secs(2));
     }
     if !phoenix.log().contains("ran grok:") {
