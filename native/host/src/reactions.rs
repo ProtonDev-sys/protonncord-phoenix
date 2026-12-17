@@ -19,9 +19,12 @@
 //! reaction uses the one the chat pane's render was last given (see
 //! `crate::chat`), on Phoenix's UI thread, after asking the pane's lookup
 //! (the read's first call; in 2.0.101321 a frameless stub every kind of
-//! entity shares) whether the pane is still there. Neither the read nor the
-//! lookup is hooked: Phoenix's own picker, hover bar and pills run as they
-//! are.
+//! entity shares) whether the pane is still there. Up to 2.0.101321 the
+//! lookup takes the context; since 2.0.101652 the read passes it the
+//! entity ID's two halves and the `App` instead (`ecx = [cx + 8]`, `edx =
+//! [cx + 0xc]`, `r8 = [cx]`), and the host calls it the way the read does.
+//! Neither the read nor the lookup is hooked: Phoenix's own picker, hover
+//! bar and pills run as they are.
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
@@ -54,8 +57,70 @@ pub(crate) const TWEAK: Tweak = Tweak {
 
 static TOGGLE: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP: AtomicUsize = AtomicUsize::new(0);
+/// 1 when the pane's lookup takes the entity ID and `App` (2.0.101652).
+static LOOKUP_TAKES_ID: AtomicU8 = AtomicU8::new(0);
 /// 1 when the action takes `&self` first (0.1.0.2498).
 static WITH_SELF: AtomicU8 = AtomicU8::new(0);
+
+/// How the pane's lookup takes the context in a build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    /// `(cx)`.
+    Context,
+    /// `(entity ID low half, high half, app)`, read from the context.
+    Id,
+}
+
+/// What a register holds before the read's first call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Context,
+    /// A field of the context: its offset and size.
+    Field(u64, u32),
+}
+
+/// How the pane's read at `read` gives its first call the context: as it
+/// is, or as the entity ID and `App` read from it.
+fn asks(image: &Image, read: usize) -> Option<Asks> {
+    let body = code::function(image, read)?;
+    let mut held: BTreeMap<Register, Held> = BTreeMap::from([(Register::RCX, Held::Context)]);
+    for instruction in body.iter().take(16) {
+        if instruction.mnemonic() == Mnemonic::Call {
+            let at = |register| held.get(&register).copied();
+            return match (at(Register::RCX), at(Register::RDX), at(Register::R8)) {
+                (Some(Held::Context), _, _) => Some(Asks::Context),
+                (Some(Held::Field(8, 4)), Some(Held::Field(0xc, 4)), Some(Held::Field(0, 8))) => Some(Asks::Id),
+                _ => None,
+            };
+        }
+        // What writes no register it names first.
+        if instruction.op_count() == 0
+            || instruction.op0_kind() != OpKind::Register
+            || matches!(instruction.mnemonic(), Mnemonic::Push | Mnemonic::Test | Mnemonic::Cmp)
+        {
+            continue;
+        }
+        let target = instruction.op0_register().full_register();
+        let value = match instruction.code() {
+            Code::Mov_r64_rm64 | Code::Mov_r32_rm32 if instruction.op1_kind() == OpKind::Memory => {
+                let size = if instruction.code() == Code::Mov_r64_rm64 { 8 } else { 4 };
+                (instruction.memory_index() == Register::None
+                    && held.get(&instruction.memory_base()) == Some(&Held::Context))
+                .then(|| Held::Field(instruction.memory_displacement64(), size))
+            }
+            Code::Mov_r64_rm64 | Code::Mov_rm64_r64 => held.get(&instruction.op1_register()).copied(),
+            Code::Mov_r32_rm32 | Code::Mov_rm32_r32 => {
+                held.get(&instruction.op1_register().full_register()).copied().filter(|value| matches!(value, Held::Field(_, 4)))
+            }
+            _ => None,
+        };
+        match value {
+            Some(value) => held.insert(target, value),
+            None => held.remove(&target),
+        };
+    }
+    None
+}
 
 /// How the action takes its arguments in a build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +265,7 @@ fn find(image: &Image) -> Vec<Site> {
         };
         let read = first_call(image, toggle).ok_or("the reaction action calls nothing")?;
         let lookup = first_call(image, read).ok_or("the chat pane's read calls nothing")?;
+        asks(image, read).ok_or("the chat pane's read passes its lookup something unknown")?;
         Ok::<_, String>((toggle, lookup, writer))
     })();
     match found {
@@ -226,7 +292,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     }
     shape(image, toggle, writer).ok_or("the reaction action changed")?;
     let read = first_call(image, toggle).ok_or("the reaction action changed")?;
-    if !is_pane_read(image, read) || first_call(image, read) != Some(lookup) {
+    if !is_pane_read(image, read) || first_call(image, read) != Some(lookup) || asks(image, read).is_none() {
         return Err("the chat pane's read changed".into());
     }
     if image.function(lookup).map(|(start, _)| start) != Some(lookup) && !is_stub(image, lookup) {
@@ -256,6 +322,9 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     let writer = sites[2];
     let shape = shape(image, sites[0], writer).ok_or("the reaction action changed")?;
     WITH_SELF.store(u8::from(shape == Shape::WithSelf), Ordering::Release);
+    let read = first_call(image, sites[0]).ok_or("the reaction action changed")?;
+    let asks = asks(image, read).ok_or("the chat pane's read changed")?;
+    LOOKUP_TAKES_ID.store(u8::from(asks == Asks::Id), Ordering::Release);
     // Keep both functions untouched. In particular, newer clients share
     // their lookup with other views and use the pane read on every click.
     LOOKUP.store(sites[1], Ordering::Release);
@@ -264,6 +333,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
 }
 
 type Lookup = unsafe extern "C" fn(usize) -> usize;
+type LookupById = unsafe extern "C" fn(u32, u32, usize) -> usize;
 
 /// Whether five words read as a `Context`: a readable `App`, and a `Weak`
 /// that is dangling or points at counts.
@@ -416,10 +486,18 @@ pub(crate) fn alive(context: &[usize; 5]) -> bool {
     if lookup == 0 || !plausible(context) {
         return false;
     }
-    // SAFETY: the lookup takes a context; it answers null for a pane that
-    // is gone.
-    let lookup: Lookup = unsafe { std::mem::transmute(lookup) };
-    let found = unsafe { lookup(context.as_ptr() as usize) };
+    // SAFETY: the lookup takes a context, or the entity ID's halves and the
+    // `App` from it as the pane's read gives them; it answers null for a
+    // pane that is gone.
+    let found = unsafe {
+        if LOOKUP_TAKES_ID.load(Ordering::Acquire) == 1 {
+            let lookup: LookupById = std::mem::transmute(lookup);
+            lookup(context[1] as u32, (context[1] >> 32) as u32, context[0])
+        } else {
+            let lookup: Lookup = std::mem::transmute(lookup);
+            lookup(context.as_ptr() as usize)
+        }
+    };
     found != 0
 }
 
@@ -516,12 +594,14 @@ mod tests {
         let mut paths: Vec<std::path::PathBuf> =
             protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").map(|(_, path)| path).collect();
         paths.extend(protoncord_hook::location::installed());
+        paths.extend(std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from));
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             check(&image, &sites).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             let shape = shape(&image, sites[0], find_writer(&image).unwrap()).unwrap();
-            eprintln!("{}: action {:#x} lookup {:#x} {shape:?}", path.display(), sites[0] - image.base(), sites[1] - image.base());
+            let asks = asks(&image, first_call(&image, sites[0]).unwrap()).unwrap();
+            eprintln!("{}: action {:#x} lookup {:#x} {shape:?} {asks:?}", path.display(), sites[0] - image.base(), sites[1] - image.base());
         }
     }
 }

@@ -7104,8 +7104,22 @@ fn pick_a_gif(phoenix: &Phoenix, captures: &Path) -> Result {
     let capture = screen::capture(window)?;
     capture.save(&captures.join("gif-picker.bmp"));
     let lines = screen::read_text(&capture)?;
-    let trending = lines.iter().find(|line| line.text.contains("Trending")).ok_or("the GIF picker shows no Trending GIFs")?;
-    let (x, y_trending) = trending.center();
+    // The Trending GIFs tile's title sits on its GIF, which OCR may not
+    // read; the tile is the one right of Favourites, above the right-hand
+    // column of category tiles.
+    let (x, y_trending) = match lines.iter().find(|line| line.text.contains("Trending")) {
+        Some(trending) => trending.center(),
+        None => {
+            let favourites = lines.iter().find(|line| line.text.contains("Favourites")).ok_or("the GIF picker shows no Trending GIFs")?;
+            let (x_favourites, y_favourites) = favourites.center();
+            let column = lines
+                .iter()
+                .filter(|line| line.y > favourites.bottom + 20 && line.center().0 > x_favourites + 100)
+                .min_by_key(|line| line.y)
+                .ok_or("the GIF picker shows no Trending GIFs")?;
+            (column.center().0, y_favourites)
+        }
+    };
     screen::click(window, x, y_trending);
     thread::sleep(Duration::from_secs(5));
     let capture = screen::capture(window)?;
@@ -7120,11 +7134,13 @@ fn pick_a_gif(phoenix: &Phoenix, captures: &Path) -> Result {
     thread::sleep(Duration::from_secs(2));
     let picked = screen::capture(window)?;
     picked.save(&captures.join("gif-picked.bmp"));
-    let in_the_box: String = screen::read_text(&picked)?
+    let mut pieces: Vec<_> = screen::read_text(&picked)?
         .into_iter()
         .filter(|line| (line.y - y).abs() < 30 && line.x >= field.x - 10 && line.right < left)
-        .map(|line| line.text)
         .collect();
+    // OCR may split the link, so its pieces go left to right.
+    pieces.sort_by_key(|line| line.x);
+    let in_the_box: String = pieces.into_iter().map(|line| line.text).collect();
     let in_the_box = squeezed(&in_the_box);
     println!("the message box reads {in_the_box:?}");
     if !in_the_box.starts_with("https://") || !in_the_box.contains("/gifs/") {
