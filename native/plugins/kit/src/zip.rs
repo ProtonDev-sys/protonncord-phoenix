@@ -15,13 +15,14 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 
 /// The files, by name, stored uncompressed in one ZIP archive. `None` if
 /// it would need ZIP64: more than 65535 files, or 4 GB.
-pub fn stored(files: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+pub fn stored<Name: AsRef<str>, Bytes: AsRef<[u8]>>(files: &[(Name, Bytes)]) -> Option<Vec<u8>> {
     if files.len() > usize::from(u16::MAX) {
         return None;
     }
     let mut archive = Vec::new();
     let mut directory = Vec::new();
     for (name, bytes) in files {
+        let (name, bytes) = (name.as_ref(), bytes.as_ref());
         let offset = u32::try_from(archive.len()).ok()?;
         let size = u32::try_from(bytes.len()).ok()?;
         let name_length = u16::try_from(name.len()).ok()?;
@@ -135,6 +136,6 @@ mod tests {
         assert_eq!(&archive[30 + 5..30 + 10], b"hello");
         assert!(list(b"not a zip").is_none());
         assert!(list(&archive[..archive.len() - 30]).is_none());
-        assert_eq!(list(&stored(&[]).unwrap()).unwrap(), []);
+        assert_eq!(list(&stored::<&str, &[u8]>(&[]).unwrap()).unwrap(), []);
     }
 }
