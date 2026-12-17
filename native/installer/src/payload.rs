@@ -167,7 +167,12 @@ fn valid_name(name: &str) -> bool {
 
 /// FNV-1a over all of `bytes`.
 pub fn digest(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+    digest_more(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// Continue the same digest over another slice without concatenating it.
+pub(crate) fn digest_more(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn failed(what: &str) -> String {
