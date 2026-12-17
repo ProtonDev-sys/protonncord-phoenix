@@ -73,6 +73,32 @@ impl Payload {
     /// The payload at the end of `image`, a setup program's whole file.
     /// `Ok(None)` when it carries none: it was built but not packaged.
     pub fn unpack(image: &[u8]) -> Result<Option<Self>, String> {
+        let Some(plain) = Self::decode(image)? else {
+            return Ok(None);
+        };
+        let mut files = Vec::new();
+        let version = Self::read(&plain, |name, bytes| files.push((name.to_owned(), bytes.to_vec())))
+            .ok_or_else(damaged)?;
+        Ok(Some(Self { version: version.to_owned(), files }))
+    }
+
+    /// Verifies the packaged bytes without making a second owned copy of the files.
+    pub fn matches_image(&self, image: &[u8]) -> Result<bool, String> {
+        let Some(plain) = Self::decode(image)? else {
+            return Ok(false);
+        };
+        let mut files = self.files.iter();
+        let mut same_files = true;
+        let version = Self::read(&plain, |name, bytes| {
+            same_files &= files.next().is_some_and(|(expected_name, expected_bytes)| {
+                expected_name.as_str() == name && expected_bytes.as_slice() == bytes
+            });
+        })
+        .ok_or_else(damaged)?;
+        Ok(version == self.version.as_str() && same_files && files.next().is_none())
+    }
+
+    fn decode(image: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let Some(footer) = image.len().checked_sub(FOOTER).map(|start| &image[start..]) else {
             return Ok(None);
         };
@@ -81,7 +107,7 @@ impl Payload {
         }
         let number = |at: usize| u64::from_le_bytes(footer[at..at + 8].try_into().expect("eight bytes"));
         let (packed, length, expected) = (number(0), number(8), number(16));
-        let damaged = || "This setup program is damaged. Download it again.".to_owned();
+
         if length > LARGEST {
             return Err(damaged());
         }
@@ -91,31 +117,34 @@ impl Payload {
         if digest(&plain) != expected {
             return Err(damaged());
         }
-        Self::read(&plain).ok_or_else(damaged).map(Some)
+        Ok(Some(plain))
     }
 
-    fn read(mut plain: &[u8]) -> Option<Self> {
+    fn read<'a>(mut plain: &'a [u8], mut file: impl FnMut(&'a str, &'a [u8])) -> Option<&'a str> {
         fn take<'a>(plain: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
             let (taken, rest) = plain.split_at_checked(length)?;
             *plain = rest;
             Some(taken)
         }
-        fn text(plain: &mut &[u8]) -> Option<String> {
+        fn text<'a>(plain: &mut &'a [u8]) -> Option<&'a str> {
             let length = u16::from_le_bytes(take(plain, 2)?.try_into().ok()?);
-            String::from_utf8(take(plain, usize::from(length))?.to_vec()).ok()
+            std::str::from_utf8(take(plain, usize::from(length))?).ok()
         }
         let version = text(&mut plain)?;
-        let mut files = Vec::new();
         while !plain.is_empty() {
             let name = text(&mut plain)?;
-            if !valid_name(&name) {
+            if !valid_name(name) {
                 return None;
             }
             let length = u32::from_le_bytes(take(&mut plain, 4)?.try_into().ok()?);
-            files.push((name, take(&mut plain, length as usize)?.to_vec()));
+            file(name, take(&mut plain, length as usize)?);
         }
-        Some(Self { version, files })
+        Some(version)
     }
+}
+
+fn damaged() -> String {
+    "This setup program is damaged. Download it again.".to_owned()
 }
 
 /// `runtime/<file>`, or `plugins` or `themes`, a folder and a file, each a
@@ -214,6 +243,10 @@ mod tests {
         let mut image = b"MZ the program itself".to_vec();
         image.extend(&packed);
         assert_eq!(Payload::unpack(&image).unwrap(), Some(payload.clone()));
+        assert!(payload.matches_image(&image).unwrap());
+        let mut changed = payload.clone();
+        changed.files.pop();
+        assert!(!changed.matches_image(&image).unwrap());
         assert_eq!(payload.runtime().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["protoncord.exe", "protoncord_phoenix_host.dll"]);
         let plugins = payload.folders("plugins");
         assert_eq!(plugins.keys().collect::<Vec<_>>(), [&"translate"]);
