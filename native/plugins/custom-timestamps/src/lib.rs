@@ -54,14 +54,14 @@ fn format(moment: &Moment, format: &str) -> String {
         match *token {
             "YYYY" => write!(&mut out, "{:04}", moment.year).unwrap(),
             "YY" => write!(&mut out, "{:02}", moment.year.rem_euclid(100)).unwrap(),
-            "MMMM" => out.push_str(&MONTHS[month]),
+            "MMMM" => out.push_str(MONTHS[month]),
             "MMM" => out.push_str(&MONTHS[month][..3]),
             "MM" => write!(&mut out, "{:02}", moment.month).unwrap(),
             "M" => write!(&mut out, "{}", moment.month).unwrap(),
             "DD" => write!(&mut out, "{:02}", moment.day).unwrap(),
             "D" => write!(&mut out, "{}", moment.day).unwrap(),
             "Do" => write!(&mut out, "{}{}", moment.day, suffix(moment.day)).unwrap(),
-            "dddd" => out.push_str(&DAYS[day]),
+            "dddd" => out.push_str(DAYS[day]),
             "ddd" => out.push_str(&DAYS[day][..3]),
             "HH" => write!(&mut out, "{:02}", moment.hour).unwrap(),
             "H" => write!(&mut out, "{}", moment.hour).unwrap(),
@@ -80,7 +80,8 @@ fn format(moment: &Moment, format: &str) -> String {
     out
 }
 
-fn suffix(day: u32) -> &'static str { match (day % 10, day % 100) {
+fn suffix(day: u32) -> &'static str {
+    match (day % 10, day % 100) {
         (_, 11..=13) => "th",
         (1, _) => "st",
         (2, _) => "nd",
@@ -88,6 +89,7 @@ fn suffix(day: u32) -> &'static str { match (day % 10, day % 100) {
         _ => "th",
     }
 }
+
 #[cfg(test)]
 fn ordinal(day: u32) -> String {
     format!("{day}{}", suffix(day))
