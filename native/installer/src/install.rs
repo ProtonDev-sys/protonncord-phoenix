@@ -8,7 +8,7 @@
 //! moves when the runtime does. Plugins and themes go to
 //! `%APPDATA%\ProtonnCord`, where the user's own are.
 
-use crate::payload::{Payload, digest};
+use crate::payload::{Payload, digest, digest_more};
 use serde_json::{Map, Value};
 use std::{
     fs, io,
@@ -152,13 +152,13 @@ fn runtime(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
             return Err(format!("this setup program has no {needed}"));
         }
     }
-    let mut all = payload.version.as_bytes().to_vec();
+    let mut hash = digest(payload.version.as_bytes());
     for (name, bytes) in &files {
-        all.extend(name.as_bytes());
-        all.extend((bytes.len() as u64).to_le_bytes());
-        all.extend(*bytes);
+        hash = digest_more(hash, name.as_bytes());
+        hash = digest_more(hash, &(bytes.len() as u64).to_le_bytes());
+        hash = digest_more(hash, bytes);
     }
-    let name = format!("{:016x}", digest(&all));
+    let name = format!("{hash:016x}");
     let folder = places.runtime().join(&name);
     fs::create_dir_all(&folder).map_err(|error| told("create", &folder, error))?;
     for (file, bytes) in files {
