@@ -524,9 +524,11 @@ fn token_lookups(image: &Image, first: &str) -> Vec<usize> {
 
 /// Checks each token's offset against Phoenix's lookup of a `Colors` field
 /// by its name: `lea r8, [name]; mov r9d, len; ...; add rsi, offset` (or
-/// `sub rsi, -offset`) for each, the first at 0. At least nine in ten
-/// tokens must be read there, and every one read must agree.
-fn verify_token_offsets(image: &Image, offsets: &BTreeMap<String, usize>, functions: &[usize]) -> Result<(), String> {
+/// `sub rsi, -offset`) for each, the first at 0, until 2.0.101321; since
+/// 2.0.101652 a `match` on the name's length and bytes (see
+/// [`checked_in_match`]). At least nine in ten tokens must be read there,
+/// and every one read must agree.
+fn verify_token_offsets(image: &Image, offsets: &BTreeMap<String, usize>, functions: &[usize]) -> Result<usize, String> {
     let (first, _) = offsets.iter().next().ok_or("no colour tokens")?;
     let mut best = 0;
     for &function in functions {
@@ -570,12 +572,338 @@ fn verify_token_offsets(image: &Image, offsets: &BTreeMap<String, usize>, functi
             }
             checked += 1;
         }
-        best = best.max(checked);
+        best = best.max(checked).max(checked_in_match(image, &body, offsets)?);
     }
     if best * 10 < offsets.len() * 9 {
         return Err(format!("colour tokens' offsets could not be checked ({best} of {})", offsets.len()));
     }
-    Ok(())
+    Ok(best)
+}
+
+/// What a straight walk knows a register holds while a name is compared.
+#[derive(Clone, Copy)]
+enum Held {
+    /// A constant, in its bytes.
+    Bytes([u8; 16]),
+    /// `len` bytes of the name, from `at`.
+    Name { at: i64, len: usize },
+}
+
+/// `[base + disp]` with a base other than the stack, the frame or `rip`:
+/// where the name being looked up is read.
+fn name_operand(instruction: &iced_x86::Instruction, operand: u32) -> Option<(i64, usize)> {
+    (instruction.op_kind(operand) == OpKind::Memory
+        && !matches!(instruction.memory_base(), Register::None | Register::RIP | Register::RSP | Register::RBP)
+        && instruction.memory_index() == Register::None)
+        .then(|| (instruction.memory_displacement64() as i64, instruction.memory_size().size()))
+        .filter(|&(at, len)| (0..128).contains(&at) && (1..=16).contains(&len))
+}
+
+fn immediate_bytes(value: u64) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&value.to_le_bytes());
+    bytes
+}
+
+/// Checks token offsets in Phoenix's colour lookup as 2.0.101652 compiles
+/// it: a `match` on the name, its arms each `add r, offset; jmp exit` (the
+/// first token's straight to the exit, at 0), reached when the name equals
+/// the arm's. Names are compared by `memcmp` with a literal, by SSE
+/// `pcmpeqb` with 16-byte constants or by 8-byte `xor`s and `cmp`s; the
+/// name is put together from what each comparison tests at each position
+/// of it. Comparisons whose name cannot be read whole are skipped, as are
+/// literals that more than one token starts with when the length is not
+/// given. Returns how many tokens agreed; any that disagree is an error.
+fn checked_in_match(
+    image: &Image,
+    body: &[iced_x86::Instruction],
+    offsets: &BTreeMap<String, usize>,
+) -> Result<usize, String> {
+    use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
+    // The exit: where most `add r, imm; jmp exit` arms go.
+    let mut exits: HashMap<u64, usize> = HashMap::new();
+    for pair in body.windows(2) {
+        if matches!(pair[0].mnemonic(), Mnemonic::Add | Mnemonic::Sub)
+            && pair[0].op0_kind() == OpKind::Register
+            && matches!(pair[0].op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+            && pair[1].mnemonic() == Mnemonic::Jmp
+            && pair[1].op0_kind() == OpKind::NearBranch64
+        {
+            *exits.entry(pair[1].near_branch64()).or_default() += 1;
+        }
+    }
+    let Some((&exit, _)) = exits.iter().max_by_key(|&(_, count)| count) else { return Ok(0) };
+    let index = |ip: u64| body.binary_search_by_key(&ip, iced_x86::Instruction::ip).ok();
+    // The offset the arm at `ip` adds: register moves, then the add.
+    let offset_at = |ip: u64| -> Option<i64> {
+        let start = index(ip)?;
+        for at in start..(start + 4).min(body.len()) {
+            let instruction = &body[at];
+            if instruction.ip() == exit {
+                return Some(0);
+            }
+            match instruction.mnemonic() {
+                Mnemonic::Mov if instruction.op0_kind() == OpKind::Register => continue,
+                Mnemonic::Add | Mnemonic::Sub
+                    if instruction.op0_kind() == OpKind::Register
+                        && matches!(instruction.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+                        && body.get(at + 1).is_some_and(|next| {
+                            next.mnemonic() == Mnemonic::Jmp
+                                && next.op0_kind() == OpKind::NearBranch64
+                                && next.near_branch64() == exit
+                        }) =>
+                {
+                    let value = instruction.immediate(1) as i64;
+                    return Some(if instruction.mnemonic() == Mnemonic::Add { value } else { -value });
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut info = InstructionInfoFactory::new();
+    let mut checked = std::collections::BTreeSet::new();
+    for (branch, jump) in body.iter().enumerate() {
+        let arm = match jump.mnemonic() {
+            Mnemonic::Je => jump.near_branch64(),
+            Mnemonic::Jne => match body.get(branch + 1) {
+                Some(next) => next.ip(),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let Some(found) = offset_at(arm) else { continue };
+        // What sets the flags: a whole-register `test` (of `memcmp`'s
+        // result), a `cmp` or an `or`; never a `bool`'s `test al, al`.
+        let Some(setter) = body[..branch].iter().rev().find(|instruction| {
+            !matches!(
+                instruction.mnemonic(),
+                Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Lea | Mnemonic::Movaps | Mnemonic::Movdqa | Mnemonic::Movdqu
+            )
+        }) else {
+            continue;
+        };
+        let whole_test = setter.mnemonic() == Mnemonic::Test
+            && setter.op0_kind() == OpKind::Register
+            && (setter.op0_register().is_gpr32() || setter.op0_register().is_gpr64());
+        if !whole_test && !matches!(setter.mnemonic(), Mnemonic::Cmp | Mnemonic::Or) {
+            continue;
+        }
+        // The straight run of code before the branch, back to the last
+        // unconditional jump: registers keep what they held across the
+        // conditional branches in it, but what is compared starts over.
+        let mut start = branch;
+        while start > 0 && branch - start < 60 && !matches!(
+            body[start - 1].flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+        ) {
+            start -= 1;
+        }
+        let mut held: HashMap<Register, Held> = HashMap::new();
+        let mut name: BTreeMap<i64, u8> = BTreeMap::new();
+        let mut clash = false;
+        let mut literal: Option<usize> = None;
+        let mut length: Option<usize> = None;
+        let mut called = false;
+        for instruction in &body[start..branch] {
+            if instruction.flow_control() == FlowControl::ConditionalBranch {
+                name.clear();
+                clash = false;
+                literal = None;
+                length = None;
+                called = false;
+                continue;
+            }
+            if instruction.mnemonic() == Mnemonic::Call {
+                held.retain(|register, _| {
+                    !matches!(
+                        register,
+                        Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
+                    ) && !(Register::ZMM0..=Register::ZMM5).contains(register)
+                });
+                called = true;
+                continue;
+            }
+            let reg = |operand: u32| {
+                (instruction.op_kind(operand) == OpKind::Register).then(|| instruction.op_register(operand).full_register())
+            };
+            let get = |operand: u32| reg(operand).and_then(|register| held.get(&register).copied());
+            let mut compared = |at: i64, bytes: &[u8]| {
+                for (step, &byte) in bytes.iter().enumerate() {
+                    if name.insert(at + step as i64, byte).is_some_and(|before| before != byte) {
+                        clash = true;
+                    }
+                }
+            };
+            let mut set: Option<(Register, Held)> = None;
+            let mnemonic = instruction.mnemonic();
+            match mnemonic {
+                Mnemonic::Lea if instruction.is_ip_rel_memory_operand() => {
+                    literal = Some(instruction.ip_rel_memory_address() as usize);
+                }
+                Mnemonic::Mov
+                    if reg(0).is_some_and(Register::is_gpr64)
+                        && matches!(
+                            instruction.op1_kind(),
+                            OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64
+                        ) =>
+                {
+                    let register = reg(0).unwrap_or_default();
+                    if register == Register::R8 {
+                        length = usize::try_from(instruction.immediate(1)).ok();
+                    }
+                    set = Some((register, Held::Bytes(immediate_bytes(instruction.immediate(1)))));
+                }
+                Mnemonic::Add | Mnemonic::Sub | Mnemonic::Xor
+                    if matches!(get(0), Some(Held::Bytes(_)))
+                        && matches!(
+                            instruction.op1_kind(),
+                            OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate8to32 | OpKind::Immediate32
+                        ) =>
+                {
+                    let Some(Held::Bytes(bytes)) = get(0) else { unreachable!() };
+                    let value = u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
+                    let operand = instruction.immediate(1);
+                    let value = match mnemonic {
+                        Mnemonic::Add => value.wrapping_add(operand),
+                        Mnemonic::Sub => value.wrapping_sub(operand),
+                        _ => value ^ operand,
+                    };
+                    set = reg(0).map(|register| (register, Held::Bytes(immediate_bytes(value))));
+                }
+                Mnemonic::Xor | Mnemonic::Cmp => {
+                    let immediate = matches!(
+                        instruction.op1_kind(),
+                        OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32
+                            | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+                            | OpKind::Immediate32to64
+                    )
+                    .then(|| immediate_bytes(instruction.immediate(1)));
+                    let pair = match (get(0), get(1), name_operand(instruction, 0), name_operand(instruction, 1)) {
+                        // `xor/cmp loaded, imm`
+                        (Some(Held::Name { at, len }), None, _, _) if immediate.is_some() => immediate.map(|bytes| (at, len, bytes)),
+                        // `xor/cmp loaded, constant` either way round
+                        (Some(Held::Name { at, len }), Some(Held::Bytes(bytes)), _, _)
+                        | (Some(Held::Bytes(bytes)), Some(Held::Name { at, len }), _, _) => Some((at, len, bytes)),
+                        // `xor/cmp constant, [name]`
+                        (Some(Held::Bytes(bytes)), _, _, Some((at, len))) => Some((at, len, bytes)),
+                        // `cmp [name], imm` / `cmp [name], constant`
+                        (_, held, Some((at, len)), _) if mnemonic == Mnemonic::Cmp => match held {
+                            Some(Held::Bytes(bytes)) => Some((at, len, bytes)),
+                            _ => immediate.map(|bytes| (at, len, bytes)),
+                        },
+                        _ => None,
+                    };
+                    if let Some((at, len, bytes)) = pair.filter(|&(_, len, _)| len <= 8) {
+                        compared(at, &bytes[..len]);
+                    }
+                }
+                Mnemonic::Movzx | Mnemonic::Mov if reg(0).is_some_and(Register::is_gpr64) => {
+                    if let Some((at, len)) = name_operand(instruction, 1) {
+                        set = reg(0).map(|register| (register, Held::Name { at, len }));
+                    }
+                }
+                Mnemonic::Movdqu | Mnemonic::Movdqa | Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movq | Mnemonic::Movd
+                    if reg(0).is_some_and(Register::is_zmm) =>
+                {
+                    let target = reg(0).unwrap_or_default();
+                    let value = if instruction.op1_kind() == OpKind::Memory && instruction.is_ip_rel_memory_operand() {
+                        let len = instruction.memory_size().size().min(16);
+                        image.read(instruction.ip_rel_memory_address() as usize, len).map(|read| {
+                            let mut bytes = [0; 16];
+                            bytes[..len].copy_from_slice(read);
+                            Held::Bytes(bytes)
+                        })
+                    } else if let Some((at, len)) = name_operand(instruction, 1) {
+                        Some(Held::Name { at, len })
+                    } else if instruction.op1_kind() == OpKind::Register {
+                        // From a general register (`movq xmm, r64`, which
+                        // clears the upper half) or a copy of another.
+                        match (get(1), instruction.op1_register().is_gpr()) {
+                            (Some(Held::Bytes(bytes)), true) => {
+                                let mut low = [0; 16];
+                                let len = if mnemonic == Mnemonic::Movd { 4 } else { 8 };
+                                low[..len].copy_from_slice(&bytes[..len]);
+                                Some(Held::Bytes(low))
+                            }
+                            (other, _) => other,
+                        }
+                    } else {
+                        None
+                    };
+                    set = value.map(|value| (target, value));
+                }
+                Mnemonic::Punpcklqdq => {
+                    if let (Some(Held::Bytes(low)), Some(Held::Bytes(high))) = (get(0), get(1)) {
+                        let mut bytes = low;
+                        bytes[8..].copy_from_slice(&high[..8]);
+                        set = reg(0).map(|register| (register, Held::Bytes(bytes)));
+                    }
+                }
+                Mnemonic::Pcmpeqb if instruction.code() == Code::Pcmpeqb_xmm_xmmm128 => {
+                    let other = if instruction.op1_kind() == OpKind::Memory && instruction.is_ip_rel_memory_operand() {
+                        image.read(instruction.ip_rel_memory_address() as usize, 16).map(|read| {
+                            let mut bytes = [0; 16];
+                            bytes.copy_from_slice(read);
+                            Held::Bytes(bytes)
+                        })
+                    } else {
+                        get(1)
+                    };
+                    match (get(0), other) {
+                        (Some(Held::Name { at, len }), Some(Held::Bytes(bytes)))
+                        | (Some(Held::Bytes(bytes)), Some(Held::Name { at, len })) => compared(at, &bytes[..len]),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            // Whatever the instruction writes no longer holds what it did.
+            for used in info.info(instruction).used_registers() {
+                if matches!(
+                    used.access(),
+                    OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+                ) {
+                    held.remove(&used.register().full_register());
+                }
+            }
+            if let Some((register, value)) = set {
+                held.insert(register, value);
+            }
+        }
+        let token = if let Some(literal) = literal.filter(|_| called && whole_test) {
+            match length {
+                Some(length) => image
+                    .read(literal, length)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .filter(|token| offsets.contains_key(*token)),
+                None => {
+                    let Some(bytes) = [96, 64, 48].into_iter().find_map(|len| image.read(literal, len)) else { continue };
+                    let mut starting = offsets.keys().filter(|token| bytes.starts_with(token.as_bytes()));
+                    match (starting.next(), starting.next()) {
+                        (Some(token), None) => Some(token.as_str()),
+                        _ => None,
+                    }
+                }
+            }
+        } else if literal.is_none() && !clash && !name.is_empty() {
+            let len = name.keys().next_back().map_or(0, |&last| last + 1);
+            let bytes: Option<Vec<u8>> = (0..len).map(|at| name.get(&at).copied()).collect();
+            bytes
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|token| offsets.get_key_value(token).map(|(token, _)| token.as_str()))
+        } else {
+            None
+        };
+        let Some(token) = token else { continue };
+        let expected = offsets[token];
+        if found != expected as i64 {
+            return Err(format!("colour token {token} is at {found:#x}, not {expected:#x}"));
+        }
+        checked.insert(token.to_owned());
+    }
+    Ok(checked.len())
 }
 
 /// Hooks `resolve_palettes` and `App::set_global::<ManaTheme>`.
@@ -1372,7 +1700,9 @@ mod tests {
 
     #[test]
     fn plans_the_palette_on_every_windows_build() {
-        for exe in crate::windows_builds() {
+        // And a candidate build, as `sites::tests` takes it.
+        let candidate = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from);
+        for exe in crate::windows_builds().into_iter().chain(candidate) {
             let image = Image::open(&exe, None).unwrap();
             let anchors = Anchors::new(
                 &image,
@@ -1387,7 +1717,10 @@ mod tests {
                 .unwrap_or_else(|why| panic!("{}: {why}", exe.display()));
             assert!(plan.refresh_windows.is_some(), "{}: App::refresh_windows was not located", exe.display());
             assert!(plan.finish_update.is_some(), "{}: App::finish_update was not located", exe.display());
-            eprintln!("{}: Colors is {:#x} bytes", exe.display(), plan.colors_size);
+            let init = found.init.clone().unwrap_or_default();
+            let (offsets, _) = parse_embedded_tokens(&image, init).unwrap_or_default();
+            let checked = verify_token_offsets(&image, &offsets, &found.lookups);
+            eprintln!("{}: Colors is {:#x} bytes, tokens checked: {checked:?} of {}", exe.display(), plan.colors_size, offsets.len());
         }
     }
 }
