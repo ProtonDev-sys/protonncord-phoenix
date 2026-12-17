@@ -397,7 +397,31 @@ struct RowsLayout {
     /// `rdx`/`r8`/`r9` (2.0+) instead of `(list, model, _, _, key, _, _, cx)`
     /// (0.1.0.2498).
     indirect: bool,
+    /// From 2.0.101652 the row function is a closure body,
+    /// `fn(u8, &captures)`, that reads its two entities inline; `state` and
+    /// `model` are then both the entity map's lookup.
+    captured: Option<CapturedRows>,
 }
+
+/// Where the closure body of 2.0.101652 finds its entities and key. Its
+/// captures are `{ &handles, &key, &flags, &cx }`, `handles` being the list's
+/// and the model's entity handles, each pointing at the entity's ID (a slot
+/// and a version, two `u32`s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapturedRows {
+    /// `cx` is at `[captures + cx]`, its entity map at `cx + entities`.
+    cx: usize,
+    entities: usize,
+    /// The `TypeId`s the list's state and its model are checked against,
+    /// through the `dyn Any` method at `type_id_slot` of their vtables.
+    state_type: [u8; 16],
+    model_type: [u8; 16],
+    type_id_slot: usize,
+}
+
+/// In the closure's captures: the entity handles, then the key.
+const CAPTURED_HANDLES: u64 = 0;
+const CAPTURED_KEY: u64 = 8;
 
 static ROWS: OnceLock<RowsLayout> = OnceLock::new();
 static ROWS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -486,8 +510,23 @@ fn rows_layout_of(body: &[Instruction]) -> Option<RowsLayout> {
         }
     }
     let context = context?;
-    // The member's own reads: the name pair, its colour pair, and the line
-    // under it at the item's offsets.
+    let reads_item = reads_member_item(body);
+    let apart = state != model && lookup != state && lookup != model;
+    (reads_item && apart && items_at < 0x1000 && items_add < 0x100 && context < 0x1000).then_some(RowsLayout {
+        state,
+        model,
+        lookup,
+        items_at,
+        items_add,
+        context,
+        indirect,
+        captured: None,
+    })
+}
+
+/// Whether the member's own reads are in `body`: the name pair, its colour
+/// pair, and the line under it, at the item's offsets.
+fn reads_member_item(body: &[Instruction]) -> bool {
     let reads_pair = |code: Code, first: usize, second: usize| {
         body.windows(4).any(|window| {
             window.iter().any(|read| {
@@ -514,19 +553,189 @@ fn rows_layout_of(body: &[Instruction]) -> Option<RowsLayout> {
             && read.memory_displacement64() == OFF_SUBTITLE as u64
             && !matches!(read.memory_base(), Register::None | Register::RSP | Register::RBP | Register::RIP)
     });
-    let reads_item = reads_pair(Code::Mov_r64_rm64, OFF_NAME, OFF_NAME + 8)
-        && reads_pair(Code::Mov_r32_rm32, OFF_COLOR, OFF_COLOR + 4)
-        && reads_subtitle_field;
-    let apart = state != model && lookup != state && lookup != model;
-    (reads_item && apart && items_at < 0x1000 && items_add < 0x100 && context < 0x1000).then_some(RowsLayout {
-        state,
-        model,
+    reads_pair(Code::Mov_r64_rm64, OFF_NAME, OFF_NAME + 8) && reads_pair(Code::Mov_r32_rm32, OFF_COLOR, OFF_COLOR + 4) && reads_subtitle_field
+}
+
+/// The layout of the new list's row function as either shape reads it.
+fn rows_layout(image: &Image, body: &[Instruction]) -> Option<RowsLayout> {
+    rows_layout_of(body).or_else(|| captured_rows_layout_of(image, body))
+}
+
+/// Whether `instruction` is `mov dst, [base + displacement]` (64-bit).
+fn loads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
+    instruction.code() == Code::Mov_r64_rm64 && reads(instruction, base, displacement)
+}
+
+/// The row function of 2.0.101652, a closure body `fn(u8, &captures)`. It
+/// keeps its captures (`rdx`) in a register, reads the list's and the
+/// model's entities inline, each with the entity map's lookup
+/// `lookup(&map, slot, version) -> (data, vtable)` (`mov edx, [id]; mov r8d,
+/// [id+4]`, the map at `lea r, [cx + entities]` with `cx` from the captures)
+/// and a `TypeId` check (`mov rax, [vtable + slot]`, then `pcmpeqb` with
+/// the type's ID), then finds the item with `lookup([model + at] + add,
+/// key)`, tests it, and takes the context at `lea r, [state + context]`.
+fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLayout> {
+    let head = &body[..body.len().min(160)];
+    let captures = head
+        .iter()
+        .take(24)
+        .find(|instruction| is_register_move(instruction, Register::RDX))?
+        .op0_register();
+    let from_captures = |displacement: u64| head.iter().any(|load| loads(load, captures, displacement));
+    if !from_captures(CAPTURED_HANDLES) || !from_captures(CAPTURED_KEY) {
+        return None;
+    }
+    // The entity lookups: calls given an entity's ID in `edx` and `r8d`.
+    let takes_id = |index: usize| {
+        let before = &head[index.saturating_sub(5)..index];
+        let slot = before.iter().find(|load| load.code() == Code::Mov_r32_rm32 && load.op0_register() == Register::EDX)?;
+        let version = before.iter().find(|load| load.code() == Code::Mov_r32_rm32 && load.op0_register() == Register::R8D)?;
+        (slot.memory_index() == Register::None
+            && slot.memory_displacement64() == 0
+            && reads(version, slot.memory_base(), 4))
+        .then_some(())
+    };
+    let mut lookups = head
+        .iter()
+        .enumerate()
+        .filter(|(index, call)| call.is_call_near() && takes_id(*index).is_some())
+        .map(|(index, call)| (index, call.near_branch_target() as usize));
+    let (first, entity) = lookups.next()?;
+    let (second, again) = lookups.next()?;
+    if again != entity {
+        return None;
+    }
+    // The entity map: `rcx` holds `lea r, [cx + entities]`, `cx` loaded from
+    // the captures.
+    let map_of = |index: usize| -> Option<(usize, usize)> {
+        let mut at = crate::code::last_write(head, index, Register::RCX)?;
+        if head[at].mnemonic() == Mnemonic::Mov && head[at].op0_kind() == OpKind::Register && head[at].op1_kind() == OpKind::Register {
+            at = crate::code::last_write(head, at, head[at].op1_register())?;
+        }
+        let lea = &head[at];
+        if lea.code() != Code::Lea_r64_m || lea.memory_index() != Register::None || lea.is_ip_rel_memory_operand() {
+            return None;
+        }
+        let cx = &head[crate::code::last_write(head, at, lea.memory_base())?];
+        (cx.code() == Code::Mov_r64_rm64 && cx.memory_base() == captures && cx.memory_index() == Register::None)
+            .then(|| (cx.memory_displacement64() as usize, lea.memory_displacement64() as usize))
+    };
+    let (cx, entities) = map_of(first)?;
+    if map_of(second)? != (cx, entities) {
+        return None;
+    }
+    // Each entity's `TypeId` check, between its lookup and the next call.
+    let type_check = |index: usize| -> Option<([u8; 16], usize)> {
+        let after = &head[index + 1..];
+        let end = after.iter().position(|next| next.is_call_near()).unwrap_or(after.len());
+        let after = &after[..end];
+        let slot = after.iter().take(8).find(|load| load.code() == Code::Mov_r64_rm64 && load.memory_base() == Register::RDX)?;
+        let compare = after.iter().find(|compare| compare.code() == Code::Pcmpeqb_xmm_xmmm128 && compare.is_ip_rel_memory_operand())?;
+        let id = <[u8; 16]>::try_from(image.read(compare.ip_rel_memory_address() as usize, 16)?).ok()?;
+        Some((id, slot.memory_displacement64() as usize))
+    };
+    let (state_type, type_id_slot) = type_check(first)?;
+    let (model_type, model_slot) = type_check(second)?;
+    if model_slot != type_id_slot || state_type == model_type {
+        return None;
+    }
+    // `mov rcx, [model + at]; add rcx, add; mov rdx, key; call lookup`, its
+    // result tested, the model being what the second lookup returned.
+    let (index, lookup, items_at, items_add) = head.iter().enumerate().skip(second + 1).find_map(|(index, call)| {
+        if !call.is_call_near() {
+            return None;
+        }
+        let add_at = crate::code::last_write(head, index, Register::RCX)?;
+        let add = &head[add_at];
+        if add.code() != Code::Add_rm64_imm8 || add.op0_register() != Register::RCX {
+            return None;
+        }
+        let field = &head[crate::code::last_write(head, add_at, Register::RCX)?];
+        if field.code() != Code::Mov_r64_rm64 || field.memory_index() != Register::None {
+            return None;
+        }
+        let model_at = crate::code::last_write(head, index, field.memory_base())?;
+        let from_second = is_register_move(&head[model_at], Register::RAX)
+            && crate::code::last_write(head, model_at, Register::RAX) == Some(second);
+        let tested = head[index + 1..(index + 8).min(head.len())]
+            .iter()
+            .any(|test| test.code() == Code::Test_rm64_r64 && test.op0_register() == Register::RAX && test.op1_register() == Register::RAX);
+        (from_second && tested).then(|| (index, call.near_branch_target() as usize, field.memory_displacement64() as usize, add.immediate(1) as usize))
+    })?;
+    // The context: `lea r, [state + context]`, the state kept in a register
+    // or a stack slot from the first lookup's result.
+    let mut info = InstructionInfoFactory::new();
+    let mut state_regs = vec![Register::RAX];
+    let mut state_slots: Vec<u64> = Vec::new();
+    let mut context = None;
+    for instruction in &head[first + 1..(index + 16).min(head.len())] {
+        if instruction.mnemonic() == Mnemonic::Call {
+            state_regs.retain(|reg| !matches!(reg, Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11));
+            continue;
+        }
+        if instruction.code() == Code::Lea_r64_m
+            && instruction.memory_index() == Register::None
+            && !instruction.is_ip_rel_memory_operand()
+            && state_regs.contains(&instruction.memory_base())
+        {
+            context = usize::try_from(instruction.memory_displacement64()).ok().filter(|&disp| disp > 0 && disp < 0x1000);
+            break;
+        }
+        if instruction.code() == Code::Mov_rm64_r64
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_base() == Register::RBP
+            && state_regs.contains(&instruction.op1_register())
+        {
+            state_slots.push(instruction.memory_displacement64());
+        }
+        let copied = match instruction.code() {
+            Code::Mov_r64_rm64 | Code::Mov_rm64_r64
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register
+                    && state_regs.contains(&instruction.op1_register()) =>
+            {
+                Some(instruction.op0_register())
+            }
+            Code::Mov_r64_rm64 if is_slot_of(instruction, &state_slots) => Some(instruction.op0_register()),
+            _ => None,
+        };
+        for used in info.info(instruction).used_registers() {
+            if matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite) {
+                let written = used.register().full_register();
+                state_regs.retain(|&reg| reg != written);
+            }
+        }
+        if let Some(dest) = copied {
+            state_regs.push(dest);
+        }
+    }
+    let context = context?;
+    let apart = lookup != entity;
+    (reads_member_item(body) && apart && items_at < 0x1000 && items_add < 0x100 && cx < 0x100 && entities < 0x1000).then_some(RowsLayout {
+        state: entity,
+        model: entity,
         lookup,
         items_at,
         items_add,
         context,
-        indirect,
+        indirect: false,
+        captured: Some(CapturedRows { cx, entities, state_type, model_type, type_id_slot }),
     })
+}
+
+/// Whether `instruction` is `mov r64, from`.
+fn is_register_move(instruction: &Instruction, from: Register) -> bool {
+    matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op1_register() == from
+}
+
+fn is_slot_of(instruction: &Instruction, slots: &[u64]) -> bool {
+    instruction.op1_kind() == OpKind::Memory
+        && instruction.memory_base() == Register::RBP
+        && instruction.memory_index() == Register::None
+        && slots.contains(&instruction.memory_displacement64())
 }
 
 /// The new list's row function and its layout, or `None` in a build
@@ -541,7 +750,7 @@ fn find_rows_function(image: &Image) -> Result<Option<(usize, RowsLayout)>, Stri
         _ => return Err(format!("{} functions draw the new member list's rows", functions.len())),
     };
     let body = crate::code::function(image, function).ok_or("the new member list's row function is unreadable")?;
-    let layout = rows_layout_of(&body).ok_or("the new member list's row function no longer reads its item as it did")?;
+    let layout = rows_layout(image, &body).ok_or("the new member list's row function no longer reads its item as it did")?;
     Ok(Some((function, layout)))
 }
 
@@ -567,7 +776,7 @@ fn cached_rows(image: &Image, sites: &[usize]) -> Result<Option<RowsLayout>, Str
         return Ok(None);
     }
     let body = crate::code::function(image, sites[0]).ok_or("the new member list's row function is unreadable")?;
-    let layout = rows_layout_of(&body).ok_or("the new member list's row function no longer reads its item as it did")?;
+    let layout = rows_layout(image, &body).ok_or("the new member list's row function no longer reads its item as it did")?;
     if [layout.state, layout.model, layout.lookup] != sites[1..4] {
         return Err("the new member list's row function moved".into());
     }
@@ -584,7 +793,13 @@ unsafe fn install_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
         return Ok(());
     };
     let _ = ROWS.set(layout);
-    let detour = if layout.indirect { protoncord_hook::detour!(rows_detour_indirect, 4) } else { protoncord_hook::detour!(rows_detour, 8) };
+    let detour = if layout.captured.is_some() {
+        protoncord_hook::detour!(rows_detour_captured, 2)
+    } else if layout.indirect {
+        protoncord_hook::detour!(rows_detour_indirect, 4)
+    } else {
+        protoncord_hook::detour!(rows_detour, 8)
+    };
     // SAFETY: the site was checked to be the row function, and no thread
     // runs it yet.
     let original = unsafe { protoncord_hook::hook(image, sites[0], detour)? };
@@ -596,6 +811,9 @@ type EntityRead = unsafe extern "C" fn(usize, usize) -> usize;
 type Lookup = unsafe extern "C" fn(usize, usize) -> usize;
 type RowsFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 type RowsIndirectFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+type RowsCapturedFn = unsafe extern "C" fn(usize, usize) -> usize;
+/// `<dyn Any>::type_id(&self)`, returned through `out`.
+type TypeIdFn = unsafe extern "C" fn(*mut [u8; 16], usize);
 
 /// The item and context of the row the new list is about to draw, read as
 /// the row function itself is about to read them.
@@ -665,6 +883,83 @@ unsafe extern "C" fn rows_detour_indirect(handles: usize, key: usize, flags: usi
     result
 }
 
+/// The entity whose ID is at `id`, read as the closure body of 2.0.101652
+/// reads it: the entity map's `lookup(&map, slot, version)` gives its data and
+/// `dyn Any` vtable, and its `TypeId` must be `expected`.
+///
+/// # Safety
+/// `lookup` is the build's entity map lookup and `map` the map, on Phoenix's
+/// UI thread, where the row function is about to make this same call.
+unsafe fn captured_entity(lookup: usize, map: usize, id: usize, expected: [u8; 16], type_id_slot: usize) -> Option<usize> {
+    let id = memory::read_usize(id)?;
+    let (data, vtable): (usize, usize);
+    // SAFETY: rsp is aligned for a call on entry to an asm block; the frame
+    // gives the shadow space. The lookup returns its pair in rax and rdx.
+    unsafe {
+        std::arch::asm!(
+            "sub rsp, 0x20",
+            "call {lookup}",
+            "add rsp, 0x20",
+            lookup = in(reg) lookup,
+            inout("rcx") map => _,
+            inout("rdx") (id as u32 as usize) => vtable,
+            inout("r8") ((id >> 32) as u32 as usize) => _,
+            lateout("rax") data,
+            clobber_abi("C"),
+        );
+    }
+    if data == 0 || vtable < 0x10000 {
+        return None;
+    }
+    let method = memory::read_usize(vtable.checked_add(type_id_slot)?)?;
+    let mut found = [0u8; 16];
+    // SAFETY: the vtable's `type_id`, as the row function calls it.
+    unsafe { std::mem::transmute::<usize, TypeIdFn>(method)(&mut found, data) };
+    (found == expected).then_some(data)
+}
+
+/// The item and context of the row the closure body of 2.0.101652 is about
+/// to draw, from its captures.
+///
+/// # Safety
+/// `captures` is the row function's own argument, on Phoenix's UI thread.
+unsafe fn captured_item(captures: usize) -> Option<(usize, usize)> {
+    let layout = ROWS.get()?;
+    let shape = layout.captured?;
+    let handles = memory::read_usize(captures.checked_add(CAPTURED_HANDLES as usize)?)?;
+    let key = memory::read_usize(memory::read_usize(captures.checked_add(CAPTURED_KEY as usize)?)?)?;
+    let map = memory::read_usize(captures.checked_add(shape.cx)?)?.checked_add(shape.entities)?;
+    let list = memory::read_usize(handles)?;
+    let model = memory::read_usize(handles.checked_add(8)?)?;
+    // SAFETY: the row function makes these same calls with these same
+    // arguments first thing; the lookups only read.
+    unsafe {
+        let state = captured_entity(layout.state, map, list, shape.state_type, shape.type_id_slot)?;
+        let model = captured_entity(layout.model, map, model, shape.model_type, shape.type_id_slot)?;
+        let items = memory::read_usize(model.checked_add(layout.items_at)?)?.checked_add(layout.items_add)?;
+        let lookup: Lookup = std::mem::transmute(layout.lookup);
+        let item = lookup(items, key);
+        (item != 0).then(|| (item, state + layout.context))
+    }
+}
+
+unsafe extern "C" fn rows_detour_captured(flag: usize, captures: usize) -> usize {
+    // SAFETY: set before the hook could run.
+    let original: RowsCapturedFn = unsafe { std::mem::transmute(ROWS_ORIGINAL.load(Ordering::Acquire)) };
+    let swap = if ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: the row function's own argument, on its thread.
+        std::panic::catch_unwind(|| unsafe { captured_item(captures) }.and_then(|(item, context)| prepare(item, context)))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    // SAFETY: Phoenix's own arguments.
+    let result = unsafe { original(flag, captures) };
+    drop(swap);
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Finding the line under a name
 
@@ -691,22 +986,45 @@ static SUBTITLE_LAYOUT: OnceLock<SubtitleLayout> = OnceLock::new();
 /// The layout read from the code of the function that draws the line,
 /// `fn(out, &line, ..)`. It starts by taking the emoji's tag
 /// (`mov r, [rdx + emoji]; cmp r, -1`) and testing the text
-/// (`cmp qword [rdx + text], 0`), and words the first activity with
-/// `wording(out, activities.ptr, ..)`.
+/// (`cmp qword [rdx + text], 0`, or from 2.0.101652 `mov r, [rdx + text];
+/// test r, r`, with other loads scheduled in between), and words the first
+/// activity with `wording(out, activities.ptr, ..)`.
 fn subtitle_layout_of(body: &[Instruction], wording: &HashSet<usize>) -> Option<SubtitleLayout> {
     let head = &body[..body.len().min(24)];
-    let emoji = head.windows(2).find_map(|pair| {
-        let compared = pair[0].code() == Code::Mov_r64_rm64
-            && pair[1].code() == Code::Cmp_rm64_imm8
-            && pair[1].op0_kind() == OpKind::Register
-            && pair[1].op0_register() == pair[0].op0_register()
-            && pair[1].immediate(1) as i64 == -1;
-        compared.then(|| crate::code::displacement(&pair[0], Register::RDX)).flatten()
+    // A load from `[rdx + d]` whose register is then used by `then` within
+    // three instructions, untouched in between.
+    let loaded_then = |then: &dyn Fn(&Instruction, Register) -> bool| {
+        head.iter().enumerate().find_map(|(index, load)| {
+            if load.code() != Code::Mov_r64_rm64 {
+                return None;
+            }
+            let register = load.op0_register();
+            let displacement = crate::code::displacement(load, Register::RDX)?;
+            let after = &head[index + 1..(index + 4).min(head.len())];
+            let used = after.iter().position(|next| then(next, register))?;
+            let untouched = !after[..used]
+                .iter()
+                .any(|next| next.op0_kind() == OpKind::Register && next.op0_register().full_register() == register);
+            untouched.then_some(displacement)
+        })
+    };
+    let emoji = loaded_then(&|compare, register| {
+        compare.code() == Code::Cmp_rm64_imm8
+            && compare.op0_kind() == OpKind::Register
+            && compare.op0_register() == register
+            && compare.immediate(1) as i64 == -1
     })?;
-    let text = head.iter().find_map(|test| {
-        let tested = test.code() == Code::Cmp_rm64_imm8 && test.op0_kind() == OpKind::Memory && test.immediate(1) == 0;
-        tested.then(|| crate::code::displacement(test, Register::RDX)).flatten()
-    })?;
+    let text = head
+        .iter()
+        .find_map(|test| {
+            let tested = test.code() == Code::Cmp_rm64_imm8 && test.op0_kind() == OpKind::Memory && test.immediate(1) == 0;
+            tested.then(|| crate::code::displacement(test, Register::RDX)).flatten()
+        })
+        .or_else(|| {
+            loaded_then(&|test, register| {
+                test.code() == Code::Test_rm64_r64 && test.op0_register() == register && test.op1_register() == register
+            })
+        })?;
     let call = body
         .iter()
         .position(|call| call.is_call_near() && wording.contains(&(call.near_branch_target() as usize)))?;
@@ -1545,6 +1863,12 @@ mod tests {
             let rows = rows.unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             eprintln!("{}: rows {:x?}", path.display(), rows.as_ref().map(|(site, layout)| (site - image.base(), layout)));
             assert_eq!(rows.is_none(), image.find_data(ROW_TARGET).is_empty(), "{}", path.display());
+            // The detour passes on every argument the row function reads.
+            if let Some((site, layout)) = rows {
+                let passes = if layout.captured.is_some() { 2 } else if layout.indirect { 4 } else { 8 };
+                let takes = protoncord_hook::arguments::arguments(&image, site);
+                assert!(takes.is_some_and(|takes| takes <= passes), "{}: takes {takes:?}", path.display());
+            }
             let sites: Vec<usize> = find_rows(&image).into_iter().map(Result::unwrap).collect();
             check_rows(&image, &sites).unwrap();
         }
