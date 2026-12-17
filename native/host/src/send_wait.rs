@@ -28,7 +28,7 @@
 //! the work in the poll, as they always did.
 
 use crate::{log, policy, send, sites::Site, tweaks::Tweak};
-use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
+use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, memory};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -192,20 +192,46 @@ fn layout(image: &Image, executor: usize, awaiter: usize) -> Result<Layout, Stri
         })
         .ok_or("the REST executor's state is not found")?;
     let caller = crate::code::function(image, awaiter).ok_or("the REST executor's caller is unreadable")?;
-    let call = caller
-        .iter()
-        .position(|instruction| {
-            instruction.mnemonic() == Mnemonic::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-                && instruction.near_branch64() as usize == executor
-        })
-        .ok_or("the REST executor's caller does not call it")?;
+    let call = call_to(&caller, executor).ok_or("the REST executor's caller does not call it")?;
+    if let Some(pending) = pending_after(&caller, call) {
+        return Ok(Layout { state, pending });
+    }
+    // Since 2.0.101652 the caller is a span's wrapper around the executor
+    // (`Instrumented`): it hands the executor the output it was given and
+    // tests nothing, and its one caller tests the output after it.
+    if crate::code::argument_in(&caller, call, Register::RCX) != Some(Register::RCX) {
+        return Err("how the REST executor's caller tells a pending request is not found".into());
+    }
+    let outer: BTreeSet<usize> =
+        image.call_references(&[awaiter]).into_iter().filter_map(|(_, site)| image.function(site).map(|(start, _)| start)).collect();
+    let [outer] = outer.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("the REST executor's wrapper is not called from one place".into());
+    };
+    let body = crate::code::function(image, outer).ok_or("the REST executor's wrapper's caller is unreadable")?;
+    let call = call_to(&body, awaiter).ok_or("the REST executor's wrapper's caller does not call it")?;
+    match pending_after(&body, call) {
+        Some(pending) => Ok(Layout { state, pending }),
+        None => Err("how the REST executor's caller tells a pending request is not found".into()),
+    }
+}
+
+/// Where in `body` the direct call to `target` is.
+fn call_to(body: &[Instruction], target: usize) -> Option<usize> {
+    body.iter().position(|instruction| {
+        instruction.mnemonic() == Mnemonic::Call
+            && instruction.op0_kind() == OpKind::NearBranch64
+            && instruction.near_branch64() as usize == target
+    })
+}
+
+/// What the call at `body[call]` writes at the start of its output for a
+/// request not yet answered, as the code after it tells: how many bytes,
+/// and their value, if the code after it tests the output.
+fn pending_after(caller: &[Instruction], call: usize) -> Option<(usize, u64)> {
     // After the call, `cmp dword ptr [output], pending` and a branch on it,
     // the output being what the call was given in RCX.
     let mut after = caller[call + 1..].iter().filter(|instruction| instruction.mnemonic() != Mnemonic::Nop);
-    let (Some(compare), Some(branch)) = (after.next(), after.next()) else {
-        return Err("the REST executor's caller ends at the call".into());
-    };
+    let (compare, branch) = (after.next()?, after.next()?);
     let width = compare.memory_size().size();
     let compares = compare.mnemonic() == Mnemonic::Cmp
         && compare.op0_kind() == OpKind::Memory
@@ -225,10 +251,10 @@ fn layout(image: &Image, executor: usize, awaiter: usize) -> Result<Layout, Stri
             && instruction.op1_register() == compare.memory_base()
     });
     if !compares || !given {
-        return Err("how the REST executor's caller tells a pending request is not found".into());
+        return None;
     }
     let value = if width == 4 { compare.immediate(1) & 0xffff_ffff } else { compare.immediate(1) };
-    Ok(Layout { state, pending: (width, value) })
+    Some((width, value))
 }
 
 /// Whether a message could be made to wait at all: the layout is known and
@@ -670,9 +696,15 @@ mod tests {
     /// This build's executor and its caller are read as the gate needs.
     #[test]
     fn the_installed_phoenix_tells_how_its_requests_wait() {
-        let Some(path) = protoncord_hook::builds::installed() else { return };
+        let Some(path) = std::env::var_os("PROTONCORD_PHOENIX")
+            .map(std::path::PathBuf::from)
+            .or_else(protoncord_hook::builds::installed)
+        else {
+            return;
+        };
         let image = Image::open(&path, None).expect("the installed Phoenix");
         let sites: Vec<usize> = find(&image).into_iter().map(|site| site.expect("a site")).collect();
+        eprintln!("executor {:x}, its caller {:x}", sites[0] - image.base(), sites[1] - image.base());
         let layout = layout(&image, sites[0], sites[1]).expect("the layout");
         eprintln!("the executor's future keeps its state at {:#x}; pending is {:x?}", layout.state, layout.pending);
         assert!(layout.state > 0x40);

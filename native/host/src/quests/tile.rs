@@ -108,6 +108,28 @@ fn moves(instruction: &Instruction, dst: Register) -> Option<Register> {
         .then(|| instruction.op1_register())
 }
 
+/// The capture `register` holds just before `body[at]`: its last write is
+/// `mov register, [r8 + capture]` with r8 still the captures, or a read of
+/// the frame slot it was kept in, `mov [rbp + slot], reg`, of a register
+/// holding one.
+fn capture(body: &[Instruction], at: usize, register: Register) -> Option<usize> {
+    let written = code::last_write(body, at, register)?;
+    let instruction = &body[written];
+    let register = register.full_register();
+    if let Some(offset) = load(instruction, register, Register::R8) {
+        return (code::argument_in(body, written, Register::R8) == Some(Register::R8)).then_some(offset);
+    }
+    let slot = load(instruction, register, Register::RBP)?;
+    let stored = (0..written).rev().find(|&store| {
+        body[store].op_count() == 2
+            && body[store].op0_kind() == OpKind::Memory
+            && code::displacement(&body[store], Register::RBP) == Some(slot)
+    })?;
+    (body[stored].code() == Code::Mov_rm64_r64)
+        .then(|| capture(body, stored, body[stored].op1_register()))
+        .flatten()
+}
+
 /// Reads the closure's layout from its code, checking every step it relies
 /// on: the captures it reads, the ID it names its button, and the label and
 /// click it hands to the button's builder.
@@ -133,17 +155,8 @@ fn layout(image: &Image, site: usize) -> Result<Layout, String> {
                 .then_some(offset)
         })
         .ok_or_else(|| changed("is no longer optional"))?;
-    let properties = body
-        .iter()
-        .find_map(|instruction| load(instruction, Register::R13, Register::R8))
-        .ok_or_else(|| changed("no longer reads the tile's properties"))?;
-    let click = body
-        .iter()
-        .find_map(|instruction| load(instruction, Register::R15, Register::R8))
-        .ok_or_else(|| changed("no longer reads its click"))?;
-    // The ID's number: a capture kept in the frame, `mov rax, [r8 + id];
-    // mov [rbp + slot], rax`, read back through it right before the ID's
-    // name is loaded: `mov rax, [rbp + slot]; mov rax, [rax]`.
+    // The ID's number: read right before the ID's name is loaded, `mov
+    // rax, [id]`, through a capture kept in a register or in the frame.
     let anchor = body
         .iter()
         .position(|instruction| {
@@ -152,56 +165,68 @@ fn layout(image: &Image, site: usize) -> Result<Layout, String> {
                 && image.read(instruction.ip_rel_memory_address() as usize, ANCHOR.len()) == Some(ANCHOR)
         })
         .ok_or_else(|| changed("ID is not loaded"))?;
-    let slot = body[anchor.saturating_sub(6)..anchor]
-        .windows(2)
-        .find_map(|pair| {
-            let slot = load(&pair[0], Register::RAX, Register::RBP)?;
-            (load(&pair[1], Register::RAX, Register::RAX) == Some(0)).then_some(slot)
-        })
-        .ok_or_else(|| changed("ID no longer holds a number"))?;
-    let id = body
-        .windows(2)
-        .find_map(|pair| {
-            let offset = load(&pair[0], Register::RAX, Register::R8)?;
-            (pair[1].code() == Code::Mov_rm64_r64
-                && pair[1].op1_register() == Register::RAX
-                && code::displacement(&pair[1], Register::RBP) == Some(slot))
-            .then_some(offset)
-        })
-        .ok_or_else(|| changed("ID's number is no longer a capture"))?;
-    // After the ID: the click is cloned (`mov rcx, r15; call`), and the
-    // builder is called with the label's holder in r8, which it was given
-    // as `lea reg, [r13 + holder]`.
-    let calls = code::calls(&body);
-    let clone = body[anchor..]
-        .windows(2)
-        .find(|pair| moves(&pair[0], Register::RCX) == Some(Register::R15) && pair[1].mnemonic() == Mnemonic::Call)
-        .map(|pair| pair[1].ip() as usize)
-        .ok_or_else(|| changed("click is no longer cloned"))?;
-    let builder = calls
-        .iter()
-        .find(|call| call.at > clone)
-        .ok_or_else(|| changed("is no longer built"))?;
-    let at = body
-        .iter()
-        .position(|instruction| instruction.ip() as usize == builder.at)
-        .ok_or_else(|| changed("builder call is misread"))?;
-    let holder_register = body[anchor..at]
-        .iter()
-        .rev()
-        .find_map(|instruction| moves(instruction, Register::R8))
-        .ok_or_else(|| changed("builder is no longer given the label"))?;
-    let holder = body[anchor..at]
-        .iter()
-        .find_map(|instruction| {
-            (instruction.code() == Code::Lea_r64_m && instruction.op0_register() == holder_register)
-                .then(|| code::displacement(instruction, Register::R13))
+    let id = (anchor.saturating_sub(6)..anchor)
+        .find_map(|at| {
+            let instruction = &body[at];
+            (instruction.code() == Code::Mov_r64_rm64
+                && instruction.op0_register() == Register::RAX
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == 0)
+                .then(|| capture(&body, at, instruction.memory_base()))
                 .flatten()
         })
+        .ok_or_else(|| changed("ID no longer holds a number"))?;
+    // After the ID the click is cloned: `mov rcx, click; call` until
+    // 2.0.101321, inlined since 2.0.101652 as `mov rax, [click]`, a test for
+    // none and `inc qword [rax]` on the `Rc`'s count.
+    let (click, cloned) = (anchor..body.len())
+        .find_map(|at| {
+            let instruction = &body[at];
+            if let Some(source) = moves(instruction, Register::RCX)
+                && body.get(at + 1).is_some_and(|next| next.mnemonic() == Mnemonic::Call)
+            {
+                return capture(&body, at, source).map(|click| (click, at + 1));
+            }
+            let reads = instruction.code() == Code::Mov_r64_rm64
+                && instruction.op0_register() == Register::RAX
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == 0;
+            let counted = body[at + 1..].iter().take(8).position(|next| {
+                next.mnemonic() == Mnemonic::Inc
+                    && next.op0_kind() == OpKind::Memory
+                    && next.memory_base() == Register::RAX
+                    && next.memory_index() == Register::None
+                    && next.memory_displacement64() == 0
+                    && next.memory_size() == iced_x86::MemorySize::UInt64
+            });
+            match (reads, counted) {
+                (true, Some(offset)) => capture(&body, at, instruction.memory_base()).map(|click| (click, at + 1 + offset)),
+                _ => None,
+            }
+        })
+        .ok_or_else(|| changed("no longer reads its click"))?;
+    // Then the builder is called with the label's holder in r8, `lea r8,
+    // [properties + holder]` or a copy of it.
+    let at = (cloned + 1..body.len())
+        .find(|&at| body[at].mnemonic() == Mnemonic::Call && body[at].op0_kind() == OpKind::NearBranch64)
+        .ok_or_else(|| changed("is no longer built"))?;
+    let builder = body[at].near_branch64() as usize;
+    let written = code::last_write(&body, at, Register::R8).filter(|&written| written > anchor);
+    let lea = written
+        .and_then(|written| match moves(&body[written], Register::R8) {
+            Some(copied) => code::last_write(&body, written, copied).filter(|&lea| lea > anchor),
+            None => Some(written),
+        })
+        .filter(|&lea| body[lea].code() == Code::Lea_r64_m && body[lea].memory_index() == Register::None)
+        .ok_or_else(|| changed("builder is no longer given the label"))?;
+    let holder = usize::try_from(body[lea].memory_displacement64() as i64)
+        .ok()
         .ok_or_else(|| changed("label is no longer in the tile's properties"))?;
+    let properties = capture(&body, lea, body[lea].memory_base())
+        .ok_or_else(|| changed("no longer reads the tile's properties"))?;
     // The builder clones the label from inside the holder: `lea rdx, [r8 +
     // offset]` before its first call.
-    let inside = code::function(image, builder.target)
+    let inside = code::function(image, builder)
         .and_then(|helper| {
             helper.iter().take_while(|instruction| instruction.mnemonic() != Mnemonic::Call).find_map(|instruction| {
                 (instruction.code() == Code::Lea_r64_m && instruction.op0_register() == Register::RDX)
@@ -217,10 +242,11 @@ fn layout(image: &Image, site: usize) -> Result<Layout, String> {
         click,
         label: holder + inside,
     };
-    // Captures are pointers, eight bytes apart, and the label is inside
-    // a frame-sized record.
+    // Captures are distinct pointers, eight bytes apart, and the label is
+    // inside a frame-sized record.
     let captures = [layout.shown, layout.properties, layout.id, layout.click];
-    if captures.iter().any(|offset| offset % 8 != 0 || *offset > 0x100) || layout.label > 0x1000 {
+    let distinct = captures.iter().enumerate().all(|(index, offset)| !captures[..index].contains(offset));
+    if !distinct || captures.iter().any(|offset| offset % 8 != 0 || *offset > 0x100) || layout.label > 0x1000 {
         return Err(changed("captures are out of place"));
     }
     Ok(layout)
@@ -337,11 +363,20 @@ mod tests {
 
     #[test]
     fn finds_the_quest_tile_button_on_every_windows_build() {
-        let builds = protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").chain(
-            protoncord_hook::location::installed()
-                .filter(|path| path.is_file())
-                .map(|path| ("installed".to_owned(), path)),
-        );
+        let builds = protoncord_hook::builds::all()
+            .into_iter()
+            .filter(|(target, _)| target == "win-x64")
+            .chain(
+                protoncord_hook::location::installed()
+                    .filter(|path| path.is_file())
+                    .map(|path| ("installed".to_owned(), path)),
+            )
+            .chain(
+                std::env::var_os("PROTONCORD_PHOENIX")
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_file())
+                    .map(|path| ("candidate".to_owned(), path)),
+            );
         for (target, path) in builds {
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|error| panic!("{target}: {error}"));
