@@ -1044,29 +1044,10 @@ fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
         raw.extend_from_slice(&rgb[y * row_bytes..(y + 1) * row_bytes]);
     }
 
-    // Wrap `raw` in a valid zlib stream (CMF=0x78, FLG=0x01, stored DEFLATE blocks, Adler-32).
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut adler_a = 1u32;
-    let mut adler_b = 0u32;
-    for &b in &raw {
-        adler_a = (adler_a + u32::from(b)) % 65_521;
-        adler_b = (adler_b + adler_a) % 65_521;
-    }
-    let mut offset = 0;
-    while offset < raw.len() {
-        let chunk_len = (raw.len() - offset).min(65_535);
-        let is_final = u8::from(offset + chunk_len == raw.len());
-        zlib.push(is_final);
-        let len16 = chunk_len as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-        offset += chunk_len;
-    }
-    zlib.extend_from_slice(&((adler_b << 16) | adler_a).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
+    // Write the stored zlib stream directly into IDAT rather than copying it.
+    let blocks = raw.len().div_ceil(65_535);
+    let zlib_len = raw.len() + blocks * 5 + 6;
+    let mut png = Vec::with_capacity(zlib_len + 57);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
@@ -1074,7 +1055,26 @@ fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     ihdr[8] = 8; // bit depth
     ihdr[9] = 2; // color type RGB
     push_chunk(&mut png, b"IHDR", &ihdr);
-    push_chunk(&mut png, b"IDAT", &zlib);
+    png.extend_from_slice(&(zlib_len as u32).to_be_bytes());
+    let idat_start = png.len();
+    png.extend_from_slice(b"IDAT");
+    png.extend_from_slice(&[0x78, 0x01]);
+    let mut adler_a = 1u32;
+    let mut adler_b = 0u32;
+    for &b in &raw {
+        adler_a = (adler_a + u32::from(b)) % 65_521;
+        adler_b = (adler_b + adler_a) % 65_521;
+    }
+    for (i, chunk) in raw.chunks(65_535).enumerate() {
+        png.push(u8::from(i + 1 == blocks));
+        let len = chunk.len() as u16;
+        png.extend_from_slice(&len.to_le_bytes());
+        png.extend_from_slice(&(!len).to_le_bytes());
+        png.extend_from_slice(chunk);
+    }
+    png.extend_from_slice(&((adler_b << 16) | adler_a).to_be_bytes());
+    let idat_crc = crc32(&png[idat_start..]);
+    png.extend_from_slice(&idat_crc.to_be_bytes());
     push_chunk(&mut png, b"IEND", &[]);
     png
 }
