@@ -88,9 +88,8 @@ fn payload() -> Result<Payload, String> {
 /// Checks GitHub Releases for a newer signed setup program and, if found,
 /// runs it with `--no-self-update` so the user always installs the latest version.
 fn handoff_to_latest(arguments: &[String]) -> Option<Result<ExitCode, String>> {
-    let embedded = embedded_payload().ok().flatten();
-    let embedded_version = embedded.as_ref().map(|p| p.version.as_str());
-    let downloaded = match latest::fetch(embedded_version) {
+    let embedded = embedded_payload().ok().flatten().map(|payload| payload.version);
+    let downloaded = match latest::fetch(embedded.as_deref()) {
         Ok(Some(downloaded)) => downloaded,
         Ok(None) => return None,
         // Offline or unreachable: fall back to the embedded payload when we have one.
@@ -110,7 +109,7 @@ fn handoff_to_latest(arguments: &[String]) -> Option<Result<ExitCode, String>> {
         std::process::id()
     ));
     Some((|| {
-        fs::write(&copy, &downloaded.bytes)
+        fs::write(&copy, downloaded.bytes)
             .map_err(|error| format!("cannot stage ProtonnCord {}: {error}", downloaded.version))?;
         let status = Command::new(&copy)
             .arg("--no-self-update")
