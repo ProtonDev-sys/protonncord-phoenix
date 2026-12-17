@@ -22,7 +22,7 @@ fn in_role(members: &str, role: u64) -> Vec<String> {
             _ => Some(format!("ID {}", member["id"].as_str()?)),
         })
         .collect();
-    names.sort_by_key(|name| name.to_lowercase());
+    names.sort_by_cached_key(|name| name.to_lowercase());
     names
 }
 
