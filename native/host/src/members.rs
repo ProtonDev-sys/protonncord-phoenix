@@ -21,7 +21,9 @@
 //! calls (the size of a role bucket), the serializers of `Role` and
 //! `GuildProperties` (where their fields are), and the merge into the map
 //! of channel to server (where that map is), which gives messages loaded
-//! from history, which carry no server, theirs.
+//! from history, which carry no server, theirs. From 2.0.101652 the server
+//! lookup and the merge go through a map's entry function, which hashes
+//! inline with the same multiplier's global (see [`map_entry`]).
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
@@ -284,6 +286,33 @@ fn find_hash_and_channel_servers(image: &Image) -> (Site, Site) {
                 .map(|function| (hash, function)),
         );
     }
+    // From 2.0.101652 the merge calls the map's entry function, which
+    // hashes inline with the multiplier's global of one of the hashes.
+    if found.is_empty() {
+        let globals: Vec<usize> = hashes.iter().filter_map(|&hash| hash_multiplier(image, hash)).collect();
+        let loaders = global_loaders(image, &globals);
+        for &hash in &hashes {
+            let Some(global) = hash_multiplier(image, hash) else { continue };
+            let entries: Vec<usize> = loaders
+                .get(&global)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&entry| map_entry(image, entry).is_some())
+                .collect();
+            let callers: HashSet<usize> = image
+                .call_references(&entries)
+                .into_iter()
+                .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+                .collect();
+            found.extend(
+                callers
+                    .into_iter()
+                    .filter(|&function| channel_servers(image, function, hash).is_some())
+                    .map(|function| (hash, function)),
+            );
+        }
+    }
     found.sort_unstable();
     found.dedup();
     match found[..] {
@@ -347,7 +376,7 @@ fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<(usize
         })
         .collect();
     let [bucket] = buckets[..] else {
-        return None;
+        return merged_through_entry(image, &body, hash);
     };
     let mut found = None;
     for (index, instruction) in body.iter().enumerate() {
@@ -374,6 +403,152 @@ fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<(usize
         }
     }
     found.map(|table| (table, bucket))
+}
+
+/// The map entry function at `function` (2.0.101652):
+/// `fn(out, &HashMap, key)` with the ID hash inlined. It reads the hasher's
+/// seed at `[map + 0x20]` and the multiplier's global (`mov r, [rip + K]`),
+/// takes the table from `[map]` and compares a bucket's key with
+/// `imul i, i, B; cmp qword [table + i - B], key`, or for a bucket of a
+/// power of two `shl i, k; mov t, table; sub t, i; cmp qword [t - B], key`.
+/// Returns `(B, K)`.
+fn map_entry(image: &Image, function: usize) -> Option<(usize, usize)> {
+    let (start, end) = image.function(function)?;
+    if start != function || end - start > 0x400 {
+        return None;
+    }
+    let body = code::function(image, function)?;
+    let head = &body[..body.len().min(16)];
+    let mut maps = vec![Register::RDX];
+    maps.extend(head.iter().filter(|copy| {
+        matches!(copy.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && copy.op0_kind() == OpKind::Register
+            && copy.op1_kind() == OpKind::Register
+            && copy.op1_register() == Register::RDX
+    }).map(Instruction::op0_register));
+    let seeded = head.iter().any(|load| {
+        load.code() == Code::Mov_r64_rm64 && is_mem(load) && maps.contains(&load.memory_base()) && load.memory_displacement64() == 0x20
+    });
+    let global = body.iter().take(32).find_map(|load| {
+        (load.code() == Code::Mov_r64_rm64 && load.is_ip_rel_memory_operand()).then(|| load.ip_rel_memory_address() as usize)
+    })?;
+    let bucket = body.iter().enumerate().find_map(|(index, scale)| {
+        let (bucket, scaled) = match scale.code() {
+            Code::Imul_r64_rm64_imm32 | Code::Imul_r64_rm64_imm8 => (scale.immediate(2) as usize, scale.op0_register()),
+            Code::Shl_rm64_imm8 if scale.op0_kind() == OpKind::Register && scale.immediate8() < 12 => {
+                (1usize << scale.immediate8(), scale.op0_register())
+            }
+            _ => return None,
+        };
+        let at = index + 1 + body[index + 1..(index + 5).min(body.len())].iter().position(|next| {
+            next.mnemonic() == Mnemonic::Cmp
+                && next.op0_kind() == OpKind::Memory
+                && next.memory_displacement64() as i64 == -(bucket as i64)
+        })?;
+        let compare = &body[at];
+        // The register holding the table: the compare's base, or with no
+        // index, what the base was copied from before `sub base, i`.
+        let mut table = compare.memory_base();
+        if compare.memory_index() != scaled {
+            let subtracted = code::last_write(&body, at, table)?;
+            let sub = &body[subtracted];
+            if compare.memory_index() != Register::None
+                || !matches!(sub.code(), Code::Sub_r64_rm64 | Code::Sub_rm64_r64)
+                || sub.op0_kind() != OpKind::Register
+                || sub.op1_kind() != OpKind::Register
+                || sub.op1_register() != scaled
+            {
+                return None;
+            }
+            let copy = &body[code::last_write(&body, subtracted, table)?];
+            if !matches!(copy.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64) || copy.op1_kind() != OpKind::Register {
+                return None;
+            }
+            table = copy.op1_register();
+        }
+        let loaded = &body[code::last_write(&body, at, table)?];
+        (loaded.code() == Code::Mov_r64_rm64
+            && is_mem(loaded)
+            && maps.contains(&loaded.memory_base())
+            && loaded.memory_displacement64() == 0)
+            .then_some(bucket)
+    })?;
+    (seeded && (0x10..=0x1000).contains(&bucket)).then_some((bucket, global))
+}
+
+/// The offset `T` of the map given to the call at `index` in `rdx`, as
+/// `lea rdx, [state + T]`, or `add r, T` (or `lea r, [state + T]`) then
+/// `mov rdx, r`.
+fn map_argument(body: &[Instruction], index: usize) -> Option<usize> {
+    let mut at = code::last_write(body, index, Register::RDX)?;
+    let copy = &body[at];
+    if matches!(copy.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+        && copy.op0_kind() == OpKind::Register
+        && copy.op1_kind() == OpKind::Register
+    {
+        at = code::last_write(body, at, copy.op1_register())?;
+    }
+    let set = &body[at];
+    match set.code() {
+        Code::Lea_r64_m if is_mem(set) && !matches!(set.memory_base(), Register::RSP | Register::RBP) => {
+            Some(set.memory_displacement64() as usize)
+        }
+        Code::Add_rm64_imm32 if set.op0_kind() == OpKind::Register => Some(set.immediate(1) as usize),
+        _ => None,
+    }
+}
+
+/// The channel server map a merge of 2.0.101652 (`body`) gives the map
+/// entry function, and its bucket size: the entry hashes with the same
+/// multiplier as `hash`, its buckets are the size the merge steps through
+/// its list by, and the map is `state + T` in `0x1000..0x40000`.
+fn merged_through_entry(image: &Image, body: &[Instruction], hash: usize) -> Option<(usize, usize)> {
+    let multiplier = hash_multiplier(image, hash)?;
+    let mut found = None;
+    for (index, call) in body.iter().enumerate() {
+        if call.mnemonic() != Mnemonic::Call || call.op0_kind() != OpKind::NearBranch64 {
+            continue;
+        }
+        let Some((bucket, global)) = map_entry(image, call.near_branch64() as usize) else { continue };
+        let steps = body.iter().any(|step| {
+            step.code() == Code::Add_rm64_imm8 && step.op0_kind() == OpKind::Register && step.immediate(1) == bucket as u64
+        });
+        let Some(table) = map_argument(body, index) else { continue };
+        if global != multiplier || !steps || !(0x18..=0x40).contains(&bucket) || !(0x1000..0x40000).contains(&table) {
+            continue;
+        }
+        if found.is_some_and(|found| found != (table, bucket)) {
+            return None;
+        }
+        found = Some((table, bucket));
+    }
+    found
+}
+
+/// The functions loading each of the globals at `targets` with
+/// `mov r64, [rip + K]`, by global.
+fn global_loaders(image: &Image, targets: &[usize]) -> HashMap<usize, HashSet<usize>> {
+    let mut found: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for section in image.sections().iter().filter(|section| section.executable) {
+        let Some(bytes) = image.read(section.address, section.len) else { continue };
+        for opcode in memchr::memchr_iter(0x8b, bytes) {
+            // REX.W (48) or REX.WR (4C), MOV r64, r/m64, ModRM mod=00 rm=101.
+            let Some(at) = opcode.checked_sub(1) else { continue };
+            let Some(instruction) = bytes.get(at..at + 7) else { continue };
+            if !matches!(instruction[0], 0x48 | 0x4c) || instruction[2] & 0xc7 != 0x05 {
+                continue;
+            }
+            let delta = i32::from_le_bytes([instruction[3], instruction[4], instruction[5], instruction[6]]) as isize;
+            let site = section.address + at;
+            if let Some(target) = (site + 7).checked_add_signed(delta)
+                && targets.contains(&target)
+                && let Some((start, _)) = image.function(site)
+            {
+                found.entry(target).or_default().insert(start);
+            }
+        }
+    }
+    found
 }
 
 /// The global `mov rcx,[rip+K]` of the hash at `function` reads. The hash
@@ -704,6 +879,18 @@ pub(crate) fn member_layout(image: &Image, function: usize) -> Result<Layout, St
             guilds = Some((loaded.memory_displacement64() as usize, bucket));
             break;
         }
+    }
+    // From 2.0.101652 the lookup is a map entry function given `lea rdx,
+    // [state + T]`: the map, whose table is its first field.
+    if guilds.is_none() {
+        guilds = body.iter().enumerate().find_map(|(index, call)| {
+            if call.mnemonic() != Mnemonic::Call || call.op0_kind() != OpKind::NearBranch64 {
+                return None;
+            }
+            let (bucket, _) = map_entry(image, call.near_branch64() as usize)?;
+            let table = map_argument(&body, index)?;
+            (table >= 0x1000).then_some((table, bucket))
+        });
     }
     let (guilds, guild_bucket) = guilds.ok_or("no server lookup")?;
     if members >= guild_bucket || roles >= guild_bucket {
