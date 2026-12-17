@@ -21,11 +21,14 @@
 
 use super::ClientTweak;
 use crate::{code, sites::Site, tweaks::Tweak};
-use protoncord_hook::Image;
+use protoncord_hook::{Image, Pattern};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// How Phoenix's embed script starts.
 const EMBED_SCRIPT: &[u8] = b"(function () {\n  if (!/(^|\\.)tiktok\\.com$/.test(location.hostname) &&";
+/// `mov r8d, size; mov rcx, out; call memcpy`: how 2.0.101652 moves the
+/// builder into `out`.
+const MOVE_CALL: Pattern = Pattern::new("41 B8 ?? ?? 00 00 48 89 ?? E8");
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "YouTube ads",
@@ -162,9 +165,11 @@ fn find(image: &Image) -> Vec<Site> {
 /// The code at the cached site. The cache is of this very build, so the
 /// function is not looked for again.
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    // It keeps the script and moves the builder: `rep movsb` into `out`.
+    // It keeps the script and moves the builder into `out`: `rep movsb`
+    // until 2.0.101321, a `memcpy` of a fixed size since 2.0.101652.
     let code = image.function_code(sites[0]).ok_or("the view builder's script function is unreadable")?;
-    if code.len() > 0x100 || !code.windows(2).any(|bytes| bytes == [0xf3, 0xa4]) {
+    let moves = code.windows(2).any(|bytes| bytes == [0xf3, 0xa4]) || !MOVE_CALL.find_in(code).is_empty();
+    if code.len() > 0x100 || !moves {
         return Err("the view builder's script function changed".into());
     }
     Ok(())
