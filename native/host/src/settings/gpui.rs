@@ -2863,15 +2863,26 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         let error = plugin.error.as_deref().unwrap_or("unknown error");
         return ui.child(tile, ui.text(name, &format!("Broken plugin.json · {error}")));
     }
+    // Taffy's Overflow::Hidden, for each axis.
+    const HIDDEN: u8 = 2;
+    // Three columns leave a name no room beside the Settings button, so
+    // there the button goes under the description.
+    let below = columns == 3;
     let title = shortened(name, match columns {
         3 => 14,
-        2 => 26,
-        _ => 60,
+        2 => 18,
+        _ => 52,
     });
-    let open = disclosure(
-        ui,
+    // One line: a name that would still wrap is cut off, not drawn over
+    // the description.
+    let heading = ui.words(&title, "");
+    ui.fill(&heading);
+    if let Some((_, overflow)) = ui.scroll {
+        ui.set_style(&heading, overflow, [HIDDEN; 2]);
+    }
+    let open = ui.chip(
         &format!("protonncord-plugin-settings-{}", plugin.id),
-        &title,
+        "Settings",
         false,
         Action::Show(Page::Extension(intern(&plugin.id))),
     );
@@ -2880,16 +2891,16 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         plugin.enabled,
         Action::TogglePlugin { id: plugin.id.clone() },
     );
-    // Reserve the switch before laying out the button. Phoenix includes a
-    // 24 px lead on switches, most of which a narrow tile doesn't need.
-    ui.fill(&open);
+    // Phoenix includes a 24 px lead on switches, most of which a narrow
+    // tile doesn't need.
     let switch = ui.level(toggle, 32.0);
-    if columns == 3 && let Some(margin) = ui.found.margin {
+    if below && let Some(margin) = ui.found.margin {
         let left = u64::from((-18.0f32).to_bits()) << 32;
         ui.set_style(&switch, margin, [0u64, 0, 0, left]);
     }
-    let top = ui.child(ui.child(ui.row(6.0), open), switch);
-    let mut tile = ui.child(tile, top);
+    let top = ui.child(ui.row(6.0), heading);
+    let (top, open) = if below { (top, Some(open)) } else { (ui.child(top, open), None) };
+    let mut tile = ui.child(tile, ui.child(top, switch));
     let line = plugin_line(plugin);
     if !line.is_empty() {
         let line = match columns {
@@ -2903,8 +2914,15 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         }
         tile = ui.child(tile, about);
     }
-    if let Some((label, colour)) = flag {
-        tile = ui.child(tile, ui.child(ui.row(0.0), ui.tag(label, soft(colour))));
+    let tag = flag.map(|(label, colour)| ui.tag(label, soft(colour)));
+    match (tag, open) {
+        (Some(tag), None) => tile = ui.child(tile, ui.child(ui.row(0.0), tag)),
+        // The tag at the start, the button under the switch.
+        (tag, Some(open)) => {
+            let start = tag.unwrap_or_else(|| ui.div());
+            tile = ui.child(tile, ui.child(ui.child(ui.row(8.0), start), open));
+        }
+        (None, None) => {}
     }
     tile
 }
