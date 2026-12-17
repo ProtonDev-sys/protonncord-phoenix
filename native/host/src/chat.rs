@@ -8,25 +8,30 @@
 //! opened at the message through the client's channel operation, as a link
 //! does (see `crate::navigation`). The channel already open is moved by the
 //! chat pane itself: `<ChatPaneView as HistoryPane>` has a jump, `fn(&mut
-//! ChatPaneView, channel, message, &mut Context<ChatPaneView>)`, that does
-//! nothing unless the pane shows `channel` (its first words are `1` and the
-//! channel's ID) and otherwise jumps there and marks the message, as a
-//! click on a reply's quote does. The host calls it on Phoenix's UI thread
-//! with the pane and context the pane's render was last given: the render,
-//! `fn(out, &mut ChatPaneView, &mut Window, &mut Context<ChatPaneView>)`,
-//! is the one function loading the element ID `chat-pane`, and is hooked to
-//! keep them. Before the call, the reactions tweak's lookup says whether the
-//! pane is still there (see `crate::reactions::alive`).
+//! ChatPaneView, channel, message, u8, u8, &mut Context<ChatPaneView>)`,
+//! that jumps there and marks the message, as a click on a reply's quote
+//! does. Phoenix calls it through a guard that does nothing unless the pane
+//! shows `channel` (its first words are `1` and the channel's ID), with the
+//! flags 1 and 0. The host makes the guard's test itself and calls the jump
+//! as the guard does, on Phoenix's UI thread, with the pane and context the
+//! pane's render was last given: the render, `fn(out, &mut ChatPaneView,
+//! &mut Window, &mut Context<ChatPaneView>)`, is the one function loading
+//! the element ID `chat-pane`, and is hooked to keep them. Before the call,
+//! the reactions tweak's lookup says whether the pane is still there (see
+//! `crate::reactions::alive`).
 //!
-//! The jump is found from the name of the closure the pane's jump spawns,
+//! The jump is found from the name of the closure it spawns,
 //! `<..ChatPaneView as ..HistoryPane>::chat_jump_as::{{closure}}`: the one
 //! function loading it is called by one function, which is called by the
-//! jump itself. Of the jump's callers' callers, the one wanted starts
-//! `sub rsp, 0x28; cmp dword [rcx], 1; jne; cmp [rcx + 8], rdx; jne;
-//! mov [rsp + 0x20], r9; mov r9b, 1; call`, in 0.1.0.2208 and 0.1.0.2498.
+//! jump itself. The guard confirms how the jump is called. Before
+//! 2.0.101652 the guard (`sub rsp, 0x28; cmp dword [rcx], 1; jne; cmp
+//! [rcx + 8], rdx; jne; mov [rsp + 0x20], r9; mov r9b, 1; call`) calls a
+//! wrapper that passes a `0` byte and then the context on to the jump;
+//! since then Phoenix has inlined that wrapper into its guards, which call
+//! the jump with the `0` byte and the context themselves.
 
 use crate::{policy, session, tweaks::Tweak};
-use protoncord_hook::Image;
+use protoncord_hook::{Image, Pattern};
 use protoncord_phoenix_api::{
     DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, MAX_CHAT_EDIT, NOT_FOUND, OK, Status, UNSUPPORTED,
 };
@@ -66,23 +71,19 @@ pub(crate) const PANE: Tweak = Tweak {
 /// starts with `<` and the pane's crate, which moved between builds.
 const CLOSURE: &[u8] =
     b"::ChatPaneView as discord_desktop_chat::chat::history_pane::HistoryPane>::chat_jump_as::{{closure}}";
-/// The jump that checks the pane shows the channel, up to its call: `None`
-/// for the two branch distances.
-const GUARDED: [Option<u8>; 24] = {
-    let bytes = [
-        0x48, 0x83, 0xec, 0x28, 0x83, 0x39, 0x01, 0x75, 0, 0x48, 0x39, 0x51, 0x08, 0x75, 0, 0x4c, 0x89, 0x4c, 0x24,
-        0x20, 0x41, 0xb1, 0x01, 0xe8,
-    ];
-    let mut pattern = [None; 24];
-    let mut index = 0;
-    while index < 24 {
-        if index != 8 && index != 14 {
-            pattern[index] = Some(bytes[index]);
-        }
-        index += 1;
-    }
-    pattern
-};
+/// The guard before 2.0.101652, up to its call of a wrapper of the jump:
+/// `sub rsp, 0x28; cmp dword [rcx], 1; jne; cmp [rcx + 8], rdx; jne; mov
+/// [rsp + 0x20], r9; mov r9b, 1; call`.
+const GUARDED: Pattern = Pattern::new("48 83 EC 28 83 39 01 75 ?? 48 39 51 08 75 ?? 4C 89 4C 24 20 41 B1 01 E8");
+/// That wrapper, up to its call of the jump: the context it was given
+/// fifth goes sixth, after a `0` byte (`sub rsp, 0x38; mov rax, [rsp +
+/// 0x60]; mov [rsp + 0x28], rax; mov byte [rsp + 0x20], 0; call`).
+const GUARD_WRAPPER: Pattern = Pattern::new("48 83 EC 38 48 8B 44 24 60 48 89 44 24 28 C6 44 24 20 00 E8");
+/// The guard since 2.0.101652, which calls the jump itself: `sub rsp, 0x38;
+/// cmp dword [rcx], 1; jne; cmp [rcx + 8], rdx; jne; mov [rsp + 0x28], r8;
+/// mov byte [rsp + 0x20], 0;` the message into `r8`, `mov r9b, 1; call`.
+const GUARDED_DIRECT: Pattern =
+    Pattern::new("48 83 EC 38 83 39 01 75 ?? 48 39 51 08 75 ?? 4C 89 44 24 28 C6 44 24 20 00 ?? ?? ?? 41 B1 01 E8");
 
 static PANE_JUMP: AtomicUsize = AtomicUsize::new(0);
 /// The pane's render, as the hook calls it on.
@@ -127,14 +128,34 @@ fn only(found: BTreeSet<usize>, what: &str) -> Result<usize, String> {
     }
 }
 
-/// Whether `function` starts as the guarded jump, calling one of `wrappers`.
-fn is_guarded(image: &Image, function: usize, wrappers: &BTreeSet<usize>) -> bool {
-    image.read(function, GUARDED.len()).is_some_and(|bytes| {
-        bytes.iter().zip(GUARDED).all(|(&byte, wanted)| wanted.is_none_or(|wanted| wanted == byte))
-    }) && image.call_target(function + GUARDED.len() - 1).is_some_and(|target| wrappers.contains(&target))
+/// Whether `function` starts as `pattern`, ending in a call of one of
+/// `targets`.
+fn starts_as(image: &Image, function: usize, pattern: Pattern, targets: &BTreeSet<usize>) -> bool {
+    image.read(function, pattern.span()).is_some_and(|bytes| pattern.matches(bytes))
+        && image.call_target(function + pattern.span() - 1).is_some_and(|target| targets.contains(&target))
 }
 
-/// The pane's guarded jump.
+/// Whether the function at `function` loads the name of the jump's closure.
+fn names_closure(image: &Image, function: usize) -> bool {
+    crate::code::function_loads(image, function).is_some_and(|loads| {
+        loads.into_iter().any(|(_, text)| {
+            image.read(text, 96 + CLOSURE.len()).is_some_and(|bytes| {
+                bytes.first() == Some(&b'<') && bytes.windows(CLOSURE.len()).any(|window| window == CLOSURE)
+            })
+        })
+    })
+}
+
+/// Whether `jump` calls a function that calls the one naming its closure.
+fn spawns_closure(image: &Image, jump: usize) -> bool {
+    let spawns: BTreeSet<usize> = crate::code::call_targets(image, jump).unwrap_or_default().into_iter().collect();
+    spawns.into_iter().any(|spawn| {
+        let loaders: BTreeSet<usize> = crate::code::call_targets(image, spawn).unwrap_or_default().into_iter().collect();
+        loaders.into_iter().any(|loader| names_closure(image, loader))
+    })
+}
+
+/// The pane's jump, called as its guard calls it.
 fn locate(image: &Image) -> Result<usize, String> {
     let names: Vec<usize> = image
         .find_data(CLOSURE)
@@ -149,13 +170,15 @@ fn locate(image: &Image) -> Result<usize, String> {
     let loader = only(loaders, "function naming the pane's jump closure")?;
     let spawn = only(callers(image, loader), "caller of the jump closure's spawn")?;
     let jump = only(callers(image, spawn), "pane jump")?;
-    let wrappers = callers(image, jump);
-    let guarded = wrappers
-        .iter()
-        .flat_map(|&wrapper| callers(image, wrapper))
-        .filter(|&function| is_guarded(image, function, &wrappers))
-        .collect();
-    only(guarded, "pane jump that checks the channel")
+    let jumps = BTreeSet::from([jump]);
+    let wrappers: BTreeSet<usize> =
+        callers(image, jump).into_iter().filter(|&wrapper| starts_as(image, wrapper, GUARD_WRAPPER, &jumps)).collect();
+    let guarded = callers(image, jump).into_iter().any(|guard| starts_as(image, guard, GUARDED_DIRECT, &jumps))
+        || wrappers.iter().flat_map(|&wrapper| callers(image, wrapper)).any(|guard| starts_as(image, guard, GUARDED, &wrappers));
+    if !guarded {
+        return Err("found no pane jump that checks the channel".into());
+    }
+    Ok(jump)
 }
 
 /// The pane's render: the one function loading its element ID.
@@ -170,10 +193,7 @@ fn locate_render(image: &Image) -> Result<usize, String> {
 
 fn check_jump(image: &Image, sites: &[usize]) -> Result<(), String> {
     let &[jump] = sites else { return Err("expected a chat jump".into()) };
-    let guarded = image.read(jump, GUARDED.len()).is_some_and(|bytes| {
-        bytes.iter().zip(GUARDED).all(|(&byte, wanted)| wanted.is_none_or(|wanted| wanted == byte))
-    });
-    if !guarded {
+    if image.function(jump).map(|(start, _)| start) != Some(jump) || !spawns_closure(image, jump) {
         return Err("the pane's jump changed".into());
     }
     Ok(())
@@ -236,7 +256,9 @@ pub(crate) fn jump(channel: u64, message: u64) -> Status {
     }
 }
 
-type PaneJump = unsafe extern "C" fn(usize, u64, u64, *mut [usize; 5]);
+/// The jump: the pane, the channel, the message (0 for the newest), two
+/// flags its guard passes as 1 and 0, and the context.
+type PaneJump = unsafe extern "C" fn(usize, u64, u64, usize, usize, *mut [usize; 5]);
 
 /// The channel the pane shows: its first words are 1 and the channel.
 fn shown_channel(pane: usize) -> Option<u64> {
@@ -254,12 +276,13 @@ fn move_to(channel: u64, message: u64) {
         && shown_channel(pane) == Some(channel)
     {
         let jump = PANE_JUMP.load(Ordering::Acquire);
-        // SAFETY: the guarded jump found and checked at install, given the
-        // pane and context its render was last given, the pane still there
-        // and showing the channel, on Phoenix's UI thread.
+        // SAFETY: the jump found and checked at install, called as its
+        // guard calls it, given the pane and context its render was last
+        // given, the pane still there and showing the channel (the guard's
+        // own test), on Phoenix's UI thread.
         unsafe {
             let jump: PaneJump = std::mem::transmute(jump);
-            jump(pane, channel, message, &raw mut context);
+            jump(pane, channel, message, 1, 0, &raw mut context);
         }
         crate::log("chat", "INFO", &format!("moved the open channel to {at}"));
         return;
@@ -591,9 +614,20 @@ mod tests {
     }
 
     #[test]
-    fn the_guarded_jump_pattern_skips_only_the_branches() {
-        assert_eq!(GUARDED.iter().filter(|byte| byte.is_none()).count(), 2);
-        assert_eq!(GUARDED[23], Some(0xe8));
+    fn the_guard_patterns_match_the_guards() {
+        let old = [0x48, 0x83, 0xec, 0x28, 0x83, 0x39, 1, 0x75, 0x14, 0x48, 0x39, 0x51, 8, 0x75, 0x0e, 0x4c, 0x89, 0x4c, 0x24, 0x20, 0x41, 0xb1, 1, 0xe8];
+        assert!(GUARDED.matches(&old) && GUARDED.span() == old.len());
+        let wrapper = [0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x44, 0x24, 0x60, 0x48, 0x89, 0x44, 0x24, 0x28, 0xc6, 0x44, 0x24, 0x20, 0, 0xe8];
+        assert!(GUARD_WRAPPER.matches(&wrapper) && GUARD_WRAPPER.span() == wrapper.len());
+        // `xor r8d, r8d` for the newest messages, `mov r8, rdx` for a message.
+        for message in [[0x45, 0x31, 0xc0], [0x49, 0x89, 0xd0]] {
+            let mut direct = vec![0x48, 0x83, 0xec, 0x38, 0x83, 0x39, 1, 0x75, 0x1c, 0x48, 0x39, 0x51, 8, 0x75, 0x16, 0x4c, 0x89, 0x44, 0x24, 0x28];
+            direct.extend([0xc6, 0x44, 0x24, 0x20, 0]);
+            direct.extend(message);
+            direct.extend([0x41, 0xb1, 1, 0xe8]);
+            assert!(GUARDED_DIRECT.matches(&direct) && GUARDED_DIRECT.span() == direct.len());
+        }
+        assert!(!GUARDED_DIRECT.matches(&old) && !GUARDED.matches(&wrapper));
     }
 
     #[test]
