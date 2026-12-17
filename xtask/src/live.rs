@@ -769,7 +769,7 @@ pub(crate) fn composer_row(capture: &screen::Capture) -> Result<(screen::Line, V
 /// Phoenix opens on the channel the account showed last, which may be a
 /// server's: its home button, the first in the server list, shows the DM
 /// list.
-fn show_the_dm_list(window: HWND) {
+pub(crate) fn show_the_dm_list(window: HWND) {
     screen::click(window, 44, 60);
     thread::sleep(Duration::from_secs(2));
 }
@@ -1009,6 +1009,8 @@ pub(crate) fn visit_server_channels(
     thread::sleep(Duration::from_secs(20));
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
     screen::send_to_back(window);
+    // Phoenix opens where it was left, which may be a server.
+    show_the_dm_list(window);
     let home = screen::capture(window)?;
     home.save(&captures.join(format!("{name}-home.bmp")));
     let mut before = screen::read_text(&home)?;
@@ -1025,7 +1027,7 @@ pub(crate) fn visit_server_channels(
     let mut visited = 0;
     // Servers start below the short line under Direct Messages and its
     // unread DMs, which are never hovered: clicking one would open a DM.
-    let separator = rail_separator(&home, rail, search.y - 60, search.y + 400)
+    let separator = servers_start(&home, rail, search.y - 60, search.y + 400)
         .ok_or("the line above the servers in the server list was not found")?;
     let mut y = separator + 28;
     while y < height - 120 && visited < most {
@@ -1117,6 +1119,39 @@ pub(crate) fn rail_separator(capture: &screen::Capture, rail: i32, top: i32, bot
         let below = (1..=3).find_map(|thick| row(y + thick).filter(|&under| !differs(under, above) && differs(line, under)));
         differs(line, above) && below.is_some() && row(y - 1).is_some_and(|before| !differs(before, above))
     })
+}
+
+/// Where the servers start in the server list, as [`rail_separator`]
+/// gives it: its line, or, from 2.0.101652, which draws no line there, a
+/// little above the first icon under the home button. The home button is
+/// the first thing in the rail from `top` that is not its background.
+pub(crate) fn servers_start(capture: &screen::Capture, rail: i32, top: i32, bottom: i32) -> Option<i32> {
+    if let Some(separator) = rail_separator(capture, rail, top, bottom) {
+        return Some(separator);
+    }
+    let top = top.max(4);
+    let bottom = bottom.min(capture.height - 8);
+    // The rail's background: the colour most of the band above the home
+    // button has (`top` is 60 rows above the DM list's search box, which
+    // the home button is level with; the window's frame may be in it too).
+    let mut counts = std::collections::HashMap::new();
+    for y in top..(top + 36).min(bottom) {
+        *counts.entry(capture.pixel(rail, y)).or_insert(0) += 1;
+    }
+    let background = counts.into_iter().max_by_key(|&(_, count)| count)?.0.map(i32::from);
+    let drawn = |y: i32| capture.pixel(rail, y).iter().zip(background).map(|(&a, b)| (i32::from(a) - b).abs()).sum::<i32>() > 18;
+    // From the search box's level, inside the home button.
+    let mut y = top + 60;
+    // The first gap of six rows or more: the home button and its badge
+    // may leave a few rows of background between them.
+    loop {
+        let gap = (y..bottom).find(|&y| !drawn(y))?;
+        let next = (gap..bottom).find(|&y| drawn(y))?;
+        if next - gap >= 6 {
+            return Some(next - 8);
+        }
+        y = next;
+    }
 }
 
 fn shows(lines: &[screen::Line], text: &str) -> bool {
