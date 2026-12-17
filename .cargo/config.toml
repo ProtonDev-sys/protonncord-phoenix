@@ -1,5 +1,7 @@
 [alias]
 xtask = "run --quiet --release --package xtask --"
+# Unsigned developer package; the runtime still uses its regular release flags.
+package-fast = "run --quiet --locked --profile xtask-package --package xtask -- package"
 
 # Several crates link large Windows binaries. Keep peak usage bounded on
 # machines with many logical processors. Explicit CLI/env overrides win.
