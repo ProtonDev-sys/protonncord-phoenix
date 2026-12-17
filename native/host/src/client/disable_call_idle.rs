@@ -48,6 +48,10 @@ const ENABLED_TEST: Pattern = Pattern::new("84 C0 0F 85 ?? ?? ?? ??");
 const ENABLED_JNE: usize = 2;
 /// What the experiment's name holds.
 const EXPERIMENT: &[u8] = b"camp-in-dm";
+/// How far into the experiment's static its name (`&str`) may be: its
+/// first field in 2.0.101321, its second (after a two-letter `&str`) in
+/// 2.0.101652.
+const NAME_WITHIN: usize = 0x30;
 /// `lock dec qword ptr [rax]`: the `Arc` drop right after loading the handle at `STAY`.
 const LOCK_DEC_RAX: [u8; 4] = [0xF0, 0x48, 0xFF, 0x08];
 
@@ -140,8 +144,8 @@ fn plan(image: &Image, test: usize) -> Option<Patch> {
 }
 
 /// The answer tested at `test` is whether the experiment is on: just
-/// before, a call is given (in `rdx`) a static whose first field is the
-/// experiment's name; and `STAY` is in the same function.
+/// before, a call is given (in `rdx`) a static with the experiment's name
+/// among its first fields; and `STAY` is in the same function.
 fn plan_enabled(image: &Image, test: usize) -> Option<Patch> {
     let (start, _) = image.function(test)?;
     if image.function(image.rel32(test + ENABLED_JNE + 2)?)?.0 != start {
@@ -157,9 +161,13 @@ fn plan_enabled(image: &Image, test: usize) -> Option<Patch> {
             && ins.is_ip_rel_memory_operand())
         .then(|| image.read_usize(ins.ip_rel_memory_address() as usize))?
     })?;
-    let (name, length) = (image.read_usize(experiment)?, image.read_usize(experiment + 8)?);
-    let named = length <= 64
-        && image.read(name, length).is_some_and(|name| name.windows(EXPERIMENT.len()).any(|part| part == EXPERIMENT));
+    let named = (0..NAME_WITHIN).step_by(8).any(|field| {
+        let (Some(name), Some(length)) = (image.read_usize(experiment + field), image.read_usize(experiment + field + 8)) else {
+            return false;
+        };
+        length <= 64
+            && image.read(name, length).is_some_and(|name| name.windows(EXPERIMENT.len()).any(|part| part == EXPERIMENT))
+    });
     named.then_some(Patch::Enabled { test })
 }
 
@@ -266,5 +274,30 @@ fn apply(value: Option<&str>) {
         }
         Ok(()) if value.is_some() => crate::log("client", "INFO", "an idle DM call now stays, as in the camp-in-DM experiment"),
         Ok(()) => crate::log("client", "INFO", "an idle DM call ends again"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Runs the locator and check, offline, on the installed Phoenix and on
+    /// the Windows x64 builds kept for offline checks. Skips what is not on
+    /// this PC.
+    #[test]
+    fn finds_the_idle_call_end_on_every_windows_build() {
+        let installed = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from).or_else(|| {
+            protoncord_hook::location::installed()
+        });
+        let builds = installed
+            .filter(|path| path.is_file())
+            .map(|path| ("installed".to_owned(), path))
+            .into_iter()
+            .chain(protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64"));
+        for (target, path) in builds {
+            let image = protoncord_hook::Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            let sites: Vec<usize> =
+                super::find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|error| panic!("{target}: {error}"));
+            eprintln!("{target}: {:x?}", sites.iter().map(|site| site - image.base()).collect::<Vec<_>>());
+            super::check(&image, &sites).unwrap_or_else(|error| panic!("{target}: {error}"));
+        }
     }
 }

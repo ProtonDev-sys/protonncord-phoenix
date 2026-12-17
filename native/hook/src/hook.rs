@@ -921,6 +921,27 @@ pub unsafe fn hook_near(image: &Image, function: usize, detour: impl Into<Detour
     Ok(original)
 }
 
+/// Sends the one direct call at `site` (`call rel32`) to `detour`, through
+/// a relay placed within reach, and returns the function it called. For a
+/// callee [`hook`] cannot take at its entry, such as a leaf function with
+/// no unwind entry; its other callers still reach it.
+///
+/// # Safety
+/// No thread may run the call while it changes, and `detour` must take
+/// and return what the callee does.
+pub unsafe fn redirect_call(image: &Image, site: usize, detour: usize) -> Result<usize, String> {
+    let callee = image.call_target(site).ok_or_else(|| format!("{site:#x} is not a direct call"))?;
+    // SAFETY: the detour is valid code; the caller's guarantee.
+    let relay = unsafe { place_relay(site, detour)? };
+    // `call rel32` is five bytes, as `jmp rel32` is.
+    let distance = i32::try_from((relay as i64).wrapping_sub((site + NEAR_JUMP) as i64))
+        .map_err(|_| format!("the relay for {site:#x} is out of reach"))?;
+    // SAFETY: the caller guarantees no thread runs the call while it changes.
+    unsafe { image.patch(site + 1, &distance.to_le_bytes())? };
+    record_detour(detour);
+    Ok(callee)
+}
+
 unsafe fn hook_entry(image: &Image, function: usize, jump: &[u8]) -> Result<usize, String> {
     let code = image
         .function_code(function)

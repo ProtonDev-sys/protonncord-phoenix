@@ -8,7 +8,9 @@
 //! proxy link, the image's own size, the box it is drawn in (two `f64`s)
 //! and the screen's scale. It is the only function loading both the
 //! literal `format=webp` that is kept just before `quality=lossless` and
-//! the literal `animated=true`, in 0.1.0.2208 and 0.1.0.2498. When the size
+//! the literal `animated=true`, in 0.1.0.2208 and 0.1.0.2498. Since
+//! 2.0.101652 it writes those texts with immediates instead, and copies
+//! `quality=lossless` from a constant of its own. When the size
 //! it works out is the image's own, it leaves `width` and `height` out.
 //!
 //! `full`: the detour gives it a box the image's own size (at most 2000 by
@@ -31,6 +33,12 @@ use std::sync::{
 /// `quality=lossless`, which it also loads.
 const WEBP_LOSSLESS: &[u8] = b"format=webpquality=lossless";
 const ANIMATED: &[u8] = b"animated=true";
+/// The first eight bytes of `format=webp` and `animated=true`, as the
+/// builder writes them since 2.0.101652 (`mov r64, imm64`).
+const FORMAT_HEAD: &[u8; 8] = b"format=w";
+const ANIMATED_HEAD: &[u8; 8] = b"animated";
+/// The 16-byte constant it copies since then.
+const QUALITY: &[u8] = b"quality=lossless";
 
 /// Vencord's limit for images in chat: 2000 by 1200 pixels' worth.
 const LIMIT: u64 = 2000 * 1200;
@@ -93,11 +101,41 @@ fn loaders(image: &Image, targets: &[usize]) -> Vec<usize> {
     found
 }
 
-/// The address builder: the one function loading both literals.
+/// The functions that write `format=webp` and `animated=true` with
+/// immediates and copy the constant `quality=lossless`: the builder since
+/// 2.0.101652, where `String::from` of a short literal is inlined.
+fn inline_builders(image: &Image) -> Vec<usize> {
+    let quality = image.find_data(QUALITY);
+    let text = |head: &[u8; 8]| u64::from_le_bytes(*head);
+    let mut found: Vec<usize> = image
+        .find_code_bytes(ANIMATED_HEAD)
+        .into_iter()
+        .filter_map(|at| image.function(at))
+        .map(|(start, _)| start)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found.retain(|&start| {
+        let Some(body) = crate::code::function(image, start) else {
+            return false;
+        };
+        let writes = |head: &[u8; 8]| body.iter().any(|ins| ins.code() == Code::Mov_r64_imm64 && ins.immediate64() == text(head));
+        writes(FORMAT_HEAD)
+            && writes(ANIMATED_HEAD)
+            && body.iter().any(|ins| ins.is_ip_rel_memory_operand() && quality.contains(&(ins.ip_rel_memory_address() as usize)))
+    });
+    found
+}
+
+/// The address builder: the one function loading both literals, or
+/// writing them.
 fn builder(image: &Image) -> Result<usize, String> {
     let webp: Vec<usize> = image.find_data(WEBP_LOSSLESS);
     let animated = loaders(image, &image.find_data(ANIMATED));
-    let found: Vec<usize> = loaders(image, &webp).into_iter().filter(|function| animated.contains(function)).collect();
+    let mut found: Vec<usize> = loaders(image, &webp).into_iter().filter(|function| animated.contains(function)).collect();
+    found.extend(inline_builders(image));
+    found.sort_unstable();
+    found.dedup();
     match found[..] {
         [builder] => Ok(builder),
         _ => Err(format!("found {} media address builders, not 1", found.len())),
