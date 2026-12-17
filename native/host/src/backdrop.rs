@@ -80,7 +80,7 @@ use windows::{
     core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, s},
 };
 use windows::Win32::Foundation::{POINT, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindow, IsWindowVisible};
 
 /// How the image fills the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,8 +153,15 @@ static SHOWING: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// The latest request; a slower decode of an older one is dropped.
-static WANTED: Mutex<Option<(Spec, (u64, Option<SystemTime>))>> = Mutex::new(None);
+struct Wanted {
+    spec: Spec,
+    stamp: (u64, Option<SystemTime>),
+    id: u64,
+}
+static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
 static ANIMATOR: OnceLock<()> = OnceLock::new();
+/// Published by the renderer when a window can show the animated backdrop.
+static ANIMATION_DRAWABLE: AtomicBool = AtomicBool::new(false);
 static ANIMATOR_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// Each patched context vtable with the `OMSetRenderTargets`, `Map`, `Unmap`
@@ -431,9 +438,13 @@ pub(crate) fn failure(path: &std::path::Path) -> Option<String> {
 /// on a worker thread and the background changes when it is ready.
 pub(crate) fn set(spec: Option<Spec>) {
     let Some(spec) = spec else {
-        *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        if ACTIVE.write().unwrap_or_else(PoisonError::into_inner).take().is_some() {
-            SHOWING.store(false, Ordering::Release);
+        let mut current = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = None;
+        let old = ACTIVE.write().unwrap_or_else(PoisonError::into_inner).take();
+        SHOWING.store(false, Ordering::Release);
+        drop(current);
+        if old.is_some() {
+            drop(old);
             wake_animator();
             wake();
             // GPUI's base layer comes back with its next upload.
@@ -442,54 +453,52 @@ pub(crate) fn set(spec: Option<Spec>) {
         return;
     };
     let stamp = stamp(&spec);
-    let wanted = Some((spec.clone(), stamp));
-    {
+    let id = {
         let mut current = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
-        if *current == wanted {
+        if current.as_ref().is_some_and(|request| request.spec == spec && request.stamp == stamp) {
             return;
         }
-        *current = wanted.clone();
-    }
-    // The picture that is showing, shown another way (dimmed, fitted,
-    // seen through more or less): there is nothing to decode, and an
-    // animation goes on from the frame it is at.
-    {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        *current = Some(Wanted { spec: spec.clone(), stamp, id });
+        // A style-only change shares the decoded frames and animation position.
         let mut active = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
-        let same = active.as_ref().filter(|shown| shown.spec.path == spec.path && shown.stamp == stamp);
-        if let Some(shown) = same {
+        if let Some(shown) = active.as_ref().filter(|shown| shown.spec.path == spec.path && shown.stamp == stamp) {
             let next = Active { id: shown.id, spec, stamp, frames: shown.frames.clone() };
-            *active = Some(Arc::new(next));
+            let old = active.replace(Arc::new(next));
             drop(active);
+            drop(current);
+            drop(old);
             wake();
             redraw_windows();
             return;
         }
-    }
+        id
+    };
     let _ = std::thread::Builder::new()
         .name("protoncord-backdrop".into())
         .spawn(move || {
-            let frames = match decode(&spec.path) {
+            let decoded = decode(&spec.path);
+            // Keep the request locked through publication: a removal or new
+            // request must not interleave with a completion of this one.
+            let mut current = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+            if !current.as_ref().is_some_and(|wanted| wanted.id == id) {
+                return;
+            }
+            let frames = match decoded {
                 Ok(frames) => frames,
                 Err(error) => {
-                    crate::log(
-                        "theme",
-                        "WARN",
-                        &format!("could not load {}: {error}", spec.path.display()),
-                    );
+                    *current = None;
+                    let old = ACTIVE.write().unwrap_or_else(PoisonError::into_inner).take();
+                    SHOWING.store(false, Ordering::Release);
                     {
-                        let mut current = WANTED.lock().unwrap_or_else(PoisonError::into_inner);
-                        if *current != wanted {
-                            return;
-                        }
-                        // Nothing of an earlier theme's image stays.
-                        *current = None;
+                        let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+                        failed.retain(|(path, ..)| *path != spec.path);
+                        failed.push((spec.path.clone(), stamp, error.clone()));
                     }
-                    let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
-                    failed.retain(|(path, ..)| *path != spec.path);
-                    failed.push((spec.path.clone(), stamp, error));
-                    drop(failed);
-                    if ACTIVE.write().unwrap_or_else(PoisonError::into_inner).take().is_some() {
-                        SHOWING.store(false, Ordering::Release);
+                    drop(current);
+                    crate::log("theme", "WARN", &format!("could not load {}: {error}", spec.path.display()));
+                    if old.is_some() {
+                        drop(old);
                         wake();
                         redraw_windows();
                     }
@@ -502,31 +511,28 @@ pub(crate) fn set(spec: Option<Spec>) {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .retain(|(path, ..)| *path != spec.path);
-            // A newer choice superseded this one while it decoded.
-            if *WANTED.lock().unwrap_or_else(PoisonError::into_inner) != wanted {
-                return;
-            }
             let animated = frames.pixels.len() > 1;
-            crate::log(
-                "theme",
-                "INFO",
-                &format!(
-                    "background {} ({}x{}, {} frame{})",
-                    spec.path.display(),
-                    frames.width,
-                    frames.height,
-                    frames.pixels.len(),
-                    if animated { "s" } else { "" }
-                ),
+            let message = format!(
+                "background {} ({}x{}, {} frame{})",
+                spec.path.display(),
+                frames.width,
+                frames.height,
+                frames.pixels.len(),
+                if animated { "s" } else { "" }
             );
+            let mut active = ACTIVE.write().unwrap_or_else(PoisonError::into_inner);
             FRAME.store(0, Ordering::Release);
-            *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Active {
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            let old = active.replace(Arc::new(Active {
+                id,
                 spec,
                 stamp,
                 frames: Arc::new(frames),
             }));
             SHOWING.store(true, Ordering::Release);
+            drop(active);
+            drop(current);
+            drop(old);
+            crate::log("theme", "INFO", &message);
             if animated {
                 start_animator();
             }
@@ -553,25 +559,29 @@ fn start_animator() {
             .spawn(|| {
                 let (lock, condvar) = &ANIMATOR_WAKE;
                 loop {
-                    let active = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).clone();
-                    let Some(active) = active.filter(|active| active.frames.pixels.len() > 1) else {
-                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                        drop(condvar.wait(guard));
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let generation = *guard;
+                    let tick = ACTIVE.read().unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .filter(|active| ANIMATION_DRAWABLE.load(Ordering::Acquire) && active.frames.pixels.len() > 1)
+                        .map(|active| {
+                            let count = active.frames.pixels.len();
+                            let frame = FRAME.load(Ordering::Acquire) % count;
+                            (active.id, (frame + 1) % count, active.frames.delays[frame])
+                        });
+                    let Some((id, next, delay)) = tick else {
+                        drop(condvar.wait_while(guard, |seq| *seq == generation));
                         continue;
                     };
-                    let count = active.frames.pixels.len();
-                    let frame = FRAME.load(Ordering::Acquire) % count;
-                    let delay = active.frames.delays[frame];
-                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    drop(condvar.wait_timeout(guard, delay));
-                    let still_active = ACTIVE
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .as_ref()
-                        .is_some_and(|current| current.id == active.id);
-                    if still_active {
-                        FRAME.store((frame + 1) % count, Ordering::Release);
-                        wake();
+                    let (guard, timeout) = condvar
+                        .wait_timeout_while(guard, delay, |seq| *seq == generation)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if timeout.timed_out() && *guard == generation && ANIMATION_DRAWABLE.load(Ordering::Acquire) {
+                        let active = ACTIVE.read().unwrap_or_else(PoisonError::into_inner);
+                        if active.as_ref().is_some_and(|current| current.id == id) {
+                            FRAME.store(next, Ordering::Release);
+                            wake();
+                        }
                     }
                 }
             });
@@ -3356,6 +3366,15 @@ fn render_loop() {
         let active = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).clone();
         if active.is_none() && let Some(gpu) = gpu.as_mut() {
             gpu.image = None;
+        }
+        let animated = active.as_ref().is_some_and(|active| active.frames.pixels.len() > 1);
+        let drawable = animated && layers.iter().any(|layer| {
+            underlaid(layer.hwnd)
+                // SAFETY: these calls only query a window handle.
+                && unsafe { IsWindowVisible(layer.hwnd as _) != 0 && IsIconic(layer.hwnd as _) == 0 }
+        });
+        if ANIMATION_DRAWABLE.swap(drawable, Ordering::AcqRel) != drawable {
+            wake_animator();
         }
         for layer in &mut layers {
             let drawn = std::panic::catch_unwind(AssertUnwindSafe(|| {
