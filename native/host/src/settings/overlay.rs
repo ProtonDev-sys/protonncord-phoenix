@@ -523,7 +523,12 @@ pub(crate) fn find_button_size(image: &Image, gpui: &super::locate::Gpui) -> Sit
             let store = instruction.mnemonic() == Mnemonic::Mov
                 && instruction.op0_kind() == OpKind::Memory
                 && instruction.memory_size() == iced_x86::MemorySize::UInt8;
-            if let Some(offset) = store.then(|| code::displacement(&instruction, Register::RAX)).flatten()
+            // The button is addressed through whichever register the
+            // caller put it in: `rax` beside a `rep movsb`, others beside
+            // a `memcpy`. Not the frame itself, where other locals are.
+            let base = instruction.memory_base();
+            let through = base.is_gpr64() && !matches!(base, Register::RSP | Register::RBP);
+            if let Some(offset) = (store && through).then(|| code::displacement(&instruction, base)).flatten()
                 && offset < gpui.button_size
                 && offset >= gpui.button_size.saturating_sub(0x40)
                 && offset != gpui.button_variant
