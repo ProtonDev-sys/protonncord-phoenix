@@ -70,12 +70,15 @@ fn tell(error: bool, heading: &str, text: &str) {
     ask(error, heading, text, &["Close"], None);
 }
 
+fn own_image() -> Result<Vec<u8>, String> {
+    env::current_exe()
+        .and_then(fs::read)
+        .map_err(|error| format!("cannot read the setup program: {error}"))
+}
+
 /// What this program carries to install, or `None` if built as a thin bootstrapper.
 fn embedded_payload() -> Result<Option<Payload>, String> {
-    let own = env::current_exe()
-        .and_then(fs::read)
-        .map_err(|error| format!("cannot read the setup program: {error}"))?;
-    Payload::unpack_owned(own)
+    Payload::unpack_owned(own_image()?)
 }
 
 fn payload() -> Result<Payload, String> {
@@ -88,7 +91,7 @@ fn payload() -> Result<Payload, String> {
 /// Checks GitHub Releases for a newer signed setup program and, if found,
 /// runs it with `--no-self-update` so the user always installs the latest version.
 fn handoff_to_latest(arguments: &[String]) -> Option<Result<ExitCode, String>> {
-    let embedded = embedded_payload().ok().flatten().map(|payload| payload.version);
+    let embedded = own_image().and_then(|image| Payload::embedded_version(&image)).ok().flatten();
     let downloaded = match latest::fetch(embedded.as_deref()) {
         Ok(Some(downloaded)) => downloaded,
         Ok(None) => return None,
