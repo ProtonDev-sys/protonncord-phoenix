@@ -75,7 +75,7 @@ fn embedded_payload() -> Result<Option<Payload>, String> {
     let own = env::current_exe()
         .and_then(fs::read)
         .map_err(|error| format!("cannot read the setup program: {error}"))?;
-    Payload::unpack(&own)
+    Payload::unpack_owned(own)
 }
 
 fn payload() -> Result<Payload, String> {
