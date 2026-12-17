@@ -34,7 +34,7 @@ fn zipped(name: &str, bytes: &[u8], extensions: &[String]) -> Option<Replacement
         return None;
     }
     let stem = &name[..name.len() - extension.len() - 1];
-    let archive = zip::stored(&[(name.to_owned(), bytes.to_vec())])?;
+    let archive = zip::stored(&[(name, bytes)])?;
     let archive_name = format!("{stem}.zip");
     (archive.len() <= MAX_UPLOAD_FILE && is_upload_name(&archive_name))
         .then_some(Replacement { name: Some(archive_name), bytes: Some(archive) })
