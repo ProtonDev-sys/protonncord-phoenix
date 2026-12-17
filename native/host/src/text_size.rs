@@ -8,7 +8,8 @@
 //! the font size it returns, and the line height where that is absolute
 //! rather than a fraction of the font size, grows the text and the lines
 //! it is laid out in together. `Window::line_height(&self) -> Pixels` does
-//! the same inline and rounds; it is scaled after it.
+//! the same inline and rounds; it is scaled after it. Since 2.0.101652 it
+//! calls `text_style` instead, and gets the scaled style from there.
 //!
 //! Both are found by what they build: they load `.SystemUIFont` (the
 //! default family), store the default font size and line height (`Rems(1)`
@@ -110,6 +111,44 @@ fn shape(image: &Image, function: usize) -> Option<Shape> {
     Some(Shape { font_size, window, multiplies })
 }
 
+/// Whether `function` is `Window::line_height` calling `text_style` rather
+/// than building the style inline, as since 2.0.101652: it passes its
+/// window (`rcx`) on in `rdx`, has the style written to its frame, reads
+/// the style's line height tag there to tell a fraction of the font size,
+/// and multiplies. The style it reads is then scaled already.
+fn calls_text_style(image: &Image, function: usize, text_style: usize, font_size: usize) -> bool {
+    let Some(body) = code::function(image, function) else { return false };
+    // Small: the style, the rem size and the product.
+    if body.len() > 80 || !body.iter().any(|instruction| instruction.mnemonic() == Mnemonic::Mulss) {
+        return false;
+    }
+    let calls = code::calls(&body);
+    let Some(call) = calls.iter().find(|call| call.target == text_style) else { return false };
+    let code::Value::Frame(Register::RSP, out) = call.args[0] else { return false };
+    let Some(index) = body.iter().position(|instruction| instruction.ip() as usize == call.at) else { return false };
+    if code::argument_in(&body, index, Register::RDX) != Some(Register::RCX) {
+        return false;
+    }
+    // `mov r32, [rsp + out + font_size + 8]` (the line height's tag), then
+    // soon after `cmp r32, FRACTION`.
+    let tag = out + font_size as i64 + 8;
+    let after = &body[index + 1..];
+    after.iter().enumerate().any(|(at, load)| {
+        load.code() == Code::Mov_r32_rm32
+            && load.op1_kind() == OpKind::Memory
+            && load.memory_base() == Register::RSP
+            && load.memory_index() == Register::None
+            && load.memory_displacement64() as i64 == tag
+            && after[at + 1..].iter().take(3).any(|compare| {
+                compare.mnemonic() == Mnemonic::Cmp
+                    && compare.op0_kind() == OpKind::Register
+                    && compare.op0_register() == load.op0_register()
+                    && matches!(compare.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32)
+                    && compare.immediate(1) == u64::from(FRACTION)
+            })
+    })
+}
+
 /// The displacement of the `mov register, [base + disp]` last writing
 /// `register` before `body[index]`.
 fn loaded_field(body: &[Instruction], index: usize, register: Register) -> Option<usize> {
@@ -143,34 +182,78 @@ fn find(image: &Image) -> Vec<Site> {
             _ => Err(format!("{what}: {} candidates", found.len())),
         }
     };
-    vec![
-        pick(Register::RDX, false, "Window::text_style"),
-        pick(Register::RCX, true, "Window::line_height"),
-    ]
+    let text_style = pick(Register::RDX, false, "Window::text_style");
+    // Until 2.0.101321 `line_height` builds the style inline; since
+    // 2.0.101652 it calls `text_style`.
+    let line_height = match (&text_style, pick(Register::RCX, true, "Window::line_height")) {
+        (Ok(style), Err(why)) if why.starts_with("this Phoenix build has no known") => {
+            let font_size = shapes.iter().find(|(function, _)| function == style).map(|(_, shape)| shape.font_size);
+            let mut callers: Vec<usize> = image
+                .call_references(&[*style])
+                .into_iter()
+                .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+                .collect();
+            callers.sort_unstable();
+            callers.dedup();
+            callers.retain(|&caller| font_size.is_some_and(|font_size| calls_text_style(image, caller, *style, font_size)));
+            match callers[..] {
+                [one] => Ok(one),
+                [] => Err(why),
+                _ => Err(format!("Window::line_height: {} candidates", callers.len())),
+            }
+        }
+        (_, line_height) => line_height,
+    };
+    vec![text_style, line_height]
+}
+
+/// How `Window::line_height` reads the text style.
+enum LineHeight {
+    /// It builds the style inline, so it is scaled on its own.
+    Inline,
+    /// It calls `text_style`, whose style is scaled already.
+    CallsTextStyle,
+}
+
+fn check_sites(image: &Image, sites: &[usize]) -> Result<(Shape, LineHeight), String> {
+    let style = shape(image, sites[0]).ok_or("Window::text_style changed")?;
+    if style.window != Register::RDX || style.multiplies {
+        return Err("Window::text_style changed".into());
+    }
+    if style.font_size + 16 > STYLE_SIZE as usize {
+        return Err("TextStyle's font size moved".into());
+    }
+    if calls_text_style(image, sites[1], sites[0], style.font_size) {
+        return Ok((style, LineHeight::CallsTextStyle));
+    }
+    let line = shape(image, sites[1]).ok_or("Window::line_height changed")?;
+    if line.window != Register::RCX || !line.multiplies {
+        return Err("Window::line_height changed".into());
+    }
+    if style.font_size != line.font_size {
+        return Err("TextStyle's font size moved".into());
+    }
+    Ok((style, LineHeight::Inline))
 }
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let style = shape(image, sites[0]).ok_or("Window::text_style changed")?;
-    let line = shape(image, sites[1]).ok_or("Window::line_height changed")?;
-    if style.window != Register::RDX || style.multiplies || line.window != Register::RCX || !line.multiplies {
-        return Err("Window::text_style or line_height changed".into());
-    }
-    if style.font_size != line.font_size || style.font_size + 16 > STYLE_SIZE as usize {
-        return Err("TextStyle's font size moved".into());
-    }
-    Ok(())
+    check_sites(image, sites).map(drop)
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let font_size = shape(image, sites[0]).ok_or("Window::text_style changed")?.font_size;
-    FONT_SIZE.store(font_size, Ordering::Release);
+    let (style, line_height) = check_sites(image, sites)?;
+    FONT_SIZE.store(style.font_size, Ordering::Release);
     // SAFETY: the caller guarantees no thread runs either function; the
     // detours have their signatures.
     unsafe {
         let style = protoncord_hook::hook(image, sites[0], protoncord_hook::detour!(text_style_detour, 2))?;
         let _ = TEXT_STYLE.set(std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8>(style));
-        let line = protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(line_height_detour, 1))?;
-        let _ = LINE_HEIGHT.set(std::mem::transmute::<usize, unsafe extern "C" fn(*const u8) -> f32>(line));
+        // A `line_height` that calls `text_style` gets the scaled style;
+        // scaling its result again would scale twice.
+        if let LineHeight::Inline = line_height {
+            let line = protoncord_hook::hook(image, sites[1], protoncord_hook::detour!(line_height_detour, 1))?;
+            let _ = LINE_HEIGHT.set(std::mem::transmute::<usize, unsafe extern "C" fn(*const u8) -> f32>(line));
+        }
     }
     Ok(())
 }
@@ -249,10 +332,12 @@ mod tests {
     }
 
     /// The sites must be found and pass their checks in the Windows x64
-    /// build on disk; other x64 targets are reported.
+    /// build on disk and in a candidate build (`PROTONCORD_PHOENIX`); other
+    /// x64 targets are reported.
     #[test]
     fn finds_both_functions_on_every_x64_build() {
-        for (target, path) in protoncord_hook::builds::all() {
+        let candidate = std::env::var_os("PROTONCORD_PHOENIX").map(|path| ("win-x64".to_owned(), path.into()));
+        for (target, path) in protoncord_hook::builds::all().into_iter().chain(candidate) {
             if !target.ends_with("x64") {
                 continue;
             }
