@@ -288,13 +288,12 @@ pub fn local_date() -> String {
 
 /// `text` on one line and at most `most` characters, for a settings row.
 pub fn one_line(text: &str, most: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.is_empty() {
-        return "(no text)".to_owned();
-    }
-    let mut cut: String = line.chars().take(most).collect();
-    if cut.len() < line.len() {
-        cut.push('…');
+    let mut words = text.split_whitespace();
+    let Some(first) = words.next() else { return "(no text)".to_owned() };
+    let mut line = first.chars().chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())));
+    let mut cut: String = line.by_ref().take(most).collect();
+    if line.next().is_some() {
+        cut.push('\u{2026}');
     }
     cut
 }
