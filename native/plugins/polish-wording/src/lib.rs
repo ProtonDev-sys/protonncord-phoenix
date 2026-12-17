@@ -151,6 +151,10 @@ fn polish(input: &str, fixes: &Fixes) -> String {
         text = expand_contractions(&text);
     }
 
+    if blocks.is_empty() {
+        return text;
+    }
+
     let placeholder = Regex::new(&format!("{}([0-9]+)__", regex::escape(&prefix))).expect("placeholder regex");
     placeholder
         .replace_all(&text, |found: &Captures| {
