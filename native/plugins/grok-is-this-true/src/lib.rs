@@ -4,14 +4,21 @@
 //! message goes as typed; then an AI reads the conversation and the people
 //! in it and answers, short, in your voice, as your next message.
 //!
-//! What answers is the user's choice: Claude Code, Codex or the Grok CLI
-//! installed on this PC, signed in with their own subscription, or the API
-//! of Anthropic, OpenAI, xAI, OpenRouter or Google with their own key.
+//! Each keyword has its own backend and model: Claude Code, Codex or the
+//! Grok CLI installed on this PC, signed in with the user's own
+//! subscription, or the API of Anthropic, OpenAI, xAI, OpenRouter or Google
+//! with their own key. A tool on this PC may be let act first, with its own
+//! tools and the user's MCP servers. The page asks a keyword about the open
+//! conversation without sending anything, to try it.
 
+mod askers;
 mod backends;
 mod context;
+mod models;
 
+use askers::Asker;
 use backends::{Answer, Backend, Image, Prompt};
+use models::Listing;
 use protoncord_phoenix_api::{
     DENIED, Host, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT,
     UNSUPPORTED, export_plugin,
@@ -19,9 +26,9 @@ use protoncord_phoenix_api::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::c_void,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
@@ -29,24 +36,21 @@ const TITLE: &str = "GrokIsThisTrue";
 const DESCRIPTION: &str = "Start a message with a keyword and a question, as a reply or not. It is sent as you typed it, then the answer follows as your next message, written as you.";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Asking", ""),
-    Opt::text("keywords", "Keywords", "Start a message with one, then your question. Comma separated", "@grok, @claude"),
-    Opt::choice(
-        "backend",
-        "Answer with",
-        "Tools on this PC use your own subscription; APIs use your key",
-        backends::NAMES,
-        "Claude Code",
-    ),
-    Opt::text("model", "Model", "Empty for the usual one", ""),
     Opt::section("Answers", ""),
     Opt::text("limit", "Longest answer", "Characters, 50 to 2000", "280"),
     Opt::text("history", "Messages read", "Recent messages it reads first, 5 to 50", "30"),
     Opt::switch("web", "Search the web", "To look up people and claims it does not know", true),
     Opt::switch("ping", "Ping who you reply to", "Off: the answer replies without a ping", false),
     Opt::text("about", "About you", "Anything it should know when it writes as you", ""),
+    Opt::section("Acting", "For keywords you let act"),
+    Opt::switch("t3", "T3 Code", "They may start and message your T3 Code threads, once T3 Code is installed", true),
 ];
 
+/// Where the askers are kept, and the models each backend listed.
+const ASKERS: &str = "askers";
+const MODELS: &str = "models";
+/// Where the options of before askers were kept.
+const OLD_OPTIONS: &str = "options";
 /// Where the API keys are kept, sealed for this plugin.
 const KEYS: &str = "keys";
 const KEY_PURPOSE: &str = "api-key";
@@ -55,9 +59,12 @@ const MOST_IMAGE: usize = 5 << 20;
 const MOST_IMAGES: usize = 3;
 /// The most people described.
 const MOST_PEOPLE: usize = 4;
-/// How long an answer may take.
+/// How long an answer may take, and one that acts first.
 const API_TIME: Duration = Duration::from_secs(110);
 const TOOL_TIME: Duration = Duration::from_secs(180);
+const ACT_TIME: Duration = Duration::from_secs(300);
+/// How long a tool may take to list its models.
+const LIST_TIME: Duration = Duration::from_secs(60);
 
 /// One question asked.
 struct Job {
@@ -68,44 +75,37 @@ struct Job {
     /// What was typed, the keyword included.
     typed: String,
     question: String,
+    /// Who answers it.
+    asker: Asker,
+}
+
+/// The page's own question, asked to try a keyword.
+#[derive(Default)]
+struct Trial {
+    typed: String,
+    /// What came of it: a heading and the answer, or why there is none.
+    title: String,
+    answer: String,
+    busy: bool,
 }
 
 struct State {
     host: Host,
+    me: Weak<State>,
     options: Options,
+    askers: Mutex<Vec<Asker>>,
+    /// The models each backend listed, and why one could not.
+    models: Mutex<HashMap<Backend, Vec<String>>>,
+    unlisted: Mutex<HashMap<Backend, String>>,
+    /// Backends whose models are being found.
+    listing: Mutex<HashSet<Backend>>,
+    /// What each asker's model dropdown listed when the page was shown.
+    shown: Mutex<Vec<Vec<String>>>,
     /// What the page says of the last answer.
     status: Mutex<String>,
+    trial: Mutex<Trial>,
     /// Conversations an answer is being written for.
     busy: Mutex<HashSet<u64>>,
-}
-
-/// The question after a keyword `text` starts with, if it starts with one.
-/// The keyword must stand alone: `@grokking` is not `@grok`. A keyword
-/// alone asks the meme's question.
-fn asked(text: &str, keywords: &str) -> Option<String> {
-    let text = text.trim_start();
-    keywords.split(',').map(str::trim).filter(|keyword| !keyword.is_empty()).find_map(|keyword| {
-        let head = text.get(..keyword.len())?;
-        if !head.eq_ignore_ascii_case(keyword) {
-            return None;
-        }
-        let rest = &text[keyword.len()..];
-        if rest.chars().next().is_some_and(|next| next.is_alphanumeric() || next == '_') {
-            return None;
-        }
-        let question = rest.trim_start_matches(|character: char| character.is_whitespace() || matches!(character, ',' | ':')).trim();
-        Some(if question.is_empty() { "is this true?".to_owned() } else { question.to_owned() })
-    })
-}
-
-/// `answer` without the keywords it may start with, so that sending it does
-/// not ask again.
-fn not_asking(answer: &str, keywords: &str) -> String {
-    let mut answer = answer.trim();
-    while asked(answer, keywords).is_some() {
-        answer = answer.split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start());
-    }
-    answer.to_owned()
 }
 
 /// The message a send replies to, from Phoenix's JSON.
@@ -138,9 +138,80 @@ fn mentioned(text: &str) -> Vec<u64> {
         .collect()
 }
 
+/// An asker's row's ID, `a2.model`, as the asker's place and the field.
+fn asker_row(id: &str) -> Option<(usize, &str)> {
+    let (at, field) = id.strip_prefix('a')?.split_once('.')?;
+    Some((at.parse().ok()?, field))
+}
+
+/// A backend's place in the dropdown, as a key's row is named.
+fn backend_row(id: &str, prefix: &str) -> Option<Backend> {
+    let at: usize = id.strip_prefix(prefix)?.parse().ok()?;
+    backends::NAMES.get(at).map(|name| Backend::named(name))
+}
+
+/// What a tool's run failing means for the user.
+fn run_failed(backend: Backend, program: &str, status: Status) -> String {
+    match status {
+        DENIED => format!("Allow Programs ({program}) first"),
+        NOT_FOUND => format!("{program} is not installed, or not on PATH"),
+        TIMEOUT => format!("{} took too long", backend.name()),
+        UNSUPPORTED => "This ProtonnCord cannot run programs yet: update it".to_owned(),
+        status => format!("{program} could not be run ({status})"),
+    }
+}
+
 impl State {
-    fn backend(&self) -> Backend {
-        Backend::named(&self.options.text("backend"))
+    fn askers(&self) -> Vec<Asker> {
+        self.askers.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The askers kept, those made from the options of before, or the
+    /// first ones.
+    fn load_askers(host: Host) -> Vec<Asker> {
+        let Ok(storage) = host.storage() else { return askers::defaults() };
+        let kept = storage.begin_read(ASKERS).ok().and_then(|read| read.get("list").ok().flatten());
+        if let Some(askers) = kept.as_deref().and_then(askers::read) {
+            return askers;
+        }
+        let old = storage.begin_read(OLD_OPTIONS).ok();
+        let text = |id: &str| {
+            old.as_ref()
+                .and_then(|read| read.get(id).ok().flatten())
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
+        match (text("keywords"), text("backend")) {
+            (None, None) => askers::defaults(),
+            (keywords, backend) => askers::from_old(
+                keywords.as_deref().unwrap_or("@grok, @claude"),
+                Backend::named(backend.as_deref().unwrap_or_default()),
+                &text("model").unwrap_or_default(),
+            ),
+        }
+    }
+
+    fn load_models(host: Host) -> HashMap<Backend, Vec<String>> {
+        let read = host.storage().and_then(|storage| storage.begin_read(MODELS)).ok();
+        backends::NAMES
+            .iter()
+            .map(|name| Backend::named(name))
+            .filter_map(|backend| {
+                let kept = read.as_ref()?.get(backend.name()).ok()??;
+                let models: Vec<String> = serde_json::from_slice(&kept).ok()?;
+                Some((backend, models.into_iter().filter(|model| models::plain(model)).collect()))
+            })
+            .collect()
+    }
+
+    /// Changes the askers, keeps them and shows the page again.
+    fn change(&self, change: impl FnOnce(&mut Vec<Asker>)) -> Result<(), Status> {
+        let mut askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut askers);
+        let text = askers::write(&askers);
+        drop(askers);
+        let mut write = self.host.storage()?.begin_write(ASKERS)?;
+        write.put("list", text.as_bytes())?;
+        write.commit()
     }
 
     fn set_status(&self, status: String) {
@@ -170,21 +241,102 @@ impl State {
         write.commit()
     }
 
-    /// The rows after the options: the key or the tool, and the last answer.
+    /// What the page says under a backend's dropdown.
+    fn about(&self, backend: Backend) -> String {
+        let unlisted = self.unlisted.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned();
+        match (backend.program(), unlisted) {
+            (Some(_), Some(why)) => why,
+            (Some(program), None) => format!("Runs {program} on this PC with your subscription. Run it once to sign in"),
+            (None, Some(why)) => format!("Uses your key, below. {why}"),
+            (None, None) => "Uses your key, below".to_owned(),
+        }
+    }
+
+    /// The page: the keywords and who answers each, the keys they need,
+    /// the options, then a question to try and the last answer.
     fn show(&self) -> Result<(), Status> {
-        let backend = self.backend();
-        let mut rows = vec![Row::Section { title: backend.name().to_owned(), subtitle: String::new() }];
-        if let Some(program) = backend.program() {
-            let sign_in = match backend {
-                Backend::ClaudeCode => "Install Claude Code and run claude once to sign in",
-                Backend::Codex => "Install Codex and run codex once to sign in",
-                _ => "Install the Grok CLI and run grok once to sign in",
-            };
-            rows.push(Row::Text {
-                title: format!("Runs {program} on this PC"),
-                subtitle: format!("{sign_in}. It gets no tools but a web search, and none of your files"),
+        let askers = self.askers();
+        let models = self.models.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut lead = vec![Row::Section {
+            title: "Keywords".into(),
+            subtitle: "Start a message with one, then your question. Each answers with its own model".into(),
+        }];
+        let mut shown = Vec::with_capacity(askers.len());
+        for (at, asker) in askers.iter().enumerate() {
+            let name = if asker.keyword.is_empty() { "New keyword" } else { asker.keyword.as_str() };
+            lead.push(Row::Section { title: name.to_owned(), subtitle: String::new() });
+            lead.push(Row::Input {
+                id: format!("a{at}.keyword"),
+                title: "Keyword".into(),
+                subtitle: "Such as @grok".into(),
+                value: asker.keyword.clone(),
+                secret: false,
             });
-        } else {
+            lead.push(Row::Choice {
+                id: format!("a{at}.backend"),
+                title: "Answer with".into(),
+                subtitle: self.about(asker.backend),
+                options: backends::NAMES.iter().map(|name| (*name).to_owned()).collect(),
+                chosen: asker.backend as usize,
+            });
+            let listed = models.get(&asker.backend).map(Vec::as_slice).unwrap_or_default();
+            let choices = models::choices(asker.backend, listed, &asker.model);
+            let chosen = choices.iter().skip(1).position(|model| *model == asker.model).map_or(0, |at| at + 1);
+            // A dropdown needs two names: until the models are found, the
+            // usual one is said, and why there are no others.
+            if choices.len() < 2 {
+                let why = if self.listing.lock().unwrap_or_else(PoisonError::into_inner).contains(&asker.backend) {
+                    "finding its others"
+                } else if asker.backend.program().is_none() && self.key(asker.backend).is_none() {
+                    "until you add your key"
+                } else {
+                    "the only one it listed"
+                };
+                lead.push(Row::Text { title: "Model".into(), subtitle: format!("{}, {why}", choices[0]) });
+            } else {
+                lead.push(Row::Choice {
+                    id: format!("a{at}.model"),
+                    title: "Model".into(),
+                    subtitle: String::new(),
+                    options: choices.clone(),
+                    chosen,
+                });
+            }
+            shown.push(choices);
+            if asker.backend.program().is_some() {
+                lead.push(Row::Switch {
+                    id: format!("a{at}.act"),
+                    title: "Let it act".into(),
+                    subtitle: "It may use its tools and your MCP servers first, its auto mode approving each step. People in the chat can try to steer it".into(),
+                    checked: asker.act,
+                });
+            }
+            if askers.len() > 1 {
+                lead.push(Row::Button {
+                    id: format!("a{at}.remove"),
+                    title: format!("Remove {name}"),
+                    subtitle: String::new(),
+                    label: "Remove".into(),
+                });
+            }
+        }
+        if askers.len() < askers::MOST {
+            lead.push(Row::Button {
+                id: "add".into(),
+                title: "Add a keyword".into(),
+                subtitle: "Another keyword, with its own model".into(),
+                label: "Add".into(),
+            });
+        }
+        *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = shown;
+
+        let mut apis: Vec<Backend> = askers.iter().map(|asker| asker.backend).filter(|backend| backend.key_variable().is_some()).collect();
+        apis.sort_by_key(|backend| *backend as usize);
+        apis.dedup();
+        if !apis.is_empty() {
+            lead.push(Row::Section { title: "Keys".into(), subtitle: "Sealed on this PC for this plugin".into() });
+        }
+        for backend in apis {
             let variable = backend.key_variable().unwrap_or_default();
             let saved = self.saved_key(backend).is_some();
             let subtitle = if saved {
@@ -194,43 +346,271 @@ impl State {
             } else {
                 format!("Not set: paste yours, or set {variable}")
             };
-            rows.push(Row::Input {
-                id: "key".into(),
+            lead.push(Row::Input {
+                id: format!("key.{}", backend as usize),
                 title: format!("{} key", backend.name().trim_end_matches(" API")),
                 subtitle,
                 value: String::new(),
                 secret: true,
             });
             if saved {
-                rows.push(Row::Button {
-                    id: "forget".into(),
-                    title: "Forget the key".into(),
+                lead.push(Row::Button {
+                    id: format!("forget.{}", backend as usize),
+                    title: format!("Forget the {} key", backend.name().trim_end_matches(" API")),
                     subtitle: String::new(),
                     label: "Forget".into(),
                 });
             }
         }
+
+        let trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut extra = vec![
+            Row::Section {
+                title: "Try it".into(),
+                subtitle: "Asks about the conversation you have open. The answer shows here and nothing is sent".into(),
+            },
+            Row::Input {
+                id: "try".into(),
+                title: "Question".into(),
+                subtitle: "As you would type it, such as @grok is this true".into(),
+                value: trial.typed.clone(),
+                secret: false,
+            },
+            Row::Button {
+                id: "ask".into(),
+                title: if trial.busy { "Asking…".into() } else { "Ask it".into() },
+                subtitle: String::new(),
+                label: "Ask".into(),
+            },
+        ];
+        if !trial.title.is_empty() {
+            extra.push(Row::Text { title: trial.title.clone(), subtitle: trial.answer.clone() });
+        }
+        drop(trial);
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if !status.is_empty() {
-            rows.push(Row::Text { title: "Last answer".into(), subtitle: status });
+            extra.push(Row::Text { title: "Last answer in chat".into(), subtitle: status });
         }
-        self.options.set_extra(rows)
+        self.options.set_rows(lead, extra)
     }
 
     fn event(&self, id: &str, value: u8) {
-        let backend = self.backend();
-        let result = match id {
-            "key" => match self.options.settings().input_text("key", 0) {
-                Ok(typed) => self.save_key(backend, typed.trim()),
-                Err(status) => Err(status),
-            },
-            "forget" => self.save_key(backend, ""),
-            _ => self.options.handle(id, value).map(|_| ()),
+        let result = if let Some((at, field)) = asker_row(id) {
+            self.asker_event(at, field, value)
+        } else if let Some(backend) = backend_row(id, "key.") {
+            let typed = self.options.settings().input_text(id, 0);
+            typed.and_then(|typed| self.save_key(backend, typed.trim())).map(|()| self.list_models(backend))
+        } else if let Some(backend) = backend_row(id, "forget.") {
+            self.save_key(backend, "")
+        } else {
+            match id {
+                "add" => self.change(|askers| {
+                    if askers.len() < askers::MOST {
+                        askers.push(Asker::new("", Backend::ClaudeCode));
+                    }
+                }),
+                "try" => self.options.settings().input_text("try", 0).map(|typed| {
+                    self.trial.lock().unwrap_or_else(PoisonError::into_inner).typed = typed;
+                }),
+                "ask" => {
+                    self.try_it();
+                    Ok(())
+                }
+                _ => self.options.handle(id, value).map(|_| ()),
+            }
         };
         if result.is_err() {
             self.options.set_notice("That could not be saved.");
         }
         let _ = self.show();
+    }
+
+    fn asker_event(&self, at: usize, field: &str, value: u8) -> Result<(), Status> {
+        let mut listed = None;
+        let picked = match field {
+            "model" => self.shown.lock().unwrap_or_else(PoisonError::into_inner).get(at).and_then(|shown| models::picked(shown, value.into())),
+            _ => None,
+        };
+        let typed = match field {
+            "keyword" => Some(self.options.settings().input_text(&format!("a{at}.keyword"), 0)?),
+            _ => None,
+        };
+        self.change(|askers| {
+            if at >= askers.len() {
+                return;
+            }
+            match field {
+                "keyword" => askers[at].keyword = askers::keyword(typed.as_deref().unwrap_or_default()),
+                "backend" => {
+                    let backend = backends::NAMES.get(usize::from(value)).map_or(askers[at].backend, |name| Backend::named(name));
+                    if backend != askers[at].backend {
+                        askers[at].backend = backend;
+                        askers[at].model.clear();
+                        listed = Some(backend);
+                    }
+                }
+                "model" => {
+                    if let Some(model) = picked {
+                        askers[at].model = model;
+                    }
+                }
+                "act" => askers[at].act = value != 0,
+                "remove" if askers.len() > 1 => {
+                    askers.remove(at);
+                }
+                _ => {}
+            }
+        })?;
+        if let Some(backend) = listed {
+            self.list_models(backend);
+        }
+        Ok(())
+    }
+
+    /// Finds a backend's models in the background, and shows them.
+    fn list_models(&self, backend: Backend) {
+        let Some(state) = self.me.upgrade() else { return };
+        if !self.listing.lock().unwrap_or_else(PoisonError::into_inner).insert(backend) {
+            return;
+        }
+        let spawned = self.host.tasks().and_then(|tasks| {
+            tasks.spawn(move || {
+                match state.find_models(backend) {
+                    Ok(models) => {
+                        if let Ok(mut write) = state.host.storage().and_then(|storage| storage.begin_write(MODELS)) {
+                            let kept = serde_json::to_vec(&models).unwrap_or_default();
+                            let _ = write.put(backend.name(), kept).and_then(|()| write.commit());
+                        }
+                        state.models.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, models);
+                        state.unlisted.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
+                    }
+                    Err(why) => {
+                        state.unlisted.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, why);
+                    }
+                }
+                state.listing.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
+                let _ = state.show();
+            })
+        });
+        match spawned {
+            Ok(task) => task.detach(),
+            Err(_) => {
+                self.listing.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
+            }
+        }
+    }
+
+    fn find_models(&self, backend: Backend) -> Result<Vec<String>, String> {
+        let models = match models::listing(backend, self.key(backend).as_deref()) {
+            Listing::Known(models) => models.iter().map(|model| (*model).to_owned()).collect(),
+            // Until there is a key, the models found before stay.
+            Listing::NeedsKey => {
+                return Ok(self.models.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned().unwrap_or_default());
+            }
+            Listing::Printed(arguments) => {
+                let program = backend.program().unwrap_or_default();
+                let desktop = self.host.desktop().map_err(|_| format!("Allow Programs ({program}) first"))?;
+                let ran = desktop
+                    .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
+                    .map_err(|status| run_failed(backend, program, status))?;
+                if ran.exit_code != 0 {
+                    return Err(backends::read_tool(backend, ran.exit_code, b"", &ran.errors).unwrap_err());
+                }
+                models::read_printed(backend, &ran.output)
+            }
+            Listing::Asked { url, headers } => {
+                let net = self.host.net().map_err(|_| "Allow Internet to list its models".to_owned())?;
+                let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+                let (status, body) = net
+                    .request(&Request { headers: &headers, timeout: Duration::from_secs(30), max_response: 16 << 20, ..Request::get(url) })
+                    .map_err(|status| match status {
+                        DENIED => "Allow Internet to list its models".to_owned(),
+                        status => format!("Its models could not be listed ({status})"),
+                    })?;
+                if !(200..300).contains(&status) {
+                    return Err(format!("Its models could not be listed: it answered {status}"));
+                }
+                models::read_asked(backend, &body)
+            }
+        };
+        if models.is_empty() { Err(format!("{} listed no models", backend.name())) } else { Ok(models) }
+    }
+
+    /// Asks the page's question about the open conversation and shows the
+    /// answer on the page, sending nothing.
+    fn try_it(&self) {
+        let Some(state) = self.me.upgrade() else { return };
+        let typed = self.options.settings().input_text("try", 0).unwrap_or_else(|_| {
+            self.trial.lock().unwrap_or_else(PoisonError::into_inner).typed.clone()
+        });
+        {
+            let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
+            trial.typed = typed.clone();
+            if trial.busy {
+                return;
+            }
+            if typed.trim().is_empty() {
+                trial.title = "Type a question first".into();
+                trial.answer.clear();
+                return;
+            }
+            trial.busy = true;
+            trial.title = "Asking…".into();
+            trial.answer.clear();
+        }
+        let spawned = self.host.tasks().and_then(|tasks| {
+            tasks.spawn(move || {
+                let started = Instant::now();
+                let (title, answer) = match state.trial_job(&typed).and_then(|job| Ok((state.write(&job)?, job.asker))) {
+                    Ok((answer, asker)) => {
+                        let model = if asker.model.is_empty() { String::new() } else { format!(", {}", asker.model) };
+                        let title = format!(
+                            "{} answered in {:.1} s ({}{model})",
+                            asker.keyword,
+                            started.elapsed().as_secs_f32(),
+                            asker.backend.name()
+                        );
+                        (title, answer)
+                    }
+                    Err(why) => ("No answer".to_owned(), why),
+                };
+                {
+                    let mut trial = state.trial.lock().unwrap_or_else(PoisonError::into_inner);
+                    trial.busy = false;
+                    trial.title = title;
+                    trial.answer = answer;
+                }
+                let _ = state.show();
+            })
+        });
+        match spawned {
+            Ok(task) => task.detach(),
+            Err(_) => {
+                let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
+                trial.busy = false;
+                trial.title = "No answer".into();
+                trial.answer = "It could not be started".into();
+            }
+        }
+    }
+
+    /// The page's question as a job in the open conversation: the asker its
+    /// keyword names, or the first.
+    fn trial_job(&self, typed: &str) -> Result<Job, String> {
+        let askers = self.askers();
+        let (asker, question) = match askers::asked(typed, &askers) {
+            Some((at, question)) => (askers[at].clone(), question),
+            None => (askers.first().cloned().ok_or("Add a keyword first")?, typed.trim().to_owned()),
+        };
+        let navigation = self.host.navigation().map_err(|_| "Allow Read messages first".to_owned())?;
+        let channel = match navigation.current() {
+            Ok(Some(channel)) if channel != 0 => channel,
+            Ok(_) => return Err("Open a conversation in Discord first".into()),
+            Err(DENIED) => return Err("Allow Read messages first".into()),
+            Err(status) => return Err(format!("The open conversation could not be found ({status})")),
+        };
+        let account = self.host.messaging().and_then(|messaging| messaging.account()).map_err(|_| "Your account could not be found".to_owned())?;
+        Ok(Job { account, channel, target: 0, typed: typed.to_owned(), question, asker })
     }
 
     /// A message is on its way out: if it asks, an answer is written once
@@ -241,21 +621,22 @@ impl State {
         }
         let Ok(body) = serde_json::from_str::<Value>(body) else { return };
         let Some(typed) = body["content"].as_str() else { return };
-        let Some(question) = asked(typed, &self.options.text("keywords")) else { return };
+        let askers = self.askers();
+        let Some((at, question)) = askers::asked(typed, &askers) else { return };
         if !self.busy.lock().unwrap_or_else(PoisonError::into_inner).insert(channel) {
             return;
         }
-        let job = Job { account, channel, target: replied_to(&body), typed: typed.to_owned(), question };
+        let job = Job { account, channel, target: replied_to(&body), typed: typed.to_owned(), question, asker: askers[at].clone() };
         let state = Arc::clone(self);
         let spawned = self.host.tasks().and_then(|tasks| {
             tasks.spawn(move || {
                 let started = Instant::now();
-                let backend = state.backend();
-                match state.answer(&job, backend) {
+                match state.answer(&job) {
                     Ok(()) => state.set_status(format!(
-                        "Answered in {:.1} s with {}",
+                        "{} answered in {:.1} s with {}",
+                        job.asker.keyword,
                         started.elapsed().as_secs_f32(),
-                        backend.name()
+                        job.asker.backend.name()
                     )),
                     Err(why) => {
                         state.set_status(why.clone());
@@ -275,17 +656,24 @@ impl State {
         }
     }
 
-    fn answer(&self, job: &Job, backend: Backend) -> Result<(), String> {
+    /// Writes the answer to a job, without sending it.
+    fn write(&self, job: &Job) -> Result<String, String> {
+        let backend = job.asker.backend;
         let limit = bounded(&self.options.text("limit"), 50, 2000, 280);
         let (prompt, my_name) = self.prompt(job, backend, limit)?;
         let answer = match backend.program() {
             Some(program) => self.run_tool(backend, program, &prompt)?,
             None => self.ask_api(backend, &prompt)?,
         };
-        let text = not_asking(&context::fitted(&answer, &my_name, limit), &self.options.text("keywords"));
+        let text = askers::not_asking(&context::fitted(&answer, &my_name, limit), &self.askers());
         if text.is_empty() {
             return Err(format!("{} gave no answer", backend.name()));
         }
+        Ok(text)
+    }
+
+    fn answer(&self, job: &Job) -> Result<(), String> {
+        let text = self.write(job)?;
         let flags = if self.options.on("ping") { 0 } else { POST_NO_PINGS };
         let actions = self.host.actions().map_err(|_| "Allow Send messages first".to_owned())?;
         actions.post(job.channel, &text, job.target, flags).map_err(|status| match status {
@@ -433,13 +821,15 @@ impl State {
             sees_images: !images.is_empty(),
             limit,
         });
-        let prompt = Prompt {
-            system: context::instructions(limit),
-            text,
-            images,
-            web: self.options.on("web"),
-            model: self.options.text("model"),
-        };
+        let act = job.asker.acts();
+        let mut system = context::instructions(limit);
+        if act {
+            system.push_str(context::acting());
+            if self.options.on("t3") {
+                system.push_str(context::T3_CODE);
+            }
+        }
+        let prompt = Prompt { system, text, images, web: self.options.on("web"), model: job.asker.model.clone(), act };
         Ok((prompt, my_name))
     }
 
@@ -486,20 +876,14 @@ impl State {
         let arguments: Vec<&str> = run.arguments.iter().map(String::as_str).collect();
         let ran = desktop.run(&Run {
             input: &run.input,
-            timeout: TOOL_TIME,
+            timeout: if prompt.act { ACT_TIME } else { TOOL_TIME },
             max_output: 8 << 20,
             ..Run::new(program, &arguments)
         });
         for (name, _) in run.files.iter().filter(|(name, _)| name.starts_with("image-")) {
             let _ = std::fs::remove_file(folder.join(name));
         }
-        let ran = ran.map_err(|status| match status {
-            DENIED => format!("Allow Programs ({program}) first"),
-            NOT_FOUND => format!("{program} is not installed, or not on PATH"),
-            TIMEOUT => format!("{} took too long", backend.name()),
-            UNSUPPORTED => "This ProtonnCord cannot run programs yet: update it".to_owned(),
-            status => format!("{program} could not be run ({status})"),
-        })?;
+        let ran = ran.map_err(|status| run_failed(backend, program, status))?;
         backends::read_tool(backend, ran.exit_code, &ran.output, &ran.errors)
     }
 }
@@ -508,10 +892,18 @@ struct GrokIsThisTrue(Arc<State>);
 
 impl Plugin for GrokIsThisTrue {
     fn new(host: Host) -> Result<Self, Status> {
-        Ok(Self(Arc::new(State {
+        let options = Options::load(host, OPTIONS)?;
+        Ok(Self(Arc::new_cyclic(|me| State {
             host,
-            options: Options::load(host, OPTIONS)?,
+            me: me.clone(),
+            options,
+            askers: Mutex::new(State::load_askers(host)),
+            models: Mutex::new(State::load_models(host)),
+            unlisted: Mutex::new(HashMap::new()),
+            listing: Mutex::new(HashSet::new()),
+            shown: Mutex::new(Vec::new()),
             status: Mutex::new(String::new()),
+            trial: Mutex::new(Trial::default()),
             busy: Mutex::new(HashSet::new()),
         })))
     }
@@ -522,6 +914,14 @@ impl Plugin for GrokIsThisTrue {
         // SAFETY: the state outlives the registration; the host drains
         // events before the plugin is dropped.
         unsafe { self.0.options.settings().set_handler(Some(on_event), Arc::as_ptr(&self.0).cast_mut().cast())? };
+        // The models of the backends in use, found again: a tool or an API
+        // may have new ones.
+        let mut used: Vec<Backend> = self.0.askers().iter().map(|asker| asker.backend).collect();
+        used.sort_by_key(|backend| *backend as usize);
+        used.dedup();
+        for backend in used {
+            self.0.list_models(backend);
+        }
         let state = Arc::clone(&self.0);
         self.0.host.send_hooks()?.set(move |outgoing| {
             state.on_send(outgoing.account, outgoing.channel, outgoing.message, outgoing.body);
@@ -545,8 +945,8 @@ export_plugin! {
     type: GrokIsThisTrue,
     id: "protonncord.grok-is-this-true",
     name: "GrokIsThisTrue",
-    version: "0.1.0",
-    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging"]
+    version: "0.2.0",
+    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation"]
 }
 
 #[cfg(test)]
@@ -554,27 +954,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_keyword_starts_a_question() {
-        let keywords = "@grok, @claude";
-        assert_eq!(asked("@claude who is this", keywords), Some("who is this".into()));
-        assert_eq!(asked("  @Grok, is this true?", keywords), Some("is this true?".into()));
-        assert_eq!(asked("@grok", keywords), Some("is this true?".into()));
-        assert_eq!(asked("@grok: explain", keywords), Some("explain".into()));
-        assert_eq!(asked("@grokking it", keywords), None);
-        assert_eq!(asked("hey @grok", keywords), None);
-        assert_eq!(asked("@grok who", ""), None);
-        assert_eq!(asked("é", "@grok"), None, "a keyword longer than the text, or cut inside a letter");
-    }
-
-    #[test]
     fn the_message_replied_to_and_the_people_mentioned_are_read() {
         assert_eq!(replied_to(&json!({"message_reference": {"message_id": "123"}})), 123);
-        assert_eq!(not_asking("@claude @grok it is", "@grok, @claude"), "it is");
-        assert_eq!(not_asking("@grok", "@grok"), "");
-        assert_eq!(not_asking("ask @grok", "@grok"), "ask @grok");
         assert_eq!(replied_to(&json!({"content": "x"})), 0);
         assert_eq!(mentioned("who is <@12> and <@!34>? <@x>"), [12, 34]);
         assert_eq!(bounded("9999", 50, 2000, 280), 2000);
         assert_eq!(bounded("abc", 50, 2000, 280), 280);
+    }
+
+    #[test]
+    fn the_pages_rows_are_named_for_what_they_change() {
+        assert_eq!(asker_row("a2.model"), Some((2, "model")));
+        assert_eq!(asker_row("add"), None);
+        assert_eq!(asker_row("about"), None);
+        assert_eq!(backend_row("key.3", "key."), Some(Backend::Anthropic));
+        assert_eq!(backend_row("forget.7", "forget."), Some(Backend::Gemini));
+        assert_eq!(backend_row("key.99", "key."), None);
+        assert_eq!(backend_row("keywords", "key."), None);
     }
 }

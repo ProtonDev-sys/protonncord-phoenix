@@ -113,9 +113,9 @@ const CHECKS: &[Check] = &[Check {
     action: Some(send_without_apostrophes),
 }, Check {
     folder: "grok-is-this-true",
-    lines: &["[protonncord.grok-is-this-true] active", "ran claude: exit code 0"],
+    lines: &["[protonncord.grok-is-this-true] active", "ran claude: exit code 0", "ran grok: exit code 0"],
     environment: &[],
-    within: Duration::from_secs(120),
+    within: Duration::from_secs(300),
     action: Some(ask_for_an_answer),
 }, Check {
     folder: "clear-urls",
@@ -4170,11 +4170,37 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
         .max()
         .ok_or_else(|| format!("\"{line}\" is not shown as sent"))?;
     let below: Vec<&str> = lines.iter().filter(|shown| shown.y > asked).map(|shown| shown.text.as_str()).collect();
-    if below.iter().any(|text| text.to_lowercase().contains("banana")) {
-        Ok(())
-    } else {
-        Err(format!("no answer under the question; below it: {below:?}"))
+    if !below.iter().any(|text| text.to_lowercase().contains("banana")) {
+        return Err(format!("no answer under the question; below it: {below:?}"));
     }
+    // The page: each keyword has its own model, and a question asked
+    // there is answered there by its keyword's own backend, unsent.
+    let ui = crate::e2e::Ui { window, captures: captures.to_path_buf(), phoenix };
+    crate::e2e::plugin_page(phoenix, window, captures, "GrokIsThisTrue", |text| text == "Keywords", "grok-page")?;
+    let model = ui.beside("Model", "grok-model")?;
+    if !model.text.to_lowercase().contains("usual") {
+        return Err(format!("@claude's model reads \"{}\", not its usual one; see grok-model.bmp", model.text));
+    }
+    ui.scroll_to("Question", true, "grok-question")?;
+    ui.type_beside("Question", "@grok which yellow fruit do monkeys love, one word", "grok-typed")?;
+    thread::sleep(Duration::from_secs(1));
+    let (x, y) = ui.scroll_to("Ask", true, "grok-ask")?.center();
+    screen::click(window, x, y);
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let (_, lines) = ui.read("grok-tried")?;
+        if lines.iter().any(|line| line.text.to_lowercase().contains("banana")) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(ui.failure("the page never showed @grok's answer", "grok-tried", &lines));
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    if !phoenix.log().contains("ran grok:") {
+        return Err("the page's question was not asked of the Grok CLI".into());
+    }
+    ui.back("grok-back")
 }
 
 /// Sends a link with a tracking parameter and checks ClearURLs removed it.
