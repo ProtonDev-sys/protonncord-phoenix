@@ -3354,6 +3354,9 @@ fn render_loop() {
             continue;
         };
         let active = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).clone();
+        if active.is_none() && let Some(gpu) = gpu.as_mut() {
+            gpu.image = None;
+        }
         for layer in &mut layers {
             let drawn = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 // SAFETY: the host's own device, used only on this thread.
