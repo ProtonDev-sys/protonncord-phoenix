@@ -892,7 +892,12 @@ pub(crate) fn translate_status() -> Result<(), String> {
 }
 
 type Ptr = *mut c_void;
-type MenuFn = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, f32, u8, u8, Ptr) -> Ptr;
+/// The message menu's builder, `fn(out, options, source, cx, ...)`. What
+/// follows on the stack has changed: `rem: f32, a: u8, b: u8, window`
+/// until 2.0.101321; in 2.0.101652 the sixth and seventh are pointers, the
+/// seventh the window. Each is passed on as the whole slot it came in, so
+/// none is cut to the type an earlier build gave it.
+type MenuFn = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, usize, usize, usize, usize) -> Ptr;
 type AppendFn = unsafe extern "C" fn(Ptr, Ptr);
 type BaseFn = unsafe extern "C" fn(Ptr, *mut SharedString, u8, u8) -> Ptr;
 type IdFn = unsafe extern "C" fn(Ptr, Ptr, *const u8, usize) -> Ptr;
@@ -1233,10 +1238,10 @@ unsafe extern "C" fn menu(
     options: Ptr,
     source: Ptr,
     cx: Ptr,
-    rem: f32,
-    a: u8,
-    b: u8,
-    window: Ptr,
+    e: usize,
+    f: usize,
+    g: usize,
+    h: usize,
 ) -> Ptr {
     let message = std::panic::catch_unwind(|| unsafe { menu_message(options) })
         .ok()
@@ -1247,7 +1252,7 @@ unsafe extern "C" fn menu(
     let (result, left) = MENU_MESSAGE.with(|slot| {
         let previous = slot.replace(message);
         let result = unsafe {
-            MENU.get().expect("menu original")(out, options, source, cx, rem, a, b, window)
+            MENU.get().expect("menu original")(out, options, source, cx, e, f, g, h)
         };
         (result, slot.replace(previous))
     });
