@@ -28,3 +28,8 @@ panic = "unwind"
 debug = "line-tables-only"
 lto = "fat"
 codegen-units = 1
+
+[profile.xtask-package]
+inherits = "dev"
+debug = 0
+incremental = false
