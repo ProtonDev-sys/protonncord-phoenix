@@ -31,6 +31,10 @@ pub(crate) const SPAM_REDACTION_ANCHOR: &[u8] = b"2021-12_inferno_spam_redaction
 /// Placeholder loaded by `prepare_timeline_row` (the other caller of the
 /// spam-redaction check, distinct from `build_timeline_items`).
 pub(crate) const NOT_LOADED_ANCHOR: &[u8] = b"Message could not be loaded";
+/// The name of that placeholder's kind, which `prepare_timeline_row` loads
+/// instead of its text from 2.0.101652 (beside `deleted` and
+/// `placeholder`).
+pub(crate) const NOT_LOADED_KIND_ANCHOR: &[u8] = b"not_loaded";
 /// Anchor inside `receiveMessage` (`MESSAGE_CREATE` handler).
 pub(crate) const RECEIVE_MESSAGE_ANCHOR: &[u8] = b"receiveMessage";
 /// Distinguishes push-replay from `receiveMessage`.
@@ -596,7 +600,8 @@ fn rbp_slot(ins: &Instruction, operand: u32) -> Option<i64> {
 }
 
 /// Checks that the `call` at `site` is the message row asking `quote` for a
-/// reply header, in the shape whose "no header" value this hook writes:
+/// reply header, in a shape whose "no header" value this hook writes. Until
+/// 2.0.101321 the row builds the header in its frame and copies it to a slot:
 ///
 /// ```text
 ///   cmp byte [rbp+kind], 0x13 ; jne none     (only replies get a header)
@@ -606,8 +611,22 @@ fn rbp_slot(ins: &Instruction, operand: u32) -> Option<i64> {
 ///   or qword [rbp+slot], -1                  (the row's "no header")
 /// ```
 ///
-/// So a first qword of -1 in `out` is what the row itself stores when a
-/// message has no reply header, and nothing else in `out` is read then.
+/// From 2.0.101652 the row asks a helper for the header, which has the
+/// builder write straight into its own result:
+///
+/// ```text
+///   mov rbx, rcx                             (the helper's result)
+///   cmp byte [message+kind], 0x13 ; jne none
+///   mov rcx, rbx ... call quote ; jmp done
+/// none:
+///   mov qword [rbx], -1                      (the row's "no header")
+/// done:
+///   mov rax, rbx ... ret
+/// ```
+///
+/// Either way a first qword of -1 in `out` is what the row itself stores
+/// when a message has no reply header, and nothing else in `out` is read
+/// then.
 fn reply_call_at(image: &Image, site: usize, quote: usize) -> Option<()> {
     let (start, _) = image.function(site)?;
     let body = code::function(image, start)?;
@@ -616,35 +635,49 @@ fn reply_call_at(image: &Image, site: usize, quote: usize) -> Option<()> {
     if call.mnemonic() != Mnemonic::Call || call.near_branch_target() as usize != quote {
         return None;
     }
-    let out = body[at.saturating_sub(16)..at].iter().rev().find_map(|ins| {
-        (ins.mnemonic() == Mnemonic::Lea
-            && ins.op0_kind() == OpKind::Register
-            && ins.op0_register() == Register::RCX)
-            .then(|| rbp_slot(ins, 1))
-            .flatten()
-    })?;
     // The reply-only branch and where it goes for other messages.
     let window = &body[at.saturating_sub(24)..at];
     let none = window.windows(2).find_map(|pair| {
         let [cmp, jne] = pair else { return None };
         (cmp.mnemonic() == Mnemonic::Cmp
+            && cmp.op0_kind() == OpKind::Memory
             && cmp.memory_size().size() == 1
-            && rbp_slot(cmp, 0).is_some()
+            && cmp.memory_index() == Register::None
             && matches!(
                 cmp.op1_kind(),
                 OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64
             )
             && cmp.immediate(1) == u64::from(MSG_TYPE_REPLY)
             && jne.mnemonic() == Mnemonic::Jne)
-            .then(|| jne.near_branch_target() as usize)
+            .then(|| (cmp.memory_base(), jne.near_branch_target() as usize))
     })?;
+    let none_at = body.iter().position(|ins| ins.ip() as usize == none.1)?;
+    if none.0 == Register::RBP && reply_copied_at(&body, at, none_at) {
+        return Some(());
+    }
+    reply_returned_at(&body, at, none_at, none.0).then_some(())
+}
+
+/// The shape until 2.0.101321 (see [`reply_call_at`]): the header built in
+/// the row's frame and copied to its slot, which the other branch marks
+/// empty.
+fn reply_copied_at(body: &[Instruction], at: usize, none_at: usize) -> bool {
+    let out = body[at.saturating_sub(16)..at].iter().rev().find_map(|ins| {
+        (ins.mnemonic() == Mnemonic::Lea
+            && ins.op0_kind() == OpKind::Register
+            && ins.op0_register() == Register::RCX)
+            .then(|| rbp_slot(ins, 1))
+            .flatten()
+    });
+    let Some(out) = out else { return false };
     // The copy of the header into the row's slot.
-    let after = body.get(at + 1..at + 8)?;
+    let Some(after) = body.get(at + 1..at + 8) else { return false };
     let slot = after.iter().find_map(|ins| {
         (ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == Register::RDI)
             .then(|| rbp_slot(ins, 1))
             .flatten()
-    })?;
+    });
+    let Some(slot) = slot else { return false };
     let source = after.iter().any(|ins| {
         ins.mnemonic() == Mnemonic::Lea
             && ins.op0_register() == Register::RSI
@@ -660,13 +693,60 @@ fn reply_call_at(image: &Image, site: usize, quote: usize) -> Option<()> {
         .iter()
         .any(|ins| ins.mnemonic() == Mnemonic::Movsb && ins.has_rep_prefix());
     // The branch for messages without a header marks the same slot empty.
-    let marks_none = body.iter().find(|ins| ins.ip() as usize == none).is_some_and(|ins| {
-        ins.mnemonic() == Mnemonic::Or
-            && ins.memory_size().size() == 8
-            && rbp_slot(ins, 0) == Some(slot)
-            && ins.immediate(1) == u64::MAX
+    let marks = &body[none_at];
+    let marks_none = marks.mnemonic() == Mnemonic::Or
+        && marks.memory_size().size() == 8
+        && rbp_slot(marks, 0) == Some(slot)
+        && marks.immediate(1) == u64::MAX;
+    source && size && copy && marks_none
+}
+
+/// The shape from 2.0.101652 (see [`reply_call_at`]): the header built
+/// straight into the helper's result, which the other branch marks empty
+/// before both return it. `message` holds the message whose type was
+/// checked, which the builder is given second.
+fn reply_returned_at(body: &[Instruction], at: usize, none_at: usize, message: Register) -> bool {
+    // `mov reg, source` as the last write of `reg` before the call.
+    let copied_into = |register: Register| {
+        code::last_write(body, at, register)
+            .filter(|&index| index + 16 >= at)
+            .filter(|&index| {
+                let ins = &body[index];
+                ins.mnemonic() == Mnemonic::Mov
+                    && ins.op0_register() == register
+                    && ins.op1_kind() == OpKind::Register
+            })
+            .map(|index| (index, body[index].op1_register()))
+    };
+    let passes_message = copied_into(Register::RDX).is_some_and(|(_, source)| source == message);
+    // `out` is a register holding the helper's own first argument.
+    let out = copied_into(Register::RCX)
+        .filter(|&(index, source)| code::argument_in(body, index, source) == Some(Register::RCX))
+        .map(|(_, source)| source);
+    let Some(out) = out else { return false };
+    // The other branch stores -1 to the result's first qword...
+    let marks = &body[none_at];
+    let marks_none = marks.mnemonic() == Mnemonic::Mov
+        && marks.op0_kind() == OpKind::Memory
+        && marks.memory_size().size() == 8
+        && marks.memory_base() == out
+        && marks.memory_index() == Register::None
+        && marks.memory_displacement64() == 0
+        && marks.op1_kind() == OpKind::Immediate32to64
+        && marks.immediate(1) == u64::MAX;
+    // ...and falls through to where the call jumps: the result returned.
+    let done = marks.next_ip();
+    let joins = body.get(at + 1).is_some_and(|jmp| {
+        jmp.mnemonic() == Mnemonic::Jmp && jmp.near_branch_target() == done
     });
-    (source && size && copy && marks_none).then_some(())
+    let returns = body.get(none_at + 1).is_some_and(|ins| {
+        ins.ip() == done
+            && ins.mnemonic() == Mnemonic::Mov
+            && ins.op0_register() == Register::RAX
+            && ins.op1_kind() == OpKind::Register
+            && ins.op1_register() == out
+    });
+    passes_message && marks_none && joins && returns
 }
 
 /// Which of the reply header builder's arguments, counted from 1, is the
@@ -745,6 +825,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
     let not_loaded: HashSet<usize> = anchors
         .functions_loading(NOT_LOADED_ANCHOR)
         .into_iter()
+        .chain(anchors.functions_loading(NOT_LOADED_KIND_ANCHOR))
         .collect();
 
     // The check's callers are `prepare_timeline_row` (the one loading the
@@ -796,16 +877,22 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
     let timeline_tick = build_timeline.clone().and_then(|build_fn| {
         let diff_fn = unique(caller_functions(image, build_fn), "TimelineSelector::diff")?;
         let mut ticks = Vec::new();
-        for wrapper in caller_functions(image, diff_fn) {
-            for poll in caller_functions(image, wrapper) {
-                if fn_size(image, poll).is_some_and(|sz| (150..500).contains(&sz)) {
-                    for tick in caller_functions(image, poll) {
-                        if fn_size(image, tick).is_some_and(|sz| (120..450).contains(&sz)) {
-                            ticks.push(tick);
-                        }
+        let mut ticks_of = |poll: usize, sizes: std::ops::Range<usize>| {
+            if fn_size(image, poll).is_some_and(|sz| sizes.contains(&sz)) {
+                for tick in caller_functions(image, poll) {
+                    if fn_size(image, tick).is_some_and(|sz| (120..450).contains(&sz)) {
+                        ticks.push(tick);
                     }
                 }
             }
+        };
+        // `tick` -> `poll` -> a small wrapper -> `diff`; from 2.0.101652
+        // the wrapper is inlined into `poll`, which grows with it.
+        for wrapper in caller_functions(image, diff_fn) {
+            for poll in caller_functions(image, wrapper) {
+                ticks_of(poll, 150..500);
+            }
+            ticks_of(wrapper, 500..1000);
         }
         unique(ticks, "TimelineSelector::tick")
     });
@@ -1267,7 +1354,10 @@ pub(crate) fn plan(
     }
 
     // 3. Validate prepare_row, is_message_blocked / is_message_ignored, Message offsets, and get_message.
-    if code::loads_text(image, prepare_row, NOT_LOADED_ANCHOR).is_none() {
+    if code::loads_text(image, prepare_row, NOT_LOADED_ANCHOR)
+        .or_else(|| code::loads_text(image, prepare_row, NOT_LOADED_KIND_ANCHOR))
+        .is_none()
+    {
         return Err("prepare_timeline_row changed".into());
     }
     let (is_msg_blocked, is_msg_ignored) =
