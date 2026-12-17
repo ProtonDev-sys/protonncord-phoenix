@@ -1,7 +1,7 @@
 {
   "id": "protonncord.grok-is-this-true",
   "name": "GrokIsThisTrue",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "library": "protonncord_grok_is_this_true_plugin.dll",
   "abi_major": 1,
   "min_abi_minor": 9,

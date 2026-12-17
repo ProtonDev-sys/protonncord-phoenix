@@ -4185,6 +4185,17 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     if !phoenix.log().contains("ran grok:") {
         return Err("the page's question was not asked of the Grok CLI".into());
     }
+    // The Grok CLI was asked in a file of the plugin's, the conversation in
+    // it: gone once it answered.
+    let folder = phoenix.home.join("data").join("protonncord.grok-is-this-true");
+    let left: Vec<String> = std::fs::read_dir(&folder)
+        .map_err(|error| format!("GrokIsThisTrue's folder {} cannot be read: {error}", folder.display()))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("question-") || name.starts_with("image-"))
+        .collect();
+    if !left.is_empty() {
+        return Err(format!("what the Grok CLI was asked is still on the disk: {left:?}"));
+    }
     // Let @claude act, the first keyword's switch: Claude Code's MCP
     // servers are listed under Acting, and with none switched on it
     // answers with a shell and nothing of the user's.

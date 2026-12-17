@@ -1,7 +1,7 @@
 //! The user's MCP servers, as the tools on this PC list them, and the ones
 //! a keyword that acts may use: none until the user switches one on.
 
-use crate::backends::Backend;
+use crate::backends::{Backend, GROK_NO_SERVERS, GROK_SERVER_TOOLS, Kept};
 use serde_json::{Value, json};
 
 /// The most servers the page lists for a backend.
@@ -40,29 +40,32 @@ impl Servers {
 
 /// The arguments that list a backend's servers, for a backend that has any.
 /// Codex's own plugins and apps bring servers too; a keyword that acts
-/// runs without them, so they are not listed.
+/// runs without them, so they are not listed. The Grok CLI says what it
+/// finds, its servers among the rest: its own, and Claude Code's and
+/// Cursor's, which it takes as its own.
 pub fn listing(backend: Backend) -> Option<&'static [&'static str]> {
     match backend {
         Backend::ClaudeCode => Some(&["mcp", "list"]),
         Backend::Codex => Some(&["--disable", "plugins", "--disable", "apps", "mcp", "list", "--json"]),
+        Backend::GrokCli => Some(&["inspect", "--json"]),
         _ => None,
     }
 }
 
-/// The names of the servers in what `listing` printed. Codex's are those
-/// switched on in its own settings; Claude Code prints a line for each,
-/// `name: command - status`.
+/// The names of the servers in what `listing` printed. Codex's and the Grok
+/// CLI's are those switched on in their own settings; Claude Code prints a
+/// line for each, `name: command - status`.
 pub fn read_listed(backend: Backend, output: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(output);
+    let named = |servers: &Value, on: &dyn Fn(&Value) -> bool| -> Vec<String> {
+        let servers = servers.as_array().into_iter().flatten();
+        servers.filter(|server| on(server)).filter_map(|server| server["name"].as_str().map(str::to_owned)).collect()
+    };
     let names: Vec<String> = match backend {
-        Backend::Codex => serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter(|server| server["enabled"] != false)
-            .filter_map(|server| server["name"].as_str().map(str::to_owned))
-            .collect(),
+        Backend::Codex => named(&serde_json::from_str(&text).unwrap_or(Value::Null), &|server| server["enabled"] != false),
+        Backend::GrokCli => named(&serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)["mcpServers"], &|server| {
+            server["compatibilityStatus"] != "disabled" && server["enabled"] != false && server["disabled"] != true
+        }),
         _ => text
             .lines()
             .filter(|line| line.contains(" - "))
@@ -88,12 +91,20 @@ fn tool_prefix(name: &str) -> String {
     name.chars().map(|character| if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') { character } else { '_' }).collect()
 }
 
-/// The arguments that keep a run that acts to the servers chosen, given
-/// all those the backend listed. Claude Code with none chosen runs with no
-/// settings of the user's at all.
-pub fn arguments(backend: Backend, listed: &[String], chosen: &[String]) -> Vec<String> {
+/// Whether a backend with none of its servers chosen is kept from them
+/// without their names: there is nothing to list first.
+pub fn needs_no_list(backend: Backend) -> bool {
+    matches!(backend, Backend::ClaudeCode | Backend::GrokCli)
+}
+
+/// What keeps a run that acts to the servers chosen, given all those the
+/// backend listed. Claude Code with none chosen runs with no settings of
+/// the user's at all, and the Grok CLI with none of the tools that reach a
+/// server. Otherwise each of the others is kept out by its name, so a
+/// backend that could not be told one of them is not run at all.
+pub fn kept(backend: Backend, listed: &[String], chosen: &[String]) -> Result<Kept, String> {
     let others = listed.iter().filter(|name| !chosen.contains(name));
-    match backend {
+    let arguments = match backend {
         Backend::ClaudeCode if chosen.is_empty() => vec!["--restricted".into(), "--strict-mcp-config".into()],
         Backend::ClaudeCode => {
             let denied: Vec<String> = others.map(|name| format!("mcp__{}", tool_prefix(name))).collect();
@@ -110,8 +121,25 @@ pub fn arguments(backend: Backend, listed: &[String], chosen: &[String]) -> Vec<
             }
             arguments
         }
+        Backend::GrokCli if chosen.is_empty() => {
+            let arguments = vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()];
+            return Ok(Kept { arguments, environment: GROK_NO_SERVERS.to_vec() });
+        }
+        Backend::GrokCli => {
+            // A rule that refuses every tool of a server, by its name as
+            // the tools carry it.
+            let mut arguments = Vec::new();
+            for name in others {
+                if tool_prefix(name) != *name {
+                    return Err(format!("the Grok CLI cannot be kept from its MCP server {name:?}: switch every server off, or rename that one"));
+                }
+                arguments.extend(["--deny".to_owned(), format!("mcp__{name}")]);
+            }
+            arguments
+        }
         _ => Vec::new(),
-    }
+    };
+    Ok(Kept { arguments, environment: Vec::new() })
 }
 
 #[cfg(test)]
@@ -134,8 +162,19 @@ mod tests {
     }
 
     #[test]
+    fn the_grok_clis_list_is_read_without_those_switched_off() {
+        let printed = br#"{"grokVersion": "2.0.9", "mcpServers": [
+            {"name": "Roblox_Studio", "transport": "stdio", "compatibilityStatus": "enabled", "vendor": "claude"},
+            {"name": "old", "compatibilityStatus": "disabled"},
+            {"name": "discord", "transport": "stdio"}], "mcpConfigProblems": []}"#;
+        assert_eq!(read_listed(Backend::GrokCli, printed), ["Roblox_Studio", "discord"]);
+        assert!(read_listed(Backend::GrokCli, b"{}").is_empty() && read_listed(Backend::GrokCli, b"not json").is_empty());
+    }
+
+    #[test]
     fn only_the_servers_chosen_are_left() {
         let listed = ["claude.ai Claude Docs".to_owned(), "Roblox_Studio".to_owned(), "discord".to_owned()];
+        let arguments = |backend, listed: &[String], chosen: &[String]| kept(backend, listed, chosen).unwrap().arguments;
         assert_eq!(arguments(Backend::ClaudeCode, &listed, &[]), ["--restricted", "--strict-mcp-config"]);
         assert_eq!(
             arguments(Backend::ClaudeCode, &listed, &["discord".to_owned()]),
@@ -145,7 +184,24 @@ mod tests {
             arguments(Backend::Codex, &listed[1..], &["discord".to_owned()]),
             ["--disable", "plugins", "--disable", "apps", "-c", "mcp_servers.\"Roblox_Studio\".enabled=false"]
         );
-        assert!(arguments(Backend::GrokCli, &listed, &[]).is_empty());
+        assert!(kept(Backend::Codex, &listed, &[]).unwrap().environment.is_empty());
+    }
+
+    #[test]
+    fn the_grok_cli_is_kept_to_the_servers_chosen() {
+        let listed = ["Roblox_Studio".to_owned(), "discord".to_owned(), "notes-2".to_owned()];
+        // None chosen: no tool that reaches a server, and none of them started.
+        let none = kept(Backend::GrokCli, &[], &[]).unwrap();
+        assert_eq!(none.arguments, ["--disallowed-tools", GROK_SERVER_TOOLS]);
+        assert_eq!(none.environment, GROK_NO_SERVERS);
+        let one = kept(Backend::GrokCli, &listed, &["discord".to_owned()]).unwrap();
+        assert_eq!(one.arguments, ["--deny", "mcp__Roblox_Studio", "--deny", "mcp__notes-2"]);
+        assert!(one.environment.is_empty(), "its servers are left on, and the others refused by name");
+        // One it cannot be told to refuse is not let in by leaving it unsaid.
+        let odd = ["discord".to_owned(), "my notes".to_owned()];
+        assert!(kept(Backend::GrokCli, &odd, &["discord".to_owned()]).is_err());
+        assert!(kept(Backend::GrokCli, &odd, &["my notes".to_owned(), "discord".to_owned()]).unwrap().arguments.is_empty());
+        assert!(needs_no_list(Backend::GrokCli) && needs_no_list(Backend::ClaudeCode) && !needs_no_list(Backend::Codex));
     }
 
     #[test]

@@ -12,7 +12,8 @@ use crate::{desktop, devices, net, programs};
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DIALOG_BUTTON, DIALOG_CLOSED,
     DIALOG_INVALIDATED, DIALOG_MARKDOWN, DIALOG_MAX_BUTTONS, DesktopActiveFn, DesktopDialogV1, ERROR,
-    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, MAX_CLIPBOARD_TEXT, MAX_RUN_ARGUMENTS, NOT_FOUND, NetRequestV1, OK, PcBytes,
+    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, MAX_CLIPBOARD_TEXT, MAX_RUN_ARGUMENTS, MAX_RUN_ENVIRONMENT, NOT_FOUND, NetRequestV1, OK,
+    PcBytes,
     PcHandle, PcStr, RunRequestV1,
     SECURITY_KEY_HMAC_SECRET, SECURITY_KEY_LARGE_BLOB, SecurityKeyRequestV1, SecurityKeyResultV1, Status,
     TIMEOUT, TextSinkV1, UNSUPPORTED, USB_MAX_ENDPOINTS, UsbDeviceV1, UsbEndpointV1, UsbInterfaceV1,
@@ -245,28 +246,35 @@ pub(super) unsafe extern "C" fn desktop_run(
             Ok(values) => values,
             Err(status) => return status,
         };
-        // SAFETY: the plugin lends the request for this call.
-        let Some(request) = (unsafe { lent(request) }) else {
+        // SAFETY: the plugin lends the request for this call; one built
+        // before `environment` is shorter and has none.
+        let Some(request) = (unsafe { RunRequestV1::lent(request) }) else {
             return INVALID_ARGUMENT;
         };
         if exit_code.is_null() || output.is_null() {
             return INVALID_ARGUMENT;
         }
-        let (Ok(program), Ok(arguments), Ok(input)) =
-            (pc_str(request.program, "program"), pc_str(request.arguments, "arguments"), pc_bytes(request.input))
-        else {
+        let (Ok(program), Ok(arguments), Ok(input), Ok(environment)) = (
+            pc_str(request.program, "program"),
+            pc_str(request.arguments, "arguments"),
+            pc_bytes(request.input),
+            pc_str(request.environment, "environment"),
+        ) else {
             return INVALID_ARGUMENT;
         };
-        if !protoncord_sandbox::grants::valid_program(program) || arguments.len() > MAX_RUN_ARGUMENTS {
+        if !protoncord_sandbox::grants::valid_program(program)
+            || arguments.len() > MAX_RUN_ARGUMENTS
+            || environment.len() > MAX_RUN_ENVIRONMENT
+        {
             return INVALID_ARGUMENT;
         }
         if !context.granted().scopes.allows_run(program) {
             context.logger.line(&context.id, "WARN", "run refused: not a program this plugin was approved for");
             return DENIED;
         }
-        let arguments = match programs::arguments(arguments) {
-            Ok(arguments) => arguments,
-            Err(refused) => {
+        let (arguments, environment) = match (programs::arguments(arguments), programs::environment(program, environment)) {
+            (Ok(arguments), Ok(environment)) => (arguments, environment),
+            (Err(refused), _) | (_, Err(refused)) => {
                 context.logger.line(&context.id, "WARN", &format!("run refused: {refused:?}"));
                 return INVALID_ARGUMENT;
             }
@@ -276,6 +284,7 @@ pub(super) unsafe extern "C" fn desktop_run(
             context.generation.id(),
             program,
             &arguments,
+            &environment,
             input,
             &context.data_dir,
             request.timeout_ms,

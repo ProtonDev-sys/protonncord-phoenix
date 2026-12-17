@@ -5,7 +5,10 @@
 //! allowed, are run. They are found on Phoenix's `PATH` by their bare name,
 //! in folders written out whole, and run as the user outside the sandbox,
 //! with Phoenix's environment, in the plugin's data folder and without a
-//! window. Nothing passes through a shell: the arguments go to the program
+//! window. A run may set variables over that environment, but only the
+//! program's own, named after it (`GROK_HOME` for `grok`): settings its
+//! arguments could carry as well, never where programs or their libraries
+//! are found. Nothing passes through a shell: the arguments go to the program
 //! as they are, and a batch file (`.cmd`, `.bat`) is refused any argument
 //! that `cmd.exe` would read as more than text. Each run is in a job of its
 //! own, so ending it ends whatever it started, and the plugin unloading
@@ -45,6 +48,8 @@ const MOST_OUTPUT: u64 = 64 << 20;
 const DEFAULT_OUTPUT: u64 = 1 << 20;
 /// The most arguments one run may have.
 const MOST_ARGUMENTS: usize = 64;
+/// The most variables one run may set.
+const MOST_VARIABLES: usize = 32;
 /// The extensions a bare name is looked for with, in this order.
 const EXTENSIONS: [&str; 4] = ["exe", "com", "cmd", "bat"];
 /// What `cmd.exe` reads in a batch file's arguments as more than text.
@@ -106,6 +111,52 @@ pub(crate) fn arguments(text: &str) -> Result<Vec<&str>, Refused> {
         return Err(Refused::Invalid("an argument holds a control character"));
     }
     Ok(arguments)
+}
+
+/// What a variable's name starts with to be `program`'s own: its name in
+/// capitals, what is not a letter or digit as `_`, and a `_`.
+fn own_prefix(program: &str) -> String {
+    let mut prefix: String =
+        program.chars().map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_uppercase() } else { '_' }).collect();
+    prefix.push('_');
+    prefix
+}
+
+/// The variables a run sets, as the plugin wrote them: `NAME=value`, one a
+/// line. Only `program`'s own settings may be set, which its arguments
+/// could as well: a name starts with [`own_prefix`], so nothing here says
+/// where programs or their libraries are found.
+pub(crate) fn environment<'a>(program: &str, text: &'a str) -> Result<Vec<(&'a str, &'a str)>, Refused> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(lines) = text.strip_suffix('\n') else {
+        return Err(Refused::Invalid("the last variable is not ended by a line end"));
+    };
+    let prefix = own_prefix(program);
+    let mut variables = Vec::new();
+    for line in lines.split('\n') {
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(Refused::Invalid("a variable has no ="));
+        };
+        let named = name.len() > prefix.len()
+            && name.starts_with(&prefix)
+            && name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+        if !named {
+            return Err(Refused::Invalid("a variable is not one of the program's own"));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(Refused::Invalid("a variable holds a control character"));
+        }
+        if variables.iter().any(|(known, _)| *known == name) {
+            return Err(Refused::Invalid("a variable is set twice"));
+        }
+        variables.push((name, value));
+    }
+    if variables.len() > MOST_VARIABLES {
+        return Err(Refused::Invalid("too many variables"));
+    }
+    Ok(variables)
 }
 
 /// Where `name` is on `path` (a `PATH` value): the first folder, written out
@@ -196,11 +247,14 @@ fn drain(mut from: impl Read, keep: usize, more: &AtomicBool) -> Vec<u8> {
 }
 
 /// Runs `program` (found on Phoenix's `PATH`) for the plugin generation
-/// `owner`, in `folder`, and waits for it.
+/// `owner`, in `folder`, with `environment` set over Phoenix's own, and
+/// waits for it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     owner: u64,
     program: &str,
     arguments: &[&str],
+    environment: &[(&str, &str)],
     input: &[u8],
     folder: &Path,
     timeout_ms: u32,
@@ -222,9 +276,14 @@ pub(crate) fn run(
     if batch(&path) && arguments.iter().any(|argument| argument.contains(BATCH_SPECIAL)) {
         return Err(Refused::Invalid("an argument to a batch file holds a character cmd.exe reads"));
     }
+    // A batch file may write a variable out where `cmd.exe` reads it again.
+    if batch(&path) && environment.iter().any(|(_, value)| value.contains(BATCH_SPECIAL)) {
+        return Err(Refused::Invalid("a variable for a batch file holds a character cmd.exe reads"));
+    }
     let job = Job::new()?;
     let mut child = Command::new(&path)
         .args(arguments)
+        .envs(environment.iter().copied())
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -312,6 +371,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_programs_own_variables_are_set() {
+        assert_eq!(environment("grok", ""), Ok(Vec::new()));
+        assert_eq!(
+            environment("grok", "GROK_CLAUDE_MCPS_ENABLED=false\nGROK_HOME=C:\\a b\\=x\n"),
+            Ok(vec![("GROK_CLAUDE_MCPS_ENABLED", "false"), ("GROK_HOME", "C:\\a b\\=x")])
+        );
+        assert_eq!(environment("my-tool.2", "MY_TOOL_2_MODE=\n"), Ok(vec![("MY_TOOL_2_MODE", "")]));
+        for other in ["PATH=C:\\x\n", "GROK=1\n", "GROK_=1\n", "grok_home=1\n", "XGROK_HOME=1\n", "GROK_HOME\n", "GROK_A=1\nPATHEXT=.x\n"] {
+            assert!(environment("grok", other).is_err(), "{other:?}");
+        }
+        assert!(environment("grok", "GROK_A=1").is_err(), "the last one is ended too");
+        assert!(environment("grok", "GROK_A=a\tb\n").is_err());
+        assert!(environment("grok", "GROK_A=1\nGROK_A=2\n").is_err());
+        let many: String = (0..=MOST_VARIABLES).map(|number| format!("GROK_V{number}=1\n")).collect();
+        assert!(environment("grok", &many).is_err());
+    }
+
+    #[test]
     fn programs_are_found_in_whole_folders_only() {
         let root = std::env::temp_dir().join(format!("protoncord-programs-{}", std::process::id()));
         let (first, second) = (root.join("first"), root.join("second"));
@@ -332,12 +409,20 @@ mod tests {
     fn a_program_gets_its_input_and_gives_its_output() {
         let folder = std::env::temp_dir();
         // `sort` reads everything it is given and prints it back in order.
-        let ran = run(u64::MAX - 1, "sort", &[], b"b\r\na\r\n", &folder, 10_000, 0).unwrap();
+        let ran = run(u64::MAX - 1, "sort", &[], &[], b"b\r\na\r\n", &folder, 10_000, 0).unwrap();
         assert_eq!(ran.code, 0);
         assert_eq!(String::from_utf8_lossy(&ran.output).replace("\r\n", "\n"), "a\nb\n");
-        assert_eq!(run(u64::MAX - 1, "no-such-program-here", &[], b"", &folder, 1_000, 0).unwrap_err(), Refused::Missing);
+        assert_eq!(run(u64::MAX - 1, "no-such-program-here", &[], &[], b"", &folder, 1_000, 0).unwrap_err(), Refused::Missing);
         let large = "x\r\n".repeat(4096);
-        assert_eq!(run(u64::MAX - 1, "sort", &[], large.as_bytes(), &folder, 10_000, 100).unwrap_err(), Refused::TooLarge);
+        assert_eq!(run(u64::MAX - 1, "sort", &[], &[], large.as_bytes(), &folder, 10_000, 100).unwrap_err(), Refused::TooLarge);
+    }
+
+    #[test]
+    fn a_program_gets_the_variables_set_for_it() {
+        let folder = std::env::temp_dir();
+        let said = [("CMD_SAID", "two words")];
+        let ran = run(u64::MAX - 4, "cmd", &["/d", "/c", "echo %CMD_SAID% %CMD_UNSAID%"], &said, b"", &folder, 10_000, 0).unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.output).trim(), "two words %CMD_UNSAID%");
     }
 
     #[test]
@@ -346,14 +431,14 @@ mod tests {
         // `ping` to no one waits about a second a try.
         let waiting = ["-n", "30", "127.0.0.1"];
         let started = Instant::now();
-        assert_eq!(run(u64::MAX - 2, "ping", &waiting, b"", &folder, 500, 0).unwrap_err(), Refused::Timeout);
+        assert_eq!(run(u64::MAX - 2, "ping", &waiting, &[], b"", &folder, 500, 0).unwrap_err(), Refused::Timeout);
         assert!(started.elapsed() < Duration::from_secs(10));
         let stopper = thread::spawn(|| {
             thread::sleep(Duration::from_millis(500));
             revoke(u64::MAX - 3);
         });
         let started = Instant::now();
-        assert_eq!(run(u64::MAX - 3, "ping", &waiting, b"", &folder, 60_000, 0).unwrap_err(), Refused::Revoked);
+        assert_eq!(run(u64::MAX - 3, "ping", &waiting, &[], b"", &folder, 60_000, 0).unwrap_err(), Refused::Revoked);
         assert!(started.elapsed() < Duration::from_secs(10));
         stopper.join().unwrap();
     }

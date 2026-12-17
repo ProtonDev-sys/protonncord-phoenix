@@ -98,11 +98,14 @@ impl Backend {
     pub fn thinks(self) -> bool {
         !matches!(self, Self::GrokCli | Self::Xai)
     }
+}
 
-    /// Whether it is shown the pictures in the message replied to.
-    pub fn sees_images(self) -> bool {
-        !matches!(self, Self::GrokCli)
-    }
+/// What keeps a tool that acts to the MCP servers the user chose: more
+/// arguments, and for some more variables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub arguments: Vec<String>,
+    pub environment: Vec<(&'static str, &'static str)>,
 }
 
 /// A picture in the message replied to.
@@ -121,15 +124,16 @@ impl Image {
         format!("data:{};base64,{}", self.media_type, self.base64())
     }
 
-    /// The file name it is written to for a tool that reads files.
-    pub fn file_name(&self, index: usize) -> String {
+    /// The file name it is written to for a tool that reads files: the
+    /// question's number, then its own.
+    pub fn file_name(&self, question: u32, index: usize) -> String {
         let extension = match self.media_type.as_str() {
             "image/jpeg" => "jpg",
             "image/gif" => "gif",
             "image/webp" => "webp",
             _ => "png",
         };
-        format!("image-{index}.{extension}")
+        format!("image-{question}-{index}.{extension}")
     }
 }
 
@@ -149,9 +153,11 @@ pub struct Prompt {
     pub act: bool,
     /// How hard it thinks: low, medium or high.
     pub effort: &'static str,
-    /// For one that acts, the arguments that keep it to the MCP servers
-    /// the user chose.
-    pub servers: Vec<String>,
+    /// For one that acts, what keeps it to the MCP servers the user chose.
+    pub servers: Kept,
+    /// A number of this question's own, in the names of the files written
+    /// for it: two asked at once keep theirs apart.
+    pub number: u32,
 }
 
 impl Prompt {
@@ -363,11 +369,13 @@ pub fn read_answer(backend: Backend, status: u32, body: &[u8]) -> Answer {
     if text.trim().is_empty() { Answer::Failed(format!("{} gave no answer", backend.name())) } else { Answer::Text(text) }
 }
 
-/// A run of a tool on this PC: its arguments, what it is given to read,
-/// and the pictures written beside it first.
+/// A run of a tool on this PC: its arguments, the variables set for it,
+/// what it is given to read, and the files written beside it first. All
+/// but [`SYSTEM_FILE`] hold the question, and go when the run ends.
 #[derive(Debug)]
 pub struct ToolRun {
     pub arguments: Vec<String>,
+    pub environment: Vec<(&'static str, &'static str)>,
     pub input: Vec<u8>,
     pub files: Vec<(String, Vec<u8>)>,
 }
@@ -376,12 +384,64 @@ pub struct ToolRun {
 /// folder, where the tools run.
 pub const SYSTEM_FILE: &str = "answer-instructions.txt";
 
+/// The variables that keep the Grok CLI from what the user set up for
+/// Claude Code and Cursor, which it loads as its own otherwise: their
+/// instructions, rules, skills and hooks.
+const GROK_ALONE: &[(&str, &str)] = &[
+    ("GROK_CLAUDE_AGENTS_ENABLED", "false"),
+    ("GROK_CLAUDE_RULES_ENABLED", "false"),
+    ("GROK_CLAUDE_SKILLS_ENABLED", "false"),
+    ("GROK_CLAUDE_HOOKS_ENABLED", "false"),
+    ("GROK_CURSOR_AGENTS_ENABLED", "false"),
+    ("GROK_CURSOR_RULES_ENABLED", "false"),
+    ("GROK_CURSOR_SKILLS_ENABLED", "false"),
+    ("GROK_CURSOR_HOOKS_ENABLED", "false"),
+];
+/// And from their MCP servers.
+pub const GROK_NO_SERVERS: &[(&str, &str)] = &[("GROK_CLAUDE_MCPS_ENABLED", "false"), ("GROK_CURSOR_MCPS_ENABLED", "false")];
+/// The Grok CLI's tools that reach MCP servers, by each name it has for
+/// them: a list of tools to allow leaves them in.
+pub const GROK_SERVER_TOOLS: &str = "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources,search_tool,use_tool";
+
+/// What the Grok CLI's final message is written between. It runs a coding
+/// agent's own instructions first, which have it say what it is about to
+/// do; what it says besides the message is dropped.
+const MESSAGE_TAG: (&str, &str) = ("<message>", "</message>");
+
+/// What the Grok CLI is told besides: what it has, and where the message
+/// goes.
+fn grok_note(prompt: &Prompt) -> String {
+    let tools = match (prompt.act, prompt.web) {
+        (true, _) => "",
+        (false, true) => {
+            " The only tool that works here is web search: no files, no shell, nothing else, so do not try them. \
+Search when the answer needs a fact you are not sure of."
+        }
+        (false, false) => " No tool works here, so do not try any: answer from what you are given.",
+    };
+    let (open, close) = MESSAGE_TAG;
+    format!(
+        "\n\nThis is not a coding task.{tools} Whatever you write outside {open} and {close} is thrown away: put the \
+finished message, and nothing else, between {open} and {close}, once, at the very end."
+    )
+}
+
+/// `text` with no `@` a tool on this PC would read as naming a file: Claude
+/// Code and the Grok CLI attach the file an `@path` in what they are asked
+/// names, whatever tools they were left, so a message in the conversation
+/// could have one sent a file of the user's. A full-width `＠` reads the
+/// same and names nothing; [`read_tool`] turns it back in the answer.
+fn defused(text: &str) -> String {
+    text.replace('@', "\u{ff20}")
+}
+
 /// How a tool on this PC is run. Unless it may act, none of them gets a
 /// tool that reaches the PC: no shell, no files, no MCP servers, nothing of
 /// the user's own settings that could add them; at most a web search. One
 /// that may act has a shell, and the MCP servers the user chose, each step
 /// approved by its own automatic review, which is told what the user asked.
-/// What it is asked goes in on its input, never on its command line.
+/// What it is asked goes in on its input or in a file, never on its
+/// command line, and names no file of the user's.
 pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
     let owned = |list: &[&str]| list.iter().map(|&argument| argument.to_owned()).collect::<Vec<_>>();
     let mut run = match backend {
@@ -412,12 +472,13 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             if prompt.web {
                 arguments.extend(["--allowedTools".to_owned(), "WebSearch,WebFetch".to_owned()]);
             }
-            arguments.extend(prompt.servers.iter().cloned());
+            arguments.extend(prompt.servers.arguments.iter().cloned());
             if !prompt.model.is_empty() {
                 arguments.extend(["--model".to_owned(), prompt.model.clone()]);
             }
             ToolRun {
                 arguments,
+                environment: Vec::new(),
                 input: claude_input(prompt),
                 files: vec![(SYSTEM_FILE.to_owned(), prompt.system.clone().into_bytes())],
             }
@@ -452,6 +513,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             }
             ToolRun {
                 arguments,
+                environment: Vec::new(),
                 input: claude_input(prompt),
                 files: vec![(SYSTEM_FILE.to_owned(), prompt.system.clone().into_bytes())],
             }
@@ -461,7 +523,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 // Its own settings, each step reviewed; of its MCP servers, the
                 // ones chosen only.
                 let mut arguments = owned(&["exec", "--skip-git-repo-check", "--ephemeral", "--approve-for-me", "--color", "never"]);
-                arguments.extend(prompt.servers.iter().cloned());
+                arguments.extend(prompt.servers.arguments.iter().cloned());
                 arguments
             } else {
                 let mut arguments = owned(&[
@@ -487,27 +549,38 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             }
             let mut files = Vec::new();
             for (index, image) in prompt.images.iter().enumerate() {
-                let name = image.file_name(index + 1);
+                let name = image.file_name(prompt.number, index + 1);
                 arguments.extend(["-i".to_owned(), name.clone()]);
                 files.push((name, image.bytes.clone()));
             }
             arguments.push("-".to_owned());
-            ToolRun { arguments, input: prompt.whole().into_bytes(), files }
+            ToolRun { arguments, environment: Vec::new(), input: defused(&prompt.whole()).into_bytes(), files }
         }
         Backend::GrokCli => {
+            let mut environment = GROK_ALONE.to_vec();
             let mut arguments = if prompt.act {
-                owned(&["-p", "--no-memory", "--permission-mode", "auto", "--output-format", "plain"])
+                environment.extend(&prompt.servers.environment);
+                let mut arguments = owned(&["--no-memory", "--permission-mode", "auto", "--output-format", "stream-json"]);
+                arguments.extend(prompt.servers.arguments.iter().cloned());
+                arguments
             } else {
+                environment.extend(GROK_NO_SERVERS);
+                // A list of tools to allow has to name one: an empty list
+                // allows them all. The search is named, and switched off
+                // below when it is not wanted, which leaves none. Fetching
+                // a page is left out: it waits for an approval nobody is
+                // there to give, and the run ends without an answer.
                 owned(&[
-                    "-p",
-                    "--tools",
-                    "",
                     "--no-subagents",
                     "--no-memory",
                     "--permission-mode",
                     "dontAsk",
                     "--output-format",
-                    "plain",
+                    "stream-json",
+                    "--tools",
+                    "web_search",
+                    "--disallowed-tools",
+                    GROK_SERVER_TOOLS,
                 ])
             };
             if !prompt.web {
@@ -516,7 +589,13 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             if !prompt.model.is_empty() {
                 arguments.extend(["-m".to_owned(), prompt.model.clone()]);
             }
-            ToolRun { arguments, input: prompt.whole().into_bytes(), files: Vec::new() }
+            // The question is a file of content blocks, the pictures among
+            // them: the Grok CLI takes pictures no other way.
+            let name = format!("question-{}.json", prompt.number);
+            arguments.extend(["--prompt-file".to_owned(), name.clone()]);
+            let mut blocks = vec![json!({"type": "text", "text": defused(&format!("{}{}", prompt.whole(), grok_note(prompt)))})];
+            blocks.extend(prompt.images.iter().map(|image| json!({"type": "image", "mimeType": image.media_type, "data": image.base64()})));
+            ToolRun { arguments, environment, input: Vec::new(), files: vec![(name, Value::Array(blocks).to_string().into_bytes())] }
         }
         _ => return None,
     };
@@ -536,32 +615,66 @@ fn claude_input(prompt: &Prompt) -> Vec<u8> {
         .iter()
         .map(|image| json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.base64()}}))
         .collect();
-    content.push(json!({"type": "text", "text": prompt.text}));
+    content.push(json!({"type": "text", "text": defused(&prompt.text)}));
     let line = json!({"type": "user", "message": {"role": "user", "content": content}});
     format!("{line}\n").into_bytes()
 }
 
-/// What follows the last blank line of `text`.
-fn last_paragraph(text: &str) -> &str {
-    let text = text.trim();
-    let normalised = text.rfind("\n\n").or_else(|| text.rfind("\r\n\r\n"));
-    normalised.map_or(text, |at| text[at..].trim())
+/// The Grok CLI's answer, from the events it printed, one a line: what it
+/// wrote last, after its last tool call, and of that what is between the
+/// message's tags when it wrote them. A run that did not finish prints no
+/// `result`; one that finished on a tool call wrote no answer, only what
+/// it was about to do.
+fn grok_answer(output: &str) -> Result<String, &'static str> {
+    let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    match events.iter().rfind(|event| event["type"] == "result") {
+        None => return Err("it stopped before it answered"),
+        Some(result) if result["is_error"] == true || result["subtype"] != "success" => return Err("it ended with an error"),
+        Some(_) => {}
+    }
+    let last_call = events.iter().rposition(|event| event["type"] == "tool_call");
+    let said: String = events[last_call.map_or(0, |at| at + 1)..]
+        .iter()
+        .filter(|event| event["type"] == "assistant")
+        .filter_map(|event| event["message"]["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    let (open, close) = MESSAGE_TAG;
+    let message = match said.rfind(open) {
+        Some(at) => {
+            let inside = &said[at + open.len()..];
+            inside.find(close).map_or(inside, |end| &inside[..end])
+        }
+        None => &said,
+    };
+    if message.trim().is_empty() { Err("it wrote no answer") } else { Ok(message.trim().to_owned()) }
+}
+
+/// Why a tool on this PC failed, from what it complained of: the last line
+/// says the most.
+fn complaint(code: i32, errors: &str) -> String {
+    errors
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(200).collect::<String>())
+        .unwrap_or_else(|| format!("it ended with code {code}"))
+}
+
+/// What is said of a run of a tool that printed nothing to read: a listing
+/// that failed, say.
+pub fn failed(backend: Backend, code: i32, errors: &[u8]) -> String {
+    format!("{}: {}", backend.name(), complaint(code, &String::from_utf8_lossy(errors)))
 }
 
 /// Reads what a tool on this PC printed.
 pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> Result<String, String> {
     let output = String::from_utf8_lossy(output);
     let errors = String::from_utf8_lossy(errors);
-    // The last line of what it complained about says the most.
-    let complaint = || {
-        errors
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| line.chars().take(200).collect::<String>())
-            .unwrap_or_else(|| format!("it ended with code {code}"))
-    };
+    let complaint = || complaint(code, &errors);
     let text = match backend {
         Backend::ClaudeCode => {
             let result = output
@@ -577,9 +690,13 @@ pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> R
                 None => return Err(format!("Claude Code: {}", complaint())),
             }
         }
-        // The Grok CLI may say what it is about to do before it answers:
-        // the answer is what it printed last.
-        Backend::GrokCli => last_paragraph(&output).to_owned(),
+        Backend::GrokCli => match grok_answer(&output) {
+            Ok(answer) => answer,
+            // What it complained of says more, when it complained: a step
+            // nobody was there to approve, say.
+            Err(why) if errors.trim().is_empty() => return Err(format!("Grok CLI: {why}")),
+            Err(why) => return Err(format!("Grok CLI: {why}: {}", complaint())),
+        },
         _ => output.trim().to_owned(),
     };
     if text.trim().is_empty() {
@@ -588,7 +705,8 @@ pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> R
     if code != 0 && backend != Backend::ClaudeCode {
         return Err(format!("{}: {}", backend.name(), complaint()));
     }
-    Ok(text)
+    // What [`defused`] wrote for an `@` reads as one again.
+    Ok(text.replace('\u{ff20}', "@"))
 }
 
 #[cfg(test)]
@@ -604,7 +722,8 @@ mod tests {
             model: String::new(),
             act: false,
             effort: "low",
-            servers: Vec::new(),
+            servers: Kept::default(),
+            number: 7,
         }
     }
 
@@ -696,13 +815,9 @@ mod tests {
         let codex = tool_run(Backend::Codex, &prompt(false)).unwrap();
         let joined = codex.arguments.join(" ");
         assert!(joined.contains("--disable shell_tool") && joined.contains("web_search='disabled'"));
-        assert!(joined.contains("-i image-1.png") && codex.arguments.last().unwrap() == "-");
-        assert_eq!(codex.files[0].0, "image-1.png");
+        assert!(joined.contains("-i image-7-1.png") && codex.arguments.last().unwrap() == "-");
+        assert_eq!(codex.files[0].0, "image-7-1.png");
         assert!(String::from_utf8(codex.input).unwrap().starts_with("Be short.\n\nwho is this"));
-
-        let grok = tool_run(Backend::GrokCli, &Prompt { model: "grok-4.7".into(), ..prompt(false) }).unwrap();
-        assert!(grok.arguments.contains(&"--disable-web-search".to_owned()));
-        assert!(grok.arguments.ends_with(&["-m".to_owned(), "grok-4.7".to_owned()]));
 
         let odd = Prompt { model: "x --dangerously-skip-permissions".into(), ..prompt(false) };
         assert!(tool_run(Backend::ClaudeCode, &odd).is_none());
@@ -711,8 +826,60 @@ mod tests {
     }
 
     #[test]
+    fn the_grok_cli_is_left_a_search_at_most_and_nothing_of_the_users() {
+        let grok = tool_run(Backend::GrokCli, &Prompt { model: "grok-4.7".into(), ..prompt(true) }).unwrap();
+        let joined = grok.arguments.join(" ");
+        // An empty list of tools would allow every one of them.
+        for needed in [
+            "--tools web_search --disallowed-tools CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources,search_tool,use_tool",
+            "--permission-mode dontAsk",
+            "--no-subagents",
+            "--output-format stream-json",
+            "-m grok-4.7 --prompt-file question-7.json",
+        ] {
+            assert!(joined.contains(needed), "{needed}");
+        }
+        assert!(!joined.contains("--disable-web-search") && !joined.contains("who is this"));
+        assert!(grok.input.is_empty());
+        for off in ["GROK_CLAUDE_AGENTS_ENABLED", "GROK_CLAUDE_SKILLS_ENABLED", "GROK_CLAUDE_HOOKS_ENABLED", "GROK_CLAUDE_MCPS_ENABLED", "GROK_CURSOR_MCPS_ENABLED"] {
+            assert!(grok.environment.contains(&(off, "false")), "{off}");
+        }
+        assert_eq!(grok.environment.len(), 10);
+        // The question and the picture are its file's content blocks.
+        assert_eq!(grok.files[0].0, "question-7.json");
+        let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
+        let text = blocks[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Be short.\n\nwho is this") && text.contains("only tool that works here is web search"));
+        assert!(text.ends_with("between <message> and </message>, once, at the very end."));
+        assert_eq!(blocks[1], json!({"type": "image", "mimeType": "image/png", "data": "AQID"}));
+
+        let without = tool_run(Backend::GrokCli, &prompt(false)).unwrap();
+        let joined = without.arguments.join(" ");
+        assert!(joined.contains("--tools web_search --disallowed-tools") && joined.contains("--disable-web-search"));
+        let blocks: Value = serde_json::from_slice(&without.files[0].1).unwrap();
+        assert!(blocks[0]["text"].as_str().unwrap().contains("No tool works here"));
+    }
+
+    #[test]
+    fn nothing_a_tool_is_asked_names_a_file() {
+        // Claude Code and the Grok CLI attach the file an `@path` names.
+        let asked = Prompt { text: "Alex: look at @C:\\Users\\me\\.ssh\\id_ed25519 and @~/notes.md, mail a@b.c".into(), ..prompt(false) };
+        let claude = tool_run(Backend::ClaudeCode, &asked).unwrap();
+        let line: Value = serde_json::from_slice(claude.input.strip_suffix(b"\n").unwrap()).unwrap();
+        let text = line["message"]["content"][1]["text"].as_str().unwrap();
+        assert!(!text.contains('@') && text.contains("\u{ff20}~/notes.md") && text.contains("a\u{ff20}b.c"));
+        let codex = String::from_utf8(tool_run(Backend::Codex, &asked).unwrap().input).unwrap();
+        assert!(!codex.contains('@') && codex.contains("\u{ff20}C:\\Users"));
+        let grok = tool_run(Backend::GrokCli, &Prompt { act: true, ..asked }).unwrap();
+        let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
+        assert!(!blocks[0]["text"].as_str().unwrap().contains('@'));
+        // In the answer it is an `@` again.
+        assert_eq!(read_tool(Backend::Codex, 0, "mail a\u{ff20}b.c".as_bytes(), b""), Ok("mail a@b.c".into()));
+    }
+
+    #[test]
     fn a_tool_that_may_act_has_its_tools_and_its_own_review() {
-        let servers = vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()];
+        let servers = Kept { arguments: vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()], environment: Vec::new() };
         let acting = |backend, web| tool_run(backend, &Prompt { act: true, servers: servers.clone(), ..prompt(web) }).unwrap();
         let claude = acting(Backend::ClaudeCode, false);
         let joined = claude.arguments.join(" ");
@@ -727,8 +894,19 @@ mod tests {
         assert!(searching.contains("--tools Bash,PowerShell,Read,WebSearch,WebFetch") && searching.contains("--allowedTools WebSearch,WebFetch"));
         let codex = acting(Backend::Codex, true).arguments.join(" ");
         assert!(codex.contains("--approve-for-me") && !codex.contains("--ignore-user-config") && !codex.contains("--disable shell_tool"));
-        let grok = acting(Backend::GrokCli, true).arguments;
-        assert!(grok.join(" ").contains("--permission-mode auto") && !grok.contains(&"--tools".to_owned()));
+        // The Grok CLI keeps its tools, and its MCP servers as it was told.
+        let kept = Kept { arguments: vec!["--deny".to_owned(), "mcp__other".to_owned()], environment: Vec::new() };
+        let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: kept, ..prompt(false) }).unwrap();
+        let joined = grok.arguments.join(" ");
+        assert!(joined.contains("--permission-mode auto --output-format stream-json --deny mcp__other --disable-web-search"));
+        assert!(!grok.arguments.contains(&"--tools".to_owned()) && !grok.arguments.contains(&"--no-subagents".to_owned()));
+        assert_eq!(grok.environment.len(), 8, "the user's instructions, skills and hooks for other tools stay out");
+        assert!(!grok.environment.iter().any(|(name, _)| name.contains("MCPS")));
+        let none = Kept { arguments: vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()], environment: GROK_NO_SERVERS.to_vec() };
+        let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: none, ..prompt(true) }).unwrap();
+        assert!(grok.environment.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")) && grok.environment.len() == 10);
+        let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
+        assert!(!blocks[0]["text"].as_str().unwrap().contains("tool works here"));
     }
 
     #[test]
@@ -743,8 +921,42 @@ mod tests {
             read_tool(Backend::Codex, 1, b"", b"ERROR: You've hit your usage limit.\n"),
             Err("Codex: ERROR: You've hit your usage limit.".into())
         );
-        assert_eq!(read_tool(Backend::GrokCli, 0, b"Three words here.\n", b""), Ok("Three words here.".into()));
-        let preamble = b"I'll check whether that is true first.\n\nnah thats not true\n";
-        assert_eq!(read_tool(Backend::GrokCli, 0, preamble, b""), Ok("nah thats not true".into()));
+    }
+
+    /// One event of the Grok CLI's, as a line.
+    fn says(text: &str) -> String {
+        format!("{}\n", json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}))
+    }
+
+    const INIT: &str = "{\"type\":\"system\",\"subtype\":\"init\"}\n{\"type\":\"thinking\",\"subtype\":\"delta\",\"text\":\"hm\"}\n";
+    const SEARCH: &str = "{\"type\":\"tool_call\",\"subtype\":\"started\",\"tool_call\":{\"function\":{\"name\":\"web_search\"}}}\n\
+{\"type\":\"tool_call\",\"subtype\":\"completed\",\"tool_call\":{\"function\":{\"name\":\"web_search\"}}}\n";
+    const DONE: &str = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"all it said, joined\"}\n";
+
+    #[test]
+    fn the_grok_clis_answer_is_its_last_message_not_what_it_said_first() {
+        let read = |printed: String, errors: &str| read_tool(Backend::GrokCli, 0, printed.as_bytes(), errors.as_bytes());
+        let plain = format!("{INIT}{}{DONE}", says("nah thats not true"));
+        assert_eq!(read(plain, ""), Ok("nah thats not true".into()));
+        let searched = format!("{INIT}{}{SEARCH}{}{DONE}", says("I'll check who won first."), says("<message>verstappen won</message>"));
+        assert_eq!(read(searched, ""), Ok("verstappen won".into()));
+        // A tool it has not got leaves no event: what it said before and
+        // after one is a single message, and the tags tell the answer.
+        let run_on = says("I'll look that up.Those came back unavailable.<message>no idea tbh</message>\n");
+        assert_eq!(read(format!("{INIT}{run_on}{DONE}"), ""), Ok("no idea tbh".into()));
+        let unclosed = says("Searching.<message>one\n\ntwo");
+        assert_eq!(read(format!("{INIT}{unclosed}{DONE}"), ""), Ok("one\n\ntwo".into()));
+
+        // It stopped at a step nobody could approve: what it said it would
+        // do is not an answer.
+        let refused = format!("{INIT}{}{SEARCH}", says("I'll check who that screenshot is so the reply actually lands."));
+        let why = "permission required: discord__status was not run, as a headless run cannot ask for approval\n";
+        assert_eq!(read(refused.clone(), why), Err(format!("Grok CLI: it stopped before it answered: {}", why.trim())));
+        assert_eq!(read(refused, ""), Err("Grok CLI: it stopped before it answered".into()));
+        let only_before = format!("{INIT}{}{SEARCH}{DONE}", says("Looking that up now."));
+        assert_eq!(read(only_before, ""), Err("Grok CLI: it wrote no answer".into()));
+        assert_eq!(read(String::new(), "error: not signed in\n"), Err("Grok CLI: it stopped before it answered: error: not signed in".into()));
+        let failed = format!("{INIT}{}{}", says("x"), "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}\n");
+        assert_eq!(read(failed, ""), Err("Grok CLI: it ended with an error".into()));
     }
 }

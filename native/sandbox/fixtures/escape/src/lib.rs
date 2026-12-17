@@ -335,6 +335,7 @@ fn ways_out(host: Host) -> Vec<String> {
                 input: b"in",
                 max_output: 64,
                 timeout: std::time::Duration::from_millis(1500),
+                environment: &[("TOOL_MODE", "quiet"), ("TOOL_HOME", "a b")],
                 ..protoncord_phoenix_api::Run::new("tool", &["-p", "two words"])
             });
             lines.push(format!("run={ran:?}"));

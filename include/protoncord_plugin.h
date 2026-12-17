@@ -1435,7 +1435,7 @@ typedef struct pc_desktop_dialog_v1 {
 
 /* One run of a program listed under permissions.run. It runs as the user,
  * outside the sandbox, in the plugin's data folder, with Phoenix's
- * environment and no window. */
+ * environment, the variables of `environment` set over it, and no window. */
 typedef struct pc_run_request_v1 {
     uint32_t struct_size;
     uint32_t timeout_ms; /* 0 for 60 seconds; at most PC_MAX_RUN_TIMEOUT_MS. */
@@ -1444,9 +1444,19 @@ typedef struct pc_run_request_v1 {
                           * characters, at most PC_MAX_RUN_ARGUMENTS bytes. */
     pc_bytes input;      /* Written to its standard input, which then closes. */
     uint64_t max_output; /* 0 for 1 MiB; at most 64 MiB. */
+    pc_str environment;  /* NAME=value, one a line, each ended by LF; no other
+                          * control characters, at most
+                          * PC_MAX_RUN_ENVIRONMENT bytes. Only the program's
+                          * own variables: a name starts with the program's in
+                          * capitals, what is not a letter or digit as _, and
+                          * a _ (GROK_HOME for "grok"). Appended to the first
+                          * request, of PC_RUN_REQUEST_FIRST_SIZE bytes: a
+                          * host reads it when struct_size covers it. */
 } pc_run_request_v1;
+#define PC_RUN_REQUEST_FIRST_SIZE 64u
 #define PC_MAX_RUN_TIMEOUT_MS 300000u
 #define PC_MAX_RUN_ARGUMENTS 16384u
+#define PC_MAX_RUN_ENVIRONMENT 4096u
 #define PC_MAX_RUN_ERRORS 65536u /* What of its error output is kept. */
 
 typedef struct pc_desktop_api_v1 {
@@ -1647,7 +1657,7 @@ static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 lay
 static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-static_assert(sizeof(pc_run_request_v1) == 64, "unexpected pc_run_request_v1 layout");
+static_assert(sizeof(pc_run_request_v1) == 80, "unexpected pc_run_request_v1 layout");
 static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
 static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
@@ -1710,7 +1720,7 @@ _Static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 la
 _Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 _Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 _Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-_Static_assert(sizeof(pc_run_request_v1) == 64, "unexpected pc_run_request_v1 layout");
+_Static_assert(sizeof(pc_run_request_v1) == 80, "unexpected pc_run_request_v1 layout");
 _Static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
 _Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
