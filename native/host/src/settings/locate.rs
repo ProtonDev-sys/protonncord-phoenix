@@ -103,6 +103,7 @@ const SPOTIFY: &[&[u8]] = &[
 const BLOCKED_MESSAGES: &[&[u8]] = &[
     crate::blocked_messages::SPAM_REDACTION_ANCHOR,
     crate::blocked_messages::NOT_LOADED_ANCHOR,
+    crate::blocked_messages::NOT_LOADED_KIND_ANCHOR,
     crate::blocked_messages::RECEIVE_MESSAGE_ANCHOR,
     crate::blocked_messages::RELATIONSHIP_ADD_ANCHOR,
     crate::blocked_messages::USER_POPOUT_ANCHOR,
