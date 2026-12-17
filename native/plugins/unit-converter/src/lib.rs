@@ -150,7 +150,9 @@ impl Plugin for UnitConverter {
             if !message.content.bytes().any(|byte| byte.is_ascii_digit()) {
                 return None;
             }
-            let found = conversions(&without_code(&message.content), options.on("metric"));
+            let text = message.content.as_str();
+            let masked = text.contains('`').then(|| without_code(text));
+            let found = conversions(masked.as_deref().unwrap_or(text), options.on("metric"));
             if found.is_empty() {
                 return None;
             }
