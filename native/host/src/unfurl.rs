@@ -63,7 +63,8 @@ pub(crate) fn extract_urls(text: &str) -> Vec<String> {
             backslashes = 0;
             continue;
         }
-        if code == 0
+        if matches!(rest.as_bytes()[0], b'h' | b'H')
+            && code == 0
             && previous != '<'
             && (starts_with_ignore_ascii_case(rest, "https://")
                 || starts_with_ignore_ascii_case(rest, "http://"))
