@@ -7451,6 +7451,8 @@ fn save_a_servers_emojis(phoenix: &Phoenix, captures: &Path) -> Result {
     thread::sleep(Duration::from_secs(20));
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
     screen::send_to_back(window);
+    // Phoenix opens where it was left, which may be a server.
+    crate::live::show_the_dm_list(window);
     let home = screen::capture(window)?;
     home.save(&captures.join("dumper-home.bmp"));
     let before = screen::read_text(&home)?;
@@ -7460,7 +7462,7 @@ fn save_a_servers_emojis(phoenix: &Phoenix, captures: &Path) -> Result {
         .ok_or("the DM list is not showing; the server list cannot be found")?;
     let rail = (search.x - 60).max(20) / 2;
     // Below the line under Direct Messages and its unread DMs.
-    let separator = crate::live::rail_separator(&home, rail, search.y - 60, search.y + 400)
+    let separator = crate::live::servers_start(&home, rail, search.y - 60, search.y + 400)
         .ok_or("the line above the servers in the server list was not found")?;
     let (mut y, mut last, mut tried) = (separator + 28, String::new(), 0);
     while y < home.height - 120 && tried < 12 {

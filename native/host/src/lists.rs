@@ -25,10 +25,13 @@
 //! `mov word [rsi+0xb4], r8w; movups [rsi+0xb6], xmm5`, and calls the
 //! constructor: the only one of its callees that reads a channel's type
 //! (`movzx ecx, word [rax+0xbc]; cmp cx, 0x14`) and writes the row's
-//! (`mov word [rsi+0xb4], cx`).
+//! (`mov word [rsi+0xb4], cx`). 2.0.101652 uses other registers and
+//! compares the type with `cmp eax, 0x13; ja` before the same mask of
+//! types without a row, `0x83c04`, so the constructor is also known by
+//! those instructions in any register.
 
 use crate::{code, log, sites::Site, tweaks::Tweak, window};
-use iced_x86::{Mnemonic, OpKind, Register};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -55,6 +58,10 @@ const COPY: Pattern = Pattern::new("66 44 89 86 B4 00 00 00 0F 11 AE B6 00 00 00
 const READS_TYPE: Pattern = Pattern::new("0F B7 88 BC 00 00 00 66 83 F9 14");
 /// `mov word [rsi+0xb4], cx`: the constructor writing the row's type.
 const WRITES_TYPE: Pattern = Pattern::new("66 89 8E B4 00 00 00");
+/// Where a channel keeps its type, and the mask of the types that have no
+/// row, which the constructor tests the type against.
+const CHANNEL_TYPE: u64 = 0xbc;
+const NO_ROW_TYPES: u32 = 0x83c04;
 /// The constructor's arguments on the stack, which the hook passes on.
 const STACK_ARGUMENTS: usize = 3;
 
@@ -380,9 +387,52 @@ fn constructor(image: &Image) -> Site {
 }
 
 fn is_constructor(image: &Image, function: usize) -> bool {
-    image
-        .function_code(function)
-        .is_some_and(|code| READS_TYPE.find_in(code).len() == 1 && WRITES_TYPE.find_in(code).len() == 1)
+    let Some(code) = image.function_code(function) else { return false };
+    if READS_TYPE.find_in(code).len() == 1 && WRITES_TYPE.find_in(code).len() == 1 {
+        return true;
+    }
+    let Some(body) = code::function(image, function) else { return false };
+    reads_type(&body) == 1 && writes_type(&body) == 1
+}
+
+/// How many times `body` reads a channel's type as the constructor does
+/// (2.0.101652, in any register): `movzx r32, word [r + 0xbc]`, then
+/// `cmp r, 0x14` or `cmp r, 0x13; ja` and the mask `0x83c04` of the types
+/// that have no row.
+fn reads_type(body: &[Instruction]) -> usize {
+    body.iter()
+        .enumerate()
+        .filter(|(index, read)| {
+            read.code() == Code::Movzx_r32_rm16
+                && read.memory_index() == Register::None
+                && read.memory_displacement64() == CHANNEL_TYPE
+                && !read.is_ip_rel_memory_operand()
+                && body[index + 1..(index + 6).min(body.len())].iter().any(|next| {
+                    next.mnemonic() == Mnemonic::Mov
+                        && next.op1_kind() == OpKind::Immediate32
+                        && next.immediate32() == NO_ROW_TYPES
+                })
+                && body[index + 1..(index + 3).min(body.len())].iter().any(|next| {
+                    next.mnemonic() == Mnemonic::Cmp
+                        && next.op0_kind() == OpKind::Register
+                        && next.op0_register().full_register() == read.op0_register().full_register()
+                        && matches!(next.try_immediate(1), Ok(0x13 | 0x14))
+                })
+        })
+        .count()
+}
+
+/// How many times `body` writes the row's type, `mov word [r + 0xb4], r16`.
+fn writes_type(body: &[Instruction]) -> usize {
+    body.iter()
+        .filter(|write| {
+            write.code() == Code::Mov_rm16_r16
+                && write.op0_kind() == OpKind::Memory
+                && write.memory_index() == Register::None
+                && write.memory_displacement64() == ROW_TYPE as u64
+                && !matches!(write.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+        })
+        .count()
 }
 
 /// How many stack arguments the function at `function` reads: from its

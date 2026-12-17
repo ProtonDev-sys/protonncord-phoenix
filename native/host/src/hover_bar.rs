@@ -38,7 +38,8 @@
 //!   also builds the frame);
 //! - the buttons: of the functions the render's callers call, directly or
 //!   one call deeper, the one that tests `shift` (`r8b`) first and stores
-//!   the kinds 2 to 7 as bytes two apart.
+//!   the kinds 2 to 7 as bytes two apart. 2.0.101652 calls the render
+//!   from the row through two small wrappers, which are looked through.
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
@@ -178,9 +179,35 @@ fn makes_buttons(image: &Image, function: usize) -> bool {
     tests_shift && pairs
 }
 
+/// A function this small only passes its arguments on (2.0.101652 calls the
+/// render from the row through two such wrappers).
+const WRAPPER: usize = 0x100;
+
+/// The functions that call the render: its callers and, through wrappers,
+/// theirs, up to three calls away.
+fn render_callers(image: &Image, render: usize) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut frontier = vec![render];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for function in frontier {
+            for caller in callers(image, function) {
+                if !found.insert(caller) {
+                    continue;
+                }
+                if image.function(caller).is_some_and(|(start, end)| end - start <= WRAPPER) {
+                    next.push(caller);
+                }
+            }
+        }
+        frontier = next;
+    }
+    found
+}
+
 fn find_buttons(image: &Image, render: usize) -> Site {
     let mut seen = BTreeSet::new();
-    let mut frontier: Vec<usize> = callers(image, render).into_iter().collect();
+    let mut frontier: Vec<usize> = render_callers(image, render).into_iter().collect();
     let mut found = BTreeSet::new();
     for _ in 0..2 {
         let mut next = Vec::new();
