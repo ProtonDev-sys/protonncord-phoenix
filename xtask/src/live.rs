@@ -882,6 +882,249 @@ pub fn open(plugins: &[&str]) -> Result {
     Ok(())
 }
 
+/// `live-drop [plugin ...]`: drags a file onto the @Protonn conversation
+/// in a test Phoenix with only those bundled plugins on, the way Explorer
+/// does (through the window's own drop target, see
+/// native/host/src/test_input.rs), and says whether Phoenix took the drop
+/// and showed the file in the message box. Nothing is sent: the test
+/// Phoenix keeps its data, and so the draft, in a folder of this check's
+/// own.
+pub fn drop_file(plugins: &[&str]) -> Result {
+    files::build()?;
+    let home = files::test_home("live-drop")?;
+    for plugin in plugins {
+        let source = files::root().join("native").join("plugins").join(plugin);
+        let installed = crate::install::install_plugin(&source, &home.join("plugins"))?;
+        protoncord_sandbox::grants::approve_manifest(&home.join("data"), &installed)?;
+        crate::phoenix::set_enabled(&installed, true)?;
+    }
+    let captures = home.join("captures");
+    fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let name = format!("drop-{stamp}.txt");
+    let file = captures.join(&name);
+    fs::write(&file, format!("ProtonnCord drop check {stamp}\n")).map_err(|error| error.to_string())?;
+    // A data folder of the check's own, signed in as the shared one is, so
+    // the dropped file's draft is never in another check's message box.
+    let shared = crate::phoenix::test_data()?;
+    let data = home.join("phoenix-data");
+    fs::create_dir_all(&data).map_err(|error| error.to_string())?;
+    for kept in ["accounts.json", "session.json"] {
+        if let Ok(bytes) = fs::read(shared.join(kept)) {
+            fs::write(data.join(kept), bytes).map_err(|error| error.to_string())?;
+        }
+    }
+    crate::phoenix::fresh_start(&data);
+    let (dropped_path, data_path) = (file.to_string_lossy().into_owned(), data.to_string_lossy().into_owned());
+    let phoenix = Phoenix::launch(&home, &[("PROTONCORD_TEST_DROP", &dropped_path), (crate::phoenix::DATA_DIR, &data_path)])?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    let (window, opened) = open_conversation(&phoenix, &captures, "drop")?;
+    phoenix.wait_for_log("a test can drop a file on the window", 1, Duration::from_secs(30))?;
+    // With PROTONCORD_DROP_AFTER_SETTINGS, ProtonnCord's Plugins page is
+    // opened and closed first, as the user did before drags failed.
+    if std::env::var_os("PROTONCORD_DROP_AFTER_SETTINGS").is_some() {
+        let ui = crate::e2e::Ui { window, captures: captures.clone(), phoenix: &phoenix };
+        ui.open_settings()?;
+        ui.group_in_view("drop-settings")?;
+        ui.open("Plugins")?;
+        thread::sleep(Duration::from_secs(3));
+        screen::capture(window)?.save(&captures.join("drop-plugins.bmp"));
+        screen::press_escape(window);
+        thread::sleep(Duration::from_secs(3));
+        composer_row(&screen::capture(window)?)?;
+        println!("ProtonnCord's Plugins page was opened and closed.");
+    }
+    let desktop_log = data.join("logs").join("discord-desktop.log");
+    let from = fs::metadata(&desktop_log).map_or(0, |file| file.len());
+    // Over the middle of the conversation, or with PROTONCORD_DROP_AT
+    // `box` on the message box or `lock` on the composer's last button,
+    // moving a little, as a hand does.
+    let at = std::env::var("PROTONCORD_DROP_AT").unwrap_or_default();
+    let (x, y) = match at.as_str() {
+        "box" => composer_row(&opened)?.0.center(),
+        "lock" => *composer_row(&opened)?.1.last().ok_or("the composer shows no buttons")?,
+        _ => (opened.width * 3 / 5, opened.height / 2),
+    };
+    let x = if at.is_empty() { x } else { x - 24 };
+    println!("Dropping at {x}, {y} ({}).", if at.is_empty() { "middle" } else { &at });
+    // PROTONCORD_DROP_MODE: `real` (Windows' own drag, from this process),
+    // `com` (the drop target's calls from this process through COM) or
+    // `in-process` (the host calls the drop target on Phoenix's thread).
+    let mode = std::env::var("PROTONCORD_DROP_MODE").unwrap_or_else(|_| "real".into());
+    println!("Dragging the {mode} way.");
+    if mode == "real" {
+        // The host reports the stacks the drop target is called from.
+        drag_step(window, 5, x, y);
+        // A file is dragged from another window, which has the keyboard:
+        // Phoenix is told it lost it, as when the user clicked Explorer.
+        if std::env::var_os("PROTONCORD_DROP_UNFOCUSED").is_some() {
+            use windows::Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{PostMessageW, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS},
+            };
+            // SAFETY: messages posted to a live window.
+            unsafe {
+                let _ = PostMessageW(Some(window), WM_ACTIVATEAPP, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(window), WM_ACTIVATE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(window), WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+            }
+            println!("Phoenix was told another window has the keyboard.");
+        }
+        // The mouse came from another window: Phoenix saw it leave its own.
+        if std::env::var_os("PROTONCORD_DROP_MOUSE_LEFT").is_some() {
+            use windows::Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::PostMessageW,
+            };
+            const WM_MOUSELEAVE: u32 = 0x02a3;
+            // SAFETY: a message posted to a live window.
+            let _ = unsafe { PostMessageW(Some(window), WM_MOUSELEAVE, WPARAM(0), LPARAM(0)) };
+            println!("Phoenix was told the mouse left its window.");
+        }
+        thread::sleep(Duration::from_secs(1));
+        let points: Vec<(i32, i32)> = (0..=6).map(|step| screen_point(window, x + step * 4, y)).collect();
+        let file = file.clone();
+        thread::spawn(move || crate::drag::drag(&file, &points)).join().map_err(|_| "the drag panicked".to_owned())??;
+    } else if mode == "in-process" {
+        drag_step(window, 1, x, y);
+        for step in 0..6 {
+            thread::sleep(Duration::from_millis(250));
+            drag_step(window, 2, x + step * 4, y);
+        }
+        thread::sleep(Duration::from_secs(1));
+        screen::capture(window)?.save(&captures.join("drop-over.bmp"));
+        drag_step(window, 3, x + 20, y);
+    } else {
+        // From this process, through COM, as Explorer drags.
+        let marshalled = PathBuf::from(format!("{dropped_path}.marshal"));
+        drag_step(window, 5, x, y);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marshalled.is_file() {
+            if Instant::now() > deadline {
+                return Err("the host did not marshal Phoenix's drop target".into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let bytes = fs::read(&marshalled).map_err(|error| error.to_string())?;
+        let points: Vec<(i32, i32)> = (0..=6).map(|step| screen_point(window, x + step * 4, y)).collect();
+        let (file, captures) = (file.clone(), captures.clone());
+        let screen_window = window.0 as usize;
+        thread::spawn(move || drag_from_here(&bytes, &file, &points, screen_window, &captures))
+            .join()
+            .map_err(|_| "the drag panicked".to_owned())??;
+    }
+    thread::sleep(Duration::from_secs(4));
+    let dropped = screen::capture(window)?;
+    dropped.save(&captures.join("drop-dropped.bmp"));
+    let shown = screen::read_text(&dropped)?.iter().any(|line| crate::catalogue::shows_file(&line.text, &name));
+    for entry in phoenix.log().lines().filter(|entry| entry.contains("[test-input] drag")) {
+        println!("  host: {entry}");
+    }
+    let log = fs::read(&desktop_log).unwrap_or_default();
+    let since = String::from_utf8_lossy(log.get(from as usize..).unwrap_or_default()).into_owned();
+    let drags: Vec<&str> = since.lines().filter(|line| line.contains("drag_log") || line.contains("uploads")).collect();
+    for line in &drags {
+        let message = line.split("\"message\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or(line);
+        let fields = line.split("\"fields\":").nth(1).and_then(|rest| rest.split('}').next()).unwrap_or("");
+        println!("  phoenix: {message} {fields}}}");
+    }
+    let took = drags.iter().any(|line| line.contains("external drop on the chat"));
+    println!(
+        "With {plugins:?}: Phoenix {} the drop, and the message box {} {name}. See {}.",
+        if took { "took" } else { "never saw" },
+        if shown { "shows" } else { "does not show" },
+        captures.join("drop-dropped.bmp").display()
+    );
+    if took && shown { Ok(()) } else { Err("the dropped file was not attached".into()) }
+}
+
+/// The screen point of the window point `x`, `y`.
+fn screen_point(window: HWND, x: i32, y: i32) -> (i32, i32) {
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    let mut rect = RECT::default();
+    // SAFETY: a read-only query of a live window.
+    let _ = unsafe { GetWindowRect(window, &mut rect) };
+    (rect.left + x, rect.top + y)
+}
+
+/// Drags `file` over Phoenix's drop target, marshalled in `bytes`, from
+/// this process as Explorer does, through the screen `points`: enter,
+/// a few moves, then the drop, each
+/// a COM call into Phoenix's UI thread. The shell's data object for the
+/// file stays here, where Phoenix calls back for the file's name.
+fn drag_from_here(bytes: &[u8], file: &Path, points: &[(i32, i32)], window: usize, captures: &Path) -> Result {
+    use windows::{
+        Win32::{
+            Foundation::POINTL,
+            System::{
+                Com::{
+                    COINIT_MULTITHREADED, CoInitializeEx, IDataObject, Marshal::CoUnmarshalInterface,
+                    StructuredStorage::CreateStreamOnHGlobal,
+                },
+                Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropTarget},
+                SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+            },
+            UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName},
+        },
+        core::HSTRING,
+    };
+    let offered = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    // SAFETY: COM on this thread of the check's own; every object is
+    // released when dropped.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(|error| error.to_string())?;
+        stream.Write(bytes.as_ptr().cast(), bytes.len() as u32, None).ok().map_err(|error| error.to_string())?;
+        stream.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None).map_err(|error| error.to_string())?;
+        let target: IDropTarget = CoUnmarshalInterface(&stream).map_err(|error| format!("cannot unmarshal the drop target: {error}"))?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file.as_os_str()), None).map_err(|error| error.to_string())?;
+        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).map_err(|error| error.to_string())?;
+        let at = |step: usize| {
+            let (x, y) = points[step.min(points.len() - 1)];
+            POINTL { x, y }
+        };
+        let mut effect: DROPEFFECT = offered;
+        target.DragEnter(&data, MODIFIERKEYS_FLAGS(MK_LBUTTON.0), at(0), &mut effect).map_err(|error| format!("DragEnter: {error}"))?;
+        println!("  here: drag enter, effect {}", effect.0);
+        for step in 1..=6 {
+            thread::sleep(Duration::from_millis(250));
+            effect = offered;
+            target.DragOver(MODIFIERKEYS_FLAGS(MK_LBUTTON.0), at(step), &mut effect).map_err(|error| format!("DragOver: {error}"))?;
+        }
+        println!("  here: drag over, effect {}", effect.0);
+        thread::sleep(Duration::from_secs(1));
+        let _ = screen::capture(HWND(window as *mut _)).map(|capture| capture.save(&captures.join("drop-over.bmp")));
+        effect = offered;
+        target.Drop(&data, MODIFIERKEYS_FLAGS(0), at(6), &mut effect).map_err(|error| format!("Drop: {error}"))?;
+        println!("  here: dropped, effect {}", effect.0);
+    }
+    Ok(())
+}
+
+/// Has the test Phoenix's host do step `step` (1 enter, 2 over, 3 drop,
+/// 4 leave) of a file drag at the window point `x`, `y`.
+fn drag_step(window: HWND, step: usize, x: i32, y: i32) {
+    use windows::{
+        Win32::{
+            Foundation::{LPARAM, POINT, RECT, WPARAM},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, RegisterWindowMessageW},
+        },
+        core::w,
+    };
+    let mut rect = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: read-only queries and a registered message posted to a live
+    // window.
+    unsafe {
+        let _ = GetWindowRect(window, &mut rect);
+        let _ = ClientToScreen(window, &mut origin);
+        let (cx, cy) = (x - (origin.x - rect.left), y - (origin.y - rect.top));
+        let message = RegisterWindowMessageW(w!("ProtonCordTestDrop"));
+        let _ = PostMessageW(Some(window), message, WPARAM(step), LPARAM(((cy as isize) << 16) | (cx as isize & 0xffff)));
+    }
+}
+
 /// `live-mcp`: starts a test Phoenix with DiscordMCP on, then starts the
 /// tool server as it was installed beside the plugin and uses it as an AI
 /// tool would (see [`crate::mcp`]): it lists, reads and searches, then
