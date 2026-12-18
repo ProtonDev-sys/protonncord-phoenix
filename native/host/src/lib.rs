@@ -14,6 +14,7 @@ mod crash_guard;
 mod desktop;
 mod devices;
 mod drafts;
+mod drop_watch;
 mod editing;
 mod expressions;
 mod favorites;
@@ -381,6 +382,7 @@ fn run() -> io::Result<()> {
 
     let window = window::wait_for_main_window();
     logger.line("host", "INFO", "Phoenix main window is ready");
+    drop_watch::watch();
     startup::notify();
     shortcuts::watch_restart();
     settings::watch_themes();

@@ -76,6 +76,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         return 0;
     }
+    if crate::test_input::drops(message) {
+        let _ = std::panic::catch_unwind(|| crate::test_input::drop_step(window, wparam, lparam));
+        return 0;
+    }
     let previous = PREVIOUS.load(Ordering::Acquire);
     // SAFETY: the procedure this one replaced, with the message as received.
     unsafe { CallWindowProcW(std::mem::transmute::<usize, WNDPROC>(previous), window, message, wparam, lparam) }
