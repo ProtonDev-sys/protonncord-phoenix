@@ -1,4 +1,5 @@
-//! Watches files dragged onto Phoenix's window, for the log.
+//! Watches files dragged onto Phoenix's window, for the log, and brings
+//! the window to the front when files are dropped on it.
 //!
 //! A file dragged from Explorer reaches Phoenix through the `IDropTarget`
 //! its window registered with OLE: `DragEnter`, then `DragOver` as the
@@ -8,6 +9,12 @@
 //! and `Drop` in the target's table, logs each drag once, and for a drop
 //! where it was called from: the modules and offsets of the UI thread's
 //! stack. Nothing about the files is logged but how many there are.
+//!
+//! Windows leaves the keyboard with the window the files came from. Once
+//! Phoenix has taken a drop, the host brings its window to the front, so
+//! the message the files go with can be typed at once. Windows lets only
+//! the window with the keyboard hand it on, so for that moment Phoenix's UI
+//! thread shares its input with that window's thread.
 
 use crate::log;
 use std::{
@@ -161,10 +168,56 @@ unsafe extern "system" fn dropped(this: *mut c_void, data: *mut c_void, keys: u3
     let stack = std::panic::catch_unwind(stack).unwrap_or_default();
     // SAFETY: Phoenix's own method, with its own arguments.
     let result = unsafe { std::mem::transmute::<usize, Enter>(OWN_DROP.load(Ordering::Acquire))(this, data, keys, at, effect) };
+    // SAFETY: the effect Phoenix just wrote.
+    let taken = !effect.is_null() && unsafe { *effect } != 0;
     let _ = std::panic::catch_unwind(|| {
         log("drop", "INFO", &format!("a drop reached Phoenix's window: result {result:#x}; called from {stack}"));
     });
+    // After the call: the drag's source is waiting for it to return.
+    if result >= 0 && taken {
+        let _ = crate::ui_thread::post(Box::new(bring_forward));
+    }
     result
+}
+
+/// Brings Phoenix's main window to the front with the keyboard, from the
+/// window that has it.
+fn bring_forward() {
+    use windows_sys::Win32::{
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+            ShowWindow,
+        },
+    };
+    let window = crate::window::handle();
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: Phoenix's own window, on its own thread; the input is shared
+    // with the other thread only between the two attach calls.
+    let (foreground, brought) = unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground == window {
+            return;
+        }
+        let mine = GetCurrentThreadId();
+        let theirs = if foreground.is_null() { 0 } else { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) };
+        let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, 1) != 0;
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        }
+        BringWindowToTop(window);
+        let brought = SetForegroundWindow(window) != 0;
+        if attached {
+            AttachThreadInput(mine, theirs, 0);
+        }
+        (foreground, brought)
+    };
+    // Nothing has the keyboard on a desktop nobody sees, as under a test.
+    if !brought && !foreground.is_null() {
+        log("drop", "WARN", "Windows kept Phoenix's window behind after a drop");
+    }
 }
 
 /// The calling thread's stack as module+offset, innermost first.
