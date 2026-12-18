@@ -11,8 +11,9 @@
 //! stack. Nothing about the files is logged but how many there are.
 //!
 //! Windows leaves the keyboard with the window the files came from. Once
-//! Phoenix has taken a drop, the host brings its window to the front, so
-//! the message the files go with can be typed at once. Windows lets only
+//! Phoenix has taken a drop, the host brings its window to the front and
+//! gives the keyboard to the message box, as a click in it does, so the
+//! message the files go with can be typed, or sent with Enter, at once. Windows lets only
 //! the window with the keyboard hand it on, so for that moment Phoenix's UI
 //! thread shares its input with that window's thread.
 
@@ -199,25 +200,37 @@ fn bring_forward() {
     let (foreground, brought) = unsafe {
         let foreground = GetForegroundWindow();
         if foreground == window {
-            return;
+            (foreground, true)
+        } else {
+            let mine = GetCurrentThreadId();
+            let theirs = if foreground.is_null() { 0 } else { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) };
+            let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, 1) != 0;
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            }
+            BringWindowToTop(window);
+            let brought = SetForegroundWindow(window) != 0;
+            if attached {
+                AttachThreadInput(mine, theirs, 0);
+            }
+            (foreground, brought)
         }
-        let mine = GetCurrentThreadId();
-        let theirs = if foreground.is_null() { 0 } else { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) };
-        let attached = theirs != 0 && theirs != mine && AttachThreadInput(mine, theirs, 1) != 0;
-        if IsIconic(window) != 0 {
-            ShowWindow(window, SW_RESTORE);
-        }
-        BringWindowToTop(window);
-        let brought = SetForegroundWindow(window) != 0;
-        if attached {
-            AttachThreadInput(mine, theirs, 0);
-        }
-        (foreground, brought)
     };
     // Nothing has the keyboard on a desktop nobody sees, as under a test.
     if !brought && !foreground.is_null() {
         log("drop", "WARN", "Windows kept Phoenix's window behind after a drop");
     }
+    // Waits on Phoenix's thread, so not on it.
+    let _ = std::thread::Builder::new().name("protoncord-drop-focus".into()).spawn(|| {
+        match crate::composer::focus_message_box() {
+            Ok((_, moved, _)) => log(
+                "drop",
+                "INFO",
+                if moved { "the message box has the keyboard after a drop" } else { "the message box kept the keyboard after a drop" },
+            ),
+            Err(error) => log("drop", "WARN", &format!("the message box could not take the keyboard after a drop: {error:?}")),
+        }
+    });
 }
 
 /// The calling thread's stack as module+offset, innermost first.

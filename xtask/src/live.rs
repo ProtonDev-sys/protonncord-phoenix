@@ -934,6 +934,29 @@ pub fn drop_file(plugins: &[&str]) -> Result {
         composer_row(&screen::capture(window)?)?;
         println!("ProtonnCord's Plugins page was opened and closed.");
     }
+    // The keyboard is taken from the message box first, as a click on the
+    // conversation does, to see the drop give it back.
+    // The + left of the message box takes it, and Escape shuts its menu.
+    let (field, _) = composer_row(&screen::capture(window)?)?;
+    screen::click(window, field.x - 36, field.center().1);
+    thread::sleep(Duration::from_secs(1));
+    screen::press_escape(window);
+    thread::sleep(Duration::from_secs(1));
+    if std::env::var_os("PROTONCORD_DROP_PROBE_BLUR").is_some() {
+        for unit in "zqx".encode_utf16() {
+            use windows::Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{PostMessageW, WM_CHAR},
+            };
+            // SAFETY: a character posted to a live window.
+            let _ = unsafe { PostMessageW(Some(window), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) };
+        }
+        thread::sleep(Duration::from_secs(2));
+        let probe = screen::capture(window)?;
+        probe.save(&captures.join("drop-blur-probe.bmp"));
+        let in_box = screen::read_text(&probe)?.iter().any(|line| line.y > probe.height * 2 / 3 && line.text.contains("zqx"));
+        println!("Before the drop, typing {} the message box.", if in_box { "went into" } else { "did not reach" });
+    }
     let desktop_log = data.join("logs").join("discord-desktop.log");
     let from = fs::metadata(&desktop_log).map_or(0, |file| file.len());
     // Over the middle of the conversation, or with PROTONCORD_DROP_AT
@@ -1017,6 +1040,23 @@ pub fn drop_file(plugins: &[&str]) -> Result {
     let dropped = screen::capture(window)?;
     dropped.save(&captures.join("drop-dropped.bmp"));
     let shown = screen::read_text(&dropped)?.iter().any(|line| crate::catalogue::shows_file(&line.text, &name));
+    // Typed with no click after the drop: the message box should have it.
+    let typed = format!("dropped{}", stamp % 1000);
+    for unit in typed.encode_utf16() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, WM_CHAR},
+        };
+        // SAFETY: a character posted to a live window.
+        let _ = unsafe { PostMessageW(Some(window), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) };
+    }
+    thread::sleep(Duration::from_secs(2));
+    let after = screen::capture(window)?;
+    after.save(&captures.join("drop-typed.bmp"));
+    let in_box = screen::read_text(&after)?
+        .iter()
+        .any(|line| line.y > after.height * 2 / 3 && line.text.split_whitespace().collect::<String>().contains(&typed));
+    println!("Typing after the drop {} the message box.", if in_box { "went into" } else { "did not reach" });
     for entry in phoenix.log().lines().filter(|entry| entry.contains("[test-input] drag")) {
         println!("  host: {entry}");
     }
@@ -1035,7 +1075,13 @@ pub fn drop_file(plugins: &[&str]) -> Result {
         if shown { "shows" } else { "does not show" },
         captures.join("drop-dropped.bmp").display()
     );
-    if took && shown { Ok(()) } else { Err("the dropped file was not attached".into()) }
+    if !(took && shown) {
+        return Err("the dropped file was not attached".into());
+    }
+    if !in_box {
+        return Err(format!("the message box did not have the keyboard after the drop; see {}", captures.join("drop-typed.bmp").display()));
+    }
+    Ok(())
 }
 
 /// The screen point of the window point `x`, `y`.

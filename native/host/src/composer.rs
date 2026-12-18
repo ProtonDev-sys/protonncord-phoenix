@@ -192,24 +192,12 @@ fn wait_for<T>(limit: std::time::Duration, ready: impl Fn() -> Option<T>) -> Opt
 /// on the keyboard does. Phoenix must be showing that conversation. Blocks
 /// for up to about a second and a half; never call it on Phoenix's thread.
 ///
-/// Clicking a button, such as a composer button, takes the keyboard focus,
-/// and characters then go nowhere. So a key press goes first, marked for
-/// the key handler's hook (see `client::no_f1`). Outside a text field,
-/// Phoenix moves the focus to the message box and types the key's letter
-/// there, which a Backspace then takes away. In the message box, the hook
-/// keeps the key from typing anything. The message box takes characters
-/// once it has been drawn with the focus, so they are posted after that
-/// draw, as `WM_CHAR`. If the user is typing in another text field, such
-/// as the search box, the text goes there.
+/// The keyboard goes to the message box first ([`focus_message_box`]). The
+/// message box takes characters once it has been drawn with the focus, so
+/// they are posted after that draw, as `WM_CHAR`. If the user is typing in
+/// another text field, such as the search box, the text goes there.
 pub(crate) fn type_text(channel: u64, text: &str) -> Result<(), TypeError> {
-    use std::time::Duration;
-    use windows_sys::Win32::{
-        System::Threading::GetCurrentThreadId,
-        UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP},
-    };
-    const VK_BACK: usize = 0x08;
-    const BACK_DOWN: isize = (0x0E << 16) | 1;
-    const BACK_UP: isize = BACK_DOWN | (1 << 30) | (1 << 31);
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
     static TYPING: Mutex<()> = Mutex::new(());
     if !typable(text) {
         return Err(TypeError::Text);
@@ -217,6 +205,49 @@ pub(crate) fn type_text(channel: u64, text: &str) -> Result<(), TypeError> {
     if channel == 0 || last_channel() != channel {
         return Err(TypeError::NotOpen);
     }
+    let _one_at_a_time = TYPING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (window, moved, redrawn) = focus_message_box()?;
+    // SAFETY: messages posted to Phoenix's own window, in order.
+    unsafe {
+        for unit in text.encode_utf16() {
+            PostMessageW(window, WM_CHAR, usize::from(unit), 1);
+        }
+    }
+    crate::log(
+        "composer",
+        "INFO",
+        &format!(
+            "typed {} characters into the message box ({}, {})",
+            text.chars().count(),
+            if moved { "the focus moved to it" } else { "it had the focus" },
+            if redrawn { "drawn again" } else { "not drawn again" }
+        ),
+    );
+    Ok(())
+}
+
+/// Gives the keyboard to the message box of the conversation shown, as a
+/// click in it does, unless the user is in another text field. Blocks for
+/// up to about a second and a half; never call it on Phoenix's thread.
+/// Phoenix's window, whether the focus moved, and whether Phoenix drew
+/// again after.
+///
+/// Clicking a button, such as a composer button, takes the keyboard focus.
+/// So a key press is posted, marked for the key handler's hook (see
+/// `client::no_f1`). Outside a text field, Phoenix moves the focus to the
+/// message box and types the key's letter there, which a Backspace then
+/// takes away. In the message box, the hook keeps the key from typing
+/// anything.
+pub(crate) fn focus_message_box() -> Result<(windows_sys::Win32::Foundation::HWND, bool, bool), TypeError> {
+    use std::time::Duration;
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_KEYDOWN, WM_KEYUP},
+    };
+    const VK_BACK: usize = 0x08;
+    const BACK_DOWN: isize = (0x0E << 16) | 1;
+    const BACK_UP: isize = BACK_DOWN | (1 << 30) | (1 << 31);
+    static FOCUSING: Mutex<()> = Mutex::new(());
     let window = crate::window::handle();
     if window.is_null() || !crate::client::focus_press_installed() {
         return Err(TypeError::Unavailable);
@@ -225,7 +256,7 @@ pub(crate) fn type_text(channel: u64, text: &str) -> Result<(), TypeError> {
     if unsafe { GetWindowThreadProcessId(window, std::ptr::null_mut()) == GetCurrentThreadId() } {
         return Err(TypeError::PhoenixThread);
     }
-    let _one_at_a_time = TYPING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _one_at_a_time = FOCUSING.lock().unwrap_or_else(PoisonError::into_inner);
     let drawn = RENDERS.load(Ordering::Acquire);
     crate::client::forget_focus_answer();
     // SAFETY: a message posted to Phoenix's own window.
@@ -237,27 +268,14 @@ pub(crate) fn type_text(channel: u64, text: &str) -> Result<(), TypeError> {
     };
     // Without a change of focus nothing is drawn, and the wait runs out.
     let redrawn = wait_for(Duration::from_millis(500), || (RENDERS.load(Ordering::Acquire) != drawn).then_some(())).is_some();
-    // SAFETY: messages posted to Phoenix's own window, in order.
-    unsafe {
-        if typed_its_letter {
+    if typed_its_letter {
+        // SAFETY: messages posted to Phoenix's own window, in order.
+        unsafe {
             PostMessageW(window, WM_KEYDOWN, VK_BACK, BACK_DOWN);
             PostMessageW(window, WM_KEYUP, VK_BACK, BACK_UP);
         }
-        for unit in text.encode_utf16() {
-            PostMessageW(window, WM_CHAR, usize::from(unit), 1);
-        }
     }
-    crate::log(
-        "composer",
-        "INFO",
-        &format!(
-            "typed {} characters into the message box ({}, {})",
-            text.chars().count(),
-            if typed_its_letter { "the focus moved to it" } else { "it had the focus" },
-            if redrawn { "drawn again" } else { "not drawn again" }
-        ),
-    );
-    Ok(())
+    Ok((window, typed_its_letter, redrawn))
 }
 
 thread_local! {
