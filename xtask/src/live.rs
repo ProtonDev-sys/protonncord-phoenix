@@ -111,7 +111,10 @@ pub fn run() -> Result {
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| in_the_dm_list(line, &home_view))
+        // The DM list is the leftmost column: an open conversation may name
+        // @Protonn further right, as a message's author.
+        .filter(|line| in_the_dm_list(line, &home_view))
+        .min_by_key(|line| line.x)
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     screen::click(window, x, y);
@@ -204,7 +207,10 @@ pub fn image() -> Result {
     home_view.save(&captures.join("image-home.bmp"));
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| in_the_dm_list(line, &home_view))
+        // The DM list is the leftmost column: an open conversation may name
+        // @Protonn further right, as a message's author.
+        .filter(|line| in_the_dm_list(line, &home_view))
+        .min_by_key(|line| line.x)
         .ok_or_else(|| {
             format!(
                 "no \"{CONVERSATION}\" row in the DM list; see {}",
@@ -392,7 +398,10 @@ pub fn edit() -> Result {
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| in_the_dm_list(line, &home_view))
+        // The DM list is the leftmost column: an open conversation may name
+        // @Protonn further right, as a message's author.
+        .filter(|line| in_the_dm_list(line, &home_view))
+        .min_by_key(|line| line.x)
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     // Opening a conversation focuses its message box.
@@ -1645,11 +1654,12 @@ fn over_the_window() -> Result {
 /// server (read only: only its icon in the server list is clicked) and
 /// checks that no button in its composer's row is the lock drawn at `lock`
 /// in `dm`. A channel the account cannot write in has no composer, so the
-/// servers below are tried, up to six.
+/// servers below are tried, up to twelve: many open on an announcement
+/// channel.
 fn no_lock_in_a_server(phoenix: &Phoenix, captures: &Path, dm: &screen::Capture, lock: (i32, i32)) -> Result {
     /// A picture as alike as this is the same button.
     const SAME: f64 = 0.8;
-    const SERVERS: usize = 6;
+    const SERVERS: usize = 12;
     // The DM's other buttons tell how alike different pictures can be.
     let (field, buttons) = composer_row(dm)?;
     let others = buttons[..buttons.len().saturating_sub(1)]
