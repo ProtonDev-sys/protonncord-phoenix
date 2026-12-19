@@ -23,7 +23,10 @@
 //! of channel to server (where that map is), which gives messages loaded
 //! from history, which carry no server, theirs. From 2.0.101652 the server
 //! lookup and the merge go through a map's entry function, which hashes
-//! inline with the same multiplier's global (see [`map_entry`]).
+//! inline with the same multiplier's global (see [`map_entry`]). 2.0.101989
+//! hashes the maps' keys with a copy of the hash taking the seed by value
+//! ([`VALUE_HASH`]), whose multiplier's global is not the ID hash's: the
+//! merge calls it, so the multiplier is read from it.
 
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
@@ -45,6 +48,11 @@ pub(crate) const TWEAK: Tweak = Tweak {
 /// `mov rax,[rdx]; xor rax,[rcx]; mov rcx,[rip+K]; mul qword [rcx];
 /// xor rax,rdx; ret`: the hash of a `u64` key.
 pub(crate) const ID_HASH: Pattern = Pattern::new("48 8B 02 48 33 01 48 8B 0D ?? ?? ?? ?? 48 F7 21 48 31 D0 C3");
+
+/// `mov rax,rcx; xor rax,[rdx]; mov rcx,[rip+K]; mul qword [rcx];
+/// xor rax,rdx; ret`: the same hash given the seed itself, not the hasher
+/// (2.0.101989). Its `K` is at the same place as [`ID_HASH`]'s.
+pub(crate) const VALUE_HASH: Pattern = Pattern::new("48 89 C8 48 33 02 48 8B 0D ?? ?? ?? ?? 48 F7 21 48 31 D0 C3");
 
 /// Where a role's fields are, in the role (after its key in the bucket).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -158,6 +166,9 @@ fn layout(image: &Image, sites: &[usize]) -> Result<Layout, String> {
         guild.get("id").zip(guild.get("owner_id")).ok_or("the server's properties have no ID or owner")?;
     let properties = Properties::read(&guild)?;
     let multiplier = hash_multiplier(image, sites[3]).ok_or("the ID hash changed")?;
+    if !hashes_with(image, sites[0], multiplier) {
+        return Err("the member update hashes with another multiplier than the channel server map".into());
+    }
     let (channels, channels_bucket) = channel_servers(image, sites[4], sites[3]).ok_or("the channel server map changed")?;
     Ok(Layout { role, guild_id, owner, properties, multiplier, channels, channels_bucket, ..member })
 }
@@ -271,16 +282,18 @@ fn find_serializers(image: &Image) -> (Site, Site) {
 /// multiplier through a global of its own (2.0.101321 has two); the merge
 /// calls the one its map uses.
 fn find_hash_and_channel_servers(image: &Image) -> (Site, Site) {
+    let callers = |targets: &[usize]| -> HashSet<usize> {
+        image
+            .call_references(targets)
+            .into_iter()
+            .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+            .collect()
+    };
     let hashes = image.scan(ID_HASH);
     let mut found: Vec<(usize, usize)> = Vec::new();
     for &hash in &hashes {
-        let callers: HashSet<usize> = image
-            .call_references(&[hash])
-            .into_iter()
-            .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
-            .collect();
         found.extend(
-            callers
+            callers(&[hash])
                 .into_iter()
                 .filter(|&function| channel_servers(image, function, hash).is_some())
                 .map(|function| (hash, function)),
@@ -300,13 +313,21 @@ fn find_hash_and_channel_servers(image: &Image) -> (Site, Site) {
                 .copied()
                 .filter(|&entry| map_entry(image, entry).is_some())
                 .collect();
-            let callers: HashSet<usize> = image
-                .call_references(&entries)
-                .into_iter()
-                .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
-                .collect();
             found.extend(
-                callers
+                callers(&entries)
+                    .into_iter()
+                    .filter(|&function| channel_servers(image, function, hash).is_some())
+                    .map(|function| (hash, function)),
+            );
+        }
+    }
+    // 2.0.101989 hashes the channel IDs with a copy given the seed by value
+    // (`VALUE_HASH`), whose multiplier's global is another than the ID
+    // hash's (which other maps use): the merge calls that copy.
+    if found.is_empty() {
+        for hash in image.scan(VALUE_HASH) {
+            found.extend(
+                callers(&[hash])
                     .into_iter()
                     .filter(|&function| channel_servers(image, function, hash).is_some())
                     .map(|function| (hash, function)),
@@ -332,8 +353,9 @@ fn find_hash_and_channel_servers(image: &Image) -> (Site, Site) {
 /// (`cmp qword [entry+8],2` ends the list: its niche). The bucket key is
 /// checked at `[ctrl - i*B - B]` (either `[ctrl + neg_i*8 - 0x28]` or
 /// `[base - 0x20]` after `shl`/`sub`), and the list cursor steps by `B`.
-/// The map's hasher is given to the ID hash as `lea rcx,[state+H]`, and its
-/// control bytes are read from `[state+H-0x20]` after.
+/// The map's hasher is given to the ID hash as `lea rcx,[state+H]` (its
+/// seed to a [`VALUE_HASH`], see [`hasher_argument`]), and its control
+/// bytes are read from `[state+H-0x20]` after.
 fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<(usize, usize)> {
     let body = code::function(image, function)?;
     if body.len() > 1000 {
@@ -378,19 +400,13 @@ fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<(usize
     let [bucket] = buckets[..] else {
         return merged_through_entry(image, &body, hash);
     };
+    let by_value = image.read(hash, VALUE_HASH.span()).is_some_and(|bytes| VALUE_HASH.matches(bytes));
     let mut found = None;
     for (index, instruction) in body.iter().enumerate() {
         if instruction.mnemonic() != Mnemonic::Call || instruction.near_branch_target() as usize != hash {
             continue;
         }
-        let Some(hasher) = body[index.saturating_sub(4)..index]
-            .iter()
-            .rev()
-            .find(|lea| lea.code() == Code::Lea_r64_m && lea.op0_register() == Register::RCX && is_mem(lea))
-        else {
-            continue;
-        };
-        let (base, at) = (hasher.memory_base(), hasher.memory_displacement64() as usize);
+        let Some((base, at)) = hasher_argument(&body, index, by_value) else { continue };
         let table = at.checked_sub(0x20)?;
         let reads = body[index + 1..].iter().take(12).any(|mov| {
             mov.code() == Code::Mov_r64_rm64 && is_mem(mov) && mov.memory_base() == base && mov.memory_displacement64() as usize == table
@@ -403,6 +419,30 @@ fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<(usize
         }
     }
     found.map(|table| (table, bucket))
+}
+
+/// Where the hasher `[base + H]` is that the hash called at `index` is
+/// given in `rcx`: as `lea rcx,[base+H]`, or for a hash given the seed by
+/// value (2.0.101989) the seed read from it, `mov rcx,[base+H]` or
+/// `lea r,[base+H]; mov rcx,[r]`.
+fn hasher_argument(body: &[Instruction], index: usize, by_value: bool) -> Option<(Register, usize)> {
+    if !by_value {
+        let lea = body[index.saturating_sub(4)..index]
+            .iter()
+            .rev()
+            .find(|lea| lea.code() == Code::Lea_r64_m && lea.op0_register() == Register::RCX && is_mem(lea))?;
+        return Some((lea.memory_base(), lea.memory_displacement64() as usize));
+    }
+    let set = code::last_write(body, index, Register::RCX).filter(|&set| set + 4 >= index)?;
+    let load = &body[set];
+    if load.code() != Code::Mov_r64_rm64 || !is_mem(load) {
+        return None;
+    }
+    if load.memory_displacement64() != 0 {
+        return Some((load.memory_base(), load.memory_displacement64() as usize));
+    }
+    let lea = &body[code::last_write(body, set, load.memory_base())?];
+    (lea.code() == Code::Lea_r64_m && is_mem(lea)).then(|| (lea.memory_base(), lea.memory_displacement64() as usize))
 }
 
 /// The map entry function at `function` (2.0.101652):
@@ -551,11 +591,32 @@ fn global_loaders(image: &Image, targets: &[usize]) -> HashMap<usize, HashSet<us
     found
 }
 
-/// The global `mov rcx,[rip+K]` of the hash at `function` reads. The hash
-/// is a leaf with no unwind data, so its bytes are matched as found.
+/// The global `mov rcx,[rip+K]` of the hash at `function` reads, an
+/// [`ID_HASH`] or a [`VALUE_HASH`]. The hash is a leaf with no unwind data,
+/// so its bytes are matched as found.
 fn hash_multiplier(image: &Image, function: usize) -> Option<usize> {
     let bytes = image.read(function, ID_HASH.span())?;
-    ID_HASH.matches(bytes).then(|| image.rel32(function + 9)).flatten()
+    (ID_HASH.matches(bytes) || VALUE_HASH.matches(bytes)).then(|| image.rel32(function + 9)).flatten()
+}
+
+/// Whether the member update at `function` hashes with the multiplier
+/// whose global is `global`, as the lookups here do for its servers and
+/// members too: it, or a function it calls, reads the global or is a hash
+/// reading it. Copies of the hash with another global hash other maps
+/// (2.0.101989's [`ID_HASH`]).
+fn hashes_with(image: &Image, function: usize, global: usize) -> bool {
+    let mut functions = vec![function];
+    functions.extend(code::call_targets(image, function).unwrap_or_default());
+    functions.sort_unstable();
+    functions.dedup();
+    functions.into_iter().any(|function| {
+        hash_multiplier(image, function) == Some(global)
+            || code::function(image, function).is_some_and(|body| {
+                body.iter().any(|load| {
+                    load.code() == Code::Mov_r64_rm64 && load.is_ip_rel_memory_operand() && load.ip_rel_memory_address() as usize == global
+                })
+            })
+    })
 }
 
 /// The length a name is given with after its `lea`: `mov r8d, len`
@@ -1409,13 +1470,15 @@ mod tests {
                 continue;
             }
             assert_eq!((layout.member_entry, layout.member_key, layout.member_roles), (0xf0, 0xe8, 0x38));
-            assert_eq!((layout.role_bucket, layout.role.id, layout.role.name, layout.role.position), (0xa0, 0x38, 0x28, 0x90));
-            assert_eq!((layout.role.color, layout.role.permissions, layout.guild_id, layout.owner), (0x8c, 0x40, 0x290, 0x298));
-            assert!([0x5fc8, 0x6340].contains(&layout.channels), "{:#x}", layout.channels);
+            assert_eq!((layout.role_bucket, layout.role.id, layout.role.name, layout.role.position), (0x98, 0x20, 0x10, 0x88));
+            assert_eq!((layout.role.color, layout.role.permissions, layout.guild_id, layout.owner), (0x84, 0x28, 0x1a8, 0x1b8));
+            // 2.0.101652's, 2.0.101989's.
+            assert!([0x5510, 0x5fb0].contains(&layout.channels), "{:#x}", layout.channels);
+            assert_eq!(layout.channels_bucket, 0x20);
             let properties = layout.properties;
-            assert_eq!((properties.name, properties.icon, properties.description), (0x280, Some(0xc8), Some(0x140)));
-            assert_eq!((properties.premium_tier, properties.verification_level), (Some(0x2b3), Some(0x2b7)));
-            assert_eq!(properties.premium_subscription_count, Some(0x270));
+            assert_eq!((properties.name, properties.icon, properties.description), (0x198, Some(0xc0), Some(0x138)));
+            assert_eq!((properties.premium_tier, properties.verification_level), (Some(0x1fb), Some(0x1ff)));
+            assert_eq!(properties.premium_subscription_count, Some(0x188));
         }
     }
 }

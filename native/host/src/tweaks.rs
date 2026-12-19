@@ -135,7 +135,7 @@ pub(crate) fn search_needles() -> Vec<&'static [u8]> {
 /// Static code patterns used across tweaks, pre-scanned in a single pass by
 /// [`Sites::find`].
 pub(crate) fn search_patterns() -> Vec<protoncord_hook::Pattern> {
-    let mut patterns = vec![crate::client::NO_F1_KEY_TEST, crate::members::ID_HASH];
+    let mut patterns = vec![crate::client::NO_F1_KEY_TEST, crate::members::ID_HASH, crate::members::VALUE_HASH];
     patterns.extend(crate::client::MULTI_VOICE_LOCKS);
     patterns
 }
