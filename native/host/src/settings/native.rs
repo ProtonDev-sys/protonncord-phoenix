@@ -98,13 +98,15 @@ fn index_of(body: &[Instruction], address: usize) -> Option<usize> {
 /// to the next with it, where it used an inline `rep movsb` before.
 const MEMCPY: Pattern = Pattern::new("48 8B C1 4C 8D 15 ?? ?? ?? ?? 49 83 F8 0F");
 
+/// Whether the function at `function` is the C runtime's `memcpy`.
+fn is_memcpy(image: &Image, function: usize) -> bool {
+    image.read(function, MEMCPY.span()).is_some_and(|bytes| MEMCPY.matches(bytes))
+}
+
 /// The calls of `body` but those to `memcpy`: what builds a control,
 /// without the moves between its builders.
 fn builder_calls(image: &Image, body: &[Instruction]) -> Vec<Call> {
-    code::calls(body)
-        .into_iter()
-        .filter(|call| !image.read(call.target, MEMCPY.span()).is_some_and(|bytes| MEMCPY.matches(bytes)))
-        .collect()
+    code::calls(body).into_iter().filter(|call| !is_memcpy(image, call.target)).collect()
 }
 
 /// How many bytes the function moves out as its result: the count of its
@@ -296,11 +298,15 @@ pub(crate) fn find_state_new(image: &Image) -> Result<usize, String> {
     // makers of an empty state, and called by nearly every other maker
     // besides; a closure of one maker's own is called by that maker's
     // copies alone, and what clones an entity takes no third argument.
+    // Since 2.0.101989 a maker whose closure is large copies it out of its
+    // third argument with `memcpy` (`memcpy(&mut local, closure, size)`),
+    // and most makers call `memcpy` to move the state they made: it is no
+    // `FieldState::new`.
     let handed: std::collections::HashSet<usize> = makers
         .iter()
         .flat_map(|(_, body)| passes_third(body))
         .map(|call| call.target)
-        .filter(|&target| protoncord_hook::arguments::arguments(image, target) == Some(3))
+        .filter(|&target| !is_memcpy(image, target) && protoncord_hook::arguments::arguments(image, target) == Some(3))
         .collect();
     let mut built: HashMap<usize, usize> = HashMap::new();
     for (_, body) in &makers {
