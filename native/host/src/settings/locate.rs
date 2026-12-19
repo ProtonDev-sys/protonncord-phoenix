@@ -109,6 +109,7 @@ const BLOCKED_MESSAGES: &[&[u8]] = &[
     crate::blocked_messages::RECEIVE_MESSAGE_ANCHOR,
     crate::blocked_messages::RELATIONSHIP_ADD_ANCHOR,
     crate::blocked_messages::USER_POPOUT_ANCHOR,
+    crate::blocked_messages::USER_OVERFLOW_ANCHOR,
     crate::blocked_messages::USER_SERIALIZE_ANCHOR,
     crate::blocked_messages::USER_BOT_ANCHOR,
     crate::blocked_messages::SOUND_MESSAGE_ANCHOR,
