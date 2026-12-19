@@ -67,7 +67,7 @@ fn a_waiting_update_is_installed_before_the_runtime_in_use_is_read() {
     fs::create_dir_all(&updates).unwrap();
     let setup = "ProtonnCord-Setup-9.9.9.exe";
     fs::copy(env!("CARGO_BIN_EXE_protoncord-router-fixture"), updates.join(setup)).unwrap();
-    fs::write(updates.join("ready.json"), format!(r#"{{"installer":"{setup}"}}"#)).unwrap();
+    fs::write(updates.join("ready.json"), format!(r#"{{"installer":"{setup}","version":"9.9.9"}}"#)).unwrap();
     fs::write(updates.join("failed.txt"), "ProtonnCord-Setup-9.9.8.exe").unwrap();
 
     let output = tree.0.join("fixture.json");

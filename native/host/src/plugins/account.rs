@@ -13,10 +13,10 @@ const CAPABILITY: &str = "account";
 
 /// The devices signed in to the account, as Discord's JSON.
 fn sessions_json() -> Result<String, Status> {
-    session::account().ok_or(INVALID_STATE)?;
+    session::account().ok_or_else(session::absent)?;
     let answer = session::json("GET", "/auth/sessions", None).map_err(|why| {
         if why == crate::send::SESSION_UNAVAILABLE {
-            return INVALID_STATE;
+            return session::absent();
         }
         crate::log("account", "WARN", &format!("cannot read the account's sessions: {why}"));
         ERROR

@@ -121,10 +121,25 @@ pub fn test_data() -> Result<PathBuf> {
         .map(|roaming| PathBuf::from(roaming).join("discord").join("phoenix").join("accounts.json"));
     let installed = std::iter::once(beside.clone()).chain(roaming).find(|path| path.is_file()).unwrap_or(beside);
     let accounts = data.join("accounts.json");
+    // The account the installed Phoenix opens on, which the checks act as.
+    let opened = fs::read(installed.with_file_name("session.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|session| session["user_id"].as_str().map(str::to_owned));
     // Copied each time: the user may have signed in to another account.
+    // Only that account is listed: since 2.0.101989 Phoenix signs every
+    // listed account in at the start, and the first session the host finds
+    // may then be another account's, which cannot open the test DM.
     match fs::read(&installed) {
-        Ok(bytes) => files::replace(&accounts, &bytes)
-            .map_err(|error| format!("cannot write {}: {error}", accounts.display()))?,
+        Ok(bytes) => {
+            let only = serde_json::from_slice::<Vec<Value>>(&bytes).ok().and_then(|listed| {
+                let one: Vec<&Value> =
+                    listed.iter().filter(|account| account["id"].as_str() == opened.as_deref()).take(1).collect();
+                (!one.is_empty()).then(|| serde_json::to_vec(&one).ok()).flatten()
+            });
+            files::replace(&accounts, only.as_deref().unwrap_or(&bytes))
+                .map_err(|error| format!("cannot write {}: {error}", accounts.display()))?
+        }
         Err(error) if accounts.is_file() => {
             eprintln!("keeping the test Phoenix's accounts: cannot read {}: {error}", installed.display());
         }
@@ -137,14 +152,10 @@ pub fn test_data() -> Result<PathBuf> {
     }
     // Which of the accounts the window opens on: without it Phoenix signs
     // the account in in the background and shows "Choose an account".
-    let active = fs::read(installed.with_file_name("session.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|session| session["user_id"].as_str().map(str::to_owned))
-        .or_else(|| {
-            let listed: Value = serde_json::from_slice(&fs::read(&accounts).ok()?).ok()?;
-            listed[0]["id"].as_str().map(str::to_owned)
-        });
+    let active = opened.or_else(|| {
+        let listed: Value = serde_json::from_slice(&fs::read(&accounts).ok()?).ok()?;
+        listed[0]["id"].as_str().map(str::to_owned)
+    });
     if let Some(active) = active {
         let session = data.join("session.json");
         let bytes = serde_json::to_vec(&serde_json::json!({ "user_id": active })).map_err(|error| error.to_string())?;

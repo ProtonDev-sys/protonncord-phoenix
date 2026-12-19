@@ -3,12 +3,18 @@
 //!
 //! Before opening a masked link, Phoenix asks whether its domain (or, for a
 //! link to an application, its protocol) is trusted. Each question is a
-//! function `fn(ops, &str) -> bool` that reads the trusted lists kept in
+//! function `fn(ops, &str, ..) -> bool` that reads the trusted lists kept in
 //! local storage under `libdiscord.masked_link.trusted`; the dialog's
 //! "Trust ... links from now on" first asks the same question, then adds to
 //! the list. The tweak finds both questions through that key (see
 //! [`questions`]). While a plugin asks, both answer yes. The trusted lists
 //! are never changed.
+//!
+//! Since 2.0.101989 the domain question takes a fourth argument, a function
+//! it calls through Control Flow Guard. A detour that passed on three left
+//! whatever was in R9 there, and opening a link ended Discord with a CFG
+//! fail-fast. The detours pass on four, and [`protoncord_hook::detour!`]
+//! refuses the hook if a later build reads more.
 
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
@@ -42,7 +48,7 @@ pub(super) const CLIENT: ClientTweak = ClientTweak {
 static ON: AtomicBool = AtomicBool::new(false);
 static ORIGINALS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-type Question = unsafe extern "C" fn(*const c_void, *const u8, usize) -> bool;
+type Question = unsafe extern "C" fn(*const c_void, *const u8, usize, usize) -> bool;
 
 /// The `&'static str`s (pointer and length) that name the key.
 fn key_strings(image: &Image) -> Vec<usize> {
@@ -161,30 +167,31 @@ fn reads_the_key(image: &Image, start: usize) -> bool {
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let entries: [usize; 2] = [domain_entry as *const () as usize, protocol_entry as *const () as usize];
+    let entries = [protoncord_hook::detour!(domain_entry, 4), protoncord_hook::detour!(protocol_entry, 4)];
     for (index, (&site, entry)) in sites.iter().zip(entries).enumerate() {
         // SAFETY: the caller guarantees no thread runs the question; the
-        // detour takes and gives its arguments as Phoenix's code does.
+        // detour passes on all four argument registers, and the hook is
+        // refused if the question reads more.
         let original = unsafe { protoncord_hook::hook(image, site, entry)? };
         ORIGINALS[index].store(original, Ordering::Release);
     }
     Ok(())
 }
 
-unsafe extern "C" fn domain_entry(ops: *const c_void, text: *const u8, len: usize) -> bool {
-    unsafe { answer(0, ops, text, len) }
+unsafe extern "C" fn domain_entry(ops: *const c_void, text: *const u8, len: usize, fourth: usize) -> bool {
+    unsafe { answer(0, ops, text, len, fourth) }
 }
 
-unsafe extern "C" fn protocol_entry(ops: *const c_void, text: *const u8, len: usize) -> bool {
-    unsafe { answer(1, ops, text, len) }
+unsafe extern "C" fn protocol_entry(ops: *const c_void, text: *const u8, len: usize, fourth: usize) -> bool {
+    unsafe { answer(1, ops, text, len, fourth) }
 }
 
 /// Phoenix's answer, or yes while a plugin asks.
-unsafe fn answer(index: usize, ops: *const c_void, text: *const u8, len: usize) -> bool {
+unsafe fn answer(index: usize, ops: *const c_void, text: *const u8, len: usize, fourth: usize) -> bool {
     // SAFETY: the trampoline is installed before the hook can be reached.
     let original: Question = unsafe { std::mem::transmute(ORIGINALS[index].load(Ordering::Acquire)) };
-    // SAFETY: Phoenix's own arguments, passed on unchanged.
-    let trusted = unsafe { original(ops, text, len) };
+    // SAFETY: Phoenix's own arguments, all four passed on unchanged.
+    let trusted = unsafe { original(ops, text, len, fourth) };
     if trusted || !ON.load(Ordering::Relaxed) {
         return trusted;
     }
@@ -199,3 +206,44 @@ fn apply(value: Option<&str>) {
     ON.store(value.is_some(), Ordering::Relaxed);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arguments the detours take and pass on: `ops`, the text, its
+    /// length, and the domain question's fourth (the protocol question
+    /// ignores it).
+    const ARGUMENTS: usize = 4;
+
+    /// Both questions are found on every Windows build, and neither reads
+    /// more arguments than the detours pass on: 2.0.101989's domain
+    /// question read a fourth, and three passed on ended Discord when a
+    /// link was opened.
+    #[test]
+    fn finds_both_questions_and_passes_on_their_arguments() {
+        let mut builds: Vec<_> = protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").collect();
+        for (version, path) in protoncord_hook::builds::windows_history() {
+            if !builds.iter().any(|(_, other)| *other == path) {
+                builds.push((format!("win-x64/{version}"), path));
+            }
+        }
+        let installed = protoncord_hook::location::installed().filter(|path| path.is_file());
+        let candidate = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from);
+        for (name, path) in [("installed", installed), ("candidate", candidate)] {
+            if let Some(path) = path {
+                builds.push((name.to_owned(), path));
+            }
+        }
+        for (target, path) in builds {
+            let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
+            let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|error| panic!("{target}: {error}"));
+            check(&image, &sites).unwrap_or_else(|error| panic!("{target}: {error}"));
+            for (name, &site) in ["domain", "protocol"].iter().zip(&sites) {
+                let takes = protoncord_hook::arguments::arguments(&image, site)
+                    .unwrap_or_else(|| panic!("{target}: cannot read the arguments of the {name} question"));
+                assert!(takes <= ARGUMENTS, "{target}: the {name} question takes {takes} arguments, its detour passes on {ARGUMENTS}");
+                eprintln!("{target}: {name} question {:x} takes {takes}", site - image.base());
+            }
+        }
+    }
+}

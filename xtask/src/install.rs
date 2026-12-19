@@ -169,9 +169,11 @@ pub fn plugin(name: &str) -> Result {
     if !source.join("plugin.json").is_file() {
         return Err(format!("{} has no plugin.json", source.display()));
     }
-    // The plugin, and the programs that come with it if it has any.
+    // The plugin, and the programs that come with it if it has any; with
+    // `PROTONCORD_PREBUILT`, as built elsewhere into `target\release`.
+    let prebuilt = std::env::var_os("PROTONCORD_PREBUILT").is_some();
     for manifest in [source.join("Cargo.toml"), source.join("server").join("Cargo.toml")] {
-        if manifest.is_file() {
+        if manifest.is_file() && !prebuilt {
             files::cargo(&["build", "--release", "--manifest-path", &manifest.to_string_lossy()])?;
         }
     }

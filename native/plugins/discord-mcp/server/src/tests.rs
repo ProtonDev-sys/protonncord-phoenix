@@ -2,7 +2,7 @@
 //! Discord, no ProtonnCord, no network.
 
 use crate::{
-    Context, Fetched, VERSION, Web, call_tool,
+    Context, Fetched, Files, VERSION, Web, call_tool,
     json::{self},
     proto::{
         self, Field, Wire,
@@ -117,7 +117,7 @@ impl Stand {
             }
         });
         let files: Arc<FileServers> = Arc::default();
-        let context = Context { folder, web: Box::new(Shared(files.clone())), timeout: Duration::from_secs(20) };
+        let context = Context { folder, secret: None, files: Files::Any, web: Box::new(Shared(files.clone())), timeout: Duration::from_secs(20) };
         Self { context, asked, files, stop, plugin: Some(plugin) }
     }
 
@@ -194,7 +194,13 @@ fn a_refusal_is_the_tools_error_and_silence_is_explained() {
     assert!(stand.context.bridge_within("status", json!({}), Duration::from_millis(150)).unwrap_err().contains("not running"));
     assert_eq!(stand.left_in("requests"), 0);
     // Before the plugin first ran there is no secret to ask it with.
-    let nowhere = Context { folder: stand.context.folder.join("nowhere"), web: Box::new(Shared(Arc::default())), timeout: Duration::from_secs(1) };
+    let nowhere = Context {
+        folder: stand.context.folder.join("nowhere"),
+        secret: None,
+        files: Files::Any,
+        web: Box::new(Shared(Arc::default())),
+        timeout: Duration::from_secs(1),
+    };
     assert!(nowhere.bridge("status", json!({})).unwrap_err().contains("has not run yet"));
 }
 
@@ -324,6 +330,52 @@ fn a_message_is_sent_with_its_reply_files_and_no_surprise() {
     assert!(refused(stand.result("discord_send_message", json!({ "channel_id": CHANNEL, "files": [missing] }))).contains("no file"));
     // Neither asked Discord for anything.
     assert_eq!(stand.api_calls().len(), 2);
+}
+
+#[test]
+fn an_agent_not_let_at_this_computers_files_sends_only_what_it_downloaded() {
+    let (slots, messages) = (format!("POST /channels/{CHANNEL}/attachments"), format!("POST /channels/{CHANNEL}/messages"));
+    let mut stand = Stand::discord(move |route, asked, _| {
+        if route == slots {
+            let attachments: Vec<Value> = json::items(&asked["body"]["files"])
+                .iter()
+                .map(|file| json!({ "id": file["id"], "upload_url": "https://uploads.example/f", "upload_filename": "up/f" }))
+                .collect();
+            return Some(json!({ "attachments": attachments }));
+        }
+        (route == messages).then(|| json!({ "id": "99", "channel_id": CHANNEL, "type": 0, "author": { "id": "7" }, "attachments": [] }))
+    });
+    stand.context.files = Files::Downloads;
+    let elsewhere = stand.context.folder.join("note.txt");
+    fs::write(&elsewhere, "hello").unwrap();
+    let downloads = stand.context.folder.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let downloaded = downloads.join("1-000001-c.png");
+    fs::write(&downloaded, [1, 2, 3]).unwrap();
+    let send = |file: &std::path::Path| {
+        stand.result("discord_send_message", json!({ "channel_id": CHANNEL, "files": [file.to_string_lossy()] }))
+    };
+    assert!(refused(send(&elsewhere)).contains("not let this agent at the files"));
+    // Nor by a way out of the downloads folder.
+    assert!(refused(send(&downloads.join("..").join("note.txt"))).contains("not let this agent at the files"));
+    let image = stand.context.folder.join("e.png");
+    fs::write(&image, [1, 2, 3]).unwrap();
+    let emoji = stand.result("discord_manage_emoji", json!({ "server_id": SERVER, "name": "x", "file": image.to_string_lossy() }));
+    assert!(refused(emoji).contains("not let this agent at the files"));
+    assert!(stand.api_calls().is_empty(), "nothing was asked of Discord");
+    assert_eq!(send(&downloaded).unwrap()["id"], "99");
+}
+
+#[test]
+fn a_secret_given_is_asked_with_in_place_of_the_folders() {
+    let mut stand = Stand::new(|_, _| Ok(json!({ "plugin": "0.5.0" })));
+    stand.context.secret = Some("g".repeat(64));
+    assert_eq!(stand.context.bridge("status", json!({})).unwrap()["plugin"], "0.5.0");
+    assert_eq!(stand.asked()[0]["secret"], "g".repeat(64));
+    // With none given, the folder's.
+    stand.context.secret = None;
+    stand.context.bridge("status", json!({})).unwrap();
+    assert_eq!(stand.asked()[1]["secret"], secret());
 }
 
 #[test]

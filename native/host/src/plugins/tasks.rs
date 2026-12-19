@@ -9,6 +9,10 @@
 //! Revoked/cancelled `drop_user` destructors run on dedicated teardown capacity
 //! outside the normal worker queue so another plugin's busy normal workers can
 //! never delay or fault a healthy plugin's drain.
+//!
+//! A task may block for long (a program run, a dialog the user has open), so
+//! when every worker is busy a new task gets a worker of its own, up to
+//! [`MAX_WORKERS`]: one plugin's long task never holds up another's.
 
 use super::generation::{
     Generation, QueuedCleanupGuard, catch_plugin_status, catch_plugin_void,
@@ -30,6 +34,8 @@ use std::{
 };
 
 const DEFAULT_WORKERS: usize = 2;
+/// The most workers there are at once, the extra ones included.
+const MAX_WORKERS: usize = 64;
 const TEARDOWN_WORKERS: usize = 1;
 /// Maximum total teardown threads (base + on-demand overflow if another
 /// plugin's `drop_user` stalls a teardown thread).
@@ -75,6 +81,9 @@ struct SchedulerState {
     drop_queue: VecDeque<DropItem>,
     teardown_workers: usize,
     busy_teardown_workers: usize,
+    /// The workers there are, and those running a task.
+    workers: usize,
+    busy_workers: usize,
     timers: BinaryHeap<Reverse<TimerFire>>,
 }
 
@@ -109,6 +118,8 @@ impl TaskScheduler {
                     drop_queue: VecDeque::new(),
                     teardown_workers: 0,
                     busy_teardown_workers: 0,
+                    workers: 0,
+                    busy_workers: 0,
                     timers: BinaryHeap::new(),
                 }),
                 work_ready: Condvar::new(),
@@ -137,9 +148,10 @@ impl TaskScheduler {
             let worker = thread::Builder::new()
                 .name(format!("protoncord-worker-{index}"))
                 .stack_size(256 * 1024)
-                .spawn(move || worker_loop(worker_inner))
+                .spawn(move || worker_loop(worker_inner, false))
                 .map_err(|_| protoncord_phoenix_api::ERROR)?;
             threads.push(worker);
+            self.inner.state.lock().unwrap_or_else(PoisonError::into_inner).workers += 1;
         }
 
         let mut spawned_teardown = 0usize;
@@ -203,8 +215,7 @@ impl TaskScheduler {
                 timer_sequence: 0,
             },
         );
-        state.work_queue.push_back(op);
-        self.inner.work_ready.notify_one();
+        queue_work(&self.inner, &mut state, op);
         Ok(op)
     }
 
@@ -291,8 +302,7 @@ impl TaskScheduler {
             },
         );
         if delay.is_zero() {
-            state.work_queue.push_back(op);
-            self.inner.work_ready.notify_one();
+            queue_work(&self.inner, &mut state, op);
         } else {
             state.timers.push(Reverse(TimerFire {
                 deadline,
@@ -503,8 +513,7 @@ fn timer_loop(inner: Arc<SchedulerInner>) {
             if let Some(entry) = state.ops.get_mut(&fired.op) {
                 entry.timer_sequence = entry.timer_sequence.wrapping_add(1);
             }
-            state.work_queue.push_back(fired.op);
-            inner.work_ready.notify_one();
+            queue_work(&inner, &mut state, fired.op);
             continue;
         }
         let wait = next.deadline - now;
@@ -569,14 +578,40 @@ fn teardown_loop(inner: Arc<SchedulerInner>, overflow: bool) {
     }
 }
 
-fn worker_loop(inner: Arc<SchedulerInner>) {
+/// Queues `op` for a worker, and starts another worker when every one
+/// there is is busy.
+fn queue_work(inner: &Arc<SchedulerInner>, state: &mut SchedulerState, op: PcOp) {
+    state.work_queue.push_back(op);
+    if state.workers > 0 && state.busy_workers + state.work_queue.len() > state.workers && state.workers < MAX_WORKERS {
+        let extra = Arc::clone(inner);
+        let started = thread::Builder::new()
+            .name("protoncord-worker-extra".into())
+            .stack_size(256 * 1024)
+            .spawn(move || worker_loop(extra, true));
+        if started.is_ok() {
+            state.workers += 1;
+        }
+    }
+    inner.work_ready.notify_one();
+}
+
+/// Runs queued tasks. An `extra` worker ends once it has had nothing to do
+/// for a while.
+fn worker_loop(inner: Arc<SchedulerInner>, extra: bool) {
     let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         while state.work_queue.is_empty() && !state.shutdown {
-            state = inner
-                .work_ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            if !extra {
+                state = inner.work_ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            let (next, waited) =
+                inner.work_ready.wait_timeout(state, OVERFLOW_IDLE_TIMEOUT).unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if waited.timed_out() && state.work_queue.is_empty() && !state.shutdown {
+                state.workers -= 1;
+                return;
+            }
         }
         let Some(op) = state.work_queue.pop_front() else {
             if state.shutdown {
@@ -613,6 +648,7 @@ fn worker_loop(inner: Arc<SchedulerInner>) {
         entry.running = true;
         let callback = entry.callback;
         let user = entry.user;
+        state.busy_workers += 1;
         drop(state);
 
         let status = catch_plugin_status(|| {
@@ -621,6 +657,7 @@ fn worker_loop(inner: Arc<SchedulerInner>) {
         });
 
         state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.busy_workers -= 1;
         let mut panicked_info: Option<(String, Option<Arc<Logger>>)> = None;
         if let Some(entry) = state.ops.get_mut(&op) {
             let repeat = entry
@@ -753,6 +790,40 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || {
             probe.runs.load(Ordering::SeqCst) == 1 && probe.drops.load(Ordering::SeqCst) == 1
         }));
+    }
+
+    /// Waits until as many tasks as were spawned all run at once.
+    unsafe extern "C" fn wait_for_all(user: *mut c_void, _op: PcOp) -> Status {
+        // SAFETY: user is a boxed Arc<(AtomicUsize, usize)>, kept by the test.
+        let (running, all) = unsafe { &**user.cast::<Arc<(AtomicUsize, usize)>>() };
+        running.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running.load(Ordering::SeqCst) < *all && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        OK
+    }
+
+    #[test]
+    fn tasks_that_block_do_not_hold_up_the_others() {
+        const TASKS: usize = 6;
+        let scheduler = TaskScheduler::new(2);
+        let generation = Generation::new();
+        let shared = Box::into_raw(Box::new(Arc::new((AtomicUsize::new(0), TASKS))));
+        let started = Instant::now();
+        for _ in 0..TASKS {
+            scheduler.spawn(&generation, "test.plugin", None, LANE_WORKER, wait_for_all, None, shared.cast()).unwrap();
+        }
+        // SAFETY: the box lives until here, after every task has run.
+        let running = unsafe { &*shared };
+        assert!(wait_until(Duration::from_secs(4), || running.0.load(Ordering::SeqCst) == TASKS));
+        assert!(started.elapsed() < Duration::from_secs(4), "six tasks ran at once on a pool of two");
+        let state = || scheduler.inner.state.lock().unwrap_or_else(PoisonError::into_inner).workers;
+        assert!(state() >= TASKS);
+        // The extra workers go once there is nothing for them to do (with time
+        // to spare when every other test runs too).
+        assert!(wait_until(OVERFLOW_IDLE_TIMEOUT + Duration::from_secs(20), || state() == 2));
+        drop(unsafe { Box::from_raw(shared) });
     }
 
     #[test]

@@ -34,7 +34,7 @@
 use crate::{code, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
-use protoncord_phoenix_api::{INVALID_ARGUMENT, OK, Status, UNSUPPORTED};
+use protoncord_phoenix_api::{INVALID_ARGUMENT, Status};
 use serde::Deserialize;
 use std::{
     cell::Cell,
@@ -181,25 +181,32 @@ pub(crate) fn features() -> Vec<(&'static str, Result<(), String>)> {
     ]
 }
 
-/// Replaces `owner`'s rules with `text`; empty removes them.
-pub(crate) fn set(owner: u64, text: &str) -> Status {
+/// Replaces `owner`'s rules with `text`; empty removes them. A rule this
+/// build has no place for is kept all the same, and only its hook would read
+/// it: the answer is what the rules need that is missing, and why.
+pub(crate) fn set(owner: u64, text: &str) -> Result<Vec<(&'static str, String)>, Status> {
     let rules = match parse(text) {
         Ok(rules) => rules,
         Err(why) => {
             crate::log("expressions", "WARN", &format!("rules a plugin gave cannot be read: {why}"));
-            return INVALID_ARGUMENT;
+            return Err(INVALID_ARGUMENT);
         }
     };
-    if rules.is_some_and(|rules| rules.no_server_emojis || rules.favorites_first)
-        && crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_err()
-    {
-        return UNSUPPORTED;
-    }
-    if rules.is_some_and(|rules| rules.gif_insert) && crate::picks::gif_available().is_err() {
-        return UNSUPPORTED;
-    }
-    if rules.is_some_and(|rules| rules.sticker_insert) && crate::picks::sticker_available().is_err() {
-        return UNSUPPORTED;
+    let mut missing = Vec::new();
+    if let Some(rules) = rules {
+        for (wanted, feature, status) in [
+            (
+                rules.no_server_emojis || rules.favorites_first,
+                "emoji autocomplete",
+                crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title),
+            ),
+            (rules.gif_insert, "GIF picks", crate::picks::gif_available()),
+            (rules.sticker_insert, "sticker picks", crate::picks::sticker_available()),
+        ] {
+            if let (true, Err(why)) = (wanted, status) {
+                missing.push((feature, why));
+            }
+        }
     }
     change(|all| match rules {
         Some(rules) => {
@@ -209,7 +216,7 @@ pub(crate) fn set(owner: u64, text: &str) -> Status {
             all.remove(&owner);
         }
     });
-    OK
+    Ok(missing)
 }
 
 /// Removes every rule `owner` gave.
@@ -231,7 +238,8 @@ fn change(edit: impl FnOnce(&mut BTreeMap<u64, Rules>)) {
     if FAVORITES_FIRST.swap(first, Ordering::AcqRel) != first {
         let what = if first == 1 { "puts favourite emojis first, as a plugin asked" } else { "keeps Phoenix's own order again" };
         crate::log("expressions", "INFO", &format!("emoji autocomplete {what}"));
-        if first == 1 {
+        // Only the autocomplete hook puts them first.
+        if first == 1 && crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_ok() {
             crate::favorites::refresh();
         }
     }
@@ -743,9 +751,12 @@ mod tests {
 
     #[test]
     fn rules_combine_and_go_with_their_plugin() {
-        assert_eq!(set(901, r#"{"emoji_autocomplete": {"servers": "none"}}"#) == OK, crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_ok());
-        assert_eq!(set(902, "{bad"), INVALID_ARGUMENT);
-        set(903, "{}");
+        // Kept on any build; one without the autocomplete says so.
+        let missing = set(901, r#"{"emoji_autocomplete": {"servers": "none"}}"#).expect("kept");
+        assert_eq!(missing.is_empty(), crate::tweaks::status(EMOJI_AUTOCOMPLETE_TWEAK.title).is_ok());
+        assert!(missing.iter().all(|(feature, why)| *feature == "emoji autocomplete" && !why.is_empty()));
+        assert_eq!(set(902, "{bad"), Err(INVALID_ARGUMENT));
+        assert_eq!(set(903, "{}"), Ok(Vec::new()));
         revoke(901);
         revoke(903);
         assert_eq!(NO_SERVERS.load(Ordering::Relaxed), 0);

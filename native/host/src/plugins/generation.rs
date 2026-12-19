@@ -10,7 +10,7 @@
 //! already-started callbacks and destructors (`in_flight`) so the host can
 //! distinguish pending queue work from started-and-stalled plugin code.
 
-use protoncord_phoenix_api::{ERROR, PLUGIN_PANICKED, Status};
+use protoncord_phoenix_api::{ERROR, OK, PLUGIN_PANICKED, Status};
 use std::{
     any::Any,
     fmt,
@@ -317,9 +317,60 @@ pub(crate) fn catch_boundary<T>(call: impl FnOnce() -> T) -> Option<T> {
 }
 
 /// Guards a host `extern "C"` entry point so a host panic never unwinds across
-/// the C ABI into a plugin.
-pub(crate) fn catch_host_status(call: impl FnOnce() -> Status) -> Status {
-    catch_boundary(call).unwrap_or(ERROR)
+/// the C ABI into a plugin. A call that does not answer `PC_OK` is kept as
+/// this thread's last [`Refusal`].
+pub(crate) fn catch_host_status<F: FnOnce() -> Status>(call: F) -> Status {
+    let status = catch_boundary(call).unwrap_or(ERROR);
+    if status != OK {
+        // The closure's type is named after the entry point it is in.
+        refused(Refusal { call: std::any::type_name::<F>(), interface: None, status });
+    }
+    status
+}
+
+/// The last host call on a thread that did not answer `PC_OK`. A plugin's
+/// `init` and `start` run on a thread that answers that plugin's calls, so
+/// when one fails with what a host call answered, the log can say which
+/// call it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// The host function, as `std::any::type_name` writes the closure in it.
+    call: &'static str,
+    /// The interface asked for, when the call was `get_interface`.
+    interface: Option<&'static str>,
+    pub(crate) status: Status,
+}
+
+thread_local! {
+    static REFUSED: std::cell::Cell<Option<Refusal>> = const { std::cell::Cell::new(None) };
+}
+
+fn refused(refusal: Refusal) {
+    // A thread being torn down has nobody left to tell.
+    let _ = REFUSED.try_with(|last| last.set(Some(refusal)));
+}
+
+/// Keeps that `get_interface` refused the interface `name`.
+pub(crate) fn refused_interface(name: &'static str, status: Status) {
+    refused(Refusal { call: "get_interface", interface: Some(name), status });
+}
+
+/// This thread's last refusal, forgotten as it is read.
+pub(crate) fn take_refusal() -> Option<Refusal> {
+    REFUSED.try_with(std::cell::Cell::take).ok().flatten()
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(interface) = self.interface {
+            return write!(formatter, "get_interface(\"{interface}\")");
+        }
+        // `crate::plugins::extensions::set_menu_items::{{closure}}` is
+        // `set_menu_items`; `host_` only says the function is the host's.
+        let path = self.call.split("::{{closure}}").next().unwrap_or(self.call);
+        let name = path.rsplit("::").next().unwrap_or(path);
+        formatter.write_str(name.strip_prefix("host_").unwrap_or(name))
+    }
 }
 
 /// Guards a status-returning call into plugin code.
@@ -434,5 +485,29 @@ mod tests {
         assert_eq!(generation.wait_drained(Duration::from_millis(200)), Ok(()));
         assert_eq!(generation.phase(), Phase::Draining);
         driver.join().unwrap();
+    }
+
+    /// Named as the host's entry points are.
+    fn host_settings_set_handler() -> Status {
+        catch_host_status(|| protoncord_phoenix_api::DENIED)
+    }
+
+    #[test]
+    fn a_refused_call_is_kept_by_name_until_it_is_read() {
+        let _ = take_refusal();
+        assert_eq!(catch_host_status(|| OK), OK);
+        assert_eq!(take_refusal(), None);
+        let status = host_settings_set_handler();
+        let refusal = take_refusal().expect("kept");
+        assert_eq!((refusal.to_string(), refusal.status), ("settings_set_handler".to_owned(), status));
+        assert_eq!(take_refusal(), None);
+        // A later refusal replaces it; a lookup names the interface.
+        host_settings_set_handler();
+        refused_interface("protoncord.settings", protoncord_phoenix_api::UNSUPPORTED);
+        assert_eq!(take_refusal().unwrap().to_string(), "get_interface(\"protoncord.settings\")");
+        // Each thread keeps its own.
+        host_settings_set_handler();
+        assert_eq!(thread::spawn(take_refusal).join().unwrap(), None);
+        assert!(take_refusal().is_some());
     }
 }

@@ -254,13 +254,25 @@ pub(super) unsafe extern "C" fn desktop_run(
         if exit_code.is_null() || output.is_null() {
             return INVALID_ARGUMENT;
         }
-        let (Ok(program), Ok(arguments), Ok(input), Ok(environment)) = (
+        let (Ok(program), Ok(arguments), Ok(input), Ok(environment), Ok(output_file)) = (
             pc_str(request.program, "program"),
             pc_str(request.arguments, "arguments"),
             pc_bytes(request.input),
             pc_str(request.environment, "environment"),
+            pc_str(request.output_file, "output file"),
         ) else {
             return INVALID_ARGUMENT;
+        };
+        // One of the plugin's own files, by its name there and nothing more.
+        let output_file = match output_file {
+            "" => None,
+            name => {
+                let mut parts = Path::new(name).components();
+                if !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) || name.contains(':') {
+                    return INVALID_ARGUMENT;
+                }
+                Some(context.data_dir.join(name))
+            }
         };
         if !protoncord_sandbox::grants::valid_program(program)
             || arguments.len() > MAX_RUN_ARGUMENTS
@@ -287,6 +299,7 @@ pub(super) unsafe extern "C" fn desktop_run(
             &environment,
             input,
             &context.data_dir,
+            output_file.as_deref(),
             request.timeout_ms,
             request.max_output,
         );

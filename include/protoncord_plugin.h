@@ -1164,6 +1164,7 @@ typedef struct pc_presence_api_v1 {
 #define PC_MAX_CHAT_EDIT 16384u
 #define PC_MESSAGE_FLAG_SUPPRESS_EMBEDS 4u
 #define PC_MAX_CHAT_HISTORY 50u
+#define PC_MAX_LOCAL_TEXT 4000u
 typedef struct pc_chat_api_v1 {
     uint32_t struct_size;
     uint32_t version;
@@ -1181,7 +1182,21 @@ typedef struct pc_chat_api_v1 {
      * "mentions", "sort_order" and "offset"; writes {"total_results",
      * "messages"}. Needs messages: read. */
     pc_status (PC_CALL *search)(void *context, uint64_t channel, pc_str query, const pc_text_sink_v1 *sink);
+    /* Appended in 1.9 after search. Shows a message in channel that only
+     * this client has, as Discord shows an app's answer for the user alone
+     * ("Only you can see this", with Dismiss); Discord never gets it. local
+     * is a JSON object with "content" (1 to PC_MAX_LOCAL_TEXT bytes) and
+     * optionally "name", who it is shown from (1 to 32 characters; the
+     * plugin's name otherwise). Writes its ID. update_local gives one of
+     * the plugin's local messages new "content" and/or "name"; hide_local
+     * takes it away. All need messages: display; PC_NOT_FOUND for a message
+     * the host does not know, PC_DENIED for another plugin's, PC_UNSUPPORTED
+     * on a build whose gateway handlers were not found. */
+    pc_status (PC_CALL *show_local)(void *context, uint64_t channel, pc_str local, uint64_t *message);
+    pc_status (PC_CALL *update_local)(void *context, uint64_t channel, uint64_t message, pc_str local);
+    pc_status (PC_CALL *hide_local)(void *context, uint64_t channel, uint64_t message);
 } pc_chat_api_v1;
+#define PC_MAX_LOCAL_TEXT 4000u
 
 /* Lookup "protoncord.sound" (since 1.9) with the "sound" capability: short
  * sounds played through Phoenix. play decodes a WAV (PCM or float) or MP3
@@ -1452,9 +1467,17 @@ typedef struct pc_run_request_v1 {
                           * a _ (GROK_HOME for "grok"). Appended to the first
                           * request, of PC_RUN_REQUEST_FIRST_SIZE bytes: a
                           * host reads it when struct_size covers it. */
+    pc_str output_file;  /* A file in the plugin's data folder, by its name
+                          * there, that gets what the program prints as it
+                          * prints it, to read while it runs; empty for none.
+                          * Made empty when the run starts and left when it
+                          * ends. Appended to the request of
+                          * PC_RUN_REQUEST_SECOND_SIZE bytes: a host from
+                          * before it writes no such file. */
 } pc_run_request_v1;
 #define PC_RUN_REQUEST_FIRST_SIZE 64u
-#define PC_MAX_RUN_TIMEOUT_MS 300000u
+#define PC_RUN_REQUEST_SECOND_SIZE 80u
+#define PC_MAX_RUN_TIMEOUT_MS 1800000u
 #define PC_MAX_RUN_ARGUMENTS 16384u
 #define PC_MAX_RUN_ENVIRONMENT 4096u
 #define PC_MAX_RUN_ERRORS 65536u /* What of its error output is kept. */
@@ -1657,7 +1680,7 @@ static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 lay
 static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-static_assert(sizeof(pc_run_request_v1) == 80, "unexpected pc_run_request_v1 layout");
+static_assert(sizeof(pc_run_request_v1) == 96, "unexpected pc_run_request_v1 layout");
 static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
 static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
@@ -1683,7 +1706,7 @@ static_assert(sizeof(pc_member_list_api_v1) == 32, "unexpected pc_member_list_ap
 static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
-static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
+static_assert(sizeof(pc_chat_api_v1) == 72, "unexpected pc_chat_api_v1 layout");
 static_assert(sizeof(pc_actions_api_v1) == 64, "unexpected pc_actions_api_v1 layout");
 static_assert(sizeof(pc_audio_api_v1) == 40, "unexpected pc_audio_api_v1 layout");
 static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");
@@ -1720,7 +1743,7 @@ _Static_assert(sizeof(pc_secrets_api_v1) == 32, "unexpected pc_secrets_api_v1 la
 _Static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 layout");
 _Static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 _Static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
-_Static_assert(sizeof(pc_run_request_v1) == 80, "unexpected pc_run_request_v1 layout");
+_Static_assert(sizeof(pc_run_request_v1) == 96, "unexpected pc_run_request_v1 layout");
 _Static_assert(sizeof(pc_desktop_api_v1) == 104, "unexpected pc_desktop_api_v1 layout");
 _Static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 _Static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
@@ -1746,7 +1769,7 @@ _Static_assert(sizeof(pc_member_list_api_v1) == 32, "unexpected pc_member_list_a
 _Static_assert(sizeof(pc_profiles_api_v1) == 32, "unexpected pc_profiles_api_v1 layout");
 _Static_assert(sizeof(pc_navigation_api_v1) == 40, "unexpected pc_navigation_api_v1 layout");
 _Static_assert(sizeof(pc_presence_api_v1) == 40, "unexpected pc_presence_api_v1 layout");
-_Static_assert(sizeof(pc_chat_api_v1) == 48, "unexpected pc_chat_api_v1 layout");
+_Static_assert(sizeof(pc_chat_api_v1) == 72, "unexpected pc_chat_api_v1 layout");
 _Static_assert(sizeof(pc_actions_api_v1) == 64, "unexpected pc_actions_api_v1 layout");
 _Static_assert(sizeof(pc_audio_api_v1) == 40, "unexpected pc_audio_api_v1 layout");
 _Static_assert(sizeof(pc_sound_api_v1) == 48, "unexpected pc_sound_api_v1 layout");

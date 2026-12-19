@@ -209,8 +209,22 @@ pub fn plugin(files: &[(&str, &[u8])], plugins: &Path, approve: bool) -> Result<
     }
     let bytes = file(&library).ok_or_else(|| format!("the plugin {id} came without {library}"))?;
     let destination = plugins.join(&id);
+    let data = plugins.parent().ok_or("the plugins folder has no parent")?.join("data");
+    let read = |folder: &Path| fs::read(folder.join("plugin.json")).ok().and_then(|text| object(&text, "").ok());
+    // A plugin renamed since it was installed is the same plugin: it is on
+    // if it was, with what the user allowed it, and the old folder goes.
+    // Its data is moved by the host, once nothing has it open.
+    let mut installed = read(&destination);
+    for old in protoncord_sandbox::grants::former_ids(&id) {
+        let folder = plugins.join(old);
+        if installed.is_none() {
+            installed = read(&folder);
+        }
+        protoncord_sandbox::grants::adopt(&data, old, &id).map_err(|error| format!("cannot give {id} what {old} was allowed: {error}"))?;
+        let _ = fs::remove_dir_all(&folder);
+    }
     fs::create_dir_all(&destination).map_err(|error| told("create", &destination, error))?;
-    if let Some(installed) = fs::read(destination.join("plugin.json")).ok().and_then(|text| object(&text, "").ok()) {
+    if let Some(installed) = installed {
         // A manifest without the switch is one that is on.
         manifest.insert("enabled".into(), installed.get("enabled").cloned().unwrap_or(Value::Bool(true)));
     }
@@ -238,7 +252,6 @@ pub fn plugin(files: &[(&str, &[u8])], plugins: &Path, approve: bool) -> Result<
         replace_program(&target, bytes).map_err(|error| told("write", &target, error))?;
     }
     if approve {
-        let data = plugins.parent().ok_or("the plugins folder has no parent")?.join("data");
         let text = String::from_utf8_lossy(manifest_bytes);
         protoncord_sandbox::grants::approve_manifest_text(&data, &text)
             .map_err(|error| format!("cannot approve {id}: {error}"))?;
@@ -565,6 +578,25 @@ mod tests {
             assert!(plugin(&[("plugin.json", manifest.as_bytes()), ("x.dll", b"x")], &plugins, false).is_err(), "{id}");
         }
         assert!(plugin(&[("plugin.json", br#"{"id":"a.b","library":"..\\x.dll"}"#)], &plugins, false).is_err());
+        clean(&places);
+    }
+
+    #[test]
+    fn a_renamed_plugin_is_installed_as_the_one_it_was() {
+        let places = places("renamed");
+        let plugins = places.home.join("plugins");
+        let data = places.home.join("data");
+        let (old, now) = protoncord_sandbox::grants::RENAMED[0];
+        let asked = r#""permissions":{"messages":["read"]}"#;
+        let before = format!(r#"{{"id":"{old}","library":"old.dll","enabled":false,{asked}}}"#);
+        plugin(&[("plugin.json", before.as_bytes()), ("old.dll", b"x")], &plugins, true).unwrap();
+        let after = format!(r#"{{"id":"{now}","library":"new.dll",{asked}}}"#);
+        let folder = plugin(&[("plugin.json", after.as_bytes()), ("new.dll", b"x")], &plugins, false).unwrap();
+        assert!(!plugins.join(old).exists());
+        let installed: Value = serde_json::from_slice(&fs::read(folder.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(installed["enabled"], false, "off, as the old one was");
+        let asked = protoncord_sandbox::grants::describe(&serde_json::from_str(r#"{"messages":["read"]}"#).unwrap());
+        assert!(protoncord_sandbox::grants::decided(&data, now).reviewed(&asked));
         clean(&places);
     }
 

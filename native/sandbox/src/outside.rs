@@ -1595,13 +1595,42 @@ impl Inner {
                 let mut output = Gathered(String::new());
                 let sink = output.sink();
                 let status = self.with(protocol::CHAT, |table: &ChatApiV1| unsafe {
-                    if (table.struct_size as usize) < size_of::<ChatApiV1>() {
+                    if (table.struct_size as usize) < std::mem::offset_of!(ChatApiV1, show_local) {
                         return UNSUPPORTED;
                     }
                     let call = if method == host::CHAT_HISTORY { table.history } else { table.search };
                     call(table.context, channel, PcStr::from_borrowed(query), &sink)
                 });
                 reply.i32(status).str(&output.0);
+            }
+            host::CHAT_SHOW_LOCAL => {
+                let (channel, local) = (call.u64()?, call.str()?);
+                let mut message = 0u64;
+                let status = self.with(protocol::CHAT, |table: &ChatApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<ChatApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.show_local)(table.context, channel, PcStr::from_borrowed(local), &mut message)
+                });
+                reply.i32(status).u64(message);
+            }
+            host::CHAT_UPDATE_LOCAL => {
+                let (channel, message, local) = (call.u64()?, call.u64()?, call.str()?);
+                reply.i32(self.with(protocol::CHAT, |table: &ChatApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<ChatApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.update_local)(table.context, channel, message, PcStr::from_borrowed(local))
+                }));
+            }
+            host::CHAT_HIDE_LOCAL => {
+                let (channel, message) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::CHAT, |table: &ChatApiV1| unsafe {
+                    if (table.struct_size as usize) < size_of::<ChatApiV1>() {
+                        return UNSUPPORTED;
+                    }
+                    (table.hide_local)(table.context, channel, message)
+                }));
             }
             host::BLOCKED_MESSAGES_CONFIGURE => {
                 let flags = call.u32()?;
@@ -1658,6 +1687,7 @@ impl Inner {
             host::DESKTOP_RUN => {
                 let (timeout_ms, max_output) = (call.u32()?, call.u64()?);
                 let (program, arguments, input, environment) = (call.str()?, call.str()?, call.bytes()?, call.str()?);
+                let output_file = call.str()?;
                 let request = RunRequestV1 {
                     struct_size: size_of::<RunRequestV1>() as u32,
                     timeout_ms,
@@ -1666,6 +1696,7 @@ impl Inner {
                     input: PcBytes::from_borrowed(input),
                     max_output,
                     environment: PcStr::from_borrowed(environment),
+                    output_file: PcStr::from_borrowed(output_file),
                 };
                 let (mut output, mut errors) = (Gathered(Vec::new()), Gathered(Vec::new()));
                 let (output_sink, errors_sink) = (output.sink(), errors.sink());

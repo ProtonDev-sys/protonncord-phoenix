@@ -172,15 +172,23 @@ pub struct RunRequestV1 {
     /// first request: a host reads it when `struct_size` covers it, and a
     /// host from before it runs the program without them.
     pub environment: PcStr,
+    /// A file in the plugin's data folder, by its name there, that gets
+    /// what the program prints as it prints it, so the plugin can read how
+    /// it is going while it runs; empty for none. Made empty when the run
+    /// starts, and left when it ends. Appended after `environment`: a host
+    /// from before it writes no such file.
+    pub output_file: PcStr,
 }
 
 /// The size of a run request from before `environment`.
 pub const RUN_REQUEST_FIRST_SIZE: usize = std::mem::offset_of!(RunRequestV1, environment);
+/// The size of a run request from before `output_file`.
+pub const RUN_REQUEST_SECOND_SIZE: usize = std::mem::offset_of!(RunRequestV1, output_file);
 
 impl RunRequestV1 {
     /// A request as a plugin lent it, of whichever size it was built with:
-    /// one from before `environment` has none. `None` for a null or
-    /// misaligned pointer, or a request smaller than the first.
+    /// one from before `environment` or `output_file` has none. `None` for
+    /// a null or misaligned pointer, or a request smaller than the first.
     ///
     /// # Safety
     /// `pointer` is null or points to a request that is as large as its own
@@ -204,13 +212,18 @@ impl RunRequestV1 {
                 arguments: (&raw const (*pointer).arguments).read(),
                 input: (&raw const (*pointer).input).read(),
                 max_output: (&raw const (*pointer).max_output).read(),
-                environment: PcStr::from_borrowed(""),
+                environment: if size >= RUN_REQUEST_SECOND_SIZE {
+                    (&raw const (*pointer).environment).read()
+                } else {
+                    PcStr::from_borrowed("")
+                },
+                output_file: PcStr::from_borrowed(""),
             })
         }
     }
 }
 /// The longest a program may run.
-pub const MAX_RUN_TIMEOUT_MS: u32 = 300_000;
+pub const MAX_RUN_TIMEOUT_MS: u32 = 1_800_000;
 /// The most bytes of arguments, their line ends included.
 pub const MAX_RUN_ARGUMENTS: usize = 16 * 1024;
 /// The most bytes of variables, their line ends included.
@@ -269,6 +282,10 @@ pub struct Run<'a> {
     /// program's own settings: each name starts with the program's in
     /// capitals and `_`, as `GROK_HOME` does for `grok`.
     pub environment: &'a [(&'a str, &'a str)],
+    /// A file in the plugin's data folder, by name, that gets what it
+    /// prints as it prints it, to read while it runs; empty for none. A
+    /// host without it writes none.
+    pub output_file: &'a str,
 }
 
 impl<'a> Run<'a> {
@@ -280,6 +297,7 @@ impl<'a> Run<'a> {
             timeout: std::time::Duration::from_secs(60),
             max_output: 1 << 20,
             environment: &[],
+            output_file: "",
         }
     }
 }
@@ -660,6 +678,7 @@ impl Desktop {
             input: PcBytes::from_borrowed(run.input),
             max_output: run.max_output as u64,
             environment: PcStr::from_borrowed(&environment),
+            output_file: PcStr::from_borrowed(run.output_file),
         };
         let (mut exit_code, mut output, mut errors) = (0i32, Vec::new(), Vec::new());
         let (output_sink, errors_sink) = (bytes_sink(&mut output), bytes_sink(&mut errors));
@@ -1026,12 +1045,18 @@ mod tests {
             input: PcBytes::from_borrowed(b"in"),
             max_output: 9,
             environment: PcStr::from_borrowed("GROK_X=1\n"),
+            output_file: PcStr::from_borrowed("output.txt"),
         };
-        // SAFETY: both requests are whole and outlive what is read of them;
-        // the second only says it is the first size.
+        // SAFETY: the requests are whole and outlive what is read of them;
+        // the others only say they are an earlier size.
         unsafe {
             let read = RunRequestV1::lent(&raw const whole).unwrap();
             assert_eq!(read.environment.as_str(), Ok("GROK_X=1\n"));
+            assert_eq!(read.output_file.as_str(), Ok("output.txt"));
+            let second = RunRequestV1 { struct_size: RUN_REQUEST_SECOND_SIZE as u32, ..whole };
+            let read = RunRequestV1::lent(&raw const second).unwrap();
+            assert_eq!(read.environment.as_str(), Ok("GROK_X=1\n"));
+            assert_eq!(read.output_file.as_str(), Ok(""), "what lies past its size is not read");
             let first = RunRequestV1 { struct_size: RUN_REQUEST_FIRST_SIZE as u32, ..whole };
             let read = RunRequestV1::lent(&raw const first).unwrap();
             assert_eq!((read.timeout_ms, read.max_output), (7, 9));

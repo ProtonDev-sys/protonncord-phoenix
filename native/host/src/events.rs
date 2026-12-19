@@ -118,12 +118,16 @@ const ARC_DATA: usize = 0x10;
 
 /// What a handler is given: the event's name and its payload.
 #[repr(C)]
-struct Dispatch {
-    name: *const u8,
-    name_len: usize,
-    data: *const u8,
-    data_len: usize,
+pub(crate) struct Dispatch {
+    pub(crate) name: *const u8,
+    pub(crate) name_len: usize,
+    pub(crate) data: *const u8,
+    pub(crate) data_len: usize,
 }
+
+/// A gateway handler in Phoenix's registry: `fn(out, store, &Dispatch,
+/// effects) -> out`, `out` being its `Result<(), Error>`.
+pub(crate) type Handler = unsafe extern "C" fn(*mut u64, *const c_void, *const Dispatch, *mut c_void) -> *mut u64;
 
 // ---------------------------------------------------------------------------
 // Finding and hooking the handlers.
@@ -221,6 +225,17 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
 
 const STUBS: usize = 24;
 static ORIGINALS: [AtomicUsize; STUBS] = [const { AtomicUsize::new(0) }; STUBS];
+/// The original handler of each of `EVENTS`, once hooked.
+static HANDLERS: [AtomicUsize; EVENTS.len()] = [const { AtomicUsize::new(0) }; EVENTS.len()];
+
+/// Phoenix's own handler for the dispatch named `name`, to hand it one of
+/// the host's (see `local_messages.rs`), without the hook.
+pub(crate) fn handler(name: &str) -> Option<Handler> {
+    let at = EVENTS.iter().position(|(known, _)| *known == name)?;
+    let address = HANDLERS[at].load(Ordering::Acquire);
+    // SAFETY: a handler Phoenix's registry names, whose signature is `Handler`.
+    (address != 0).then(|| unsafe { std::mem::transmute::<usize, Handler>(address) })
+}
 
 macro_rules! stub {
     ($name:ident, $index:literal) => {
@@ -282,8 +297,9 @@ const STUB_ENTRIES: [unsafe extern "C" fn(); STUBS] = [
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
     // Names sharing a handler hook it once.
     let mut hooked: Vec<usize> = Vec::new();
-    for &site in sites {
-        if hooked.contains(&site) {
+    for (position, &site) in sites.iter().enumerate() {
+        if let Some(index) = hooked.iter().position(|&other| other == site) {
+            HANDLERS[position].store(ORIGINALS[index].load(Ordering::Acquire), Ordering::Release);
             continue;
         }
         let index = hooked.len();
@@ -292,6 +308,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
         // keeps every register and stack argument for the original.
         let original = unsafe { protoncord_hook::hook(image, site, stub as *const () as usize)? };
         ORIGINALS[index].store(original, Ordering::Release);
+        HANDLERS[position].store(original, Ordering::Release);
         hooked.push(site);
     }
     Ok(())
@@ -425,11 +442,14 @@ fn remember_store(store: usize) {
     STORES[slot].store(store, Ordering::Release);
 }
 
-unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *const Dispatch) {
+unsafe extern "C" fn before(_out: *mut c_void, store: *const c_void, dispatch: *const Dispatch, effects: *mut c_void) {
     let address = store as usize;
     if STORE.swap(address, Ordering::AcqRel) != address {
         remember_store(address);
     }
+    // SAFETY: the store and effects Phoenix gives this dispatch's handler,
+    // on the thread applying it, before the handler has started.
+    unsafe { crate::local_messages::apply(address, effects) };
     let _ = std::panic::catch_unwind(|| {
         if !dispatch.is_null() && crate::notifications::ignores_calls() {
             // SAFETY: as below; the handler has not started yet.
@@ -630,11 +650,6 @@ struct Subscription {
 }
 
 static SUBSCRIPTIONS: RwLock<Vec<Subscription>> = RwLock::new(Vec::new());
-
-/// Whether the handlers are hooked in this Phoenix.
-pub(crate) fn installed() -> bool {
-    crate::tweaks::status(TWEAK.title).is_ok()
-}
 
 /// The permission a kind needs.
 pub(crate) fn permission(kind: u32) -> &'static str {
