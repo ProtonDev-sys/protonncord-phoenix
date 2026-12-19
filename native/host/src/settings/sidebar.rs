@@ -408,8 +408,19 @@ const RESERVE_ROW: Pattern = Pattern::new(
 const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78");
 /// Helper function `fn(page: u8) -> u16` reading the page icon table (2.0.100863).
 const PAGE_ICON_FN: Pattern = Pattern::new("0F B6 C1 48 8D 0D ?? ?? ?? ?? 0F B7 04 41 C3");
-pub(crate) const GROUP_LOAD: Pattern =
-    Pattern::new("48 8D 0D ?? ?? ?? ?? 48 8B 44 0E 30 48 8B 4C 0E 38 48 01 C1");
+/// The renderer walks the page groups' table, six groups of 0x40 bytes
+/// (`cmp rsi, 0x180`), reading each group's pages and their count: `mov
+/// rax, [table + i + 0x30]; mov rcx, [table + i + 0x38]; add rcx, rax`.
+/// Until 2.0.101989 it loads the table's address just before (`lea rcx,
+/// [table]`, then `[rsi + rcx + 0x30]`); 2.0.102028 loads it once, before
+/// the loop (`lea r14, [table]`, then `[rsi + r14 + 0x30]`). See
+/// [`group_tables`].
+pub(crate) const GROUP_LOAD: Pattern = Pattern::new("?? 8B 44 ?? 30 ?? 8B 4C ?? 38 48 01 C1");
+/// The label of the group that lists the Developer page.
+const UTILITY_GROUP: &[u8] = b"USER_SETTINGS_UTILITY_SECTION";
+/// The groups in the table, and each one's size.
+const GROUPS: usize = 6;
+const GROUP_SIZE: usize = 64;
 /// With nothing to add, `BuildNav` drops the rows (`mov rcx, r9; call
 /// drop_list`) and the content it kept in its frame (`mov rcx, [rbp+0x18]`
 /// in 2498, `[rbp+0x10]` in 2.0.101989).
@@ -454,15 +465,82 @@ pub(super) struct Located {
 /// walks the page groups' table, either the direct call to `BuildNav` or its
 /// inlined indirect CFG dispatch site.
 pub(crate) fn find_call(image: &Image) -> Result<usize, String> {
-    let mut found: Vec<usize> = image
+    let mut renders: Vec<usize> = image
         .scan(GROUP_LOAD)
         .into_iter()
         .filter_map(|site| image.function(site).map(|(start, _)| start))
+        .filter(|&render| image.read(render, HOST_RENDER.span()).is_some_and(|code| HOST_RENDER.matches(code)))
+        .collect();
+    renders.sort_unstable();
+    renders.dedup();
+    let mut found: Vec<usize> = renders
+        .into_iter()
+        .filter(|&render| group_tables(image, render).into_iter().any(|table| lists_utility_group(image, table)))
         .filter_map(|render| nav_call(image, render).or_else(|_| inlined_nav_call(image, render)).ok())
         .collect();
     found.sort_unstable();
     found.dedup();
     unique(found, "settings sidebar list call")
+}
+
+/// The page groups' tables `render` walks, one per [`GROUP_LOAD`] in it
+/// that reads two fields of one group (base and index the same, the index
+/// unscaled): the static address the base or the index was last given, by
+/// `lea reg, [rip + table]`.
+fn group_tables(image: &Image, render: usize) -> Vec<usize> {
+    let Some(code) = image.function_code(render) else { return Vec::new() };
+    let sites: Vec<usize> = GROUP_LOAD.find_in(code).into_iter().map(|at| render + at).collect();
+    if sites.is_empty() {
+        return Vec::new();
+    }
+    let Some(body) = crate::code::function(image, render) else { return Vec::new() };
+    let reads = |instruction: &iced_x86::Instruction, displacement: u64| {
+        instruction.code() == iced_x86::Code::Mov_r64_rm64
+            && instruction.op1_kind() == iced_x86::OpKind::Memory
+            && instruction.memory_index() != iced_x86::Register::None
+            && instruction.memory_index_scale() == 1
+            && instruction.memory_displacement64() == displacement
+    };
+    let mut tables: Vec<usize> = sites
+        .into_iter()
+        .filter_map(|site| {
+            let at = body.iter().position(|instruction| instruction.ip() as usize == site)?;
+            let (pages, count) = (body.get(at)?, body.get(at + 1)?);
+            if !reads(pages, 0x30)
+                || !reads(count, 0x38)
+                || (pages.memory_base(), pages.memory_index()) != (count.memory_base(), count.memory_index())
+            {
+                return None;
+            }
+            let mut loaded: Vec<usize> = [pages.memory_base(), pages.memory_index()]
+                .into_iter()
+                .filter_map(|register| {
+                    let lea = body.get(crate::code::last_write(&body, at, register)?)?;
+                    (lea.code() == iced_x86::Code::Lea_r64_m && lea.is_ip_rel_memory_operand())
+                        .then(|| lea.ip_rel_memory_address() as usize)
+                })
+                .collect();
+            loaded.dedup();
+            match loaded[..] {
+                [table] => Some(table),
+                _ => None,
+            }
+        })
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
+/// Whether one of the groups at `table` is labelled [`UTILITY_GROUP`].
+fn lists_utility_group(image: &Image, table: usize) -> bool {
+    (0..GROUPS).any(|index| {
+        let group = table + index * GROUP_SIZE;
+        image.read_usize(group + 16) == Some(UTILITY_GROUP.len())
+            && image
+                .read_usize(group + 8)
+                .is_some_and(|label| image.read(label, UTILITY_GROUP.len()) == Some(UTILITY_GROUP))
+    })
 }
 
 /// In `render`, the call of the row builder: its output, state and rows are
@@ -613,8 +691,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize, pages: Pages) -> Result<
         return Err("settings sidebar list call changed".into());
     };
     let code = function_code(image, render)?;
-    let group_load = unique(GROUP_LOAD.find_in(code), "settings sidebar group table")?;
-    let table = relative(image, render + group_load + 3)?;
+    let table = unique(group_tables(image, render), "settings sidebar group table")?;
     let count = old_phoenix_group_count(image, table, pages)?;
     let body = crate::code::function(image, render).ok_or("missing settings host function")?;
     let mut targets: Vec<usize> = crate::code::calls(&body)
@@ -808,9 +885,9 @@ unsafe extern "C" fn inlined_nav_detour(rows: *mut NavRows) {
 
 fn old_phoenix_group_count(image: &Image, table: usize, pages: Pages) -> Result<usize, String> {
     let mut found = Vec::new();
-    for index in 0..6 {
-        let group = table + index * 64;
-        let name = b"USER_SETTINGS_UTILITY_SECTION";
+    for index in 0..GROUPS {
+        let group = table + index * GROUP_SIZE;
+        let name = UTILITY_GROUP;
         let label = image
             .read_usize(group + 8)
             .ok_or("invalid sidebar group label")?;

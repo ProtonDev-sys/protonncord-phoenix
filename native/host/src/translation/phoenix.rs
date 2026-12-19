@@ -147,7 +147,8 @@ fn menu_link_option(link: usize) -> [code::FieldStep; 3] {
 /// It adds the image items when the options' media item is there, after
 /// loading it and its kind (at 0x10): `mov reg, [options + media]` (the
 /// layout's `media_read`), then `mov rax, [item + 0x10]; lea ecx, [rax -
-/// 2]; cmp ecx, 3; jb`.
+/// 2]; cmp ecx, 3; jb`. 2.0.102028 switches on the kind instead (see
+/// `switches_on_media`).
 const MENU_MEDIA_KIND: Pattern = Pattern::new("10 8D 48 FE 83 F9 03 0F 82");
 /// It adds the emoji and sticker items when the options' expression is
 /// there: `lea reg, [options + expression]; cmp qword [options +
@@ -377,6 +378,10 @@ fn is_user_menu(image: &Image, function: usize) -> bool {
 /// builder's frame (`fn(&mut plan, id, ...)`, the user's ID passed on in
 /// `rdx`), and a later call turns the plan into the builder's `out`, its
 /// list of items (`fn(out, &plan)`, `rcx` still the builder's own).
+/// 2.0.102028 inlines the builder into the larger function its shortcut
+/// path called (`dm_menu::apps`, a frame of 0x10e8, the same seven
+/// arguments), which keeps the user's ID in a frame slot at entry and
+/// hands it to the planner from there.
 fn builds_user_menu_with(image: &Image, function: usize) -> Option<usize> {
     if !(at(image, function, SMALL_ENTRY) || at(image, function, LARGE_ENTRY))
         || image.function(function).is_none_or(|(start, _)| start != function)
@@ -389,7 +394,7 @@ fn builds_user_menu_with(image: &Image, function: usize) -> Option<usize> {
     let plan = calls.iter().find(|call| {
         matches!(call.args[0], code::Value::Frame(Register::RBP | Register::RSP, _))
             && code::loads_text(image, call.target, USER_MENU_ANCHOR).is_some()
-            && index_of(call).is_some_and(|index| code::argument_in(&body, index, Register::RDX) == Some(Register::RDX))
+            && index_of(call).is_some_and(|index| code::argument_in_or_slot(&body, index, Register::RDX) == Some(Register::RDX))
     })?;
     calls
         .iter()
@@ -881,8 +886,11 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     } else {
         Err("the message menu's link ABI changed".to_owned())
     };
-    let media =
-        if reads_media(image, menu, options) { Ok(()) } else { Err("the message menu's image ABI changed".to_owned()) };
+    let media = if reads_media(image, menu, options) || switches_on_media(image, &menu_body, options) {
+        Ok(())
+    } else {
+        Err("the message menu's image ABI changed".to_owned())
+    };
     let emoji = if code::field_sequence(&menu_body, &menu_emoji_option(options.expression, false), 4).is_some()
         || code::field_sequence(&menu_body, &menu_emoji_option(options.expression, true), 4).is_some()
     {
@@ -962,6 +970,73 @@ fn reads_media(image: &Image, menu: usize, options: Options) -> bool {
         .find_in(bytes)
         .into_iter()
         .any(|at| !options.media_read.find_in(&bytes[at.saturating_sub(40)..at]).is_empty())
+}
+
+/// Whether the message menu's builder loads the media item from its
+/// options and switches on its kind, as 2.0.102028 does: `mov item,
+/// [options + media]; test item, item; je none`, then `mov rax, [item +
+/// 0x10]` indexes a jump table (`movsxd rax, [table + rax*4]`). The cases
+/// of kinds 2 and 3 are `none` too, as the older range test skips them,
+/// and that of kind 0, an attachment, is not.
+fn switches_on_media(image: &Image, body: &[iced_x86::Instruction], options: Options) -> bool {
+    use iced_x86::Mnemonic;
+    let case = |table: usize, kind: usize| {
+        let entry = image.read_u32(table + kind * 4)? as i32;
+        table.checked_add_signed(entry as isize).filter(|&target| image.is_code(target))
+    };
+    body.iter().enumerate().any(|(index, load)| {
+        if load.code() != Code::Mov_r64_rm64
+            || load.memory_base() == Register::RIP
+            || load.memory_index() != Register::None
+            || load.memory_displacement64() != options.media as u64
+        {
+            return false;
+        }
+        let item = load.op0_register();
+        let after = &body[index + 1..body.len().min(index + 16)];
+        let Some(test) = after.iter().position(|instruction| {
+            instruction.mnemonic() == Mnemonic::Test
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == item
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == item
+        }) else {
+            return false;
+        };
+        let Some(none) = after[test + 1..]
+            .iter()
+            .take(4)
+            .find(|instruction| instruction.mnemonic() == Mnemonic::Je)
+            .map(|branch| branch.near_branch_target() as usize)
+        else {
+            return false;
+        };
+        let Some(kind_at) = after.iter().position(|instruction| {
+            instruction.code() == Code::Mov_r64_rm64
+                && instruction.memory_base() == item
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == 0x10
+        }) else {
+            return false;
+        };
+        let kind = after[kind_at].op0_register();
+        let dispatch = &after[kind_at + 1..];
+        dispatch.iter().enumerate().any(|(at, case_read)| {
+            if case_read.code() != Code::Movsxd_r64_rm32
+                || case_read.memory_index() != kind
+                || case_read.memory_index_scale() != 4
+            {
+                return false;
+            }
+            let Some(table) = dispatch[..at].iter().rev().find_map(|lea| {
+                (lea.code() == Code::Lea_r64_m && lea.op0_register() == case_read.memory_base() && lea.is_ip_rel_memory_operand())
+                    .then(|| lea.ip_rel_memory_address() as usize)
+            }) else {
+                return false;
+            };
+            case(table, 2) == Some(none) && case(table, 3) == Some(none) && case(table, 0).is_some_and(|attachment| attachment != none)
+        })
+    })
 }
 
 /// The Markdown cache the message parser calls, `cache(out, store, &key,

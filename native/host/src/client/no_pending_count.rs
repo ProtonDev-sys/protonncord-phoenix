@@ -12,10 +12,10 @@
 //! it hides is handed on as 0, which Phoenix draws as no badge. Turned off,
 //! the badges come back with the DM list's next frame.
 //!
-//! 2.0.101321 gives its badges no IDs: the Friends row hands its count to
-//! the Friends item it makes, `fn(out, count: u32, ..)`, which the tweak
+//! Since 2.0.101321 the badges have no IDs: the Friends row hands its count
+//! to the Friends item it makes, `fn(out, count: u32, ..)`, which the tweak
 //! hooks the same way. No count of message requests is drawn there for it
-//! to find, so in that build only the friends count can be hidden.
+//! to find, so in those builds only the friends count can be hidden.
 
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
@@ -100,7 +100,9 @@ fn keeps_count(image: &Image, start: usize) -> bool {
 }
 
 /// 2.0.101321's Friends item: what the Friends row calls with a count in
-/// `edx` (`mov edx, r32` just before), and that loads the item's name.
+/// `edx`, copied from another register in the call's argument setup, and
+/// that loads the item's name. Until 2.0.101989 the `mov edx, r32` is just
+/// before the call; 2.0.102028 sets `r8d` in between.
 fn friends_item(image: &Image) -> Result<usize, String> {
     let rows: Vec<usize> = image
         .lea_references(&image.find_data(FRIENDS_ROW))
@@ -111,16 +113,21 @@ fn friends_item(image: &Image) -> Result<usize, String> {
         .into_iter()
         .filter_map(|row| crate::code::function(image, row))
         .flat_map(|body| {
-            body.windows(2)
-                .filter(|pair| {
-                    matches!(pair[0].code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
-                        && pair[0].op0_kind() == OpKind::Register
-                        && pair[0].op0_register() == Register::EDX
-                        && pair[0].op1_kind() == OpKind::Register
-                        && pair[1].mnemonic() == Mnemonic::Call
-                        && pair[1].op0_kind() == OpKind::NearBranch64
+            let count_in_edx = |index: usize| {
+                crate::code::last_write(&body, index, Register::RDX).is_some_and(|at| {
+                    let count = &body[at];
+                    matches!(count.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+                        && count.op0_kind() == OpKind::Register
+                        && count.op0_register() == Register::EDX
+                        && count.op1_kind() == OpKind::Register
                 })
-                .map(|pair| pair[1].near_branch64() as usize)
+            };
+            body.iter()
+                .enumerate()
+                .filter(|&(index, call)| {
+                    call.mnemonic() == Mnemonic::Call && call.op0_kind() == OpKind::NearBranch64 && count_in_edx(index)
+                })
+                .map(|(_, call)| call.near_branch64() as usize)
                 .collect::<Vec<_>>()
         })
         .filter(|&target| crate::code::loads_text(image, target, FRIENDS_KEY).is_some())
