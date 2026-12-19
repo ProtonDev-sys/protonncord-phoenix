@@ -50,7 +50,7 @@ pub(super) unsafe extern "C" fn account(context: *mut c_void, output: *mut u64) 
                 OK
             }
             // Phoenix has not made a signed-in request yet.
-            None => INVALID_STATE,
+            None => session::absent(),
         }
     })
 }
@@ -58,7 +58,7 @@ pub(super) unsafe extern "C" fn account(context: *mut c_void, output: *mut u64) 
 /// Logs a failed session call, without anything it carried.
 fn failed(context: &PluginContext, what: &str, channel: u64, error: &str) -> Status {
     if error == send::SESSION_UNAVAILABLE {
-        return INVALID_STATE;
+        return session::absent();
     }
     context.logger.line(
         "messaging",
@@ -184,6 +184,14 @@ pub(super) unsafe extern "C" fn set_encryptor(
             send::revoke_generation(generation.id());
             return OK;
         };
+        // Only the send guard asks an encryptor, and it is what keeps
+        // plaintext out of a protected conversation. A build without it
+        // must not let the plugin believe its messages are encrypted, so
+        // this refuses rather than waits.
+        if let Err(why) = crate::startup::site_status(crate::startup::SiteKind::SendGuard) {
+            context.logger.line("messaging", "ERROR", &format!("cannot encrypt messages on this Discord build: {why}"));
+            return UNSUPPORTED;
+        }
         let encryptor = Encryptor {
             function,
             user: user as usize,
@@ -502,7 +510,7 @@ pub(super) unsafe extern "C" fn post_file(
             return INVALID_ARGUMENT;
         };
         let Some(account) = send::sender(channel) else {
-            return INVALID_STATE;
+            return session::absent();
         };
         match session::is_dm(channel) {
             Ok(true) => {}
@@ -712,6 +720,10 @@ pub(super) unsafe extern "C" fn set_projector(
         // The markdown label and translation hooks can work without the
         // message renderer. In that case no row could call this projector.
         if !crate::projection::available() {
+            let why = crate::startup::site_status(crate::startup::SiteKind::Render)
+                .err()
+                .unwrap_or_else(|| "message rows are not hooked".to_owned());
+            context.runs_without("message rows", &why);
             return UNSUPPORTED;
         }
         let projector = MessageProjector {

@@ -16,9 +16,10 @@ mod wake;
 use protoncord_phoenix_api::{
     DENIED, EVENT_CALL_CREATE, EVENT_CHANNEL_DELETE, EVENT_CHANNEL_RECIPIENT_ADD, EVENT_CHANNEL_RECIPIENT_REMOVE,
     EVENT_GUILD_REMOVE, EVENT_MESSAGE_CREATE, EVENT_MESSAGE_DELETE, EVENT_MESSAGE_UPDATE, EVENT_PRESENCE_UPDATE,
-    EVENT_READ_STATE, EVENT_RELATIONSHIP_ADD, EVENT_RELATIONSHIP_REMOVE, EVENT_TYPING_START, EVENT_VOICE_STATE, Event,
-    Host, INVALID_ARGUMENT, INVALID_STATE, LogLevel, NAMED_CHANNEL, NAMED_GUILD, NAMED_USER, NOT_FOUND, PcStr, Plugin,
-    Status, TaskHandle, TimerAction, UNSUPPORTED, event_bit, export_plugin,
+    EVENT_READ_STATE, EVENT_RELATIONSHIP_ADD, EVENT_RELATIONSHIP_REMOVE, EVENT_TYPING_START, EVENT_VOICE_STATE,
+    EVENTS_INTERFACE_NAME, Event, FeatureState, Host, INVALID_ARGUMENT, INVALID_STATE, LogLevel, NAMED_CHANNEL,
+    NAMED_GUILD, NAMED_USER, NOT_FOUND, PcStr, Plugin, Status, TaskHandle, TimerAction, UNSUPPORTED, event_bit,
+    export_plugin,
     options::{Opt, Options, Row},
 };
 use rules::{Need, Rule};
@@ -442,6 +443,12 @@ impl Shared {
         Ok(json!({ "shown": true }))
     }
 
+    /// Why this Discord build tells no events, when it does not.
+    fn events_missing(&self) -> Option<String> {
+        let info = self.host.features().ok()?.get(EVENTS_INTERFACE_NAME).ok()??;
+        (info.state != FeatureState::Available).then_some(info.reason)
+    }
+
     /// Subscribes the plugin to every kind some subscription wants.
     fn listen(self: &Arc<Self>) -> Result<(), String> {
         let kinds = lock(&self.subscriptions).iter().fold(0, |kinds, subscription| kinds | subscription.kinds);
@@ -462,6 +469,12 @@ impl Shared {
         }
         if kinds == 0 {
             return Err("events names no event".into());
+        }
+        // The host keeps a subscription on a Discord build without the
+        // places events come from, where none would ever come: the tool is
+        // told instead.
+        if let Some(why) = self.events_missing() {
+            return Err(format!("This Discord build has no place for events, so none would come: {why}"));
         }
         // Whose events are whose own is told by the account.
         let _ = self.account();
@@ -866,7 +879,7 @@ export_plugin! {
     id: "protonncord.discord-mcp",
     name: "DiscordMCP",
     version: "0.4.10",
-    capabilities: ["actions", "events", "navigation", "chat", "desktop", "tasks", "settings", "storage"]
+    capabilities: ["actions", "events", "features", "navigation", "chat", "desktop", "tasks", "settings", "storage"]
 }
 
 #[cfg(test)]
