@@ -37,8 +37,12 @@ const POSITION: &[u8] = b"position_ms";
 /// first dispatch (`movzx eax, byte [future + state]`), at 0x2c0 until
 /// 2.0.100863 and 0x308 since 2.0.101321, and is read from the poll.
 const MOST_STATE: usize = 0x1000;
-/// The route: a pointer and a length, borrowed from the caller.
-const ROUTE: usize = 0x78;
+/// How far after the body the route (a pointer and a length, borrowed from
+/// the caller) is: at 0x78 with the body at the future's start until
+/// 2.0.101652, at 0x88 since 2.0.101989, which puts a 16-byte `Option` the
+/// caller copies in (and keeps a copy of) before the body. The body's place
+/// is read from the poll.
+const ROUTE_AFTER_BODY: usize = 0x78;
 /// The poll's output: a 32-bit tag (-1 `Ok`, -2 pending), then the error.
 const OUTPUT: usize = 0x80;
 const OK: i32 = -1;
@@ -69,8 +73,38 @@ pub(crate) const TWEAK: Tweak = Tweak {
 type PollFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void) -> *mut u8;
 
 static ORIGINALS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
-/// Where each slot's future keeps its state byte (0 before its first poll).
+/// Where each slot's future keeps its state byte, body and route.
 static STATES: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+static BODIES: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+static ROUTES: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+
+/// Where a request future keeps what the detour reads and writes, as its
+/// poll's code shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    /// The state byte, 0 before the first poll.
+    state: usize,
+    /// The body, an `Option<serde_json::Value>`.
+    body: usize,
+    /// The route.
+    route: usize,
+}
+
+impl Layout {
+    fn of(slot: usize) -> Self {
+        Layout {
+            state: STATES[slot].load(Ordering::Acquire),
+            body: BODIES[slot].load(Ordering::Acquire),
+            route: ROUTES[slot].load(Ordering::Acquire),
+        }
+    }
+
+    fn store(self, slot: usize) {
+        STATES[slot].store(self.state, Ordering::Release);
+        BODIES[slot].store(self.body, Ordering::Release);
+        ROUTES[slot].store(self.route, Ordering::Release);
+    }
+}
 
 /// A play being sent: where it should start, and when that was worked out.
 struct Play {
@@ -91,10 +125,10 @@ struct Seek {
 static PLAYS: Mutex<Option<HashMap<usize, Play>>> = Mutex::new(None);
 static SEEKS: Mutex<Option<HashMap<usize, Seek>>> = Mutex::new(None);
 
-/// Where the future the poll in `body` is given keeps its state byte, if it
-/// polls a Spotify request future of the known layout: the byte it
-/// dispatches on first.
-fn request_poll_state(body: &[Instruction]) -> Option<usize> {
+/// Where the future the poll in `body` is given keeps its state byte (the
+/// byte it dispatches on first), body and route, if it polls a Spotify
+/// request future of the known layout.
+fn request_poll_layout(body: &[Instruction]) -> Option<Layout> {
     let state = body.iter().enumerate().take(32).find_map(|(index, i)| {
         (i.code() == Code::Movzx_r32_rm8
             && i.memory_index() == Register::None
@@ -102,29 +136,49 @@ fn request_poll_state(body: &[Instruction]) -> Option<usize> {
         .then(|| i.memory_displacement64() as usize)
         .filter(|state| (0x10..MOST_STATE).contains(state))
     })?;
-    let reads = |offset: usize| {
+    let reads = |offset: usize, codes: &[Code]| {
         body.iter().enumerate().any(|(index, i)| {
-            i.code() == Code::Mov_r64_rm64
+            codes.contains(&i.code())
+                && i.op1_kind() == OpKind::Memory
                 && i.memory_index() == Register::None
                 && i.memory_displacement64() as usize == offset
                 && code::argument_in(body, index, i.memory_base()) == Some(Register::RDX)
         })
     };
-    // Its first poll moves the body out: `mov rsi, future; rep movsb` (or
-    // `movsq` since 2.0.101652), the future in a register or, since
-    // 2.0.101652, in the frame slot it was kept in at the entry.
-    let moves_body = body.windows(2).enumerate().any(|(index, pair)| {
-        let from_future = pair[0].mnemonic() == Mnemonic::Mov
-            && pair[0].op0_kind() == OpKind::Register
-            && pair[0].op0_register() == Register::RSI
-            && match pair[0].op1_kind() {
-                OpKind::Register => code::argument_in(body, index, pair[0].op1_register()) == Some(Register::RDX),
-                OpKind::Memory => kept_argument(body, index, &pair[0]) == Some(Register::RDX),
-                _ => false,
-            };
-        from_future && pair[1].has_rep_prefix() && matches!(pair[1].mnemonic(), Mnemonic::Movsb | Mnemonic::Movsq)
-    });
-    (reads(ROUTE) && reads(ROUTE + 8) && moves_body).then_some(state)
+    // Its first poll moves the body out first: `rep movsb` (or `movsq`
+    // since 2.0.101652) from where `rsi` was just set to the body.
+    let moved = body.iter().enumerate().find_map(|(index, i)| {
+        (i.has_rep_prefix() && matches!(i.mnemonic(), Mnemonic::Movsb | Mnemonic::Movsq)).then_some(())?;
+        future_field(body, code::last_write(body, index, Register::RSI)?)
+    })?;
+    // The route is read as two words until 2.0.101652, as one 16-byte
+    // load since 2.0.101989.
+    let route = moved + ROUTE_AFTER_BODY;
+    let reads_route = (reads(route, &[Code::Mov_r64_rm64]) && reads(route + 8, &[Code::Mov_r64_rm64]))
+        || reads(route, &[Code::Movups_xmm_xmmm128, Code::Movdqu_xmm_xmmm128]);
+    (moved < state && moved.is_multiple_of(8) && reads_route).then_some(Layout { state, body: moved, route })
+}
+
+/// The field of the future `rsi` is set to at `body[at]`: the future itself
+/// (`mov rsi, future`), held in a register or, since 2.0.101652, in the
+/// frame slot it was kept in at the entry; or since 2.0.101989 a field past
+/// its start (`lea rsi, [future + disp]`).
+fn future_field(body: &[Instruction], at: usize) -> Option<usize> {
+    let set = &body[at];
+    if set.op0_kind() != OpKind::Register || set.op0_register() != Register::RSI {
+        return None;
+    }
+    let from_future = match (set.mnemonic(), set.op1_kind()) {
+        (Mnemonic::Mov, OpKind::Register) => code::argument_in(body, at, set.op1_register()) == Some(Register::RDX),
+        (Mnemonic::Mov, OpKind::Memory) => kept_argument(body, at, set) == Some(Register::RDX),
+        (Mnemonic::Lea, OpKind::Memory) if set.memory_index() == Register::None => {
+            return (code::argument_in(body, at, set.memory_base()) == Some(Register::RDX))
+                .then(|| usize::try_from(set.memory_displacement64() as i64).ok())
+                .flatten();
+        }
+        _ => false,
+    };
+    from_future.then_some(0)
 }
 
 /// The incoming argument a frame slot `load` (`mov reg, [rbp + slot]`, at
@@ -244,7 +298,7 @@ fn find_polls(image: &Image) -> Result<Vec<usize>, String> {
             .into_iter()
             .filter(|&target| {
                 image.function(target).is_some_and(|(start, _)| start == target)
-                    && code::function(image, target).is_some_and(|body| request_poll_state(&body).is_some())
+                    && code::function(image, target).is_some_and(|body| request_poll_layout(&body).is_some())
             })
             .collect();
         match found[..] {
@@ -266,7 +320,7 @@ fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
         let body = code::function(image, site)
             .filter(|_| image.function(site).is_some_and(|(start, _)| start == site))
             .ok_or("a Spotify request poll is not a function entry")?;
-        if request_poll_state(&body).is_none() {
+        if request_poll_layout(&body).is_none() {
             return Err("a Spotify request poll changed".into());
         }
     }
@@ -287,36 +341,24 @@ macro_rules! detours {
 detours!(0, 1, 2, 3);
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let mut hooked: Vec<(usize, usize)> = Vec::new();
+    let mut hooked: Vec<(usize, usize, Layout)> = Vec::new();
     for (slot, &site) in sites.iter().enumerate() {
-        // Read before hooking: the hook rewrites the function's first bytes.
-        let state = match hooked.iter().find(|&&(done, _)| done == site) {
-            Some(_) => None,
-            None => Some(
-                code::function(image, site)
-                    .as_deref()
-                    .and_then(request_poll_state)
-                    .ok_or("a Spotify request poll changed")?,
-            ),
-        };
-        let original = match hooked.iter().find(|&&(done, _)| done == site) {
-            Some(&(_, original)) => original,
+        let (original, layout) = match hooked.iter().find(|&&(done, ..)| done == site) {
+            Some(&(_, original, layout)) => (original, layout),
             None => {
+                // Read before hooking: the hook rewrites the function's first bytes.
+                let layout = code::function(image, site)
+                    .as_deref()
+                    .and_then(request_poll_layout)
+                    .ok_or("a Spotify request poll changed")?;
                 // SAFETY: the caller guarantees nothing runs the function
                 // yet; the detour has its signature.
                 let original = unsafe { protoncord_hook::hook(image, site, protoncord_hook::Detour::of(DETOURS[slot]))? };
-                hooked.push((site, original));
-                original
+                hooked.push((site, original, layout));
+                (original, layout)
             }
         };
-        let state = match state {
-            Some(state) => state,
-            None => {
-                let first = sites.iter().position(|&done| done == site).unwrap_or(slot);
-                STATES[first].load(Ordering::Acquire)
-            }
-        };
-        STATES[slot].store(state, Ordering::Release);
+        layout.store(slot);
         ORIGINALS[slot].store(original, Ordering::Release);
     }
     Ok(())
@@ -327,17 +369,17 @@ fn original(slot: usize) -> PollFn {
     unsafe { std::mem::transmute::<usize, PollFn>(ORIGINALS[slot].load(Ordering::Acquire)) }
 }
 
-/// The request's route, if it can be read.
-fn route(future: *const u8) -> Option<Vec<u8>> {
-    let pointer = memory::read_usize(future as usize + ROUTE)?;
-    let len = memory::read_usize(future as usize + ROUTE + 8)?;
+/// The request's route (at `route` in the future), if it can be read.
+fn route(future: *const u8, route: usize) -> Option<Vec<u8>> {
+    let pointer = memory::read_usize(future as usize + route)?;
+    let len = memory::read_usize(future as usize + route + 8)?;
     (len <= 512).then_some(())?;
     memory::read(pointer, len)
 }
 
-/// The `position_ms` in the request's body, if it has one.
-fn body_position(future: *const u8) -> Option<u64> {
-    let [capacity, entries, count] = words(future as usize, 3)?[..] else { return None };
+/// The `position_ms` in the request's body (at `body`), if it has one.
+fn body_position(body: usize) -> Option<u64> {
+    let [capacity, entries, count] = words(body, 3)?[..] else { return None };
     if capacity as u64 == NO_BODY || capacity >> 63 != 0 || count > capacity || count > 16 {
         return None;
     }
@@ -367,9 +409,9 @@ fn log(message: &str) {
 unsafe fn poll(slot: usize, out: *mut u8, future: *mut u8, cx: *mut c_void) -> *mut u8 {
     let original = original(slot);
     let key = future as usize;
+    let layout = Layout::of(slot);
     // SAFETY: the state byte is inside the future Phoenix passed.
-    let state = STATES[slot].load(Ordering::Acquire);
-    let fresh = unsafe { future.add(state).read() } == 0;
+    let fresh = unsafe { future.add(layout.state).read() } == 0;
     if fresh {
         // A new request at this address: anything noted for it is stale.
         if let Some(plays) = table(&PLAYS).as_mut() {
@@ -379,7 +421,7 @@ unsafe fn poll(slot: usize, out: *mut u8, future: *mut u8, cx: *mut c_void) -> *
             seeks.remove(&key);
         }
         if crate::spotify::premium_enabled() {
-            let _ = std::panic::catch_unwind(|| note_play(future));
+            let _ = std::panic::catch_unwind(|| note_play(future, layout));
         }
     }
     // SAFETY: forwards Phoenix's call.
@@ -399,7 +441,7 @@ unsafe fn poll(slot: usize, out: *mut u8, future: *mut u8, cx: *mut c_void) -> *
     match play {
         Some(play) if tag == OK => {
             // SAFETY: Phoenix's arguments; the future has just finished.
-            unsafe { start_seek(original, state, out, future, cx, &play) }
+            unsafe { start_seek(original, layout, out, future, cx, &play) }
         }
         Some(_) => log("Listen Along: Spotify refused the play, so no seek"),
         None => {}
@@ -407,10 +449,10 @@ unsafe fn poll(slot: usize, out: *mut u8, future: *mut u8, cx: *mut c_void) -> *
     out
 }
 
-fn note_play(future: *const u8) {
-    let Some(route) = route(future) else { return };
+fn note_play(future: *const u8, layout: Layout) {
+    let Some(route) = route(future, layout.route) else { return };
     let Some(device) = route.strip_prefix(PLAY_PREFIX) else { return };
-    let Some(position_ms) = body_position(future) else {
+    let Some(position_ms) = body_position(future as usize + layout.body) else {
         log("Listen Along: a play's position could not be read");
         return;
     };
@@ -427,7 +469,7 @@ fn note_play(future: *const u8) {
 /// # Safety
 /// The future has just returned `Ok` from its poll, `original`, which wrote
 /// `out`.
-unsafe fn start_seek(original: PollFn, state: usize, out: *mut u8, future: *mut u8, cx: *mut c_void, play: &Play) {
+unsafe fn start_seek(original: PollFn, layout: Layout, out: *mut u8, future: *mut u8, cx: *mut c_void, play: &Play) {
     let elapsed = u64::try_from(play.since.elapsed().as_millis()).unwrap_or(u64::MAX);
     let position = play.position_ms.saturating_add(elapsed);
     if position < MIN_SEEK_MS {
@@ -449,10 +491,10 @@ unsafe fn start_seek(original: PollFn, state: usize, out: *mut u8, future: *mut 
     // PUT.
     // SAFETY: fields of the future, which has finished and holds nothing.
     unsafe {
-        future.cast::<u64>().write(NO_BODY);
-        future.add(ROUTE).cast::<usize>().write(route.as_ptr() as usize);
-        future.add(ROUTE + 8).cast::<usize>().write(route.len());
-        future.add(state).write(0);
+        future.add(layout.body).cast::<u64>().write(NO_BODY);
+        future.add(layout.route).cast::<usize>().write(route.as_ptr() as usize);
+        future.add(layout.route + 8).cast::<usize>().write(route.len());
+        future.add(layout.state).write(0);
     }
     log(&format!(
         "Listen Along: Spotify started the track; seeking to {}.{:03} s",
@@ -505,7 +547,10 @@ mod tests {
         };
         let image = Image::open(&path, None).unwrap();
         let polls = find_polls(&image).unwrap();
-        eprintln!("request polls: {:x?}", polls.iter().map(|poll| poll - image.base()).collect::<Vec<_>>());
+        for &poll in &polls {
+            let layout = code::function(&image, poll).as_deref().and_then(request_poll_layout);
+            eprintln!("request poll {:x}: {layout:x?}", poll - image.base());
+        }
         let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap();
         assert_eq!(sites.len(), SLOTS);
         check(&image, &sites).unwrap();
