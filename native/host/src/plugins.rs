@@ -246,6 +246,29 @@ fn enabled_by_default() -> bool {
     true
 }
 
+/// The start of the file in a renamed plugin's data folder that records it
+/// took over the folder of its old ID, which ends the name.
+const TAKEN_OVER: &str = ".taken-over-from-";
+
+/// Renames `from` to `to`, waiting a little for what had its files open to
+/// let go of them.
+fn renamed_soon(from: &Path, to: &Path) -> io::Result<()> {
+    let mut renamed = fs::rename(from, to);
+    for _ in 0..20 {
+        if renamed.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+        renamed = fs::rename(from, to);
+    }
+    renamed
+}
+
+/// The seconds since 1970, to name a folder set aside.
+fn stamp_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
 /// Where plugins live, keep their data, and are loaded from.
 #[derive(Clone)]
 pub(crate) struct Paths {
@@ -1094,6 +1117,9 @@ struct Manager {
     /// Whether the most recent `reconcile` failed to scan the plugins folder,
     /// signaling the owner loop to schedule a backoff retry.
     last_scan_failed: bool,
+    /// The renamed plugins whose old data could not be moved: tried again at
+    /// the next start, not at every scan, which would stop the plugin each time.
+    takeover_failed: BTreeSet<String>,
     load_library_fn: LoadLibraryFn,
     resolve_query_fn: ResolveQueryFn,
     unload_module_fn: UnloadModuleFn,
@@ -1886,6 +1912,7 @@ impl Manager {
             lifecycle_timeout: LIFECYCLE_TIMEOUT,
             loader_degraded: None,
             last_scan_failed: false,
+            takeover_failed: BTreeSet::new(),
             load_library_fn: load_library_sync,
             resolve_query_fn: resolve_query_sync,
             unload_module_fn: unload_module_sync,
@@ -2879,6 +2906,11 @@ impl Manager {
     /// Takes over, for a plugin that was renamed, what it had under its old
     /// ID: its data folder and what the user allowed it. The old one is
     /// stopped first if it still runs. Whether anything was taken over.
+    ///
+    /// The data is taken over once, which a file in the new folder records.
+    /// A host that did not know of the rename may have run the new plugin
+    /// already, with a folder of its own: that one is set aside, beside the
+    /// others, and the old data takes its place.
     fn take_over_former(&mut self, id: &str) -> bool {
         let mut took = false;
         for old in grants::former_ids(id) {
@@ -2886,22 +2918,31 @@ impl Manager {
                 self.unload(index);
             }
             let (from, to) = (self.paths.data.join(old), self.paths.data.join(id));
-            if from.is_dir() && !to.exists() {
-                // What had its files open may take a moment to let go.
-                let mut moved = fs::rename(&from, &to);
-                for _ in 0..20 {
-                    if moved.is_ok() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                    moved = fs::rename(&from, &to);
+            let taken = to.join(format!("{TAKEN_OVER}{old}"));
+            if from.is_dir() && !taken.exists() && !self.takeover_failed.contains(id) {
+                if let Some(index) = self.loaded.iter().position(|plugin| plugin.id == id) {
+                    self.unload(index);
                 }
-                match moved {
+                let aside = self.paths.data.join(format!("{id}.before-{old}-{}", stamp_now()));
+                let set_aside = to.exists();
+                let moved = (if set_aside { renamed_soon(&to, &aside) } else { Ok(()) }).and_then(|()| {
+                    renamed_soon(&from, &to).inspect_err(|_| {
+                        // What it had goes back, as it was.
+                        if set_aside {
+                            let _ = fs::rename(&aside, &to);
+                        }
+                    })
+                });
+                match moved.and_then(|()| fs::write(&taken, b"")) {
                     Ok(()) => {
-                        self.logger.line(id, "INFO", &format!("took over the data of {old}"));
+                        let put = if set_aside { format!("; what it had is in {}", aside.display()) } else { String::new() };
+                        self.logger.line(id, "INFO", &format!("took over the data of {old}{put}"));
                         took = true;
                     }
-                    Err(error) => self.logger.line(id, "WARN", &format!("cannot take over the data of {old}: {error}")),
+                    Err(error) => {
+                        self.takeover_failed.insert(id.to_owned());
+                        self.logger.line(id, "WARN", &format!("cannot take over the data of {old}: {error}"));
+                    }
                 }
             }
             match grants::adopt(&self.paths.data, old, id) {
@@ -3133,6 +3174,7 @@ fn load_plugin_parallel(
         lifecycle_timeout: env.lifecycle_timeout,
         loader_degraded: None,
         last_scan_failed: false,
+        takeover_failed: BTreeSet::new(),
         load_library_fn: env.load_library_fn,
         resolve_query_fn: env.resolve_query_fn,
         unload_module_fn: env.unload_module_fn,
@@ -6909,11 +6951,26 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
         }
         fs::create_dir_all(paths.data.join(old).join("storage")).unwrap();
         fs::write(paths.data.join(old).join("storage").join("kept"), b"key").unwrap();
+        // A host that did not know of the rename ran the new one already.
+        fs::create_dir_all(paths.data.join(now).join("storage")).unwrap();
+        fs::write(paths.data.join(now).join("storage").join("kept"), b"empty").unwrap();
         let mut manager = Manager::new(paths.clone(), null_mut(), logger);
         let reports = manager.reconcile();
         assert_eq!(reports.iter().map(|report| report.id.as_str()).collect::<Vec<_>>(), [now]);
         assert_eq!(fs::read(paths.data.join(now).join("storage").join("kept")).unwrap(), b"key");
         assert!(!paths.data.join(old).exists());
+        let aside: Vec<String> = fs::read_dir(&paths.data)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&format!("{now}.before-")))
+            .collect();
+        assert_eq!(aside.len(), 1, "what it had made is set aside, not lost");
+        // Taken over once: an old folder made again later stays as it is.
+        fs::create_dir_all(paths.data.join(old)).unwrap();
+        manager.reconcile();
+        assert!(paths.data.join(old).exists());
+        assert_eq!(fs::read(paths.data.join(now).join("storage").join("kept")).unwrap(), b"key");
+        fs::remove_dir_all(paths.data.join(old)).unwrap();
         // With the new one gone, the old one is a plugin like any other.
         fs::remove_dir_all(paths.plugins.join("new")).unwrap();
         assert_eq!(manager.reconcile().iter().map(|report| report.id.as_str()).collect::<Vec<_>>(), [old]);
