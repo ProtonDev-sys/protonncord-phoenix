@@ -50,12 +50,52 @@ const MENU_OPTIONS: [Pattern; 2] = [
     Pattern::new("48 8B 8D ?? ?? 00 00 48 8B 81 88 00 00 00"),
 ];
 const MENU_MESSAGE_FIELD: Pattern = Pattern::new("48 8D 4A 70 E8 ?? ?? ?? ?? 90 48 89");
-/// Until 2.0.101321 the builder reloads the options from its frame for
-/// 0x88 (`MENU_OPTIONS`) and clones the boxed message in place (`lea rcx,
-/// [options + 0x70]`, `MENU_MESSAGE_FIELD`). 2.0.101652 clones the message
-/// itself, `mov rdx, [options + 0x70]`, and reads 0x88 through a register:
-/// either way, the options (its second argument) are read at both.
-const OPTIONS_READ: [usize; 2] = [OPTIONS_MESSAGE, 0x88];
+
+/// Where the message menu's options (its builder's second argument) keep
+/// what the host reads (see docs/phoenix-internals.md).
+#[derive(Clone, Copy, Debug)]
+struct Options {
+    /// The message it was opened on, a pointer.
+    message: usize,
+    /// The link it was opened on: a `String`, absent as a capacity of -1,
+    /// then its kind, a byte, 0x18 on.
+    link: usize,
+    /// The emoji or sticker it was opened on, an enum (see
+    /// `EXPRESSION_SERVER_EMOJI`), none as -2.
+    expression: usize,
+    /// The image or attachment it was opened on: a pointer to a media item.
+    media: usize,
+    /// `mov reg, [options + media]`.
+    media_read: Pattern,
+}
+
+/// The options from 2208 to 2.0.101652.
+const OPTIONS_V1: Options =
+    Options { message: 0x70, link: 0x30, expression: 0x50, media: 0x98, media_read: Pattern::new("8B ?? 98 00 00 00") };
+/// 2.0.101989 moved every field the host reads 16 bytes on: its builder
+/// reads two new ones first, at 0 and 8.
+const OPTIONS_V2: Options =
+    Options { message: 0x80, link: 0x40, expression: 0x60, media: 0xa8, media_read: Pattern::new("8B ?? A8 00 00 00") };
+
+/// Which options the message menu's builder reads. Until 2.0.101321 it
+/// reloads them from its frame for 0x88 (`MENU_OPTIONS`) and clones the
+/// boxed message in place (`lea rcx, [options + 0x70]`,
+/// `MENU_MESSAGE_FIELD`). Since 2.0.101652 it clones the message itself,
+/// `mov rdx, [options + message]`, and reads the field 0x18 after it and
+/// the media item through registers and frame slots: 2.0.101652 at 0x70,
+/// 0x88 and 0x98, 2.0.101989 at 0x80, 0x98 and 0xa8, and neither reads the
+/// other's message or media item. Exactly one layout must fit.
+fn menu_options(image: &Image, menu: usize, body: &[iced_x86::Instruction]) -> Option<Options> {
+    let fields = code::argument_fields(body, Register::RDX);
+    let reads = |options: &Options| [options.message, options.message + 0x18, options.media].iter().all(|field| fields.contains(field));
+    let v1 = (MENU_OPTIONS.iter().any(|&pattern| has(image, menu, pattern)) && has(image, menu, MENU_MESSAGE_FIELD))
+        || reads(&OPTIONS_V1);
+    match (v1, reads(&OPTIONS_V2)) {
+        (true, false) => Some(OPTIONS_V1),
+        (false, true) => Some(OPTIONS_V2),
+        _ => None,
+    }
+}
 /// The message's ID and channel, read one at a time (2208) or as a pair
 /// (2498 at +0x1d8, 2.0.100863 at +0x1e8).
 const MENU_MESSAGE_IDS: Pattern = Pattern::new("4C 8B B8 D8 01 00 00 4C 8B B0 E0 01 00 00");
@@ -89,36 +129,34 @@ const ROLE_MENU_NONE: Pattern = Pattern::new("48 83 0B FF");
 const PROFILE_ROLE_ARGS: Pattern = Pattern::new("48 89 D6 48 89 CB");
 const PROFILE_ROLE_ITEM: Pattern = Pattern::new("48 8B 16 48 8D 4D A0 E8");
 /// The message menu's builder adds Copy Link and Open Link when the
-/// options' link (a `String` at 0x30, absent as a capacity of -1) is there,
-/// copying its text (0x38) and its kind (0x48): `cmp qword [options +
-/// 0x30], -1`, then `movupd xmm, [options + 0x38]` and `mov reg8, [options
-/// + 0x48]`, with whatever the build schedules in between.
-const MENU_LINK_OPTION: [code::FieldStep; 3] = [
-    code::FieldStep { displacement: 0x30, is: |instruction| compares_with(instruction, -1) },
-    code::FieldStep { displacement: 0x38, is: |instruction| {
-        matches!(instruction.mnemonic(), iced_x86::Mnemonic::Movupd | iced_x86::Mnemonic::Movups | iced_x86::Mnemonic::Movdqu)
-    } },
-    code::FieldStep { displacement: 0x48, is: |instruction| {
-        instruction.mnemonic() == iced_x86::Mnemonic::Mov && instruction.memory_size() == iced_x86::MemorySize::UInt8
-    } },
-];
-/// It adds the image items when the options' media item (a pointer at
-/// 0x98) is there, after loading it and its kind (at 0x10): `mov reg,
-/// [options + 0x98]`, then `mov rax, [item + 0x10]; lea ecx, [rax - 2];
-/// cmp ecx, 3; jb`.
-const MENU_MEDIA_OPTION: Pattern = Pattern::new("8B ?? 98 00 00 00");
+/// options' link is there, copying its text (8 on) and its kind (0x18 on):
+/// `cmp qword [options + link], -1`, then `movupd xmm, [options + link +
+/// 8]` and `mov reg8, [options + link + 0x18]`, with whatever the build
+/// schedules in between.
+fn menu_link_option(link: usize) -> [code::FieldStep; 3] {
+    [
+        code::FieldStep { displacement: link, is: |instruction| compares_with(instruction, -1) },
+        code::FieldStep { displacement: link + 8, is: |instruction| {
+            matches!(instruction.mnemonic(), iced_x86::Mnemonic::Movupd | iced_x86::Mnemonic::Movups | iced_x86::Mnemonic::Movdqu)
+        } },
+        code::FieldStep { displacement: link + 0x18, is: |instruction| {
+            instruction.mnemonic() == iced_x86::Mnemonic::Mov && instruction.memory_size() == iced_x86::MemorySize::UInt8
+        } },
+    ]
+}
+/// It adds the image items when the options' media item is there, after
+/// loading it and its kind (at 0x10): `mov reg, [options + media]` (the
+/// layout's `media_read`), then `mov rax, [item + 0x10]; lea ecx, [rax -
+/// 2]; cmp ecx, 3; jb`.
 const MENU_MEDIA_KIND: Pattern = Pattern::new("10 8D 48 FE 83 F9 03 0F 82");
-/// It adds the emoji and sticker items when the options' expression (at
-/// 0x50, none as -2) is there: `lea reg, [options + 0x50]; cmp qword
-/// [options + 0x50], -2`, then a branch. 2.0.101652 compares first.
-const MENU_EMOJI_OPTION: [code::FieldStep; 2] = [
-    code::FieldStep { displacement: 0x50, is: |instruction| instruction.mnemonic() == iced_x86::Mnemonic::Lea },
-    code::FieldStep { displacement: 0x50, is: |instruction| compares_with(instruction, -2) },
-];
-const MENU_EMOJI_OPTION_COMPARED_FIRST: [code::FieldStep; 2] = [
-    code::FieldStep { displacement: 0x50, is: |instruction| compares_with(instruction, -2) },
-    code::FieldStep { displacement: 0x50, is: |instruction| instruction.mnemonic() == iced_x86::Mnemonic::Lea },
-];
+/// It adds the emoji and sticker items when the options' expression is
+/// there: `lea reg, [options + expression]; cmp qword [options +
+/// expression], -2`, then a branch. Since 2.0.101652 it compares first.
+fn menu_emoji_option(expression: usize, compared_first: bool) -> [code::FieldStep; 2] {
+    let lea = code::FieldStep { displacement: expression, is: |instruction| instruction.mnemonic() == iced_x86::Mnemonic::Lea };
+    let compare = code::FieldStep { displacement: expression, is: |instruction| compares_with(instruction, -2) };
+    if compared_first { [compare, lea] } else { [lea, compare] }
+}
 /// 2.0.101652 inlines `Vec<Item>::push` into the builders: `cmp len, cap;
 /// jne; lea rcx, vec; call grow_one; imul rcx, len, size; ...; memcpy`.
 /// Its `RawVec<Item>::grow_one(&mut RawVec)` asks to grow by one item of
@@ -184,9 +222,26 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Found {
         let [first, second] = texts.map(|text| anchors.functions_loading(text));
         first.into_iter().filter(|function| second.contains(function)).collect()
     };
-    let user = unique(anchors.functions_loading(USER_MENU_ANCHOR), "user menu");
+    // The function naming the menu is its builder, or (2.0.101989) plans
+    // it for its one caller, the builder (see `builds_user_menu_with`).
+    let user = unique(
+        anchors.functions_loading(USER_MENU_ANCHOR).into_iter().flat_map(|loader| {
+            if is_user_menu(image, loader) {
+                vec![loader]
+            } else {
+                image
+                    .call_references(&[loader])
+                    .into_iter()
+                    .filter_map(|(_, call)| image.function(call).map(|(start, _)| start))
+                    .filter(|&caller| builds_user_menu_with(image, caller).is_some())
+                    .collect()
+            }
+        }),
+        "user menu",
+    );
     // The builder calls its helper (2498), or is the unique large entry
-    // matching `CHANNEL_MENU_ID` (2.0.100863).
+    // that keeps its arguments as `keeps_channel_menu_arguments` describes
+    // (since 2.0.100863).
     let channels = loading_all(CHANNEL_MENU_ANCHORS);
     let channel_callers: Vec<usize> = channels
         .iter()
@@ -235,21 +290,37 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Found {
 /// Whether `function` starts as the channel menu's builder: `CHANNEL_MENU_ID`
 /// until 2.0.101321; since 2.0.101652, with other registers, its first call,
 /// in the prologue, is given its second, third and fourth arguments as its
-/// first three.
+/// first three. 2.0.101989 gives the builder the menu's name, a `&str`, as
+/// its third and fourth arguments (`ChannelListVoiceChannelContextMenu`
+/// and the like): the call gets its second, fifth and sixth.
 fn keeps_channel_menu_arguments(image: &Image, function: usize) -> bool {
-    in_prologue(image, function, CHANNEL_MENU_ID) || passes_arguments_on(image, function)
+    in_prologue(image, function, CHANNEL_MENU_ID)
+        || matches!(passed_arguments_on(image, function), Some([1, 2, 3] | [1, 4, 5]))
 }
 
-fn passes_arguments_on(image: &Image, function: usize) -> bool {
+/// Which of `function`'s arguments, counted from 0, its first call in the
+/// prologue is given as its first three, through `mov reg, reg` copies and
+/// (in a `LARGE_ENTRY` frame) loads of arguments passed on the stack.
+fn passed_arguments_on(image: &Image, function: usize) -> Option<[usize; 3]> {
     use iced_x86::{InstructionInfoFactory, Mnemonic, OpAccess};
-    let Some(body) = code::function(image, function) else { return false };
+    let body = code::function(image, function)?;
+    // After the eight pushes, `sub rsp, frame` and `lea rbp, [rsp + 0x80]`,
+    // argument `n` (from 4) is at `[rbp + frame - 0x38 + 8 * n]`.
+    let frame = at(image, function, LARGE_ENTRY).then(|| image.read_u32(function + 13)).flatten().map(|frame| frame as usize);
+    let sets_rbp = |instruction: &iced_x86::Instruction| {
+        instruction.code() == Code::Lea_r64_m
+            && instruction.op0_register() == Register::RBP
+            && code::displacement(instruction, Register::RSP) == Some(0x80)
+    };
+    // Whether rbp is where the arguments are found from.
+    let mut based = false;
     let mut info = InstructionInfoFactory::new();
-    // Which incoming argument each register holds, through `mov reg, reg`.
-    let mut holds: Vec<(Register, Register)> =
-        [Register::RCX, Register::RDX, Register::R8, Register::R9].map(|argument| (argument, argument)).to_vec();
+    // Which incoming argument each register holds.
+    let mut holds: Vec<(Register, usize)> =
+        [Register::RCX, Register::RDX, Register::R8, Register::R9].into_iter().zip(0..).collect();
     for (index, instruction) in body.iter().enumerate() {
         if instruction.ip() as usize - function >= 0x80 || !matches!(instruction.flow_control(), iced_x86::FlowControl::Next | iced_x86::FlowControl::Call) {
-            return false;
+            return None;
         }
         if instruction.mnemonic() == Mnemonic::Call {
             // `__chkstk`, followed by `sub rsp, rax`, keeps every register.
@@ -260,27 +331,73 @@ fn passes_arguments_on(image: &Image, function: usize) -> bool {
                 continue;
             }
             let held = |register: Register| holds.iter().find(|&&(held, _)| held == register).map(|&(_, argument)| argument);
-            return held(Register::RCX) == Some(Register::RDX)
-                && held(Register::RDX) == Some(Register::R8)
-                && held(Register::R8) == Some(Register::R9);
+            return Some([held(Register::RCX)?, held(Register::RDX)?, held(Register::R8)?]);
         }
         let copied = (instruction.mnemonic() == Mnemonic::Mov
             && instruction.op0_kind() == OpKind::Register
-            && instruction.op1_kind() == OpKind::Register
             && instruction.op0_register().is_gpr64())
-        .then(|| holds.iter().find(|&&(held, _)| held == instruction.op1_register()).map(|&(_, argument)| argument))
+        .then(|| match instruction.op1_kind() {
+            OpKind::Register => holds.iter().find(|&&(held, _)| held == instruction.op1_register()).map(|&(_, argument)| argument),
+            OpKind::Memory if based && instruction.code() == Code::Mov_r64_rm64 => {
+                let frame = frame?;
+                let slot = code::displacement(instruction, Register::RBP)?.checked_sub(frame.checked_sub(0x38)?)?;
+                (slot % 8 == 0 && slot / 8 >= 4).then_some(slot / 8)
+            }
+            _ => None,
+        })
         .flatten();
         for used in info.info(instruction).used_registers() {
             if matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite) {
                 let written = used.register().full_register();
                 holds.retain(|&(held, _)| held != written);
+                based &= written != Register::RBP;
             }
         }
+        based |= sets_rbp(instruction);
         if let Some(argument) = copied {
             holds.push((instruction.op0_register(), argument));
         }
     }
-    false
+    None
+}
+
+/// Whether `function` is the user menu's builder that names the menu
+/// itself, as until 2.0.101652: `fn(out, id, ...)`, keeping the user's ID in
+/// its frame.
+fn is_user_menu(image: &Image, function: usize) -> bool {
+    at(image, function, LARGE_ENTRY)
+        && in_prologue(image, function, USER_MENU_ID)
+        && code::loads_text(image, function, USER_MENU_ANCHOR).is_some()
+}
+
+/// The function that names the user menu, where `function` is the user
+/// menu's builder that has it plan the menu (2.0.101989): the builder is
+/// still `fn(out, id, ...)` with the same seven arguments, but the function
+/// that loads `USER_MENU_ANCHOR` now fills a plan of the menu in the
+/// builder's frame (`fn(&mut plan, id, ...)`, the user's ID passed on in
+/// `rdx`), and a later call turns the plan into the builder's `out`, its
+/// list of items (`fn(out, &plan)`, `rcx` still the builder's own).
+fn builds_user_menu_with(image: &Image, function: usize) -> Option<usize> {
+    if !(at(image, function, SMALL_ENTRY) || at(image, function, LARGE_ENTRY))
+        || image.function(function).is_none_or(|(start, _)| start != function)
+    {
+        return None;
+    }
+    let body = code::function(image, function)?;
+    let calls = code::calls_with_frame_aliases(&body);
+    let index_of = |call: &code::Call| body.iter().position(|instruction| instruction.ip() as usize == call.at);
+    let plan = calls.iter().find(|call| {
+        matches!(call.args[0], code::Value::Frame(Register::RBP | Register::RSP, _))
+            && code::loads_text(image, call.target, USER_MENU_ANCHOR).is_some()
+            && index_of(call).is_some_and(|index| code::argument_in(&body, index, Register::RDX) == Some(Register::RDX))
+    })?;
+    calls
+        .iter()
+        .any(|call| {
+            call.at > plan.at
+                && index_of(call).is_some_and(|index| code::argument_in(&body, index, Register::RCX) == Some(Register::RCX))
+        })
+        .then_some(plan.target)
 }
 
 /// Whether `function` is the role menu's builder as `ROLE_MENU_ARGS`,
@@ -457,6 +574,11 @@ pub(crate) struct Plan {
     item_base: usize,
     item_id: usize,
     layout: Layout,
+    /// Where the message menu's options keep what the host reads.
+    options: Options,
+    /// The size of the message the builder copies, where it says (see
+    /// `copied_message_size`).
+    message_size: Option<usize>,
     /// The user, channel, server and role menus' builders, and the profile's
     /// role menu's, or why each is not the code its hook expects.
     others: [Result<usize, String>; 5],
@@ -493,6 +615,81 @@ fn icon_of(image: &Image, menu: usize, icon: usize, id: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
+/// 2.0.101989 builds a message's own items (Copy Text, Copy Message Link,
+/// Copy Message ID, Message Details and the rest) by kind: an item builder
+/// two calls from the menu's gets each kind's ID from one switch (`names`)
+/// and gives it to the ID setter, then its icon from another (`icons`) and
+/// gives that to the icon setter, call after call. Each switch is `movzx
+/// eax, byte [rcx]; lea rdx, [table]; movsxd rax, [rdx + rax * 4]; add rax,
+/// rdx; jmp rax` on the kind, with the two tables of relative cases one
+/// after the other; a name's case is `lea rax, [id]; mov edx, length; ret`
+/// (or a jump to a shared `mov edx; ret`), an icon's `mov ax, icon; ret`.
+const KIND_SWITCH: Pattern = Pattern::new("0F B6 01 48 8D 15 ?? ?? ?? ?? 48 63 04 82 48 01 D0 FF E0");
+
+/// The `(names, icons)` switches of the item builder the menu's builder
+/// reaches in at most two calls (see `KIND_SWITCH`), if exactly one pair is
+/// used so.
+fn kind_switches(image: &Image, menu: usize, id_setter: usize, icon_setter: usize) -> Option<(usize, usize)> {
+    let mut seen = std::collections::HashSet::from([menu]);
+    let callees: Vec<usize> = code::call_targets(image, menu)?.into_iter().filter(|&callee| seen.insert(callee)).collect();
+    let mut builders = callees.clone();
+    for &callee in &callees {
+        builders.extend(code::call_targets(image, callee).unwrap_or_default().into_iter().filter(|&target| seen.insert(target)));
+    }
+    let mut found = None;
+    for builder in builders {
+        let Some(targets) = code::call_targets(image, builder) else { continue };
+        for window in targets.windows(4) {
+            let &[names, id, icons, icon] = window else { continue };
+            if id == id_setter && icon == icon_setter && at(image, names, KIND_SWITCH) && at(image, icons, KIND_SWITCH) {
+                if found.is_some_and(|pair| pair != (names, icons)) {
+                    return None;
+                }
+                found = Some((names, icons));
+            }
+        }
+    }
+    found
+}
+
+/// The icon the `icons` switch gives the kind the `names` switch gives `id`.
+fn kind_icon(image: &Image, (names, icons): (usize, usize), id: &[u8]) -> Option<u16> {
+    let relative = |base: usize, address: usize| image.read_u32(address).map(|offset| base.wrapping_add_signed(offset as i32 as isize));
+    // `lea rdx, [rip + table]` is the switch's second instruction.
+    let (names, icons) = (relative(names + 10, names + 6)?, relative(icons + 10, icons + 6)?);
+    let kinds = names.abs_diff(icons) / 4;
+    if names.abs_diff(icons) % 4 != 0 || !(1..=256).contains(&kinds) {
+        return None;
+    }
+    let kind = (0..kinds).find(|&kind| relative(names, names + 4 * kind).and_then(|case| case_text(image, case)) == Some(id))?;
+    match image.read(relative(icons, icons + 4 * kind)?, 5)? {
+        &[0x66, 0xB8, low, high, 0xC3] => Some(u16::from_le_bytes([low, high])),
+        _ => None,
+    }
+}
+
+/// The text a `names` case returns as `(rax, rdx)` (see `KIND_SWITCH`).
+fn case_text(image: &Image, case: usize) -> Option<&[u8]> {
+    use iced_x86::Mnemonic;
+    let mut text = None;
+    let mut address = case;
+    for _ in 0..4 {
+        let instruction = code::instructions(image.read(address, 16)?, address).next()?;
+        address = instruction.next_ip() as usize;
+        match instruction.mnemonic() {
+            Mnemonic::Lea if text.is_none() && instruction.op0_register() == Register::RAX && instruction.is_ip_rel_memory_operand() => {
+                text = Some(instruction.ip_rel_memory_address() as usize);
+            }
+            Mnemonic::Mov if instruction.op0_register() == Register::EDX && instruction.op1_kind() == OpKind::Immediate32 => {
+                return image.read(text?, instruction.immediate(1) as usize);
+            }
+            Mnemonic::Jmp if instruction.op0_kind() == OpKind::NearBranch64 => address = instruction.near_branch64() as usize,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The kinds of menu the other builders make, in the order of `Found::others`.
 pub(crate) const OTHER_MENUS: [u32; 5] = [
     protoncord_phoenix_api::MENU_USER,
@@ -520,7 +717,7 @@ fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String>
     let function = site.clone()?;
     let loads = |texts: &[&[u8]]| texts.iter().all(|text| code::loads_text(image, function, text).is_some());
     let checked = match index {
-        0 => at(image, function, LARGE_ENTRY) && in_prologue(image, function, USER_MENU_ID) && loads(&[USER_MENU_ANCHOR]),
+        0 => is_user_menu(image, function) || builds_user_menu_with(image, function).is_some(),
         1 => {
             at(image, function, LARGE_ENTRY)
                 && keeps_channel_menu_arguments(image, function)
@@ -560,19 +757,16 @@ impl Plan {
 pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, others: [&Site; 5]) -> Result<Plan, String> {
     let menu = menu.clone()?;
     let menu_body = code::function(image, menu).unwrap_or_default();
-    let reads_options = || {
-        let fields = code::argument_fields(&menu_body, Register::RDX);
-        OPTIONS_READ.iter().all(|field| fields.contains(field))
-    };
-    if !at(image, menu, LARGE_ENTRY)
-        || !((MENU_OPTIONS.iter().any(|&p| has(image, menu, p)) && has(image, menu, MENU_MESSAGE_FIELD)) || reads_options())
-        || !(has(image, menu, MENU_MESSAGE_IDS)
-            || has(image, menu, MENU_MESSAGE_ID_PAIR)
-            || has(image, menu, MENU_MESSAGE_ID_PAIR_V2))
-        || code::loads_text(image, menu, MENU_ANCHOR).is_none()
-    {
+    let options = menu_options(image, menu, &menu_body);
+    let Some(options) = options.filter(|_| {
+        at(image, menu, LARGE_ENTRY)
+            && (has(image, menu, MENU_MESSAGE_IDS)
+                || has(image, menu, MENU_MESSAGE_ID_PAIR)
+                || has(image, menu, MENU_MESSAGE_ID_PAIR_V2))
+            && code::loads_text(image, menu, MENU_ANCHOR).is_some()
+    }) else {
         return Err("message menu ABI changed".into());
-    }
+    };
 
     let (copy, expect_copy_icon) = match code::loads_text(image, menu, b"copy-text") {
         Some(at) => (at, true),
@@ -586,6 +780,7 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     let [id, icon, append, ..] = copies.as_slice() else {
         return Err("Copy Text builders changed".into());
     };
+    let id_setter = id.target;
     let expected_icon_pat = if expect_copy_icon {
         Pattern::new("66 41 B8 99 00")
     } else {
@@ -662,11 +857,17 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         return Err("menu item disabled ABI changed".into());
     }
     // Copy Text and the other items of a message's own are built by a
-    // helper the builder calls, or (2.0.101652) one its helper calls.
+    // helper the builder calls, or (2.0.101652) one its helper calls, or
+    // (2.0.101989) by kind (see `KIND_SWITCH`).
     let helper_menu = helper_loading(image, menu, b"copy-text");
+    let switches = std::cell::OnceCell::new();
     let icons = ICONS.map(|id| {
         icon_of(image, menu, icon.target, id)
             .or_else(|| helper_menu.and_then(|helper| icon_of(image, helper, icon.target, id)))
+            .or_else(|| {
+                let switches = *switches.get_or_init(|| kind_switches(image, menu, id_setter, icon.target));
+                switches.and_then(|switches| kind_icon(image, switches, id))
+            })
             .or_else(|| (id == b"copy-text").then(|| icon_of(image, menu, icon.target, b"copy")).flatten())
             .or_else(|| (id == b"copy-link").then(|| icon_of(image, menu, icon.target, b"copy-native-link")).flatten())
     });
@@ -675,14 +876,15 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         .as_ref()
         .ok()
         .and_then(|&site| (!is_profile_role_menu(image, site)).then(|| inlined_profile_role_open_target(image, site)).flatten());
-    let link = if code::field_sequence(&menu_body, &MENU_LINK_OPTION, 8).is_some() {
+    let link = if code::field_sequence(&menu_body, &menu_link_option(options.link), 8).is_some() {
         Ok(())
     } else {
         Err("the message menu's link ABI changed".to_owned())
     };
-    let media = if reads_media(image, menu) { Ok(()) } else { Err("the message menu's image ABI changed".to_owned()) };
-    let emoji = if code::field_sequence(&menu_body, &MENU_EMOJI_OPTION, 4).is_some()
-        || code::field_sequence(&menu_body, &MENU_EMOJI_OPTION_COMPARED_FIRST, 4).is_some()
+    let media =
+        if reads_media(image, menu, options) { Ok(()) } else { Err("the message menu's image ABI changed".to_owned()) };
+    let emoji = if code::field_sequence(&menu_body, &menu_emoji_option(options.expression, false), 4).is_some()
+        || code::field_sequence(&menu_body, &menu_emoji_option(options.expression, true), 4).is_some()
     {
         Ok(())
     } else {
@@ -719,6 +921,8 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
         item_base,
         item_id: id.target,
         layout,
+        options,
+        message_size: copied_message_size(&menu_body, options),
         others,
         inlined_profile_role_open,
         media,
@@ -729,14 +933,35 @@ pub(crate) fn plan(image: &Image, menu: &Site, content: &Site, row: &Site, other
     })
 }
 
+/// The size of the message the menu's builder copies out of its options,
+/// since 2.0.101652: `mov rdx, [options + message]`, a clone into its
+/// frame, then `mov r8d, size` for the copy (0x2b0 bytes, `LAYOUT_V2`, on
+/// 2.0.101652 and 2.0.101989). Until 2.0.101321 it clones the message in
+/// place and does not say.
+fn copied_message_size(body: &[iced_x86::Instruction], options: Options) -> Option<usize> {
+    let read = body.iter().position(|instruction| {
+        instruction.code() == Code::Mov_r64_rm64
+            && instruction.op0_register() == Register::RDX
+            && instruction.memory_index() == Register::None
+            && instruction.memory_base() != Register::RIP
+            && instruction.memory_displacement64() == options.message as u64
+    })?;
+    body[read..]
+        .iter()
+        .take(8)
+        .find(|instruction| instruction.code() == Code::Mov_r32_imm32 && instruction.op0_register() == Register::R8D)
+        .map(|instruction| instruction.immediate(1) as usize)
+        .filter(|&size| [crate::projection::LAYOUT_V1.message_size, crate::projection::LAYOUT_V2.message_size].contains(&size))
+}
+
 /// Whether the message menu's builder loads the media item from its
-/// options (0x98) and checks its kind (0x10) just after.
-fn reads_media(image: &Image, menu: usize) -> bool {
+/// options and checks its kind (0x10) just after.
+fn reads_media(image: &Image, menu: usize, options: Options) -> bool {
     let Some(bytes) = image.function_code(menu) else { return false };
     MENU_MEDIA_KIND
         .find_in(bytes)
         .into_iter()
-        .any(|at| !MENU_MEDIA_OPTION.find_in(&bytes[at.saturating_sub(40)..at]).is_empty())
+        .any(|at| !options.media_read.find_in(&bytes[at.saturating_sub(40)..at]).is_empty())
 }
 
 /// The Markdown cache the message parser calls, `cache(out, store, &key,
@@ -841,6 +1066,33 @@ struct Layout {
 const COPY_TEXT_ICON: u16 = 0x99;
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
+/// The message menu's options, as the plan found them.
+static OPTIONS: OnceLock<Options> = OnceLock::new();
+/// The size of the message the menu's builder copies, where it says.
+static MESSAGE_SIZE: OnceLock<Option<usize>> = OnceLock::new();
+
+/// Whether the message a menu was opened on can be read with the message
+/// layout the host has: one of the size the menu copies. A build whose row
+/// renderer the host cannot read leaves the layout unknown (the oldest's),
+/// and then neither Translate nor the plugins' items read the message.
+fn messages_readable() -> bool {
+    let size = MESSAGE_SIZE.get().copied().flatten();
+    let readable = size.is_none_or(|size| size == crate::projection::message_layout().message_size);
+    if !readable {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            crate::log(
+                "menus",
+                "WARN",
+                &format!(
+                    "the message menu's messages are {size:#x?} bytes, not the message layout's {:#x}: its messages are not read",
+                    crate::projection::message_layout().message_size
+                ),
+            );
+        });
+    }
+    readable
+}
 
 fn layout() -> Layout {
     *LAYOUT.get().expect("menu item layout")
@@ -1108,6 +1360,8 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
         let _ = ID.set(std::mem::transmute::<usize, IdFn>(plan.item_id));
         let _ = ICON_IDS.set(plan.icons);
         let _ = LAYOUT.set(plan.layout);
+        let _ = OPTIONS.set(plan.options);
+        let _ = MESSAGE_SIZE.set(plan.message_size);
         let orig = protoncord_hook::hook(image, plan.menu, protoncord_hook::detour!(menu, 8))?;
         let _ = MENU.set(std::mem::transmute::<usize, MenuFn>(orig));
         match plan.push {
@@ -1206,9 +1460,10 @@ unsafe fn menu_message(options: Ptr) -> Option<MenuMessage> {
 unsafe fn menu_message_or_why(options: Ptr) -> Result<MenuMessage, Option<String>> {
     let account = send::account().ok_or_else(|| Some("no account is signed in".to_owned()))?;
     let layout = crate::projection::message_layout();
+    let fields = OPTIONS.get().ok_or_else(|| Some("the menu's options are not known".to_owned()))?;
     // SAFETY: menu construction owns these populated options and keeps the
     // source Message alive until the builder returns.
-    let message = unsafe { options.cast::<u8>().add(0x70).cast::<*const u8>().read() };
+    let message = unsafe { options.cast::<u8>().add(fields.message).cast::<*const u8>().read() };
     if message.is_null() {
         return Err(Some("the menu was opened on no message".into()));
     }
@@ -1243,11 +1498,12 @@ unsafe extern "C" fn menu(
     g: usize,
     h: usize,
 ) -> Ptr {
-    let message = std::panic::catch_unwind(|| unsafe { menu_message(options) })
-        .ok()
+    let readable = std::panic::catch_unwind(messages_readable).unwrap_or(false);
+    let message = readable
+        .then(|| std::panic::catch_unwind(|| unsafe { menu_message(options) }).ok().flatten())
         .flatten();
-    let target = std::panic::catch_unwind(|| unsafe { plugin_target(options) })
-        .ok()
+    let target = readable
+        .then(|| std::panic::catch_unwind(|| unsafe { plugin_target(options) }).ok().flatten())
         .flatten();
     let (result, left) = MENU_MESSAGE.with(|slot| {
         let previous = slot.replace(message);
@@ -1275,12 +1531,6 @@ const MESSAGE_MENU_KINDS: [u32; 4] = [
     protoncord_phoenix_api::MENU_EMOJI,
 ];
 
-// The message menu's options (see docs/phoenix-internals.md).
-/// The link it was opened on: a `String`, absent as a capacity of -1.
-const OPTIONS_LINK: usize = 0x30;
-/// The image or attachment it was opened on: a pointer to a media item.
-const OPTIONS_MEDIA: usize = 0x98;
-const OPTIONS_MESSAGE: usize = 0x70;
 // A media item.
 /// 0 for an attachment, which has its ID at 0x20.
 const MEDIA_KIND: usize = 0x10;
@@ -1291,10 +1541,10 @@ const MEDIA_URL: usize = 0x88;
 const MEDIA_CONTENT_TYPE: usize = 0x148;
 /// The longest link given to a plugin.
 const MAX_URL: usize = 8 * 1024;
-/// The emoji or sticker it was opened on, an enum: a server emoji is the
-/// tag `1 << 63` with its ID at 0x8 and whether it is animated at 0x10; a
-/// standard emoji (`1 << 63 | 1`) and a sticker give no emoji items.
-const OPTIONS_EXPRESSION: usize = 0x50;
+/// The emoji or sticker a message menu was opened on is an enum: a server
+/// emoji is the tag `1 << 63` with its ID at 0x8 and whether it is animated
+/// at 0x10; a standard emoji (`1 << 63 | 1`) and a sticker give no emoji
+/// items.
 const EXPRESSION_SERVER_EMOJI: u64 = 1 << 63;
 
 /// What the plugins' message, image and link items are given, if any
@@ -1305,8 +1555,9 @@ unsafe fn plugin_target(options: Ptr) -> Option<menus::Target> {
         return None;
     }
     let options = options.cast::<u8>().cast_const();
+    let fields = *OPTIONS.get()?;
     // SAFETY: as in `menu_message`.
-    let message = unsafe { options.add(OPTIONS_MESSAGE).cast::<*const u8>().read() };
+    let message = unsafe { options.add(fields.message).cast::<*const u8>().read() };
     let account = send::account().unwrap_or(0);
     let mut target = unsafe { menus::message_target(message, account) }?;
     let channel = target.message.as_ref().map_or(0, |message| message.channel_id);
@@ -1316,17 +1567,17 @@ unsafe fn plugin_target(options: Ptr) -> Option<menus::Target> {
     if menu_status(protoncord_phoenix_api::MENU_LINK).is_ok() {
         // SAFETY: the options are readable well past the link, which the
         // checked builder reads there.
-        target.link = unsafe { menus::plain_str(options.add(OPTIONS_LINK).cast(), MAX_URL) };
+        target.link = unsafe { menus::plain_str(options.add(fields.link).cast(), MAX_URL) };
     }
     if menu_status(protoncord_phoenix_api::MENU_MEDIA).is_ok() {
         // SAFETY: as above, for the media item's pointer.
-        let item = unsafe { options.add(OPTIONS_MEDIA).cast::<usize>().read() };
+        let item = unsafe { options.add(fields.media).cast::<usize>().read() };
         target.media = unsafe { media_target(item) };
     }
     if menu_status(protoncord_phoenix_api::MENU_EMOJI).is_ok() {
         // SAFETY: as above; the checked builder reads the expression there.
         let (tag, id, animated) = unsafe {
-            let expression = options.add(OPTIONS_EXPRESSION);
+            let expression = options.add(fields.expression);
             (expression.cast::<u64>().read(), expression.add(8).cast::<u64>().read(), expression.add(0x10).read())
         };
         if tag == EXPRESSION_SERVER_EMOJI && id != 0 {
@@ -1812,9 +2063,11 @@ mod tests {
                 builders.iter().map(|builder| builder - image.base()).collect::<Vec<_>>()
             );
             eprintln!(
-                "{}: {:x?}, icons {:x?}, Translate {:?}",
+                "{}: {:x?}, options {:x?}, message {:x?}, icons {:x?}, Translate {:?}",
                 path.display(),
                 plan.layout,
+                (plan.options.message, plan.options.link, plan.options.expression, plan.options.media),
+                plan.message_size,
                 plan.icons,
                 plan.parse.as_ref().map(|&(target, id)| (target - image.base(), id))
             );
