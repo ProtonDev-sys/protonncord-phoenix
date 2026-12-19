@@ -57,9 +57,20 @@ pub(crate) const STATE_SOURCE: &[u8] = b"mana-gpui/src\\field_state.rs";
 /// it makes the entity in.
 pub(crate) const NEW_ENTITY: Pattern = Pattern::new("48 FF 82 ?? ?? 00 00");
 
-/// The ID of the field on Phoenix's test-mode dialog: a plain line of
-/// text, with what it shows while empty.
-pub(crate) const TEXT_ANCHOR: &[u8] = b"test-mode-modal-id";
+/// Which side of its ID a plain text input is made an element on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Before,
+    After,
+}
+
+/// The IDs of plain lines of text over a field's state, tried in order,
+/// each with the side of it the input is made an element on: the field of
+/// Phoenix's test-mode dialog, made an element and then given the ID, up
+/// to 2.0.101652; and since 2.0.101989, which rebuilt that dialog on a
+/// form field of its own, the change log override of the developer
+/// options, whose ID keys the state the input is then made over.
+pub(crate) const TEXT_ANCHORS: [(&[u8], Side); 2] = [(b"test-mode-modal-id", Side::Before), (b"change-log-override", Side::After)];
 /// What Phoenix asks its translations for to put in an empty answer of a
 /// new poll: the line a text input shows while it is empty.
 pub(crate) const HINT_ANCHOR: &[u8] = b"CREATE_POLL_ANSWER_PLACEHOLDER";
@@ -504,14 +515,29 @@ pub(crate) struct FieldParts {
     pub(crate) on_change: usize,
 }
 
+/// Whether the function at `function` makes a search bar over the entity
+/// it is handed: it makes one call, which clones the entity into the bar,
+/// and never reads the register the entity arrives in.
+fn makes_field(image: &Image, function: usize) -> bool {
+    code::function(image, function).is_some_and(|body| code::calls(&body).len() == 1)
+        && matches!(protoncord_hook::arguments::arguments(image, function), Some(1 | 2))
+}
+
 pub(crate) fn field_at(image: &Image, row: usize) -> Result<FieldParts, String> {
     let site = code::loads_text(image, row, FIELD_ANCHOR).ok_or("Phoenix's analytics search field changed")?;
     let body = body_of(image, row, "Phoenix's analytics search field")?;
     let calls = builder_calls(image, &body);
     let new = calls.iter().rev().find(|call| call.at < site).ok_or("the search field is not made before its ID")?;
+    if !makes_field(image, new.target) {
+        return Err("the search field is not made over its state before its ID".into());
+    }
     let after: Vec<&Call> = calls.iter().filter(|call| call.at > site).collect();
     // id, the placeholder's translation, placeholder, on_change, into_any.
-    let [id, _, placeholder, on_change, into_any] = after[..] else {
+    // Up to 2.0.101652 a function of its own built the field and nothing
+    // else; since 2.0.101989 it is inlined into the analytics panel, which
+    // goes on to add it to a row and build the property filter the same
+    // way.
+    let [id, _, placeholder, on_change, into_any, ..] = after[..] else {
         return Err(format!("the search field is built in {} calls, not five", after.len()));
     };
     if !matches!(id.args[2], Value::Static(text) if image.read(text, FIELD_ANCHOR.len()) == Some(FIELD_ANCHOR))
@@ -657,9 +683,22 @@ pub(crate) fn long_select_at(image: &Image, row: usize, hint_row: usize) -> Resu
     })
 }
 
-/// The function that builds the field of Phoenix's test-mode dialog.
+/// The function that builds a plain text input, by the first of
+/// [`TEXT_ANCHORS`] that one function builds one beside.
 pub(crate) fn find_text_row(anchors: &Anchors) -> Result<usize, String> {
-    unique(anchors.functions_loading(TEXT_ANCHOR), "Phoenix's test-mode field")
+    let mut errors = Vec::new();
+    for (anchor, side) in TEXT_ANCHORS {
+        let built: Vec<usize> = anchors
+            .functions_loading(anchor)
+            .into_iter()
+            .filter(|&row| text_input_at(anchors.image, row, anchor, side).is_ok())
+            .collect();
+        match unique(built, TEXT_WHAT) {
+            Ok(row) => return Ok(row),
+            Err(error) => errors.push(format!("{}: {error}", String::from_utf8_lossy(anchor))),
+        }
+    }
+    Err(errors.join("; "))
 }
 
 /// The function that builds the answers of a new poll.
@@ -690,8 +729,9 @@ pub(crate) fn find_slider_row(anchors: &Anchors) -> Result<usize, String> {
     unique(anchors.functions_loading(SLIDER_ANCHOR), "Phoenix's suppression level slider")
 }
 
-/// What builds a `TextInput`, read from Phoenix's test-mode dialog and,
-/// for what an empty one shows, from the answers of a new poll.
+/// What builds a `TextInput`, read from a plain text field of Phoenix's
+/// (see [`TEXT_ANCHORS`]) and, for what an empty one shows, from the
+/// answers of a new poll.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TextParts {
     /// `TextInput::new(out, &Entity<FieldState>)`.
@@ -703,36 +743,52 @@ pub(crate) struct TextParts {
     pub(crate) size: usize,
 }
 
-pub(crate) fn text_at(image: &Image, row: usize, hint_row: usize) -> Result<TextParts, String> {
-    let site = code::loads_text(image, row, TEXT_ANCHOR).ok_or("Phoenix's test-mode field changed")?;
-    let body = body_of(image, row, "Phoenix's test-mode field")?;
+const TEXT_WHAT: &str = "Phoenix's plain text field";
+
+/// `TextInput::new`, `TextInput -> AnyElement` and the input's size, read
+/// from the function at `row`, which makes an input on `side` of the ID
+/// `anchor`.
+fn text_input_at(image: &Image, row: usize, anchor: &[u8], side: Side) -> Result<(usize, usize, usize), String> {
+    let site = code::loads_text(image, row, anchor).ok_or_else(|| format!("{TEXT_WHAT} changed"))?;
+    let body = body_of(image, row, TEXT_WHAT)?;
     let calls = code::calls(&body);
-    // The field is an element before it is given its place by its ID.
-    let into_any = calls
-        .iter()
-        .rev()
-        .filter(|call| call.at < site)
-        .find(|call| names_control(image, call.target, TEXT_NAME))
-        .ok_or("the test-mode field is not made an element before its ID")?;
+    let named = |call: &&Call| names_control(image, call.target, TEXT_NAME);
+    let into_any = match side {
+        Side::Before => calls.iter().rev().filter(|call| call.at < site).find(named),
+        Side::After => calls.iter().filter(|call| call.at > site).find(named),
+    }
+    .ok_or_else(|| format!("{TEXT_WHAT} is not made an element beside its ID"))?;
     let size = code::function(image, into_any.target)
         .and_then(|body| moved_size(&body))
         .ok_or("what makes a text input an element does not move it")?;
+    // Made over its state, then built up to the element: after the ID
+    // where that keys the state.
     let new = calls
         .iter()
         .rev()
-        .filter(|call| call.at < into_any.at)
+        .filter(|call| call.at < into_any.at && (side == Side::Before || call.at > site))
         .find(|call| makes_over_entity(image, call.target))
-        .ok_or("the test-mode field is not made over its state")?;
-    // The dialog's field has a label over it and nothing in it. A poll's
-    // answer is handed what it shows while empty as soon as that is
-    // translated.
+        .ok_or_else(|| format!("{TEXT_WHAT} is not made over its state"))?;
+    Ok((new.target, into_any.target, size))
+}
+
+pub(crate) fn text_at(image: &Image, row: usize, hint_row: usize) -> Result<TextParts, String> {
+    let (anchor, side) = TEXT_ANCHORS
+        .into_iter()
+        .find(|(anchor, _)| code::loads_text(image, row, anchor).is_some())
+        .ok_or_else(|| format!("{TEXT_WHAT} changed"))?;
+    let (new, into_any, size) = text_input_at(image, row, anchor, side)?;
+    // The dialog's field has a label over it and nothing in it, and the
+    // change log override hands its placeholder to a setter of a `&str`.
+    // A poll's answer is handed what it shows while empty, a
+    // `SharedString`, as soon as that is translated.
     let hint = code::loads_text(image, hint_row, HINT_ANCHOR).ok_or("Phoenix's poll answer field changed")?;
     let placeholder = code::calls(&body_of(image, hint_row, "Phoenix's poll answer field")?)
         .into_iter()
         .filter(|call| call.at > hint)
         .find(|call| moves(image, call.target, size) && protoncord_hook::arguments::arguments(image, call.target) == Some(3))
         .ok_or("a poll's answer is given no placeholder")?;
-    Ok(TextParts { new: new.target, placeholder: placeholder.target, into_any: into_any.target, size })
+    Ok(TextParts { new, placeholder: placeholder.target, into_any, size })
 }
 
 /// What builds a control made of its ID and its state: a colour picker or
