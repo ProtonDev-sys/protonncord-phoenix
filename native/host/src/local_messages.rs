@@ -87,6 +87,14 @@ static WAITING: AtomicBool = AtomicBool::new(false);
 static WAKE: Condvar = Condvar::new();
 static ASKER: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(0);
+/// For the log when a message waits long: the dispatches asked for, those
+/// that came while one waited, and how often one was kept for another
+/// account's client state.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static CAME: AtomicU64 = AtomicU64::new(0);
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// How long a message waits before the log says why.
+const SAY_AFTER: Duration = Duration::from_secs(5);
 
 /// What a plugin asks a local message to be: its text, and the name it is
 /// shown from.
@@ -221,10 +229,28 @@ fn queue(state: &mut State, pending: Pending) {
 fn ask() {
     let mut asked: Option<Instant> = None;
     let mut told = false;
+    let mut said = false;
     loop {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.pending.is_empty() {
+            said = false;
+        }
         while state.pending.is_empty() {
             state = WAKE.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        if !said && state.pending.front().is_some_and(|pending| pending.since.elapsed() > SAY_AFTER) {
+            said = true;
+            crate::log(
+                "chat",
+                "WARN",
+                &format!(
+                    "a local message has waited {} s: {} dispatches asked for, {} came, {} times kept for another account",
+                    SAY_AFTER.as_secs(),
+                    ASKED.load(Ordering::Relaxed),
+                    CAME.load(Ordering::Relaxed),
+                    HELD.load(Ordering::Relaxed)
+                ),
+            );
         }
         // Those waiting too long are dropped: Discord is not connected.
         let before = state.pending.len();
@@ -246,7 +272,10 @@ fn ask() {
         }
         asked = Some(Instant::now());
         match crate::presence::ask_for_dispatch() {
-            Ok(()) => told = false,
+            Ok(()) => {
+                ASKED.fetch_add(1, Ordering::Relaxed);
+                told = false;
+            }
             Err(why) if !told => {
                 crate::log("chat", "INFO", &format!("local messages wait for Discord's next dispatch: {why}"));
                 told = true;
@@ -279,6 +308,10 @@ unsafe fn apply_due(store: usize, effects: *mut c_void) {
     let due: VecDeque<Pending> = {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         let (due, kept): (VecDeque<Pending>, VecDeque<Pending>) = std::mem::take(&mut state.pending).into_iter().partition(|pending| in_store(store, pending.channel));
+        CAME.fetch_add(1, Ordering::Relaxed);
+        if !kept.is_empty() {
+            HELD.fetch_add(1, Ordering::Relaxed);
+        }
         state.pending = kept;
         WAITING.store(!state.pending.is_empty(), Ordering::Release);
         due
