@@ -16,9 +16,12 @@
 //! (one byte) and points `je MISSING` at the `mov rax, [rbp+x]` that
 //! leads to `STAY` (four bytes), so the call always stays. 2.0.101321
 //! asks only whether the experiment is on (`test al, al; jne STAY`); there
-//! the `jne` becomes a `jmp`. Both writes are
-//! undone when the tweak ends. Nothing is checked or written while no call
-//! is idle.
+//! the `jne` becomes a `jmp`. 2.0.101989 moves the question into a
+//! function of its own, which also looks the call up and answers 1 when
+//! the call should end (`call DECIDE; cmp rax, 1; jne STAY`); its `jne`
+//! becomes a `jmp` the same way. The function has other callers, so it is
+//! left as it is. Every write is undone when the tweak ends. Nothing is
+//! checked or written while no call is idle.
 
 use super::ClientTweak;
 use crate::{sites::Site, tweaks::Tweak};
@@ -46,6 +49,11 @@ const DIRECT_END: usize = 14;
 /// asked of a function given the experiment, and `STAY` when it is.
 const ENABLED_TEST: Pattern = Pattern::new("84 C0 0F 85 ?? ?? ?? ??");
 const ENABLED_JNE: usize = 2;
+/// `cmp rax, 1; jne rel32` (2.0.101989 on), right after a call (and its
+/// `nop`) to a function that asks the experiment: 1 ends the call, and
+/// anything else is `STAY`.
+const DECIDED_TEST: Pattern = Pattern::new("48 83 F8 01 0F 85 ?? ?? ?? ??");
+const DECIDED_JNE: usize = 4;
 /// What the experiment's name holds.
 const EXPERIMENT: &[u8] = b"camp-in-dm";
 /// How far into the experiment's static its name (`&str`) may be: its
@@ -89,10 +97,12 @@ enum Patch {
     Direct {
         test: usize,
     },
-    /// 2.0.101321's: `test al, al; jne rel32 (STAY)`, after asking whether
-    /// the experiment is on.
-    Enabled {
-        test: usize,
+    /// A `jne rel32 (STAY)` at `jne` that becomes `nop; jmp rel32`:
+    /// 2.0.101321's and 2.0.101652's `test al, al` after asking whether the
+    /// experiment is on, and 2.0.101989's `cmp rax, 1` after a function
+    /// that asks it.
+    Stay {
+        jne: usize,
     },
 }
 
@@ -113,7 +123,7 @@ fn tests(image: &Image) -> Vec<usize> {
     let mut found = Vec::new();
     for (start, _) in idle_disconnects(image) {
         if let Some(code) = image.function_code(start) {
-            for pattern in [BUCKET_TEST, BUCKET_TEST_DIRECT, ENABLED_TEST] {
+            for pattern in [BUCKET_TEST, BUCKET_TEST_DIRECT, ENABLED_TEST, DECIDED_TEST] {
                 for offset in pattern.find_in(code) {
                     let test = start + offset;
                     if plan(image, test).is_some() {
@@ -140,7 +150,22 @@ fn plan(image: &Image, test: usize) -> Option<Patch> {
     if image.read(test, ENABLED_TEST.span()).is_some_and(|bytes| ENABLED_TEST.matches(bytes)) {
         return plan_enabled(image, test);
     }
+    if image.read(test, DECIDED_TEST.span()).is_some_and(|bytes| DECIDED_TEST.matches(bytes)) {
+        return plan_decided(image, test);
+    }
     None
+}
+
+/// Whether the static at `experiment` has a name holding the experiment's
+/// among its first fields.
+fn names_experiment(image: &Image, experiment: usize) -> bool {
+    (0..NAME_WITHIN).step_by(8).any(|field| {
+        let (Some(name), Some(length)) = (image.read_usize(experiment + field), image.read_usize(experiment + field + 8)) else {
+            return false;
+        };
+        length <= 64
+            && image.read(name, length).is_some_and(|name| name.windows(EXPERIMENT.len()).any(|part| part == EXPERIMENT))
+    })
 }
 
 /// The answer tested at `test` is whether the experiment is on: just
@@ -161,14 +186,35 @@ fn plan_enabled(image: &Image, test: usize) -> Option<Patch> {
             && ins.is_ip_rel_memory_operand())
         .then(|| image.read_usize(ins.ip_rel_memory_address() as usize))?
     })?;
-    let named = (0..NAME_WITHIN).step_by(8).any(|field| {
-        let (Some(name), Some(length)) = (image.read_usize(experiment + field), image.read_usize(experiment + field + 8)) else {
-            return false;
-        };
-        length <= 64
-            && image.read(name, length).is_some_and(|name| name.windows(EXPERIMENT.len()).any(|part| part == EXPERIMENT))
+    names_experiment(image, experiment).then_some(Patch::Stay { jne: test + ENABLED_JNE })
+}
+
+/// 2.0.101989's: the answer tested at `test` comes from the direct call
+/// just before it (a `nop` may sit between), to a function that gives a
+/// call (in `rdx`) the experiment's static itself (`lea rdx, [rip+x]`);
+/// and `STAY` is in the same function, where it loads the handle from
+/// `[rbp + disp32]` and drops its `Arc`, as at the older builds' `STAY`.
+fn plan_decided(image: &Image, test: usize) -> Option<Patch> {
+    let (start, _) = image.function(test)?;
+    let stay = image.rel32(test + DECIDED_JNE + 2)?;
+    if image.function(stay)?.0 != start
+        || image.read(stay, 3)? != [0x48, 0x8B, 0x85]
+        || image.read(stay + LOAD_LEN, LOCK_DEC_RAX.len())? != LOCK_DEC_RAX
+    {
+        return None;
+    }
+    let body = crate::code::function(image, start)?;
+    let at = body.iter().position(|ins| ins.ip() as usize == test)?;
+    let decide = body[at.saturating_sub(2)..at]
+        .iter()
+        .rev()
+        .take_while(|ins| ins.mnemonic() == iced_x86::Mnemonic::Call || ins.mnemonic() == iced_x86::Mnemonic::Nop)
+        .find(|ins| ins.mnemonic() == iced_x86::Mnemonic::Call && ins.op0_kind() == iced_x86::OpKind::NearBranch64)?
+        .near_branch64() as usize;
+    let asks = crate::code::calls(&crate::code::function(image, decide)?).iter().any(|call| {
+        matches!(call.args[1], crate::code::Value::Static(experiment) if names_experiment(image, experiment))
     });
-    named.then_some(Patch::Enabled { test })
+    asks.then_some(Patch::Stay { jne: test + DECIDED_JNE })
 }
 
 fn plan_split(image: &Image, test: usize) -> Option<Patch> {
@@ -259,11 +305,11 @@ fn apply(value: Option<&str>) {
                     image.patch(test + DIRECT_STAY_JE, stay)?;
                     image.patch(test + DIRECT_MISSING_JE, missing)
                 }
-                Patch::Enabled { test } => {
+                Patch::Stay { jne } => {
                     // When on: `jne rel32` (`0F 85`) becomes `nop; jmp
-                    // rel32` (`90 E9`), as if the experiment were on.
+                    // rel32` (`90 E9`), as if the experiment let the call stay.
                     let stay: &[u8] = if value.is_some() { &[0x90, 0xE9] } else { &[0x0F, 0x85] };
-                    image.patch(test + ENABLED_JNE, stay)
+                    image.patch(jne, stay)
                 }
             }
         }
