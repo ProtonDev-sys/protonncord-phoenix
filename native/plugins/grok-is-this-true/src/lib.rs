@@ -22,7 +22,7 @@ use backends::{Answer, Backend, Image, Kept, Prompt};
 use models::Listing;
 use servers::Servers;
 use protoncord_phoenix_api::{
-    DENIED, Host, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT,
+    DENIED, Host, LogLevel, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT,
     UNSUPPORTED, export_plugin,
     options::{Opt, Options, Row},
 };
@@ -34,7 +34,7 @@ use std::{
         Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TITLE: &str = "GrokIsThisTrue";
@@ -53,6 +53,9 @@ const OPTIONS: &[Opt] = &[
 
 /// Where the askers are kept, and the models each backend listed.
 const ASKERS: &str = "askers";
+/// Beside the askers: the newest of the plugin's own keywords they were
+/// given, so that one the user removes is not given again.
+const SEEN: &str = "seen";
 const MODELS: &str = "models";
 /// Where each tool's MCP servers are kept, and those switched on.
 const SERVERS: &str = "servers";
@@ -72,6 +75,16 @@ const TOOL_TIME: Duration = Duration::from_secs(180);
 const ACT_TIME: Duration = Duration::from_secs(300);
 /// How long a tool may take to list its models.
 const LIST_TIME: Duration = Duration::from_secs(60);
+/// What the question is reacted with while its answer is written.
+const EYES: &str = "👀";
+/// How often, and how far apart, the question is looked for once sent.
+const QUESTION_TRIES: u32 = 12;
+const QUESTION_WAIT: Duration = Duration::from_millis(400);
+/// How much earlier than the send a question's ID may say it was made,
+/// for a clock that is behind Discord's.
+const CLOCK_SLACK_MS: u64 = 10_000;
+/// When Discord's IDs count from, in Unix milliseconds.
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 /// The number the next question's files carry.
 static NEXT_QUESTION: AtomicU32 = AtomicU32::new(1);
 
@@ -86,6 +99,16 @@ struct Job {
     question: String,
     /// Who answers it.
     asker: Asker,
+    /// When it was sent, in Unix milliseconds; 0 for the page's own.
+    sent_at: u64,
+}
+
+/// The 👀 on a question: the message it is on, and whether the answer is
+/// done, after which it is not put on.
+#[derive(Default)]
+struct Eyes {
+    on: Option<u64>,
+    done: bool,
 }
 
 /// The page's own question, asked to try a keyword.
@@ -140,6 +163,24 @@ fn id_of(value: &Value) -> u64 {
     }
 }
 
+/// The newest message of `me`'s in `messages` (Discord's JSON array) that
+/// says `typed` and was made no earlier than `since_ms`, give or take the
+/// clock's slack.
+fn sent_question(messages: &Value, me: u64, typed: &str, since_ms: u64) -> Option<u64> {
+    messages
+        .as_array()?
+        .iter()
+        .filter(|message| id_of(&message["author"]["id"]) == me)
+        .filter(|message| message["content"].as_str().is_some_and(|text| text.trim() == typed.trim()))
+        .map(|message| id_of(&message["id"]))
+        .filter(|&id| id != 0 && (id >> 22) + DISCORD_EPOCH_MS + CLOCK_SLACK_MS >= since_ms)
+        .max()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
 /// A number option, kept within its bounds.
 fn bounded(text: &str, low: usize, high: usize, default: usize) -> usize {
     text.trim().parse().map_or(default, |value: usize| value.clamp(low, high))
@@ -192,8 +233,21 @@ impl State {
     /// first ones.
     fn load_askers(host: Host) -> Vec<Asker> {
         let Ok(storage) = host.storage() else { return askers::defaults() };
-        let kept = storage.begin_read(ASKERS).ok().and_then(|read| read.get("list").ok().flatten());
-        if let Some(askers) = kept.as_deref().and_then(askers::read) {
+        let read = storage.begin_read(ASKERS).ok();
+        let kept = read.as_ref().and_then(|read| read.get("list").ok().flatten());
+        // Askers kept before a seen number was are those of the first keywords.
+        let seen = read
+            .as_ref()
+            .and_then(|read| read.get(SEEN).ok().flatten())
+            .and_then(|bytes| String::from_utf8(bytes).ok()?.trim().parse().ok())
+            .unwrap_or(1);
+        drop(read);
+        if let Some(mut askers) = kept.as_deref().and_then(askers::read) {
+            // The plugin's newer keywords are added once.
+            if seen < askers::DEFAULTS_SEEN {
+                askers::add_newer(&mut askers, seen);
+                let _ = Self::keep_askers(host, &askers);
+            }
             return askers;
         }
         let old = storage.begin_read(OLD_OPTIONS).ok();
@@ -204,12 +258,24 @@ impl State {
         };
         match (text("keywords"), text("backend")) {
             (None, None) => askers::defaults(),
-            (keywords, backend) => askers::from_old(
-                keywords.as_deref().unwrap_or("@grok, @claude"),
-                Backend::named(backend.as_deref().unwrap_or_default()),
-                &text("model").unwrap_or_default(),
-            ),
+            (keywords, backend) => {
+                let mut askers = askers::from_old(
+                    keywords.as_deref().unwrap_or("@grok, @claude"),
+                    Backend::named(backend.as_deref().unwrap_or_default()),
+                    &text("model").unwrap_or_default(),
+                );
+                askers::add_newer(&mut askers, 1);
+                askers
+            }
         }
+    }
+
+    /// Keeps the askers, and that they were given the newest keywords.
+    fn keep_askers(host: Host, askers: &[Asker]) -> Result<(), Status> {
+        let mut write = host.storage()?.begin_write(ASKERS)?;
+        write.put("list", askers::write(askers).as_bytes())?;
+        write.put(SEEN, askers::DEFAULTS_SEEN.to_string().as_bytes())?;
+        write.commit()
     }
 
     fn load_models(host: Host) -> HashMap<Backend, Vec<String>> {
@@ -227,7 +293,7 @@ impl State {
 
     fn load_servers(host: Host) -> HashMap<Backend, Servers> {
         let read = host.storage().and_then(|storage| storage.begin_read(SERVERS)).ok();
-        [Backend::ClaudeCode, Backend::Codex, Backend::GrokCli]
+        [Backend::ClaudeCode, Backend::Codex, Backend::GrokCli, Backend::AntigravityCli]
             .into_iter()
             .filter_map(|backend| Some((backend, Servers::read(&read.as_ref()?.get(backend.name()).ok()??))))
             .collect()
@@ -321,11 +387,9 @@ impl State {
     fn change(&self, change: impl FnOnce(&mut Vec<Asker>)) -> Result<(), Status> {
         let mut askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
         change(&mut askers);
-        let text = askers::write(&askers);
+        let kept = askers.clone();
         drop(askers);
-        let mut write = self.host.storage()?.begin_write(ASKERS)?;
-        write.put("list", text.as_bytes())?;
-        write.commit()
+        Self::keep_askers(self.host, &kept)
     }
 
     fn set_status(&self, status: String) {
@@ -777,7 +841,7 @@ impl State {
             Err(status) => return Err(format!("The open conversation could not be found ({status})")),
         };
         let account = self.host.messaging().and_then(|messaging| messaging.account()).map_err(|_| "Your account could not be found".to_owned())?;
-        Ok(Job { account, channel, target: 0, typed: typed.to_owned(), question, asker })
+        Ok(Job { account, channel, target: 0, typed: typed.to_owned(), question, asker, sent_at: 0 })
     }
 
     /// A message is on its way out: if it asks, an answer is written once
@@ -793,11 +857,20 @@ impl State {
         if !self.busy.lock().unwrap_or_else(PoisonError::into_inner).insert(channel) {
             return;
         }
-        let job = Job { account, channel, target: replied_to(&body), typed: typed.to_owned(), question, asker: askers[at].clone() };
+        let job = Job {
+            account,
+            channel,
+            target: replied_to(&body),
+            typed: typed.to_owned(),
+            question,
+            asker: askers[at].clone(),
+            sent_at: now_ms(),
+        };
         let state = Arc::clone(self);
         let spawned = self.host.tasks().and_then(|tasks| {
             tasks.spawn(move || {
                 let started = Instant::now();
+                let eyes = state.put_eyes(&job);
                 match state.answer(&job) {
                     Ok(()) => state.set_status(format!(
                         "{} answered in {:.1} s with {}",
@@ -812,6 +885,7 @@ impl State {
                         }
                     }
                 }
+                state.take_eyes(job.channel, &eyes);
                 state.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&job.channel);
             })
         });
@@ -821,6 +895,76 @@ impl State {
                 self.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&channel);
             }
         }
+    }
+
+    /// Puts 👀 on the question while its answer is written: in the
+    /// background, so the answer is not held up while the question is on
+    /// its way to Discord.
+    fn put_eyes(&self, job: &Job) -> Arc<Mutex<Eyes>> {
+        let eyes = Arc::new(Mutex::new(Eyes::default()));
+        let Some(state) = self.me.upgrade() else { return eyes };
+        let (watched, channel, account, typed, sent_at) = (Arc::clone(&eyes), job.channel, job.account, job.typed.clone(), job.sent_at);
+        let spawned = self.host.tasks().and_then(|tasks| {
+            tasks.spawn(move || {
+                let done = || watched.lock().unwrap_or_else(PoisonError::into_inner).done;
+                let Some(message) = state.find_question(channel, account, &typed, sent_at, done) else { return };
+                // Held while it is put on, so the answer's end takes it off.
+                let mut eyes = watched.lock().unwrap_or_else(PoisonError::into_inner);
+                if !eyes.done && state.react(channel, message, true) {
+                    eyes.on = Some(message);
+                }
+            })
+        });
+        if let Ok(task) = spawned {
+            task.detach();
+        }
+        eyes
+    }
+
+    /// Takes the 👀 off once the answer is done, or keeps it from going on.
+    fn take_eyes(&self, channel: u64, eyes: &Mutex<Eyes>) {
+        let on = {
+            let mut eyes = eyes.lock().unwrap_or_else(PoisonError::into_inner);
+            eyes.done = true;
+            eyes.on.take()
+        };
+        if let Some(message) = on {
+            self.react(channel, message, false);
+        }
+    }
+
+    /// The question's own message, once Discord has it: it is looked for a
+    /// few times while it is on its way, until `done`.
+    fn find_question(&self, channel: u64, account: u64, typed: &str, sent_at: u64, done: impl Fn() -> bool) -> Option<u64> {
+        let chat = self.host.chat().ok()?;
+        let query = json!({"limit": 10}).to_string();
+        for attempt in 0..QUESTION_TRIES {
+            if attempt > 0 {
+                std::thread::sleep(QUESTION_WAIT);
+            }
+            if done() {
+                return None;
+            }
+            let Ok(text) = chat.history(channel, &query) else { continue };
+            let found = serde_json::from_str::<Value>(&text).ok().and_then(|messages| sent_question(&messages, account, typed, sent_at));
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.host.log(LogLevel::WARN, "the question was not found, so it was not reacted to");
+        None
+    }
+
+    /// Adds or takes off the account's 👀 on a message; whether Phoenix took it.
+    fn react(&self, channel: u64, message: u64, add: bool) -> bool {
+        let reacted = self.host.expressions().and_then(|expressions| {
+            if add { expressions.react(channel, message, EYES) } else { expressions.unreact(channel, message, EYES) }
+        });
+        if let Err(status) = reacted {
+            let what = if add { "added" } else { "taken off" };
+            self.host.log(LogLevel::WARN, &format!("the 👀 could not be {what} ({status})"));
+        }
+        reacted.is_ok()
     }
 
     /// Writes the answer to a job, without sending it.
@@ -960,6 +1104,7 @@ impl State {
             .collect();
         let mut images = Vec::new();
         if !pictures.is_empty()
+            && backend.sees_images()
             && let Ok(messaging) = self.host.messaging()
         {
             for picture in &pictures {
@@ -1046,7 +1191,11 @@ impl State {
         let run = backends::tool_run(backend, prompt).ok_or("The model's name is not one plain word")?;
         let folder = self.host.data_dir().map_err(|_| "The plugin's folder could not be found".to_owned())?;
         for (name, bytes) in &run.files {
-            std::fs::write(folder.join(name), bytes).map_err(|error| format!("{name} could not be written: {error}"))?;
+            let path = folder.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| format!("{name}'s folder could not be made: {error}"))?;
+            }
+            std::fs::write(&path, bytes).map_err(|error| format!("{name} could not be written: {error}"))?;
         }
         let desktop = self.host.desktop().map_err(|_| "Allow Programs first".to_owned())?;
         let arguments: Vec<&str> = run.arguments.iter().map(String::as_str).collect();
@@ -1058,10 +1207,17 @@ impl State {
             ..Run::new(program, &arguments)
         });
         // The question and its pictures do not stay on the disk.
-        for (name, _) in run.files.iter().filter(|(name, _)| name != backends::SYSTEM_FILE) {
+        for (name, _) in run.files.iter().filter(|(name, _)| !backends::stays(name)) {
             let _ = std::fs::remove_file(folder.join(name));
         }
         let ran = ran.map_err(|status| run_failed(backend, program, status))?;
+        // Nor in the tool's own history, for one that keeps each.
+        if let Some(conversation) = backends::kept_conversation(backend, &ran.output) {
+            let forgot = desktop.run(&Run { timeout: LIST_TIME, ..Run::new(program, &["conversations", "clean", "--yes", &conversation]) });
+            if !forgot.is_ok_and(|forgot| forgot.exit_code == 0) {
+                self.host.log(LogLevel::WARN, &format!("{} kept the question, and it could not be deleted", backend.name()));
+            }
+        }
         backends::read_tool(backend, ran.exit_code, &ran.output, &ran.errors)
     }
 }
@@ -1130,8 +1286,8 @@ export_plugin! {
     type: GrokIsThisTrue,
     id: "protonncord.grok-is-this-true",
     name: "GrokIsThisTrue",
-    version: "0.3.1",
-    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation"]
+    version: "0.3.2",
+    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation", "expressions"]
 }
 
 #[cfg(test)]
@@ -1148,12 +1304,32 @@ mod tests {
     }
 
     #[test]
+    fn the_question_sent_is_found_by_its_author_text_and_time() {
+        // An ID made at `ms` Unix milliseconds.
+        let id = |ms: u64| (ms - DISCORD_EPOCH_MS) << 22;
+        let sent = 1_800_000_000_000;
+        let messages = json!([
+            {"id": id(sent + 900).to_string(), "author": {"id": "7"}, "content": "@grok is this true "},
+            {"id": id(sent + 500).to_string(), "author": {"id": "8"}, "content": "@grok is this true"},
+            {"id": id(sent - 60_000).to_string(), "author": {"id": "7"}, "content": "@grok is this true"},
+        ]);
+        assert_eq!(sent_question(&messages, 7, "@grok is this true", sent), Some(id(sent + 900)));
+        // The same question asked a minute before is not this one.
+        let older = json!([messages[2].clone()]);
+        assert_eq!(sent_question(&older, 7, "@grok is this true", sent), None);
+        // A clock a few seconds ahead of Discord's still finds it.
+        assert_eq!(sent_question(&messages, 7, "@grok is this true", sent + 5_000), Some(id(sent + 900)));
+        assert_eq!(sent_question(&messages, 7, "@grok who is this", sent), None);
+        assert_eq!(sent_question(&json!(null), 7, "@grok is this true", sent), None);
+    }
+
+    #[test]
     fn the_pages_rows_are_named_for_what_they_change() {
         assert_eq!(asker_row("a2.model"), Some((2, "model")));
         assert_eq!(asker_row("add"), None);
         assert_eq!(asker_row("about"), None);
-        assert_eq!(backend_row("key.3", "key."), Some(Backend::Anthropic));
-        assert_eq!(backend_row("forget.7", "forget."), Some(Backend::Gemini));
+        assert_eq!(backend_row("key.4", "key."), Some(Backend::Anthropic));
+        assert_eq!(backend_row("forget.8", "forget."), Some(Backend::Gemini));
         assert_eq!(backend_row("key.99", "key."), None);
         assert_eq!(backend_row("keywords", "key."), None);
         assert_eq!(server_row("mcp.0.3"), Some((Backend::ClaudeCode, 3)));

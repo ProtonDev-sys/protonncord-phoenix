@@ -4150,14 +4150,26 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     // The answer is a word the question does not have, so only an answer shows it.
     let (line, _) = send_another(window, captures, "grok", "@claude which yellow fruit do monkeys love, one word")?;
     let deadline = Instant::now() + Duration::from_secs(150);
+    let mut eyes_seen = false;
     while !phoenix.log().contains("ran claude:") {
         if Instant::now() > deadline {
             return Err("Claude Code was never run".into());
+        }
+        // The question shows 👀 while Claude Code works.
+        if !eyes_seen && phoenix.log().contains("asked Phoenix to add a reaction") {
+            eyes_seen = true;
+            thread::sleep(Duration::from_secs(1));
+            screen::capture(window)?.save(&captures.join("grok-eyes.bmp"));
         }
         thread::sleep(Duration::from_secs(1));
     }
     // The answer is posted once Claude Code has answered.
     thread::sleep(Duration::from_secs(8));
+    let log = phoenix.log();
+    let added = log.find("asked Phoenix to add a reaction").ok_or("the question was not given its 👀")?;
+    if !log[added..].contains("asked Phoenix to remove a reaction") {
+        return Err("the question's 👀 was not taken off once it was answered".into());
+    }
     let capture = screen::capture(window)?;
     capture.save(&captures.join("grok-answered.bmp"));
     let lines = screen::read_text(&capture)?;

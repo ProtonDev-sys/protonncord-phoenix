@@ -57,10 +57,36 @@ pub fn keyword(typed: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The askers of a new install: `@claude` is Claude Code and `@grok` the
-/// Grok CLI.
+/// The keywords a new install has, each with the plugin version that
+/// brought it: `@claude` is Claude Code, `@grok` the Grok CLI, `@gemini`
+/// the Antigravity CLI and `@codex` Codex, each with the user's own
+/// subscription.
+const DEFAULTS: &[(u32, &str, Backend)] = &[
+    (1, "@claude", Backend::ClaudeCode),
+    (1, "@grok", Backend::GrokCli),
+    (2, "@gemini", Backend::AntigravityCli),
+    (2, "@codex", Backend::Codex),
+];
+/// The newest keywords' number, kept with the askers.
+pub const DEFAULTS_SEEN: u32 = 2;
+
+/// The askers of a new install.
 pub fn defaults() -> Vec<Asker> {
-    vec![Asker::new("@claude", Backend::ClaudeCode), Asker::new("@grok", Backend::GrokCli)]
+    DEFAULTS.iter().map(|(_, keyword, backend)| Asker::new(keyword, *backend)).collect()
+}
+
+/// Adds the keywords that came after `seen` to askers kept before them,
+/// unless one is already used; whether any was added. They are added once:
+/// one removed afterwards stays gone.
+pub fn add_newer(askers: &mut Vec<Asker>, seen: u32) -> bool {
+    let before = askers.len();
+    for (_, keyword, backend) in DEFAULTS.iter().filter(|(since, ..)| *since > seen) {
+        let used = askers.iter().any(|asker| asker.keyword.eq_ignore_ascii_case(keyword));
+        if !used && askers.len() < MOST {
+            askers.push(Asker::new(keyword, *backend));
+        }
+    }
+    askers.len() > before
 }
 
 /// The askers from the settings of before, when every keyword had the one
@@ -178,6 +204,21 @@ mod tests {
     }
 
     #[test]
+    fn newer_keywords_are_given_once_and_only_where_free() {
+        assert_eq!(defaults().iter().map(|asker| asker.keyword.as_str()).collect::<Vec<_>>(), ["@claude", "@grok", "@gemini", "@codex"]);
+        assert_eq!(defaults()[2].backend, Backend::AntigravityCli);
+        // Askers kept before @gemini and @codex get both, after their own.
+        let mut kept = vec![Asker::new("@grok", Backend::GrokCli), Asker::new("@Gemini", Backend::Gemini)];
+        assert!(add_newer(&mut kept, 1));
+        assert_eq!(kept.iter().map(|asker| asker.keyword.as_str()).collect::<Vec<_>>(), ["@grok", "@Gemini", "@codex"]);
+        assert_eq!(kept[1].backend, Backend::Gemini, "a keyword of the user's is left as it is");
+        // Once seen, nothing is added again.
+        assert!(!add_newer(&mut kept, DEFAULTS_SEEN));
+        let mut full: Vec<Asker> = (0..MOST).map(|at| Asker::new(&format!("@k{at}"), Backend::ClaudeCode)).collect();
+        assert!(!add_newer(&mut full, 1), "no more than the most");
+    }
+
+    #[test]
     fn askers_are_kept_and_read_back() {
         let mut list = askers();
         list[1].model = "claude-sonnet-5-5".into();
@@ -193,7 +234,7 @@ mod tests {
     #[test]
     fn the_old_settings_become_one_asker_a_keyword() {
         let old = from_old("@grok, @claude", Backend::ClaudeCode, "");
-        assert_eq!(old, defaults().into_iter().rev().collect::<Vec<_>>());
+        assert_eq!(old, [Asker::new("@grok", Backend::GrokCli), Asker::new("@claude", Backend::ClaudeCode)]);
         let api = from_old("@grok, @ai", Backend::Xai, "grok-4");
         assert_eq!(api[0], Asker { model: "grok-4".into(), ..Asker::new("@grok", Backend::Xai) });
         assert_eq!(api[1], Asker { model: "grok-4".into(), ..Asker::new("@ai", Backend::Xai) });

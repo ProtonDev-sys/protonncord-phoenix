@@ -21,6 +21,7 @@ pub const NAMES: &[&str] = &[
     "Claude Code",
     "Codex",
     "Grok CLI",
+    "Antigravity CLI",
     "Anthropic API",
     "OpenAI API",
     "xAI API",
@@ -33,6 +34,7 @@ pub enum Backend {
     ClaudeCode,
     Codex,
     GrokCli,
+    AntigravityCli,
     Anthropic,
     OpenAi,
     Xai,
@@ -45,11 +47,12 @@ impl Backend {
         match NAMES.iter().position(|known| *known == name) {
             Some(1) => Self::Codex,
             Some(2) => Self::GrokCli,
-            Some(3) => Self::Anthropic,
-            Some(4) => Self::OpenAi,
-            Some(5) => Self::Xai,
-            Some(6) => Self::OpenRouter,
-            Some(7) => Self::Gemini,
+            Some(3) => Self::AntigravityCli,
+            Some(4) => Self::Anthropic,
+            Some(5) => Self::OpenAi,
+            Some(6) => Self::Xai,
+            Some(7) => Self::OpenRouter,
+            Some(8) => Self::Gemini,
             _ => Self::ClaudeCode,
         }
     }
@@ -64,8 +67,17 @@ impl Backend {
             Self::ClaudeCode => Some("claude"),
             Self::Codex => Some("codex"),
             Self::GrokCli => Some("grok"),
+            Self::AntigravityCli => Some("agy"),
             _ => None,
         }
+    }
+
+    /// Whether it is shown the pictures in the message asked about. The
+    /// Antigravity CLI takes only text when it is run for one question, and
+    /// letting it read the pictures as files would let it read the plugin's
+    /// other files too.
+    pub fn sees_images(self) -> bool {
+        self != Self::AntigravityCli
     }
 
     /// The environment variable its key may come from, for an API.
@@ -106,6 +118,9 @@ impl Backend {
 pub struct Kept {
     pub arguments: Vec<String>,
     pub environment: Vec<(&'static str, &'static str)>,
+    /// Whether it has the user's MCP servers at all: the Antigravity CLI's
+    /// are left out of its agent unless one is chosen.
+    pub servers: bool,
 }
 
 /// A picture in the message replied to.
@@ -384,6 +399,49 @@ pub struct ToolRun {
 /// folder, where the tools run.
 pub const SYSTEM_FILE: &str = "answer-instructions.txt";
 
+/// Where the Antigravity CLI finds the agent it is run as, in the folder it
+/// runs in: one a question, named for it, holding the instructions and the
+/// only tools it has.
+fn agy_agent(number: u32) -> (String, String) {
+    let name = format!("protonncord-answer-{number}");
+    let file = format!(".agents/agents/{name}.md");
+    (name, file)
+}
+
+/// What the Antigravity CLI is told besides, as the Grok CLI is: what it has.
+fn agy_note(prompt: &Prompt) -> &'static str {
+    match (prompt.act, prompt.web) {
+        (true, _) => "",
+        (false, true) => {
+            "\n\nThis is not a coding task. The only tool that works here is web search: no files, no shell, nothing \
+else, so do not try them. Search when the answer needs a fact you are not sure of."
+        }
+        (false, false) => "\n\nThis is not a coding task. No tool works here, so do not try any: answer from what you are given.",
+    }
+}
+
+/// The agent the Antigravity CLI is run as: the instructions, and its tools
+/// named one by one, none of its own besides. Unless it may act it has at
+/// most a web search; one that acts has a shell and a file reader too, and
+/// the user's MCP servers only when one is chosen.
+fn agy_agent_file(prompt: &Prompt, name: &str) -> String {
+    let mut tools: Vec<&str> = if prompt.act { vec!["run_command", "command_status", "view_file"] } else { Vec::new() };
+    if prompt.web {
+        tools.push("search_web");
+        if prompt.act {
+            tools.push("read_url_content");
+        }
+    }
+    format!(
+        "---\nname: {name}\ndescription: Writes one Discord message for the user.\ntools: [{}]\nexcludeDefaultComponents: true\n\
+inheritMcp: {}\n---\n# Answer\n{}{}\n",
+        tools.join(", "),
+        prompt.act && prompt.servers.servers,
+        prompt.system,
+        agy_note(prompt)
+    )
+}
+
 /// The variables that keep the Grok CLI from what the user set up for
 /// Claude Code and Cursor, which it loads as its own otherwise: their
 /// instructions, rules, skills and hooks.
@@ -597,6 +655,42 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             blocks.extend(prompt.images.iter().map(|image| json!({"type": "image", "mimeType": image.media_type, "data": image.base64()})));
             ToolRun { arguments, environment, input: Vec::new(), files: vec![(name, Value::Array(blocks).to_string().into_bytes())] }
         }
+        Backend::AntigravityCli => {
+            let (agent, file) = agy_agent(prompt.number);
+            // Ended a little before the plugin gives up on it, so that what
+            // it wrote is still read.
+            let timeout = if prompt.act { "280s" } else { "160s" };
+            let mut arguments = owned(&[
+                "--agent",
+                &agent,
+                "--disable-slash-commands",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--print-timeout",
+                timeout,
+                "--effort",
+                prompt.effort,
+            ]);
+            if prompt.act {
+                // Its auto mode approves each step, as the others' do.
+                arguments.extend(["--mode".to_owned(), "auto".to_owned()]);
+            }
+            arguments.extend(prompt.servers.arguments.iter().cloned());
+            if !prompt.model.is_empty() {
+                arguments.extend(["--model".to_owned(), prompt.model.clone()]);
+            }
+            // The question comes on its input, not here.
+            arguments.push("--print=".to_owned());
+            let line = json!({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": defused(&prompt.text)}]}});
+            ToolRun {
+                arguments,
+                environment: Vec::new(),
+                input: format!("{line}\n").into_bytes(),
+                files: vec![(file, agy_agent_file(prompt, &agent).into_bytes())],
+            }
+        }
         _ => return None,
     };
     // A model's name is one plain word; anything else would be more than a
@@ -652,6 +746,50 @@ fn grok_answer(output: &str) -> Result<String, &'static str> {
     if message.trim().is_empty() { Err("it wrote no answer") } else { Ok(message.trim().to_owned()) }
 }
 
+/// The Antigravity CLI's answer, from the events it printed, one a line:
+/// what it wrote after its last tool step. Its whole response also has what
+/// it said before searching, which is not the answer.
+fn agy_answer(output: &str) -> Result<String, String> {
+    let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let Some(result) = events.iter().rfind(|event| event["event"] == "result").map(|event| &event["result"]) else {
+        return Err("it stopped before it answered".into());
+    };
+    if result["status"] != "SUCCESS" {
+        let why = result["error"].as_str().filter(|why| !why.is_empty()).unwrap_or("it ended with an error");
+        return Err(why.chars().take(200).collect());
+    }
+    let steps: Vec<&Value> = events.iter().filter(|event| event["event"] == "step_update").map(|event| &event["step_update"]).collect();
+    let last_tool = steps.iter().filter(|step| step["step_type"] == "tool").filter_map(|step| step["step_index"].as_u64()).max();
+    let said: String = steps
+        .iter()
+        .filter(|step| step["step_type"] == "agent_response" && step["step_index"].as_u64().is_some_and(|at| last_tool.is_none_or(|tool| at > tool)))
+        .filter_map(|step| step["text_delta"].as_str())
+        .collect();
+    let said = if said.trim().is_empty() && last_tool.is_none() { result["response"].as_str().unwrap_or_default().to_owned() } else { said };
+    if said.trim().is_empty() { Err("it wrote no answer".into()) } else { Ok(said.trim().to_owned()) }
+}
+
+/// The conversation the Antigravity CLI kept of a run, to delete: it keeps
+/// every one, and has no switch not to.
+pub fn kept_conversation(backend: Backend, output: &[u8]) -> Option<String> {
+    if backend != Backend::AntigravityCli {
+        return None;
+    }
+    let text = String::from_utf8_lossy(output);
+    let id = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|event| event["conversation_id"].as_str().or_else(|| event[event["event"].as_str()?]["conversation_id"].as_str()).map(str::to_owned))?;
+    let plain = !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+    plain.then_some(id)
+}
+
+/// Whether a file written for a run stays once it ends: Claude Code's
+/// instructions do; the question, its pictures and an agent made for it go.
+pub fn stays(name: &str) -> bool {
+    name == SYSTEM_FILE
+}
+
 /// Why a tool on this PC failed, from what it complained of: the last line
 /// says the most.
 fn complaint(code: i32, errors: &str) -> String {
@@ -697,6 +835,7 @@ pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> R
             Err(why) if errors.trim().is_empty() => return Err(format!("Grok CLI: {why}")),
             Err(why) => return Err(format!("Grok CLI: {why}: {}", complaint())),
         },
+        Backend::AntigravityCli => agy_answer(&output).map_err(|why| format!("Antigravity CLI: {why}"))?,
         _ => output.trim().to_owned(),
     };
     if text.trim().is_empty() {
@@ -879,7 +1018,7 @@ mod tests {
 
     #[test]
     fn a_tool_that_may_act_has_its_tools_and_its_own_review() {
-        let servers = Kept { arguments: vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()], environment: Vec::new() };
+        let servers = Kept { arguments: vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()], environment: Vec::new(), servers: false };
         let acting = |backend, web| tool_run(backend, &Prompt { act: true, servers: servers.clone(), ..prompt(web) }).unwrap();
         let claude = acting(Backend::ClaudeCode, false);
         let joined = claude.arguments.join(" ");
@@ -895,14 +1034,14 @@ mod tests {
         let codex = acting(Backend::Codex, true).arguments.join(" ");
         assert!(codex.contains("--approve-for-me") && !codex.contains("--ignore-user-config") && !codex.contains("--disable shell_tool"));
         // The Grok CLI keeps its tools, and its MCP servers as it was told.
-        let kept = Kept { arguments: vec!["--deny".to_owned(), "mcp__other".to_owned()], environment: Vec::new() };
+        let kept = Kept { arguments: vec!["--deny".to_owned(), "mcp__other".to_owned()], environment: Vec::new(), servers: false };
         let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: kept, ..prompt(false) }).unwrap();
         let joined = grok.arguments.join(" ");
         assert!(joined.contains("--permission-mode auto --output-format stream-json --deny mcp__other --disable-web-search"));
         assert!(!grok.arguments.contains(&"--tools".to_owned()) && !grok.arguments.contains(&"--no-subagents".to_owned()));
         assert_eq!(grok.environment.len(), 8, "the user's instructions, skills and hooks for other tools stay out");
         assert!(!grok.environment.iter().any(|(name, _)| name.contains("MCPS")));
-        let none = Kept { arguments: vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()], environment: GROK_NO_SERVERS.to_vec() };
+        let none = Kept { arguments: vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()], environment: GROK_NO_SERVERS.to_vec(), servers: false };
         let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: none, ..prompt(true) }).unwrap();
         assert!(grok.environment.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")) && grok.environment.len() == 10);
         let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
@@ -958,5 +1097,86 @@ mod tests {
         assert_eq!(read(String::new(), "error: not signed in\n"), Err("Grok CLI: it stopped before it answered: error: not signed in".into()));
         let failed = format!("{INIT}{}{}", says("x"), "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}\n");
         assert_eq!(read(failed, ""), Err("Grok CLI: it ended with an error".into()));
+    }
+    #[test]
+    fn the_antigravity_cli_is_an_agent_with_only_the_tools_it_needs() {
+        let mut asked = prompt(true);
+        asked.text = "who is @me".into();
+        asked.model = "gemini-4-neon".into();
+        let run = tool_run(Backend::AntigravityCli, &asked).unwrap();
+        assert_eq!(
+            run.arguments,
+            [
+                "--agent", "protonncord-answer-7", "--disable-slash-commands", "--input-format", "stream-json", "--output-format",
+                "stream-json", "--print-timeout", "160s", "--effort", "low", "--model", "gemini-4-neon", "--print="
+            ]
+        );
+        // The question is on its input, its @ naming no file, and no picture.
+        let input: Value = serde_json::from_slice(&run.input).unwrap();
+        assert_eq!(input["event"], "user");
+        assert_eq!(input["message"]["content"], json!([{"type": "text", "text": "who is \u{ff20}me"}]));
+        assert!(!Backend::AntigravityCli.sees_images() && Backend::Codex.sees_images());
+        let [(file, agent)] = run.files.as_slice() else { panic!("one file: {:?}", run.files) };
+        assert_eq!(file, ".agents/agents/protonncord-answer-7.md");
+        assert!(!stays(file), "the agent made for a question goes with it");
+        let agent = String::from_utf8_lossy(agent);
+        assert!(agent.starts_with("---\nname: protonncord-answer-7\n"), "{agent}");
+        assert!(agent.contains("\ntools: [search_web]\nexcludeDefaultComponents: true\ninheritMcp: false\n---\n# Answer\nBe short."), "{agent}");
+        assert!(agent.contains("The only tool that works here is web search"));
+        let quiet = tool_run(Backend::AntigravityCli, &prompt(false)).unwrap();
+        assert!(String::from_utf8_lossy(&quiet.files[0].1).contains("\ntools: []\n"), "no search, no tools");
+
+        // One that acts has a shell and a reader, in auto mode, and the
+        // servers only when one is chosen.
+        asked.act = true;
+        asked.servers = Kept { arguments: vec!["--settings".into(), "{}".into()], environment: Vec::new(), servers: true };
+        let acting = tool_run(Backend::AntigravityCli, &asked).unwrap();
+        assert!(acting.arguments.windows(2).any(|pair| pair == ["--print-timeout", "280s"]));
+        assert!(acting.arguments.windows(2).any(|pair| pair == ["--mode", "auto"]));
+        assert!(acting.arguments.windows(2).any(|pair| pair == ["--settings", "{}"]));
+        let agent = String::from_utf8_lossy(&acting.files[0].1).into_owned();
+        assert!(agent.contains("tools: [run_command, command_status, view_file, search_web, read_url_content]"), "{agent}");
+        assert!(agent.contains("inheritMcp: true"));
+    }
+
+    /// One step of the Antigravity CLI's, as a line.
+    fn step(index: u32, kind: &str, text: &str) -> String {
+        let mut update = json!({"conversation_id": "929bb617-5d28", "step_index": index, "state": "DONE", "step_type": kind});
+        if kind == "agent_response" {
+            update["text_delta"] = json!(text);
+        } else {
+            update["tool_name"] = json!(text);
+        }
+        format!("{}\n", json!({"event": "step_update", "step_update": update}))
+    }
+
+    #[test]
+    fn the_antigravity_clis_answer_is_what_it_wrote_after_its_last_search() {
+        let init = "{\"event\":\"init\",\"conversation_id\":\"929bb617-5d28\",\"init\":{\"tools\":[]}}\n";
+        let done = |response: &str| {
+            format!("{}\n", json!({"event": "result", "result": {"conversation_id": "929bb617-5d28", "status": "SUCCESS", "response": response}}))
+        };
+        let read = |printed: String| read_tool(Backend::AntigravityCli, 0, printed.as_bytes(), b"");
+        let searched = format!(
+            "{init}{}{}{}{}{}",
+            step(0, "user_input", ""),
+            step(1, "agent_response", "let me check.\n"),
+            step(2, "tool", "search_web"),
+            step(3, "agent_response", "it's 1.100.1"),
+            done("let me check.\nit's 1.100.1")
+        );
+        assert_eq!(read(searched.clone()), Ok("it's 1.100.1".into()));
+        assert_eq!(read(format!("{init}{}{}", step(1, "agent_response", "pong\n"), done("pong\n"))), Ok("pong".into()));
+        assert_eq!(read(format!("{init}{}", done("pong"))), Ok("pong".into()), "no steps: the response is the answer");
+        let stopped = format!("{init}{}{}{}", step(1, "agent_response", "on it"), step(2, "tool", "search_web"), done("on it"));
+        assert_eq!(read(stopped), Err("Antigravity CLI: it wrote no answer".into()));
+        let failed = format!("{init}{}\n", json!({"event": "result", "result": {"status": "ERROR", "error": "unknown agent \"x\""}}));
+        assert_eq!(read(failed), Err("Antigravity CLI: unknown agent \"x\"".into()));
+        assert_eq!(read(String::new()), Err("Antigravity CLI: it stopped before it answered".into()));
+
+        // The conversation it kept is found to delete; only a plain ID.
+        assert_eq!(kept_conversation(Backend::AntigravityCli, searched.as_bytes()), Some("929bb617-5d28".into()));
+        assert_eq!(kept_conversation(Backend::AntigravityCli, b"{\"event\":\"init\",\"conversation_id\":\"--all\"}"), None);
+        assert_eq!(kept_conversation(Backend::GrokCli, searched.as_bytes()), None);
     }
 }
