@@ -112,10 +112,10 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_without_apostrophes),
 }, Check {
-    folder: "grok-is-this-true",
-    lines: &["[protonncord.grok-is-this-true] active", "ran claude: exit code 0", "ran grok: exit code 0"],
+    folder: "agents",
+    lines: &["[protonncord.agents] active", "ran claude: exit code 0", "protonncord.agents ran /claude", "ran grok: exit code 0"],
     environment: &[],
-    within: Duration::from_secs(300),
+    within: Duration::from_secs(400),
     action: Some(ask_for_an_answer),
 }, Check {
     folder: "clear-urls",
@@ -4143,8 +4143,9 @@ fn send_without_apostrophes(phoenix: &Phoenix, captures: &Path) -> Result {
     if fixed { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", without the apostrophe")) }
 }
 
-/// Asks GrokIsThisTrue a question with Claude Code, as the plugin does by
-/// default, and checks its answer was sent after the question.
+/// Asks Agents a question with Claude Code, as the plugin does by default,
+/// and checks its answer was sent after the question; then asks again with
+/// `/claude`, whose answer shows in a window and is not sent.
 fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "grok")?;
     // The answer is a word the question does not have, so only an answer shows it.
@@ -4185,10 +4186,31 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     if !below.iter().any(|text| text.to_lowercase().contains("banana")) {
         return Err(format!("no answer under the question; below it: {below:?}"));
     }
+    // Asked privately, the answer is for the user alone: in a window, with
+    // nothing sent. The question has a word the first has not.
+    let before = phoenix.log().matches("ran claude:").count();
+    send_a_command(window, captures, "/claude", "privately", "which yellow fruit do baboons love, one word")?;
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while phoenix.log().matches("ran claude:").count() == before {
+        if Instant::now() > deadline {
+            return Err("/claude never ran Claude Code".into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    let (opened, read) = plugin_window(phoenix, captures, "Agents (plugin)", "grok-private")?;
+    screen::close(opened);
+    let read: Vec<&str> = read.iter().map(|shown| shown.text.as_str()).collect();
+    if !read.iter().any(|text| text.to_lowercase().contains("banana")) {
+        return Err(format!("the private answer's window reads {read:?}"));
+    }
+    let after = shown(window, captures, "grok-private-chat")?;
+    if after.iter().any(|shown| shown.text.contains("baboons")) {
+        return Err("/claude's request was sent to the conversation".into());
+    }
     // The page: each keyword has its own model, and a question asked
     // there is answered there by its keyword's own backend, unsent.
     let ui = crate::e2e::Ui { window, captures: captures.to_path_buf(), phoenix };
-    crate::e2e::plugin_page(phoenix, window, captures, "GrokIsThisTrue", |text| text == "Keywords", "grok-page")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "Agents", |text| text == "Keywords", "grok-page")?;
     let model = ui.beside("Model", "grok-model")?;
     if !model.text.to_lowercase().contains("usual") {
         return Err(format!("@claude's model reads \"{}\", not its usual one; see grok-model.bmp", model.text));
@@ -4199,9 +4221,9 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     // The Grok CLI was asked in a file of the plugin's, the conversation in
     // it: gone once it answered.
-    let folder = phoenix.home.join("data").join("protonncord.grok-is-this-true");
+    let folder = phoenix.home.join("data").join("protonncord.agents");
     let left: Vec<String> = std::fs::read_dir(&folder)
-        .map_err(|error| format!("GrokIsThisTrue's folder {} cannot be read: {error}", folder.display()))?
+        .map_err(|error| format!("Agents' folder {} cannot be read: {error}", folder.display()))?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.starts_with("question-") || name.starts_with("image-"))
         .collect();
@@ -4232,7 +4254,7 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
                 .map(|line| line.text.as_str())
                 .collect();
             if !rows.is_empty() && !rows.iter().any(|row| row.to_lowercase().contains("finding")) {
-                println!("GrokIsThisTrue's page: {} lists {rows:?}", heading.text);
+                println!("Agents' page: {} lists {rows:?}", heading.text);
                 break;
             }
         }
@@ -4258,8 +4280,8 @@ fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
     let (x, y) = ui.scroll_to("Ask", true, &format!("{name}-ask"))?.center();
     screen::click(ui.window, x, y);
     // The page's own answer is headed "@grok answered in 9 s (Grok CLI)".
-    // The last answer in chat reads much the same, "@grok answered in 9 s
-    // with Grok CLI", and is not the one asked for here.
+    // The last request reads much the same, "@grok in 9 s with Grok CLI",
+    // and is not the one asked for here.
     let answered = format!("{keyword} answered");
     let headed = |text: &str| {
         let text = text.to_lowercase();
@@ -4273,7 +4295,7 @@ fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
                 line.y > heading.y && line.y < heading.bottom + 80 && line.x >= heading.x - 20 && line.text.to_lowercase().contains("banana")
             });
             if under {
-                println!("GrokIsThisTrue's page: {}", heading.text);
+                println!("Agents' page: {}", heading.text);
                 return Ok(());
             }
             return Err(ui.failure(&format!("@{keyword}'s answer on the page is not banana"), name, &lines));

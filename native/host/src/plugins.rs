@@ -2034,6 +2034,8 @@ impl Manager {
                     })
                     .collect()
             };
+        let present: BTreeSet<String> =
+            scanned.iter().filter_map(|(_, entry)| Some(entry.as_ref().ok()?.0.id.clone())).collect();
         let mut reports: Vec<PluginReport> = Vec::new();
         let mut decided_by_report: Vec<Option<grants::Decided>> = Vec::new();
         let mut pending: Vec<PendingLoad> = Vec::new();
@@ -2056,6 +2058,15 @@ impl Manager {
                 decided_by_report.push(None);
                 continue;
             }
+            // A plugin renamed since: the folder of its old version is not
+            // loaded beside the new one, which takes over what it had.
+            if grants::renamed(&manifest.id).is_some_and(|now| present.contains(now)) {
+                if let Some(index) = self.loaded.iter().position(|plugin| plugin.id == manifest.id) {
+                    self.unload(index);
+                }
+                continue;
+            }
+            let decided = if self.take_over_former(&manifest.id) { decided_fn(&self.paths.data, &manifest.id) } else { decided };
             if let Some(pinned) = self.pinned.get(&manifest.id) {
                 let mut report = PluginReport::from_manifest(&directory, &manifest, "faulted");
                 report.error = Some(pinned.reason.clone());
@@ -2863,6 +2874,42 @@ impl Manager {
             context.release();
         }
         Err(LoadError::Failed(error))
+    }
+
+    /// Takes over, for a plugin that was renamed, what it had under its old
+    /// ID: its data folder and what the user allowed it. The old one is
+    /// stopped first if it still runs. Whether anything was taken over.
+    fn take_over_former(&mut self, id: &str) -> bool {
+        let mut took = false;
+        for old in grants::former_ids(id) {
+            if let Some(index) = self.loaded.iter().position(|plugin| plugin.id == old) {
+                self.unload(index);
+            }
+            let (from, to) = (self.paths.data.join(old), self.paths.data.join(id));
+            if from.is_dir() && !to.exists() {
+                // What had its files open may take a moment to let go.
+                let mut moved = fs::rename(&from, &to);
+                for _ in 0..20 {
+                    if moved.is_ok() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    moved = fs::rename(&from, &to);
+                }
+                match moved {
+                    Ok(()) => {
+                        self.logger.line(id, "INFO", &format!("took over the data of {old}"));
+                        took = true;
+                    }
+                    Err(error) => self.logger.line(id, "WARN", &format!("cannot take over the data of {old}: {error}")),
+                }
+            }
+            match grants::adopt(&self.paths.data, old, id) {
+                Ok(adopted) => took |= adopted,
+                Err(error) => self.logger.line(id, "WARN", &format!("cannot take over what {old} was allowed: {error}")),
+            }
+        }
+        took
     }
 
     fn unload(&mut self, index: usize) {
@@ -4619,7 +4666,15 @@ unsafe extern "C" fn host_secrets_unprotect(
         let Ok(ciphertext) = (unsafe { ciphertext.as_slice() }) else {
             return INVALID_ARGUMENT;
         };
-        secrets::unprotect(&context.id, purpose, ciphertext, output, capacity, required)
+        let opened = secrets::unprotect(&context.id, purpose, ciphertext, output, capacity, required);
+        if opened != DENIED {
+            return opened;
+        }
+        // A renamed plugin opens what it sealed under the ID it had.
+        grants::former_ids(&context.id)
+            .map(|old| secrets::unprotect(old, purpose, ciphertext, output, capacity, required))
+            .find(|opened| *opened != DENIED)
+            .unwrap_or(opened)
     })
 }
 
@@ -6837,6 +6892,32 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
 
         signal.shutdown();
         handle.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_renamed_plugin_takes_over_its_old_data_and_its_old_folder_is_not_loaded() {
+        let (root, paths, logger) = temp_workspace("renamed");
+        let (old, now) = grants::RENAMED[0];
+        for (folder, id) in [("old", old), ("new", now)] {
+            let directory = paths.plugins.join(folder);
+            fs::create_dir_all(&directory).unwrap();
+            let manifest = format!(
+                r#"{{"id":"{id}","name":"N","version":"1","library":"n.dll","abi_major":{ABI_MAJOR},"min_abi_minor":0,"enabled":false}}"#
+            );
+            fs::write(directory.join("plugin.json"), manifest).unwrap();
+        }
+        fs::create_dir_all(paths.data.join(old).join("storage")).unwrap();
+        fs::write(paths.data.join(old).join("storage").join("kept"), b"key").unwrap();
+        let mut manager = Manager::new(paths.clone(), null_mut(), logger);
+        let reports = manager.reconcile();
+        assert_eq!(reports.iter().map(|report| report.id.as_str()).collect::<Vec<_>>(), [now]);
+        assert_eq!(fs::read(paths.data.join(now).join("storage").join("kept")).unwrap(), b"key");
+        assert!(!paths.data.join(old).exists());
+        // With the new one gone, the old one is a plugin like any other.
+        fs::remove_dir_all(paths.plugins.join("new")).unwrap();
+        assert_eq!(manager.reconcile().iter().map(|report| report.id.as_str()).collect::<Vec<_>>(), [old]);
+        drop(manager);
         let _ = fs::remove_dir_all(&root);
     }
 
