@@ -210,7 +210,7 @@ impl RunRequestV1 {
     }
 }
 /// The longest a program may run.
-pub const MAX_RUN_TIMEOUT_MS: u32 = 300_000;
+pub const MAX_RUN_TIMEOUT_MS: u32 = 1_800_000;
 /// The most bytes of arguments, their line ends included.
 pub const MAX_RUN_ARGUMENTS: usize = 16 * 1024;
 /// The most bytes of variables, their line ends included.

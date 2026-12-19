@@ -1454,7 +1454,7 @@ typedef struct pc_run_request_v1 {
                           * host reads it when struct_size covers it. */
 } pc_run_request_v1;
 #define PC_RUN_REQUEST_FIRST_SIZE 64u
-#define PC_MAX_RUN_TIMEOUT_MS 300000u
+#define PC_MAX_RUN_TIMEOUT_MS 1800000u
 #define PC_MAX_RUN_ARGUMENTS 16384u
 #define PC_MAX_RUN_ENVIRONMENT 4096u
 #define PC_MAX_RUN_ERRORS 65536u /* What of its error output is kept. */
