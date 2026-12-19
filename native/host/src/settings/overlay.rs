@@ -191,11 +191,14 @@ fn inserts_hitbox(body: &[Instruction]) -> bool {
     let (Some(out), Some(behavior)) = (kept(Register::RCX), kept(Register::R9)) else {
         return false;
     };
+    // The bounds are read through `r8` itself, or since 2.0.101989 through
+    // the register it is kept in.
+    let pointers = [Some(Register::R8), kept(Register::R8)];
     let bounds = body.iter().find_map(|instruction| {
         (is_vector_move(instruction)
             && instruction.op0_kind() == OpKind::Register
             && instruction.op1_kind() == OpKind::Memory
-            && code::displacement(instruction, Register::R8) == Some(0))
+            && pointers.into_iter().flatten().any(|pointer| code::displacement(instruction, pointer) == Some(0)))
         .then(|| instruction.op0_register())
     });
     let Some(bounds) = bounds else { return false };
@@ -552,8 +555,12 @@ const FULL: u64 = 0x3f80_0000_0000_0002;
 
 /// The `full_width` byte of a Mana `Button`, `size` bytes with its variant
 /// at `variant`, from its render: each time it writes `w_full()` it has
-/// just read the flag through the button's pointer. Every such read must
-/// agree, and there must be one.
+/// just tested the flag through the button's pointer, alone or with
+/// another. Every such test must agree, and there must be one.
+///
+/// Since 2.0.101989 the render keeps `w_full()` in a register once it has
+/// it, and loads it first for a style of its own after reading another
+/// flag into a register: only a test of a flag counts, not a load.
 fn full_width_in(body: &[Instruction], size: usize, variant: usize) -> Result<usize, String> {
     // How far back the flag is read; the render copies its style between.
     const WITHIN: usize = 64;
@@ -563,7 +570,8 @@ fn full_width_in(body: &[Instruction], size: usize, variant: usize) -> Result<us
             continue;
         }
         let flag = body[at.saturating_sub(WITHIN)..at].iter().rev().find_map(|read| {
-            let byte = (0..read.op_count()).any(|operand| read.op_kind(operand) == OpKind::Memory)
+            let byte = matches!(read.mnemonic(), Mnemonic::Test | Mnemonic::And | Mnemonic::Or)
+                && (0..read.op_count()).any(|operand| read.op_kind(operand) == OpKind::Memory)
                 && read.memory_size() == iced_x86::MemorySize::UInt8;
             let base = read.memory_base();
             let offset = byte
@@ -622,6 +630,20 @@ mod tests {
         assert!(!inserts_hitbox(&body));
         // Without the bounds it is another function.
         let body: Vec<_> = code::instructions(&code[..6], 0x1000).chain(code::instructions(&code[15..], 0x1000)).collect();
+        assert!(!inserts_hitbox(&body));
+        // As 2.0.101989 has it, the bounds read through the register r8 is
+        // kept in: mov ebx,r9d; mov r14,r8; mov rsi,rcx; movups xmm6,[r14];
+        // movups [rsi+8],xmm6; mov byte [rsi+0x28],bl; mov rax,rsi; ret
+        let kept = [
+            0x44, 0x89, 0xcb, 0x4d, 0x89, 0xc6, 0x48, 0x89, 0xce, 0x41, 0x0f, 0x10, 0x36, 0x0f, 0x11, 0x76, 0x08, 0x88,
+            0x5e, 0x28, 0x48, 0x89, 0xf0, 0xc3,
+        ];
+        let body: Vec<_> = code::instructions(&kept, 0x1000).collect();
+        assert!(inserts_hitbox(&body));
+        // Read through another register, they are not the bounds.
+        let mut other = kept;
+        other[12] = 0x37;
+        let body: Vec<_> = code::instructions(&other, 0x1000).collect();
         assert!(!inserts_hitbox(&body));
     }
 

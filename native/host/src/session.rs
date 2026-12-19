@@ -249,6 +249,18 @@ pub(crate) fn account() -> Option<u64> {
     store().shown().map(|session| session.account)
 }
 
+/// What a plugin's call that needs a session answers without one:
+/// `PC_INVALID_STATE` until Phoenix makes its first signed-in request, or
+/// `PC_UNSUPPORTED` on a build whose send guard, where sessions are
+/// recognised, was not installed, since then none ever comes.
+pub(crate) fn absent() -> protoncord_phoenix_api::Status {
+    if crate::startup::site_status(crate::startup::SiteKind::SendGuard).is_err() {
+        protoncord_phoenix_api::UNSUPPORTED
+    } else {
+        protoncord_phoenix_api::INVALID_STATE
+    }
+}
+
 /// The account a request about `channel` is made as: the one Phoenix's own
 /// requests about it were last made for, else the one its window shows.
 pub(crate) fn account_for(channel: u64) -> Option<u64> {

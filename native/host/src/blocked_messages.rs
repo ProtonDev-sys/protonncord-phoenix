@@ -26,8 +26,14 @@ use std::{
 pub(crate) const MAX_OVERRIDE_USERS: usize = 4096;
 
 /// Experiment checked once per timeline build right before iterating the
-/// channel's message deque.
+/// channel's message deque. Until 2.0.101652 the check loads the name
+/// itself; from 2.0.101989 it loads the experiment's static descriptor,
+/// which holds the name (see [`EXPERIMENT_NAME`]).
 pub(crate) const SPAM_REDACTION_ANCHOR: &[u8] = b"2021-12_inferno_spam_redaction";
+/// Where an experiment's static descriptor keeps its name, as a `&str`
+/// (pointer, then length), from 2.0.101989. The descriptor goes on with the
+/// experiment's title, description and buckets.
+const EXPERIMENT_NAME: usize = 0x10;
 /// Placeholder loaded by `prepare_timeline_row` (the other caller of the
 /// spam-redaction check, distinct from `build_timeline_items`).
 pub(crate) const NOT_LOADED_ANCHOR: &[u8] = b"Message could not be loaded";
@@ -40,8 +46,13 @@ pub(crate) const RECEIVE_MESSAGE_ANCHOR: &[u8] = b"receiveMessage";
 /// Distinguishes push-replay from `receiveMessage`.
 pub(crate) const RELATIONSHIP_ADD_ANCHOR: &[u8] = b"RELATIONSHIP_ADD";
 /// Anchor inside the user popout builder, which calls `relationship_type` and
-/// `is_user_ignored` back-to-back.
+/// `is_user_ignored` back-to-back. 2.0.101989 moved the user menus to a new
+/// crate and the builders loading it no longer ask about relationships.
 pub(crate) const USER_POPOUT_ANCHOR: &[u8] = b"ProfilePROFILEMessageUSER_POPOUT_MESSAGE";
+/// Anchor inside a user profile's overflow menu, which offers to block or
+/// ignore the user and so calls `relationship_type` and `is_user_ignored`
+/// back-to-back too (in 2.0.101652 and 2.0.101989 alike).
+pub(crate) const USER_OVERFLOW_ANCHOR: &[u8] = b"[STAFF] Test Profile Report";
 /// Anchor inside `User`'s serializer, used to confirm the `User.bot` offset.
 pub(crate) const USER_SERIALIZE_ANCHOR: &[u8] = b"Useridusernamediscriminator";
 /// Field name run starting at `bot` inside `User`'s serializer.
@@ -306,6 +317,54 @@ fn caller_functions(image: &Image, target: usize) -> Vec<usize> {
     callers.sort_unstable();
     callers.dedup();
     callers
+}
+
+/// Whether `descriptor` is an experiment's static descriptor named `name`
+/// (see [`EXPERIMENT_NAME`]).
+fn names_experiment(image: &Image, descriptor: usize, name: &[u8]) -> bool {
+    let field = descriptor + EXPERIMENT_NAME;
+    image.read_usize(field + 8) == Some(name.len())
+        && image
+            .read_usize(field)
+            .is_some_and(|text| image.read(text, name.len()) == Some(name))
+}
+
+/// The first `lea` in the function starting at `function` of the experiment
+/// `name`: of the name itself, as until 2.0.101652, or of its descriptor, as
+/// from 2.0.101989.
+fn loads_experiment(image: &Image, function: usize, name: &[u8]) -> Option<usize> {
+    code::function_loads(image, function)?
+        .into_iter()
+        .find(|&(_, target)| {
+            image.read(target, name.len()) == Some(name) || names_experiment(image, target, name)
+        })
+        .map(|(site, _)| site)
+}
+
+/// The functions that check the experiment `name`: those loading the name
+/// (until 2.0.101652) and those loading a descriptor that holds it (from
+/// 2.0.101989).
+fn experiment_checks(anchors: &settings::Anchors, name: &[u8]) -> Vec<usize> {
+    let image = anchors.image;
+    let descriptors: Vec<usize> = image
+        .find_data(name)
+        .into_iter()
+        .flat_map(|text| image.find_data(&(text as u64).to_le_bytes()))
+        .filter_map(|field| field.checked_sub(EXPERIMENT_NAME))
+        .filter(|&descriptor| names_experiment(image, descriptor, name))
+        .collect();
+    let mut functions = anchors.functions_loading(name);
+    if !descriptors.is_empty() {
+        functions.extend(
+            image
+                .lea_references(&descriptors)
+                .into_iter()
+                .filter_map(|(_, site)| image.function(site).map(|(start, _)| start)),
+        );
+    }
+    functions.sort_unstable();
+    functions.dedup();
+    functions
 }
 
 fn fn_size(image: &Image, function: usize) -> Option<usize> {
@@ -832,8 +891,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
     // placeholder), `build_timeline_items` and, from 2498, the channel
     // prefetcher.
     let spam_pair = unique(
-        anchors
-            .functions_loading(SPAM_REDACTION_ANCHOR)
+        experiment_checks(anchors, SPAM_REDACTION_ANCHOR)
             .into_iter()
             .filter(|&f| {
                 let callers = caller_functions(image, f);
@@ -906,7 +964,11 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         Ok((is_msg_blocked, _)) => match relationships_len_offset(image, *is_msg_blocked) {
             Ok(rel_len_off) => {
                 let mut pairs = Vec::new();
-                for popout in anchors.functions_loading(USER_POPOUT_ANCHOR) {
+                let menus = anchors
+                    .functions_loading(USER_POPOUT_ANCHOR)
+                    .into_iter()
+                    .chain(anchors.functions_loading(USER_OVERFLOW_ANCHOR));
+                for popout in menus {
                     let Some(targets) = code::call_targets(image, popout) else {
                         continue;
                     };
@@ -1304,7 +1366,7 @@ pub(crate) fn plan(
 
     // 1. Validate spam_redaction and its callers.
     if fn_size(image, spam_redaction).is_none()
-        || code::loads_text(image, spam_redaction, SPAM_REDACTION_ANCHOR).is_none()
+        || loads_experiment(image, spam_redaction, SPAM_REDACTION_ANCHOR).is_none()
     {
         return Err("spam_redaction changed".into());
     }
@@ -1484,8 +1546,9 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             plan.should_notify,
             protoncord_hook::detour!(should_notify_detour, 2),
         )?;
-        // `should_play_sound` has 13 movable prologue bytes and clobbers eax
-        // immediately (`xor eax, eax`), so use the 12-byte scratch-RAX jump.
+        // `should_play_sound` has 13 movable prologue bytes (15 from
+        // 2.0.101989, which also saves r14) and clobbers eax immediately
+        // (`xor eax, eax`), so use the 12-byte scratch-RAX jump.
         let should_sound = protoncord_hook::hook::hook_with_scratch_rax(
             image,
             plan.should_sound,

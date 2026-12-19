@@ -1,5 +1,6 @@
 //! `cargo xtask <command>`: builds, installs and tests ProtonCord.
 
+mod drag;
 mod backdrop;
 mod catalogue;
 mod clipboard;
@@ -89,7 +90,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-soak" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-drop" | "live-soak" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -124,6 +125,7 @@ fn main() -> ExitCode {
         ["live-translate"] => live::translate(),
         ["live-mcp"] => live::mcp(),
         ["live-open", plugins @ ..] => live::open(plugins),
+        ["live-drop", plugins @ ..] => live::drop_file(plugins),
         ["live-soak"] => live::soak(12),
         ["live-soak", count] => count.parse().map_err(|_| "live-soak takes a number of lines".to_owned()).and_then(live::soak),
         ["e2e"] => e2e::run(),

@@ -767,9 +767,18 @@ impl Ui<'_> {
     }
 
     /// The plugin name itself opens the detail page.
+    /// Opens the page of the plugin titled `title` by the Settings button
+    /// on its tile: the first one right of the title, level with it.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
-        let title = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
-        let (x, y) = title.center();
+        let found = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
+        let (_, level) = found.center();
+        let (_, lines) = self.read(name)?;
+        let button = lines
+            .iter()
+            .filter(|line| loose(&line.text) == loose("Settings") && line.x > found.right && (line.center().1 - level).abs() < 16)
+            .min_by_key(|line| line.x)
+            .ok_or_else(|| self.failure(&format!("{title}'s tile has no Settings button"), name, &lines))?;
+        let (x, y) = button.center();
         screen::click(self.window, x, y);
         Ok(())
     }

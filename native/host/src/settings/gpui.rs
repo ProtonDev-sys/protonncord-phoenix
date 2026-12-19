@@ -1505,6 +1505,23 @@ mod tests {
         (plugin.state, plugin.enabled) = ("active", true);
         assert_eq!(plugin_problem(&plugin), None);
         assert_eq!(plugin_flag(&plugin), None);
+        // One that runs without something this build lacks says so: a tag
+        // on its row, what it is on its page.
+        plugin.id = "test.gpui.limited".into();
+        for feature in ["settings page", "menus", "events"] {
+            crate::plugins::note_missing(&plugin.id, feature);
+        }
+        assert_eq!(plugin_flag(&plugin).map(|(label, _)| label), Some("Limited"));
+        assert_eq!(
+            plugin_problem(&plugin).map(|(title, line, _)| (title, line)),
+            Some((
+                "Running without some features",
+                "Not available on this Discord build: settings page, menus and events. The rest of the plugin works.".to_owned()
+            ))
+        );
+        crate::plugins::forget_missing(&plugin.id);
+        assert_eq!(plugin_flag(&plugin), None);
+        plugin.id = "translate".into();
         // One that asks for nothing is turned on by its switch alone, and
         // says nothing of waiting.
         (plugin.approved, plugin.permissions, plugin.state) = (false, vec![], "needs approval");
@@ -2783,20 +2800,35 @@ fn plugin_flag(plugin: &PluginReport) -> Option<(&'static str, [u32; 4])> {
         "faulted" | "failed" => Some(("Stopped", tone::problem())),
         "restart required" => Some(("Restart Discord", tone::waiting())),
         "needs approval" if !plugin.permissions.is_empty() => Some(("Needs approval", tone::waiting())),
+        "active" if !crate::plugins::runs_without(&plugin.id).is_empty() => Some(("Limited", tone::waiting())),
         _ => None,
     }
 }
 
-/// What keeps a plugin that is switched on from running, for its page: in
-/// a word or two, what went wrong where something did, and the colour it
-/// is said in. Nothing of one that is simply on or off: its switch, on the
-/// Plugins page, says that.
+/// What keeps a plugin that is switched on from running, or from doing all
+/// it does, for its page: in a word or two, what went wrong where something
+/// did, and the colour it is said in. Nothing of one that is simply on or
+/// off: its switch, on the Plugins page, says that.
 fn plugin_problem(plugin: &PluginReport) -> Option<(&'static str, String, [u32; 4])> {
     match plugin.state {
         "faulted" | "failed" => Some(("Stopped", plugin.error.clone().unwrap_or_default(), tone::problem())),
         "restart required" => Some(("Restart Discord to turn it on", String::new(), tone::waiting())),
+        "active" => {
+            let missing = crate::plugins::runs_without(&plugin.id);
+            (!missing.is_empty()).then(|| ("Running without some features", without(&missing), tone::waiting()))
+        }
         _ => None,
     }
+}
+
+/// What a plugin runs without, as its page says it. The log has why.
+fn without(features: &[&str]) -> String {
+    let listed = match features {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    format!("Not available on this Discord build: {listed}. The rest of the plugin works.")
 }
 
 /// The width a card's rows have for tags under their text.
@@ -2863,15 +2895,26 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         let error = plugin.error.as_deref().unwrap_or("unknown error");
         return ui.child(tile, ui.text(name, &format!("Broken plugin.json · {error}")));
     }
+    // Taffy's Overflow::Hidden, for each axis.
+    const HIDDEN: u8 = 2;
+    // Three columns leave a name no room beside the Settings button, so
+    // there the button goes under the description.
+    let below = columns == 3;
     let title = shortened(name, match columns {
         3 => 14,
-        2 => 26,
-        _ => 60,
+        2 => 18,
+        _ => 52,
     });
-    let open = disclosure(
-        ui,
+    // One line: a name that would still wrap is cut off, not drawn over
+    // the description.
+    let heading = ui.words(&title, "");
+    ui.fill(&heading);
+    if let Some((_, overflow)) = ui.scroll {
+        ui.set_style(&heading, overflow, [HIDDEN; 2]);
+    }
+    let open = ui.chip(
         &format!("protonncord-plugin-settings-{}", plugin.id),
-        &title,
+        "Settings",
         false,
         Action::Show(Page::Extension(intern(&plugin.id))),
     );
@@ -2880,16 +2923,16 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         plugin.enabled,
         Action::TogglePlugin { id: plugin.id.clone() },
     );
-    // Reserve the switch before laying out the button. Phoenix includes a
-    // 24 px lead on switches, most of which a narrow tile doesn't need.
-    ui.fill(&open);
+    // Phoenix includes a 24 px lead on switches, most of which a narrow
+    // tile doesn't need.
     let switch = ui.level(toggle, 32.0);
-    if columns == 3 && let Some(margin) = ui.found.margin {
+    if below && let Some(margin) = ui.found.margin {
         let left = u64::from((-18.0f32).to_bits()) << 32;
         ui.set_style(&switch, margin, [0u64, 0, 0, left]);
     }
-    let top = ui.child(ui.child(ui.row(6.0), open), switch);
-    let mut tile = ui.child(tile, top);
+    let top = ui.child(ui.row(6.0), heading);
+    let (top, open) = if below { (top, Some(open)) } else { (ui.child(top, open), None) };
+    let mut tile = ui.child(tile, ui.child(top, switch));
     let line = plugin_line(plugin);
     if !line.is_empty() {
         let line = match columns {
@@ -2903,8 +2946,15 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         }
         tile = ui.child(tile, about);
     }
-    if let Some((label, colour)) = flag {
-        tile = ui.child(tile, ui.child(ui.row(0.0), ui.tag(label, soft(colour))));
+    let tag = flag.map(|(label, colour)| ui.tag(label, soft(colour)));
+    match (tag, open) {
+        (Some(tag), None) => tile = ui.child(tile, ui.child(ui.row(0.0), tag)),
+        // The tag at the start, the button under the switch.
+        (tag, Some(open)) => {
+            let start = tag.unwrap_or_else(|| ui.div());
+            tile = ui.child(tile, ui.child(ui.child(ui.row(8.0), start), open));
+        }
+        (None, None) => {}
     }
     tile
 }

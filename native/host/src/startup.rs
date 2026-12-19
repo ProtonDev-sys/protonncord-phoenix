@@ -233,7 +233,7 @@ pub(crate) fn save_developer_icon(icon: u16) {
 /// The per-feature plans for one set of sites.
 struct Plans {
     settings: Result<settings::Plan, String>,
-    redraw: Result<usize, String>,
+    redraw: Result<window::Refresh, String>,
     send: Result<send::Plan, String>,
     palette: Option<Result<palette::Plan, String>>,
     fonts: Option<Result<usize, String>>,
@@ -312,7 +312,7 @@ impl Plans {
             let redraw = sites
                 .refresh_check
                 .clone()
-                .and_then(|site| check(|| window::refresh_token_offset(image, site)));
+                .and_then(|site| check(|| window::refresh_plan(image, site)));
             let send = check(|| send::plan(
                 image,
                 &sites.send_body,
@@ -593,7 +593,7 @@ fn run(image: Image, build: &Build) -> Result<Report, String> {
     let settings = plans
         .settings
         .and_then(|plan| unsafe { guarded(&image, "Settings pages", || settings::install(&image, plan)) });
-    let redraw = plans.redraw.map(window::set_refresh_token_offset);
+    let redraw = plans.redraw.map(window::set_refresh);
     // SAFETY: as above, Phoenix is not running yet.
     let send = plans
         .send

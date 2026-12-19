@@ -23,6 +23,17 @@
 //! the text the message carries is written into the window's own input
 //! context as a finished composition, and the window is told of it. What
 //! reads it then is what reads an input method's.
+//!
+//! A file dragged from Explorer reaches Phoenix through the drop target
+//! its window registered with OLE, which no posted message can reach.
+//! With `PROTONCORD_TEST_DROP` naming a file, the message
+//! `ProtonCordTestDrop` has the host be the drag's source: `wparam` 1
+//! enters the window with that file at the client point packed in
+//! `lparam`, 2 moves over it, 3 drops it there and 4 leaves. Each step is
+//! one call of the window's own `IDropTarget`, as OLE makes them. Explorer
+//! makes them from its own process, through COM: `wparam` 5 marshals the
+//! drop target into `<file>.marshal`, for the test to make the calls from
+//! its process the same way.
 
 use crate::log;
 use std::{
@@ -30,10 +41,17 @@ use std::{
     sync::OnceLock,
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
-use windows_sys::Win32::{
-    Foundation::HWND,
-    System::Threading::{CreateEventW, WaitForSingleObject},
-    UI::WindowsAndMessaging::{RegisterWindowMessageW, SendMessageW},
+use windows_sys::{
+    Win32::{
+        Foundation::{HWND, POINT},
+        Graphics::Gdi::ClientToScreen,
+        System::Threading::{CreateEventW, WaitForSingleObject},
+        UI::{
+            Shell::SHCreateItemFromParsingName,
+            WindowsAndMessaging::{GetPropW, RegisterWindowMessageW, SendMessageW},
+        },
+    },
+    core::GUID,
 };
 
 /// The events that say Ctrl and Shift are held, and `GetKeyState` as
@@ -44,6 +62,10 @@ static GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 
 /// The message that has the host compose text, once a test runs.
 static COMPOSE: AtomicU32 = AtomicU32::new(0);
+/// The message that has the host drag a file over the window, and the
+/// `IDataObject` of the drag under way.
+static DROP: AtomicU32 = AtomicU32::new(0);
+static DRAGGED: AtomicUsize = AtomicUsize::new(0);
 
 const WM_IME_COMPOSITION: u32 = 0x010f;
 const GCS_RESULTSTR: isize = 0x0800;
@@ -228,8 +250,206 @@ pub fn install() {
         }
     }
     hold_control(&image);
+    log("test-input", "INFO", &format!("before Phoenix starts, its first thread is in COM's {}", apartment()));
     let name: Vec<u16> = "ProtonCordTestCompose".encode_utf16().chain([0]).collect();
     // SAFETY: a NUL-terminated name.
     COMPOSE.store(unsafe { RegisterWindowMessageW(name.as_ptr()) }, Ordering::Relaxed);
+    if std::env::var_os("PROTONCORD_TEST_DROP").is_some() {
+        let name: Vec<u16> = "ProtonCordTestDrop".encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated name.
+        DROP.store(unsafe { RegisterWindowMessageW(name.as_ptr()) }, Ordering::Relaxed);
+        // The message reaches the host through the procedure `ui_thread`
+        // puts in front of Phoenix's window with its first job.
+        let _ = std::thread::Builder::new().name("protoncord-test-drop".into()).spawn(|| {
+            for _ in 0..600 {
+                if crate::ui_thread::post(Box::new(|| {})).is_ok() {
+                    log("test-input", "INFO", "a test can drop a file on the window");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+    }
     log("test-input", "INFO", "posted mouse input is taken as the mouse's own");
+}
+
+/// Whether `message` is the test's, asking for a step of a file drag.
+pub(crate) fn drops(message: u32) -> bool {
+    let drop = DROP.load(Ordering::Relaxed);
+    drop != 0 && drop == message
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PointL {
+    x: i32,
+    y: i32,
+}
+
+/// `IID_IShellItem`, `BHID_DataObject` and `IID_IDataObject`.
+const IID_SHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+const BHID_DATA_OBJECT: GUID = GUID::from_u128(0xb8c0bd9f_ed24_455c_83e6_d5390c4fe8c4);
+const IID_DATA_OBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
+const MK_LBUTTON: u32 = 1;
+/// Copy, move and link: what Explorer offers for a file.
+const OFFERED: u32 = 7;
+
+/// The method at `index` of a COM object's table.
+unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
+    // SAFETY: the caller's object is live; its first word is its table.
+    unsafe {
+        let table = *(object as *const *const usize);
+        std::mem::transmute_copy::<usize, T>(&*table.add(index))
+    }
+}
+
+unsafe fn release(object: *mut c_void) {
+    if !object.is_null() {
+        // SAFETY: IUnknown::Release of a live object.
+        unsafe { method::<unsafe extern "system" fn(*mut c_void) -> u32>(object, 2)(object) };
+    }
+}
+
+/// The shell's `IDataObject` for `path`, as Explorer drags it.
+fn data_object(path: &std::ffi::OsStr) -> Result<*mut c_void, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
+    let mut item = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated path; the item is released below.
+    let result = unsafe { SHCreateItemFromParsingName(wide.as_ptr(), std::ptr::null_mut(), &IID_SHELL_ITEM, &mut item) };
+    if result < 0 || item.is_null() {
+        return Err(format!("the shell has no item for the file ({result:#x})"));
+    }
+    let mut data = std::ptr::null_mut();
+    // SAFETY: IShellItem::BindToHandler, method 3.
+    let result = unsafe {
+        type Bind = unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> i32;
+        let bound = method::<Bind>(item, 3)(item, std::ptr::null_mut(), &BHID_DATA_OBJECT, &IID_DATA_OBJECT, &mut data);
+        release(item);
+        bound
+    };
+    if result < 0 || data.is_null() {
+        return Err(format!("the shell item gave no data object ({result:#x})"));
+    }
+    Ok(data)
+}
+
+/// Does step `step` of the test's file drag over `window`, on its thread,
+/// at the client point packed in `lparam`.
+pub(crate) fn drop_step(window: HWND, step: usize, lparam: isize) {
+    let Some(path) = std::env::var_os("PROTONCORD_TEST_DROP") else { return };
+    let mut point = POINT { x: i32::from(lparam as u16 as i16), y: i32::from((lparam >> 16) as u16 as i16) };
+    // SAFETY: the thread's own window.
+    unsafe { ClientToScreen(window, &mut point) };
+    let at = PointL { x: point.x, y: point.y };
+    let name: Vec<u16> = "OleDropTargetInterface".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name; the property is the window's
+    // `IDropTarget`, which RegisterDragDrop keeps there for the window's
+    // own process.
+    let target = unsafe { GetPropW(window, name.as_ptr()) } as *mut c_void;
+    if target.is_null() {
+        log("test-input", "ERROR", "the window has no drop target");
+        return;
+    }
+    type Enter = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, PointL, *mut u32) -> i32;
+    type Over = unsafe extern "system" fn(*mut c_void, u32, PointL, *mut u32) -> i32;
+    type Leave = unsafe extern "system" fn(*mut c_void) -> i32;
+    let mut effect = OFFERED;
+    // SAFETY: IDropTarget's methods, called on the window's thread as OLE
+    // calls them; the data object lives from enter to drop or leave.
+    let result = unsafe {
+        match step {
+            1 => {
+                release(DRAGGED.swap(0, Ordering::AcqRel) as *mut c_void);
+                let data = match data_object(&path) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        log("test-input", "ERROR", &error);
+                        return;
+                    }
+                };
+                DRAGGED.store(data as usize, Ordering::Release);
+                method::<Enter>(target, 3)(target, data, MK_LBUTTON, at, &mut effect)
+            }
+            2 => method::<Over>(target, 4)(target, MK_LBUTTON, at, &mut effect),
+            3 => {
+                let data = DRAGGED.swap(0, Ordering::AcqRel) as *mut c_void;
+                let dropped = method::<Enter>(target, 6)(target, data, 0, at, &mut effect);
+                release(data);
+                dropped
+            }
+            4 => {
+                release(DRAGGED.swap(0, Ordering::AcqRel) as *mut c_void);
+                method::<Leave>(target, 5)(target)
+            }
+            5 => {
+                log("test-input", "INFO", &format!("the window's thread is in COM's {}", apartment()));
+                let mut written = std::path::PathBuf::from(&path).into_os_string();
+                written.push(".marshal");
+                match marshal(target).and_then(|bytes| std::fs::write(&written, bytes).map_err(|error| error.to_string())) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        log("test-input", "ERROR", &format!("the drop target could not be marshalled: {error}"));
+                        return;
+                    }
+                }
+            }
+            _ => return,
+        }
+    };
+    let what = ["", "enter", "over", "drop", "leave", "target marshalled"][step];
+    log("test-input", "INFO", &format!("drag {what} at {}, {}: result {result:#x}, effect {effect}", point.x, point.y));
+}
+
+/// The drop target, marshalled for another process of this computer, as
+/// COM hands it to a drag's source.
+fn marshal(target: *mut c_void) -> Result<Vec<u8>, String> {
+    use windows::Win32::System::{
+        Com::{
+            MSHCTX_LOCAL, MSHLFLAGS_NORMAL,
+            Marshal::CoMarshalInterface,
+            StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream},
+        },
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    use windows::core::{GUID as Guid, IUnknown, Interface};
+    const IID_DROP_TARGET: Guid = Guid::from_u128(0x00000122_0000_0000_c000_000000000046);
+    // SAFETY: a stream of this function's own; the target is borrowed for
+    // the call, which takes its own reference for the stream.
+    unsafe {
+        let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(|error| error.to_string())?;
+        let unknown = IUnknown::from_raw_borrowed(&target).ok_or("no target")?;
+        CoMarshalInterface(&stream, &IID_DROP_TARGET, unknown, MSHCTX_LOCAL.0 as u32, None, MSHLFLAGS_NORMAL.0 as u32)
+            .map_err(|error| error.to_string())?;
+        let memory = GetHGlobalFromStream(&stream).map_err(|error| error.to_string())?;
+        let size = GlobalSize(memory);
+        let bytes = GlobalLock(memory) as *const u8;
+        if bytes.is_null() {
+            return Err("the stream's memory could not be read".into());
+        }
+        let copy = std::slice::from_raw_parts(bytes, size).to_vec();
+        let _ = GlobalUnlock(memory);
+        Ok(copy)
+    }
+}
+
+/// Which COM apartment this thread is in, in words.
+fn apartment() -> String {
+    use windows_sys::Win32::System::Com::CoGetApartmentType;
+    let (mut kind, mut qualifier) = (0, 0);
+    // SAFETY: two out values.
+    let result = unsafe { CoGetApartmentType(&mut kind, &mut qualifier) };
+    if result < 0 {
+        return format!("no apartment ({result:#x})");
+    }
+    let name = match kind {
+        0 => "single-threaded apartment",
+        1 => "multithreaded apartment",
+        2 => "neutral apartment",
+        3 => "main single-threaded apartment",
+        _ => "unknown apartment",
+    };
+    format!("{name} (kind {kind}, qualifier {qualifier}, thread {})", unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadId()
+    })
 }

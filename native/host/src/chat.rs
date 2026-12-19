@@ -338,7 +338,7 @@ pub(crate) fn edit_message(channel: u64, message: u64, edit: &str) -> Status {
         Err(status) => return status,
     };
     if session::account_for(channel).is_none() {
-        return INVALID_STATE;
+        return session::absent();
     }
     // New text in a protected conversation would leave unencrypted; rows
     // open with any signed-in account's keys, so one protected for any.
@@ -452,7 +452,7 @@ fn read(path: &str) -> Result<Value, Status> {
             }
             Err(why) => {
                 crate::log("chat", "WARN", &format!("a plugin's read did not reach Discord: {why}"));
-                return Err(if session::account().is_none() { INVALID_STATE } else { ERROR });
+                return Err(if session::account().is_none() { session::absent() } else { ERROR });
             }
         }
     }

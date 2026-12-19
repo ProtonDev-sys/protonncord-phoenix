@@ -41,6 +41,10 @@ use self::{
     tasks::TaskScheduler,
 };
 pub(crate) use self::check::{Check, run as run_checks};
+/// What a running plugin does without on this Discord build, for its page.
+pub(crate) use self::features::missing as runs_without;
+#[cfg(test)]
+pub(crate) use self::features::{forget_missing, note_missing};
 use crate::{Logger, send, settings, window};
 use protoncord_phoenix_api::{
     ABI_MAJOR, ABI_MINOR, ABI_VERSION, BUFFER_TOO_SMALL, COMPOSER_DANGER, COMPOSER_DMS_ONLY, COMPOSER_HIDDEN, DENIED,
@@ -448,6 +452,25 @@ impl PluginContext {
     fn granted(&self) -> &Granted {
         static NOTHING: LazyLock<Granted> = LazyLock::new(Granted::default);
         self.granted.get().unwrap_or(&NOTHING)
+    }
+
+    /// Says once, in the log and on the plugin's page, that the plugin runs
+    /// without `feature` because this Discord build lacks what it needs.
+    fn runs_without(&self, feature: &'static str, reason: &str) {
+        if !features::note_missing(&self.id, feature) {
+            return;
+        }
+        let name = match self.granted().name.as_str() {
+            "" => self.id.as_str(),
+            name => name,
+        };
+        self.logger.line(
+            &self.id,
+            "WARN",
+            &format!("{name}: {feature} is not available on this Discord build ({reason}); the plugin runs without it"),
+        );
+        // Its page says so too.
+        window::refresh();
     }
 
     fn new(
@@ -1346,6 +1369,16 @@ fn unload_module_sync(module: HMODULE, _: &Path) -> UnloadOutcome {
         return UnloadOutcome::StillMapped(module);
     }
     UnloadOutcome::Unmapped
+}
+
+/// Which host call a failed `init` or `start` passed on the answer of, as
+/// the end of its error: the last call on the lifecycle thread that did not
+/// answer `PC_OK`, when the plugin failed with what it answered.
+fn refused_by(status: Status, refusal: Option<generation::Refusal>) -> String {
+    match refusal {
+        Some(refusal) if refusal.status == status => format!(" (refused by {refusal})"),
+        _ => String::new(),
+    }
 }
 
 /// `error`, with why the plugin's process ended if that is what happened.
@@ -2544,16 +2577,19 @@ impl Manager {
             scopes: allowed.clone(),
         });
         let api_addr = api.as_ptr() as usize;
-        let (status, instance) = match lifecycle.run(self.lifecycle_timeout, move || {
+        // It starts with nothing missing, whatever it ran without before.
+        features::forget_missing(&manifest.id);
+        let (status, instance, refusal) = match lifecycle.run(self.lifecycle_timeout, move || {
+            let _ = generation::take_refusal();
             let mut instance = null_mut();
             let status = catch_plugin_status(|| {
                 // SAFETY: `api_addr` points to `api` (stable `RawBox`) and stays
                 // valid even on timeout because `api` is pinned.
                 unsafe { init_fn(api_addr as *const HostApiV1, &mut instance) }
             });
-            (status, instance as usize)
+            (status, instance as usize, generation::take_refusal())
         }) {
-            Ok((status, addr)) => (status, addr as *mut c_void),
+            Ok((status, addr, refusal)) => (status, addr as *mut c_void, refusal),
             Err(()) => {
                 let ctx = context.as_ref();
                 ctx.begin_drain();
@@ -2583,18 +2619,20 @@ impl Manager {
                 api,
                 lifecycle,
                 None,
-                why(module, format!("init failed with status {status}")),
+                why(module, format!("init failed with status {status}{}", refused_by(status, refusal))),
             );
         }
 
         let instance_addr = instance as usize;
-        let status = match lifecycle.run(self.lifecycle_timeout, move || {
-            catch_plugin_status(|| {
+        let (status, refusal) = match lifecycle.run(self.lifecycle_timeout, move || {
+            let _ = generation::take_refusal();
+            let status = catch_plugin_status(|| {
                 // SAFETY: `instance` was returned by this descriptor's `init`.
                 unsafe { start_fn(instance_addr as *mut c_void) }
-            })
+            });
+            (status, generation::take_refusal())
         }) {
-            Ok(status) => status,
+            Ok(answer) => answer,
             Err(()) => {
                 let ctx = context.as_ref();
                 ctx.begin_drain();
@@ -2624,7 +2662,7 @@ impl Manager {
                 api,
                 lifecycle,
                 Some((descriptor, instance)),
-                why(module, format!("start failed with status {status}")),
+                why(module, format!("start failed with status {status}{}", refused_by(status, refusal))),
             );
         }
         let ctx = context.as_ref();
@@ -2710,6 +2748,7 @@ impl Manager {
         let gen_id = context.as_ref().generation.id();
         let plugin_id = context.as_ref().id.clone();
         context.as_ref().begin_drain();
+        features::forget_missing(&plugin_id);
         window::revoke_generation_border_color(self.window, gen_id);
         send::revoke_generation(gen_id);
         context.as_ref().scheduler.revoke_generation(gen_id);
@@ -2833,6 +2872,7 @@ impl Manager {
         plugin.context.as_ref().begin_drain();
         // 2. Revoke host registrations and cancel pending tasks/timers.
         settings::unregister_provider(&plugin.id);
+        features::forget_missing(&plugin.id);
         window::revoke_generation_border_color(self.window, gen_id);
         send::revoke_generation(gen_id);
         plugin.context.as_ref().scheduler.revoke_generation(gen_id);
@@ -3641,7 +3681,10 @@ unsafe extern "C" fn host_get_interface(
     minimum_version: u32,
     output: *mut *const c_void,
 ) -> Status {
-    catch_host_status(|| {
+    // The interface a refusal is about, for the log of a plugin that cannot
+    // start without it.
+    let mut asked = None;
+    let status = catch_host_status(|| {
         if output.is_null() {
             return INVALID_ARGUMENT;
         }
@@ -3662,15 +3705,29 @@ unsafe extern "C" fn host_get_interface(
             InterfaceLookup::Unsupported => UNSUPPORTED,
             InterfaceLookup::Live {
                 kind,
+                name,
                 capability,
                 version,
-                available,
+                missing,
             } => {
+                asked = Some(name);
                 if !context.capabilities.contains(capability) {
                     return DENIED;
                 }
-                if minimum_version > version || !available {
+                if minimum_version > version {
                     return UNSUPPORTED;
+                }
+                if let Some(reason) = missing {
+                    // Without Phoenix's window there is no border to set.
+                    if kind == LiveInterface::Window {
+                        return UNSUPPORTED;
+                    }
+                    // Everything else is handed out all the same. What the
+                    // plugin registers waits for a build that has the place
+                    // for it, and what it asks of a missing place answers
+                    // `PC_UNSUPPORTED`, so the plugin runs with whatever
+                    // this build still has.
+                    context.runs_without(kind.feature(), &reason);
                 }
                 let table: *const c_void = match kind {
                     LiveInterface::Window => (&raw const context.window).cast(),
@@ -3730,7 +3787,13 @@ unsafe extern "C" fn host_get_interface(
                 OK
             }
         }
-    })
+    });
+    if status != OK
+        && let Some(name) = asked
+    {
+        generation::refused_interface(name, status);
+    }
+    status
 }
 
 unsafe extern "C" fn host_window_set_border_color(context: *mut c_void, color: u32) -> Status {
@@ -5333,11 +5396,14 @@ mod tests {
         {
             let api = harness.host().messaging().unwrap();
             // No Phoenix request has been seen, so there is no session and
-            // nothing is sent anywhere.
-            assert_eq!(api.account(), Err(INVALID_STATE));
-            assert_eq!(api.recipients(12), Err(INVALID_STATE));
-            assert_eq!(api.channel_info(12), Err(INVALID_STATE));
-            assert_eq!(api.fetch(12, 0), Err(INVALID_STATE));
+            // nothing is sent anywhere. Without the send guard, where the
+            // session is recognised, none ever comes: that is unsupported,
+            // not something to wait for.
+            assert!(crate::startup::site_status(crate::startup::SiteKind::SendGuard).is_err());
+            assert_eq!(api.account(), Err(UNSUPPORTED));
+            assert_eq!(api.recipients(12), Err(UNSUPPORTED));
+            assert_eq!(api.channel_info(12), Err(UNSUPPORTED));
+            assert_eq!(api.fetch(12, 0), Err(UNSUPPORTED));
             assert_eq!(api.post(12, "plaintext"), Err(DENIED));
             assert_eq!(api.post_file(12, "", "x", &[1]), Err(INVALID_ARGUMENT));
             assert_eq!(api.post_file(12, "", "pc-x-0.pcaf", &[]), Err(INVALID_ARGUMENT));
@@ -5407,6 +5473,89 @@ mod tests {
         assert!(!calls.contains(&DENIED), "{calls:?}");
         // Reading every message covers the ones the user picks.
         assert_eq!(calls[4], OK);
+    }
+
+    #[test]
+    fn a_build_without_a_features_place_still_hands_out_its_interface() {
+        use protoncord_phoenix_api::{
+            Command, CommandReply, EVENT_TYPING_START, MENU_EMOJI, MenuItem, SettingsItem, event_bit,
+        };
+        // No Phoenix is patched in a unit test, so none of its places were
+        // found: the settings page and send guard among them.
+        assert!(crate::startup::site_status(crate::startup::SiteKind::SettingsUi).is_err());
+        let id = "test.runs.without";
+        let harness = TestHarness::new(
+            id,
+            &[
+                "settings", "menus", "events", "commands", "navigation", "presence", "profiles", "audio",
+                "expressions", "messaging", "window",
+            ],
+        );
+        let scopes: Scopes = serde_json::from_str(
+            r#"{"discord":["interface","requests","notifications"],"account":["conversations","profiles","identity"],"messages":["rewrite"]}"#,
+        )
+        .unwrap();
+        assert!(harness.ctx().as_ref().granted.set(Granted { name: "Runs Without".into(), scopes }).is_ok());
+        let host = harness.host();
+
+        // Every registration is checked as before, kept and answered OK,
+        // and waits for a build that has its place.
+        let settings = host.settings().expect("handed out without its page");
+        assert_eq!(settings.publish_page("Runs without", "Kept for a build that has the page."), Ok(()));
+        assert_eq!(settings.set_items(&[SettingsItem::Text { title: "Row", subtitle: "" }]), Ok(()));
+        let menus = host.menus().unwrap();
+        let item = |menu| MenuItem { menu, id: "copy", label: "Copy", flags: 0, icon: 0 };
+        assert_eq!(menus.set_items(&[item(MENU_EMOJI)]), Ok(()));
+        assert_eq!(menus.set_items(&[item(99)]), Err(INVALID_ARGUMENT));
+        assert_eq!(host.events().unwrap().subscribe(event_bit(EVENT_TYPING_START), |_| {}), Ok(()));
+        let command = Command { name: "runs-without", description: "Kept for a build that has commands", options: &[] };
+        assert_eq!(host.commands().unwrap().set(&[command], |_| CommandReply::Nothing), Ok(()));
+        assert_eq!(host.navigation().unwrap().watch(|_| {}), Ok(()));
+        assert_eq!(host.presence().unwrap().set(|_| None), Ok(()));
+        assert_eq!(host.profiles().unwrap().set(|_| None), Ok(()));
+        assert_eq!(host.audio().unwrap().use_sound("message1", "mute"), Ok(()));
+        // A GIF rule: the emoji rules' flag is another test's to check.
+        assert_eq!(host.expressions().unwrap().set_rules(r#"{"gif_picker": {"pick": "insert"}}"#), Ok(()));
+        assert_eq!(host.expressions().unwrap().set_rules("{bad"), Err(INVALID_ARGUMENT));
+
+        // What asks for something only the missing place has says so.
+        assert_eq!(host.presence().unwrap().get().err(), Some(UNSUPPORTED));
+        assert_eq!(host.profiles().unwrap().get(1).err(), Some(UNSUPPORTED));
+        let messaging = host.messaging().unwrap();
+        assert_eq!(messaging.account().err(), Some(UNSUPPORTED));
+        // Only the send guard asks an encryptor: without it the plugin is
+        // refused rather than left believing its messages are encrypted.
+        assert_eq!(messaging.set_encryptor(|_, _, _| None).err(), Some(UNSUPPORTED));
+        // Without Phoenix's window there is no border to set.
+        assert_eq!(host.window().err(), Some(UNSUPPORTED));
+
+        // Its page lists what it runs without, and the log says each once.
+        let missing = features::missing(id);
+        for feature in [
+            "settings page", "menus", "emoji menu", "events", "slash commands", "navigation", "presence", "profiles",
+            "notification sounds", "GIF picks", "messaging",
+        ] {
+            assert!(missing.contains(&feature), "{feature}: {missing:?}");
+        }
+        host.settings().unwrap();
+        let log = fs::read_to_string(harness.root.join("logs").join("latest.log")).unwrap();
+        let said = "Runs Without: settings page is not available on this Discord build (";
+        assert_eq!(log.matches(said).count(), 1, "{log}");
+        assert!(log.contains("); the plugin runs without it"), "{log}");
+        features::forget_missing(id);
+    }
+
+    #[test]
+    fn a_failed_start_names_the_call_that_refused_it() {
+        let harness = TestHarness::new("test.refused", &[]);
+        let _ = generation::take_refusal();
+        assert_eq!(harness.host().settings().err(), Some(DENIED));
+        let refusal = generation::take_refusal();
+        assert_eq!(refused_by(DENIED, refusal), " (refused by get_interface(\"protoncord.settings\"))");
+        // A plugin that failed with something else is not said to have been
+        // refused by it.
+        assert_eq!(refused_by(ERROR, refusal), "");
+        assert_eq!(refused_by(DENIED, None), "");
     }
 
     #[test]

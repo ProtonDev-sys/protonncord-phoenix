@@ -631,11 +631,6 @@ struct Subscription {
 
 static SUBSCRIPTIONS: RwLock<Vec<Subscription>> = RwLock::new(Vec::new());
 
-/// Whether the handlers are hooked in this Phoenix.
-pub(crate) fn installed() -> bool {
-    crate::tweaks::status(TWEAK.title).is_ok()
-}
-
 /// The permission a kind needs.
 pub(crate) fn permission(kind: u32) -> &'static str {
     match kind {

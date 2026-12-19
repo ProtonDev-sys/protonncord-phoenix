@@ -6894,7 +6894,7 @@ fn file_under(lines: &[screen::Line], line: &str, file: &str) -> Result<(i32, i3
 /// The small type of file names reads unreliably, so only the stamp counts,
 /// and in a word with digits the letters OCR mistakes for them count as
 /// those digits: `179650SOOO` is `1796505000`.
-fn shows_file(text: &str, file: &str) -> bool {
+pub(crate) fn shows_file(text: &str, file: &str) -> bool {
     let stamp: String = file.chars().filter(char::is_ascii_digit).collect();
     if stamp.is_empty() {
         return false;

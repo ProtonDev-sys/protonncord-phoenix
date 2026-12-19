@@ -38,8 +38,9 @@ pub(crate) const TWEAK: Tweak = Tweak {
     install,
 };
 
-/// Where `shape_text`'s panic locations point.
-const SOURCE: &[u8] = b"gpui-pre/src\\text_system.rs";
+/// Where `shape_text`'s panic locations point: Discord's fork of GPUI,
+/// vendored as `gpui-pre` until 2.0.101652 and as `gpui` from 2.0.101989.
+const SOURCES: [&[u8]; 2] = [b"/gpui-pre/src\\text_system.rs", b"/gpui/src\\text_system.rs"];
 /// `imul r64, r/m64, 0x5c`: indexing `DecorationRun`s, 0x5c bytes each.
 const DECORATION_INDEX: [Pattern; 4] =
     [Pattern::new("48 6B ?? 5C"), Pattern::new("4C 6B ?? 5C"), Pattern::new("49 6B ?? 5C"), Pattern::new("4D 6B ?? 5C")];
@@ -624,7 +625,7 @@ fn takes_runs(body: &[Instruction]) -> bool {
 /// names `text_system.rs` in a panic location, and is the one function that
 /// calls such a function more than once.
 fn find_shape_text(image: &Image) -> Site {
-    let sources: Vec<usize> = code::source_functions(image, SOURCE).into_iter().collect();
+    let sources: Vec<usize> = SOURCES.iter().flat_map(|source| code::source_functions(image, source)).collect();
     if sources.is_empty() {
         return Err("no function names gpui's text_system.rs".into());
     }

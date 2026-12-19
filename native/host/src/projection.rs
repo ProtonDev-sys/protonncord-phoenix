@@ -14,7 +14,7 @@
 
 use crate::{code, log, media, settings, sites::Site, unfurl, window};
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
-use protoncord_hook::{Image, Pattern};
+use protoncord_hook::{Detour, Image, Pattern, hook::Function};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -57,7 +57,7 @@ const ARC_COPY_2B0: Pattern = Pattern::new("B9 B0 02 00 00 F3 A4");
 const ARC_ALLOC_2C0: Pattern = Pattern::new("BA C0 02 00 00");
 const SIZE_2B0: Pattern = Pattern::new("41 B8 B0 02 00 00");
 
-/// Field offsets inside Phoenix's `Message`, `ArcInner<User>`, and row `this`.
+/// Field offsets inside Phoenix's `Message` and `ArcInner<User>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MessageLayout {
     pub(crate) is_v2: bool,
@@ -73,7 +73,6 @@ pub(crate) struct MessageLayout {
     pub(crate) flags: usize,
     pub(crate) pinned: usize,
     pub(crate) kind: usize,
-    pub(crate) row_arc: usize,
     pub(crate) user_id: usize,
     pub(crate) user_name: usize,
     pub(crate) user_global_name: usize,
@@ -94,7 +93,6 @@ pub(crate) const LAYOUT_V1: MessageLayout = MessageLayout {
     flags: 0x200,
     pinned: 0x29a,
     kind: 0x29d,
-    row_arc: 0x7c0,
     user_id: 0x50,
     user_name: 0x40,
     user_global_name: 0x58,
@@ -115,7 +113,6 @@ pub(crate) const LAYOUT_V2: MessageLayout = MessageLayout {
     flags: 0x210,
     pinned: 0x2a8,
     kind: 0x2ab,
-    row_arc: 0x7d0,
     user_id: 0x38,
     user_name: 0x28,
     user_global_name: 0x40,
@@ -138,20 +135,59 @@ pub(crate) fn set_message_layout(v2: bool) {
     ACTIVE_V2.store(v2, Ordering::Release);
 }
 
-/// 2.0.101652 moved the message from 0x7b8 to 0x7c8. Keep the
-/// earlier slots and validate the contents of every candidate.
+/// 2.0.101652 moved the message from 0x7b8 to 0x7c8, and 2.0.101989 to
+/// 0x7e0. Keep the earlier slots and validate the contents of every
+/// candidate.
 const ROW_MESSAGE_101652: usize = 0x7c8;
-const ROW_MESSAGE_FIELDS: [usize; 4] = [ROW_MESSAGE_101652, 0x7b8, 0x7d0, 0x7c0];
+const ROW_MESSAGE_101989: usize = 0x7e0;
+/// Where rows have kept their `Arc<Message>`: 0x7c0 up to 0.1.0.2498,
+/// 0x7d0 in 2.0.100863, 0x7b8 in 2.0.101321, then the two above.
+const ROW_MESSAGE_FIELDS: [usize; 5] = [ROW_MESSAGE_101989, ROW_MESSAGE_101652, 0x7b8, 0x7d0, 0x7c0];
 /// The field message rows keep their message in: the one the row renderer
 /// reads, then the one the last row was found to use. 0 before either.
 static ROW_MESSAGE_FIELD: AtomicUsize = AtomicUsize::new(0);
 
-/// Which of the known fields the row renderer reads its message from.
-/// Since 2.0.101321 it also reads `0x7d0`, by then an ID, so the fields a
-/// build moved the message to come first.
-fn row_message_field(body: &[Instruction]) -> Option<usize> {
+/// Which of the known fields the row renderer keeps its `Arc<Message>` in,
+/// and that message's layout: the field it loads a pointer from and then
+/// reads a message's ID, channel ID and author through, at one layout's
+/// offsets past the arc's counts.
+///
+/// A field is not enough on its own. Rows read others among these too:
+/// 0x7d0 is an ID since 2.0.101321, 2.0.101652 also loads 0x7e0, and
+/// 2.0.101989 reads a byte at 0x7c0, where 0.1.0.2208 and 2498 kept the
+/// message and loaded 0x7e0 besides.
+fn row_message_field(body: &[Instruction]) -> Result<(usize, &'static MessageLayout), String> {
     let fields = code::argument_fields(body, Register::RDX);
-    ROW_MESSAGE_FIELDS.into_iter().find(|field| fields.contains(field))
+    let mut found = Vec::new();
+    for field in ROW_MESSAGE_FIELDS.into_iter().filter(|field| fields.contains(field)) {
+        let loads = body.iter().enumerate().filter(|(_, op)| {
+            op.code() == Code::Mov_r64_rm64
+                && op.op1_kind() == OpKind::Memory
+                && op.memory_index() == Register::None
+                && !matches!(op.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+                && op.memory_displacement64() == field as u64
+        });
+        for (at, load) in loads {
+            let read = code::argument_fields(&body[at + 1..], load.op0_register());
+            let layouts: Vec<_> = [&LAYOUT_V2, &LAYOUT_V1]
+                .into_iter()
+                .filter(|layout| {
+                    [layout.message_id, layout.channel_id, layout.author]
+                        .iter()
+                        .all(|offset| read.contains(&(16 + offset)))
+                })
+                .collect();
+            if !layouts.is_empty() {
+                found.extend(layouts.into_iter().map(|layout| (field, layout)));
+                break;
+            }
+        }
+    }
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err("message row no longer reads its message".into()),
+        _ => Err(format!("message row reads {} messages", found.len())),
+    }
 }
 
 /// The `Arc<Message>` the row `this` draws, as the address of the field
@@ -274,8 +310,8 @@ pub(crate) struct Plan {
     row: usize,
     equal: usize,
     pub(crate) layout: &'static MessageLayout,
-    /// The field of the row its renderer reads the message from.
-    row_field: Option<usize>,
+    /// The field of the row its renderer keeps the message in.
+    row_field: usize,
     ops: Option<OpsAddrs>,
     /// Absent without projection. A failure leaves rows projecting and only
     /// the media viewer unable to open what they show.
@@ -436,20 +472,18 @@ pub(crate) fn row_with_layout(
     image: &Image,
     row: usize,
 ) -> Result<(Vec<Instruction>, usize, &'static MessageLayout), String> {
+    row_parts(image, row).map(|(body, frame, layout, _)| (body, frame, layout))
+}
+
+/// [`row_with_layout`], and the field of the row its message is in.
+fn row_parts(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize, &'static MessageLayout, usize), String> {
     if !at(image, row, ROW_ENTRY) {
         return Err("message row ABI changed".into());
     }
     let frame = image.read_u32(row + 13).ok_or("message row is missing")? as usize;
     let body = code::function(image, row).ok_or("message row is missing")?;
-    let fields = code::argument_fields(&body, Register::RDX);
-    let layout = if fields.contains(&LAYOUT_V2.row_arc) {
-        &LAYOUT_V2
-    } else if fields.contains(&LAYOUT_V1.row_arc) {
-        &LAYOUT_V1
-    } else {
-        return Err("message row no longer reads its message".into());
-    };
-    Ok((body, frame, layout))
+    let (field, layout) = row_message_field(&body)?;
+    Ok((body, frame, layout, field))
 }
 
 pub(crate) fn row(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize), String> {
@@ -507,13 +541,15 @@ fn load(instruction: &Instruction) -> Option<(Register, Register, u64)> {
 }
 
 /// The row passes the cache entry past its first word. Since 2.0.101652
-/// it keeps the cache in a separate register and uses a non-destructive lea.
+/// it keeps the cache in a separate register and uses a non-destructive
+/// lea: from r14 there, from rdi in 2.0.101989.
 fn cache_argument(before: &Instruction) -> bool {
     before.op0_register() == Register::RCX
         && match before.code() {
             Code::Add_rm64_imm8 => before.immediate(1) == 8,
             Code::Lea_r64_m => {
-                before.memory_base() == Register::R14
+                before.memory_base().is_gpr64()
+                    && !matches!(before.memory_base(), Register::RSP | Register::RBP)
                     && before.memory_index() == Register::None
                     && before.memory_displacement64() == 8
             }
@@ -549,6 +585,8 @@ fn moves_pointer(op: &Instruction, dest: Register, src: Register) -> bool {
 
 /// 2.0.101652 moves a boxed PreparedMessage via memcpy, then releases
 /// exactly the same pointer with the same length and 8-byte alignment.
+/// The destination is r15 there and r14 in 2.0.101989, which also shrank
+/// the PreparedMessage from 0x8b8 bytes to 0x700.
 fn boxed_copy(body: &[Instruction], copy: usize) -> Option<(usize, Register, usize)> {
     let window = body.get(copy.checked_sub(3)?..copy + 5)?;
     let size = &window[0];
@@ -558,7 +596,10 @@ fn boxed_copy(body: &[Instruction], copy: usize) -> Option<(usize, Register, usi
     let size = size.immediate(1) as usize;
     let source = Register::RDI;
     let free = is_call(&window[7])?;
-    (moves_pointer(&window[1], Register::RCX, Register::R15)
+    let destination = window[1].op1_register();
+    (destination.is_gpr64()
+        && destination != source
+        && moves_pointer(&window[1], Register::RCX, destination)
         && moves_pointer(&window[2], Register::RDX, source)
         && is_call(&window[3]).is_some()
         && sets_size(&window[4], Register::EDX, size)
@@ -915,7 +956,9 @@ fn same_constructor(left: &[Instruction], right: &[Instruction]) -> bool {
 
 /// The message content builder: it loads [`DELETED_REPLY`] and its
 /// `useMessageRenderedContent` toggle, itself (2208) or through a short
-/// function returning it (2498).
+/// function returning it (2498). 2.0.101989 moved the deleted reply's text
+/// two short calls down (a function of 125 bytes calls one of 255 that
+/// loads it); that is looked for only where no candidate loads it itself.
 pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
     let image = anchors.image;
     let anchor = crate::translation::CONTENT_ANCHOR;
@@ -931,10 +974,22 @@ pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
             );
         }
     }
+    let loading: Vec<usize> =
+        candidates.iter().copied().filter(|&site| code::loads_text(image, site, DELETED_REPLY).is_some()).collect();
+    if !loading.is_empty() {
+        return unique(loading, "message content builder");
+    }
+    // A short function starting where it is called.
+    let short = |function: usize| image.function(function).is_some_and(|(start, end)| start == function && end - start < 0x200);
+    let loads_in = |function: usize| short(function) && code::loads_text(image, function, DELETED_REPLY).is_some();
     unique(
-        candidates
-            .into_iter()
-            .filter(|&site| code::loads_text(image, site, DELETED_REPLY).is_some()),
+        candidates.into_iter().filter(|&site| {
+            code::call_targets(image, site).is_some_and(|callees| {
+                callees.into_iter().filter(|&callee| short(callee)).any(|callee| {
+                    loads_in(callee) || code::call_targets(image, callee).is_some_and(|inner| inner.into_iter().any(loads_in))
+                })
+            })
+        }),
         "message content builder",
     )
 }
@@ -1127,8 +1182,10 @@ pub(crate) fn plan(
     need_projection: bool,
 ) -> Result<Plan, String> {
     let row = row.clone()?;
-    let (body, frame, layout) = self::row_with_layout(image, row)?;
+    let (body, frame, layout, row_field) = self::row_parts(image, row)?;
     let equal = equality(image, &body)?;
+    passes_on(image, row, "message row renderer", ROW_ARGUMENTS)?;
+    passes_on(image, equal, "message row comparison", EQUAL_ARGUMENTS)?;
     let ops = if need_projection {
         let p = parse_message.clone()?;
         let d = drop_message.clone()?;
@@ -1145,16 +1202,46 @@ pub(crate) fn plan(
             PrepareAt::Boxed { lookup, free: Release::Box(free), .. } => starts(lookup) && code(free),
             PrepareAt::Boxed { lookup, free: Release::Allocation(free), type_id_slot, .. } => {
                 // The new copy and release sequence belongs to the V2
-                // row with a relocated Arc. Check it on warm starts too.
+                // row with a relocated Arc (2.0.101652 and 2.0.101989).
+                // Check it on warm starts too.
                 layout.is_v2
-                    && code::argument_fields(&body, Register::RDX).contains(&ROW_MESSAGE_101652)
+                    && matches!(row_field, ROW_MESSAGE_101652 | ROW_MESSAGE_101989)
                     && starts(lookup)
                     && code(free)
                     && type_id_slot == 24
-                    && protoncord_hook::arguments::arguments(image, lookup) == Some(6)
+                    && protoncord_hook::arguments::arguments(image, lookup) == Some(LOOKUP_ARGUMENTS)
                     && protoncord_hook::arguments::arguments(image, free).is_some_and(|args| args <= 3)
             }
         };
+        // Phoenix's functions are called with the arguments their types
+        // declare: one taking more would read whatever is left there.
+        let (direct, lookup) = match prepared.prepare {
+            PrepareAt::Direct(prepare) => (Some(prepare), None),
+            PrepareAt::Boxed { lookup, .. } => (None, Some(lookup)),
+        };
+        let stamp = match prepared.stamp {
+            StampAt::Call(method) => Some(method),
+            StampAt::Field(_) => None,
+        };
+        for (name, function, given) in [
+            ("message parser", Some(p), <ParseMessageFn as Function>::ARGUMENTS),
+            ("message drop", Some(d), <DropMessageFn as Function>::ARGUMENTS),
+            ("message clone", Some(c), <CloneMessageFn as Function>::ARGUMENTS),
+            ("Arc::<Message>::new", Some(a), <ArcNewFn as Function>::ARGUMENTS),
+            ("Arc::<PreparedMessage>::new", Some(ap), <ArcNewFn as Function>::ARGUMENTS),
+            ("prepared media handler", Some(prepared.post), <PostPrepareMediaFn as Function>::ARGUMENTS),
+            ("message preparer", direct, <PrepareMessageFn as Function>::ARGUMENTS),
+            ("prepared message lookup", lookup, LOOKUP_ARGUMENTS),
+            ("prepare context accessor", Some(prepared.context), <ContextFn as Function>::ARGUMENTS),
+            ("prepare stamp method", stamp, <StampFn as Function>::ARGUMENTS),
+        ] {
+            if let Some(function) = function
+                && let Some(takes) = protoncord_hook::arguments::arguments(image, function)
+                && takes > given
+            {
+                return Err(format!("the {name} takes {takes} arguments, projection gives it {given}"));
+            }
+        }
         if image.function(p).is_none_or(|(s, e)| s != p || e - s >= 100)
             || image.function(d).is_none_or(|(s, e)| s != d || e - s <= 1800)
             || image.function(c).is_none_or(|(s, e)| s != c || e - s <= 7000)
@@ -1182,20 +1269,35 @@ pub(crate) fn plan(
     };
     let viewer = need_projection.then(|| {
         let site = viewer.clone()?;
-        if viewer_at(image, site) {
-            Ok(site)
-        } else {
-            Err("media viewer content builder changed".to_owned())
+        if !viewer_at(image, site) {
+            return Err("media viewer content builder changed".to_owned());
         }
+        passes_on(image, site, "media viewer content builder", VIEWER_ARGUMENTS)?;
+        Ok(site)
     });
     Ok(Plan {
         row,
         equal,
         layout,
-        row_field: row_message_field(&body),
+        row_field,
         ops,
         viewer,
     })
+}
+
+/// How many arguments each detour passes on: as many as its type has.
+const ROW_ARGUMENTS: usize = <RowFn as Function>::ARGUMENTS;
+const EQUAL_ARGUMENTS: usize = <EqualFn as Function>::ARGUMENTS;
+const VIEWER_ARGUMENTS: usize = <ViewerFn as Function>::ARGUMENTS;
+
+/// A hook is refused when its target takes more arguments than its detour
+/// passes on. Say so when planning, where the offline checks see it, not
+/// first when Phoenix starts.
+fn passes_on(image: &Image, function: usize, name: &str, passes: usize) -> Result<(), String> {
+    match protoncord_hook::arguments::arguments(image, function) {
+        Some(takes) if takes > passes => Err(format!("the {name} takes {takes} arguments, its detour passes on {passes}")),
+        _ => Ok(()),
+    }
 }
 
 /// Hooks `row` and `equal` once for both message projection and translation.
@@ -1206,15 +1308,13 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     set_message_layout(plan.layout.is_v2);
     // Rows are looked in this field first, so a build is never read by
     // another build's layout. The others stay as a checked fallback.
-    if let Some(field) = plan.row_field {
-        ROW_MESSAGE_FIELD.store(field, Ordering::Relaxed);
-    }
+    ROW_MESSAGE_FIELD.store(plan.row_field, Ordering::Relaxed);
     let (row_orig, equal_orig) = unsafe {
-        let row = protoncord_hook::hook(image, plan.row, protoncord_hook::detour!(row_detour, 11))?;
+        let row = protoncord_hook::hook(image, plan.row, Detour::of(row_detour as RowFn))?;
         let equal = protoncord_hook::hook::hook_with_scratch_rax(
             image,
             plan.equal,
-            protoncord_hook::detour!(equal_detour, 2),
+            Detour::of(equal_detour as EqualFn),
         )?;
         (
             std::mem::transmute::<usize, RowFn>(row),
@@ -1277,7 +1377,7 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
             // SAFETY: as for the row hook, nothing runs this function yet,
             // and `viewer_at` checked the function the trampoline continues.
             let orig = unsafe {
-                let orig = protoncord_hook::hook(image, site, protoncord_hook::detour!(viewer_detour, 5))?;
+                let orig = protoncord_hook::hook(image, site, Detour::of(viewer_detour as ViewerFn))?;
                 std::mem::transmute::<usize, ViewerFn>(orig)
             };
             VIEWER_ORIG
@@ -2209,6 +2309,9 @@ struct MessageBuf([u8; MAX_MESSAGE_SIZE]);
 #[repr(C, align(16))]
 struct PreparedBuf([u8; MAX_PREPARED]);
 
+/// How many arguments `lookup_boxed` hands the lookup.
+const LOOKUP_ARGUMENTS: usize = 6;
+
 /// Calls Phoenix's prepared message lookup. It returns an
 /// `Option<Box<dyn Any>>` as a pointer pair in rax and rdx, which no
 /// `extern "C"` signature describes.
@@ -3034,7 +3137,7 @@ mod tests {
         let arc = message.as_ptr() as usize;
         let mut row = [0usize; 0x800 / 8];
         let base = row.as_ptr() as usize;
-        for field in [0x7b8, 0x7c8, 0x7d0, 0x7c0] {
+        for field in [0x7b8, 0x7c8, 0x7d0, 0x7c0, 0x7e0] {
             let pointer = row.as_ptr().cast();
             assert_eq!(row_message_slot(pointer), None);
             row[field / 8] = arc;
@@ -3044,21 +3147,40 @@ mod tests {
     }
 
     #[test]
-    fn the_row_renderer_names_the_field_it_reads_its_message_from() {
-        // mov rax, [rdx + field]; mov rcx, [rdx + 0x7d0]
-        let reads = |field: u32, id: bool| {
-            let mut bytes = vec![0x48, 0x8b, 0x82];
+    fn the_row_renderer_names_the_field_and_layout_of_its_message() {
+        // `mov r64, [rdx + field]` into `register` (0 rax, 1 rcx, 8 r8, 9 r9),
+        // then, for a message, a read of each of three fields through rax:
+        // `mov rcx, [rax + 16 + offset]`.
+        let load = |register: u8, field: u32| {
+            let mut bytes = vec![if register < 8 { 0x48 } else { 0x4c }, 0x8b, 0x82 | (register & 7) << 3];
             bytes.extend_from_slice(&field.to_le_bytes());
-            if id {
-                bytes.extend_from_slice(&[0x48, 0x8b, 0x8a, 0xd0, 0x07, 0, 0]);
-            }
-            row_message_field(&code::instructions(&bytes, 0).collect::<Vec<_>>())
+            bytes
         };
-        assert_eq!(reads(0x7c0, false), Some(0x7c0)); // 0.1.0.2498
-        assert_eq!(reads(0x7d0, false), Some(0x7d0)); // 2.0.100863
-        assert_eq!(reads(0x7b8, true), Some(0x7b8)); // 2.0.101321
-        assert_eq!(reads(0x7c8, true), Some(0x7c8)); // 2.0.101652
-        assert_eq!(reads(0x7a0, false), None);
+        let message = |layout: &MessageLayout| {
+            let mut bytes = Vec::new();
+            for offset in [layout.message_id, layout.channel_id, layout.author] {
+                bytes.extend_from_slice(&[0x48, 0x8b, 0x88]);
+                bytes.extend_from_slice(&(16 + offset as u32).to_le_bytes());
+            }
+            bytes
+        };
+        let field = |parts: &[Vec<u8>]| row_message_field(&code::instructions(&parts.concat(), 0).collect::<Vec<_>>());
+        // 0.1.0.2498: the message at 0x7c0, and something else at 0x7e0.
+        let v1 = field(&[load(9, 0x7e0), load(0, 0x7c0), message(&LAYOUT_V1)]);
+        assert_eq!(v1, Ok((0x7c0, &LAYOUT_V1)));
+        // 2.0.100863, 2.0.101321, 2.0.101652, the last also loading 0x7e0 and
+        // the ID at 0x7d0 that 100863 kept the message in.
+        assert_eq!(field(&[load(0, 0x7d0), message(&LAYOUT_V2)]), Ok((0x7d0, &LAYOUT_V2)));
+        assert_eq!(field(&[load(1, 0x7d0), load(0, 0x7b8), message(&LAYOUT_V2)]), Ok((0x7b8, &LAYOUT_V2)));
+        let v652 = field(&[load(9, 0x7e0), load(1, 0x7d0), load(0, 0x7c8), message(&LAYOUT_V2)]);
+        assert_eq!(v652, Ok((0x7c8, &LAYOUT_V2)));
+        // 2.0.101989: the message at 0x7e0 and a byte at 0x7c0.
+        let byte = vec![0x44, 0x8a, 0x82, 0xc0, 0x07, 0, 0]; // mov r8b, [rdx + 0x7c0]
+        assert_eq!(field(&[byte, load(0, 0x7e0), message(&LAYOUT_V2)]), Ok((0x7e0, &LAYOUT_V2)));
+        // No message read through a known field, or one read through two.
+        assert!(field(&[load(0, 0x7c0), load(1, 0x7e0)]).is_err());
+        assert!(field(&[load(0, 0x7a0), message(&LAYOUT_V2)]).is_err());
+        assert!(field(&[load(0, 0x7e0), message(&LAYOUT_V2), load(0, 0x7c8), message(&LAYOUT_V2)]).is_err());
     }
 
     #[test]
@@ -3066,6 +3188,8 @@ mod tests {
         let cache = |bytes: &[u8]| cache_argument(&code::instructions(bytes, 0).next().unwrap());
         assert!(cache(&[0x48, 0x83, 0xc1, 8])); // add rcx, 8
         assert!(cache(&[0x49, 0x8d, 0x4e, 8])); // lea rcx, [r14 + 8]
+        assert!(cache(&[0x48, 0x8d, 0x4f, 8])); // lea rcx, [rdi + 8]
+        assert!(!cache(&[0x48, 0x8d, 0x4d, 8])); // lea rcx, [rbp + 8]
         assert!(!cache(&[0x49, 0x8d, 0x4e, 16]));
         assert!(!cache(&[0x49, 0x8d, 0x56, 8]));
         let theme = |bytes: &[u8]| theme_start(&code::instructions(bytes, 0).collect::<Vec<_>>());
@@ -3096,6 +3220,13 @@ mod tests {
             assert_eq!(check(&other), None);
         }
         assert_eq!(check(&bytes[..31]), None);
+        // 2.0.101989 copies into r14, not r15; never into the source.
+        let mut r14 = bytes;
+        r14[8] = 0xf1;
+        assert_eq!(check(&r14), Some((0x8b8, Register::RDI, bytes.len())));
+        let mut onto_source = bytes;
+        onto_source[6..9].copy_from_slice(&[0x48, 0x89, 0xf9]);
+        assert_eq!(check(&onto_source), None);
     }
 
     #[test]

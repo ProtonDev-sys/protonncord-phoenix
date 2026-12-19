@@ -394,23 +394,26 @@ struct RowsLayout {
     /// The server and channel the list is for, in the list's state.
     context: usize,
     /// Whether `arg1` is `&{ list, model }` with `(key, flags, cx)` in
-    /// `rdx`/`r8`/`r9` (2.0+) instead of `(list, model, _, _, key, _, _, cx)`
-    /// (0.1.0.2498).
+    /// `rdx`/`r8`/`r9` (2.0+, and 2.0.101989 again) instead of
+    /// `(list, model, _, _, key, _, _, cx)` (0.1.0.2498).
     indirect: bool,
-    /// From 2.0.101652 the row function is a closure body,
-    /// `fn(u8, &captures)`, that reads its two entities inline; `state` and
-    /// `model` are then both the entity map's lookup.
+    /// From 2.0.101652 the row function reads its two entities inline;
+    /// `state` and `model` are then both the entity map's lookup. In
+    /// 2.0.101652 it is a closure body, `fn(u8, &captures)`; 2.0.101989
+    /// takes `indirect`'s arguments again.
     captured: Option<CapturedRows>,
 }
 
-/// Where the closure body of 2.0.101652 finds its entities and key. Its
-/// captures are `{ &handles, &key, &flags, &cx }`, `handles` being the list's
-/// and the model's entity handles, each pointing at the entity's ID (a slot
-/// and a version, two `u32`s).
+/// Where the row function of 2.0.101652 and later finds its entities and
+/// key. 2.0.101652's closure body has the captures `{ &handles, &key,
+/// &flags, &cx }`; 2.0.101989's function is given `(&handles, key, &flags,
+/// cx)`. `handles` are the list's and the model's entity handles, each
+/// pointing at the entity's ID (a slot and a version, two `u32`s).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CapturedRows {
-    /// `cx` is at `[captures + cx]`, its entity map at `cx + entities`.
-    cx: usize,
+    /// `cx` is at `[captures + cx]` (2.0.101652), or with `None` the fourth
+    /// argument (2.0.101989); its entity map is at `cx + entities`.
+    cx: Option<usize>,
     entities: usize,
     /// The `TypeId`s the list's state and its model are checked against,
     /// through the `dyn Any` method at `type_id_slot` of their vtables.
@@ -566,48 +569,50 @@ fn loads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
     instruction.code() == Code::Mov_r64_rm64 && reads(instruction, base, displacement)
 }
 
-/// The row function of 2.0.101652, a closure body `fn(u8, &captures)`. It
-/// keeps its captures (`rdx`) in a register, reads the list's and the
+/// The row function of 2.0.101652 and later, which reads the list's and the
 /// model's entities inline, each with the entity map's lookup
 /// `lookup(&map, slot, version) -> (data, vtable)` (`mov edx, [id]; mov r8d,
-/// [id+4]`, the map at `lea r, [cx + entities]` with `cx` from the captures)
-/// and a `TypeId` check (`mov rax, [vtable + slot]`, then `pcmpeqb` with
-/// the type's ID), then finds the item with `lookup([model + at] + add,
-/// key)`, tests it, and takes the context at `lea r, [state + context]`.
+/// [id+4]`, the map at `lea r, [cx + entities]`) and a `TypeId` check
+/// (`mov rax, [vtable + slot]`, then `pcmpeqb` with the type's ID), then
+/// finds the item with `lookup([model + at] + add, key)`, tests it, and
+/// takes the context at `lea r, [state + context]`.
+///
+/// 2.0.101652's is a closure body `fn(u8, &captures)`: it keeps its
+/// captures (`rdx`) in a register and loads the handles, the key and `cx`
+/// from them. 2.0.101989's takes `(&handles, key, &flags, cx)` as 2.0's
+/// first builds did: the IDs' pointers are loaded from `[rcx]` and
+/// `[rcx + 8]`, the key is passed on from `rdx`, and the map is
+/// `lea r, [r9 + entities]`.
 fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLayout> {
     let head = &body[..body.len().min(160)];
-    let captures = head
-        .iter()
-        .take(24)
-        .find(|instruction| is_register_move(instruction, Register::RDX))?
-        .op0_register();
-    let from_captures = |displacement: u64| head.iter().any(|load| loads(load, captures, displacement));
-    if !from_captures(CAPTURED_HANDLES) || !from_captures(CAPTURED_KEY) {
-        return None;
-    }
     // The entity lookups: calls given an entity's ID in `edx` and `r8d`.
-    let takes_id = |index: usize| {
-        let before = &head[index.saturating_sub(5)..index];
-        let slot = before.iter().find(|load| load.code() == Code::Mov_r32_rm32 && load.op0_register() == Register::EDX)?;
-        let version = before.iter().find(|load| load.code() == Code::Mov_r32_rm32 && load.op0_register() == Register::R8D)?;
+    // Returns where the ID's pointer is read and the register holding it.
+    let takes_id = |index: usize| -> Option<(usize, Register)> {
+        let from = index.saturating_sub(5);
+        let before = &head[from..index];
+        let at = before.iter().position(|load| load.code() == Code::Mov_r32_rm32 && load.op0_register() == Register::EDX)?;
+        let (slot, version) = (
+            &before[at],
+            before.iter().find(|load| load.code() == Code::Mov_r32_rm32 && load.op0_register() == Register::R8D)?,
+        );
         (slot.memory_index() == Register::None
             && slot.memory_displacement64() == 0
             && reads(version, slot.memory_base(), 4))
-        .then_some(())
+        .then_some((from + at, slot.memory_base()))
     };
     let mut lookups = head
         .iter()
         .enumerate()
-        .filter(|(index, call)| call.is_call_near() && takes_id(*index).is_some())
-        .map(|(index, call)| (index, call.near_branch_target() as usize));
-    let (first, entity) = lookups.next()?;
-    let (second, again) = lookups.next()?;
+        .filter(|(_, call)| call.is_call_near())
+        .filter_map(|(index, call)| takes_id(index).map(|id| (index, call.near_branch_target() as usize, id)));
+    let (first, entity, first_id) = lookups.next()?;
+    let (second, again, second_id) = lookups.next()?;
     if again != entity {
         return None;
     }
     // The entity map: `rcx` holds `lea r, [cx + entities]`, `cx` loaded from
-    // the captures.
-    let map_of = |index: usize| -> Option<(usize, usize)> {
+    // `[captures + at]` (`Some((captures, at))`) or the fourth argument.
+    let map_of = |index: usize| -> Option<(Option<(Register, usize)>, usize)> {
         let mut at = crate::code::last_write(head, index, Register::RCX)?;
         if head[at].mnemonic() == Mnemonic::Mov && head[at].op0_kind() == OpKind::Register && head[at].op1_kind() == OpKind::Register {
             at = crate::code::last_write(head, at, head[at].op1_register())?;
@@ -616,14 +621,46 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
         if lea.code() != Code::Lea_r64_m || lea.memory_index() != Register::None || lea.is_ip_rel_memory_operand() {
             return None;
         }
+        let entities = lea.memory_displacement64() as usize;
+        if crate::code::argument_in(head, at, lea.memory_base()) == Some(Register::R9) {
+            return Some((None, entities));
+        }
         let cx = &head[crate::code::last_write(head, at, lea.memory_base())?];
-        (cx.code() == Code::Mov_r64_rm64 && cx.memory_base() == captures && cx.memory_index() == Register::None)
-            .then(|| (cx.memory_displacement64() as usize, lea.memory_displacement64() as usize))
+        (cx.code() == Code::Mov_r64_rm64 && cx.memory_index() == Register::None && !cx.is_ip_rel_memory_operand())
+            .then(|| (Some((cx.memory_base(), cx.memory_displacement64() as usize)), entities))
     };
     let (cx, entities) = map_of(first)?;
     if map_of(second)? != (cx, entities) {
         return None;
     }
+    let cx = match cx {
+        // 2.0.101652: the captures, first kept from `rdx`, hold the handles
+        // and the key too.
+        Some((captures, at)) => {
+            let kept = head.iter().take(24).find(|instruction| is_register_move(instruction, Register::RDX))?.op0_register();
+            let from_captures = |displacement: u64| head.iter().any(|load| loads(load, captures, displacement));
+            if captures != kept || !from_captures(CAPTURED_HANDLES) || !from_captures(CAPTURED_KEY) {
+                return None;
+            }
+            Some(at)
+        }
+        // 2.0.101989: the IDs' pointers are the handles' two words, the
+        // first argument's.
+        None => {
+            let from_handles = |(slot_at, id): (usize, Register), displacement: u64| {
+                let Some(at) = crate::code::last_write(head, slot_at, id) else { return false };
+                let load = &head[at];
+                load.code() == Code::Mov_r64_rm64
+                    && load.memory_index() == Register::None
+                    && load.memory_displacement64() == displacement
+                    && crate::code::argument_in(head, at, load.memory_base()) == Some(Register::RCX)
+            };
+            if !from_handles(first_id, 0) || !from_handles(second_id, 8) {
+                return None;
+            }
+            None
+        }
+    };
     // Each entity's `TypeId` check, between its lookup and the next call.
     let type_check = |index: usize| -> Option<([u8; 16], usize)> {
         let after = &head[index + 1..];
@@ -640,9 +677,10 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
         return None;
     }
     // `mov rcx, [model + at]; add rcx, add; mov rdx, key; call lookup`, its
-    // result tested, the model being what the second lookup returned.
+    // result tested, the model being what the second lookup returned. In
+    // 2.0.101989 the key is the function's own `rdx`, passed on.
     let (index, lookup, items_at, items_add) = head.iter().enumerate().skip(second + 1).find_map(|(index, call)| {
-        if !call.is_call_near() {
+        if !call.is_call_near() || (cx.is_none() && crate::code::argument_in(head, index, Register::RDX) != Some(Register::RDX)) {
             return None;
         }
         let add_at = crate::code::last_write(head, index, Register::RCX)?;
@@ -711,14 +749,16 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
     }
     let context = context?;
     let apart = lookup != entity;
-    (reads_member_item(body) && apart && items_at < 0x1000 && items_add < 0x100 && cx < 0x100 && entities < 0x1000).then_some(RowsLayout {
+    let near = cx.is_none_or(|cx| cx < 0x100);
+    (reads_member_item(body) && apart && items_at < 0x1000 && items_add < 0x100 && near && entities < 0x1000).then_some(RowsLayout {
         state: entity,
         model: entity,
         lookup,
         items_at,
         items_add,
         context,
-        indirect: false,
+        // 2.0.101989 is given the handles, the key and `cx` as arguments.
+        indirect: cx.is_none(),
         captured: Some(CapturedRows { cx, entities, state_type, model_type, type_id_slot }),
     })
 }
@@ -793,10 +833,10 @@ unsafe fn install_rows(image: &Image, sites: &[usize]) -> Result<(), String> {
         return Ok(());
     };
     let _ = ROWS.set(layout);
-    let detour = if layout.captured.is_some() {
-        protoncord_hook::detour!(rows_detour_captured, 2)
-    } else if layout.indirect {
+    let detour = if layout.indirect {
         protoncord_hook::detour!(rows_detour_indirect, 4)
+    } else if layout.captured.is_some() {
+        protoncord_hook::detour!(rows_detour_captured, 2)
     } else {
         protoncord_hook::detour!(rows_detour, 8)
     };
@@ -870,7 +910,13 @@ unsafe extern "C" fn rows_detour_indirect(handles: usize, key: usize, flags: usi
         std::panic::catch_unwind(|| {
             let list = memory::read_usize(handles)?;
             let model = memory::read_usize(handles.checked_add(8)?)?;
-            unsafe { rows_item(list, model, key, cx) }.and_then(|(item, context)| prepare(item, context))
+            let found = match ROWS.get()?.captured {
+                // 2.0.101989 reads its entities inline, from `cx`'s map.
+                Some(shape) if shape.cx.is_none() => unsafe { inline_item(list, model, key, cx.checked_add(shape.entities)?) },
+                Some(_) => None,
+                None => unsafe { rows_item(list, model, key, cx) },
+            };
+            found.and_then(|(item, context)| prepare(item, context))
         })
         .ok()
         .flatten()
@@ -883,9 +929,9 @@ unsafe extern "C" fn rows_detour_indirect(handles: usize, key: usize, flags: usi
     result
 }
 
-/// The entity whose ID is at `id`, read as the closure body of 2.0.101652
-/// reads it: the entity map's `lookup(&map, slot, version)` gives its data and
-/// `dyn Any` vtable, and its `TypeId` must be `expected`.
+/// The entity whose ID is at `id`, read as the row function of 2.0.101652
+/// and later reads it: the entity map's `lookup(&map, slot, version)` gives
+/// its data and `dyn Any` vtable, and its `TypeId` must be `expected`.
 ///
 /// # Safety
 /// `lookup` is the build's entity map lookup and `map` the map, on Phoenix's
@@ -924,13 +970,26 @@ unsafe fn captured_entity(lookup: usize, map: usize, id: usize, expected: [u8; 1
 /// # Safety
 /// `captures` is the row function's own argument, on Phoenix's UI thread.
 unsafe fn captured_item(captures: usize) -> Option<(usize, usize)> {
-    let layout = ROWS.get()?;
-    let shape = layout.captured?;
+    let shape = ROWS.get()?.captured?;
     let handles = memory::read_usize(captures.checked_add(CAPTURED_HANDLES as usize)?)?;
     let key = memory::read_usize(memory::read_usize(captures.checked_add(CAPTURED_KEY as usize)?)?)?;
-    let map = memory::read_usize(captures.checked_add(shape.cx)?)?.checked_add(shape.entities)?;
+    let map = memory::read_usize(captures.checked_add(shape.cx?)?)?.checked_add(shape.entities)?;
     let list = memory::read_usize(handles)?;
     let model = memory::read_usize(handles.checked_add(8)?)?;
+    // SAFETY: as the caller's.
+    unsafe { inline_item(list, model, key, map) }
+}
+
+/// The item and context of the row the row function of 2.0.101652 and
+/// later is about to draw, read as it reads them: `list` and `model` point
+/// at the entities' IDs, `map` is the entity map.
+///
+/// # Safety
+/// The values are the row function's own, on Phoenix's UI thread, where it
+/// is about to make these same lookups.
+unsafe fn inline_item(list: usize, model: usize, key: usize, map: usize) -> Option<(usize, usize)> {
+    let layout = ROWS.get()?;
+    let shape = layout.captured?;
     // SAFETY: the row function makes these same calls with these same
     // arguments first thing; the lookups only read.
     unsafe {
@@ -1846,7 +1905,11 @@ mod tests {
             .filter(|(target, _)| target == "win-x64")
             .map(|(_, path)| path)
             .collect();
+        // The older kept builds too, each with its own shape of row function.
+        paths.extend(protoncord_hook::builds::windows_history().into_iter().map(|(_, path)| path));
         paths.extend(protoncord_hook::location::installed());
+        paths.sort();
+        paths.dedup();
         for path in paths.into_iter().filter(|path| path.exists()) {
             let image = Image::open(&path, None).unwrap();
             let site = find_row(&image);
@@ -1865,7 +1928,7 @@ mod tests {
             assert_eq!(rows.is_none(), image.find_data(ROW_TARGET).is_empty(), "{}", path.display());
             // The detour passes on every argument the row function reads.
             if let Some((site, layout)) = rows {
-                let passes = if layout.captured.is_some() { 2 } else if layout.indirect { 4 } else { 8 };
+                let passes = if layout.indirect { 4 } else if layout.captured.is_some() { 2 } else { 8 };
                 let takes = protoncord_hook::arguments::arguments(&image, site);
                 assert!(takes.is_some_and(|takes| takes <= passes), "{}: takes {takes:?}", path.display());
             }

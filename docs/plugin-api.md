@@ -157,13 +157,22 @@ The core table (`pc_host_api_v1`) stays minimal:
 - `data_dir` returns the plugin's namespaced persistent directory using the standard two-call buffer pattern. It is the one place on the PC the plugin can write.
 - `get_interface` obtains a capability-gated, independently versioned extension table.
 
+An interface whose place in Phoenix this build could not find is still handed out, as long as the manifest declares its capability and the host has the version asked for, so a Discord update that breaks one feature leaves the plugin running with the rest. Its functions then answer this way:
+
+- Registrations (a page and its items, hooks, handlers, rules, commands, watchers) are checked as always, kept, and answer `PC_OK`. They do nothing until a build has the place. The few a plugin uses to tell its user a feature is gone still answer `PC_UNSUPPORTED`: client tweaks, `requests.set_flags`, notification rules, the message projector and the encryptor. Each says so where it is described.
+- Actions and queries that need the place answer `PC_UNSUPPORTED`. So do calls that need Phoenix's signed-in session on a build whose send guard was not found, since no session ever comes; with the guard they answer `PC_INVALID_STATE` until Phoenix has signed in.
+- `protoncord.features` reports the interface as `PC_FEATURE_UNAVAILABLE`, with the reason. A plugin that wants to know asks it.
+- The host logs each feature a plugin runs without once, such as `ClearURLs: settings page is not available on this Discord build (...); the plugin runs without it`. The plugin's row on the **Plugins** page is tagged **Limited**, and its page lists what is missing.
+
+`protoncord.window` is the exception: on a build without the window border its lookup returns `PC_UNSUPPORTED`. When a plugin's `init` or `start` fails, the log names the host call that refused it, such as `get_interface("protoncord.settings")`.
+
 ### `protoncord.window` v1 (`window`)
 
 Sets or resets the Phoenix window border color (`set_border_color`, `reset_border_color`). In Rust: `host.window()?`.
 
 ### `protoncord.settings` v1 (`settings`)
 
-A plugin's settings page and its composer button. Available when the native Phoenix sidebar integration succeeded on this build; otherwise `get_interface` returns `PC_UNSUPPORTED`.
+A plugin's settings page and its composer button. The page needs the native Phoenix sidebar integration. On a build where it did not succeed the interface is still handed out (see [Host APIs](#host-apis)): the page and its items are kept but shown nowhere, while the composer button, which does not need the sidebar, shows wherever this build's composer was found. `protoncord.features` says why.
 
 - `publish_page(title, description)` publishes the page. It is not listed in the sidebar: the plugin's row on the **Plugins** page gets a **Settings** button that opens it.
 - `set_items(items, count)` replaces the rows below the description (at most 64): text, buttons, switches, section headings, and since 1.9 text fields and choices (`pc_settings_item_v1`). A section heading (`PC_SETTINGS_ITEM_SECTION`, since 1.6) starts a group: its title and optional subtitle are shown above a card holding the rows up to the next heading. Rows before the first heading are grouped by the host, controls and information apart. Call it again whenever their state changes; the page redraws when they differ. The host adds the plugin's permissions to the page itself; the plugin's own switch is on the **Plugins** page.
@@ -204,9 +213,9 @@ In Rust: `host.secrets()?.protect("purpose", bytes)?` returns `Vec<u8>`, and `se
 
 The native composer supplies the account, channel and text for each user-initiated encryption callback. The plugin returns ciphertext and Phoenix owns delivery. `set_protected` puts a conversation on the host's protected list: from then on only what a plugin sealed for that conversation can be sent there, even after the plugin unloads.
 
-Account discovery (`account`), membership (`recipients`, `channel_info`), history (`fetch`) and programmatic posts (`post`, `post_file`) run on the session Phoenix signed in with, which the host recognises and never exposes. They return `INVALID_STATE` until Phoenix has made a signed-in request. `post` and `post_file` accept only Secure Messaging envelopes and only DMs and group DMs. Credential-free CDN downloads (`download_attachment`) validate the channel and attachment ID.
+Account discovery (`account`), membership (`recipients`, `channel_info`), history (`fetch`) and programmatic posts (`post`, `post_file`) run on the session Phoenix signed in with, which the host recognises and never exposes. They return `INVALID_STATE` until Phoenix has made a signed-in request, or `UNSUPPORTED` on a build whose send guard, where the host recognises the session, was not found. `post` and `post_file` accept only Secure Messaging envelopes and only DMs and group DMs. Credential-free CDN downloads (`download_attachment`) validate the channel and attachment ID.
 
-One plugin at a time holds the encryptor. It can also register:
+One plugin at a time holds the encryptor. On a build whose send guard was not found, `set_encryptor` answers `UNSUPPORTED`: without it the host could not keep plain text out of protected conversations. It can also register:
 
 - `set_file_sealer(seal)`: messages sent with files become one encrypted message. Passing `NULL` clears only the sealer; messages with files are then refused.
 - `set_editor(open, seal)`: `open` gives the editor of the account's own message its text, on Phoenix's UI thread; `seal` returns the envelope that replaces the message's. A plugin that does not hold the encryptor gets `UNSUPPORTED`. Without an editor, edits in protected conversations are refused.
@@ -214,7 +223,7 @@ One plugin at a time holds the encryptor. It can also register:
 
 For display, `set_decryptor` runs on Phoenix's markdown path with envelope text alone. Its results and explicit `reveal` calls can apply to every copy of an envelope; a row Phoenix drew before its envelope was revealed is drawn again with the plaintext. Keep private text in `set_projector`, which runs in the background with the row's author, channel and message ID, for rows holding an envelope (`PCEM1:` to `PCEM3:`) or a key announcement (`PCEK1:`). Return JSON `{ text, attachments, replace_attachments, flags, row_only, menu, tone, link_previews }` with `"row_only": true` to keep text on that row. This supports files and voice flags. Text is limited to 256 KiB. With `"link_previews": true` the host sends the links in `text` to Discord's link preview service (`/unfurler/embed-urls`) and shows the embeds it makes; set it only when the user turned previews on. The row is drawn at once and again when the previews arrive. The host ignores legacy `embed_urls`. Use `serve_media` for a local URL to each decrypted file. Calling `invalidate_projections` discards cached rows and file URLs; `reproject(channel, message)` projects one row again, and the row keeps what it shows until the new projection is ready.
 
-Registering a projector returns `PC_UNSUPPORTED` when the host cannot display verified rows on this Discord build, and `PC_CONFLICT` when another plugin holds the projector. The markdown label may still work. Keep private content out of that label and report the display problem separately from key or sending status. Clearing the projector remains available with the usual permissions.
+Registering a projector returns `PC_UNSUPPORTED` when the host cannot display verified rows on this Discord build (the plugin's page then lists message rows as missing), and `PC_CONFLICT` when another plugin holds the projector. The markdown label may still work. Keep private content out of that label and report the display problem separately from key or sending status. Clearing the projector remains available with the usual permissions.
 
 - `menu` is up to 4 items `{ "id", "label" }` added to the row's message menu: an ID of 1 to 64 printable ASCII characters and a one-line label of up to 64 characters. A click is sent to the plugin's UI handler (`settings`) as an event with the item's ID, the row's channel and the value 1, as a settings control's is. A projection with an item outside these is refused.
 - `tone` sets the row apart: `"secure"`, `"warning"` or `"danger"` draws it in a box tinted the theme's `status-positive`, `status-warning` or `status-danger` at 7%, with a 2-pixel bar of that colour down its left side. Rows next to each other join into one band. Any other value refuses the projection.
@@ -352,7 +361,7 @@ Emoji items go in the message's menu the same way, only when it was opened on a 
 
 `PC_MENU_ROLE` (8) is new too: hosts before it return `PC_INVALID_ARGUMENT` for it. Phoenix's own menu of a role in a profile has only Copy Role ID; the role mention menu also has Open in Server Settings when you can manage roles. `guild_id` is `null` when Phoenix has not loaded the role: a profile's role is clicked without its server, which the host looks up. With `messages: read_selected` a role's object also has `name` and `color` (`#rrggbb`, `null` for none). Both are `null` when Phoenix has not loaded the role.
 
-IDs are strings. `set_items` with a kind whose place this build could not find returns `PC_UNSUPPORTED` and sets nothing. **ProtonnCord → Diagnostics** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
+IDs are strings. Items of a kind whose place this build could not find are kept and `set_items` answers `PC_OK`, but they show nowhere, and the plugin's page lists that menu as missing. **ProtonnCord → Diagnostics** shows which menus were found. The `NEEDS_` flags are for a message's items only; on another kind they are `PC_INVALID_ARGUMENT`.
 
 With `messages: read_selected` a message's object also has `author` (`id`, `username`, `global_name`), `content`, `timestamp` (ISO 8601), `type`, `flags`, `stickers` and `attachments`, and the image, link or emoji is given. A sticker is `{"id", "name"}`. An attachment is `{"id", "filename", "url", "content_type", "size"}`; `content_type` is `null` when Discord gave none, and at most 10 are listed. Without the permission there is no `media`, `link`, `emoji`, `stickers` or `attachments`. Conversations Secure Messaging protects never give their `content`, attachments, image, link or emoji.
 
@@ -381,7 +390,7 @@ In Rust: `host.send_hooks()?.set(|outgoing| ...)` with `Outgoing { account, chan
 Changes what Phoenix sends to Discord's API before it leaves.
 
 - `set_rules(rules, count)` replaces the plugin's rules (at most 64). A rule (`pc_request_rule_v1`) is a route and an action. The route is a path on Discord's API without the `/api/v9` prefix, such as `/science` or `/channels/*/typing`: a segment that is a lone asterisk matches any one segment, and the query is ignored. `PC_REQUEST_EMPTY` sends the request with every list in its JSON body emptied, so Discord still gets a well-formed request with nothing in it. `PC_REQUEST_STOP` keeps the request from reaching Discord: it goes to a route that does not exist and fails there. When rules from several plugins match, stopping wins. An empty list removes the plugin's rules.
-- `set_flags(flags)` switches on changes that are not about one route. `PC_REQUESTS_NO_METRICS` stops Phoenix recording performance metrics, so its reports to `/metrics/v2` stop. `PC_UNSUPPORTED` when this Phoenix build has no place to make the change: **ProtonnCord → Diagnostics** says why.
+- `set_flags(flags)` switches on changes that are not about one route. `PC_REQUESTS_NO_METRICS` stops Phoenix recording performance metrics, so its reports to `/metrics/v2` stop. `PC_UNSUPPORTED` when this Phoenix build has no place to make the change: **ProtonnCord → Diagnostics** says why, and the plugin's page lists it as missing.
 
 Rules and flags end when the plugin unloads. Needs `discord: requests`.
 
@@ -394,7 +403,7 @@ Small changes to Discord's client, each with a name. A tweak does nothing until 
 - `set(tweak, value)` turns the tweak on for the plugin, or changes its value: at most `PC_MAX_TWEAK_VALUE` (256) bytes, and `""` for a tweak that takes none. When several plugins ask for the same tweak, the latest value is used.
 - `clear(tweak)` turns it off for the plugin.
 
-`PC_NOT_FOUND` for a name the host does not know, `PC_UNSUPPORTED` when this Phoenix build has no place to make the change (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports each tweak as the site `client.<name>`), `PC_DENIED` without the tweak's permission, `PC_INVALID_ARGUMENT` for a value it does not take.
+`PC_NOT_FOUND` for a name the host does not know, `PC_UNSUPPORTED` when this Phoenix build has no place to make the change (**ProtonnCord → Diagnostics** says why, `protoncord.features` reports each tweak as the site `client.<name>`, and the plugin's page lists it as missing), `PC_DENIED` without the tweak's permission, `PC_INVALID_ARGUMENT` for a value it does not take.
 
 | Tweak | Value | Needs | What it does |
 |---|---|---|---|
@@ -431,7 +440,7 @@ Slash commands of the plugin's own, listed in Phoenix's slash-command list besid
 - a description: 1 to 100 characters on one line;
 - up to 25 options (`pc_command_option_v1`), each with a name and description like the command's, a type (`PC_COMMAND_OPTION_STRING` or `PC_COMMAND_OPTION_INTEGER`) and whether it is required. Required options come first.
 
-A count of 0 or a `NULL` `run` removes the commands. `PC_CONFLICT` when a built-in command or another plugin's has one of the names, `PC_UNSUPPORTED` when this Phoenix build has no place for them (**ProtonnCord → Diagnostics** says why).
+A count of 0 or a `NULL` `run` removes the commands. `PC_CONFLICT` when a built-in command or another plugin's has one of the names. On a build with no place for them the commands are checked and answer `PC_OK`, but show nowhere and are not compared with others' names (**ProtonnCord → Diagnostics** says why).
 
 When the user sends one, `run` gets the conversation's ID, the command's name, and the options the user gave as a JSON object by name: text as strings, whole numbers as numbers. It returns one of:
 
@@ -459,7 +468,7 @@ Things a plugin does, or looks up, as the signed-in account through Discord's AP
 
 | `request(method, path, body, &http_status, sink)` | `api: any` | A request of the plugin's own to Discord's API as the user. `method` is `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. `path` starts after the API's version, as `/channels/{id}/messages?limit=50`, at most `PC_MAX_API_PATH` (2048) bytes. `body` is a JSON object or array, at most `PC_MAX_API_BODY` (1 MiB), or empty. It writes Discord's HTTP status and its answer and returns `PC_OK` whatever the status: 403 and 404 are answers. |
 
-All return `PC_INVALID_STATE` before Phoenix has signed in and `PC_ERROR` when Discord or Spotify refused; the host logs why, without what the request carried.
+All return `PC_INVALID_STATE` before Phoenix has signed in (`PC_UNSUPPORTED` on a build whose send guard was not found, where no session ever comes) and `PC_ERROR` when Discord or Spotify refused; the host logs why, without what the request carried.
 
 `request` was appended to the table after `now_playing`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on hosts without it). It is the one function here that is not a single action, so what it will not do is fixed by the host rather than by its name:
 
@@ -480,7 +489,7 @@ What a plugin may read about the signed-in account itself, through the session t
 |---|---|---|
 | `sessions(sink)` | `account: sessions` | The devices signed in to the account, as Discord gives them (`GET /auth/sessions`): `{"user_sessions": [{"id_hash", "approx_last_used_time", "client_info": {"os", "platform", "location"}}]}`. `id_hash` stays the same for a device while it is signed in. |
 
-`PC_INVALID_STATE` before Phoenix has signed in, `PC_ERROR` when Discord refused; the host logs why, without what came back. It is interface 35.
+`PC_INVALID_STATE` before Phoenix has signed in (`PC_UNSUPPORTED` on a build whose send guard was not found), `PC_ERROR` when Discord refused; the host logs why, without what came back. It is interface 35.
 
 In Rust: `host.account()?.sessions()`.
 
@@ -602,9 +611,9 @@ Events arrive in the order Phoenix applied them, one at a time, on a thread of t
 
 `notify(title, body, sound, volume)` shows a Windows notification. With `volume` above 0 it also plays `sound`, a file in Windows' Media folder by name, such as `Windows Notify.wav`. A plugin may show 5 notifications in 10 seconds; past that, `PC_CONFLICT`. Needs `discord: notifications`. Under `cargo xtask` tests it only logs.
 
-`set_notification_rules(rules)` replaces the plugin's rules for Phoenix's own notifications, as JSON: `{"silence": ["user id", ...], "once": {"dms": true, "groups": false}, "ignore_calls": ["id", ...]}`. Messages from a silenced user show no notification, play no sound and do not count toward unread or mention badges; they still show in chat. A DM or group DM under `once` notifies for its first message, and stays quiet until the account reads it (Phoenix sends a read receipt, or another device's arrives) or writes in it. A call in a DM or group DM whose channel ID is under `ignore_calls`, or in a DM with a user listed there, does not ring the account: the host takes the account out of the call's `ringing` before Phoenix applies `CALL_CREATE` or `CALL_UPDATE`, so Phoenix shows no incoming call and plays no ring. Nothing is sent; the others see it ring unanswered. Phoenix is asked first: the rules only take away what it would have shown. The rules of every plugin add up. `{}` clears them, and so does unloading. Needs `discord: notifications`; `PC_INVALID_ARGUMENT` for anything else in the JSON, and `PC_UNSUPPORTED` when this Phoenix build's notification hooks were not found.
+`set_notification_rules(rules)` replaces the plugin's rules for Phoenix's own notifications, as JSON: `{"silence": ["user id", ...], "once": {"dms": true, "groups": false}, "ignore_calls": ["id", ...]}`. Messages from a silenced user show no notification, play no sound and do not count toward unread or mention badges; they still show in chat. A DM or group DM under `once` notifies for its first message, and stays quiet until the account reads it (Phoenix sends a read receipt, or another device's arrives) or writes in it. A call in a DM or group DM whose channel ID is under `ignore_calls`, or in a DM with a user listed there, does not ring the account: the host takes the account out of the call's `ringing` before Phoenix applies `CALL_CREATE` or `CALL_UPDATE`, so Phoenix shows no incoming call and plays no ring. Nothing is sent; the others see it ring unanswered. Phoenix is asked first: the rules only take away what it would have shown. The rules of every plugin add up. `{}` clears them, and so does unloading. Needs `discord: notifications`; `PC_INVALID_ARGUMENT` for anything else in the JSON, and `PC_UNSUPPORTED` when this Phoenix build's notification hooks were not found, which the plugin's page then lists as missing.
 
-`PC_UNSUPPORTED` when this Phoenix build has no place to read events from: **ProtonnCord → Diagnostics** says why.
+On a build with no place to read events from, a subscription is kept and answers `PC_OK`, but no event comes: **ProtonnCord → Diagnostics** says why.
 
 In Rust: `host.events()?.subscribe(event_bit(EVENT_MESSAGE_DELETE), |event| ...)` with `Event { kind, account, channel, guild, user, message, text, previous: Option<&str>, json }`, `.notify(title, body, sound, volume)`, `.lookup(NAMED_USER, id)` and `.list(NAMED_GUILD)`, which return the JSON as a `String`, and `.set_notification_rules(json)`.
 
@@ -621,7 +630,7 @@ How Phoenix offers emojis, stickers and GIFs, changed by rules. The host applies
 | `gif_picker` | `{"pick": "insert"}` | Picking a GIF puts its link in the message box at the cursor, and nothing is sent. Phoenix puts it in itself. `"send"` is Phoenix's own way. |
 | `sticker_picker` | `{"pick": "insert"}` | Picking a sticker, in the picker or from the suggestions while typing, closes the picker, sends nothing and types the sticker's link (`https://media.discordapp.net/stickers/<id>.<png, gif or json>`) into the message box a moment later. The pick is the user's click: the plugin needs neither `messages: rewrite` nor a click of its own, as `insert_text` does. `"send"` is Phoenix's own way. |
 
-When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for text that is not such an object, such as an unknown key; `PC_UNSUPPORTED` when this Phoenix build has no place for a rule (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports the sites `expressions.emoji_autocomplete`, `expressions.gif_pick` and `expressions.sticker_pick`). Needs `discord: interface`.
+When several plugins give rules, the strictest wins. `PC_INVALID_ARGUMENT` for text that is not such an object, such as an unknown key; a rule this Phoenix build has no place for is kept and does nothing, and the plugin's page lists it as missing (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports the sites `expressions.emoji_autocomplete`, `expressions.gif_pick` and `expressions.sticker_pick`). Needs `discord: interface`.
 
 In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "none"}, "gif_picker": {"pick": "insert"}}"#)?` and `.clear()?`.
 
@@ -643,7 +652,7 @@ In Rust: `host.expressions()?.set_rules(r#"{"emoji_autocomplete": {"servers": "n
 
 `server(guild, sink)` writes a server's own emojis and stickers, as Discord gives them to its members: `{"emojis": [{"id", "name", "animated"}], "stickers": [{"id", "name", "format_type"}]}`. `PC_NOT_FOUND` for a server the account is not in.
 
-Both run on Phoenix's signed-in session (the host never exposes it), so they block: call them from a task or a handler. `PC_INVALID_STATE` before Phoenix has made a signed-in request or when Discord does not answer; `PC_INVALID_ARGUMENT` for an unknown kind or a zero ID. Both need `account: expressions`. They were appended to the v1 table in ABI 1.9 (methods 412 and 413) after `react`; the Rust wrapper checks `struct_size`. In Rust: `host.expressions()?.favorites(FAVORITE_GIFS)?` and `.server(guild)?`, which return the JSON as a `String`.
+Both run on Phoenix's signed-in session (the host never exposes it), so they block: call them from a task or a handler. `PC_INVALID_STATE` before Phoenix has made a signed-in request or when Discord does not answer, `PC_UNSUPPORTED` on a build whose send guard was not found; `PC_INVALID_ARGUMENT` for an unknown kind or a zero ID. Both need `account: expressions`. They were appended to the v1 table in ABI 1.9 (methods 412 and 413) after `react`; the Rust wrapper checks `struct_size`. In Rust: `host.expressions()?.favorites(FAVORITE_GIFS)?` and `.server(guild)?`, which return the JSON as a `String`.
 
 ### `protoncord.profiles` v1 (`profiles`, since 1.9)
 
@@ -672,7 +681,7 @@ The channel open in Phoenix's main view, and the channel Phoenix opens when it s
 - `watch(handler, user)` sets, or with `NULL` removes, the plugin's watcher. It is called with the channel open now, then with each channel the user opens, on a host thread of the plugin's own; Phoenix never waits for it. A channel opened beside the main view does not count. The return value is ignored. The watch ends when the plugin unloads. Needs `account: conversations`.
 - `set_start_channel(channel)` names the channel Phoenix opens when it next starts, as a `discord://-/channels/@me/<channel>` link would; 0 clears it. It stays until changed and is used only while the plugin is switched on. A start with a link or a share of its own (`discord://...`, `--url`, `--share-...`) keeps it. Needs `discord: interface`.
 
-A plugin cannot yet move the running window to a channel: Phoenix opens one only from inside its own interface code, and links it is handed go to whichever Phoenix owns the shared data folder. `PC_UNSUPPORTED` when this Phoenix build has no channel operation (**ProtonnCord → Diagnostics** says why).
+A plugin cannot yet move the running window to a channel: Phoenix opens one only from inside its own interface code, and links it is handed go to whichever Phoenix owns the shared data folder. On a build without the channel operation, `watch` and `set_start_channel` are kept and answer `PC_OK`, but no channel is heard of and the start channel waits for a build that has it; `current` answers `PC_UNSUPPORTED` (**ProtonnCord → Diagnostics** says why).
 
 In Rust: `host.navigation()?` with `current()` (`Option<u64>`), `watch(|channel| ...)`, `unwatch()` and `set_start_channel(channel)`.
 
@@ -686,7 +695,7 @@ Setting or removing a hook sends the presence again, so the change shows within 
 
 `get(sink)` writes the last presence sent, with the hooks' changes, or returns `PC_NOT_FOUND` before Phoenix has sent one. Needs `discord: requests`.
 
-Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. `PC_UNSUPPORTED` when this Phoenix build has no gateway presence (**ProtonnCord → Diagnostics** says why). `protoncord.features` reports the site `presence.gateway`.
+Discord shows an activity other than the custom status to others only while the account's **Activity Privacy → Share my activity** is on; otherwise it keeps it hidden. On a build without gateway presence the hook is kept and answers `PC_OK` but is never called, and `get` and `refresh` answer `PC_UNSUPPORTED` (**ProtonnCord → Diagnostics** says why). `protoncord.features` reports the site `presence.gateway`.
 
 In Rust: `host.presence()?.set(|presence| ...)` with `Presence { account, json }`, returning `Option<String>`; `.clear()`, `.refresh()` and `.get()`. The kit's `presence` module edits the list (`presence::edit(json, |activities| ...)`), names the types, leaves activities out (`presence::without(json, is_spotify)`), and has `Toggle`, a plugin whose composer button hides some activities, which GameActivityToggle and SpotifyActivityToggle are.
 
@@ -722,7 +731,7 @@ Phoenix shows the edit when Discord tells it, as it does an edit made on another
 - Needs `messages: send`.
 - `PC_INVALID_ARGUMENT` for a zero ID or an object with anything else in it, and when Discord refuses the edit as malformed.
 - `PC_DENIED` for new text in a conversation **Secure Messaging** protects (it would leave unencrypted), and when Discord says the account may not edit the message.
-- `PC_NOT_FOUND` when Discord has no such message; `PC_INVALID_STATE` before Phoenix has signed in.
+- `PC_NOT_FOUND` when Discord has no such message; `PC_INVALID_STATE` before Phoenix has signed in, or `PC_UNSUPPORTED` on a build whose send guard was not found.
 - The call waits for Discord's answer, so a plugin calls it from a menu click or a task, not while it must answer quickly.
 
 `jump(channel, message)` moves Phoenix's main view to `message` in `channel` and marks it, as a click on a reply's quote does. For a channel that is not open, Phoenix's client is asked to open it, but the window does not follow yet: it stays on the channel it shows (see [Navigation](phoenix-internals.md#navigation-implemented-nativehostsrcnavigationrs)). 0 shows the channel's newest messages. Phoenix shows the messages around any ID, so the channel's own ID shows its first messages. It returns once Phoenix has been asked. Needs `discord: interface`. `PC_UNSUPPORTED` when this Phoenix build cannot move chat (**ProtonnCord → Diagnostics**, site `chat.jump`); `PC_INVALID_STATE` before Phoenix has a window.
@@ -745,7 +754,7 @@ Phoenix's sounds: notifications, ringing, voice and the rest.
 - `use_sound(name, other)` makes Phoenix play its own sound `other` wherever it plays the sound `name`, such as `call_ringing_beat` for `call_ringing`, until the plugin gives an empty `other` or unloads. Both are sound names as above; a name Phoenix has no sound for plays nothing. When two plugins set one sound, the later one plays, whether a file or another sound. It was appended to the table in 1.9: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on an older host). Needs `discord: notifications`.
 - `choose_file(name, bytes)` shows the Windows Open dialog for a sound file and writes its name and contents to the two sinks. The user picks the file; the plugin sees only that one. `PC_CANCELLED` when the user closes it, `PC_INVALID_ARGUMENT` for a file that is not a sound or is too large, `PC_CONFLICT` with two of the plugin's dialogs open. It waits for the user, so call it from a button, not while Phoenix waits. Needs `discord: notifications` and `desktop: dialogs`, as every window of the host's a plugin opens.
 
-The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). `PC_UNSUPPORTED` when this Phoenix build's sound loader was not found (**ProtonnCord → Diagnostics** says why).
+The sounds and their names are listed in [CustomSounds](plugins.md#customsounds). Without this Phoenix build's sound loader, `set_sound` and `use_sound` keep what they are given and answer `PC_OK`, and Phoenix plays its own sounds (**ProtonnCord → Diagnostics** says why).
 
 In Rust: `host.audio()?` with `set_sound(name, bytes)`, `use_sound(name, other)` and `choose_file()` (`Option<ChosenFile>`); `sound_kind(bytes)` names a file's kind.
 
@@ -760,7 +769,7 @@ The files the user attaches to a message, before they are uploaded.
 - Phoenix may have changed a file before the hook sees it: it converts some images to WebP and keeps their name.
 - The message waits for the hook: a plugin that keeps it waiting more than 20 seconds is ended, and the file goes as it was.
 
-The hook ends when the plugin unloads. Needs `messages: rewrite` and `messages: files`. The interface is `PC_UNSUPPORTED` when this Phoenix build's send path was not found (**ProtonnCord → Diagnostics** says why).
+The hook ends when the plugin unloads. Needs `messages: rewrite` and `messages: files`. When this Phoenix build's send path was not found, the hook is kept and answers `PC_OK` but is never called, and files go as Phoenix uploads them (**ProtonnCord → Diagnostics** says why).
 
 In Rust: `host.uploads()?.set(|file| ...)` with `Upload { account, channel, name, mime, bytes, spoiler }`, returning `Option<Replacement { name, bytes }>`, and `.clear()`. `is_upload_name` and `file_extension` help with names.
 
@@ -812,7 +821,7 @@ It returns `PC_MEMBER_LIST_PASS`, or `PC_MEMBER_LIST_CHANGE` having written a JS
 
 Decorators from several plugins run in the order they were set, each given the name the one before it left; a later colour wins, tags are drawn in order, and the last `subtitle` given wins. Tags are part of the name: they take its colour and its display name font, and a row too narrow for both cuts them off with an ellipsis, as Phoenix cuts long names. A name Phoenix draws with a role's gradient keeps the gradient whatever colour is answered.
 
-The list never waits for a decorator. It is asked on the host's own threads once for each revision of a member (the name, colour, status, roles, presence, timeout and channel), and the row is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every row: call it when the plugin's options change, or as a time it shows moves on. A plugin that keeps a decorator waiting more than three seconds is ended. The headings of the list (a role's, **Online**, **Offline**) are not decorated. The decorator ends when the plugin unloads. Needs `account: conversations` and `discord: interface`; `refresh` needs `discord: interface`. Without the member list in this Phoenix build the interface is not offered (**ProtonnCord → Diagnostics** says why). The line under the name is a separate part, **Member list lines**: without it in a build, `subtitle` is ignored and the rest still works.
+The list never waits for a decorator. It is asked on the host's own threads once for each revision of a member (the name, colour, status, roles, presence, timeout and channel), and the row is drawn as it is until the answer arrives, then drawn again. `refresh()` asks again about every row: call it when the plugin's options change, or as a time it shows moves on. A plugin that keeps a decorator waiting more than three seconds is ended. The headings of the list (a role's, **Online**, **Offline**) are not decorated. The decorator ends when the plugin unloads. Needs `account: conversations` and `discord: interface`; `refresh` needs `discord: interface`. Without the member list in this Phoenix build the decorator is kept and answers `PC_OK` but is never asked (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports the interface). The line under the name is a separate part, **Member list lines**: without it in a build, `subtitle` is ignored and the rest still works.
 
 In Rust: `host.member_list()?.set(|row| ...)` with `Listed { guild, member, channel, json }`, returning `Option<String>`, and `host.member_list()?.refresh()`. The `member_list` module of `protonncord-plugin-kit` reads the JSON into a `Listed` (with `Presence` and `Role`s) and `iso_millis` reads a time such as `communication_disabled_until`; answers are written with the `header` module's `Decoration`, whose `time` is ignored here, and whose `subtitle` is used only here.
 
@@ -825,7 +834,7 @@ The channel list of a server: a plugin can show its channels under other names. 
 
 Phoenix builds the list on its own threads whenever something in it changes: a message, someone joining a voice channel, the channel opened. Answers are kept, so a namer is asked about a channel once per name. A channel not asked about yet waits for its answer a short while (150 ms); when a namer is slower, the list is built with Phoenix's name and shows the answer from its next build. The same goes for `refresh()` and for removing the namer: the list shows the new names, or Phoenix's own, the next time Phoenix builds it, which in a busy server is within seconds. The namer runs on a host thread; a plugin that keeps it waiting more than three seconds is ended. It ends when the plugin unloads. `set_channel_namer` needs `discord: interface` and `account: conversations`.
 
-`PC_UNSUPPORTED` when this Phoenix build's channel list was not found (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports the interface).
+When this Phoenix build's channel list was not found, the namer is kept and answers `PC_OK` but is never asked (**ProtonnCord → Diagnostics** says why, and `protoncord.features` reports the interface).
 
 It is a new table, not added to an older one, at interface index 41.
 
