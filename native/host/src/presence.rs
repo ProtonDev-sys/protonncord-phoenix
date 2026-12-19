@@ -15,6 +15,17 @@
 //! commands into values has a caller writing `"op"` and `"d"` as the keys of
 //! a map: the function hooked.
 //!
+//! 2.0.101989 writes each command straight as JSON text, without a
+//! `serde_json::Value`: the function hooked matches the command and calls,
+//! with the command's opcode, a writer of its own for each kind (`fn(out,
+//! op: u8, d: &T) -> out`), which writes `{"op":..,"d":..}` with a function
+//! naming `"op"` and `"d"` that calls the kind's serializer. serde_json never
+//! uses a struct's name, so the run lost `"PresenceUpdate"`; the
+//! serializer is the one function naming all four fields. From it the hooked
+//! function is that chain back: the caller naming `"op"` and `"d"`, its one
+//! caller, and that one's caller, which calls it with opcode 3. Its output
+//! starts with the text's `String`, as before.
+//!
 //! To send the presence again when a plugin's activities change, the host
 //! hands Phoenix a presence command of its own through the function Phoenix
 //! sends every gateway command through, the one logging `op 3 presence
@@ -45,6 +56,10 @@ use std::{
 
 /// The presence's name and fields, as serde stores them.
 const NAME_RUN: &[u8] = b"PresenceUpdatestatussinceactivitiesafk";
+/// The presence's fields alone, as 2.0.101989 stores them, and where each
+/// field's name starts in that run.
+const FIELD_RUN: &[u8] = b"statussinceactivitiesafk";
+const FIELD_STARTS: [usize; 4] = [0, 6, 11, 21];
 /// What the gateway's send logs about a presence.
 const SEND_LOG: &[u8] = b"op 3 presence update";
 /// The gateway command a presence is, and its opcode.
@@ -671,34 +686,104 @@ fn writes_op_and_d(image: &Image, function: usize) -> bool {
     stores(Code::Mov_rm16_imm16, u64::from(u16::from_le_bytes(*b"op"))) && stores(Code::Mov_rm8_imm8, u64::from(b'd'))
 }
 
+/// Whether the function passes `text` as a `&str` (its address, then its
+/// length) to a call.
+fn passes_str(image: &Image, body: &[iced_x86::Instruction], text: &[u8]) -> bool {
+    crate::code::calls(body).iter().any(|call| {
+        call.args.windows(2).any(|pair| match (pair[0], pair[1]) {
+            (crate::code::Value::Static(at), crate::code::Value::Immediate(length)) => {
+                length == text.len() as u64 && image.read(at, text.len()) == Some(text)
+            }
+            _ => false,
+        })
+    })
+}
+
+/// Whether the function writes `{"op":..,"d":..}` as JSON text (2.0.101989
+/// on): it names `"op"` and `"d"` to the serializer's calls.
+fn names_op_and_d(image: &Image, function: usize) -> bool {
+    crate::code::function(image, function).is_some_and(|body| passes_str(image, &body, b"op") && passes_str(image, &body, b"d"))
+}
+
+/// Whether the function matches commands to their writers (2.0.101989 on):
+/// one of its calls is given the presence's opcode (in `dl`) and calls a
+/// function writing `{"op":..,"d":..}`.
+fn dispatches_presence(image: &Image, function: usize) -> bool {
+    let Some(body) = crate::code::function(image, function) else { return false };
+    crate::code::calls(&body).iter().any(|call| {
+        call.args[1] == crate::code::Value::Immediate(PRESENCE_OP)
+            && crate::code::call_targets(image, call.target)
+                .is_some_and(|targets| targets.into_iter().any(|target| names_op_and_d(image, target)))
+    })
+}
+
+/// The presence's serializer: the one function loading the run of its name
+/// and fields, or since 2.0.101989 (which has no name in the run) the one
+/// naming all four fields.
+fn find_serializer(image: &Image) -> Result<usize, String> {
+    let named = starts_of(image, image.lea_references(&image.find_data(NAME_RUN)).into_iter().map(|(_, site)| site));
+    if !named.is_empty() {
+        return only(named, "functions naming the presence's fields");
+    }
+    let runs = image.find_data(FIELD_RUN);
+    let fields = starts_of(image, image.lea_references(&runs).into_iter().map(|(_, site)| site))
+        .into_iter()
+        .filter(|&function| {
+            let Some(loads) = crate::code::function_loads(image, function) else { return false };
+            let loaded: BTreeSet<usize> = loads.into_iter().map(|(_, target)| target).collect();
+            runs.iter().any(|&run| FIELD_STARTS.iter().all(|&start| loaded.contains(&(run + start))))
+        })
+        .collect();
+    only(fields, "functions naming the presence's fields")
+}
+
 /// The function that writes a gateway command as text.
 fn find_text(image: &Image) -> Result<usize, String> {
-    let runs = image.find_data(NAME_RUN);
-    let loads = starts_of(image, image.lea_references(&runs).into_iter().map(|(_, site)| site));
-    let serializer = only(loads, "functions naming the presence's fields")?;
+    let serializer = find_serializer(image)?;
     // The presence is also part of the IDENTIFY command, whose builder has
     // callers of its own; the function turning any command into a value
-    // has one, the function writing it as text.
+    // has one, the function writing it as text. Since 2.0.101989 the
+    // serializer's caller writes `{"op":..,"d":..}` itself, for one writer
+    // of presences, which the function writing every command calls.
     let mut found = BTreeSet::new();
     for valuer in callers(image, serializer) {
-        if let Ok(caller) = only(callers(image, valuer), "callers")
-            && writes_op_and_d(image, caller)
-        {
+        let Ok(caller) = only(callers(image, valuer), "callers") else { continue };
+        if writes_op_and_d(image, caller) {
             found.insert(caller);
+        } else if names_op_and_d(image, valuer)
+            && let Ok(text) = only(callers(image, caller), "callers")
+            && dispatches_presence(image, text)
+        {
+            found.insert(text);
         }
     }
     only(found, "functions writing gateway commands as text")
 }
 
-/// Whether `send` first asks whether its third argument is a presence.
+/// Whether `send` first asks whether its third argument is a presence: it
+/// compares the command's tag with the presence's, in memory (`cmp [r8],
+/// 2`) or, since 2.0.101989, loaded first (`mov rax, [r8]; cmp rax, 2`).
 fn is_send(image: &Image, send: usize) -> bool {
     let Some(body) = crate::code::function(image, send) else { return false };
-    body.iter().take(16).any(|instruction| {
-        instruction.mnemonic() == Mnemonic::Cmp
-            && instruction.op0_kind() == OpKind::Memory
-            && instruction.memory_base() == iced_x86::Register::R8
+    let from_command = |instruction: &iced_x86::Instruction| {
+        instruction.memory_base() == iced_x86::Register::R8
+            && instruction.memory_index() == iced_x86::Register::None
             && instruction.memory_displacement64() == 0
-            && matches!(instruction.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32 | OpKind::Immediate8)
+    };
+    let mut tag = None;
+    body.iter().take(16).any(|instruction| {
+        if instruction.code() == Code::Mov_r64_rm64 && instruction.op1_kind() == OpKind::Memory && from_command(instruction) {
+            tag = Some(instruction.op0_register());
+            return false;
+        }
+        let compared = match instruction.op0_kind() {
+            OpKind::Memory => from_command(instruction),
+            OpKind::Register => tag == Some(instruction.op0_register()),
+            _ => false,
+        };
+        instruction.mnemonic() == Mnemonic::Cmp
+            && compared
+            && matches!(instruction.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate8)
             && instruction.immediate(1) == PRESENCE_TAG
     }) && crate::code::loads_text(image, send, SEND_LOG).is_some()
 }
@@ -717,7 +802,9 @@ fn find(image: &Image) -> Vec<Site> {
 
 fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
     let [text, send, sessions] = sites[..] else { return Err("presence has 3 sites".into()) };
-    if image.function(text).map(|(start, _)| start) != Some(text) || !writes_op_and_d(image, text) {
+    if image.function(text).map(|(start, _)| start) != Some(text)
+        || !(writes_op_and_d(image, text) || dispatches_presence(image, text))
+    {
         return Err("the function writing gateway commands changed".into());
     }
     if !is_send(image, send) {
