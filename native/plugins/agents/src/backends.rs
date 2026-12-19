@@ -461,13 +461,9 @@ pub const GROK_NO_SERVERS: &[(&str, &str)] = &[("GROK_CLAUDE_MCPS_ENABLED", "fal
 /// them: a list of tools to allow leaves them in.
 pub const GROK_SERVER_TOOLS: &str = "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources,search_tool,use_tool";
 
-/// What the Grok CLI's final message is written between. It runs a coding
-/// agent's own instructions first, which have it say what it is about to
-/// do; what it says besides the message is dropped.
-const MESSAGE_TAG: (&str, &str) = ("<message>", "</message>");
-
-/// What the Grok CLI is told besides: what it has, and where the message
-/// goes.
+/// What the Grok CLI is told besides: what it has, and that only the tagged
+/// parts of its answer count. It runs a coding agent's own instructions
+/// first, which have it say what it is about to do.
 fn grok_note(prompt: &Prompt) -> String {
     let tools = match (prompt.act, prompt.web) {
         (true, _) => "",
@@ -477,10 +473,9 @@ Search when the answer needs a fact you are not sure of."
         }
         (false, false) => " No tool works here, so do not try any: answer from what you are given.",
     };
-    let (open, close) = MESSAGE_TAG;
     format!(
-        "\n\nThis is not a coding task.{tools} Whatever you write outside {open} and {close} is thrown away: put the \
-finished message, and nothing else, between {open} and {close}, once, at the very end."
+        "\n\nThis is not a coding task.{tools} End with the tagged parts as told above, at the very end: whatever you write \
+outside them is thrown away."
     )
 }
 
@@ -659,7 +654,7 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             let (agent, file) = agy_agent(prompt.number);
             // Ended a little before the plugin gives up on it, so that what
             // it wrote is still read.
-            let timeout = if prompt.act { "280s" } else { "160s" };
+            let timeout = if prompt.act { "1780s" } else { "160s" };
             let mut arguments = owned(&[
                 "--agent",
                 &agent,
@@ -715,10 +710,9 @@ fn claude_input(prompt: &Prompt) -> Vec<u8> {
 }
 
 /// The Grok CLI's answer, from the events it printed, one a line: what it
-/// wrote last, after its last tool call, and of that what is between the
-/// message's tags when it wrote them. A run that did not finish prints no
-/// `result`; one that finished on a tool call wrote no answer, only what
-/// it was about to do.
+/// wrote last, after its last tool call, its tags read later like every
+/// agent's. A run that did not finish prints no `result`; one that finished
+/// on a tool call wrote no answer, only what it was about to do.
 fn grok_answer(output: &str) -> Result<String, &'static str> {
     let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
     match events.iter().rfind(|event| event["type"] == "result") {
@@ -735,15 +729,7 @@ fn grok_answer(output: &str) -> Result<String, &'static str> {
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
         .collect();
-    let (open, close) = MESSAGE_TAG;
-    let message = match said.rfind(open) {
-        Some(at) => {
-            let inside = &said[at + open.len()..];
-            inside.find(close).map_or(inside, |end| &inside[..end])
-        }
-        None => &said,
-    };
-    if message.trim().is_empty() { Err("it wrote no answer") } else { Ok(message.trim().to_owned()) }
+    if said.trim().is_empty() { Err("it wrote no answer") } else { Ok(said.trim().to_owned()) }
 }
 
 /// The Antigravity CLI's answer, from the events it printed, one a line:
@@ -989,7 +975,7 @@ mod tests {
         let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
         let text = blocks[0]["text"].as_str().unwrap();
         assert!(text.starts_with("Be short.\n\nwho is this") && text.contains("only tool that works here is web search"));
-        assert!(text.ends_with("between <message> and </message>, once, at the very end."));
+        assert!(text.ends_with("whatever you write outside them is thrown away."));
         assert_eq!(blocks[1], json!({"type": "image", "mimeType": "image/png", "data": "AQID"}));
 
         let without = tool_run(Backend::GrokCli, &prompt(false)).unwrap();
@@ -1078,13 +1064,17 @@ mod tests {
         let plain = format!("{INIT}{}{DONE}", says("nah thats not true"));
         assert_eq!(read(plain, ""), Ok("nah thats not true".into()));
         let searched = format!("{INIT}{}{SEARCH}{}{DONE}", says("I'll check who won first."), says("<message>verstappen won</message>"));
-        assert_eq!(read(searched, ""), Ok("verstappen won".into()));
+        // Its tags are read later, as every agent's are (`context::delivery`).
+        assert_eq!(read(searched, ""), Ok("<message>verstappen won</message>".into()));
         // A tool it has not got leaves no event: what it said before and
         // after one is a single message, and the tags tell the answer.
         let run_on = says("I'll look that up.Those came back unavailable.<message>no idea tbh</message>\n");
-        assert_eq!(read(format!("{INIT}{run_on}{DONE}"), ""), Ok("no idea tbh".into()));
+        assert_eq!(
+            read(format!("{INIT}{run_on}{DONE}"), ""),
+            Ok("I'll look that up.Those came back unavailable.<message>no idea tbh</message>".into())
+        );
         let unclosed = says("Searching.<message>one\n\ntwo");
-        assert_eq!(read(format!("{INIT}{unclosed}{DONE}"), ""), Ok("one\n\ntwo".into()));
+        assert_eq!(read(format!("{INIT}{unclosed}{DONE}"), ""), Ok("Searching.<message>one\n\ntwo".into()));
 
         // It stopped at a step nobody could approve: what it said it would
         // do is not an answer.
@@ -1131,7 +1121,7 @@ mod tests {
         asked.act = true;
         asked.servers = Kept { arguments: vec!["--settings".into(), "{}".into()], environment: Vec::new(), servers: true };
         let acting = tool_run(Backend::AntigravityCli, &asked).unwrap();
-        assert!(acting.arguments.windows(2).any(|pair| pair == ["--print-timeout", "280s"]));
+        assert!(acting.arguments.windows(2).any(|pair| pair == ["--print-timeout", "1780s"]));
         assert!(acting.arguments.windows(2).any(|pair| pair == ["--mode", "auto"]));
         assert!(acting.arguments.windows(2).any(|pair| pair == ["--settings", "{}"]));
         let agent = String::from_utf8_lossy(&acting.files[0].1).into_owned();

@@ -1,5 +1,5 @@
 [package]
-name = "protonncord-grok-is-this-true-plugin"
+name = "protonncord-agents-plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,15 +1,18 @@
 #![cfg(windows)]
-//! GrokIsThisTrue: start a message with a keyword such as `@grok` and a
-//! question, reply to someone's message with `@claude who is this`, and the
-//! message goes as typed; then an AI reads the conversation and the people
-//! in it and answers, short, in your voice, as your next message.
+//! Agents: start a message with a keyword such as `@grok` and a request,
+//! reply to someone's message with `@claude who is this`, and the message
+//! goes as typed; then an AI reads the conversation and the people in it,
+//! works on the request and answers in your voice as your next message, or
+//! wherever the request said. Each keyword is a slash command too, `/claude`,
+//! which asks without anything being sent: its answer is for you alone.
 //!
-//! Each keyword has its own backend and model: Claude Code, Codex or the
-//! Grok CLI installed on this PC, signed in with the user's own
+//! Each keyword has its own backend and model: Claude Code, Codex, the Grok
+//! CLI or Antigravity installed on this PC, signed in with the user's own
 //! subscription, or the API of Anthropic, OpenAI, xAI, OpenRouter or Google
-//! with their own key. A tool on this PC may be let act first, with a shell
-//! and the MCP servers the user switches on. The page asks a keyword about
-//! the open conversation without sending anything, to try it.
+//! with their own key. A tool on this PC may be let act, with a shell and
+//! the MCP servers the user switches on, for as long as half an hour. The
+//! page asks a keyword about the open conversation without posting its
+//! message, to try it.
 
 mod askers;
 mod backends;
@@ -21,9 +24,10 @@ use askers::Asker;
 use backends::{Answer, Backend, Image, Kept, Prompt};
 use models::Listing;
 use servers::Servers;
+use context::{Delivery, How};
 use protoncord_phoenix_api::{
-    DENIED, Host, LogLevel, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT,
-    UNSUPPORTED, export_plugin,
+    CONFLICT, Command, CommandOption, CommandReply, DENIED, Dialog, Host, Invocation, LogLevel, NAMED_CHANNEL, NAMED_USER, NOT_FOUND,
+    PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT, UNSUPPORTED, export_plugin,
     options::{Opt, Options, Row},
 };
 use serde_json::{Value, json};
@@ -37,12 +41,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const TITLE: &str = "GrokIsThisTrue";
-const DESCRIPTION: &str = "Start a message with a keyword and a question, as a reply or not. It is sent as you typed it, then the answer follows as your next message, written as you.";
+const TITLE: &str = "Agents";
+const DESCRIPTION: &str = "Start a message with a keyword and a request, as a reply or not: it is sent as you typed it, and the answer follows as your next message, written as you. Or ask with the keyword's slash command, and only you see it.";
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Answers", ""),
-    Opt::text("limit", "Longest answer", "Characters, 50 to 2000", "280"),
+    Opt::text("limit", "Longest message", "Characters, 50 to 2000", "280"),
     Opt::text("history", "Messages read", "Recent messages it reads first, 5 to 50", "30"),
     Opt::switch("web", "Search the web", "To look up people and claims it does not know", true),
     Opt::switch("ping", "Ping who you reply to", "Off: the answer replies without a ping", false),
@@ -69,10 +73,17 @@ const MOST_IMAGE: usize = 5 << 20;
 const MOST_IMAGES: usize = 3;
 /// The most people described.
 const MOST_PEOPLE: usize = 4;
-/// How long an answer may take, and one that acts first.
+/// How long an answer may take, and one that acts: long enough to research
+/// something and send what it found.
 const API_TIME: Duration = Duration::from_secs(110);
 const TOOL_TIME: Duration = Duration::from_secs(180);
-const ACT_TIME: Duration = Duration::from_secs(300);
+const ACT_TIME: Duration = Duration::from_secs(1800);
+/// The most requests worked on at once.
+const MOST_RUNS: usize = 4;
+/// What a slash command's one option is called.
+const TASK: &str = "task";
+/// How long a private note waits for the one shown before it to be closed.
+const NOTE_WAIT: Duration = Duration::from_secs(600);
 /// How long a tool may take to list its models.
 const LIST_TIME: Duration = Duration::from_secs(60);
 /// What the question is reacted with while its answer is written.
@@ -88,7 +99,7 @@ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 /// The number the next question's files carry.
 static NEXT_QUESTION: AtomicU32 = AtomicU32::new(1);
 
-/// One question asked.
+/// One request.
 struct Job {
     account: u64,
     channel: u64,
@@ -99,8 +110,18 @@ struct Job {
     question: String,
     /// Who answers it.
     asker: Asker,
-    /// When it was sent, in Unix milliseconds; 0 for the page's own.
+    /// When it was sent, in Unix milliseconds; 0 for one not sent.
     sent_at: u64,
+    /// Asked with a slash command: nobody else saw it.
+    private: bool,
+}
+
+/// What came of a request, once delivered.
+struct Done {
+    /// The message posted, if one was.
+    posted: bool,
+    /// What is for the user alone.
+    private: Option<String>,
 }
 
 /// The 👀 on a question: the message it is on, and whether the answer is
@@ -142,8 +163,8 @@ struct State {
     /// What the page says of the last answer.
     status: Mutex<String>,
     trial: Mutex<Trial>,
-    /// Conversations an answer is being written for.
-    busy: Mutex<HashSet<u64>>,
+    /// The conversations and keywords requests are being worked on for.
+    busy: Mutex<HashSet<(u64, String)>>,
 }
 
 /// The message a send replies to, from Phoenix's JSON.
@@ -179,6 +200,40 @@ fn sent_question(messages: &Value, me: u64, typed: &str, since_ms: u64) -> Optio
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+/// `ms` Unix milliseconds as `2026-12-19 04:16 UTC`.
+fn utc(ms: u64) -> String {
+    let (days, minute) = ((ms / 86_400_000) as i64, (ms / 60_000) % 1440);
+    // Days to a date, as in Howard Hinnant's `civil_from_days`.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year}-{month:02}-{day:02} {:02}:{:02} UTC", minute / 60, minute % 60)
+}
+
+/// A note for the user, cut at a word to [`context::PRIVATE_CHARS`], its
+/// lines kept.
+fn short_note(text: &str) -> String {
+    let text = text.trim();
+    let Some((at, _)) = text.char_indices().nth(context::PRIVATE_CHARS) else { return text.to_owned() };
+    let cut = text[..at].rfind(char::is_whitespace).filter(|&space| space > at / 2).unwrap_or(at);
+    format!("{}…", text[..cut].trim_end())
+}
+
+/// `text` cut to `most` characters, for a line on the page.
+fn short(text: &str, most: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(most) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line,
+    }
 }
 
 /// A number option, kept within its bounds.
@@ -246,6 +301,7 @@ impl State {
             // The plugin's newer keywords are added once.
             if seen < askers::DEFAULTS_SEEN {
                 askers::add_newer(&mut askers, seen);
+                askers::think_more(&mut askers, seen);
                 let _ = Self::keep_askers(host, &askers);
             }
             return askers;
@@ -383,13 +439,82 @@ impl State {
         servers::kept(backend, &listed, &chosen)
     }
 
-    /// Changes the askers, keeps them and shows the page again.
+    /// Changes the askers and keeps them, and their slash commands if
+    /// their keywords changed.
     fn change(&self, change: impl FnOnce(&mut Vec<Asker>)) -> Result<(), Status> {
         let mut askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
+        let keywords = |askers: &[Asker]| askers.iter().map(|asker| asker.keyword.clone()).collect::<Vec<_>>();
+        let before = keywords(&askers);
         change(&mut askers);
         let kept = askers.clone();
         drop(askers);
+        if keywords(&kept) != before {
+            self.set_commands();
+        }
         Self::keep_askers(self.host, &kept)
+    }
+
+    /// Each keyword's slash command, which asks it privately. A name Discord
+    /// or another plugin already has is left out, with the rest kept.
+    fn set_commands(&self) {
+        let Ok(commands) = self.host.commands() else { return };
+        let askers = self.askers();
+        let mut named: Vec<(String, String)> = Vec::new();
+        for asker in &askers {
+            let name = askers::command(&asker.keyword);
+            if !name.is_empty() && !named.iter().any(|(taken, _)| *taken == name) {
+                named.push((name, format!("Ask {} privately, with {}", asker.keyword, asker.backend.name())));
+            }
+        }
+        let options = [CommandOption::text(TASK, "What to ask or have done. Only you see it", true)];
+        let me = self.me.clone();
+        let set = |named: &[(String, String)]| {
+            let list: Vec<Command<'_>> =
+                named.iter().map(|(name, description)| Command { name, description, options: &options }).collect();
+            let me = me.clone();
+            commands.set(&list, move |invocation| me.upgrade().map_or(CommandReply::Nothing, |state| state.command(invocation)))
+        };
+        if set(&named).is_ok() {
+            return;
+        }
+        // One at a time, to find the names that are taken.
+        let mut kept = Vec::new();
+        for command in named {
+            kept.push(command);
+            if set(&kept).is_err() {
+                let (name, _) = kept.pop().unwrap_or_default();
+                self.host.log(LogLevel::WARN, &format!("/{name} is already a command, so it is left out"));
+            }
+        }
+        if kept.is_empty() {
+            let _ = commands.clear();
+        }
+    }
+
+    /// A keyword's slash command: its request is worked on privately.
+    fn command(self: &Arc<Self>, invocation: &Invocation) -> CommandReply {
+        let askers = self.askers();
+        let Some(asker) = askers.iter().find(|asker| askers::command(&asker.keyword) == invocation.name) else {
+            return CommandReply::Nothing;
+        };
+        let task = invocation.text(TASK).unwrap_or_default().trim();
+        if task.is_empty() {
+            return CommandReply::Notice(format!("Say what {} should do after /{}.", asker.keyword, invocation.name));
+        }
+        let Ok(account) = self.host.messaging().and_then(|messaging| messaging.account()) else {
+            return CommandReply::Notice("Your account could not be found.".into());
+        };
+        self.start(Job {
+            account,
+            channel: invocation.channel,
+            target: 0,
+            typed: format!("/{} {task}", invocation.name),
+            question: task.to_owned(),
+            asker: asker.clone(),
+            sent_at: 0,
+            private: true,
+        });
+        CommandReply::Nothing
     }
 
     fn set_status(&self, status: String) {
@@ -437,16 +562,21 @@ impl State {
         let models = self.models.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut lead = vec![Row::Section {
             title: "Keywords".into(),
-            subtitle: "Start a message with one, then your question. Each answers with its own model".into(),
+            subtitle: "Start a message with one and your request, or use its slash command. Each answers with its own model".into(),
         }];
         let mut shown = Vec::with_capacity(askers.len());
         for (at, asker) in askers.iter().enumerate() {
             let name = if asker.keyword.is_empty() { "New keyword" } else { asker.keyword.as_str() };
             lead.push(Row::Section { title: name.to_owned(), subtitle: String::new() });
+            let command = askers::command(&asker.keyword);
             lead.push(Row::Input {
                 id: format!("a{at}.keyword"),
                 title: "Keyword".into(),
-                subtitle: "Start a message with it".into(),
+                subtitle: if command.is_empty() {
+                    "Start a message with it".into()
+                } else {
+                    format!("Start a message with it, or use /{command} to ask privately")
+                },
                 value: asker.keyword.clone(),
                 secret: false,
             });
@@ -494,7 +624,7 @@ impl State {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
                     title: "Let it act".into(),
-                    subtitle: "It may run commands, and use the MCP servers you switch on, first, its auto mode approving each step. People in the chat can try to steer it".into(),
+                    subtitle: "It may run commands and use the MCP servers you switch on, for up to half an hour, its auto mode approving each step. People in the chat can try to steer it".into(),
                     checked: asker.act,
                 });
             }
@@ -584,7 +714,7 @@ impl State {
         extra.extend([
             Row::Section {
                 title: "Try it".into(),
-                subtitle: "Asks about the conversation you have open. The answer shows here and nothing is sent".into(),
+                subtitle: "Asks about the conversation you have open. What it would post shows here instead".into(),
             },
             Row::Input {
                 id: "try".into(),
@@ -606,7 +736,7 @@ impl State {
         drop(trial);
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if !status.is_empty() {
-            extra.push(Row::Text { title: "Last answer in chat".into(), subtitle: status });
+            extra.push(Row::Text { title: "Last request".into(), subtitle: status });
         }
         self.options.set_rows(lead, extra)
     }
@@ -793,7 +923,7 @@ impl State {
             tasks.spawn(move || {
                 let started = Instant::now();
                 let (title, answer) = match state.trial_job(&typed).and_then(|job| Ok((state.write(&job)?, job.asker))) {
-                    Ok((answer, asker)) => {
+                    Ok((written, asker)) => {
                         let model = if asker.model.is_empty() { String::new() } else { format!(", {}", asker.model) };
                         let title = format!(
                             "{} answered in {:.1} s ({}{model})",
@@ -801,6 +931,12 @@ impl State {
                             started.elapsed().as_secs_f32(),
                             asker.backend.name()
                         );
+                        let answer = match (written.message, written.private) {
+                            (Some(message), Some(private)) => format!("{message}\n\nFor you alone: {private}"),
+                            (Some(message), None) => message,
+                            (None, Some(private)) => format!("For you alone: {private}"),
+                            (None, None) => "It did what it was asked, and had nothing to post".to_owned(),
+                        };
                         (title, answer)
                     }
                     Err(why) => ("No answer".to_owned(), why),
@@ -841,7 +977,7 @@ impl State {
             Err(status) => return Err(format!("The open conversation could not be found ({status})")),
         };
         let account = self.host.messaging().and_then(|messaging| messaging.account()).map_err(|_| "Your account could not be found".to_owned())?;
-        Ok(Job { account, channel, target: 0, typed: typed.to_owned(), question, asker, sent_at: 0 })
+        Ok(Job { account, channel, target: 0, typed: typed.to_owned(), question, asker, sent_at: 0, private: false })
     }
 
     /// A message is on its way out: if it asks, an answer is written once
@@ -854,10 +990,7 @@ impl State {
         let Some(typed) = body["content"].as_str() else { return };
         let askers = self.askers();
         let Some((at, question)) = askers::asked(typed, &askers) else { return };
-        if !self.busy.lock().unwrap_or_else(PoisonError::into_inner).insert(channel) {
-            return;
-        }
-        let job = Job {
+        self.start(Job {
             account,
             channel,
             target: replied_to(&body),
@@ -865,34 +998,95 @@ impl State {
             question,
             asker: askers[at].clone(),
             sent_at: now_ms(),
-        };
-        let state = Arc::clone(self);
+            private: false,
+        });
+    }
+
+    /// Works on a request in the background and delivers what comes of it.
+    /// A keyword asked again in the same conversation before it is done is
+    /// not asked twice, and only so many are worked on at once.
+    fn start(self: &Arc<Self>, job: Job) {
+        let key = (job.channel, job.asker.keyword.to_lowercase());
+        {
+            let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+            let refused = if busy.contains(&key) {
+                Some(format!("{} is still working on your last request here", job.asker.keyword))
+            } else if busy.len() >= MOST_RUNS {
+                Some(format!("{MOST_RUNS} requests are being worked on already: try again once one is done"))
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                drop(busy);
+                self.tell(&why);
+                return;
+            }
+            busy.insert(key.clone());
+        }
+        let (state, held) = (Arc::clone(self), key.clone());
         let spawned = self.host.tasks().and_then(|tasks| {
             tasks.spawn(move || {
                 let started = Instant::now();
-                let eyes = state.put_eyes(&job);
-                match state.answer(&job) {
-                    Ok(()) => state.set_status(format!(
-                        "{} answered in {:.1} s with {}",
-                        job.asker.keyword,
-                        started.elapsed().as_secs_f32(),
-                        job.asker.backend.name()
-                    )),
-                    Err(why) => {
-                        state.set_status(why.clone());
-                        if let Ok(events) = state.host.events() {
-                            let _ = events.notify(TITLE, &format!("No answer: {why}"), "", 0);
+                // A request made in the open is marked while it is worked on.
+                let eyes = (!job.private).then(|| state.put_eyes(&job));
+                let done = state.answer(&job);
+                if let Some(eyes) = &eyes {
+                    state.take_eyes(job.channel, eyes);
+                }
+                state.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&held);
+                let took = format!("{} in {:.0} s with {}", job.asker.keyword, started.elapsed().as_secs_f32(), job.asker.backend.name());
+                match done {
+                    Ok(Done { posted, private }) => {
+                        let what = match (posted, &private) {
+                            (true, Some(_)) => "posted an answer and wrote you a note",
+                            (true, None) => "posted an answer",
+                            (false, Some(_)) => "wrote you a note",
+                            (false, None) => "did it, with nothing to post",
+                        };
+                        let note = private.as_deref().map(|note| format!(": {}", short(note, 200))).unwrap_or_default();
+                        state.set_status(format!("{took}: {what}{note}"));
+                        if let Some(note) = private {
+                            state.show_note(&job, &note);
                         }
                     }
+                    Err(why) => {
+                        state.set_status(format!("{took}: {why}"));
+                        state.tell(&format!("No answer: {why}"));
+                    }
                 }
-                state.take_eyes(job.channel, &eyes);
-                state.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&job.channel);
             })
         });
         match spawned {
             Ok(task) => task.detach(),
             Err(_) => {
-                self.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&channel);
+                self.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+            }
+        }
+    }
+
+    /// A short word to the user, as a notification.
+    fn tell(&self, text: &str) {
+        if let Ok(events) = self.host.events() {
+            let _ = events.notify(TITLE, text, "", 0);
+        }
+    }
+
+    /// What an agent wrote for the user alone, in a window of its own. One
+    /// already open is waited on; without windows, it is a notification.
+    fn show_note(&self, job: &Job, note: &str) {
+        let title = format!("{}: {}", job.asker.keyword, short(&job.question, 60));
+        let waited = Instant::now();
+        loop {
+            let shown = self.host.desktop().and_then(|desktop| {
+                desktop.show(&Dialog { title: &title, body: note, markdown: true, buttons: &[], image: None, active: None })
+            });
+            match shown {
+                Ok(_) => return,
+                Err(CONFLICT) if waited.elapsed() < NOTE_WAIT => std::thread::sleep(Duration::from_secs(1)),
+                Err(_) => {
+                    self.tell(&format!("{}: {}", job.asker.keyword, short(note, 300)));
+                    return;
+                }
             }
         }
     }
@@ -967,36 +1161,47 @@ impl State {
         reacted.is_ok()
     }
 
-    /// Writes the answer to a job, without sending it.
-    fn write(&self, job: &Job) -> Result<String, String> {
+    /// Works on a job and writes its answer, without delivering it: the
+    /// message, made fit to post, and the note for the user alone.
+    fn write(&self, job: &Job) -> Result<Delivery, String> {
         let backend = job.asker.backend;
-        let limit = bounded(&self.options.text("limit"), 50, 2000, 280);
-        let (prompt, my_name) = self.prompt(job, backend, limit)?;
-        let answer = match backend.program() {
+        let how = How { limit: bounded(&self.options.text("limit"), 50, 2000, 280), act: job.asker.acts(), private: job.private };
+        let (prompt, my_name) = self.prompt(job, backend, how)?;
+        let said = match backend.program() {
             Some(program) => self.run_tool(backend, program, &prompt)?,
             None => self.ask_api(backend, &prompt)?,
         };
-        let text = askers::not_asking(&context::fitted(&answer, &my_name, limit), &self.askers());
-        if text.is_empty() {
+        let written = context::delivery(&said, how);
+        let askers = self.askers();
+        let message = written
+            .message
+            .map(|message| askers::not_asking(&context::fitted(&message, &my_name, how.limit), &askers))
+            .filter(|message| !message.is_empty());
+        let private = written.private.map(|note| short_note(&note));
+        // One that acted may have done all it was asked with its tools.
+        if message.is_none() && private.is_none() && !how.act {
             return Err(format!("{} gave no answer", backend.name()));
         }
-        Ok(text)
+        Ok(Delivery { message, private })
     }
 
-    fn answer(&self, job: &Job) -> Result<(), String> {
-        let text = self.write(job)?;
-        let flags = if self.options.on("ping") { 0 } else { POST_NO_PINGS };
-        let actions = self.host.actions().map_err(|_| "Allow Send messages first".to_owned())?;
-        actions.post(job.channel, &text, job.target, flags).map_err(|status| match status {
-            DENIED => "Allow Send messages first".to_owned(),
-            status => format!("Discord did not take the answer ({status})"),
-        })?;
-        Ok(())
+    /// Works on a job and posts its message.
+    fn answer(&self, job: &Job) -> Result<Done, String> {
+        let Delivery { message, private } = self.write(job)?;
+        if let Some(text) = &message {
+            let flags = if self.options.on("ping") { 0 } else { POST_NO_PINGS };
+            let actions = self.host.actions().map_err(|_| "Allow Send messages first".to_owned())?;
+            actions.post(job.channel, text, job.target, flags).map_err(|status| match status {
+                DENIED => "Allow Send messages first".to_owned(),
+                status => format!("Discord did not take the answer ({status})"),
+            })?;
+        }
+        Ok(Done { posted: message.is_some(), private })
     }
 
     /// Reads the conversation and the people in it, and writes what the
     /// model is asked.
-    fn prompt(&self, job: &Job, backend: Backend, limit: usize) -> Result<(Prompt, String), String> {
+    fn prompt(&self, job: &Job, backend: Backend, how: How) -> Result<(Prompt, String), String> {
         let chat = self.host.chat().map_err(|_| "Allow Read messages first".to_owned())?;
         let read = |query: String| -> Result<Value, String> {
             let text = chat.history(job.channel, &query).map_err(|status| match status {
@@ -1062,7 +1267,7 @@ impl State {
         };
 
         let target = messages.iter().find(|message| id_of(&message["id"]) == job.target).cloned();
-        let target_line = target.as_ref().map(|target| context::transcript(std::slice::from_ref(target), job.account, 0, &names));
+        let target_line = target.as_ref().map(|target| context::target_line(target, job.account, &names));
 
         let mut wanted: Vec<u64> = Vec::new();
         if let Some(target) = &target {
@@ -1119,26 +1324,26 @@ impl State {
         let transcript = context::transcript(&messages, job.account, job.target, &names);
         let about = self.options.text("about");
         let question = context::readable(&job.question, &names);
+        let now = utc(now_ms());
         let text = context::question(&context::Asked {
             me: job.account,
             my_name: &my_name,
             place: &place,
+            channel: job.channel,
+            now: &now,
             transcript: &transcript,
-            target: target_line.as_deref(),
+            target: target_line.as_deref().map(|line| (job.target, line)),
             people: &people,
             about_me: &about,
             question: &question,
             images: pictures.len(),
             sees_images: !images.is_empty(),
-            limit,
+            private: job.private,
         });
-        let act = job.asker.acts();
-        let mut system = context::instructions(limit);
-        if act {
-            system.push_str(context::acting());
-            if self.options.on("t3") {
-                system.push_str(context::T3_CODE);
-            }
+        let act = how.act;
+        let mut system = context::instructions(how);
+        if act && self.options.on("t3") {
+            system.push_str(context::T3_CODE);
         }
         let prompt = Prompt {
             system,
@@ -1222,9 +1427,9 @@ impl State {
     }
 }
 
-struct GrokIsThisTrue(Arc<State>);
+struct Agents(Arc<State>);
 
-impl Plugin for GrokIsThisTrue {
+impl Plugin for Agents {
     fn new(host: Host) -> Result<Self, Status> {
         let options = Options::load(host, OPTIONS)?;
         Ok(Self(Arc::new_cyclic(|me| State {
@@ -1263,6 +1468,7 @@ impl Plugin for GrokIsThisTrue {
         for backend in self.0.acting_tools() {
             self.0.list_servers(backend);
         }
+        self.0.set_commands();
         let state = Arc::clone(&self.0);
         self.0.host.send_hooks()?.set(move |outgoing| {
             state.on_send(outgoing.account, outgoing.channel, outgoing.message, outgoing.body);
@@ -1283,11 +1489,11 @@ unsafe extern "C" fn on_event(user: *mut c_void, id: PcStr, _channel: u64, value
 }
 
 export_plugin! {
-    type: GrokIsThisTrue,
-    id: "protonncord.grok-is-this-true",
-    name: "GrokIsThisTrue",
-    version: "0.3.2",
-    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation", "expressions"]
+    type: Agents,
+    id: "protonncord.agents",
+    name: "Agents",
+    version: "0.4.0",
+    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation", "expressions", "commands"]
 }
 
 #[cfg(test)]
@@ -1301,6 +1507,18 @@ mod tests {
         assert_eq!(mentioned("who is <@12> and <@!34>? <@x>"), [12, 34]);
         assert_eq!(bounded("9999", 50, 2000, 280), 2000);
         assert_eq!(bounded("abc", 50, 2000, 280), 280);
+    }
+
+    #[test]
+    fn the_time_is_said_in_utc() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(1_797_654_960_000), "2026-12-19 04:36 UTC");
+        assert_eq!(utc(951_782_400_000), "2000-02-29 00:00 UTC");
+        assert_eq!(short("one\n two  three", 7), "one two…");
+        assert_eq!(short("one", 7), "one");
+        assert_eq!(short_note(" two\nlines "), "two\nlines");
+        let long = short_note(&"word ".repeat(1000));
+        assert!(long.ends_with("word…") && long.chars().count() <= context::PRIVATE_CHARS + 1);
     }
 
     #[test]

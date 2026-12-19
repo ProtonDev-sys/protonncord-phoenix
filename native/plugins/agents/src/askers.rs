@@ -26,7 +26,7 @@ pub struct Asker {
 
 impl Asker {
     pub fn new(keyword: &str, backend: Backend) -> Self {
-        Self { keyword: keyword.to_owned(), backend, model: String::new(), act: false, effort: "low" }
+        Self { keyword: keyword.to_owned(), backend, model: String::new(), act: false, effort: "medium" }
     }
 
     fn json(&self) -> Value {
@@ -39,8 +39,8 @@ impl Asker {
             backend: Backend::named(value["backend"].as_str().unwrap_or_default()),
             model: value["model"].as_str().unwrap_or_default().trim().to_owned(),
             act: value["act"] == true,
-            // Quick unless another was chosen: askers kept before there was
-            // a choice answered at low effort.
+            // Askers kept before there was a choice answered at low effort;
+            // [`think_more`] raises those.
             effort: crate::backends::effort(value["effort"].as_str().unwrap_or_default()),
         })
     }
@@ -67,8 +67,42 @@ const DEFAULTS: &[(u32, &str, Backend)] = &[
     (2, "@gemini", Backend::AntigravityCli),
     (2, "@codex", Backend::Codex),
 ];
-/// The newest keywords' number, kept with the askers.
-pub const DEFAULTS_SEEN: u32 = 2;
+/// The newest keywords' number, kept with the askers. It counts the other
+/// changes made once to askers kept before them, too: 3 is [`think_more`].
+pub const DEFAULTS_SEEN: u32 = 3;
+
+/// Askers kept before 3 thought at low effort, which was the only one for a
+/// while and then the first; too little to work anything out, so they think
+/// at medium. Done once: one the user sets to Quick afterwards stays.
+pub fn think_more(askers: &mut [Asker], seen: u32) {
+    if seen < 3 {
+        for asker in askers.iter_mut().filter(|asker| asker.effort == "low") {
+            asker.effort = "medium";
+        }
+    }
+}
+
+/// The slash command a keyword gives: its letters, digits, `-` and `_`,
+/// lowercase, with a `-` for each run of anything else between them, at
+/// most 32. `@claude` is `/claude`, `hey grok` is `/hey-grok`. Empty for a
+/// keyword with none.
+pub fn command(keyword: &str) -> String {
+    let mut name = String::new();
+    let mut gap = false;
+    for character in keyword.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-' || character == '_' {
+            if gap && !name.is_empty() {
+                name.push('-');
+            }
+            gap = false;
+            name.push(character);
+        } else {
+            gap = true;
+        }
+    }
+    name.truncate(32);
+    name.trim_end_matches('-').to_owned()
+}
 
 /// The askers of a new install.
 pub fn defaults() -> Vec<Asker> {
@@ -216,6 +250,30 @@ mod tests {
         assert!(!add_newer(&mut kept, DEFAULTS_SEEN));
         let mut full: Vec<Asker> = (0..MOST).map(|at| Asker::new(&format!("@k{at}"), Backend::ClaudeCode)).collect();
         assert!(!add_newer(&mut full, 1), "no more than the most");
+    }
+
+    #[test]
+    fn askers_kept_at_low_effort_think_more_once() {
+        let mut kept = askers();
+        kept[1].effort = "high";
+        think_more(&mut kept, 2);
+        assert_eq!(kept.iter().map(|asker| asker.effort).collect::<Vec<_>>(), ["medium", "high", "medium"]);
+        kept[0].effort = "low";
+        think_more(&mut kept, DEFAULTS_SEEN);
+        assert_eq!(kept[0].effort, "low", "Quick chosen afterwards stays");
+        assert_eq!(Asker::new("@x", Backend::ClaudeCode).effort, "medium");
+    }
+
+    #[test]
+    fn each_keyword_has_a_slash_command() {
+        assert_eq!(command("@claude"), "claude");
+        assert_eq!(command("@Claude Opus"), "claude-opus");
+        assert_eq!(command("hey, grok!"), "hey-grok");
+        assert_eq!(command("@my_bot-2"), "my_bot-2");
+        assert_eq!(command("@@@"), "");
+        assert_eq!(command("@é"), "");
+        assert_eq!(command(&"a".repeat(40)).len(), 32);
+        assert_eq!(command(&format!("{} b", "a".repeat(31))), "a".repeat(31), "never ends with a dash");
     }
 
     #[test]

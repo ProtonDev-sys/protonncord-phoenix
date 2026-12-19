@@ -142,15 +142,15 @@ dependencies = [
 
 [[package]]
 name = "const-oid"
-version = "0.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
-
-[[package]]
-name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "const-oid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "cpufeatures"
@@ -856,6 +856,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "protonncord-agents-plugin"
+version = "0.4.13"
+dependencies = [
+ "base64",
+ "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
 name = "protonncord-always-expand-roles-plugin"
 version = "0.4.13"
 dependencies = [
@@ -1305,15 +1314,6 @@ name = "protonncord-google-that-plugin"
 version = "0.4.13"
 dependencies = [
  "protoncord-phoenix-api",
-]
-
-[[package]]
-name = "protonncord-grok-is-this-true-plugin"
-version = "0.4.13"
-dependencies = [
- "base64",
- "protoncord-phoenix-api",
- "serde_json",
 ]
 
 [[package]]
