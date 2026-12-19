@@ -732,11 +732,13 @@ pub(crate) fn write_summary(home: &std::path::Path) {
     let _ = compatibility::write(&home.join("logs/compatibility.txt"), text.as_bytes());
 }
 
-fn notice(active: bool, settings: bool, send: bool, protected: bool) -> Option<(&'static str, &'static str)> {
+fn notice(active: bool, settings: bool, send: bool, protected: bool, display: bool) -> Option<(&'static str, &'static str)> {
     if !active {
         Some(("ProtonnCord is paused", "Discord is running without plugins or Secure Messaging. Quit and reopen Discord after a compatibility update."))
     } else if !send && protected {
         Some(("Secure Messaging is unavailable", "Discord can send messages without encryption. Avoid sending private messages until ProtonnCord is updated."))
+    } else if protected && !display {
+        Some(("Secure Messaging display is unavailable", "Discord cannot show the lock or decrypted messages. Keep your keys and wait for a compatibility update before sending private messages."))
     } else if !settings {
         Some(("ProtonnCord settings are unavailable", "A Discord change affected the settings page. Automatic update checks are still on."))
     } else {
@@ -753,6 +755,8 @@ pub(crate) fn notify() {
         settings::is_available(),
         site_status(SiteKind::SendGuard).is_ok(),
         crate::policy::any_protected(),
+        matches!(REPORT.get(), Some(Ok(report))
+            if matches!(report.composer, Some(Ok(()))) && matches!(report.projection, Some(Ok(())))),
     ) {
         let _ = window::quiet_balloon(0x434f_4d50, "ProtonnCord", title, body);
     }
@@ -1005,10 +1009,14 @@ mod tests {
         assert!(!text.contains("private details"));
         assert!(!text.contains("Three"));
         assert!(summary_text("Discord", None).contains("paused"));
-        assert!(notice(true, true, true, true).is_none());
-        assert!(notice(true, true, false, false).is_none());
-        assert!(notice(true, false, false, true).unwrap().0.contains("Secure Messaging"));
-        assert!(notice(false, false, false, true).unwrap().1.contains("without plugins"));
+        assert!(notice(true, true, true, true, true).is_none());
+        assert!(notice(true, true, false, false, false).is_none());
+        assert!(notice(true, false, false, true, false).unwrap().1.contains("without encryption"));
+        assert!(notice(false, false, false, true, false).unwrap().1.contains("without plugins"));
+        for settings in [true, false] {
+            assert!(notice(true, settings, true, true, false).unwrap().1.contains("Keep your keys"));
+        }
+        assert!(notice(true, false, true, false, false).unwrap().0.contains("settings"));
     }
 
     #[test]
