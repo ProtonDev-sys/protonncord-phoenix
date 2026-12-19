@@ -199,9 +199,10 @@ fn refresh_first(image: &Image, site: usize) -> Result<Refresh, String> {
         .read(site, CHECK_FIRST.span() + 0x40)
         .ok_or("GPUI window validation check is unreadable")?;
     let instructions: Vec<_> = crate::code::instructions(code, site).take(12).collect();
-    let compare = &instructions[0];
-    let offset = crate::code::displacement(compare, Register::RCX)
-        .filter(|_| compare.mnemonic() == Mnemonic::Cmp && compare.op0_register() == Register::R9)
+    let offset = instructions
+        .first()
+        .filter(|compare| compare.mnemonic() == Mnemonic::Cmp && compare.op0_register() == Register::R9)
+        .and_then(|compare| crate::code::displacement(compare, Register::RCX))
         .ok_or("GPUI window validation check does not compare a state field")?;
     if !(0x400..=0x4000).contains(&offset) {
         return Err(format!("GPUI window validation offset out of range ({offset:#x})"));
