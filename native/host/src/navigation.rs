@@ -235,10 +235,9 @@ static WATCHERS: Mutex<Vec<Watcher>> = Mutex::new(Vec::new());
 
 /// Replaces one plugin generation's watch: `deliver` is called on a thread
 /// of its own with each channel the user opens, first with the one open now.
+/// Without the hook nothing is ever opened that it hears of: the watch is
+/// kept all the same, and the plugin runs without it.
 pub(crate) fn watch(owner: u64, deliver: Deliver) -> Status {
-    if !installed() {
-        return UNSUPPORTED;
-    }
     let (sender, receiver) = mpsc::sync_channel::<u64>(64);
     let spawned = std::thread::Builder::new().name("protoncord-navigation".into()).spawn(move || {
         for channel in receiver {

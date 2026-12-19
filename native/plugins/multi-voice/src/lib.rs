@@ -5,7 +5,7 @@
 //! `multi-voice` client tweak), so joining on one leaves the others' calls
 //! as they are.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, TWEAK_MULTI_VOICE, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, TWEAK_MULTI_VOICE, UNSUPPORTED, export_plugin};
 
 struct MultiVoice {
     host: Host,
@@ -19,12 +19,22 @@ impl Plugin for MultiVoice {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("MultiVoice", "Each of your signed-in accounts can be in a voice call at once.")?;
+        // The host turns it off again when the plugin unloads.
+        let result = self.host.client()?.on(TWEAK_MULTI_VOICE);
+        let joining = match result {
+            Ok(()) => "A call on one account no longer hangs up another's",
+            Err(UNSUPPORTED) => "This Phoenix build cannot keep a call on each account",
+            Err(_) => "Could not change how calls are joined",
+        };
         settings.set_items(&[
-            SettingsItem::Text { title: "Joining", subtitle: "A call on one account no longer hangs up another's" },
+            SettingsItem::Text { title: "Joining", subtitle: joining },
             SettingsItem::Text { title: "Switching off", subtitle: "Calls going on stay until you leave them" },
         ])?;
-        // The host turns it off again when the plugin unloads.
-        self.host.client()?.on(TWEAK_MULTI_VOICE)
+        match result {
+            // Said on the page; the plugin stays on.
+            Err(UNSUPPORTED) => Ok(()),
+            result => result,
+        }
     }
 }
 

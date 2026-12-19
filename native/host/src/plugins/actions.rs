@@ -28,7 +28,7 @@ fn enter<'a>(
 /// Spotify refused. Nothing the request carried is logged.
 fn status(context: &PluginContext, what: &str, error: Error) -> Status {
     match error {
-        Error::Session => INVALID_STATE,
+        Error::Session => crate::session::absent(),
         Error::Denied => DENIED,
         Error::Invalid => INVALID_ARGUMENT,
         Error::NotFound => NOT_FOUND,

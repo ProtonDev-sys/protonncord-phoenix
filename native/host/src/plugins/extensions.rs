@@ -139,11 +139,18 @@ pub(super) unsafe extern "C" fn set_menu_items(
             let (Ok(id), Ok(label)) = (pc_str(item.id, "menu item ID"), pc_str(item.label, "menu item label")) else {
                 return INVALID_ARGUMENT;
             };
-            match crate::menus::Item::new(item.menu, item.flags, id, label) {
-                Ok(shown) => parsed.push(shown.with_icon(item.icon)),
-                Err(true) => return UNSUPPORTED,
-                Err(false) => return INVALID_ARGUMENT,
-            }
+            let Some(shown) = crate::menus::Item::new(item.menu, item.flags, id, label) else {
+                return INVALID_ARGUMENT;
+            };
+            parsed.push(shown.with_icon(item.icon));
+        }
+        // Items for a kind of menu this build has no place for are kept, and
+        // show nowhere until a build has one.
+        for item in parsed.iter().filter(|item| !crate::menus::supported(item.menu)) {
+            let reason = crate::translation::menu_status(item.menu)
+                .err()
+                .unwrap_or_else(|| "its hook was not installed".to_owned());
+            context.runs_without(crate::menus::name(item.menu), &reason);
         }
         let owner = context.generation.id();
         crate::menus::set_items(owner, parsed);
@@ -504,9 +511,8 @@ pub(super) unsafe extern "C" fn navigation_set_start_channel(context: *mut c_voi
             Ok(values) => values,
             Err(status) => return status,
         };
-        if !crate::navigation::installed() {
-            return UNSUPPORTED;
-        }
+        // Only the hook reads the file, as Phoenix starts: without it the
+        // request waits for a build that has it.
         let Ok(home) = crate::home_directory() else { return ERROR };
         crate::navigation::set_start_channel(&home.join("data"), &context.id, channel)
     })
@@ -709,7 +715,6 @@ pub(super) unsafe extern "C" fn set_commands(
                 protoncord_phoenix_api::CONFLICT
             }
             Err(SetError::Full) => ERROR,
-            Err(SetError::Unsupported) => UNSUPPORTED,
         };
         if status == OK && !context.generation.is_active() {
             commands::revoke(owner);
@@ -763,7 +768,10 @@ pub(super) unsafe extern "C" fn client_set(context: *mut c_void, tweak: PcStr, v
         if value.len() > protoncord_phoenix_api::MAX_TWEAK_VALUE || !(tweak.accepts)(value) {
             return INVALID_ARGUMENT;
         }
-        if crate::client::status(tweak).is_err() {
+        // A tweak is all a plugin asks of it, so this answers honestly and
+        // the plugin decides whether to run without it.
+        if let Err(why) = crate::client::status(tweak) {
+            context.runs_without(tweak.tweak.title, &why);
             return UNSUPPORTED;
         }
         let owner = context.generation.id();
@@ -799,7 +807,8 @@ pub(super) unsafe extern "C" fn set_request_flags(context: *mut c_void, flags: u
             return INVALID_ARGUMENT;
         }
         let no_metrics = flags & protoncord_phoenix_api::REQUESTS_NO_METRICS != 0;
-        if no_metrics && crate::tweaks::status(crate::metrics::TWEAK.title).is_err() {
+        if no_metrics && let Err(why) = crate::tweaks::status(crate::metrics::TWEAK.title) {
+            context.runs_without(crate::metrics::TWEAK.title, &why);
             return UNSUPPORTED;
         }
         let owner = context.generation.id();
@@ -830,7 +839,7 @@ pub(super) unsafe extern "C" fn quest_account(context: *mut c_void, output: *mut
         if output.is_null() { return INVALID_ARGUMENT; }
         match crate::send::account() {
             Some(account) => { unsafe { output.write(account) }; OK }
-            None => INVALID_STATE,
+            None => crate::session::absent(),
         }
     })
 }
@@ -906,9 +915,8 @@ pub(super) unsafe extern "C" fn subscribe_events(
         if !crate::events::kinds(kinds).all(|kind| scopes.holds(crate::events::permission(kind))) {
             return DENIED;
         }
-        if !crate::events::installed() {
-            return UNSUPPORTED;
-        }
+        // Without the hooks no event comes: the subscription is kept all
+        // the same, and the lookup said what the plugin runs without.
         let generation = context.generation.clone();
         let user = user as usize;
         let deliver: crate::events::Deliver = Box::new(move |event| {
@@ -983,7 +991,12 @@ pub(super) unsafe extern "C" fn set_notification_rules(context: *mut c_void, rul
         let Ok(rules) = pc_str(rules, "notification rules") else { return INVALID_ARGUMENT };
         let Some(rules) = crate::notifications::Rules::parse(rules) else { return INVALID_ARGUMENT };
         // The rules are asked from the hooks that keep blocked users quiet.
+        // Plugins tell the user when they are missing, so this says so.
         if !blocked_messages::installed() {
+            let why = crate::startup::site_status(crate::startup::SiteKind::BlockedMessages)
+                .err()
+                .unwrap_or_else(|| "its hooks were not installed".to_owned());
+            context.runs_without("notification rules", &why);
             return UNSUPPORTED;
         }
         crate::notifications::set(context.generation.id(), rules);
@@ -1187,7 +1200,15 @@ pub(super) unsafe extern "C" fn expressions_set_rules(context: *mut c_void, rule
             return INVALID_ARGUMENT;
         }
         let owner = context.generation.id();
-        let status = crate::expressions::set(owner, text);
+        let status = match crate::expressions::set(owner, text) {
+            Ok(missing) => {
+                for (feature, why) in missing {
+                    context.runs_without(feature, &why);
+                }
+                OK
+            }
+            Err(status) => status,
+        };
         if status == OK && !context.generation.is_active() {
             crate::expressions::revoke(owner);
             return INVALID_STATE;
@@ -1233,6 +1254,7 @@ pub(super) unsafe extern "C" fn expressions_favorites(context: *mut c_void, kind
         };
         let favorites = match crate::favorites::read() {
             Ok(favorites) => favorites,
+            Err(why) if why == crate::send::SESSION_UNAVAILABLE => return crate::session::absent(),
             Err(why) => {
                 crate::log("expressions", "WARN", &format!("the account's favourites could not be read: {why}"));
                 return INVALID_STATE;
@@ -1256,6 +1278,7 @@ pub(super) unsafe extern "C" fn expressions_server(context: *mut c_void, guild: 
         }
         let found = match crate::favorites::server(guild) {
             Ok(found) => found,
+            Err(why) if why == crate::send::SESSION_UNAVAILABLE => return crate::session::absent(),
             Err(why) if why.contains("HTTP 4") => return NOT_FOUND,
             Err(why) => {
                 crate::log("expressions", "WARN", &format!("a server's emojis could not be read: {why}"));
@@ -1316,6 +1339,11 @@ pub(super) unsafe extern "C" fn get_profile(context: *mut c_void, user: u64, sin
         if sink.is_null() {
             return INVALID_ARGUMENT;
         }
+        // Profiles are kept as Phoenix receives them, which this build's
+        // hook would see.
+        if crate::profiles::available().is_err() {
+            return UNSUPPORTED;
+        }
         let Some(found) = crate::profiles::get(user) else { return NOT_FOUND };
         // SAFETY: the plugin lends a live sink for this call.
         unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&found)) };
@@ -1333,9 +1361,8 @@ pub(super) unsafe extern "C" fn set_presence_hook(
             Ok(values) => values,
             Err(status) => return status,
         };
-        if crate::presence::available().is_err() {
-            return UNSUPPORTED;
-        }
+        // On a build without the places presences are sent the hook is kept
+        // and never asked: `presence::refresh` sends nothing there.
         let owner = context.generation.id();
         let Some(hook) = hook else {
             crate::presence::set_hook(owner, None);
@@ -1385,6 +1412,9 @@ pub(super) unsafe extern "C" fn get_presence(context: *mut c_void, sink: *const 
         }
         if sink.is_null() {
             return INVALID_ARGUMENT;
+        }
+        if crate::presence::available().is_err() {
+            return UNSUPPORTED;
         }
         let Some(found) = crate::presence::last_sent() else { return NOT_FOUND };
         // SAFETY: the plugin lends a live sink for this call.

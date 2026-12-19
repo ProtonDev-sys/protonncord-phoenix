@@ -41,8 +41,26 @@ pub(crate) fn support(menu: u32) {
     SUPPORTED.fetch_or(1 << menu, Ordering::AcqRel);
 }
 
-fn supported(menu: u32) -> bool {
+/// Whether this build shows plugins' items in menus of this kind. Items for
+/// any other kind are kept all the same, and show nowhere until it does.
+pub(crate) fn supported(menu: u32) -> bool {
     SUPPORTED.load(Ordering::Acquire) & 1 << menu != 0
+}
+
+/// What a plugin's page calls menus of this kind when this build has no
+/// place for its items there.
+pub(crate) fn name(menu: u32) -> &'static str {
+    match menu {
+        MENU_MESSAGE => "message menu",
+        MENU_USER => "user menu",
+        MENU_CHANNEL => "channel menu",
+        MENU_GUILD => "server menu",
+        MENU_MEDIA => "image menu",
+        MENU_LINK => "link menu",
+        MENU_EMOJI => "emoji menu",
+        MENU_ROLE => "role menu",
+        _ => "menus",
+    }
 }
 /// The most characters of an item's label.
 pub(crate) const MAX_LABEL: usize = 64;
@@ -67,21 +85,19 @@ impl Item {
         Self { icon, ..self }
     }
 
-    /// The item as the plugin set it, if it is one a menu can show.
-    pub(crate) fn new(menu: u32, flags: u32, id: &str, label: &str) -> Result<Self, bool> {
+    /// The item as the plugin set it, if it is one a menu can show: on this
+    /// build or, for a kind it has no place for (see [`supported`]), on one
+    /// that does.
+    pub(crate) fn new(menu: u32, flags: u32, id: &str, label: &str) -> Option<Self> {
         let id_ok = (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic());
         let label = label.trim();
         let label_ok = (1..=MAX_LABEL).contains(&label.chars().count()) && !label.chars().any(char::is_control);
         // Only a message has text, stickers, attachments or embeds to need.
         let flags_ok = flags & !ITEM_FLAGS == 0 && (menu == MENU_MESSAGE || flags == 0);
         if !id_ok || !label_ok || !(MENU_MESSAGE..=MENU_ROLE).contains(&menu) || !flags_ok {
-            return Err(false);
+            return None;
         }
-        if !supported(menu) {
-            // A kind of menu this build has no place for.
-            return Err(true);
-        }
-        Ok(Self { menu, flags, id: id.to_owned(), label: label.to_owned(), icon: 0 })
+        Some(Self { menu, flags, id: id.to_owned(), label: label.to_owned(), icon: 0 })
     }
 }
 
@@ -693,19 +709,23 @@ mod tests {
 
     #[test]
     fn items_are_checked() {
-        assert!(Item::new(MENU_MESSAGE, 0, "copy", "Copy").is_ok());
-        assert_eq!(Item::new(MENU_MESSAGE, 0, "", "Copy"), Err(false));
-        assert_eq!(Item::new(MENU_MESSAGE, 0, "has space", "Copy"), Err(false));
-        assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", ""), Err(false));
-        assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", "a\nb"), Err(false));
-        assert_eq!(Item::new(MENU_MESSAGE, 64, "copy", "Copy"), Err(false));
-        assert_eq!(Item::new(99, 0, "copy", "Copy"), Err(false));
-        assert_eq!(Item::new(protoncord_phoenix_api::MENU_EMOJI, 0, "copy", "Copy"), Err(true));
-        assert_eq!(Item::new(MENU_ROLE + 1, 0, "copy", "Copy"), Err(false));
+        assert!(Item::new(MENU_MESSAGE, 0, "copy", "Copy").is_some());
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "", "Copy"), None);
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "has space", "Copy"), None);
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", ""), None);
+        assert_eq!(Item::new(MENU_MESSAGE, 0, "copy", "a\nb"), None);
+        assert_eq!(Item::new(MENU_MESSAGE, 64, "copy", "Copy"), None);
+        assert_eq!(Item::new(99, 0, "copy", "Copy"), None);
+        assert_eq!(Item::new(MENU_ROLE + 1, 0, "copy", "Copy"), None);
+        // A kind of menu this build has no place for keeps its items, for a
+        // build that has.
+        assert!(!supported(MENU_EMOJI));
+        assert!(Item::new(MENU_EMOJI, 0, "copy", "Copy").is_some());
+        assert_eq!(name(MENU_EMOJI), "emoji menu");
         // Only a message has text to need.
         support(MENU_USER);
-        assert!(Item::new(MENU_USER, 0, "copy", "Copy").is_ok());
-        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), Err(false));
+        assert!(Item::new(MENU_USER, 0, "copy", "Copy").is_some());
+        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), None);
     }
 
     #[test]
@@ -737,8 +757,8 @@ mod tests {
         assert_eq!(unknown, json!({"role": {"id": "2", "guild_id": null, "name": null, "color": null}}));
         // Role items are not about a message.
         support(MENU_ROLE);
-        assert!(Item::new(MENU_ROLE, 0, "copy", "Copy").is_ok());
-        assert_eq!(Item::new(MENU_ROLE, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), Err(false));
+        assert!(Item::new(MENU_ROLE, 0, "copy", "Copy").is_some());
+        assert_eq!(Item::new(MENU_ROLE, MENU_ITEM_NEEDS_TEXT, "copy", "Copy"), None);
     }
 
     #[test]
@@ -817,7 +837,7 @@ mod tests {
     #[test]
     fn sticker_items_show_only_on_a_message_with_a_sticker() {
         let owner = 0xfeed_0005;
-        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_STICKER, "block", "Block"), Err(false));
+        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_STICKER, "block", "Block"), None);
         set_items(owner, vec![Item::new(MENU_MESSAGE, MENU_ITEM_NEEDS_STICKER, "block", "Block").unwrap()]);
         let shown = |message: MessageTarget| {
             items(&[MENU_MESSAGE], &Target { message: Some(message), ..Target::default() })
@@ -912,7 +932,7 @@ mod tests {
                 Item::new(MENU_MESSAGE, MENU_ITEM_NEEDS_MANAGE | MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS, "show", "Show").unwrap(),
             ],
         );
-        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_MANAGE, "x", "X"), Err(false));
+        assert_eq!(Item::new(MENU_USER, MENU_ITEM_NEEDS_MANAGE, "x", "X"), None);
         let shown = |message: MessageTarget| -> Vec<String> {
             items(&[MENU_MESSAGE], &Target { message: Some(message), ..Target::default() })
                 .into_iter()
