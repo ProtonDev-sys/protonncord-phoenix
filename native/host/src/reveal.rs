@@ -14,7 +14,7 @@
 use crate::{code, composer, log, projection, send, settings::Anchors, sites::Site, window};
 use aho_corasick::AhoCorasick;
 use iced_x86::{Mnemonic, OpKind, Register};
-use protoncord_hook::Image;
+use protoncord_hook::{Detour, Image, hook::Function};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -47,9 +47,24 @@ type ParseMarkdownFn =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, *const c_void) -> *mut c_void;
 /// Fallback (`rules`) parser: takes 4 register args plus 2 stack args in
 /// Phoenix 2.0.100863 (`stats_ptr` and `flags` passed at `[rsp+0x20..0x28]`),
-/// and 3 in 2.0.101321. The detour passes on 3 either way.
-type OldMarkdownFn =
-    unsafe extern "C" fn(*mut c_void, *const u8, usize, *const c_void, usize, usize, usize) -> *mut c_void;
+/// 3 in 2.0.101321 and 2.0.101652 (a word the primary parser passes as 0,
+/// then a flag byte) and 4 in 2.0.101989, where that word became two (the
+/// primary parser stores 16 zero bytes) and the flag byte moved to the
+/// fourth. The detour passes on 4 either way: a build taking fewer reads
+/// none of the slots past its own.
+type OldMarkdownFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    usize,
+    *const c_void,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> *mut c_void;
+/// How many arguments each detour passes on: as many as its type has.
+const PARSE_MD_ARGUMENTS: usize = <ParseMarkdownFn as Function>::ARGUMENTS;
+const OLD_MD_ARGUMENTS: usize = <OldMarkdownFn as Function>::ARGUMENTS;
 
 pub(crate) type DecryptHandler = Box<dyn Fn(u64, &str) -> Option<String> + Send + Sync>;
 
@@ -202,6 +217,18 @@ pub(crate) fn plan(image: &Image, parse_md: &Site, old_md: &Site) -> Result<Plan
     {
         return Err("fallback message markdown parser changed".into());
     }
+    // The hooks are refused when a parser takes more than its detour passes
+    // on; say so here, where the offline checks see it, not first at startup.
+    for (name, function, passes) in [
+        ("message markdown parser", parse_md, PARSE_MD_ARGUMENTS),
+        ("fallback message markdown parser", old_md, OLD_MD_ARGUMENTS),
+    ] {
+        if let Some(takes) = protoncord_hook::arguments::arguments(image, function)
+            && takes > passes
+        {
+            return Err(format!("the {name} takes {takes} arguments, its detour passes on {passes}"));
+        }
+    }
     Ok(Plan { parse_md, old_md })
 }
 
@@ -217,10 +244,10 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<(), String> {
     // again if the second fails.
     unsafe {
         let parse_tramp =
-            protoncord_hook::hook(image, plan.parse_md, protoncord_hook::detour!(parse_md_detour, 4))?;
+            protoncord_hook::hook(image, plan.parse_md, Detour::of(parse_md_detour as ParseMarkdownFn))?;
         let _ = PARSE_MD_ORIG.set(std::mem::transmute::<usize, ParseMarkdownFn>(parse_tramp));
         let old_tramp =
-            protoncord_hook::hook(image, plan.old_md, protoncord_hook::detour!(old_md_detour, 7))?;
+            protoncord_hook::hook(image, plan.old_md, Detour::of(old_md_detour as OldMarkdownFn))?;
         let _ = OLD_MD_ORIG.set(std::mem::transmute::<usize, OldMarkdownFn>(old_tramp));
     }
     HOOKS_INSTALLED.store(true, Ordering::Release);
@@ -340,17 +367,18 @@ unsafe extern "C" fn old_md_detour(
     arg5: usize,
     arg6: usize,
     arg7: usize,
+    arg8: usize,
 ) -> *mut c_void {
     let Some(orig) = OLD_MD_ORIG.get().copied() else {
         return out;
     };
     if let Some(plaintext) = maybe_decrypt(ptr, len) {
         // SAFETY: `plaintext` stays alive across `orig`, forwarding stack args unchanged.
-        return unsafe { orig(out, plaintext.as_ptr(), plaintext.len(), opts, arg5, arg6, arg7) };
+        return unsafe { orig(out, plaintext.as_ptr(), plaintext.len(), opts, arg5, arg6, arg7, arg8) };
     }
     // SAFETY: forwards every original argument unchanged: 6 before
-    // 2.0.101321, 7 since.
-    unsafe { orig(out, ptr, len, opts, arg5, arg6, arg7) }
+    // 2.0.101321, 7 until 2.0.101989, 8 since.
+    unsafe { orig(out, ptr, len, opts, arg5, arg6, arg7, arg8) }
 }
 
 struct State {
@@ -859,11 +887,17 @@ mod tests {
     /// Both parsers are found on every Windows build kept for the tests and
     /// the installed one, and neither takes more arguments than its detour
     /// passes on: a hook refused at startup costs Secure Messaging its
-    /// direct decryption.
+    /// direct decryption. 2.0.101989's `rules` parser takes one more than
+    /// 2.0.101652's, and both must still be hooked.
     #[test]
     fn both_parsers_plan_and_their_detours_pass_on_every_argument() {
         let mut builds: Vec<_> =
             protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").collect();
+        for (version, path) in protoncord_hook::builds::windows_history() {
+            if !builds.iter().any(|(_, other)| *other == path) {
+                builds.push((format!("win-x64/{version}"), path));
+            }
+        }
         builds.extend(protoncord_hook::builds::installed().map(|path| ("installed".to_owned(), path)));
         for (target, path) in builds {
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
@@ -871,7 +905,9 @@ mod tests {
             let anchors = Anchors::new(&image, ui);
             let (parse_md, old_md) = find_markdown(&anchors);
             let plan = plan(&image, &parse_md, &old_md).unwrap_or_else(|error| panic!("{target}: {error}"));
-            for (name, function, passes) in [("discord-markdown", plan.parse_md, 4), ("rules", plan.old_md, 7)] {
+            for (name, function, passes) in
+                [("discord-markdown", plan.parse_md, PARSE_MD_ARGUMENTS), ("rules", plan.old_md, OLD_MD_ARGUMENTS)]
+            {
                 let takes = protoncord_hook::arguments::arguments(&image, function);
                 eprintln!("{target}: {name} parser at {:x} takes {takes:?}", function - image.base());
                 assert!(takes.is_none_or(|takes| takes <= passes), "{target}: the {name} parser takes {takes:?}");
