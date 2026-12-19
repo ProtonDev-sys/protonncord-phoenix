@@ -19,9 +19,15 @@
 //! host takes from Phoenix's option parser as it parses them. The plugin's
 //! answer becomes Phoenix's own: text to send, as `/shrug` sends its text,
 //! or a notice shown to the user alone.
+//!
+//! Phoenix 2.0.101989 parses typed commands with a loop counting down the
+//! records left instead of a matcher called once per record, keeps a built-in
+//! command's flag behind a pointer that its name lookup reads through a
+//! getter, and gives the availability check two more arguments. Since
+//! 2.0.101321 the run wraps its answer in `Ok` (see [`Output`]).
 
 use crate::{code, log, sites::Site, tweaks::Tweak};
-use iced_x86::{Code, Mnemonic, OpKind, Register};
+use iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
 use std::{
     cell::RefCell,
@@ -264,6 +270,35 @@ fn unrolled_parse(image: &Image, start: usize, count: usize) -> Option<(usize, u
     }
 }
 
+/// The parse of typed commands as a countdown over the table (2.0.101989):
+/// `mov r32, (count - 1) * size` beside the `lea` of the table's start at
+/// `at`, then a loop that steps the record (`add r64, size`) and the bytes
+/// left (`add r64, -size`) until those are `-size` (`cmp r64, -size`).
+/// After a match it goes on through the records left, counted from those
+/// bytes. Returns the `mov`.
+fn countdown(image: &Image, at: usize, count: usize) -> Option<usize> {
+    let (start, _) = image.function(at)?;
+    let body = code::function(image, start)?;
+    let index = body.iter().position(|instruction| instruction.ip() as usize == at)?;
+    let record = body[index].op0_register();
+    let bytes_left = (count.checked_sub(1)? * RECORD) as u64;
+    let counter = body[index.saturating_sub(4)..(index + 5).min(body.len())].iter().find(|instruction| {
+        instruction.code() == Code::Mov_r32_imm32 && u64::from(instruction.immediate32()) == bytes_left
+    })?;
+    let left = counter.op0_register().full_register();
+    let by = |instruction: &Instruction, code: Code, register: Register, value: i64| {
+        instruction.code() == code
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register() == register
+            && instruction.immediate(1) as i64 == value
+    };
+    let size = RECORD as i64;
+    let steps = body.iter().any(|instruction| by(instruction, Code::Add_rm64_imm8, record, size));
+    let counts = body.iter().any(|instruction| by(instruction, Code::Add_rm64_imm8, left, -size));
+    let ends = body.iter().any(|instruction| by(instruction, Code::Cmp_rm64_imm8, left, -size));
+    (steps && counts && ends).then(|| counter.ip() as usize)
+}
+
 /// Options that only Phoenix's run of built-in commands reads by name:
 /// `/nick`'s and `/ban`'s.
 const RUN_OPTIONS: [&[u8]; 2] = [b"new_nick", b"delete_messages"];
@@ -320,9 +355,32 @@ fn find_execute(image: &Image) -> Result<(usize, usize), String> {
     }
 }
 
-/// `cmp qword ptr [rcx + flag], 1; jne none` at `at`, then the name read
-/// from the command: (flag, name pointer, name length, where it goes on).
-fn builtin_name_shape(image: &Image, at: usize) -> Option<(usize, usize, usize, usize)> {
+/// How Phoenix's `fn(&ApplicationCommand) -> Option<&'static str>`, the
+/// built-in name of a command, reads the command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NameShape {
+    /// The pointer the flag is behind (2.0.101989), or none when the flag
+    /// is in the command itself.
+    through: Option<usize>,
+    /// The flag that is 1 for a built-in command.
+    flag: usize,
+    /// The command's name: its pointer and length.
+    pointer: usize,
+    length: usize,
+    /// Where the lookup goes on after its first two instructions, when the
+    /// host replaces those by hand (the lookup has no unwind data); none
+    /// when the lookup is hooked whole.
+    resume: Option<usize>,
+}
+
+/// The built-in name lookup at `at`, in either shape.
+fn builtin_name_shape(image: &Image, at: usize) -> Option<NameShape> {
+    flag_name_shape(image, at).or_else(|| getter_name_shape(image, at))
+}
+
+/// Until 2.0.101652: `cmp qword ptr [rcx + flag], 1; jne none` at `at`,
+/// then the name read from the command into `rax:rdx`.
+fn flag_name_shape(image: &Image, at: usize) -> Option<NameShape> {
     let bytes = image.read(at, 0x40)?;
     let body: Vec<_> = code::instructions(bytes, at).take(8).collect();
     let compare = body.first()?;
@@ -347,7 +405,88 @@ fn builtin_name_shape(image: &Image, at: usize) -> Option<(usize, usize, usize, 
         .collect();
     let pointer = loads.iter().find(|(register, _)| *register == Register::RAX)?.1;
     let length = loads.iter().find(|(register, _)| *register == Register::RDX)?.1;
-    (length == pointer + 8).then_some((flag, pointer, length, at + 14))
+    (length == pointer + 8).then_some(NameShape { through: None, flag, pointer, length, resume: Some(at + 14) })
+}
+
+/// 2.0.101989: the command moved its flag behind a pointer, which a getter
+/// reads (`mov rax, [rcx + through]; mov rax, [rax + flag]; ret`). The
+/// lookup keeps the command (`mov reg, rcx`), calls the getter,
+/// `cmp rax, 1; jne none`, then reads the name's length and its pointer
+/// from the command. It has unwind data and is hooked whole.
+fn getter_name_shape(image: &Image, at: usize) -> Option<NameShape> {
+    let bytes = image.read(at, 0x40)?;
+    let body: Vec<_> = code::instructions(bytes, at).take(14).collect();
+    let call = body.iter().position(|instruction| instruction.mnemonic() == Mnemonic::Call)?;
+    // Only the prologue and the copy of the command come before the call.
+    if body[..call].iter().any(|instruction| !matches!(instruction.mnemonic(), Mnemonic::Push | Mnemonic::Sub | Mnemonic::Mov)) {
+        return None;
+    }
+    let kept = body[..call]
+        .iter()
+        .find(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::RCX
+        })?
+        .op0_register();
+    if body[call].op0_kind() != OpKind::NearBranch64 {
+        return None;
+    }
+    let (through, flag) = getter_reads(image, body[call].near_branch64() as usize)?;
+    let compare = body.get(call + 1)?;
+    let branch = body.get(call + 2)?;
+    if compare.code() != Code::Cmp_rm64_imm8
+        || compare.op0_kind() != OpKind::Register
+        || compare.op0_register() != Register::RAX
+        || compare.immediate(1) != 1
+        || !matches!(branch.code(), Code::Jne_rel32_64 | Code::Jne_rel8_64)
+    {
+        return None;
+    }
+    // The branch for "not a built-in" answers none: `xor eax, eax`.
+    if image.read(branch.near_branch64() as usize, 2) != Some(&[0x31, 0xc0]) {
+        return None;
+    }
+    // The length first, for the switch on it; then the pointer.
+    let loads: Vec<usize> = body[call + 3..]
+        .iter()
+        .filter(|instruction| instruction.code() == Code::Mov_r64_rm64)
+        .filter_map(|instruction| code::displacement(instruction, kept))
+        .collect();
+    let [length, pointer, ..] = loads[..] else { return None };
+    (length == pointer + 8).then_some(NameShape { through: Some(through), flag, pointer, length, resume: None })
+}
+
+/// The getter at `at`: `mov rax, [rcx + a]; mov rax, [rax + b]; ret`.
+fn getter_reads(image: &Image, at: usize) -> Option<(usize, usize)> {
+    let bytes = image.read(at, 0x20)?;
+    let body: Vec<_> = code::instructions(bytes, at).take(3).collect();
+    let [outer, inner, ret] = &body[..] else { return None };
+    let load = |instruction: &Instruction| {
+        instruction.code() == Code::Mov_r64_rm64 && instruction.op0_register() == Register::RAX
+    };
+    if !load(outer) || !load(inner) || ret.mnemonic() != Mnemonic::Ret {
+        return None;
+    }
+    Some((code::displacement(outer, Register::RCX)?, code::displacement(inner, Register::RAX)?))
+}
+
+/// Whether the first `length` bytes at `at` are instructions a hook can
+/// move: neither branches nor RIP-relative.
+fn movable(image: &Image, at: usize, length: usize) -> bool {
+    let Some(bytes) = image.read(at, length + 15) else { return false };
+    let mut moved = 0;
+    for instruction in code::instructions(bytes, at) {
+        if moved >= length {
+            break;
+        }
+        if instruction.flow_control() != FlowControl::Next || instruction.is_ip_rel_memory_operand() {
+            return false;
+        }
+        moved += instruction.len();
+    }
+    moved >= length
 }
 
 fn find(image: &Image) -> Vec<Site> {
@@ -363,8 +502,9 @@ fn find_all(image: &Image) -> Result<Vec<usize>, String> {
         return Err("Phoenix's built-in commands are not found".into());
     }
     // The table the lists walk: one with iterators over it and a parse,
-    // either a loop over the table or unrolled into a matcher's calls.
-    // The parse site is the loop's `lea` of the table, or the matcher.
+    // either a loop over the table (bounded by its size, or counting down
+    // the records left) or unrolled into a matcher's calls. The parse site
+    // is the loop's `lea` of the table, or the matcher.
     let mut chosen = None;
     let mut names_table = None;
     for &(start, count) in &tables {
@@ -374,7 +514,7 @@ fn find_all(image: &Image) -> Result<Vec<usize>, String> {
         for (_, at) in image.lea_references(&[start]) {
             if paired_end(image, at, end).is_some() {
                 lists.push(at);
-            } else if parse_bounds(image, at, count * RECORD, end).is_some() {
+            } else if parse_bounds(image, at, count * RECORD, end).is_some() || countdown(image, at, count).is_some() {
                 parse = image.function(at).map(|(function, _)| (at, function));
             }
         }
@@ -394,12 +534,22 @@ fn find_all(image: &Image) -> Result<Vec<usize>, String> {
     // Older builds keep a second table, which the option lookup reads.
     let (names, name_count) = names_table.unwrap_or((table, count));
 
+    // The availability check loads `getBuiltInCommands`: the text itself,
+    // or (2.0.101989) a `&str` kept in data that points at it.
+    const AVAILABILITY_TEXT: &[u8] = b"getBuiltInCommands";
+    let mut loaded = image.find_data(AVAILABILITY_TEXT);
+    for hit in loaded.clone() {
+        loaded.extend(
+            image
+                .find_data(&(hit as u64).to_le_bytes())
+                .into_iter()
+                .filter(|&slot| image.read_usize(slot + 8) == Some(AVAILABILITY_TEXT.len())),
+        );
+    }
     let mut available = BTreeSet::new();
-    for hit in image.find_data(b"getBuiltInCommands") {
-        for (_, at) in image.lea_references(&[hit]) {
-            if let Some((start, _)) = image.function(at) {
-                available.insert(start);
-            }
+    for (_, at) in image.lea_references(&loaded) {
+        if let Some((start, _)) = image.function(at) {
+            available.insert(start);
         }
     }
     let parse_calls = code::call_targets(image, parse_function).unwrap_or_default();
@@ -483,12 +633,89 @@ fn check_unrolled_parse(
 }
 
 /// How Phoenix recognises a typed command.
+#[derive(Debug)]
 enum Parse {
     /// A loop over the table, bounded by this `cmp r64, size`.
     Loop { compare: usize },
+    /// A loop over the table counting down the bytes of records left from
+    /// this `mov r32, (count - 1) * size` (2.0.101989).
+    Countdown { counter: usize },
     /// Unrolled: a matcher `fn(out, text, length, record)`, called first
     /// with the table's first record and then with each of the others.
     Matcher(usize),
+}
+
+/// Where the run of a built-in command puts text to send, as `/shrug`
+/// does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    /// Tag 0 at +0, the `String` at +8 and the TTS flag at +0x20. A name
+    /// the run does not know is an error `String` (tag -1) at +8
+    /// (Phoenix 2498 to 2.0.100863).
+    Bare,
+    /// `Ok` (-2) at +0, then the action: tag 0 at +8, the `String` at +0x10
+    /// and the TTS flag at +0x28. A name the run does not know is an error
+    /// tag of its own with nothing after it (2.0.101321 on). Writing the
+    /// bare form there answered an error, and read the error's missing
+    /// `String` from whatever the output held.
+    Wrapped,
+}
+
+/// The output's tag for an error `String`.
+const ERROR: usize = usize::MAX;
+/// The output's tag for `Ok`, when the action is wrapped.
+const OK: usize = usize::MAX - 1;
+
+impl Output {
+    /// Where the action's tag, its text and its TTS flag are.
+    fn fields(self) -> (usize, usize, usize) {
+        match self {
+            Self::Bare => (0, 8, 0x20),
+            Self::Wrapped => (8, 0x10, 0x28),
+        }
+    }
+}
+
+/// How the run at `execute` answers: wrapped if it stores `Ok` (-2) at the
+/// start of its output (its first argument, kept in another register), bare
+/// if it only stores an error (-1) there.
+fn output_of(image: &Image, execute: usize) -> Option<Output> {
+    let body = code::function(image, execute)?;
+    let out = body
+        .iter()
+        .take(16)
+        .find(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::RCX
+        })?
+        .op0_register();
+    let stores = |tag: usize| {
+        body.iter().any(|instruction| {
+            instruction.code() == Code::Mov_rm64_imm32
+                && code::displacement(instruction, out) == Some(0)
+                && instruction.immediate(1) as usize == tag
+        })
+    };
+    if stores(OK) {
+        Some(Output::Wrapped)
+    } else if stores(ERROR) {
+        Some(Output::Bare)
+    } else {
+        None
+    }
+}
+
+/// Refuses a function that reads more arguments than the host's detour of
+/// it passes on: the original would get whatever the detour left there.
+fn passes_on(image: &Image, site: usize, passes: usize, what: &str) -> Result<(), String> {
+    match protoncord_hook::arguments::arguments(image, site) {
+        Some(takes) if takes > passes => {
+            Err(format!("the built-in commands' {what} takes {takes} arguments; the host passes on {passes}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Where the run of a built-in command gets the options the user gave.
@@ -545,10 +772,11 @@ struct Plan {
     parse: Parse,
     available: usize,
     builtin_name: usize,
-    name_shape: (usize, usize, usize, usize),
+    name_shape: NameShape,
     option_required: usize,
     execute: usize,
     options: Options,
+    output: Output,
 }
 
 fn plan(image: &Image, sites: &[usize]) -> Result<Plan, String> {
@@ -575,19 +803,39 @@ fn plan(image: &Image, sites: &[usize]) -> Result<Plan, String> {
         ends.push(paired);
     }
     let parse = if lea_of(image, sites[PARSE]).map(|(target, _)| target) == Some(table) {
-        let (compare, parse_ends) =
-            parse_bounds(image, sites[PARSE], count * RECORD, end).ok_or("the parse of typed commands changed")?;
+        let parse = if let Some((compare, parse_ends)) = parse_bounds(image, sites[PARSE], count * RECORD, end) {
+            ends.extend(parse_ends);
+            Parse::Loop { compare }
+        } else {
+            let counter = countdown(image, sites[PARSE], count).ok_or("the parse of typed commands changed")?;
+            // The count is the `mov`'s last four bytes, rewritten at install.
+            let length = code::instructions(image.read(counter, 16).ok_or("the parse of typed commands changed")?, counter)
+                .next()
+                .ok_or("the parse of typed commands changed")?
+                .len();
+            if image.read(counter + length - 4, 4) != Some(&(((count - 1) * RECORD) as u32).to_le_bytes()) {
+                return Err("the parse of typed commands changed".into());
+            }
+            Parse::Countdown { counter }
+        };
         starts.push(sites[PARSE]);
-        ends.extend(parse_ends);
-        Parse::Loop { compare }
+        parse
     } else if image.function(sites[PARSE]).map(|(start, _)| start) == Some(sites[PARSE])
         && check_unrolled_parse(image, sites[PARSE_CALLER], table, count, sites[PARSE])
     {
+        passes_on(image, sites[PARSE], 4, "matcher")?;
         Parse::Matcher(sites[PARSE])
     } else {
         return Err("the parse of typed commands changed".into());
     };
     let name_shape = builtin_name_shape(image, sites[BUILTIN_NAME]).ok_or("the built-in name lookup changed")?;
+    // A lookup hooked whole takes a 5-byte jump to a relay at its start.
+    if name_shape.resume.is_none()
+        && (image.function(sites[BUILTIN_NAME]).map(|(start, _)| start) != Some(sites[BUILTIN_NAME])
+            || !movable(image, sites[BUILTIN_NAME], 5))
+    {
+        return Err("the built-in name lookup cannot be hooked".into());
+    }
     for (site, what) in [
         (sites[AVAILABLE], "availability check"),
         (sites[OPTION_REQUIRED], "option lookup"),
@@ -606,6 +854,15 @@ fn plan(image: &Image, sites: &[usize]) -> Result<Plan, String> {
     if expected != sites[OPTIONS] {
         return Err("the run of built-in commands no longer parses its options as it did".into());
     }
+    let output = output_of(image, sites[EXECUTE]).ok_or("the run of built-in commands answers in a new way")?;
+    // What each detour passes on: the availability check takes six since
+    // 2.0.101989 (four before), the run seven.
+    passes_on(image, sites[AVAILABLE], 6, "availability check")?;
+    passes_on(image, sites[OPTION_REQUIRED], 4, "option lookup")?;
+    passes_on(image, sites[EXECUTE], 8, "run")?;
+    if let Options::Parser(parser) = options {
+        passes_on(image, parser, 8, "option parser")?;
+    }
     Ok(Plan {
         table,
         count,
@@ -618,6 +875,7 @@ fn plan(image: &Image, sites: &[usize]) -> Result<Plan, String> {
         option_required: sites[OPTION_REQUIRED],
         execute: sites[EXECUTE],
         options,
+        output,
     })
 }
 
@@ -637,11 +895,13 @@ struct Table {
 }
 
 static COPY: OnceLock<Table> = OnceLock::new();
-/// Offsets in a command given to the name lookup: (built-in flag, name
-/// pointer, name length).
-static NAME_OFFSETS: OnceLock<(usize, usize, usize)> = OnceLock::new();
-/// Where the name lookup continues after its first two instructions.
+/// How the name lookup reads a command.
+static NAME_SHAPE: OnceLock<NameShape> = OnceLock::new();
+/// Where the name lookup continues: after its first two instructions, or
+/// its trampoline where it is hooked whole.
 static NAME_CONTINUE: AtomicUsize = AtomicUsize::new(0);
+/// Where the run puts text to send.
+static OUTPUT: OnceLock<Output> = OnceLock::new();
 static NAME_FLAG: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_AVAILABLE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_OPTION_REQUIRED: AtomicUsize = AtomicUsize::new(0);
@@ -776,6 +1036,16 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
             // SAFETY: as above.
             unsafe { image.patch(compare + compare_length - 4, &size.to_le_bytes())? };
         }
+        Parse::Countdown { counter } => {
+            let left = u32::try_from((total - 1) * RECORD).map_err(|_| "too many commands")?;
+            // `mov r32, imm32`: the immediate is the last four bytes.
+            let counter_length = code::instructions(image.read(counter, 16).ok_or("unreadable")?, counter)
+                .next()
+                .ok_or("the parse of typed commands changed")?
+                .len();
+            // SAFETY: as above.
+            unsafe { image.patch(counter + counter_length - 4, &left.to_le_bytes())? };
+        }
         Parse::Matcher(matcher) => {
             FIRST_BUILTIN.store(plan.table, Ordering::Release);
             // SAFETY: before Phoenix's entry point; the detour has the
@@ -785,14 +1055,15 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
         }
     }
     let _ = COPY.set(table);
-    let _ = NAME_OFFSETS.set((plan.name_shape.0, plan.name_shape.1, plan.name_shape.2));
-    NAME_FLAG.store(plan.name_shape.0, Ordering::Release);
-    NAME_CONTINUE.store(plan.name_shape.3, Ordering::Release);
+    let _ = NAME_SHAPE.set(plan.name_shape);
+    let _ = OUTPUT.set(plan.output);
     // SAFETY: before Phoenix's entry point; each detour has its function's
-    // signature. The name lookup has no unwind data, so its first two
-    // instructions (14 bytes, checked) are replaced by hand.
+    // signature. Until 2.0.101652 the name lookup has no unwind data, so its
+    // first two instructions (14 bytes, checked) are replaced by hand; since
+    // 2.0.101989 it has, and its first two (5 bytes, checked) move to a
+    // trampoline.
     unsafe {
-        let available = protoncord_hook::hook(image, plan.available, protoncord_hook::Detour::of(available as unsafe extern "win64" fn(_, _, _, _) -> _))?;
+        let available = protoncord_hook::hook(image, plan.available, protoncord_hook::Detour::of(available as unsafe extern "win64" fn(_, _, _, _, _, _) -> _))?;
         ORIGINAL_AVAILABLE.store(available, Ordering::Release);
         let required = protoncord_hook::hook(image, plan.option_required, protoncord_hook::Detour::of(option_required as unsafe extern "win64" fn(_, _, _, _) -> _))?;
         ORIGINAL_OPTION_REQUIRED.store(required, Ordering::Release);
@@ -805,9 +1076,19 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
             }
             Options::Given => OPTIONS_GIVEN.store(true, Ordering::Release),
         }
-        let mut jump = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        jump[6..].copy_from_slice(&(builtin_name_entry as *const () as usize).to_le_bytes());
-        image.patch(plan.builtin_name, &jump)?;
+        match plan.name_shape.resume {
+            Some(resume) => {
+                NAME_FLAG.store(plan.name_shape.flag, Ordering::Release);
+                NAME_CONTINUE.store(resume, Ordering::Release);
+                let mut jump = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                jump[6..].copy_from_slice(&(builtin_name_entry as *const () as usize).to_le_bytes());
+                image.patch(plan.builtin_name, &jump)?;
+            }
+            None => {
+                let original = protoncord_hook::hook::hook_near(image, plan.builtin_name, protoncord_hook::Detour::from(builtin_name_hooked as *const () as usize))?;
+                NAME_CONTINUE.store(original, Ordering::Release);
+            }
+        }
     }
     Ok(())
 }
@@ -1027,7 +1308,7 @@ fn command(name: &[u8]) -> Option<Found> {
 // ---------------------------------------------------------------------------
 // The detours.
 
-type Available = unsafe extern "win64" fn(usize, u64, u64, usize) -> u8;
+type Available = unsafe extern "win64" fn(usize, u64, u64, usize, usize, usize) -> u8;
 type OptionRequired = unsafe extern "win64" fn(*const u8, usize, *const u8, usize) -> u8;
 type Execute = unsafe extern "win64" fn(*mut u8, usize, usize, *const u8, usize, usize, usize, usize) -> *mut u8;
 type ParseOptions = unsafe extern "win64" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize) -> *mut u8;
@@ -1041,8 +1322,11 @@ fn original<T: Copy>(slot: &AtomicUsize) -> T {
 }
 
 /// Phoenix's check whether a built-in command may be used here. The host
-/// answers for its slots: shown while they hold a command.
-unsafe extern "win64" fn available(store: usize, kind: u64, payload: u64, channel: usize) -> u8 {
+/// answers for its slots: shown while they hold a command. Since
+/// 2.0.101989 the check takes two more arguments on the stack (a word and
+/// a byte, with the conversation the key of a lookup); they are passed on
+/// as they came, and earlier builds ignore them.
+unsafe extern "win64" fn available(store: usize, kind: u64, payload: u64, channel: usize, e: usize, f: usize) -> u8 {
     if kind == HOST_KIND {
         return ACTIVE
             .get(payload as usize)
@@ -1050,7 +1334,7 @@ unsafe extern "win64" fn available(store: usize, kind: u64, payload: u64, channe
             .into();
     }
     // SAFETY: forwards the original arguments.
-    unsafe { original::<Available>(&ORIGINAL_AVAILABLE)(store, kind, payload, channel) }
+    unsafe { original::<Available>(&ORIGINAL_AVAILABLE)(store, kind, payload, channel, e, f) }
 }
 
 type Match = unsafe extern "win64" fn(*mut usize, *const u8, usize, usize) -> *mut usize;
@@ -1106,16 +1390,18 @@ unsafe extern "win64" fn option_required(name: *const u8, length: usize, option:
 /// The built-in name of the command at `command`, when it is a plugin's:
 /// the address of its name's pointer and length in the host's table.
 extern "win64" fn plugin_name(application_command: usize) -> usize {
+    use protoncord_hook::memory::read_usize;
     std::panic::catch_unwind(|| {
-        let (flag, pointer, length) = *NAME_OFFSETS.get()?;
-        if protoncord_hook::memory::read_usize(application_command + flag)? != 1 {
+        let shape = NAME_SHAPE.get()?;
+        let holder = match shape.through {
+            Some(through) => read_usize(application_command + through)?,
+            None => application_command,
+        };
+        if read_usize(holder + shape.flag)? != 1 {
             return None;
         }
         let (pointer, length) =
-            (
-            protoncord_hook::memory::read_usize(application_command + pointer)?,
-            protoncord_hook::memory::read_usize(application_command + length)?,
-        );
+            (read_usize(application_command + shape.pointer)?, read_usize(application_command + shape.length)?);
         if length == 0 || length > 32 {
             return None;
         }
@@ -1156,6 +1442,29 @@ unsafe extern "C" fn builtin_name_entry() {
         "ret",
         lookup = sym plugin_name,
         flag = sym NAME_FLAG,
+        next = sym NAME_CONTINUE,
+    )
+}
+
+/// The same for a lookup hooked whole (2.0.101989): anything but a
+/// plugin's command continues into the lookup's trampoline, with `rcx` as
+/// it came.
+#[unsafe(naked)]
+unsafe extern "C" fn builtin_name_hooked() {
+    std::arch::naked_asm!(
+        "push rcx",
+        "sub rsp, 0x20",
+        "call {lookup}",
+        "add rsp, 0x20",
+        "pop rcx",
+        "test rax, rax",
+        "jz 2f",
+        "mov rdx, [rax + 8]",
+        "mov rax, [rax]",
+        "ret",
+        "2:",
+        "jmp qword ptr [rip + {next}]",
+        lookup = sym plugin_name,
         next = sym NAME_CONTINUE,
     )
 }
@@ -1233,16 +1542,19 @@ unsafe extern "win64" fn parse_options(
     result
 }
 
-/// What the run of a built-in command answers: tag 0 is text to send
-/// (`String`, then whether it is spoken); `-1` an error (`String`).
+/// The action that sends text, as `/shrug` does: its tag (see [`Output`]).
 const SEND_TEXT: usize = 0;
 
-/// Puts `text` in the `String` at `at`, in its own buffer when it fits and
+/// Puts `text` in the `String` at `at`: in the buffer of the `String`
+/// already there when `reuse` says there is one and the text fits, and
 /// otherwise in a new one from Phoenix's allocator (the old one is left).
-fn put_string(at: usize, text: &str) -> bool {
+fn put_string(at: usize, text: &str, reuse: bool) -> bool {
     use protoncord_hook::memory::read_usize;
-    let (Some(capacity), Some(pointer)) = (read_usize(at), read_usize(at + 8)) else { return false };
-    let (capacity, pointer) = if text.len() <= capacity && pointer > 0x10000 {
+    let old = if reuse { read_usize(at).zip(read_usize(at + 8)) } else { None };
+    let (capacity, pointer) = if let Some((capacity, pointer)) = old
+        && text.len() <= capacity
+        && pointer > 0x10000
+    {
         (capacity, pointer)
     } else if text.is_empty() {
         (0, 1)
@@ -1346,7 +1658,8 @@ unsafe extern "win64" fn execute(
     PARSED.with(|parsed| *parsed.borrow_mut() = Some(Vec::new()));
     // Phoenix parses the options (where its caller has not), then finds no
     // built-in command of the name and answers an error, which is replaced
-    // below.
+    // below: with an error `String` where the text goes (bare), or with an
+    // error that has no text at all (wrapped, 2.0.101321 on).
     // SAFETY: forwards the original arguments.
     let result = unsafe { original::<Execute>(&ORIGINAL_EXECUTE)(out, b, c, name, length, f, g, h) };
     let parsed = PARSED.with(|parsed| parsed.borrow_mut().take());
@@ -1371,11 +1684,19 @@ unsafe extern "win64" fn execute(
             Reply::Notice(_) | Reply::Nothing => String::new(),
         };
         let out = out as usize;
-        if put_string(out + 8, &text) {
+        let Some(&output) = OUTPUT.get() else { return };
+        let (tag, at, spoken) = output.fields();
+        // Only a bare error has a `String` where the text goes; any other
+        // answer (a wrapped one's error has no text at all) gets a new one.
+        let reuse = output == Output::Bare && protoncord_hook::memory::read_usize(out) == Some(ERROR);
+        if put_string(out + at, &text, reuse) {
             // SAFETY: the run's output, as Phoenix's `/shrug` fills it.
             unsafe {
-                *(out as *mut usize) = SEND_TEXT;
-                *((out + 0x20) as *mut usize) = 0;
+                *((out + tag) as *mut usize) = SEND_TEXT;
+                *((out + spoken) as *mut usize) = 0;
+                if output == Output::Wrapped {
+                    *(out as *mut usize) = OK;
+                }
             }
         }
     }));
@@ -1401,29 +1722,47 @@ mod tests {
         Some(unsafe { Image::at(base as usize) }.unwrap())
     }
 
-    fn finds_and_plans(image: &Image, what: &str) {
-        let sites = find_all(image).unwrap_or_else(|error| panic!("{what}: {error}"));
+    fn finds_and_plans(image: &Image, what: &str) -> Result<(), String> {
+        let sites = find_all(image).map_err(|error| format!("{what}: {error}"))?;
         let rvas: Vec<String> = sites.iter().map(|site| format!("{:x}", site - image.base())).collect();
         eprintln!("{what}: commands sites {rvas:?}");
-        let plan = plan(image, &sites).unwrap_or_else(|error| panic!("{what}: {error}"));
-        eprintln!("{what}: options {:?}", plan.options);
+        let plan = plan(image, &sites).map_err(|error| format!("{what}: {error}"))?;
+        eprintln!(
+            "{what}: parse {:?}, name {:?}, options {:?}, output {:?}",
+            plan.parse, plan.name_shape, plan.options, plan.output
+        );
         assert!(plan.count >= 10, "{what}: only {} built-in commands", plan.count);
-        assert_eq!(plan.starts.len(), plan.ends.len());
+        // Every `lea` of the start has one of the end, but for a countdown's.
+        let countdown = usize::from(matches!(plan.parse, Parse::Countdown { .. }));
+        assert_eq!(plan.starts.len(), plan.ends.len() + countdown);
+        Ok(())
     }
 
     /// Finds and checks the sites on the installed Phoenix, mapped without
     /// running any of its code, and on every Windows x64 build kept for
-    /// the tests (docs/platforms.md), read offline.
+    /// the tests (docs/platforms.md), read offline. Older releases kept for
+    /// the upgrade check are reported, not required.
     #[test]
     fn finds_the_commands_on_every_windows_build() {
         match installed_phoenix() {
-            Some(image) => finds_and_plans(&image, "installed"),
+            Some(image) => finds_and_plans(&image, "installed").unwrap_or_else(|error| panic!("{error}")),
             None => eprintln!("Phoenix is not installed; skipping it"),
         }
-        for (target, path) in protoncord_hook::builds::all() {
-            if target == "win-x64" {
+        let newest: Vec<std::path::PathBuf> = protoncord_hook::builds::all()
+            .into_iter()
+            .filter(|(target, _)| target == "win-x64")
+            .map(|(_, path)| path)
+            .collect();
+        for path in &newest {
+            let image = Image::open(path, None).unwrap();
+            finds_and_plans(&image, &path.display().to_string()).unwrap_or_else(|error| panic!("{error}"));
+        }
+        for (_, path) in protoncord_hook::builds::windows_history() {
+            if !newest.contains(&path) {
                 let image = Image::open(&path, None).unwrap();
-                finds_and_plans(&image, &path.display().to_string());
+                if let Err(error) = finds_and_plans(&image, &path.display().to_string()) {
+                    eprintln!("{error}");
+                }
             }
         }
     }
