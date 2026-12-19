@@ -28,13 +28,13 @@ impl Servers {
     pub fn write(&self) -> String {
         json!({"found": self.found, "chosen": self.chosen}).to_string()
     }
+}
 
-    /// Switches `name` on or off.
-    pub fn choose(&mut self, name: &str, on: bool) {
-        self.chosen.retain(|chosen| chosen != name);
-        if on {
-            self.chosen.push(name.to_owned());
-        }
+/// Switches `name` on or off among those `chosen`.
+pub fn choose(chosen: &mut Vec<String>, name: &str, on: bool) {
+    chosen.retain(|chosen| chosen != name);
+    if on {
+        chosen.push(name.to_owned());
     }
 }
 
@@ -258,10 +258,10 @@ mod tests {
     #[test]
     fn the_choice_is_kept() {
         let mut servers = Servers { found: vec!["a".into(), "b".into()], chosen: Vec::new() };
-        servers.choose("b", true);
-        servers.choose("b", true);
+        choose(&mut servers.chosen, "b", true);
+        choose(&mut servers.chosen, "b", true);
         assert_eq!(Servers::read(servers.write().as_bytes()), servers);
-        servers.choose("b", false);
+        choose(&mut servers.chosen, "b", false);
         assert!(servers.chosen.is_empty());
     }
 }

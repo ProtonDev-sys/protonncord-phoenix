@@ -63,11 +63,11 @@ Requests are paced: about five reads a second and one change a second after a sh
 
 A plugin runs in a sandbox with no sockets, so it cannot be a server. The MCP server is `protonncord-discord-mcp.exe` (`native/plugins/discord-mcp/server`), a program your AI tool starts and talks to over standard input and output. ProtonnCord installs it beside the plugin and updates it with it. The two pass files in the plugin's data folder (`%APPDATA%\ProtonnCord\data\protonncord.discord-mcp`): the server writes a request into `requests`, the plugin answers in `responses`. Each request carries the secret in `config.json`, and one older than 30 seconds is never acted on, so nothing asked while Discord was closed happens later.
 
-The plugin sorts each request by what it does (`native/plugins/discord-mcp/src/rules.rs`), checks the switch, and hands it to the host's `actions.request`, which makes it with the session it borrows from Discord. Events come from `protoncord.events`. Files are uploaded and downloaded by the server itself, straight to and from Discord's file servers with the links Discord hands out; downloads go to `downloads` in the same folder. Those are the only requests it makes, and neither carries anything of your account.
+The plugin sorts each request by what it does (`native/plugins/discord-mcp/service/src/rules.rs`), checks the switch, and hands it to the host's `actions.request`, which makes it with the session it borrows from Discord. Events come from `protoncord.events`. Files are uploaded and downloaded by the server itself, straight to and from Discord's file servers with the links Discord hands out; downloads go to `downloads` in the same folder. Those are the only requests it makes, and neither carries anything of your account.
 
 What a tool sends is checked against the tool's schema before anything is asked: an ID is 15 to 20 digits, a number is within its range, and an argument the tool does not have is refused, with the reason for the tool to read.
 
-Set `PROTONNCORD_DISCORD_MCP_DIR` to point the server at another folder.
+Set `PROTONNCORD_DISCORD_MCP_DIR` to point the server at another folder. `PROTONNCORD_DISCORD_MCP_SECRET` gives it the secret to ask with in place of `config.json`'s, and `PROTONNCORD_DISCORD_MCP_FILES=downloads` lets it send only files it downloaded. The answering side is a crate of its own (`native/plugins/discord-mcp/service`), which tells each secret what it may do: DiscordMCP has one, from its switches, and [Agents](plugins.md#agents) serves the same tools to each run of its agents with a secret of the run's own, from that keyword's **In Discord**.
 
 ## Tools
 

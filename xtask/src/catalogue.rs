@@ -4240,6 +4240,12 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
             return Err("Dismiss left the private answer; see grok-private-dismissed.bmp".into());
         }
     }
+    // Its Discord tools reach past this conversation, through the plugin.
+    use_the_discord_tools(phoenix, window, captures, "claude")?;
+    // The Grok CLI is given them in a folder of its own's config, and
+    // Codex in settings on its command line.
+    use_the_discord_tools(phoenix, window, captures, "grok")?;
+    use_the_discord_tools(phoenix, window, captures, "codex")?;
     // The page: each keyword has its own model, and a question asked
     // there is answered there by its keyword's own backend, unsent.
     let ui = crate::e2e::Ui { window, captures: captures.to_path_buf(), phoenix };
@@ -4263,36 +4269,38 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     if !left.is_empty() {
         return Err(format!("what the Grok CLI was asked is still on the disk: {left:?}"));
     }
-    // Let @claude act, the first keyword's switch: Claude Code's MCP
-    // servers are listed under Acting, and with none switched on it
-    // answers with a shell and nothing of the user's.
+    // Each keyword says what its Discord tools may do: @claude, which does
+    // not act, reads.
     ui.scroll_to("Keywords", false, "grok-top")?;
+    ui.scroll_to("In Discord", true, "grok-discord")?;
+    let discord = ui.beside("In Discord", "grok-discord")?;
+    if discord.text.trim() != "Read" {
+        return Err(format!("@claude's In Discord reads \"{}\", not Read; see grok-discord.bmp", discord.text));
+    }
+    // Let @claude act, the first keyword's switch: its MCP servers show
+    // under it, and with none switched on it answers with a shell and
+    // nothing of the user's.
     ui.scroll_to("Let it act", true, "grok-act")?;
     ui.toggle("Let it act", "grok-act")?;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let (capture, lines) = ui.read("grok-servers")?;
-        // "Claude Code's MCP servers": the act switch's description names
-        // MCP servers too, but not Claude Code.
-        let heading = lines.iter().find(|line| {
-            let text = line.text.to_lowercase();
-            text.contains("code") && text.trim_end().ends_with("mcp servers")
+        // The keyword's MCP server row: a dropdown, a switch for its one
+        // server, or why there are none. The act switch's description
+        // names MCP servers too, but none of these.
+        let row = lines.iter().find(|line| {
+            let text = line.text.trim().to_lowercase();
+            text.starts_with("mcp server") || text.starts_with("the one mcp server") || text.starts_with("claude code has")
         });
-        // Listed, or said why not: a row under the heading's description,
-        // and none still being found.
-        if let Some(heading) = heading {
-            let rows: Vec<&str> = lines
-                .iter()
-                .filter(|line| line.y > heading.bottom + 25 && line.x.abs_diff(heading.x) < 40 && line.text != "Try it")
-                .map(|line| line.text.as_str())
-                .collect();
-            if !rows.is_empty() && !rows.iter().any(|row| row.to_lowercase().contains("finding")) {
-                println!("Agents' page: {} lists {rows:?}", heading.text);
-                break;
-            }
+        let finding = lines.iter().any(|line| line.text.to_lowercase().contains("finding them"));
+        if let Some(row) = row
+            && !finding
+        {
+            println!("Agents' page: @claude's MCP servers: {}", row.text);
+            break;
         }
         if Instant::now() > deadline {
-            return Err(ui.failure("Claude Code's MCP servers were never listed", "grok-servers", &lines));
+            return Err(ui.failure("@claude's MCP servers were never listed", "grok-servers", &lines));
         }
         let (x, y) = (capture.width / 2 + 100, capture.height / 2);
         screen::hover(window, x, y);
@@ -4359,6 +4367,41 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
         thread::sleep(Duration::from_secs(1));
     }
     set_up_an_automation(phoenix, window, captures)
+}
+
+/// Asked privately to look past the conversation, the keyword's agent uses
+/// the Discord tools Agents serves it, which the plugin logs a count of.
+fn use_the_discord_tools(phoenix: &Phoenix, window: HWND, captures: &Path, keyword: &str) -> Result {
+    let used = format!("@{keyword}'s run used its Discord tools");
+    let before = phoenix.log().matches(&used).count();
+    // Typed into the message box, wherever a click before left the focus.
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let message_box = screen::read_text(&screen::capture(window)?)?
+        .into_iter()
+        .find(|line| squeezed(&line.text).contains(&placeholder))
+        .ok_or("the message box's placeholder is not shown")?;
+    let (x, y) = message_box.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(1));
+    send_a_command(
+        window,
+        captures,
+        &format!("/{keyword}"),
+        "privately",
+        "use your Discord tools to find how many servers I am in, and answer with that number only",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while phoenix.log().matches(&used).count() == before {
+        if Instant::now() > deadline {
+            shown(window, captures, &format!("{keyword}-discord-tools"))?;
+            return Err(format!("@{keyword} never used its Discord tools; see {keyword}-discord-tools.bmp and the log"));
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    let log = phoenix.log();
+    let line = log.lines().rev().find(|line| line.contains(&used)).unwrap_or_default();
+    println!("Agents: {}", line.trim());
+    Ok(())
 }
 
 /// Asked privately for something from now on, Claude sets up an automation,

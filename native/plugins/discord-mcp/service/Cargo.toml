@@ -1,0 +1,12 @@
+[package]
+name = "protonncord-discord-mcp-service"
+description = "What answers DiscordMCP's tool server: shared by the DiscordMCP and Agents plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+protoncord-phoenix-api.workspace = true
+serde_json.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

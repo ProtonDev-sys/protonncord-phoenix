@@ -10,5 +10,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 protoncord-phoenix-api.workspace = true
+protonncord-discord-mcp-service = { path = "../discord-mcp/service" }
 base64 = "0.22"
 serde_json.workspace = true

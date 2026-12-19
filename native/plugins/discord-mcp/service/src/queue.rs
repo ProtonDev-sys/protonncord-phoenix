@@ -4,8 +4,9 @@
 //! starts (`protonncord-discord-mcp.exe`, installed beside the plugin)
 //! and the two pass files in the plugin's own data folder: the server writes
 //! `requests/<time>-<id>.json`, the plugin answers in
-//! `responses/<id>.json`. Each request carries the secret in
-//! `config.json`, which only programs running as the user can read.
+//! `responses/<id>.json`. Each request carries a secret: the one in
+//! `config.json`, which only programs running as the user can read, or one
+//! the plugin gave the program when it had it started.
 
 use serde_json::{Value, json};
 use std::{
@@ -23,10 +24,11 @@ const MAX_REQUEST: u64 = 4 << 20;
 /// How long an answer nobody collected is kept.
 const UNCOLLECTED: Duration = Duration::from_secs(120);
 
-/// One thing a tool asked for.
+/// One thing a tool asked for, with the secret it came with.
 #[derive(Debug, PartialEq)]
 pub struct Request {
     pub id: String,
+    pub secret: String,
     pub tool: String,
     pub arguments: Value,
 }
@@ -46,12 +48,18 @@ fn is_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-/// Makes the folder ready and returns its secret: the one already there,
-/// or `fresh` written to `config.json`.
-pub fn prepare(folder: &Path, fresh: impl FnOnce() -> String) -> io::Result<String> {
+/// Makes the folders requests and answers are put in.
+pub fn make(folder: &Path) -> io::Result<()> {
     for name in ["requests", "responses"] {
         fs::create_dir_all(folder.join(name))?;
     }
+    Ok(())
+}
+
+/// Makes the folder ready and returns its secret: the one already there,
+/// or `fresh` written to `config.json`.
+pub fn prepare(folder: &Path, fresh: impl FnOnce() -> String) -> io::Result<String> {
+    make(folder)?;
     let config = folder.join("config.json");
     let kept = fs::read_to_string(&config)
         .ok()
@@ -86,9 +94,10 @@ pub fn waiting(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// Takes the request in `path` out of the folder. `None` for one that is
-/// not a request of this folder's secret, or is older than [`STALE`] at
-/// `now` (milliseconds since 1970): it is removed and nothing is done.
-pub fn take(path: &Path, secret: &str, now: u64) -> Option<Request> {
+/// not a request, carries no secret long enough to be one, or is older
+/// than [`STALE`] at `now` (milliseconds since 1970): it is removed and
+/// nothing is done. Whose secret it carries is for the caller to know.
+pub fn take(path: &Path, now: u64) -> Option<Request> {
     let small = fs::metadata(path).is_ok_and(|file| file.len() <= MAX_REQUEST);
     let text = small.then(|| fs::read_to_string(path).ok()).flatten();
     let _ = fs::remove_file(path);
@@ -96,9 +105,10 @@ pub fn take(path: &Path, secret: &str, now: u64) -> Option<Request> {
     let id = request["id"].as_str().filter(|id| is_id(id))?;
     let written = request["createdAt"].as_u64()?;
     let fresh = written <= now.saturating_add(5_000) && now.saturating_sub(written) <= STALE;
-    let known = request["secret"].as_str().is_some_and(|given| given.len() >= 32 && given == secret);
-    (fresh && known).then(|| Request {
+    let secret = request["secret"].as_str().filter(|given| given.len() >= 32)?;
+    fresh.then(|| Request {
         id: id.to_owned(),
+        secret: secret.to_owned(),
         tool: request["tool"].as_str().unwrap_or_default().to_owned(),
         arguments: request.get("arguments").cloned().unwrap_or(Value::Null),
     })
@@ -176,8 +186,11 @@ mod tests {
         fs::write(folder.join("requests").join("3-c.tmp"), "half").unwrap();
         let found = waiting(&folder);
         assert_eq!(found.iter().map(|path| path.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["1-a.json", "2-b.json"]);
-        let taken = take(&found[0], SECRET, 2000).unwrap();
-        assert_eq!(taken, Request { id: "abcd-1234".into(), tool: "api".into(), arguments: json!({"path": "/users/@me"}) });
+        let taken = take(&found[0], 2000).unwrap();
+        assert_eq!(
+            taken,
+            Request { id: "abcd-1234".into(), secret: SECRET.into(), tool: "api".into(), arguments: json!({"path": "/users/@me"}) }
+        );
         assert!(!found[0].exists());
         answer(&folder, &taken.id, &Ok(json!({"status": 200}))).unwrap();
         let written: Value = serde_json::from_str(&fs::read_to_string(folder.join("responses").join("abcd-1234.json")).unwrap()).unwrap();
@@ -190,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_is_old_or_not_ours_is_dropped() {
+    fn a_request_that_is_old_or_has_no_secret_is_dropped() {
         let folder = folder("drop");
         prepare(&folder, || SECRET.to_owned()).unwrap();
         let request = |change: &dyn Fn(&mut Value)| {
@@ -201,7 +214,7 @@ mod tests {
         let cases: [(&str, Value, u64); 7] = [
             ("old", request(&|_| {}), 100_000 + STALE + 1),
             ("ahead", request(&|_| {}), 90_000),
-            ("secret", request(&|request| request["secret"] = json!("f".repeat(32))), 100_000),
+            ("short", request(&|request| request["secret"] = json!("f".repeat(31))), 100_000),
             ("nosecret", request(&|request| request["secret"] = Value::Null), 100_000),
             ("id", request(&|request| request["id"] = json!("../../x")), 100_000),
             ("undated", request(&|request| request["createdAt"] = Value::Null), 100_000),
@@ -209,12 +222,12 @@ mod tests {
         ];
         for (name, request, now) in cases {
             let path = ask(&folder, &format!("{name}.json"), &request);
-            assert_eq!(take(&path, SECRET, now), None, "{name}");
+            assert_eq!(take(&path, now), None, "{name}");
             assert!(!path.exists(), "{name} stays in the folder");
         }
         // Just inside the limits it is taken.
         let path = ask(&folder, "fresh.json", &request(&|_| {}));
-        assert!(take(&path, SECRET, 100_000 + STALE).is_some());
+        assert!(take(&path, 100_000 + STALE).is_some());
         let _ = fs::remove_dir_all(&folder);
     }
 }

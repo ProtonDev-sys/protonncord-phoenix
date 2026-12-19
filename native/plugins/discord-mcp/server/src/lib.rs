@@ -16,7 +16,7 @@ mod time;
 mod tools;
 mod web;
 
-pub use bridge::Context;
+pub use bridge::{Context, Files};
 pub use web::{Fetched, Web};
 
 use serde_json::{Value, json};
