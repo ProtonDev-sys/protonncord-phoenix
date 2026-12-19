@@ -956,7 +956,9 @@ fn same_constructor(left: &[Instruction], right: &[Instruction]) -> bool {
 
 /// The message content builder: it loads [`DELETED_REPLY`] and its
 /// `useMessageRenderedContent` toggle, itself (2208) or through a short
-/// function returning it (2498).
+/// function returning it (2498). 2.0.101989 moved the deleted reply's text
+/// two short calls down (a function of 125 bytes calls one of 255 that
+/// loads it); that is looked for only where no candidate loads it itself.
 pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
     let image = anchors.image;
     let anchor = crate::translation::CONTENT_ANCHOR;
@@ -972,10 +974,22 @@ pub(crate) fn find_content(anchors: &settings::Anchors) -> Site {
             );
         }
     }
+    let loading: Vec<usize> =
+        candidates.iter().copied().filter(|&site| code::loads_text(image, site, DELETED_REPLY).is_some()).collect();
+    if !loading.is_empty() {
+        return unique(loading, "message content builder");
+    }
+    // A short function starting where it is called.
+    let short = |function: usize| image.function(function).is_some_and(|(start, end)| start == function && end - start < 0x200);
+    let loads_in = |function: usize| short(function) && code::loads_text(image, function, DELETED_REPLY).is_some();
     unique(
-        candidates
-            .into_iter()
-            .filter(|&site| code::loads_text(image, site, DELETED_REPLY).is_some()),
+        candidates.into_iter().filter(|&site| {
+            code::call_targets(image, site).is_some_and(|callees| {
+                callees.into_iter().filter(|&callee| short(callee)).any(|callee| {
+                    loads_in(callee) || code::call_targets(image, callee).is_some_and(|inner| inner.into_iter().any(loads_in))
+                })
+            })
+        }),
         "message content builder",
     )
 }
