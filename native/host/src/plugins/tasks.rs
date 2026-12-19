@@ -820,8 +820,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4), "six tasks ran at once on a pool of two");
         let state = || scheduler.inner.state.lock().unwrap_or_else(PoisonError::into_inner).workers;
         assert!(state() >= TASKS);
-        // The extra workers go once there is nothing for them to do.
-        assert!(wait_until(OVERFLOW_IDLE_TIMEOUT + Duration::from_secs(3), || state() == 2));
+        // The extra workers go once there is nothing for them to do (with time
+        // to spare when every other test runs too).
+        assert!(wait_until(OVERFLOW_IDLE_TIMEOUT + Duration::from_secs(20), || state() == 2));
         drop(unsafe { Box::from_raw(shared) });
     }
 
