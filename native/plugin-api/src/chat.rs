@@ -10,11 +10,16 @@ pub const MAX_CHAT_EDIT: usize = 16 * 1024;
 pub const MESSAGE_FLAG_SUPPRESS_EMBEDS: u64 = 1 << 2;
 /// The most messages one `history` call gives.
 pub const MAX_CHAT_HISTORY: u32 = 50;
+/// The longest text of a local message, in bytes.
+pub const MAX_LOCAL_TEXT: usize = 4000;
 
 pub type ChatEditMessageFn = unsafe extern "C" fn(*mut c_void, u64, u64, PcStr) -> Status;
 pub type ChatJumpFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> Status;
 pub type ChatHistoryFn = unsafe extern "C" fn(*mut c_void, u64, PcStr, *const TextSinkV1) -> Status;
 pub type ChatSearchFn = unsafe extern "C" fn(*mut c_void, u64, PcStr, *const TextSinkV1) -> Status;
+pub type ChatShowLocalFn = unsafe extern "C" fn(*mut c_void, u64, PcStr, *mut u64) -> Status;
+pub type ChatUpdateLocalFn = unsafe extern "C" fn(*mut c_void, u64, u64, PcStr) -> Status;
+pub type ChatHideLocalFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> Status;
 
 #[repr(C)]
 pub struct ChatApiV1 {
@@ -56,6 +61,24 @@ pub struct ChatApiV1 {
     /// trimmed as in `history`. `NOT_FOUND` when Discord's index is not
     /// ready. Needs `messages: read`.
     pub search: ChatSearchFn,
+    /// Appended in ABI 1.9 after `search`: check `struct_size`. Shows a message in `channel` that
+    /// only this client has, as Discord shows an app's answer for the user
+    /// alone: "Only you can see this", with Dismiss. Discord never gets it.
+    /// `local` is a JSON object with `content`, its text (1 to
+    /// `MAX_LOCAL_TEXT` bytes, markdown as in any message), and optionally
+    /// `name`, who it is shown from (1 to 32 characters; the plugin's name
+    /// otherwise). Writes its ID. Phoenix shows it with the next gateway
+    /// dispatch, within a second or two. Needs `messages: display`.
+    /// `UNSUPPORTED` on a build whose gateway handlers were not found.
+    pub show_local: ChatShowLocalFn,
+    /// Appended with `show_local`. Gives one of the plugin's local messages
+    /// new `content` and/or `name`, as JSON as for `show_local`; no
+    /// "(edited)" shows. `NOT_FOUND` for one it does not know, `DENIED` for
+    /// another plugin's. Needs `messages: display`.
+    pub update_local: ChatUpdateLocalFn,
+    /// Appended with `show_local`. Takes one of the plugin's local messages
+    /// out of chat. Needs `messages: display`.
+    pub hide_local: ChatHideLocalFn,
 }
 
 impl Host {
@@ -131,11 +154,50 @@ impl Chat {
     /// Searches a channel's messages; `query` as in [`ChatApiV1::search`],
     /// such as `{"author_id":"123"}`.
     pub fn search(self, channel: u64, query: &str) -> Result<String, Status> {
-        if !self.has(size_of::<ChatApiV1>()) {
+        if !self.has(std::mem::offset_of!(ChatApiV1, show_local)) {
             return Err(UNSUPPORTED);
         }
         let table = unsafe { &*self.table };
         collect_text(|sink| unsafe { (table.search)(table.context, channel, PcStr::from_borrowed(query), sink) })
+    }
+
+    /// Shows `text` in `channel` to the user alone, from `name` (empty for
+    /// the plugin's name), as an app's ephemeral answer; its ID.
+    pub fn show_local(self, channel: u64, name: &str, text: &str) -> Result<u64, Status> {
+        if !self.has(size_of::<ChatApiV1>()) {
+            return Err(UNSUPPORTED);
+        }
+        let mut local = format!("{{\"content\":{}", json_string(text));
+        if !name.is_empty() {
+            local.push_str(&format!(",\"name\":{}", json_string(name)));
+        }
+        local.push('}');
+        let table = unsafe { &*self.table };
+        let mut message = 0u64;
+        // SAFETY: the size covers `show_local`; the text lives for the call.
+        status_result(unsafe { (table.show_local)(table.context, channel, PcStr::from_borrowed(&local), &mut message) })?;
+        Ok(message)
+    }
+
+    /// Gives one of the plugin's local messages new text.
+    pub fn update_local(self, channel: u64, message: u64, text: &str) -> Result<(), Status> {
+        if !self.has(size_of::<ChatApiV1>()) {
+            return Err(UNSUPPORTED);
+        }
+        let local = format!("{{\"content\":{}}}", json_string(text));
+        let table = unsafe { &*self.table };
+        // SAFETY: as in `show_local`.
+        status_result(unsafe { (table.update_local)(table.context, channel, message, PcStr::from_borrowed(&local)) })
+    }
+
+    /// Takes one of the plugin's local messages out of chat.
+    pub fn hide_local(self, channel: u64, message: u64) -> Result<(), Status> {
+        if !self.has(size_of::<ChatApiV1>()) {
+            return Err(UNSUPPORTED);
+        }
+        let table = unsafe { &*self.table };
+        // SAFETY: the size covers `hide_local`.
+        status_result(unsafe { (table.hide_local)(table.context, channel, message) })
     }
 }
 

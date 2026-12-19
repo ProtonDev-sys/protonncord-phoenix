@@ -11,6 +11,7 @@ use crate::{
     screen,
 };
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     thread,
@@ -111,7 +112,10 @@ pub fn run() -> Result {
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| in_the_dm_list(line, &home_view))
+        // The DM list is the leftmost column: an open conversation may name
+        // @Protonn further right, as a message's author.
+        .filter(|line| in_the_dm_list(line, &home_view))
+        .min_by_key(|line| line.x)
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     screen::click(window, x, y);
@@ -204,7 +208,10 @@ pub fn image() -> Result {
     home_view.save(&captures.join("image-home.bmp"));
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| in_the_dm_list(line, &home_view))
+        // The DM list is the leftmost column: an open conversation may name
+        // @Protonn further right, as a message's author.
+        .filter(|line| in_the_dm_list(line, &home_view))
+        .min_by_key(|line| line.x)
         .ok_or_else(|| {
             format!(
                 "no \"{CONVERSATION}\" row in the DM list; see {}",
@@ -392,7 +399,10 @@ pub fn edit() -> Result {
     let home_view = screen::capture(window)?;
     let row = screen::read_text(&home_view)?
         .into_iter()
-        .find(|line| in_the_dm_list(line, &home_view))
+        // The DM list is the leftmost column: an open conversation may name
+        // @Protonn further right, as a message's author.
+        .filter(|line| in_the_dm_list(line, &home_view))
+        .min_by_key(|line| line.x)
         .ok_or_else(|| format!("no \"{CONVERSATION}\" row in the DM list"))?;
     let (x, y) = row.center();
     // Opening a conversation focuses its message box.
@@ -731,6 +741,52 @@ pub(crate) fn changed(a: &screen::Capture, b: &screen::Capture, (left, top, righ
         }
     }
     f64::from(differ) / f64::from(((right - left) * (bottom - top)).max(1))
+}
+
+/// The side of the squares [`lively`] marks.
+const SQUARE: i32 = 32;
+
+/// The squares of `area` in which anything changed from `a` to `b`, and
+/// those around them: an animated picture changes other pixels at its edge
+/// in each frame. By their column and row from the area's corner.
+fn lively(a: &screen::Capture, b: &screen::Capture, (left, top, right, bottom): (i32, i32, i32, i32)) -> HashSet<(i32, i32)> {
+    let mut squares = HashSet::new();
+    for y in top..bottom {
+        for x in left..right {
+            if a.pixel(x, y).iter().zip(b.pixel(x, y)).any(|(a, b)| a.abs_diff(b) > 24) {
+                let (column, row) = ((x - left) / SQUARE, (y - top) / SQUARE);
+                for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+                    squares.insert((column + dx, row + dy));
+                }
+            }
+        }
+    }
+    squares
+}
+
+/// [`changed`] outside the squares `skip` marks, and the share of `area`
+/// they cover.
+fn changed_except(
+    a: &screen::Capture,
+    b: &screen::Capture,
+    (left, top, right, bottom): (i32, i32, i32, i32),
+    skip: &HashSet<(i32, i32)>,
+) -> (f64, f64) {
+    let (mut differ, mut counted, mut skipped) = (0u32, 0u32, 0u32);
+    for y in top..bottom {
+        for x in left..right {
+            if skip.contains(&((x - left) / SQUARE, (y - top) / SQUARE)) {
+                skipped += 1;
+                continue;
+            }
+            counted += 1;
+            differ += u32::from(a.pixel(x, y).iter().zip(b.pixel(x, y)).any(|(a, b)| a.abs_diff(b) > 24));
+        }
+    }
+    (
+        f64::from(differ) / f64::from(counted.max(1)),
+        f64::from(skipped) / f64::from((counted + skipped).max(1)),
+    )
 }
 
 /// Whether `line` is the empty message box of the @Protonn conversation.
@@ -1591,8 +1647,14 @@ fn over_the_window() -> Result {
     }
 
     // The wheel does not reach what is under the shade: the conversation
-    // stays where it was, and the menu open.
+    // stays where it was, and the menu open. What changes with nothing done,
+    // such as an animated picture in the conversation, is not the wheel's
+    // doing, so the squares it is in are left out.
     let above = (field.x, shown.height / 8, close.right, heading.y - 60);
+    thread::sleep(Duration::from_secs(2));
+    let still = screen::capture(window)?;
+    dialog.saved(&still, "menu-still.bmp");
+    let lively = lively(&shown, &still, above);
     screen::scroll(window, conversation, (above.1 + above.3) / 2, 6);
     thread::sleep(Duration::from_secs(2));
     let held = screen::capture(window)?;
@@ -1601,7 +1663,13 @@ fn over_the_window() -> Result {
     if !shows(&held_lines, "Fingerprint") || !shows(&held_lines, "Share") {
         return Err(format!("the wheel under the menu's shade closed it; see {path}"));
     }
-    let moved = changed(&shown, &held, above);
+    let (moved, left_out) = changed_except(&still, &held, above, &lively);
+    if left_out > 0.8 {
+        return Err(format!(
+            "{:.0}% of the conversation changed with nothing done, too much to tell whether the wheel moved it; see {path}",
+            left_out * 100.0
+        ));
+    }
     if moved > 0.02 {
         return Err(format!(
             "the conversation moved under the menu's shade ({:.1}% of it changed); see {path}",
@@ -1609,8 +1677,9 @@ fn over_the_window() -> Result {
         ));
     }
     println!(
-        "The wheel under the shade changes nothing ({:.2}% of the conversation differs).",
-        moved * 100.0
+        "The wheel under the shade changes nothing ({:.2}% of the conversation differs, {:.0}% left out as changing by itself).",
+        moved * 100.0,
+        left_out * 100.0
     );
 
     // The title bar still works: Windows is told the same as before.
@@ -1645,11 +1714,12 @@ fn over_the_window() -> Result {
 /// server (read only: only its icon in the server list is clicked) and
 /// checks that no button in its composer's row is the lock drawn at `lock`
 /// in `dm`. A channel the account cannot write in has no composer, so the
-/// servers below are tried, up to six.
+/// servers below are tried, up to twelve: many open on an announcement
+/// channel.
 fn no_lock_in_a_server(phoenix: &Phoenix, captures: &Path, dm: &screen::Capture, lock: (i32, i32)) -> Result {
     /// A picture as alike as this is the same button.
     const SAME: f64 = 0.8;
-    const SERVERS: usize = 6;
+    const SERVERS: usize = 12;
     // The DM's other buttons tell how alike different pictures can be.
     let (field, buttons) = composer_row(dm)?;
     let others = buttons[..buttons.len().saturating_sub(1)]

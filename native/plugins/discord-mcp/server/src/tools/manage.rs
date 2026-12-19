@@ -369,11 +369,12 @@ pub(super) fn add(tools: &mut Tools) {
                 return Err("Give name and file to add an emoji.".to_owned());
             };
             let kind = image_kind(file).ok_or("The image must be a PNG, JPEG, GIF or WebP.")?;
-            let size = fs::metadata(file).ok().filter(fs::Metadata::is_file).ok_or_else(|| format!("There is no file at {file}."))?.len();
+            let path = super::files::sendable(context, file)?;
+            let size = fs::metadata(&path).ok().filter(fs::Metadata::is_file).ok_or_else(|| format!("There is no file at {file}."))?.len();
             if size > MAX_EMOJI as u64 {
                 return Err("An emoji's image is at most 256 KiB.".to_owned());
             }
-            let bytes = fs::read(file).map_err(|error| format!("{file} cannot be read ({error})."))?;
+            let bytes = fs::read(&path).map_err(|error| format!("{file} cannot be read ({error})."))?;
             let image = format!("data:image/{kind};base64,{}", json::base64(&bytes));
             Ok(named(context.discord("POST", &emojis, &[], Some(json!({ "name": name, "image": image })))?))
         },

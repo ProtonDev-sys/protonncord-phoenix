@@ -4,6 +4,13 @@
 //! Both `get_interface` / manifest capability checks and `protoncord.features`
 //! draw from [`INTERFACES`], so roadmap interfaces are reported as
 //! `PC_FEATURE_UNSUPPORTED` and return `PC_UNSUPPORTED` on lookup consistently.
+//!
+//! An implemented interface this Discord build has no place for is reported
+//! as `PC_FEATURE_UNAVAILABLE`, with why, but is still handed out: a Discord
+//! update that breaks one feature must not stop every plugin that touches
+//! it. What a plugin registers there waits, and what it asks of a missing
+//! place answers `PC_UNSUPPORTED`. [`note_missing`] keeps what each plugin
+//! runs without, for its page.
 
 use super::generation::catch_plugin_status;
 use crate::{
@@ -47,7 +54,12 @@ use protoncord_phoenix_api::{
     SHORTCUTS_INTERFACE_NAME, SHORTCUTS_INTERFACE_VERSION,
     UPLOADS_INTERFACE_NAME, UPLOADS_INTERFACE_VERSION,
 };
-use std::{ffi::c_void, mem::size_of};
+use std::{
+    collections::BTreeMap,
+    ffi::c_void,
+    mem::size_of,
+    sync::{Mutex, PoisonError},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveInterface {
@@ -89,6 +101,53 @@ pub(crate) enum LiveInterface {
     Lists,
     Overlay,
     Shortcuts,
+}
+
+impl LiveInterface {
+    /// What a plugin does with the interface, in a few words, for the log
+    /// and the plugin's page when this build cannot do it.
+    pub(crate) fn feature(self) -> &'static str {
+        match self {
+            Self::Window => "window border",
+            Self::Settings => "settings page",
+            Self::Features => "feature list",
+            Self::Tasks => "background tasks",
+            Self::Storage => "storage",
+            Self::Secrets => "secrets",
+            Self::Messaging => "messaging",
+            Self::Translation => "translation",
+            Self::Quests => "quests",
+            Self::Spotify => "Spotify",
+            Self::BlockedMessages => "blocked messages",
+            Self::Net => "network",
+            Self::Desktop => "desktop",
+            Self::Devices => "devices",
+            Self::Requests => "request rules",
+            Self::Send => "send rules",
+            Self::Client => "client tweaks",
+            Self::Expressions => "emoji, GIFs and stickers",
+            Self::Render => "message rendering",
+            Self::Theme => "theme colours",
+            Self::Menus => "menus",
+            Self::Events => "events",
+            Self::Commands => "slash commands",
+            Self::Header => "channel header",
+            Self::Profiles => "profiles",
+            Self::Navigation => "navigation",
+            Self::Presence => "presence",
+            Self::Sound => "sounds",
+            Self::Uploads => "uploads",
+            Self::Chat => "chat",
+            Self::Actions => "actions",
+            Self::Audio => "notification sounds",
+            Self::Channels => "channels",
+            Self::Account => "account",
+            Self::MemberList => "member list",
+            Self::Lists => "lists",
+            Self::Overlay => "overlay",
+            Self::Shortcuts => "shortcuts",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -338,13 +397,16 @@ const INTERFACES: &[InterfaceSpec] = &[
 ];
 
 /// Result of resolving an interface name against [`INTERFACES`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InterfaceLookup {
     Live {
         kind: LiveInterface,
+        name: &'static str,
         capability: &'static str,
         version: u32,
-        available: bool,
+        /// Why this build cannot do what the interface is for, when it
+        /// cannot: what `protoncord.features` says of it.
+        missing: Option<String>,
     },
     /// Known roadmap interface not implemented in this host ABI.
     Unsupported,
@@ -371,10 +433,37 @@ pub(crate) fn lookup_interface(name: &str, has_window: bool) -> InterfaceLookup 
     };
     InterfaceLookup::Live {
         kind,
+        name: spec.name,
         capability: spec.capability,
         version,
-        available: interface_availability(kind, has_window).is_ok(),
+        missing: interface_availability(kind, has_window).err(),
     }
+}
+
+/// What each running plugin has asked for that this build lacks, by plugin
+/// ID, in the order it first asked.
+static MISSING: Mutex<BTreeMap<String, Vec<&'static str>>> = Mutex::new(BTreeMap::new());
+
+/// Keeps that `plugin` runs without `feature`. True the first time, so the
+/// caller says so once.
+pub(crate) fn note_missing(plugin: &str, feature: &'static str) -> bool {
+    let mut missing = MISSING.lock().unwrap_or_else(PoisonError::into_inner);
+    let features = missing.entry(plugin.to_owned()).or_default();
+    if features.contains(&feature) {
+        return false;
+    }
+    features.push(feature);
+    true
+}
+
+/// What `plugin` runs without on this build, for its page.
+pub(crate) fn missing(plugin: &str) -> Vec<&'static str> {
+    MISSING.lock().unwrap_or_else(PoisonError::into_inner).get(plugin).cloned().unwrap_or_default()
+}
+
+/// Forgets what `plugin` ran without, as it stops or starts over.
+pub(crate) fn forget_missing(plugin: &str) {
+    MISSING.lock().unwrap_or_else(PoisonError::into_inner).remove(plugin);
 }
 
 fn interface_availability(kind: LiveInterface, has_window: bool) -> Result<(), String> {
@@ -693,9 +782,10 @@ mod tests {
                         lookup_interface(spec.name, true),
                         InterfaceLookup::Live {
                             kind,
+                            name: spec.name,
                             capability: spec.capability,
                             version,
-                            available: interface_availability(kind, true).is_ok(),
+                            missing: interface_availability(kind, true).err(),
                         }
                     );
                 }
@@ -708,5 +798,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_interface_this_build_has_no_place_for_is_found_with_why() {
+        // No Phoenix is patched in a unit test, so the settings page was
+        // never found: the interface is still there, with the reason
+        // `protoncord.features` gives.
+        let InterfaceLookup::Live { kind, missing, .. } = lookup_interface(SETTINGS_INTERFACE_NAME, true) else {
+            panic!("the settings interface is implemented");
+        };
+        assert_eq!(kind, LiveInterface::Settings);
+        let reason = missing.expect("no settings page in a unit test");
+        assert!(!reason.is_empty());
+        assert_eq!(interface_availability(kind, true), Err(reason));
+        for name in [TRANSLATION_INTERFACE_NAME, QUESTS_INTERFACE_NAME, MENUS_INTERFACE_NAME, MESSAGING_INTERFACE_NAME] {
+            assert!(
+                matches!(lookup_interface(name, true), InterfaceLookup::Live { missing: Some(_), .. }),
+                "{name}"
+            );
+        }
+        // Those that need nothing of Phoenix's say nothing is missing.
+        assert!(matches!(
+            lookup_interface(STORAGE_INTERFACE_NAME, false),
+            InterfaceLookup::Live { missing: None, .. }
+        ));
+    }
+
+    #[test]
+    fn what_a_plugin_runs_without_is_kept_once_until_forgotten() {
+        let plugin = "test.features.missing";
+        assert!(missing(plugin).is_empty());
+        assert!(note_missing(plugin, "settings page"));
+        assert!(!note_missing(plugin, "settings page"));
+        assert!(note_missing(plugin, "menus"));
+        assert_eq!(missing(plugin), ["settings page", "menus"]);
+        assert!(missing("test.features.other").is_empty());
+        forget_missing(plugin);
+        assert!(missing(plugin).is_empty());
+        assert!(note_missing(plugin, "settings page"));
+        forget_missing(plugin);
     }
 }

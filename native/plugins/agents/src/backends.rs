@@ -7,13 +7,101 @@
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-/// How hard a model thinks, as the page names it and as the backends take
-/// it: quick answers come soonest.
-pub const EFFORTS: &[(&str, &str)] = &[("Quick", "low"), ("Balanced", "medium"), ("Deep", "high")];
+/// How hard a model thinks, as the backends take it, least first. Each
+/// backend takes some of them, and a tool's may differ by model.
+pub const LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
-/// The effort `word` names, as the backends take it; low for anything else.
+/// The level `word` names; low for anything else, as askers kept before
+/// there was a choice answered.
 pub fn effort(word: &str) -> &'static str {
-    EFFORTS.iter().map(|(_, effort)| *effort).find(|effort| *effort == word).unwrap_or("low")
+    level(word).unwrap_or("low")
+}
+
+/// The level `word` names, if it is one.
+pub fn level(word: &str) -> Option<&'static str> {
+    LEVELS.iter().copied().find(|level| *level == word)
+}
+
+/// A level as the page names it.
+pub fn level_name(level: &str) -> &'static str {
+    match level {
+        "none" => "None",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra high",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        "persistent" => "Persistent",
+        _ => "",
+    }
+}
+
+fn rank(level: &str) -> usize {
+    LEVELS.iter().position(|known| *known == level).unwrap_or(0)
+}
+
+/// The levels `model` of `backend` takes, least first; `listed` is what its
+/// tool listed for it, where it lists them, empty for a model it lists with
+/// none. None for one that thinks as it does.
+pub fn levels(backend: Backend, model: &str, listed: Option<&[&'static str]>) -> Vec<&'static str> {
+    let model = if model.is_empty() { backend.default_model() } else { model };
+    let listed = listed.map(<[&str]>::to_vec);
+    let mut levels = match backend {
+        // Claude Code's own `--effort`.
+        Backend::ClaudeCode => vec!["low", "medium", "high", "xhigh", "max"],
+        // Codex lists each model's, and the Antigravity CLI a model for
+        // each of its levels.
+        Backend::Codex | Backend::AntigravityCli => listed.unwrap_or_else(|| vec!["low", "medium", "high"]),
+        Backend::GrokCli | Backend::Xai => Vec::new(),
+        Backend::Anthropic => {
+            let fifth = ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5"];
+            if fifth.iter().any(|family| model.starts_with(family)) || ["claude-opus-4-7", "claude-opus-4-8"].iter().any(|family| model.starts_with(family)) {
+                vec!["low", "medium", "high", "xhigh", "max"]
+            } else if model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6") {
+                vec!["low", "medium", "high", "max"]
+            } else if model.starts_with("claude-opus-4-5") {
+                vec!["low", "medium", "high"]
+            } else {
+                Vec::new()
+            }
+        }
+        // Only OpenAI's reasoning models take one; Codex's list knows the
+        // levels of the ones it has.
+        Backend::OpenAi if reasons(model) => listed.unwrap_or_else(|| vec!["low", "medium", "high"]),
+        Backend::OpenAi => Vec::new(),
+        // OpenRouter gives a model that reasons the nearest it takes.
+        Backend::OpenRouter => vec!["low", "medium", "high"],
+        // Gemini 2.5 thinks within a budget of tokens, made from the level;
+        // later models take a level.
+        Backend::Gemini if model.starts_with("gemini-2.5") => vec!["low", "medium", "high"],
+        Backend::Gemini if later_gemini(model) => vec!["low", "high"],
+        Backend::Gemini => Vec::new(),
+    };
+    levels.sort_by_key(|level| rank(level));
+    levels.dedup();
+    levels
+}
+
+/// The level of `levels` to use for `chosen`: itself, else the deepest not
+/// deeper, else the least.
+pub fn fit(chosen: &'static str, levels: &[&'static str]) -> &'static str {
+    if levels.is_empty() || levels.contains(&chosen) {
+        return chosen;
+    }
+    levels.iter().rev().copied().find(|level| rank(level) <= rank(chosen)).unwrap_or(levels[0])
+}
+
+/// Whether an OpenAI model reasons: GPT-5 on, and the o-series.
+fn reasons(model: &str) -> bool {
+    let gpt = model.strip_prefix("gpt-").and_then(|rest| rest.split(['.', '-']).next()).and_then(|major| major.parse::<u32>().ok());
+    gpt.is_some_and(|major| major >= 5) || model.starts_with('o') && model[1..].starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether a Gemini model takes a thinking level: those after 2.5.
+fn later_gemini(model: &str) -> bool {
+    model.starts_with("gemini-") && !model.starts_with("gemini-1") && !model.starts_with("gemini-2")
 }
 
 /// The ways of answering, in the order the page lists them.
@@ -21,6 +109,7 @@ pub const NAMES: &[&str] = &[
     "Claude Code",
     "Codex",
     "Grok CLI",
+    "Antigravity CLI",
     "Anthropic API",
     "OpenAI API",
     "xAI API",
@@ -33,6 +122,7 @@ pub enum Backend {
     ClaudeCode,
     Codex,
     GrokCli,
+    AntigravityCli,
     Anthropic,
     OpenAi,
     Xai,
@@ -45,11 +135,12 @@ impl Backend {
         match NAMES.iter().position(|known| *known == name) {
             Some(1) => Self::Codex,
             Some(2) => Self::GrokCli,
-            Some(3) => Self::Anthropic,
-            Some(4) => Self::OpenAi,
-            Some(5) => Self::Xai,
-            Some(6) => Self::OpenRouter,
-            Some(7) => Self::Gemini,
+            Some(3) => Self::AntigravityCli,
+            Some(4) => Self::Anthropic,
+            Some(5) => Self::OpenAi,
+            Some(6) => Self::Xai,
+            Some(7) => Self::OpenRouter,
+            Some(8) => Self::Gemini,
             _ => Self::ClaudeCode,
         }
     }
@@ -64,8 +155,17 @@ impl Backend {
             Self::ClaudeCode => Some("claude"),
             Self::Codex => Some("codex"),
             Self::GrokCli => Some("grok"),
+            Self::AntigravityCli => Some("agy"),
             _ => None,
         }
+    }
+
+    /// Whether it is shown the pictures in the message asked about. The
+    /// Antigravity CLI takes only text when it is run for one question, and
+    /// letting it read the pictures as files would let it read the plugin's
+    /// other files too.
+    pub fn sees_images(self) -> bool {
+        self != Self::AntigravityCli
     }
 
     /// The environment variable its key may come from, for an API.
@@ -93,11 +193,6 @@ impl Backend {
         }
     }
 
-    /// Whether how hard it thinks can be chosen. Grok's models think as
-    /// they do: the Grok CLI ignores an effort and xAI's take none.
-    pub fn thinks(self) -> bool {
-        !matches!(self, Self::GrokCli | Self::Xai)
-    }
 }
 
 /// What keeps a tool that acts to the MCP servers the user chose: more
@@ -106,6 +201,9 @@ impl Backend {
 pub struct Kept {
     pub arguments: Vec<String>,
     pub environment: Vec<(&'static str, &'static str)>,
+    /// Whether it has the user's MCP servers at all: the Antigravity CLI's
+    /// are left out of its agent unless one is chosen.
+    pub servers: bool,
 }
 
 /// A picture in the message replied to.
@@ -151,14 +249,101 @@ pub struct Prompt {
     /// Whether a tool on this PC may run commands and the MCP servers
     /// chosen first.
     pub act: bool,
-    /// How hard it thinks: low, medium or high.
+    /// How hard it thinks: one of [`LEVELS`] the model takes.
     pub effort: &'static str,
     /// For one that acts, what keeps it to the MCP servers the user chose.
     pub servers: Kept,
     /// A number of this question's own, in the names of the files written
     /// for it: two asked at once keep theirs apart.
     pub number: u32,
+    /// The Discord tools it is given, for a tool on this PC.
+    pub discord: Option<DiscordTools>,
 }
+
+/// The name the Discord tools' server has for a tool: its tools are
+/// `mcp__protonncord__…` to Claude Code.
+pub const DISCORD: &str = "protonncord";
+
+/// The Discord tools a run is given: the tool server, started by the tool
+/// with this run's own secret, which the plugin answers with what the
+/// keyword may do in Discord.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscordTools {
+    /// The tool server's program.
+    pub program: String,
+    /// The folder it asks through.
+    pub folder: String,
+    pub secret: String,
+    /// Whether it may send any file of this PC, for one that acts: others
+    /// send only what they downloaded.
+    pub files: bool,
+    /// The plugin's data folder, where the tools run: by path, for a tool
+    /// run in a folder of its own.
+    pub home: String,
+    /// That folder, in the plugin's data folder, for a tool that reads the
+    /// server from the folder it runs in: the Grok CLI.
+    pub run_folder: String,
+}
+
+impl DiscordTools {
+    /// The variables the server is started with.
+    fn environment(&self) -> Vec<(&'static str, &str)> {
+        use protonncord_discord_mcp_service::{DOWNLOADS, FILES_VARIABLE, FOLDER_VARIABLE, SECRET_VARIABLE};
+        let mut environment = vec![(FOLDER_VARIABLE, self.folder.as_str()), (SECRET_VARIABLE, self.secret.as_str())];
+        if !self.files {
+            environment.push((FILES_VARIABLE, DOWNLOADS));
+        }
+        environment
+    }
+
+    /// The server as an `mcpServers` entry, for Claude Code.
+    fn entry(&self) -> Value {
+        let environment: serde_json::Map<String, Value> =
+            self.environment().into_iter().map(|(name, value)| (name.to_owned(), json!(value))).collect();
+        json!({ "command": self.program, "args": [], "env": environment })
+    }
+
+    /// The server as TOML for Codex's `-c` and the Grok CLI's config: its
+    /// command, and its variables as one inline table.
+    fn toml(&self) -> (String, String) {
+        let environment: Vec<String> =
+            self.environment().into_iter().map(|(name, value)| format!("{name}={}", toml_text(value))).collect();
+        (toml_text(&self.program), format!("{{{}}}", environment.join(",")))
+    }
+}
+
+/// `text` as a TOML string.
+fn toml_text(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            character if character.is_control() => quoted.push_str(&format!("\\u{:04X}", character as u32)),
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// `text` as a YAML string, for the Antigravity CLI's agent file.
+fn yaml_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''").replace(['\n', '\r'], " "))
+}
+
+/// An empty git repository, as the files and folders (named with a `/` at
+/// the end) in its `.git`.
+const GROK_REPOSITORY: &[(&str, &str)] = &[
+    ("HEAD", "ref: refs/heads/main\n"),
+    ("config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"),
+    ("objects/", ""),
+    ("refs/heads/", ""),
+];
+
+/// The Antigravity CLI's tool that reaches MCP servers.
+const AGY_SERVER_TOOL: &str = "call_mcp_tool";
 
 impl Prompt {
     fn model(&self, backend: Backend) -> String {
@@ -214,8 +399,7 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
                 body["tools"] = json!([{"type": "web_search"}]);
             }
             // Only OpenAI's reasoning models take an effort; xAI's take none.
-            let reasons = model.starts_with("gpt-5") || model.starts_with('o') && model[1..].starts_with(|c: char| c.is_ascii_digit());
-            if backend == Backend::OpenAi && reasons {
+            if backend == Backend::OpenAi && reasons(&model) {
                 body["reasoning"] = json!({"effort": prompt.effort});
             }
             let host = if backend == Backend::OpenAi { "api.openai.com" } else { "api.x.ai" };
@@ -267,8 +451,8 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
                     _ => 512,
                 };
                 body["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": budget});
-            } else if model.starts_with("gemini-") && !model.starts_with("gemini-1") && !model.starts_with("gemini-2") {
-                let level = if prompt.effort == "low" { "low" } else { "high" };
+            } else if later_gemini(&model) {
+                let level = fit(prompt.effort, &["low", "high"]);
                 body["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": level});
             }
             // The model is part of the path: only what a model's name can be.
@@ -288,12 +472,11 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
 /// The body of a Messages API request.
 pub fn anthropic_body(model: &str, system: &str, messages: &[Value], web: bool, effort: &str) -> Value {
     let mut body = json!({"model": model, "max_tokens": 4096, "system": system, "messages": messages});
-    // The fifth generation takes an effort; older models do not all take it.
-    if ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5"]
-        .iter()
-        .any(|family| model.starts_with(family))
-    {
-        body["output_config"] = json!({"effort": effort});
+    // Models from Opus 4.5 on take an effort, each some of the levels;
+    // older ones take none.
+    let levels = levels(Backend::Anthropic, model, None);
+    if let Some(effort) = level(effort).filter(|_| !levels.is_empty()) {
+        body["output_config"] = json!({"effort": fit(effort, &levels)});
     }
     if web {
         let older = model.starts_with("claude-3") || model.contains("-4-5") || model.contains("-4-1") || model.starts_with("claude-opus-4-0") || model.starts_with("claude-sonnet-4-0");
@@ -377,12 +560,73 @@ pub struct ToolRun {
     pub arguments: Vec<String>,
     pub environment: Vec<(&'static str, &'static str)>,
     pub input: Vec<u8>,
+    /// Written in the plugin's data folder for the run, by name; a name
+    /// with a `/` at the end is an empty folder.
     pub files: Vec<(String, Vec<u8>)>,
 }
 
 /// The file Claude Code reads its instructions from, in the plugin's data
 /// folder, where the tools run.
 pub const SYSTEM_FILE: &str = "answer-instructions.txt";
+
+/// Where the Antigravity CLI finds the agent it is run as, in the folder it
+/// runs in: one a question, named for it, holding the instructions and the
+/// only tools it has.
+fn agy_agent(number: u32) -> (String, String) {
+    let name = format!("protonncord-answer-{number}");
+    let file = format!(".agents/agents/{name}.md");
+    (name, file)
+}
+
+/// What a tool that may not act is told it has.
+fn what_works(prompt: &Prompt) -> &'static str {
+    match (prompt.web, prompt.discord.is_some()) {
+        (true, false) => {
+            "The only tool that works here is web search: no files, no shell, nothing else, so do not try them. Search \
+when the answer needs a fact you are not sure of."
+        }
+        (false, false) => "No tool works here, so do not try any: answer from what you are given.",
+        (true, true) => {
+            "The tools that work here are web search and the Discord tools: no files, no shell, nothing else, so do not \
+try them. Search when the answer needs a fact you are not sure of."
+        }
+        (false, true) => "The only tools that work here are the Discord tools: no files, no shell, nothing else, so do not try them.",
+    }
+}
+
+/// What the Antigravity CLI is told besides, as the Grok CLI is: what it has.
+fn agy_note(prompt: &Prompt) -> String {
+    if prompt.act { String::new() } else { format!("\n\nThis is not a coding task. {}", what_works(prompt)) }
+}
+
+/// The agent the Antigravity CLI is run as: the instructions, and its tools
+/// named one by one, none of its own besides. Unless it may act it has at
+/// most a web search and the Discord tools; one that acts has a shell and a
+/// file reader too, and the user's MCP servers only when one is chosen.
+fn agy_agent_file(prompt: &Prompt, name: &str) -> String {
+    let mut tools: Vec<&str> = if prompt.act { vec!["run_command", "command_status", "view_file"] } else { Vec::new() };
+    if prompt.web {
+        tools.push("search_web");
+        if prompt.act {
+            tools.push("read_url_content");
+        }
+    }
+    // The Discord tools' server is the agent's own, named here.
+    let servers = prompt.discord.as_ref().map_or_else(String::new, |discord| {
+        tools.push(AGY_SERVER_TOOL);
+        let environment: String =
+            discord.environment().into_iter().map(|(name, value)| format!("      {name}: {}\n", yaml_text(value))).collect();
+        format!("mcpServers:\n  - name: {DISCORD}\n    command: {}\n    args: []\n    env:\n{environment}", yaml_text(&discord.program))
+    });
+    format!(
+        "---\nname: {name}\ndescription: Writes one Discord message for the user.\ntools: [{}]\nexcludeDefaultComponents: true\n\
+inheritMcp: {}\n{servers}---\n# Answer\n{}{}\n",
+        tools.join(", "),
+        prompt.act && prompt.servers.servers,
+        prompt.system,
+        agy_note(prompt)
+    )
+}
 
 /// The variables that keep the Grok CLI from what the user set up for
 /// Claude Code and Cursor, which it loads as its own otherwise: their
@@ -403,26 +647,14 @@ pub const GROK_NO_SERVERS: &[(&str, &str)] = &[("GROK_CLAUDE_MCPS_ENABLED", "fal
 /// them: a list of tools to allow leaves them in.
 pub const GROK_SERVER_TOOLS: &str = "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources,search_tool,use_tool";
 
-/// What the Grok CLI's final message is written between. It runs a coding
-/// agent's own instructions first, which have it say what it is about to
-/// do; what it says besides the message is dropped.
-const MESSAGE_TAG: (&str, &str) = ("<message>", "</message>");
-
-/// What the Grok CLI is told besides: what it has, and where the message
-/// goes.
+/// What the Grok CLI is told besides: what it has, and that only the tagged
+/// parts of its answer count. It runs a coding agent's own instructions
+/// first, which have it say what it is about to do.
 fn grok_note(prompt: &Prompt) -> String {
-    let tools = match (prompt.act, prompt.web) {
-        (true, _) => "",
-        (false, true) => {
-            " The only tool that works here is web search: no files, no shell, nothing else, so do not try them. \
-Search when the answer needs a fact you are not sure of."
-        }
-        (false, false) => " No tool works here, so do not try any: answer from what you are given.",
-    };
-    let (open, close) = MESSAGE_TAG;
+    let tools = if prompt.act { String::new() } else { format!(" {}", what_works(prompt)) };
     format!(
-        "\n\nThis is not a coding task.{tools} Whatever you write outside {open} and {close} is thrown away: put the \
-finished message, and nothing else, between {open} and {close}, once, at the very end."
+        "\n\nThis is not a coding task.{tools} End with the tagged parts as told above, at the very end: whatever you write \
+outside them is thrown away."
     )
 }
 
@@ -542,6 +774,9 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 }
                 arguments
             };
+            // Its steps as it takes them, one event a line, to show while it
+            // works; its answer is the last.
+            arguments.push("--json".to_owned());
             arguments.extend(["-c".to_owned(), format!("web_search='{}'", if prompt.web { "live" } else { "disabled" })]);
             arguments.extend(["-c".to_owned(), format!("model_reasoning_effort='{}'", prompt.effort)]);
             if !prompt.model.is_empty() {
@@ -597,8 +832,47 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
             blocks.extend(prompt.images.iter().map(|image| json!({"type": "image", "mimeType": image.media_type, "data": image.base64()})));
             ToolRun { arguments, environment, input: Vec::new(), files: vec![(name, Value::Array(blocks).to_string().into_bytes())] }
         }
+        Backend::AntigravityCli => {
+            let (agent, file) = agy_agent(prompt.number);
+            // Ended a little before the plugin gives up on it, so that what
+            // it wrote is still read.
+            let timeout = if prompt.act { "1780s" } else { "160s" };
+            let mut arguments = owned(&[
+                "--agent",
+                &agent,
+                "--disable-slash-commands",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--print-timeout",
+                timeout,
+                "--effort",
+                prompt.effort,
+            ]);
+            if prompt.act {
+                // Its auto mode approves each step, as the others' do.
+                arguments.extend(["--mode".to_owned(), "auto".to_owned()]);
+            }
+            arguments.extend(prompt.servers.arguments.iter().cloned());
+            if !prompt.model.is_empty() {
+                arguments.extend(["--model".to_owned(), prompt.model.clone()]);
+            }
+            // The question comes on its input, not here.
+            arguments.push("--print=".to_owned());
+            let line = json!({"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": defused(&prompt.text)}]}});
+            ToolRun {
+                arguments,
+                environment: Vec::new(),
+                input: format!("{line}\n").into_bytes(),
+                files: vec![(file, agy_agent_file(prompt, &agent).into_bytes())],
+            }
+        }
         _ => return None,
     };
+    if let Some(discord) = &prompt.discord {
+        give_discord(backend, prompt, discord, &mut run);
+    }
     // A model's name is one plain word; anything else would be more than a
     // name on the command line.
     if !prompt.model.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/' | b':' | b'[' | b']')) {
@@ -606,6 +880,98 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
     }
     run.arguments.shrink_to_fit();
     Some(run)
+}
+
+/// Gives a run its Discord tools: the tool server, which the tool starts
+/// with the run's own secret, and its tools allowed, as nobody is there to
+/// approve each call. What they may do is the plugin's to say, from what
+/// the keyword may do in Discord.
+fn give_discord(backend: Backend, prompt: &Prompt, discord: &DiscordTools, run: &mut ToolRun) {
+    let arguments = &mut run.arguments;
+    match backend {
+        Backend::ClaudeCode => {
+            // Beside the servers it has, or for one kept from the user's,
+            // the only one: `--strict-mcp-config` takes this file's.
+            let name = format!("discord-{}.json", prompt.number);
+            run.files.push((name.clone(), json!({ "mcpServers": { DISCORD: discord.entry() } }).to_string().into_bytes()));
+            arguments.extend(["--mcp-config".to_owned(), name]);
+            let tools = format!("mcp__{DISCORD}");
+            match arguments.iter().position(|argument| argument == "--allowedTools") {
+                Some(at) => arguments[at + 1] = format!("{},{tools}", arguments[at + 1]),
+                None => arguments.extend(["--allowedTools".to_owned(), tools]),
+            }
+        }
+        Backend::Codex => {
+            let (command, environment) = discord.toml();
+            let server = format!("mcp_servers.{DISCORD}");
+            let settings = [
+                format!("{server}.command={command}"),
+                format!("{server}.args=[]"),
+                format!("{server}.env={environment}"),
+                format!("{server}.default_tools_approval_mode=\"approve\""),
+            ];
+            // Before the `-` that says the question comes on its input.
+            let at = arguments.len().saturating_sub(1);
+            arguments.splice(at..at, settings.into_iter().flat_map(|setting| ["-c".to_owned(), setting]));
+        }
+        Backend::GrokCli => {
+            // Run in a folder of its own, whose config names the server: a
+            // run can give the Grok CLI a server no other way. It starts a
+            // folder's servers only once told to trust it.
+            let folder = if discord.run_folder.is_empty() { format!("grok-{}", prompt.number) } else { discord.run_folder.clone() };
+            let (command, environment) = discord.toml();
+            let config = format!("[mcp_servers.{DISCORD}]\ncommand = {command}\nargs = []\nenabled = true\nenv = {environment}\n");
+            run.files.push((format!("{folder}/.grok/config.toml"), config.into_bytes()));
+            // A repository of its own, empty: the Grok CLI trusts the whole
+            // repository a folder is in, and a nested one is a workspace of
+            // its own, so its trust reaches no further than this folder.
+            for (name, bytes) in GROK_REPOSITORY {
+                run.files.push((format!("{folder}/.git/{name}"), bytes.as_bytes().to_vec()));
+            }
+            let home = std::path::Path::new(&discord.home);
+            // The question's file, by its whole path from there.
+            if let Some(at) = arguments.iter().position(|argument| argument == "--prompt-file") {
+                arguments[at + 1] = home.join(&arguments[at + 1]).display().to_string();
+            }
+            arguments.extend(["--cwd".to_owned(), home.join(&folder).display().to_string(), "--trust".to_owned()]);
+            if !prompt.act {
+                // Its tools that reach servers, in its list of tools, and
+                // kept from the user's servers by their names.
+                if let Some(at) = arguments.iter().position(|argument| argument == "--disallowed-tools") {
+                    arguments.drain(at..at + 2);
+                }
+                match arguments.iter().position(|argument| argument == "--tools") {
+                    Some(at) => arguments[at + 1] = format!("{},{GROK_SERVER_TOOLS}", arguments[at + 1]),
+                    None => arguments.extend(["--tools".to_owned(), GROK_SERVER_TOOLS.to_owned()]),
+                }
+                arguments.extend(prompt.servers.arguments.iter().cloned());
+            }
+            arguments.extend(["--allow".to_owned(), format!("mcp__{DISCORD}")]);
+        }
+        Backend::AntigravityCli => {
+            // The agent's own file names the server; its calls are allowed.
+            let allow = json!(format!("mcp({DISCORD}/*)"));
+            match arguments.iter().position(|argument| argument == "--settings") {
+                Some(at) => {
+                    let mut settings: Value = serde_json::from_str(&arguments[at + 1]).unwrap_or_else(|_| json!({}));
+                    if !settings["permissions"].is_object() {
+                        settings["permissions"] = json!({});
+                    }
+                    match settings["permissions"]["allow"].as_array_mut() {
+                        Some(allowed) => allowed.push(allow),
+                        None => settings["permissions"]["allow"] = json!([allow]),
+                    }
+                    arguments[at + 1] = settings.to_string();
+                }
+                None => {
+                    // Before `--print=`, which ends them.
+                    let at = arguments.len().saturating_sub(1);
+                    arguments.splice(at..at, ["--settings".to_owned(), json!({"permissions": {"allow": [allow]}}).to_string()]);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Claude Code's input: one user message, the pictures first.
@@ -621,10 +987,9 @@ fn claude_input(prompt: &Prompt) -> Vec<u8> {
 }
 
 /// The Grok CLI's answer, from the events it printed, one a line: what it
-/// wrote last, after its last tool call, and of that what is between the
-/// message's tags when it wrote them. A run that did not finish prints no
-/// `result`; one that finished on a tool call wrote no answer, only what
-/// it was about to do.
+/// wrote last, after its last tool call, its tags read later like every
+/// agent's. A run that did not finish prints no `result`; one that finished
+/// on a tool call wrote no answer, only what it was about to do.
 fn grok_answer(output: &str) -> Result<String, &'static str> {
     let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
     match events.iter().rfind(|event| event["type"] == "result") {
@@ -641,15 +1006,78 @@ fn grok_answer(output: &str) -> Result<String, &'static str> {
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
         .collect();
-    let (open, close) = MESSAGE_TAG;
-    let message = match said.rfind(open) {
-        Some(at) => {
-            let inside = &said[at + open.len()..];
-            inside.find(close).map_or(inside, |end| &inside[..end])
-        }
-        None => &said,
+    if said.trim().is_empty() { Err("it wrote no answer") } else { Ok(said.trim().to_owned()) }
+}
+
+/// The Antigravity CLI's answer, from the events it printed, one a line:
+/// what it wrote after its last tool step. Its whole response also has what
+/// it said before searching, which is not the answer.
+fn agy_answer(output: &str) -> Result<String, String> {
+    let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let Some(result) = events.iter().rfind(|event| event["event"] == "result").map(|event| &event["result"]) else {
+        return Err("it stopped before it answered".into());
     };
-    if message.trim().is_empty() { Err("it wrote no answer") } else { Ok(message.trim().to_owned()) }
+    if result["status"] != "SUCCESS" {
+        let why = result["error"].as_str().filter(|why| !why.is_empty()).unwrap_or("it ended with an error");
+        return Err(why.chars().take(200).collect());
+    }
+    let steps: Vec<&Value> = events.iter().filter(|event| event["event"] == "step_update").map(|event| &event["step_update"]).collect();
+    let last_tool = steps.iter().filter(|step| step["step_type"] == "tool").filter_map(|step| step["step_index"].as_u64()).max();
+    let said: String = steps
+        .iter()
+        .filter(|step| step["step_type"] == "agent_response" && step["step_index"].as_u64().is_some_and(|at| last_tool.is_none_or(|tool| at > tool)))
+        .filter_map(|step| step["text_delta"].as_str())
+        .collect();
+    let said = if said.trim().is_empty() && last_tool.is_none() { result["response"].as_str().unwrap_or_default().to_owned() } else { said };
+    if said.trim().is_empty() { Err("it wrote no answer".into()) } else { Ok(said.trim().to_owned()) }
+}
+
+/// Codex's answer, from the events it printed (`--json`), one a line: its
+/// final message. Without events, what it printed is the answer, or empty
+/// for one that failed, which its error output says.
+fn codex_answer(output: &str) -> Result<String, String> {
+    let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    if events.is_empty() {
+        return Ok(output.trim().to_owned());
+    }
+    let messages: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "item.completed" && event["item"]["type"] == "agent_message")
+        .map(|event| &event["item"])
+        .collect();
+    // Its last message is the answer; what it said before its steps is not.
+    let last = messages.iter().rfind(|item| item["phase"] == "final_answer").or_else(|| messages.last());
+    if let Some(text) = last.and_then(|item| item["text"].as_str()).filter(|text| !text.trim().is_empty()) {
+        return Ok(text.trim().to_owned());
+    }
+    match events.iter().rfind(|event| event["type"] == "turn.failed" || event["type"] == "error") {
+        Some(failed) => {
+            let why = failed["error"]["message"].as_str().or_else(|| failed["message"].as_str()).unwrap_or("it ended with an error");
+            Err(why.chars().take(200).collect())
+        }
+        None => Err("it wrote no answer".into()),
+    }
+}
+
+/// The conversation the Antigravity CLI kept of a run, to delete: it keeps
+/// every one, and has no switch not to.
+pub fn kept_conversation(backend: Backend, output: &[u8]) -> Option<String> {
+    if backend != Backend::AntigravityCli {
+        return None;
+    }
+    let text = String::from_utf8_lossy(output);
+    let id = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|event| event["conversation_id"].as_str().or_else(|| event[event["event"].as_str()?]["conversation_id"].as_str()).map(str::to_owned))?;
+    let plain = !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+    plain.then_some(id)
+}
+
+/// Whether a file written for a run stays once it ends: Claude Code's
+/// instructions do; the question, its pictures and an agent made for it go.
+pub fn stays(name: &str) -> bool {
+    name == SYSTEM_FILE
 }
 
 /// Why a tool on this PC failed, from what it complained of: the last line
@@ -697,6 +1125,8 @@ pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> R
             Err(why) if errors.trim().is_empty() => return Err(format!("Grok CLI: {why}")),
             Err(why) => return Err(format!("Grok CLI: {why}: {}", complaint())),
         },
+        Backend::AntigravityCli => agy_answer(&output).map_err(|why| format!("Antigravity CLI: {why}"))?,
+        Backend::Codex => codex_answer(&output).map_err(|why| format!("Codex: {why}"))?,
         _ => output.trim().to_owned(),
     };
     if text.trim().is_empty() {
@@ -724,7 +1154,34 @@ mod tests {
             effort: "low",
             servers: Kept::default(),
             number: 7,
+            discord: None,
         }
+    }
+
+    #[test]
+    fn each_backend_offers_the_levels_it_takes() {
+        assert_eq!(levels(Backend::ClaudeCode, "", None), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(levels(Backend::Codex, "gpt-6-luna", Some(&["xhigh", "low"])), ["low", "xhigh"]);
+        assert_eq!(levels(Backend::Codex, "", None), ["low", "medium", "high"]);
+        assert!(levels(Backend::AntigravityCli, "gemini-pro-orchestrator", Some(&[])).is_empty());
+        assert!(levels(Backend::GrokCli, "", None).is_empty());
+        assert_eq!(levels(Backend::Anthropic, "", None).len(), 5);
+        assert_eq!(levels(Backend::Anthropic, "claude-sonnet-4-6", None), ["low", "medium", "high", "max"]);
+        assert!(levels(Backend::Anthropic, "claude-haiku-4-5", None).is_empty());
+        assert_eq!(levels(Backend::OpenAi, "gpt-6.2-sol", None), ["low", "medium", "high"]);
+        assert!(levels(Backend::OpenAi, "gpt-4o", None).is_empty());
+        assert_eq!(levels(Backend::Gemini, "gemini-4-neon", None), ["low", "high"]);
+        assert_eq!(levels(Backend::Gemini, "", None), ["low", "medium", "high"], "gemini-2.5-flash takes a budget");
+        // A level a model does not take becomes the nearest it does.
+        assert_eq!(fit("xhigh", &["low", "medium", "high"]), "high");
+        assert_eq!(fit("medium", &["low", "high"]), "low");
+        assert_eq!(fit("none", &["low", "high"]), "low");
+        assert_eq!(fit("max", &[]), "max");
+        assert_eq!(effort("ultra"), "ultra");
+        assert_eq!(effort(""), "low");
+        assert_eq!(level_name("xhigh"), "Extra high");
+        let xhigh: Value = anthropic_body("claude-opus-4-6", "s", &[], false, "xhigh");
+        assert_eq!(xhigh["output_config"]["effort"], "high", "4.6 takes no xhigh");
     }
 
     #[test]
@@ -850,7 +1307,7 @@ mod tests {
         let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
         let text = blocks[0]["text"].as_str().unwrap();
         assert!(text.starts_with("Be short.\n\nwho is this") && text.contains("only tool that works here is web search"));
-        assert!(text.ends_with("between <message> and </message>, once, at the very end."));
+        assert!(text.ends_with("whatever you write outside them is thrown away."));
         assert_eq!(blocks[1], json!({"type": "image", "mimeType": "image/png", "data": "AQID"}));
 
         let without = tool_run(Backend::GrokCli, &prompt(false)).unwrap();
@@ -879,7 +1336,7 @@ mod tests {
 
     #[test]
     fn a_tool_that_may_act_has_its_tools_and_its_own_review() {
-        let servers = Kept { arguments: vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()], environment: Vec::new() };
+        let servers = Kept { arguments: vec!["--restricted".to_owned(), "--strict-mcp-config".to_owned()], environment: Vec::new(), servers: false };
         let acting = |backend, web| tool_run(backend, &Prompt { act: true, servers: servers.clone(), ..prompt(web) }).unwrap();
         let claude = acting(Backend::ClaudeCode, false);
         let joined = claude.arguments.join(" ");
@@ -895,18 +1352,124 @@ mod tests {
         let codex = acting(Backend::Codex, true).arguments.join(" ");
         assert!(codex.contains("--approve-for-me") && !codex.contains("--ignore-user-config") && !codex.contains("--disable shell_tool"));
         // The Grok CLI keeps its tools, and its MCP servers as it was told.
-        let kept = Kept { arguments: vec!["--deny".to_owned(), "mcp__other".to_owned()], environment: Vec::new() };
+        let kept = Kept { arguments: vec!["--deny".to_owned(), "mcp__other".to_owned()], environment: Vec::new(), servers: false };
         let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: kept, ..prompt(false) }).unwrap();
         let joined = grok.arguments.join(" ");
         assert!(joined.contains("--permission-mode auto --output-format stream-json --deny mcp__other --disable-web-search"));
         assert!(!grok.arguments.contains(&"--tools".to_owned()) && !grok.arguments.contains(&"--no-subagents".to_owned()));
         assert_eq!(grok.environment.len(), 8, "the user's instructions, skills and hooks for other tools stay out");
         assert!(!grok.environment.iter().any(|(name, _)| name.contains("MCPS")));
-        let none = Kept { arguments: vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()], environment: GROK_NO_SERVERS.to_vec() };
+        let none = Kept { arguments: vec!["--disallowed-tools".to_owned(), GROK_SERVER_TOOLS.to_owned()], environment: GROK_NO_SERVERS.to_vec(), servers: false };
         let grok = tool_run(Backend::GrokCli, &Prompt { act: true, servers: none, ..prompt(true) }).unwrap();
         assert!(grok.environment.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")) && grok.environment.len() == 10);
         let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
         assert!(!blocks[0]["text"].as_str().unwrap().contains("tool works here"));
+    }
+
+    fn discord() -> DiscordTools {
+        DiscordTools {
+            program: r"C:\P\plugins\protonncord.agents\protonncord-discord-mcp.exe".into(),
+            folder: r"C:\P\data\protonncord.agents\discord".into(),
+            secret: "s".repeat(43),
+            files: false,
+            home: r"C:\P\data\protonncord.agents".into(),
+            run_folder: "grok-2".into(),
+        }
+    }
+
+    #[test]
+    fn every_tool_on_this_pc_is_given_the_discord_tools_with_its_runs_secret() {
+        let given = |backend, act, web| tool_run(backend, &Prompt { act, discord: Some(discord()), ..prompt(web) }).unwrap();
+        let secret = discord().secret;
+
+        // Claude Code: a config file of its own, its tools allowed, as
+        // nobody is there to approve them.
+        let claude = given(Backend::ClaudeCode, false, false);
+        assert!(claude.arguments.windows(2).any(|pair| pair == ["--mcp-config", "discord-7.json"]));
+        let (_, config) = claude.files.iter().find(|(name, _)| name == "discord-7.json").unwrap();
+        assert!(!stays("discord-7.json"), "the secret goes with the run");
+        let config: Value = serde_json::from_slice(config).unwrap();
+        let server = &config["mcpServers"]["protonncord"];
+        assert_eq!(server["command"], discord().program);
+        assert_eq!(server["args"], json!([]));
+        assert_eq!(server["env"]["PROTONNCORD_DISCORD_MCP_DIR"], discord().folder);
+        assert_eq!(server["env"]["PROTONNCORD_DISCORD_MCP_SECRET"], secret);
+        assert_eq!(server["env"]["PROTONNCORD_DISCORD_MCP_FILES"], "downloads", "one that does not act sends only what it downloaded");
+        let joined = claude.arguments.join(" ");
+        assert!(joined.contains("--restricted --strict-mcp-config") && joined.contains("--allowedTools mcp__protonncord"));
+        assert!(!joined.contains(&secret), "the secret is not on the command line");
+        let searching = given(Backend::ClaudeCode, false, true).arguments.join(" ");
+        assert!(searching.contains("--allowedTools WebSearch,mcp__protonncord"));
+        let acting = Prompt { act: true, discord: Some(DiscordTools { files: true, ..discord() }), ..prompt(false) };
+        let acting = tool_run(Backend::ClaudeCode, &acting).unwrap();
+        let (_, config) = acting.files.iter().find(|(name, _)| name == "discord-7.json").unwrap();
+        assert!(!String::from_utf8_lossy(config).contains("PROTONNCORD_DISCORD_MCP_FILES"), "one that acts sends any file");
+
+        // Codex: the server in settings, before the `-` that says the
+        // question is on its input, its tools approved.
+        let codex = given(Backend::Codex, false, false);
+        assert_eq!(codex.arguments.last().unwrap(), "-");
+        let joined = codex.arguments.join(" ");
+        assert!(joined.contains(r#"-c mcp_servers.protonncord.command="C:\\P\\plugins\\protonncord.agents\\protonncord-discord-mcp.exe""#));
+        assert!(joined.contains("-c mcp_servers.protonncord.args=[]"));
+        assert!(joined.contains(&format!(
+            r#"-c mcp_servers.protonncord.env={{PROTONNCORD_DISCORD_MCP_DIR="C:\\P\\data\\protonncord.agents\\discord",PROTONNCORD_DISCORD_MCP_SECRET="{secret}",PROTONNCORD_DISCORD_MCP_FILES="downloads"}}"#
+        )));
+        assert!(joined.contains(r#"-c mcp_servers.protonncord.default_tools_approval_mode="approve""#));
+        assert!(joined.contains("--ignore-user-config"), "none of the user's own servers");
+
+        // The Grok CLI: run in a folder of its own, whose config names the
+        // server; its tools that reach servers are back, the user's own
+        // servers kept out by name.
+        let kept = Kept { arguments: vec!["--deny".into(), "mcp__mine".into()], environment: GROK_NO_SERVERS.to_vec(), servers: false };
+        let grok = tool_run(Backend::GrokCli, &Prompt { discord: Some(discord()), servers: kept, ..prompt(true) }).unwrap();
+        let (_, config) = grok.files.iter().find(|(name, _)| name == "grok-2/.grok/config.toml").unwrap();
+        let config = String::from_utf8(config.clone()).unwrap();
+        assert!(config.starts_with("[mcp_servers.protonncord]\ncommand = \"C:\\\\P\\\\plugins\\\\protonncord.agents\\\\"), "{config}");
+        assert!(config.contains("\nargs = []\nenabled = true\nenv = {PROTONNCORD_DISCORD_MCP_DIR="), "{config}");
+        // A repository of its own, so that its trust ends at the folder.
+        let made: Vec<&str> = grok.files.iter().map(|(name, _)| name.as_str()).filter(|name| name.starts_with("grok-2/.git/")).collect();
+        assert_eq!(made, ["grok-2/.git/HEAD", "grok-2/.git/config", "grok-2/.git/objects/", "grok-2/.git/refs/heads/"]);
+        assert!(grok.files.iter().filter(|(name, _)| name.ends_with('/')).all(|(_, bytes)| bytes.is_empty()));
+        let joined = grok.arguments.join(" ");
+        assert!(joined.contains(r"--prompt-file C:\P\data\protonncord.agents\question-7.json"), "{joined}");
+        assert!(joined.contains(r"--cwd C:\P\data\protonncord.agents\grok-2 --trust"), "{joined}");
+        assert!(joined.contains(&format!("--tools web_search,{GROK_SERVER_TOOLS} ")) && !joined.contains("--disallowed-tools"), "{joined}");
+        assert!(joined.ends_with("--deny mcp__mine --allow mcp__protonncord"), "{joined}");
+        assert!(grok.environment.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")), "nor Claude Code's servers");
+        let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
+        assert!(blocks[0]["text"].as_str().unwrap().contains("web search and the Discord tools"));
+        let acting = given(Backend::GrokCli, true, false).arguments.join(" ");
+        assert!(acting.contains("--cwd") && acting.ends_with("--allow mcp__protonncord") && !acting.contains("--tools"), "{acting}");
+
+        // The Antigravity CLI: the server in its agent's file, its calls
+        // allowed in settings that go before `--print=`.
+        let agy = given(Backend::AntigravityCli, false, false);
+        assert_eq!(agy.arguments.last().unwrap(), "--print=");
+        let at = agy.arguments.iter().position(|argument| argument == "--settings").unwrap();
+        assert_eq!(agy.arguments[at + 1], r#"{"permissions":{"allow":["mcp(protonncord/*)"]}}"#);
+        let agent = String::from_utf8_lossy(&agy.files[0].1).into_owned();
+        assert!(agent.contains("\ntools: [call_mcp_tool]\n"), "{agent}");
+        assert!(agent.contains(&format!(
+            "mcpServers:\n  - name: protonncord\n    command: 'C:\\P\\plugins\\protonncord.agents\\protonncord-discord-mcp.exe'\n    args: []\n    env:\n      PROTONNCORD_DISCORD_MCP_DIR: 'C:\\P\\data\\protonncord.agents\\discord'\n      PROTONNCORD_DISCORD_MCP_SECRET: '{secret}'\n"
+        )), "{agent}");
+        assert!(agent.contains("The only tools that work here are the Discord tools"));
+        // Beside the rules that keep it from the user's other servers.
+        let denied = Kept { arguments: vec!["--settings".into(), r#"{"permissions":{"deny":["mcp(x/*)"]}}"#.into()], environment: Vec::new(), servers: true };
+        let agy = tool_run(Backend::AntigravityCli, &Prompt { act: true, servers: denied, discord: Some(discord()), ..prompt(false) }).unwrap();
+        let at = agy.arguments.iter().position(|argument| argument == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&agy.arguments[at + 1]).unwrap();
+        assert_eq!(settings, json!({"permissions": {"deny": ["mcp(x/*)"], "allow": ["mcp(protonncord/*)"]}}));
+
+        // An API is given none: it has no way to start the server.
+        assert!(tool_run(Backend::Anthropic, &Prompt { discord: Some(discord()), ..prompt(false) }).is_none());
+    }
+
+    #[test]
+    fn text_in_the_tools_settings_stays_text() {
+        assert_eq!(toml_text(r#"C:\a "b""#), r#""C:\\a \"b\"""#);
+        assert_eq!(toml_text("a\nb"), r#""a\u000Ab""#);
+        assert_eq!(yaml_text("it's\nhere"), "'it''s here'");
     }
 
     #[test]
@@ -917,6 +1480,17 @@ mod tests {
         assert_eq!(read_tool(Backend::ClaudeCode, 1, failed, b""), Err("Claude Code: Not logged in".into()));
         assert_eq!(read_tool(Backend::ClaudeCode, 1, b"", b"boom\n"), Err("Claude Code: boom".into()));
         assert_eq!(read_tool(Backend::Codex, 0, b"  answer\n", b"progress"), Ok("answer".into()));
+        let events = [
+            json!({"type": "thread.started", "thread_id": "01a2"}),
+            json!({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "I'll run it.", "phase": "commentary"}}),
+            json!({"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "echo hi", "status": "in_progress"}}),
+            json!({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "ok", "phase": "final_answer"}}),
+            json!({"type": "turn.completed", "usage": {}}),
+        ];
+        let printed: String = events.iter().map(|event| format!("{event}\n")).collect();
+        assert_eq!(read_tool(Backend::Codex, 0, printed.as_bytes(), b""), Ok("ok".into()));
+        let failed = format!("{}\n{}\n", events[0], json!({"type": "turn.failed", "error": {"message": "usage limit"}}));
+        assert_eq!(read_tool(Backend::Codex, 1, failed.as_bytes(), b""), Err("Codex: usage limit".into()));
         assert_eq!(
             read_tool(Backend::Codex, 1, b"", b"ERROR: You've hit your usage limit.\n"),
             Err("Codex: ERROR: You've hit your usage limit.".into())
@@ -939,13 +1513,17 @@ mod tests {
         let plain = format!("{INIT}{}{DONE}", says("nah thats not true"));
         assert_eq!(read(plain, ""), Ok("nah thats not true".into()));
         let searched = format!("{INIT}{}{SEARCH}{}{DONE}", says("I'll check who won first."), says("<message>verstappen won</message>"));
-        assert_eq!(read(searched, ""), Ok("verstappen won".into()));
+        // Its tags are read later, as every agent's are (`context::delivery`).
+        assert_eq!(read(searched, ""), Ok("<message>verstappen won</message>".into()));
         // A tool it has not got leaves no event: what it said before and
         // after one is a single message, and the tags tell the answer.
         let run_on = says("I'll look that up.Those came back unavailable.<message>no idea tbh</message>\n");
-        assert_eq!(read(format!("{INIT}{run_on}{DONE}"), ""), Ok("no idea tbh".into()));
+        assert_eq!(
+            read(format!("{INIT}{run_on}{DONE}"), ""),
+            Ok("I'll look that up.Those came back unavailable.<message>no idea tbh</message>".into())
+        );
         let unclosed = says("Searching.<message>one\n\ntwo");
-        assert_eq!(read(format!("{INIT}{unclosed}{DONE}"), ""), Ok("one\n\ntwo".into()));
+        assert_eq!(read(format!("{INIT}{unclosed}{DONE}"), ""), Ok("Searching.<message>one\n\ntwo".into()));
 
         // It stopped at a step nobody could approve: what it said it would
         // do is not an answer.
@@ -958,5 +1536,86 @@ mod tests {
         assert_eq!(read(String::new(), "error: not signed in\n"), Err("Grok CLI: it stopped before it answered: error: not signed in".into()));
         let failed = format!("{INIT}{}{}", says("x"), "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}\n");
         assert_eq!(read(failed, ""), Err("Grok CLI: it ended with an error".into()));
+    }
+    #[test]
+    fn the_antigravity_cli_is_an_agent_with_only_the_tools_it_needs() {
+        let mut asked = prompt(true);
+        asked.text = "who is @me".into();
+        asked.model = "gemini-4-neon".into();
+        let run = tool_run(Backend::AntigravityCli, &asked).unwrap();
+        assert_eq!(
+            run.arguments,
+            [
+                "--agent", "protonncord-answer-7", "--disable-slash-commands", "--input-format", "stream-json", "--output-format",
+                "stream-json", "--print-timeout", "160s", "--effort", "low", "--model", "gemini-4-neon", "--print="
+            ]
+        );
+        // The question is on its input, its @ naming no file, and no picture.
+        let input: Value = serde_json::from_slice(&run.input).unwrap();
+        assert_eq!(input["event"], "user");
+        assert_eq!(input["message"]["content"], json!([{"type": "text", "text": "who is \u{ff20}me"}]));
+        assert!(!Backend::AntigravityCli.sees_images() && Backend::Codex.sees_images());
+        let [(file, agent)] = run.files.as_slice() else { panic!("one file: {:?}", run.files) };
+        assert_eq!(file, ".agents/agents/protonncord-answer-7.md");
+        assert!(!stays(file), "the agent made for a question goes with it");
+        let agent = String::from_utf8_lossy(agent);
+        assert!(agent.starts_with("---\nname: protonncord-answer-7\n"), "{agent}");
+        assert!(agent.contains("\ntools: [search_web]\nexcludeDefaultComponents: true\ninheritMcp: false\n---\n# Answer\nBe short."), "{agent}");
+        assert!(agent.contains("The only tool that works here is web search"));
+        let quiet = tool_run(Backend::AntigravityCli, &prompt(false)).unwrap();
+        assert!(String::from_utf8_lossy(&quiet.files[0].1).contains("\ntools: []\n"), "no search, no tools");
+
+        // One that acts has a shell and a reader, in auto mode, and the
+        // servers only when one is chosen.
+        asked.act = true;
+        asked.servers = Kept { arguments: vec!["--settings".into(), "{}".into()], environment: Vec::new(), servers: true };
+        let acting = tool_run(Backend::AntigravityCli, &asked).unwrap();
+        assert!(acting.arguments.windows(2).any(|pair| pair == ["--print-timeout", "1780s"]));
+        assert!(acting.arguments.windows(2).any(|pair| pair == ["--mode", "auto"]));
+        assert!(acting.arguments.windows(2).any(|pair| pair == ["--settings", "{}"]));
+        let agent = String::from_utf8_lossy(&acting.files[0].1).into_owned();
+        assert!(agent.contains("tools: [run_command, command_status, view_file, search_web, read_url_content]"), "{agent}");
+        assert!(agent.contains("inheritMcp: true"));
+    }
+
+    /// One step of the Antigravity CLI's, as a line.
+    fn step(index: u32, kind: &str, text: &str) -> String {
+        let mut update = json!({"conversation_id": "929bb617-5d28", "step_index": index, "state": "DONE", "step_type": kind});
+        if kind == "agent_response" {
+            update["text_delta"] = json!(text);
+        } else {
+            update["tool_name"] = json!(text);
+        }
+        format!("{}\n", json!({"event": "step_update", "step_update": update}))
+    }
+
+    #[test]
+    fn the_antigravity_clis_answer_is_what_it_wrote_after_its_last_search() {
+        let init = "{\"event\":\"init\",\"conversation_id\":\"929bb617-5d28\",\"init\":{\"tools\":[]}}\n";
+        let done = |response: &str| {
+            format!("{}\n", json!({"event": "result", "result": {"conversation_id": "929bb617-5d28", "status": "SUCCESS", "response": response}}))
+        };
+        let read = |printed: String| read_tool(Backend::AntigravityCli, 0, printed.as_bytes(), b"");
+        let searched = format!(
+            "{init}{}{}{}{}{}",
+            step(0, "user_input", ""),
+            step(1, "agent_response", "let me check.\n"),
+            step(2, "tool", "search_web"),
+            step(3, "agent_response", "it's 1.100.1"),
+            done("let me check.\nit's 1.100.1")
+        );
+        assert_eq!(read(searched.clone()), Ok("it's 1.100.1".into()));
+        assert_eq!(read(format!("{init}{}{}", step(1, "agent_response", "pong\n"), done("pong\n"))), Ok("pong".into()));
+        assert_eq!(read(format!("{init}{}", done("pong"))), Ok("pong".into()), "no steps: the response is the answer");
+        let stopped = format!("{init}{}{}{}", step(1, "agent_response", "on it"), step(2, "tool", "search_web"), done("on it"));
+        assert_eq!(read(stopped), Err("Antigravity CLI: it wrote no answer".into()));
+        let failed = format!("{init}{}\n", json!({"event": "result", "result": {"status": "ERROR", "error": "unknown agent \"x\""}}));
+        assert_eq!(read(failed), Err("Antigravity CLI: unknown agent \"x\"".into()));
+        assert_eq!(read(String::new()), Err("Antigravity CLI: it stopped before it answered".into()));
+
+        // The conversation it kept is found to delete; only a plain ID.
+        assert_eq!(kept_conversation(Backend::AntigravityCli, searched.as_bytes()), Some("929bb617-5d28".into()));
+        assert_eq!(kept_conversation(Backend::AntigravityCli, b"{\"event\":\"init\",\"conversation_id\":\"--all\"}"), None);
+        assert_eq!(kept_conversation(Backend::GrokCli, searched.as_bytes()), None);
     }
 }

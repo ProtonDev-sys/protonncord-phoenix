@@ -1698,6 +1698,36 @@ unsafe extern "C" fn chat_search(_: *mut c_void, channel: u64, query: PcStr, sin
     }
 }
 
+unsafe extern "C" fn chat_show_local(_: *mut c_void, channel: u64, local: PcStr, message: *mut u64) -> Status {
+    if message.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the text for this call; `message` was checked.
+    let local = check!(unsafe { text(local) });
+    unsafe {
+        numbered(
+            ask(host::CHAT_SHOW_LOCAL, |request| {
+                request.u64(channel).str(local);
+            }),
+            message,
+        )
+    }
+}
+
+unsafe extern "C" fn chat_update_local(_: *mut c_void, channel: u64, message: u64, local: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let local = check!(unsafe { text(local) });
+    status(host::CHAT_UPDATE_LOCAL, |request| {
+        request.u64(channel).u64(message).str(local);
+    })
+}
+
+unsafe extern "C" fn chat_hide_local(_: *mut c_void, channel: u64, message: u64) -> Status {
+    status(host::CHAT_HIDE_LOCAL, |request| {
+        request.u64(channel).u64(message);
+    })
+}
+
 unsafe extern "C" fn requests_set_flags(_: *mut c_void, flags: u32) -> Status {
     status(host::REQUESTS_SET_FLAGS, |request| {
         request.u32(flags);
@@ -1884,17 +1914,19 @@ unsafe extern "C" fn desktop_run(
         let Some(request) = RunRequestV1::lent(request) else {
             return INVALID_ARGUMENT;
         };
-        let (program, arguments, input, environment) = (
+        let (program, arguments, input, environment, output_file) = (
             check!(text(request.program)),
             check!(text(request.arguments)),
             check!(bytes(request.input)),
             check!(text(request.environment)),
+            check!(text(request.output_file)),
         );
         if arguments.len() > MAX_RUN_ARGUMENTS || environment.len() > MAX_RUN_ENVIRONMENT {
             return INVALID_ARGUMENT;
         }
         let Ok(reply) = ask(host::DESKTOP_RUN, |call| {
             call.u32(request.timeout_ms).u64(request.max_output).str(program).str(arguments).bytes(input).str(environment);
+            call.str(output_file);
         }) else {
             return ERROR;
         };
@@ -2639,6 +2671,9 @@ static TABLES: Tables = Tables {
         jump: chat_jump,
         history: chat_history,
         search: chat_search,
+        show_local: chat_show_local,
+        update_local: chat_update_local,
+        hide_local: chat_hide_local,
     },
     actions: ActionsApiV1 {
         struct_size: size_of::<ActionsApiV1>() as u32,

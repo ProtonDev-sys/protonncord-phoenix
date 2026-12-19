@@ -41,6 +41,10 @@ use self::{
     tasks::TaskScheduler,
 };
 pub(crate) use self::check::{Check, run as run_checks};
+/// What a running plugin does without on this Discord build, for its page.
+pub(crate) use self::features::missing as runs_without;
+#[cfg(test)]
+pub(crate) use self::features::{forget_missing, note_missing};
 use crate::{Logger, send, settings, window};
 use protoncord_phoenix_api::{
     ABI_MAJOR, ABI_MINOR, ABI_VERSION, BUFFER_TOO_SMALL, COMPOSER_DANGER, COMPOSER_DMS_ONLY, COMPOSER_HIDDEN, DENIED,
@@ -240,6 +244,29 @@ impl Manifest {
 
 fn enabled_by_default() -> bool {
     true
+}
+
+/// The start of the file in a renamed plugin's data folder that records it
+/// took over the folder of its old ID, which ends the name.
+const TAKEN_OVER: &str = ".taken-over-from-";
+
+/// Renames `from` to `to`, waiting a little for what had its files open to
+/// let go of them.
+fn renamed_soon(from: &Path, to: &Path) -> io::Result<()> {
+    let mut renamed = fs::rename(from, to);
+    for _ in 0..20 {
+        if renamed.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+        renamed = fs::rename(from, to);
+    }
+    renamed
+}
+
+/// The seconds since 1970, to name a folder set aside.
+fn stamp_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 /// Where plugins live, keep their data, and are loaded from.
@@ -450,6 +477,25 @@ impl PluginContext {
         self.granted.get().unwrap_or(&NOTHING)
     }
 
+    /// Says once, in the log and on the plugin's page, that the plugin runs
+    /// without `feature` because this Discord build lacks what it needs.
+    fn runs_without(&self, feature: &'static str, reason: &str) {
+        if !features::note_missing(&self.id, feature) {
+            return;
+        }
+        let name = match self.granted().name.as_str() {
+            "" => self.id.as_str(),
+            name => name,
+        };
+        self.logger.line(
+            &self.id,
+            "WARN",
+            &format!("{name}: {feature} is not available on this Discord build ({reason}); the plugin runs without it"),
+        );
+        // Its page says so too.
+        window::refresh();
+    }
+
     fn new(
         id: String,
         data_dir: PathBuf,
@@ -658,6 +704,9 @@ impl PluginContext {
                 jump: extensions::chat_jump,
                 history: extensions::chat_history,
                 search: extensions::chat_search,
+                show_local: extensions::chat_show_local,
+                update_local: extensions::chat_update_local,
+                hide_local: extensions::chat_hide_local,
             },
             render: RenderApiV1 {
                 struct_size: size_of::<RenderApiV1>() as u32,
@@ -1071,6 +1120,9 @@ struct Manager {
     /// Whether the most recent `reconcile` failed to scan the plugins folder,
     /// signaling the owner loop to schedule a backoff retry.
     last_scan_failed: bool,
+    /// The renamed plugins whose old data could not be moved: tried again at
+    /// the next start, not at every scan, which would stop the plugin each time.
+    takeover_failed: BTreeSet<String>,
     load_library_fn: LoadLibraryFn,
     resolve_query_fn: ResolveQueryFn,
     unload_module_fn: UnloadModuleFn,
@@ -1346,6 +1398,16 @@ fn unload_module_sync(module: HMODULE, _: &Path) -> UnloadOutcome {
         return UnloadOutcome::StillMapped(module);
     }
     UnloadOutcome::Unmapped
+}
+
+/// Which host call a failed `init` or `start` passed on the answer of, as
+/// the end of its error: the last call on the lifecycle thread that did not
+/// answer `PC_OK`, when the plugin failed with what it answered.
+fn refused_by(status: Status, refusal: Option<generation::Refusal>) -> String {
+    match refusal {
+        Some(refusal) if refusal.status == status => format!(" (refused by {refusal})"),
+        _ => String::new(),
+    }
 }
 
 /// `error`, with why the plugin's process ended if that is what happened.
@@ -1853,6 +1915,7 @@ impl Manager {
             lifecycle_timeout: LIFECYCLE_TIMEOUT,
             loader_degraded: None,
             last_scan_failed: false,
+            takeover_failed: BTreeSet::new(),
             load_library_fn: load_library_sync,
             resolve_query_fn: resolve_query_sync,
             unload_module_fn: unload_module_sync,
@@ -2001,6 +2064,8 @@ impl Manager {
                     })
                     .collect()
             };
+        let present: BTreeSet<String> =
+            scanned.iter().filter_map(|(_, entry)| Some(entry.as_ref().ok()?.0.id.clone())).collect();
         let mut reports: Vec<PluginReport> = Vec::new();
         let mut decided_by_report: Vec<Option<grants::Decided>> = Vec::new();
         let mut pending: Vec<PendingLoad> = Vec::new();
@@ -2023,6 +2088,15 @@ impl Manager {
                 decided_by_report.push(None);
                 continue;
             }
+            // A plugin renamed since: the folder of its old version is not
+            // loaded beside the new one, which takes over what it had.
+            if grants::renamed(&manifest.id).is_some_and(|now| present.contains(now)) {
+                if let Some(index) = self.loaded.iter().position(|plugin| plugin.id == manifest.id) {
+                    self.unload(index);
+                }
+                continue;
+            }
+            let decided = if self.take_over_former(&manifest.id) { decided_fn(&self.paths.data, &manifest.id) } else { decided };
             if let Some(pinned) = self.pinned.get(&manifest.id) {
                 let mut report = PluginReport::from_manifest(&directory, &manifest, "faulted");
                 report.error = Some(pinned.reason.clone());
@@ -2544,16 +2618,19 @@ impl Manager {
             scopes: allowed.clone(),
         });
         let api_addr = api.as_ptr() as usize;
-        let (status, instance) = match lifecycle.run(self.lifecycle_timeout, move || {
+        // It starts with nothing missing, whatever it ran without before.
+        features::forget_missing(&manifest.id);
+        let (status, instance, refusal) = match lifecycle.run(self.lifecycle_timeout, move || {
+            let _ = generation::take_refusal();
             let mut instance = null_mut();
             let status = catch_plugin_status(|| {
                 // SAFETY: `api_addr` points to `api` (stable `RawBox`) and stays
                 // valid even on timeout because `api` is pinned.
                 unsafe { init_fn(api_addr as *const HostApiV1, &mut instance) }
             });
-            (status, instance as usize)
+            (status, instance as usize, generation::take_refusal())
         }) {
-            Ok((status, addr)) => (status, addr as *mut c_void),
+            Ok((status, addr, refusal)) => (status, addr as *mut c_void, refusal),
             Err(()) => {
                 let ctx = context.as_ref();
                 ctx.begin_drain();
@@ -2583,18 +2660,20 @@ impl Manager {
                 api,
                 lifecycle,
                 None,
-                why(module, format!("init failed with status {status}")),
+                why(module, format!("init failed with status {status}{}", refused_by(status, refusal))),
             );
         }
 
         let instance_addr = instance as usize;
-        let status = match lifecycle.run(self.lifecycle_timeout, move || {
-            catch_plugin_status(|| {
+        let (status, refusal) = match lifecycle.run(self.lifecycle_timeout, move || {
+            let _ = generation::take_refusal();
+            let status = catch_plugin_status(|| {
                 // SAFETY: `instance` was returned by this descriptor's `init`.
                 unsafe { start_fn(instance_addr as *mut c_void) }
-            })
+            });
+            (status, generation::take_refusal())
         }) {
-            Ok(status) => status,
+            Ok(answer) => answer,
             Err(()) => {
                 let ctx = context.as_ref();
                 ctx.begin_drain();
@@ -2624,7 +2703,7 @@ impl Manager {
                 api,
                 lifecycle,
                 Some((descriptor, instance)),
-                why(module, format!("start failed with status {status}")),
+                why(module, format!("start failed with status {status}{}", refused_by(status, refusal))),
             );
         }
         let ctx = context.as_ref();
@@ -2710,6 +2789,7 @@ impl Manager {
         let gen_id = context.as_ref().generation.id();
         let plugin_id = context.as_ref().id.clone();
         context.as_ref().begin_drain();
+        features::forget_missing(&plugin_id);
         window::revoke_generation_border_color(self.window, gen_id);
         send::revoke_generation(gen_id);
         context.as_ref().scheduler.revoke_generation(gen_id);
@@ -2826,6 +2906,56 @@ impl Manager {
         Err(LoadError::Failed(error))
     }
 
+    /// Takes over, for a plugin that was renamed, what it had under its old
+    /// ID: its data folder and what the user allowed it. The old one is
+    /// stopped first if it still runs. Whether anything was taken over.
+    ///
+    /// The data is taken over once, which a file in the new folder records.
+    /// A host that did not know of the rename may have run the new plugin
+    /// already, with a folder of its own: that one is set aside, beside the
+    /// others, and the old data takes its place.
+    fn take_over_former(&mut self, id: &str) -> bool {
+        let mut took = false;
+        for old in grants::former_ids(id) {
+            if let Some(index) = self.loaded.iter().position(|plugin| plugin.id == old) {
+                self.unload(index);
+            }
+            let (from, to) = (self.paths.data.join(old), self.paths.data.join(id));
+            let taken = to.join(format!("{TAKEN_OVER}{old}"));
+            if from.is_dir() && !taken.exists() && !self.takeover_failed.contains(id) {
+                if let Some(index) = self.loaded.iter().position(|plugin| plugin.id == id) {
+                    self.unload(index);
+                }
+                let aside = self.paths.data.join(format!("{id}.before-{old}-{}", stamp_now()));
+                let set_aside = to.exists();
+                let moved = (if set_aside { renamed_soon(&to, &aside) } else { Ok(()) }).and_then(|()| {
+                    renamed_soon(&from, &to).inspect_err(|_| {
+                        // What it had goes back, as it was.
+                        if set_aside {
+                            let _ = fs::rename(&aside, &to);
+                        }
+                    })
+                });
+                match moved.and_then(|()| fs::write(&taken, b"")) {
+                    Ok(()) => {
+                        let put = if set_aside { format!("; what it had is in {}", aside.display()) } else { String::new() };
+                        self.logger.line(id, "INFO", &format!("took over the data of {old}{put}"));
+                        took = true;
+                    }
+                    Err(error) => {
+                        self.takeover_failed.insert(id.to_owned());
+                        self.logger.line(id, "WARN", &format!("cannot take over the data of {old}: {error}"));
+                    }
+                }
+            }
+            match grants::adopt(&self.paths.data, old, id) {
+                Ok(adopted) => took |= adopted,
+                Err(error) => self.logger.line(id, "WARN", &format!("cannot take over what {old} was allowed: {error}")),
+            }
+        }
+        took
+    }
+
     fn unload(&mut self, index: usize) {
         let mut plugin = self.loaded.remove(index);
         let gen_id = plugin.context.as_ref().generation.id();
@@ -2833,6 +2963,7 @@ impl Manager {
         plugin.context.as_ref().begin_drain();
         // 2. Revoke host registrations and cancel pending tasks/timers.
         settings::unregister_provider(&plugin.id);
+        features::forget_missing(&plugin.id);
         window::revoke_generation_border_color(self.window, gen_id);
         send::revoke_generation(gen_id);
         plugin.context.as_ref().scheduler.revoke_generation(gen_id);
@@ -3046,6 +3177,7 @@ fn load_plugin_parallel(
         lifecycle_timeout: env.lifecycle_timeout,
         loader_degraded: None,
         last_scan_failed: false,
+        takeover_failed: BTreeSet::new(),
         load_library_fn: env.load_library_fn,
         resolve_query_fn: env.resolve_query_fn,
         unload_module_fn: env.unload_module_fn,
@@ -3641,7 +3773,10 @@ unsafe extern "C" fn host_get_interface(
     minimum_version: u32,
     output: *mut *const c_void,
 ) -> Status {
-    catch_host_status(|| {
+    // The interface a refusal is about, for the log of a plugin that cannot
+    // start without it.
+    let mut asked = None;
+    let status = catch_host_status(|| {
         if output.is_null() {
             return INVALID_ARGUMENT;
         }
@@ -3662,15 +3797,29 @@ unsafe extern "C" fn host_get_interface(
             InterfaceLookup::Unsupported => UNSUPPORTED,
             InterfaceLookup::Live {
                 kind,
+                name,
                 capability,
                 version,
-                available,
+                missing,
             } => {
+                asked = Some(name);
                 if !context.capabilities.contains(capability) {
                     return DENIED;
                 }
-                if minimum_version > version || !available {
+                if minimum_version > version {
                     return UNSUPPORTED;
+                }
+                if let Some(reason) = missing {
+                    // Without Phoenix's window there is no border to set.
+                    if kind == LiveInterface::Window {
+                        return UNSUPPORTED;
+                    }
+                    // Everything else is handed out all the same. What the
+                    // plugin registers waits for a build that has the place
+                    // for it, and what it asks of a missing place answers
+                    // `PC_UNSUPPORTED`, so the plugin runs with whatever
+                    // this build still has.
+                    context.runs_without(kind.feature(), &reason);
                 }
                 let table: *const c_void = match kind {
                     LiveInterface::Window => (&raw const context.window).cast(),
@@ -3730,7 +3879,13 @@ unsafe extern "C" fn host_get_interface(
                 OK
             }
         }
-    })
+    });
+    if status != OK
+        && let Some(name) = asked
+    {
+        generation::refused_interface(name, status);
+    }
+    status
 }
 
 unsafe extern "C" fn host_window_set_border_color(context: *mut c_void, color: u32) -> Status {
@@ -4556,7 +4711,15 @@ unsafe extern "C" fn host_secrets_unprotect(
         let Ok(ciphertext) = (unsafe { ciphertext.as_slice() }) else {
             return INVALID_ARGUMENT;
         };
-        secrets::unprotect(&context.id, purpose, ciphertext, output, capacity, required)
+        let opened = secrets::unprotect(&context.id, purpose, ciphertext, output, capacity, required);
+        if opened != DENIED {
+            return opened;
+        }
+        // A renamed plugin opens what it sealed under the ID it had.
+        grants::former_ids(&context.id)
+            .map(|old| secrets::unprotect(old, purpose, ciphertext, output, capacity, required))
+            .find(|opened| *opened != DENIED)
+            .unwrap_or(opened)
     })
 }
 
@@ -5333,11 +5496,14 @@ mod tests {
         {
             let api = harness.host().messaging().unwrap();
             // No Phoenix request has been seen, so there is no session and
-            // nothing is sent anywhere.
-            assert_eq!(api.account(), Err(INVALID_STATE));
-            assert_eq!(api.recipients(12), Err(INVALID_STATE));
-            assert_eq!(api.channel_info(12), Err(INVALID_STATE));
-            assert_eq!(api.fetch(12, 0), Err(INVALID_STATE));
+            // nothing is sent anywhere. Without the send guard, where the
+            // session is recognised, none ever comes: that is unsupported,
+            // not something to wait for.
+            assert!(crate::startup::site_status(crate::startup::SiteKind::SendGuard).is_err());
+            assert_eq!(api.account(), Err(UNSUPPORTED));
+            assert_eq!(api.recipients(12), Err(UNSUPPORTED));
+            assert_eq!(api.channel_info(12), Err(UNSUPPORTED));
+            assert_eq!(api.fetch(12, 0), Err(UNSUPPORTED));
             assert_eq!(api.post(12, "plaintext"), Err(DENIED));
             assert_eq!(api.post_file(12, "", "x", &[1]), Err(INVALID_ARGUMENT));
             assert_eq!(api.post_file(12, "", "pc-x-0.pcaf", &[]), Err(INVALID_ARGUMENT));
@@ -5407,6 +5573,89 @@ mod tests {
         assert!(!calls.contains(&DENIED), "{calls:?}");
         // Reading every message covers the ones the user picks.
         assert_eq!(calls[4], OK);
+    }
+
+    #[test]
+    fn a_build_without_a_features_place_still_hands_out_its_interface() {
+        use protoncord_phoenix_api::{
+            Command, CommandReply, EVENT_TYPING_START, MENU_EMOJI, MenuItem, SettingsItem, event_bit,
+        };
+        // No Phoenix is patched in a unit test, so none of its places were
+        // found: the settings page and send guard among them.
+        assert!(crate::startup::site_status(crate::startup::SiteKind::SettingsUi).is_err());
+        let id = "test.runs.without";
+        let harness = TestHarness::new(
+            id,
+            &[
+                "settings", "menus", "events", "commands", "navigation", "presence", "profiles", "audio",
+                "expressions", "messaging", "window",
+            ],
+        );
+        let scopes: Scopes = serde_json::from_str(
+            r#"{"discord":["interface","requests","notifications"],"account":["conversations","profiles","identity"],"messages":["rewrite"]}"#,
+        )
+        .unwrap();
+        assert!(harness.ctx().as_ref().granted.set(Granted { name: "Runs Without".into(), scopes }).is_ok());
+        let host = harness.host();
+
+        // Every registration is checked as before, kept and answered OK,
+        // and waits for a build that has its place.
+        let settings = host.settings().expect("handed out without its page");
+        assert_eq!(settings.publish_page("Runs without", "Kept for a build that has the page."), Ok(()));
+        assert_eq!(settings.set_items(&[SettingsItem::Text { title: "Row", subtitle: "" }]), Ok(()));
+        let menus = host.menus().unwrap();
+        let item = |menu| MenuItem { menu, id: "copy", label: "Copy", flags: 0, icon: 0 };
+        assert_eq!(menus.set_items(&[item(MENU_EMOJI)]), Ok(()));
+        assert_eq!(menus.set_items(&[item(99)]), Err(INVALID_ARGUMENT));
+        assert_eq!(host.events().unwrap().subscribe(event_bit(EVENT_TYPING_START), |_| {}), Ok(()));
+        let command = Command { name: "runs-without", description: "Kept for a build that has commands", options: &[] };
+        assert_eq!(host.commands().unwrap().set(&[command], |_| CommandReply::Nothing), Ok(()));
+        assert_eq!(host.navigation().unwrap().watch(|_| {}), Ok(()));
+        assert_eq!(host.presence().unwrap().set(|_| None), Ok(()));
+        assert_eq!(host.profiles().unwrap().set(|_| None), Ok(()));
+        assert_eq!(host.audio().unwrap().use_sound("message1", "mute"), Ok(()));
+        // A GIF rule: the emoji rules' flag is another test's to check.
+        assert_eq!(host.expressions().unwrap().set_rules(r#"{"gif_picker": {"pick": "insert"}}"#), Ok(()));
+        assert_eq!(host.expressions().unwrap().set_rules("{bad"), Err(INVALID_ARGUMENT));
+
+        // What asks for something only the missing place has says so.
+        assert_eq!(host.presence().unwrap().get().err(), Some(UNSUPPORTED));
+        assert_eq!(host.profiles().unwrap().get(1).err(), Some(UNSUPPORTED));
+        let messaging = host.messaging().unwrap();
+        assert_eq!(messaging.account().err(), Some(UNSUPPORTED));
+        // Only the send guard asks an encryptor: without it the plugin is
+        // refused rather than left believing its messages are encrypted.
+        assert_eq!(messaging.set_encryptor(|_, _, _| None).err(), Some(UNSUPPORTED));
+        // Without Phoenix's window there is no border to set.
+        assert_eq!(host.window().err(), Some(UNSUPPORTED));
+
+        // Its page lists what it runs without, and the log says each once.
+        let missing = features::missing(id);
+        for feature in [
+            "settings page", "menus", "emoji menu", "events", "slash commands", "navigation", "presence", "profiles",
+            "notification sounds", "GIF picks", "messaging",
+        ] {
+            assert!(missing.contains(&feature), "{feature}: {missing:?}");
+        }
+        host.settings().unwrap();
+        let log = fs::read_to_string(harness.root.join("logs").join("latest.log")).unwrap();
+        let said = "Runs Without: settings page is not available on this Discord build (";
+        assert_eq!(log.matches(said).count(), 1, "{log}");
+        assert!(log.contains("); the plugin runs without it"), "{log}");
+        features::forget_missing(id);
+    }
+
+    #[test]
+    fn a_failed_start_names_the_call_that_refused_it() {
+        let harness = TestHarness::new("test.refused", &[]);
+        let _ = generation::take_refusal();
+        assert_eq!(harness.host().settings().err(), Some(DENIED));
+        let refusal = generation::take_refusal();
+        assert_eq!(refused_by(DENIED, refusal), " (refused by get_interface(\"protoncord.settings\"))");
+        // A plugin that failed with something else is not said to have been
+        // refused by it.
+        assert_eq!(refused_by(ERROR, refusal), "");
+        assert_eq!(refused_by(DENIED, None), "");
     }
 
     #[test]
@@ -6688,6 +6937,47 @@ PC_EXPORT const pc_plugin_descriptor_v1 *PC_CALL protoncord_plugin_query_v1(uint
 
         signal.shutdown();
         handle.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_renamed_plugin_takes_over_its_old_data_and_its_old_folder_is_not_loaded() {
+        let (root, paths, logger) = temp_workspace("renamed");
+        let (old, now) = grants::RENAMED[0];
+        for (folder, id) in [("old", old), ("new", now)] {
+            let directory = paths.plugins.join(folder);
+            fs::create_dir_all(&directory).unwrap();
+            let manifest = format!(
+                r#"{{"id":"{id}","name":"N","version":"1","library":"n.dll","abi_major":{ABI_MAJOR},"min_abi_minor":0,"enabled":false}}"#
+            );
+            fs::write(directory.join("plugin.json"), manifest).unwrap();
+        }
+        fs::create_dir_all(paths.data.join(old).join("storage")).unwrap();
+        fs::write(paths.data.join(old).join("storage").join("kept"), b"key").unwrap();
+        // A host that did not know of the rename ran the new one already.
+        fs::create_dir_all(paths.data.join(now).join("storage")).unwrap();
+        fs::write(paths.data.join(now).join("storage").join("kept"), b"empty").unwrap();
+        let mut manager = Manager::new(paths.clone(), null_mut(), logger);
+        let reports = manager.reconcile();
+        assert_eq!(reports.iter().map(|report| report.id.as_str()).collect::<Vec<_>>(), [now]);
+        assert_eq!(fs::read(paths.data.join(now).join("storage").join("kept")).unwrap(), b"key");
+        assert!(!paths.data.join(old).exists());
+        let aside: Vec<String> = fs::read_dir(&paths.data)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&format!("{now}.before-")))
+            .collect();
+        assert_eq!(aside.len(), 1, "what it had made is set aside, not lost");
+        // Taken over once: an old folder made again later stays as it is.
+        fs::create_dir_all(paths.data.join(old)).unwrap();
+        manager.reconcile();
+        assert!(paths.data.join(old).exists());
+        assert_eq!(fs::read(paths.data.join(now).join("storage").join("kept")).unwrap(), b"key");
+        fs::remove_dir_all(paths.data.join(old)).unwrap();
+        // With the new one gone, the old one is a plugin like any other.
+        fs::remove_dir_all(paths.plugins.join("new")).unwrap();
+        assert_eq!(manager.reconcile().iter().map(|report| report.id.as_str()).collect::<Vec<_>>(), [old]);
+        drop(manager);
         let _ = fs::remove_dir_all(&root);
     }
 

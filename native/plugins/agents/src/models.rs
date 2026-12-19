@@ -2,8 +2,9 @@
 //! tool on this PC or of the API, and read here without a network so it is
 //! tested.
 
-use crate::backends::Backend;
+use crate::backends::{self, Backend};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// The most models listed, leaving room in a dropdown for its usual one and
 /// one chosen before that is no longer listed.
@@ -30,6 +31,7 @@ pub fn listing(backend: Backend, key: Option<&str>) -> Listing {
         (Backend::ClaudeCode, _) => Listing::Known(CLAUDE_CODE),
         (Backend::Codex, _) => Listing::Printed(&["debug", "models"]),
         (Backend::GrokCli, _) => Listing::Printed(&["models"]),
+        (Backend::AntigravityCli, _) => Listing::Printed(&["models"]),
         // OpenRouter lists its models to anyone.
         (Backend::OpenRouter, key) => Listing::Asked {
             url: "https://openrouter.ai/api/v1/models",
@@ -78,10 +80,68 @@ pub fn read_printed(backend: Backend, output: &[u8]) -> Vec<String> {
                 rest.split_whitespace().next().map(str::to_owned)
             })
             .collect(),
+        // `gemini-4-neon-low<tab>Gemini 4 Neon (Low)`, a line each, a model
+        // for each level of thinking: the page's Thinking picks the level.
+        Backend::AntigravityCli => String::from_utf8_lossy(output)
+            .lines()
+            .filter_map(|line| {
+                let (model, _) = line.trim().split_once('\t')?;
+                let base = ["-low", "-medium", "-high", "-xhigh", "-max"].iter().find_map(|level| model.strip_suffix(level));
+                Some(base.unwrap_or(model).to_owned())
+            })
+            .collect(),
         _ => Vec::new(),
     };
     tidy(&mut models);
     models
+}
+
+/// The levels of thinking each of a tool's models takes, least first.
+pub type Levels = BTreeMap<String, Vec<&'static str>>;
+
+/// The levels of thinking each model in what a tool printed takes, for the
+/// tools that say: Codex lists them with each model, and the Antigravity
+/// CLI lists a model for each.
+pub fn read_levels(backend: Backend, output: &[u8]) -> Levels {
+    let mut levels: Levels = BTreeMap::new();
+    match backend {
+        Backend::Codex => {
+            let catalogue = serde_json::from_slice::<Value>(output).unwrap_or_default();
+            for model in catalogue["models"].as_array().into_iter().flatten() {
+                let Some(name) = model["slug"].as_str().or_else(|| model["id"].as_str()) else { continue };
+                let taken = model["supported_reasoning_levels"].as_array().into_iter().flatten();
+                let taken = taken.filter_map(|level| backends::level(level["effort"].as_str().or_else(|| level.as_str())?));
+                levels.insert(name.to_owned(), taken.collect());
+            }
+        }
+        Backend::AntigravityCli => {
+            for line in String::from_utf8_lossy(output).lines() {
+                let Some((model, _)) = line.trim().split_once('\t') else { continue };
+                let split = model.rsplit_once('-').and_then(|(base, level)| Some((base, backends::level(level)?)));
+                match split {
+                    Some((base, level)) => levels.entry(base.to_owned()).or_default().push(level),
+                    None => {
+                        levels.entry(model.to_owned()).or_default();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    levels.retain(|model, _| plain(model));
+    for taken in levels.values_mut() {
+        taken.sort_by_key(|level| backends::LEVELS.iter().position(|known| known == level));
+        taken.dedup();
+    }
+    levels
+}
+
+/// The levels a tool's usual model takes, not knowing which it is: those
+/// every model it listed with levels takes.
+pub fn usual_levels(levels: &Levels) -> Option<Vec<&'static str>> {
+    let mut with = levels.values().filter(|taken| !taken.is_empty());
+    let first = with.next()?.clone();
+    Some(with.fold(first, |common, taken| common.into_iter().filter(|level| taken.contains(level)).collect()))
 }
 
 /// The models in an API's list, newest first where it says when each came.
@@ -172,7 +232,28 @@ mod tests {
         assert_eq!(read_printed(Backend::Codex, codex), ["gpt-6.3-astra", "gpt-6-sol"]);
         let grok = b"You are logged in with someone.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6\n  - composer-2.5\n";
         assert_eq!(read_printed(Backend::GrokCli, grok), ["grok-4.7", "grok-4.6", "composer-2.5"]);
+        let agy = b"Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n\
+gemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
+        assert_eq!(read_printed(Backend::AntigravityCli, agy), ["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"]);
         assert!(read_printed(Backend::Codex, b"not json").is_empty());
+    }
+
+    #[test]
+    fn the_tools_say_each_models_levels() {
+        let codex = br#"{"models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"},{"effort":"ultra"},{"effort":"odd"}]},
+{"slug":"gpt-6-luna","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"xhigh"}]}]}"#;
+        let levels = read_levels(Backend::Codex, codex);
+        assert_eq!(levels["gpt-6.3-astra"], ["low", "xhigh", "ultra"]);
+        assert_eq!(usual_levels(&levels), Some(vec!["low", "xhigh"]));
+        let agy = b"Fetching available models...\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\ngemini-4-neon-low\tGemini Neon (Low)\n\
+gemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
+        let levels = read_levels(Backend::AntigravityCli, agy);
+        assert_eq!(levels["gemini-4-neon"], ["low", "xhigh"]);
+        assert!(levels["gemini-pro-orchestrator"].is_empty(), "a model with no levels takes none");
+        assert_eq!(levels["claude-opus-5-5"], ["medium"]);
+        assert_eq!(usual_levels(&levels), Some(Vec::new()));
+        assert!(read_levels(Backend::GrokCli, b"* grok-4.7\n").is_empty());
+        assert_eq!(usual_levels(&BTreeMap::new()), None);
     }
 
     #[test]

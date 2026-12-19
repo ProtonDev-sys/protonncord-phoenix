@@ -51,15 +51,38 @@ fn staged_name(name: &str) -> bool {
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
 }
 
-/// The setup program waiting in `updates`, if one is. It is tried once:
-/// what names it is removed before it runs.
-fn staged(updates: &Path) -> Option<PathBuf> {
+/// A version as three numbers, compared as numbers.
+fn version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.split('.').map(|part| {
+        (!part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
+    });
+    let version = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(version)
+}
+
+/// The setup program waiting in `updates`, if one is and it is newer than
+/// `installed`. It is tried once: what names it is removed before it runs.
+/// One that is not newer was staged before a newer ProtonnCord was put in
+/// by hand, and installing it would go back a version: it is removed.
+fn staged(updates: &Path, installed: &str) -> Option<PathBuf> {
     let ready = updates.join("ready.json");
     let text = fs::read_to_string(&ready).ok()?;
     let _ = fs::remove_file(&ready);
     let named: serde_json::Value = serde_json::from_str(&text).ok()?;
     let name = named.get("installer")?.as_str()?;
-    staged_name(name).then(|| updates.join(name)).filter(|installer| installer.is_file())
+    let installer = staged_name(name).then(|| updates.join(name)).filter(|installer| installer.is_file())?;
+    let newer = named
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .and_then(version)
+        .is_some_and(|staged| version(installed).is_some_and(|installed| staged > installed));
+    if !newer {
+        let _ = fs::remove_file(installer);
+        return None;
+    }
+    Some(installer)
 }
 
 /// Installs the update the host left in `local\updates`, if there is one.
@@ -68,7 +91,7 @@ fn staged(updates: &Path) -> Option<PathBuf> {
 /// `failed.txt`, so that the host does not fetch the same one again.
 pub(crate) fn apply_staged(local: &Path) {
     let updates = local.join("updates");
-    let Some(installer) = staged(&updates) else {
+    let Some(installer) = staged(&updates, env!("CARGO_PKG_VERSION")) else {
         return;
     };
     let installed = Command::new(&installer)
@@ -189,7 +212,7 @@ mod tests {
     #[test]
     fn a_staged_update_is_one_plainly_named_setup_program_tried_once() {
         let updates = folder("staged");
-        assert_eq!(staged(&updates), None);
+        assert_eq!(staged(&updates, "1.2.2"), None);
         let name = "ProtonnCord-Setup-1.2.3.exe";
         fs::write(updates.join(name), b"MZ").unwrap();
         let ready = updates.join("ready.json");
@@ -202,12 +225,35 @@ mod tests {
             "not json",
         ] {
             fs::write(&ready, bad).unwrap();
-            assert_eq!(staged(&updates), None, "{bad}");
+            assert_eq!(staged(&updates, "1.2.2"), None, "{bad}");
             assert!(!ready.exists(), "{bad}");
         }
-        fs::write(&ready, format!(r#"{{"installer":"{name}"}}"#)).unwrap();
-        assert_eq!(staged(&updates), Some(updates.join(name)));
-        assert_eq!(staged(&updates), None);
+        fs::write(&ready, format!(r#"{{"installer":"{name}","version":"1.2.3"}}"#)).unwrap();
+        assert_eq!(staged(&updates, "1.2.2"), Some(updates.join(name)));
+        assert_eq!(staged(&updates, "1.2.2"), None);
+        fs::remove_dir_all(updates).unwrap();
+    }
+
+    #[test]
+    fn a_staged_update_that_is_not_newer_is_removed_not_installed() {
+        let updates = folder("older");
+        let name = "ProtonnCord-Setup-0.4.21.exe";
+        let ready = updates.join("ready.json");
+        for (named, installed) in [
+            (r#""version":"0.4.21""#, "0.4.22"),
+            (r#""version":"0.4.21""#, "0.4.21"),
+            (r#""version":"0.4.21""#, "0.10.0"),
+            (r#""version":"x""#, "0.4.1"),
+            ("\"other\":1", "0.4.1"),
+        ] {
+            fs::write(updates.join(name), b"MZ").unwrap();
+            fs::write(&ready, format!(r#"{{"installer":"{name}",{named}}}"#)).unwrap();
+            assert_eq!(staged(&updates, installed), None, "{named} over {installed}");
+            assert!(!ready.exists() && !updates.join(name).exists(), "{named} over {installed}");
+        }
+        fs::write(updates.join(name), b"MZ").unwrap();
+        fs::write(&ready, format!(r#"{{"installer":"{name}","version":"0.4.21"}}"#)).unwrap();
+        assert_eq!(staged(&updates, "0.4.9"), Some(updates.join(name)));
         fs::remove_dir_all(updates).unwrap();
     }
 
@@ -219,7 +265,7 @@ mod tests {
         let name = "ProtonnCord-Setup-1.2.3.exe";
         // Not a program at all: it cannot even start.
         fs::write(updates.join(name), b"not a program").unwrap();
-        fs::write(updates.join("ready.json"), format!(r#"{{"installer":"{name}"}}"#)).unwrap();
+        fs::write(updates.join("ready.json"), format!(r#"{{"installer":"{name}","version":"999.0.0"}}"#)).unwrap();
         apply_staged(&local);
         assert_eq!(fs::read_to_string(updates.join("failed.txt")).unwrap(), name);
         assert!(!updates.join(name).exists() && !updates.join("ready.json").exists());

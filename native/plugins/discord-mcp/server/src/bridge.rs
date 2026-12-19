@@ -20,10 +20,24 @@ const POLL: Duration = Duration::from_millis(25);
 /// The plugin's ID, which names its folders.
 const PLUGIN: &str = "protonncord.discord-mcp";
 
-/// What a tool works with: the folder it reaches the plugin through and
-/// the way it reaches Discord's file servers.
+/// Which files of this PC may be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Files {
+    Any,
+    /// Only those this program downloaded: for an agent not let at the
+    /// files of this PC.
+    Downloads,
+}
+
+/// What a tool works with: the folder it reaches the plugin through, the
+/// secret it asks with if the plugin gave one, which files it may send,
+/// and the way it reaches Discord's file servers.
 pub struct Context {
     pub folder: PathBuf,
+    /// The secret the plugin that started this program gave it; `None`
+    /// asks with the folder's own.
+    pub secret: Option<String>,
+    pub files: Files,
     pub web: Box<dyn Web>,
     /// How long the plugin has to answer a request.
     pub timeout: Duration,
@@ -75,9 +89,17 @@ pub fn refusal(status: u64, body: &Value) -> String {
 }
 
 impl Context {
-    /// The context of the program as an AI tool starts it.
+    /// The context of the program as an AI tool starts it: told by the
+    /// plugin that had it started, as the Agents plugin does, the secret
+    /// to ask with and that it sends only files it downloaded.
     pub fn standard() -> Self {
-        Self { folder: folder(), web: Box::new(crate::web::Https), timeout: TIMEOUT }
+        let secret = std::env::var("PROTONNCORD_DISCORD_MCP_SECRET").ok().filter(|secret| secret.len() >= 32);
+        let files = if std::env::var("PROTONNCORD_DISCORD_MCP_FILES").is_ok_and(|files| files == "downloads") {
+            Files::Downloads
+        } else {
+            Files::Any
+        };
+        Self { folder: folder(), secret, files, web: Box::new(crate::web::Https), timeout: TIMEOUT }
     }
 
     /// Asks the plugin for one thing and waits for its answer.
@@ -88,7 +110,7 @@ impl Context {
     /// [`Self::bridge`], waiting at most `timeout`.
     pub fn bridge_within(&self, tool: &str, arguments: Value, timeout: Duration) -> Result<Value, String> {
         let config = read_json(&self.folder.join("config.json"));
-        let Some(secret) = config.as_ref().and_then(|config| config["secret"].as_str()) else {
+        let Some(secret) = self.secret.as_deref().or_else(|| config.as_ref().and_then(|config| config["secret"].as_str())) else {
             return Err(
                 "DiscordMCP has not run yet: switch it on in Discord under ProtonnCord > Plugins > DiscordMCP, and allow its permissions."
                     .to_owned(),
@@ -118,8 +140,11 @@ impl Context {
         }
         let _ = fs::remove_file(&request_path);
         let _ = fs::remove_file(&answer_path);
-        Err("No answer from Discord: it is not running, it has not finished starting, or DiscordMCP is switched off (ProtonnCord > Plugins > DiscordMCP)."
-            .to_owned())
+        Err(match self.secret {
+            Some(_) => "No answer from Discord: it is not running, or the plugin that started this program has stopped.",
+            None => "No answer from Discord: it is not running, it has not finished starting, or DiscordMCP is switched off (ProtonnCord > Plugins > DiscordMCP).",
+        }
+        .to_owned())
     }
 
     /// One request to Discord's API as the user: its status and its body.

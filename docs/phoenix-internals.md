@@ -274,7 +274,7 @@ The pages and menus the host draws use the controls Discord's own pages do: its 
 | `Select` | the developer options' dropdown | `new(id)`, `options` over (value, label) pairs, `selected`, `on_change` slot, into `AnyElement` |
 | `SearchableSelect` | the panel that tries toasts out (`devtools-toasts-type`), and an overlay bug report's dropdown of games for `placeholder` and `aria_label` | `new(id)`, `options` over names, `selected`, `on_change` slot |
 | search bar (`Field`) | the analytics search | `new(&Entity<FieldState>)`, `id`, `on_change` slot |
-| `TextInput` | the test-mode dialog, since 2.0.101989 the developer options' change log override; a new poll's answer for `placeholder` | `new(&Entity<FieldState>)`, `placeholder` |
+| `TextInput` | the test-mode dialog, since 2.0.101989 the developer options' change log override (since 2.0.102033 made an element inside a form row's builder); a new poll's answer for `placeholder` | `new(&Entity<FieldState>)`, `placeholder` |
 | `ColorPicker` | a server folder's colour | `new(id, &Entity<ColorPickerState>)`; a width of 220 at the end of the struct |
 | `Slider` | the noise suppression tester | `new(id, &Entity<SliderState>)` |
 
@@ -461,6 +461,12 @@ Checked offline against canary 2.0.102028 and the Windows x64 builds 2.0.100863,
 - **User menu** (`native/host/src/translation/phoenix.rs`). The builder is inlined into its caller (`0x109d0e0`, frame 0x10e8, seven arguments as before). That function probes its stack first (`mov eax, size; call __chkstk; sub rsp, rax`) and keeps the user's ID in a frame slot (`mov [rbp + 0x1030], rdx`), which it loads back for the planner. `code::argument_in` now treats the probe as keeping every register but `r10` and `r11`, and `code::argument_in_or_slot` follows an argument through a frame slot that is written once, from that argument, and whose address is never taken.
 - **Pending counts** (`native/host/src/client/no_pending_count.rs`). The call to the Friends item (`0x9c76ab5`, unchanged: the count in `edx`, kept at `+0xa0`) has `mov r8d, r15d` between `mov edx, r12d` and the call. The host takes the last write to `rdx` before the call, which must copy a 32-bit register.
 - **Image in the message menu** (`native/host/src/translation/phoenix.rs`). The options are as in 2.0.101989 (the media item at `+0xa8`), but the builder (`0x5a593ca`) no longer tests the kind with `lea ecx, [rax - 2]; cmp ecx, 3; jb`. It checks the item for null, then jumps through a table on the kind (`0x148ff680`): 0 to the attachment's read of `+0x20`, 1 to the embed's image, 2 and 3 to where a null item goes, and 4 to the obscured-media check. The host accepts that shape when the table sends 2 and 3 where a null item goes and 0 somewhere else.
+
+## Changes in 2.0.102033 (canary)
+
+Checked offline against canary 2.0.102033 and 2.0.102028, and the Windows x64 builds 2.0.100863, 2.0.101321, 2.0.101652 and 2.0.101989. The older builds take the same path as before.
+
+- **Plain text field** (`native/host/src/settings/native.rs`). The developer options' change log override (`0x7956b70`, 2.0.102028 `0x7b4df60`) builds its `TextInput` as before: the state keyed by `change-log-override`, `TextInput::new` over it (`0x7681f8e`), the placeholder `Enter Change Log ID...` and three more builders. It no longer turns the input into an element itself. In 2.0.102028 it called `TextInput -> AnyElement` (`0xb6e6930`) into its frame and laid the form row out around the element inline. Now one call does both: `fn(out, &input, location)` (`0x734cc88`, also called by the payments developer panel) calls `TextInput -> AnyElement` (`0xb5b9510`, unchanged but for the size) with `out + 0x1b8` and the input as it came in `rdx`, then fills in the rest of the row. The host takes an element made directly, as before, or through such a wrapper: at most 64 instructions, one direct call, made to the function that names `leyline::hosted::text_input::TextInput`, with `rdx` still the wrapper's own. `TextInput` is 0x328 bytes (0x310 before), and the builders and a poll answer's `placeholder` move that size.
 
 ## Emojis, stickers and GIFs (implemented: native/host/src/expressions.rs)
 

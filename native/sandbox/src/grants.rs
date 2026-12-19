@@ -656,6 +656,47 @@ pub fn forget(data: &Path, id: &str) -> io::Result<()> {
     })
 }
 
+/// Plugins that were renamed: the ID each had, and the one it has now. A
+/// renamed plugin keeps what it had under its old ID: what the user allowed
+/// it, its data and its sealed secrets. The list is kept here, and not in a
+/// manifest, so that no plugin can claim another's.
+pub const RENAMED: &[(&str, &str)] = &[("protonncord.grok-is-this-true", "protonncord.agents")];
+
+/// The IDs the plugin `id` had before.
+pub fn former_ids(id: &str) -> impl Iterator<Item = &'static str> + '_ {
+    RENAMED.iter().filter(move |(_, now)| *now == id).map(|(before, _)| *before)
+}
+
+/// The ID the plugin that had `id` has now, if it was renamed.
+pub fn renamed(id: &str) -> Option<&'static str> {
+    RENAMED.iter().find(|(before, _)| *before == id).map(|(_, now)| *now)
+}
+
+/// Gives what was decided for the plugin `old` to `new`, the same plugin
+/// renamed, unless something was decided for `new` already; whether it was
+/// given. `old` keeps nothing.
+pub fn adopt(data: &Path, old: &str, new: &str) -> io::Result<bool> {
+    let due = |all: &Store| all.of(old).known && !all.of(new).known;
+    {
+        let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
+        if !due(&load(data)) {
+            return Ok(false);
+        }
+    }
+    let mut adopted = false;
+    change(data, |all| {
+        if due(all) {
+            let decided = all.of(old);
+            all.set(new, decided);
+            all.plugins.remove(old);
+            all.denied.remove(old);
+            all.seen.remove(old);
+            adopted = true;
+        }
+    })?;
+    Ok(adopted)
+}
+
 /// Approves what the manifest in `folder` asks for: for tools that install
 /// a plugin on the user's say-so. What they had switched off stays off.
 pub fn approve_manifest(data: &Path, folder: &Path) -> Result<(), String> {
@@ -791,6 +832,15 @@ mod tests {
         assert!(nothing.is_empty() && !decided(&data, "plain.plugin").reviewed(&nothing));
         settle(&data, "plain.plugin", &nothing).unwrap();
         assert!(decided(&data, "plain.plugin").reviewed(&nothing));
+        // A plugin that replaces it is given what was decided, once.
+        assert!(adopt(&data, "a.plugin", "renamed.plugin").unwrap());
+        assert!(decided(&data, "renamed.plugin").reviewed(&asks) && !decided(&data, "a.plugin").known);
+        assert!(!adopt(&data, "a.plugin", "renamed.plugin").unwrap());
+        settle(&data, "a.plugin", &asks).unwrap();
+        forget(&data, "renamed.plugin").unwrap();
+        settle(&data, "renamed.plugin", &nothing).unwrap();
+        assert!(!adopt(&data, "a.plugin", "renamed.plugin").unwrap(), "what it has of its own stays");
+        assert!(!decided(&data, "renamed.plugin").reviewed(&asks));
         forget(&data, "a.plugin").unwrap();
         assert!(!decided(&data, "a.plugin").reviewed(&asks));
         // What an earlier version stored as approved was all seen. The

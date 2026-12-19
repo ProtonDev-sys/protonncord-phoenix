@@ -1208,11 +1208,11 @@ pub(crate) enum SetError {
     /// Another plugin's command or a built-in one has the name.
     Taken(String),
     Full,
-    Unsupported,
 }
 
 /// Replaces one plugin generation's commands, run by `handler`. An empty
-/// list removes them.
+/// list removes them. On a build whose command list was not found there is
+/// nowhere for them to show: they are checked, and nothing more is done.
 pub(crate) fn set(
     owner: u64,
     plugin: &str,
@@ -1222,7 +1222,7 @@ pub(crate) fn set(
     may_send: bool,
 ) -> Result<(), SetError> {
     validate(&specs).map_err(SetError::Invalid)?;
-    let table = COPY.get().ok_or(SetError::Unsupported)?;
+    let Some(table) = COPY.get() else { return Ok(()) };
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     for spec in &specs {
         let taken_by_other = state

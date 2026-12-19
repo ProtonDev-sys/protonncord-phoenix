@@ -112,10 +112,10 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(60),
     action: Some(send_without_apostrophes),
 }, Check {
-    folder: "grok-is-this-true",
-    lines: &["[protonncord.grok-is-this-true] active", "ran claude: exit code 0", "ran grok: exit code 0"],
+    folder: "agents",
+    lines: &["[protonncord.agents] active", "ran claude: exit code 0", "protonncord.agents ran /claude", "ran grok: exit code 0"],
     environment: &[],
-    within: Duration::from_secs(300),
+    within: Duration::from_secs(400),
     action: Some(ask_for_an_answer),
 }, Check {
     folder: "clear-urls",
@@ -4143,21 +4143,34 @@ fn send_without_apostrophes(phoenix: &Phoenix, captures: &Path) -> Result {
     if fixed { Ok(()) } else { Err(format!("the sent line reads \"{shown}\", without the apostrophe")) }
 }
 
-/// Asks GrokIsThisTrue a question with Claude Code, as the plugin does by
-/// default, and checks its answer was sent after the question.
+/// Asks Agents a question with Claude Code, as the plugin does by default,
+/// and checks its answer was sent after the question; then asks again with
+/// `/claude`, whose answer shows in a window and is not sent.
 fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "grok")?;
     // The answer is a word the question does not have, so only an answer shows it.
     let (line, _) = send_another(window, captures, "grok", "@claude which yellow fruit do monkeys love, one word")?;
     let deadline = Instant::now() + Duration::from_secs(150);
+    let mut eyes_seen = false;
     while !phoenix.log().contains("ran claude:") {
         if Instant::now() > deadline {
             return Err("Claude Code was never run".into());
+        }
+        // The question shows 👀 while Claude Code works.
+        if !eyes_seen && phoenix.log().contains("asked Phoenix to add a reaction") {
+            eyes_seen = true;
+            thread::sleep(Duration::from_secs(1));
+            screen::capture(window)?.save(&captures.join("grok-eyes.bmp"));
         }
         thread::sleep(Duration::from_secs(1));
     }
     // The answer is posted once Claude Code has answered.
     thread::sleep(Duration::from_secs(8));
+    let log = phoenix.log();
+    let added = log.find("asked Phoenix to add a reaction").ok_or("the question was not given its 👀")?;
+    if !log[added..].contains("asked Phoenix to remove a reaction") {
+        return Err("the question's 👀 was not taken off once it was answered".into());
+    }
     let capture = screen::capture(window)?;
     capture.save(&captures.join("grok-answered.bmp"));
     let lines = screen::read_text(&capture)?;
@@ -4173,10 +4186,70 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     if !below.iter().any(|text| text.to_lowercase().contains("banana")) {
         return Err(format!("no answer under the question; below it: {below:?}"));
     }
+    // Asked privately, the answer is for the user alone: in chat as a
+    // message only this client has, with nothing sent. It shows first as
+    // working on it, and the answer is that message changed, so finding
+    // the answer there shows both. The question has a word the first has
+    // not.
+    let before = phoenix.log().matches("ran claude:").count();
+    send_a_command(window, captures, "/claude", "privately", "which yellow fruit do baboons love, one word")?;
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while phoenix.log().matches("ran claude:").count() == before {
+        if Instant::now() > deadline {
+            return Err("/claude never ran Claude Code".into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let after = loop {
+        let lines = shown(window, captures, "grok-private-chat")?;
+        let answered = lines.iter().any(|shown| shown.text.to_lowercase().contains("banana"));
+        let alone = lines.iter().any(|shown| shown.text.to_lowercase().contains("only you can see"));
+        if answered && alone {
+            break lines;
+        }
+        if Instant::now() > deadline {
+            let read: Vec<&str> = lines.iter().map(|shown| shown.text.as_str()).collect();
+            return Err(format!("/claude's answer is not shown to the user alone in chat; chat reads {read:?}"));
+        }
+        thread::sleep(Duration::from_secs(1));
+    };
+    if phoenix.log().contains("Phoenix did not take a local") {
+        return Err("Phoenix refused one of the local messages; see the log".into());
+    }
+    // The request shows once, quoted at the top of the answer: sent, it
+    // would show twice.
+    if after.iter().filter(|shown| shown.text.contains("baboons")).count() > 1 {
+        return Err("/claude's request was sent to the conversation".into());
+    }
+    if phoenix.log().contains("local messages were dropped") {
+        return Err("the local messages were never shown; see the log".into());
+    }
+    // Dismiss takes it away, as it does an app's answer.
+    let line = after.iter().rev().find(|shown| shown.text.contains("Dismiss")).ok_or("the private answer has no Dismiss")?;
+    let before: usize = line.text.find("Dismiss").map_or(0, |at| line.text[..at].chars().count());
+    let fraction = (before as f64 + 3.0) / line.text.chars().count().max(1) as f64;
+    screen::click(window, line.x + (f64::from(line.right - line.x) * fraction) as i32, (line.y + line.bottom) / 2);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lines = shown(window, captures, "grok-private-dismissed")?;
+        if !lines.iter().any(|shown| shown.text.contains("baboons")) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("Dismiss left the private answer; see grok-private-dismissed.bmp".into());
+        }
+    }
+    // Its Discord tools reach past this conversation, through the plugin.
+    use_the_discord_tools(phoenix, window, captures, "claude")?;
+    // The Grok CLI is given them in a folder of its own's config, and
+    // Codex in settings on its command line.
+    use_the_discord_tools(phoenix, window, captures, "grok")?;
+    use_the_discord_tools(phoenix, window, captures, "codex")?;
     // The page: each keyword has its own model, and a question asked
     // there is answered there by its keyword's own backend, unsent.
     let ui = crate::e2e::Ui { window, captures: captures.to_path_buf(), phoenix };
-    crate::e2e::plugin_page(phoenix, window, captures, "GrokIsThisTrue", |text| text == "Keywords", "grok-page")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "Agents", |text| text == "Keywords", "grok-page")?;
     let model = ui.beside("Model", "grok-model")?;
     if !model.text.to_lowercase().contains("usual") {
         return Err(format!("@claude's model reads \"{}\", not its usual one; see grok-model.bmp", model.text));
@@ -4187,45 +4260,47 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     // The Grok CLI was asked in a file of the plugin's, the conversation in
     // it: gone once it answered.
-    let folder = phoenix.home.join("data").join("protonncord.grok-is-this-true");
+    let folder = phoenix.home.join("data").join("protonncord.agents");
     let left: Vec<String> = std::fs::read_dir(&folder)
-        .map_err(|error| format!("GrokIsThisTrue's folder {} cannot be read: {error}", folder.display()))?
+        .map_err(|error| format!("Agents' folder {} cannot be read: {error}", folder.display()))?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.starts_with("question-") || name.starts_with("image-"))
         .collect();
     if !left.is_empty() {
         return Err(format!("what the Grok CLI was asked is still on the disk: {left:?}"));
     }
-    // Let @claude act, the first keyword's switch: Claude Code's MCP
-    // servers are listed under Acting, and with none switched on it
-    // answers with a shell and nothing of the user's.
+    // Each keyword says what its Discord tools may do: @claude, which does
+    // not act, reads.
     ui.scroll_to("Keywords", false, "grok-top")?;
+    ui.scroll_to("In Discord", true, "grok-discord")?;
+    let discord = ui.beside("In Discord", "grok-discord")?;
+    if discord.text.trim() != "Read" {
+        return Err(format!("@claude's In Discord reads \"{}\", not Read; see grok-discord.bmp", discord.text));
+    }
+    // Let @claude act, the first keyword's switch: its MCP servers show
+    // under it, and with none switched on it answers with a shell and
+    // nothing of the user's.
     ui.scroll_to("Let it act", true, "grok-act")?;
     ui.toggle("Let it act", "grok-act")?;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let (capture, lines) = ui.read("grok-servers")?;
-        // "Claude Code's MCP servers": the act switch's description names
-        // MCP servers too, but not Claude Code.
-        let heading = lines.iter().find(|line| {
-            let text = line.text.to_lowercase();
-            text.contains("code") && text.trim_end().ends_with("mcp servers")
+        // The keyword's MCP server row: a dropdown, a switch for its one
+        // server, or why there are none. The act switch's description
+        // names MCP servers too, but none of these.
+        let row = lines.iter().find(|line| {
+            let text = line.text.trim().to_lowercase();
+            text.starts_with("mcp server") || text.starts_with("the one mcp server") || text.starts_with("claude code has")
         });
-        // Listed, or said why not: a row under the heading's description,
-        // and none still being found.
-        if let Some(heading) = heading {
-            let rows: Vec<&str> = lines
-                .iter()
-                .filter(|line| line.y > heading.bottom + 25 && line.x.abs_diff(heading.x) < 40 && line.text != "Try it")
-                .map(|line| line.text.as_str())
-                .collect();
-            if !rows.is_empty() && !rows.iter().any(|row| row.to_lowercase().contains("finding")) {
-                println!("GrokIsThisTrue's page: {} lists {rows:?}", heading.text);
-                break;
-            }
+        let finding = lines.iter().any(|line| line.text.to_lowercase().contains("finding them"));
+        if let Some(row) = row
+            && !finding
+        {
+            println!("Agents' page: @claude's MCP servers: {}", row.text);
+            break;
         }
         if Instant::now() > deadline {
-            return Err(ui.failure("Claude Code's MCP servers were never listed", "grok-servers", &lines));
+            return Err(ui.failure("@claude's MCP servers were never listed", "grok-servers", &lines));
         }
         let (x, y) = (capture.width / 2 + 100, capture.height / 2);
         screen::hover(window, x, y);
@@ -4233,7 +4308,164 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
         thread::sleep(Duration::from_secs(2));
     }
     ask_on_the_page(&ui, "claude", "grok-acted")?;
-    ui.back("grok-back")
+    ui.back("grok-back")?;
+    // Asked privately to act, its steps show in the message as it takes
+    // them, read from what Claude Code prints, and the answer counts them.
+    // The page closed with the conversation still open, so opening it again
+    // moves no focus: the message box is clicked.
+    let window = open_the_test_dm(phoenix, captures, "grok-steps-dm")?;
+    let capture = screen::capture(window)?;
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let message_box = screen::read_text(&capture)?
+        .into_iter()
+        .find(|line| squeezed(&line.text).contains(&placeholder))
+        .ok_or("the message box's placeholder is not shown")?;
+    let (x, y) = message_box.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(1));
+    let before = phoenix.log().matches("ran claude:").count();
+    // The ping keeps it working for about 20 seconds, with a step taken.
+    send_a_command(
+        window,
+        captures,
+        "/claude",
+        "privately",
+        "run the shell command echo stream-check, then the shell command ping -n 20 127.0.0.1, then say done",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut working = 0;
+    let mut stepped = false;
+    while phoenix.log().matches("ran claude:").count() == before {
+        if Instant::now() > deadline {
+            return Err("/claude never ran Claude Code to act".into());
+        }
+        // What it shows while it works, the last half minute of it kept to
+        // look at: a step it took, above the time it has taken.
+        thread::sleep(Duration::from_secs(3));
+        working = working % 10 + 1;
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("grok-steps-working-{working}.bmp")));
+        let lines = screen::read_text(&capture)?;
+        // "Ran `echo stream-check`", or "Ran a command: …" with the
+        // description Claude Code gave it.
+        stepped |= lines.iter().any(|line| line.text.trim_start().starts_with("Ran "))
+            && lines.iter().any(|line| line.text.contains("Working on it"));
+    }
+    if !stepped {
+        return Err("no step showed in the private message while Claude Code worked".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let lines = shown(window, captures, "grok-steps")?;
+        if lines.iter().any(|shown| shown.text.contains("Claude Code") && shown.text.contains("step")) {
+            break;
+        }
+        if Instant::now() > deadline {
+            let read: Vec<&str> = lines.iter().map(|shown| shown.text.as_str()).collect();
+            return Err(format!("the private answer counts no steps; chat reads {read:?}"));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    set_up_an_automation(phoenix, window, captures)
+}
+
+/// Asked privately to look past the conversation, the keyword's agent uses
+/// the Discord tools Agents serves it, which the plugin logs a count of.
+fn use_the_discord_tools(phoenix: &Phoenix, window: HWND, captures: &Path, keyword: &str) -> Result {
+    let used = format!("@{keyword}'s run used its Discord tools");
+    let before = phoenix.log().matches(&used).count();
+    // Typed into the message box, wherever a click before left the focus.
+    let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
+    let message_box = screen::read_text(&screen::capture(window)?)?
+        .into_iter()
+        .find(|line| squeezed(&line.text).contains(&placeholder))
+        .ok_or("the message box's placeholder is not shown")?;
+    let (x, y) = message_box.center();
+    screen::click(window, x, y);
+    thread::sleep(Duration::from_secs(1));
+    send_a_command(
+        window,
+        captures,
+        &format!("/{keyword}"),
+        "privately",
+        "use your Discord tools to find how many servers I am in, and answer with that number only",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while phoenix.log().matches(&used).count() == before {
+        if Instant::now() > deadline {
+            shown(window, captures, &format!("{keyword}-discord-tools"))?;
+            return Err(format!("@{keyword} never used its Discord tools; see {keyword}-discord-tools.bmp and the log"));
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    let log = phoenix.log();
+    let line = log.lines().rev().find(|line| line.contains(&used)).unwrap_or_default();
+    println!("Agents: {}", line.trim());
+    Ok(())
+}
+
+/// Asked privately for something from now on, Claude sets up an automation,
+/// which the plugin then runs itself: a reaction to the next message sent
+/// in the conversation, once.
+fn set_up_an_automation(phoenix: &Phoenix, window: HWND, captures: &Path) -> Result {
+    let before = phoenix.log().matches("ran claude:").count();
+    send_a_command(
+        window,
+        captures,
+        "/claude",
+        "privately",
+        "from now on react to messages I send here with a banana emoji, for my next message only, then stop",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while phoenix.log().matches("ran claude:").count() == before {
+        if Instant::now() > deadline {
+            return Err("/claude never ran Claude Code to set up the automation".into());
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let lines = shown(window, captures, "grok-automation")?;
+        if lines.iter().any(|shown| shown.text.contains("set up the automation")) {
+            break;
+        }
+        if Instant::now() > deadline {
+            let read: Vec<&str> = lines.iter().map(|shown| shown.text.as_str()).collect();
+            return Err(format!("the private answer does not say an automation was set up; chat reads {read:?}"));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    // The plugin logs "automation 1 ran" each time it has reacted.
+    let runs = |log: &str| log.lines().filter(|line| line.contains("automation ") && line.trim_end().ends_with(" ran")).count();
+    if runs(&phoenix.log()) != 0 {
+        return Err("an automation ran before any message was sent".into());
+    }
+    let refused = phoenix.log().matches("could not be added").count();
+    let line = format!("automation check {}", stamp());
+    screen::type_text(window, &line);
+    screen::press_enter(window);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while runs(&phoenix.log()) == 0 {
+        if Instant::now() > deadline {
+            shown(window, captures, "grok-automation-not-run")?;
+            return Err(format!("no automation ran for \"{line}\""));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    thread::sleep(Duration::from_secs(3));
+    shown(window, captures, "grok-automation-ran")?;
+    if phoenix.log().matches("could not be added").count() > refused {
+        return Err("the automation's reaction was refused".into());
+    }
+    // Run once, it is gone: the next message gets nothing.
+    screen::type_text(window, &format!("automation over {}", stamp()));
+    screen::press_enter(window);
+    thread::sleep(Duration::from_secs(8));
+    shown(window, captures, "grok-automation-over")?;
+    match runs(&phoenix.log()) {
+        1 => Ok(()),
+        ran => Err(format!("the automation for the next message only ran {ran} times")),
+    }
 }
 
 /// Asks the page's question with `keyword` and checks the answer, shown
@@ -4246,8 +4478,8 @@ fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
     let (x, y) = ui.scroll_to("Ask", true, &format!("{name}-ask"))?.center();
     screen::click(ui.window, x, y);
     // The page's own answer is headed "@grok answered in 9 s (Grok CLI)".
-    // The last answer in chat reads much the same, "@grok answered in 9 s
-    // with Grok CLI", and is not the one asked for here.
+    // The last request reads much the same, "@grok in 9 s with Grok CLI",
+    // and is not the one asked for here.
     let answered = format!("{keyword} answered");
     let headed = |text: &str| {
         let text = text.to_lowercase();
@@ -4261,7 +4493,7 @@ fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
                 line.y > heading.y && line.y < heading.bottom + 80 && line.x >= heading.x - 20 && line.text.to_lowercase().contains("banana")
             });
             if under {
-                println!("GrokIsThisTrue's page: {}", heading.text);
+                println!("Agents' page: {}", heading.text);
                 return Ok(());
             }
             return Err(ui.failure(&format!("@{keyword}'s answer on the page is not banana"), name, &lines));

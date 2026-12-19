@@ -7,7 +7,7 @@ use super::{PluginContext, generation::catch_host_status, pc_bytes, pc_str, plug
 use crate::{desktop, sounds};
 use protoncord_phoenix_api::{
     BytesSinkV1, CANCELLED, CONFLICT, DENIED, ERROR, INVALID_ARGUMENT, INVALID_STATE, MAX_SOUND_BYTES, OK, PcBytes,
-    PcStr, Status, TextSinkV1, UNSUPPORTED,
+    PcStr, Status, TextSinkV1,
 };
 use std::{ffi::c_void, sync::atomic::Ordering};
 
@@ -36,9 +36,8 @@ pub(super) unsafe extern "C" fn set_sound(context: *mut c_void, name: PcStr, byt
         let (Ok(name), Ok(bytes)) = (pc_str(name, "sound name"), pc_bytes(bytes)) else {
             return INVALID_ARGUMENT;
         };
-        if crate::tweaks::status(sounds::TWEAK.title).is_err() {
-            return UNSUPPORTED;
-        }
+        // On a build without the place sounds are loaded the sound is kept
+        // and never asked for: the lookup said the plugin runs without it.
         match sounds::set(context.generation.id(), name, bytes) {
             Ok(()) => OK,
             Err(sounds::Refused::Invalid) => INVALID_ARGUMENT,
@@ -59,9 +58,6 @@ pub(super) unsafe extern "C" fn use_sound(context: *mut c_void, name: PcStr, oth
         let (Ok(name), Ok(other)) = (pc_str(name, "sound name"), pc_str(other, "other sound name")) else {
             return INVALID_ARGUMENT;
         };
-        if crate::tweaks::status(sounds::TWEAK.title).is_err() {
-            return UNSUPPORTED;
-        }
         match sounds::alias(context.generation.id(), name, other) {
             Ok(()) => OK,
             Err(_) => INVALID_ARGUMENT,

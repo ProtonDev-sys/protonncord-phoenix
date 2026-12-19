@@ -3,9 +3,16 @@
 //! itself; neither carries the account's token.
 
 use super::{given, number, one_message};
-use crate::{bridge::Context, json::items, shape, time};
+use crate::{
+    bridge::{Context, Files},
+    json::items,
+    shape, time,
+};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use url::Url;
 
 /// The largest file brought down or sent up.
@@ -69,6 +76,21 @@ pub(super) fn download(context: &Context, url: &str, name: Option<&str>) -> Resu
     }))
 }
 
+/// The file of this computer at `path`, if this program may send it: any,
+/// or for an agent not let at the files of this computer only one it
+/// downloaded itself.
+pub(super) fn sendable(context: &Context, path: &str) -> Result<PathBuf, String> {
+    if context.files == Files::Any {
+        return Ok(PathBuf::from(path));
+    }
+    let file = Path::new(path).canonicalize().map_err(|_| format!("There is no file at {path}."))?;
+    let downloads = context.folder.join("downloads").canonicalize().ok();
+    if downloads.is_some_and(|downloads| file.starts_with(downloads)) {
+        return Ok(file);
+    }
+    Err("Only a file downloaded with discord_download_attachment can be sent here: the user has not let this agent at the files of this computer.".to_owned())
+}
+
 /// Uploads files of this computer for a message in `channel`; returns the
 /// message's `attachments`.
 pub(super) fn upload(context: &Context, channel: &str, files: &[String], spoiler: bool) -> Result<Value, String> {
@@ -77,12 +99,13 @@ pub(super) fn upload(context: &Context, channel: &str, files: &[String], spoiler
     }
     let mut read = Vec::with_capacity(files.len());
     for path in files {
-        let info = fs::metadata(path).ok().filter(fs::Metadata::is_file).ok_or_else(|| format!("There is no file at {path}."))?;
+        let file = sendable(context, path)?;
+        let info = fs::metadata(&file).ok().filter(fs::Metadata::is_file).ok_or_else(|| format!("There is no file at {path}."))?;
         if info.len() > MAX_FILE {
             return Err(format!("{path} is {} bytes; at most {MAX_FILE} are uploaded.", info.len()));
         }
         let name = Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "file".to_owned());
-        let bytes = fs::read(path).map_err(|error| format!("{path} cannot be read ({error})."))?;
+        let bytes = fs::read(&file).map_err(|error| format!("{path} cannot be read ({error})."))?;
         read.push((format!("{}{name}", if spoiler { "SPOILER_" } else { "" }), bytes));
     }
     let asked: Vec<Value> =
