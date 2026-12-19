@@ -760,7 +760,7 @@ Both read as the signed-in account, need `messages: read` and block until Discor
 - `PC_NOT_FOUND` for a message the host no longer has: it keeps the last 256 shown. `PC_DENIED` for another plugin's.
 - `PC_UNSUPPORTED` on a build whose `MESSAGE_CREATE` handler was not found (**ProtonnCord → Diagnostics**, site `event_message_create`).
 
-Phoenix puts a message in chat when it applies a dispatch from Discord's gateway. The host hands it its own `MESSAGE_CREATE`, `MESSAGE_UPDATE` and `MESSAGE_DELETE` with the next dispatch that comes. When none comes within a moment, the host sends the account's presence again unchanged, which Discord answers, at most once every three seconds: a change shows within a few seconds, and several close together show as one. A change still waiting after a minute, with Discord unreachable, is dropped and logged. The functions return once the change is queued.
+Phoenix puts a message in chat when it applies a dispatch from Discord's gateway. The host hands it its own `MESSAGE_CREATE`, `MESSAGE_UPDATE` and `MESSAGE_DELETE` with the next dispatch that comes. When none comes within a moment, the host sends each signed-in account's presence again unchanged, on that account's own connection, which Discord answers, at most once every three seconds: a change shows within a few seconds, and several close together show as one. A change still waiting after a minute, with Discord unreachable, is dropped and logged; one waiting five seconds is logged with why. The functions return once the change is queued.
 
 These three were appended to the table after `search`: check `struct_size` (the Rust SDK returns `UNSUPPORTED` on an older host).
 

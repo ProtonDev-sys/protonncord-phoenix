@@ -35,6 +35,13 @@
 //! last sent, then the hooks' activities. The client is the one Phoenix last
 //! sent a command with, held by a weak reference.
 //!
+//! With several accounts signed in, each has a client and a presence of its
+//! own. The host keeps each client it sees, and marks each presence Phoenix
+//! sends with its client's place in the `since` field, so that its text,
+//! written later on the gateway's thread, is known as that account's; the
+//! text gets Phoenix's `since` back. The host's own command is marked the
+//! same way and repeats that account's presence, never another's.
+//!
 //! What Discord then shows comes back in the gateway's `SESSIONS_REPLACE`
 //! dispatch: every session of the account with its activities, and the
 //! `all` session, the activities everyone else sees. The host reads it from
@@ -71,8 +78,15 @@ const COMMAND_SIZE: usize = 0x60;
 const SINCE: usize = 0x20;
 const AFK: usize = 0x28;
 const STATUS: usize = 0x29;
-/// The `since` that marks the host's own presence command.
-const OWN_SINCE: u64 = 0x5052_4f54_4f4e_4e43;
+/// The `since` that marks a presence command with the gateway it is sent
+/// on, `MARK | kind << 8 | gateway`: one of Phoenix's, whose own `since`
+/// is put back in its text, or the host's own, which repeats what Phoenix
+/// last sent on that gateway.
+const MARK: u64 = 0x5052_4f54_4f4e_0000;
+const PHOENIXS: u64 = 1;
+const OWN: u64 = 2;
+/// The most gateways kept, one an account signed in.
+const MOST_GATEWAYS: usize = 8;
 /// The longest command text the hooks are given.
 const MOST_TEXT: usize = 1 << 20;
 /// The most activities a presence may have once hooks answer, and the
@@ -98,11 +112,12 @@ pub(crate) type PresenceHook = Box<dyn Fn(u64, &str) -> Option<String> + Send + 
 static HOOKS: RwLock<Vec<(u64, PresenceHook)>> = RwLock::new(Vec::new());
 static TEXT: AtomicUsize = AtomicUsize::new(0);
 static SEND: AtomicUsize = AtomicUsize::new(0);
-/// The client Phoenix last sent a gateway command with; the host holds a
-/// weak reference to it.
-static CLIENT: AtomicUsize = AtomicUsize::new(0);
+/// The gateways Phoenix has sent commands with, one an account, and which
+/// it sent with last.
+static GATEWAYS: Mutex<Vec<Gateway>> = Mutex::new(Vec::new());
+static LATEST: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// What Phoenix's last presence was, before hooks, and what was sent.
-static LAST: Mutex<Last> = Mutex::new(Last { phoenix: None, sent: None, bytes: None });
+static LAST: Mutex<Last> = Mutex::new(Last { phoenix: None, sent: None });
 /// The plugin generations whose changes have been logged once.
 static LOGGED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// Whether a refresh is wanted, and the worker sending it.
@@ -110,13 +125,32 @@ static WANTED: Mutex<bool> = Mutex::new(false);
 static WAKE: Condvar = Condvar::new();
 static WORKER: AtomicBool = AtomicBool::new(false);
 
+/// A gateway client Phoenix has sent with, of which the host holds a weak
+/// reference, and the presence Phoenix last sent on it. With several
+/// accounts signed in, each has its own, and its own presence.
+struct Gateway {
+    client: usize,
+    /// `since`, `afk` and `status` of Phoenix's last presence command.
+    bytes: Option<(u64, u8, u8)>,
+    /// That presence (`d`) as Phoenix made it.
+    phoenix: Option<Map<String, Value>>,
+}
+
+/// What a `since` marks: the kind of command and its gateway.
+fn marked(since: u64) -> Option<(u64, usize)> {
+    let kind = (since >> 8) & 0xff;
+    (since & !0xffff == MARK && (kind == PHOENIXS || kind == OWN)).then_some((kind, (since & 0xff) as usize))
+}
+
+fn mark(kind: u64, gateway: usize) -> u64 {
+    MARK | kind << 8 | gateway as u64
+}
+
 struct Last {
     /// The presence (`d`) Phoenix last sent, as it made it.
     phoenix: Option<Map<String, Value>>,
     /// The presence last sent, with the hooks' changes.
     sent: Option<String>,
-    /// `since`, `afk` and `status` of Phoenix's last presence command.
-    bytes: Option<(u64, u8, u8)>,
 }
 
 /// Sets, or with `None` removes, one plugin generation's hook, and sends the
@@ -262,18 +296,30 @@ pub(crate) fn rewrite(text: &str) -> Option<String> {
         return None;
     }
     let Some(Value::Object(presence)) = command.get_mut("d") else { return None };
-    let own = presence.get("since").and_then(Value::as_u64) == Some(OWN_SINCE);
+    let marked = presence.get("since").and_then(Value::as_u64).and_then(marked);
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if own {
-        // The host's own: what Phoenix last sent, sent again.
-        match &last.phoenix {
-            Some(phoenix) => *presence = phoenix.clone(),
-            None => {
-                presence.insert("since".into(), Value::from(0));
+    match marked {
+        // The host's own: what Phoenix last sent on its gateway, sent again.
+        Some((OWN, at)) => {
+            let kept = GATEWAYS.lock().unwrap_or_else(PoisonError::into_inner).get(at).and_then(|gateway| gateway.phoenix.clone());
+            match kept.or_else(|| last.phoenix.clone()) {
+                Some(phoenix) => *presence = phoenix,
+                None => {
+                    presence.insert("since".into(), Value::from(0));
+                }
             }
         }
-    } else {
-        last.phoenix = Some(presence.clone());
+        // Phoenix's, marked with its gateway: its own `since` goes back.
+        Some((_, at)) => {
+            let mut gateways = GATEWAYS.lock().unwrap_or_else(PoisonError::into_inner);
+            let since = gateways.get(at).and_then(|gateway| gateway.bytes).map_or(0, |(since, _, _)| since);
+            presence.insert("since".into(), Value::from(since));
+            if let Some(gateway) = gateways.get_mut(at) {
+                gateway.phoenix = Some(presence.clone());
+            }
+            last.phoenix = Some(presence.clone());
+        }
+        None => last.phoenix = Some(presence.clone()),
     }
     drop(last);
     let probed = probe_variable().is_some();
@@ -286,7 +332,7 @@ pub(crate) fn rewrite(text: &str) -> Option<String> {
         log("presence", "INFO", &format!("the presence sent shows {}", shown(presence)));
     }
     LAST.lock().unwrap_or_else(PoisonError::into_inner).sent = sent;
-    if !changed && !own && !probed {
+    if !changed && marked.is_none() && !probed {
         return None;
     }
     serde_json::to_string(&command).ok()
@@ -433,7 +479,8 @@ fn worker() {
             std::thread::sleep(SPACING.saturating_sub(at.elapsed()));
         }
         *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = false;
-        match send_own() {
+        // The account Phoenix used last, the one its window shows as a rule.
+        match send_own(LATEST.load(Ordering::Acquire)) {
             Ok(()) => {
                 log("presence", "INFO", "sent the presence again for the plugins' activities");
                 sent_at = Some(Instant::now());
@@ -443,19 +490,21 @@ fn worker() {
     }
 }
 
-/// Hands Phoenix's gateway a presence command of the host's.
-fn send_own() -> Result<(), String> {
+/// Hands gateway `at` a presence command of the host's, which its text
+/// makes the presence Phoenix last sent on it.
+fn send_own(at: usize) -> Result<(), String> {
     let send = SEND.load(Ordering::Acquire);
     if send == 0 {
         return Err("the gateway's send is not installed".into());
     }
-    let Some((_, afk, status)) = LAST.lock().unwrap_or_else(PoisonError::into_inner).bytes else {
+    let (client, bytes) = {
+        let gateways = GATEWAYS.lock().unwrap_or_else(PoisonError::into_inner);
+        let gateway = gateways.get(at).ok_or("Phoenix has not used its gateway yet")?;
+        (gateway.client, gateway.phoenix.as_ref().and(gateway.bytes))
+    };
+    let Some((_, afk, status)) = bytes else {
         return Err("Phoenix has not sent a presence yet".into());
     };
-    let client = CLIENT.load(Ordering::Acquire);
-    if client == 0 {
-        return Err("Phoenix has not used its gateway yet".into());
-    }
     if !upgrade(client) {
         return Err("the gateway's client is gone".into());
     }
@@ -463,7 +512,7 @@ fn send_own() -> Result<(), String> {
     command[..8].copy_from_slice(&PRESENCE_TAG.to_le_bytes());
     // An empty `Vec`: no capacity, a dangling aligned pointer, no length.
     command[0x10..0x18].copy_from_slice(&8usize.to_le_bytes());
-    command[SINCE..SINCE + 8].copy_from_slice(&OWN_SINCE.to_le_bytes());
+    command[SINCE..SINCE + 8].copy_from_slice(&mark(OWN, at).to_le_bytes());
     command[AFK] = afk;
     command[STATUS] = status;
     let mut out = [0u64; 2];
@@ -481,12 +530,31 @@ fn send_own() -> Result<(), String> {
     Ok(())
 }
 
-/// Sends the presence again as it is, for the dispatch Discord answers it
-/// with, `SESSIONS_REPLACE`: the host applies its own dispatches on the
-/// thread applying Discord's (see `local_messages.rs`).
+/// Sends each account's presence again as it is, for the dispatch Discord
+/// answers it with, `SESSIONS_REPLACE`: the host applies its own dispatches
+/// on the thread applying Discord's (see `local_messages.rs`), and only to
+/// the client state of the account whose conversation it is in, so every
+/// account is asked.
 pub(crate) fn ask_for_dispatch() -> Result<(), String> {
     available()?;
-    send_own()
+    let gateways = GATEWAYS.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let mut why = "Phoenix has not used its gateway yet".to_owned();
+    let mut asked = false;
+    for at in 0..gateways {
+        match send_own(at) {
+            Ok(()) => asked = true,
+            Err(not) => why = not,
+        }
+    }
+    if asked { Ok(()) } else { Err(why) }
+}
+
+/// Whether the client whose `ArcInner` is at `inner` is still there: its
+/// strong count, the first word, is not 0. The host's weak reference keeps
+/// the allocation.
+fn alive(inner: usize) -> bool {
+    // SAFETY: as in `upgrade`.
+    unsafe { &*(inner as *const AtomicUsize) }.load(Ordering::Acquire) != 0
 }
 
 /// Takes a weak reference to the `Arc` whose allocation is at `inner`, as
@@ -591,23 +659,49 @@ unsafe extern "C" fn send_detour(out: *mut u64, client: *const usize, command: *
         // SAFETY: Phoenix's own reference to its client, and the command it
         // is about to send, both live for this call.
         let (inner, tag) = unsafe { (*client, (command as *const u64).read_unaligned()) };
+        if inner == 0 {
+            return;
+        }
+        let mut gateways = GATEWAYS.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = gateways.iter().position(|gateway| gateway.client == inner);
+        let at = match known {
+            Some(at) => at,
+            None => {
+                if !downgrade(inner) {
+                    return;
+                }
+                // A client gone, as after a reconnection, gives its place to
+                // the new one. Its weak reference is kept: its memory stays,
+                // never the client.
+                let fresh = Gateway { client: inner, bytes: None, phoenix: None };
+                if gateways.len() < MOST_GATEWAYS {
+                    gateways.push(fresh);
+                    gateways.len() - 1
+                } else {
+                    let Some(gone) = gateways.iter().position(|gateway| !alive(gateway.client)) else { return };
+                    gateways[gone] = fresh;
+                    gone
+                }
+            }
+        };
         if tag == PRESENCE_TAG {
-            // SAFETY: a presence command is COMMAND_SIZE bytes.
-            let (since, afk, status) = unsafe {
-                ((command.add(SINCE) as *const u64).read_unaligned(), *command.add(AFK), *command.add(STATUS))
-            };
-            if since != OWN_SINCE {
-                LAST.lock().unwrap_or_else(PoisonError::into_inner).bytes = Some((since, afk, status));
+            // SAFETY: a presence command is COMMAND_SIZE bytes, Phoenix's to
+            // send: its `since` is marked with the gateway, for its text to
+            // be known as this account's, and put back in the text.
+            unsafe {
+                let since_at = command.add(SINCE) as *mut u64;
+                let since = since_at.read_unaligned();
+                if marked(since).is_none() {
+                    gateways[at].bytes = Some((since, *command.add(AFK), *command.add(STATUS)));
+                    since_at.write_unaligned(mark(PHOENIXS, at));
+                }
             }
         }
-        let held = CLIENT.load(Ordering::Acquire);
-        if inner != 0 && inner != held && downgrade(inner) {
-            // The old client's weak reference is kept: its memory stays,
-            // never the client.
-            CLIENT.store(inner, Ordering::Release);
-            if held != 0 && !HOOKS.read().unwrap_or_else(PoisonError::into_inner).is_empty() {
-                refresh();
-            }
+        let before = LATEST.swap(at, Ordering::AcqRel);
+        drop(gateways);
+        // A new gateway gets the plugins' activities.
+        if known.is_none() && before != usize::MAX && !HOOKS.read().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            refresh();
         }
     });
     // SAFETY: Phoenix's own call.
@@ -887,15 +981,48 @@ mod tests {
         assert_eq!(changed["d"]["status"], "online");
         assert_eq!(changed["d"]["activities"][1]["name"], "Added");
         assert_eq!(changed["d"]["activities"][0]["state"], "hi");
-        // The host's own presence carries what Phoenix sent last.
-        let own = format!(r#"{{"d":{{"activities":[],"afk":false,"since":{OWN_SINCE},"status":"online"}},"op":3}}"#);
-        let again: Value = serde_json::from_str(&rewrite(&own).unwrap()).unwrap();
+        // The host's own presence carries what Phoenix sent last, on a
+        // gateway it knows nothing of.
+        let own = |at: usize| format!(r#"{{"d":{{"activities":[],"afk":false,"since":{},"status":"online"}},"op":3}}"#, mark(OWN, at));
+        let again: Value = serde_json::from_str(&rewrite(&own(MOST_GATEWAYS)).unwrap()).unwrap();
         assert_eq!(again["d"]["since"], 0);
         assert_eq!(again["d"]["activities"].as_array().unwrap().len(), 2);
         assert!(last_sent().unwrap().contains("Added"));
         set_hook(900, None);
-        let back: Value = serde_json::from_str(&rewrite(&own).unwrap()).unwrap();
+        let back: Value = serde_json::from_str(&rewrite(&own(MOST_GATEWAYS)).unwrap()).unwrap();
         assert_eq!(back["d"]["activities"].as_array().unwrap().len(), 1);
+
+        // With two accounts, each gateway has its own presence: Phoenix's are
+        // marked with theirs as they are sent, and get their `since` back.
+        {
+            let mut gateways = GATEWAYS.lock().unwrap();
+            gateways.clear();
+            gateways.push(Gateway { client: 1, bytes: Some((0, 0, 1)), phoenix: None });
+            gateways.push(Gateway { client: 2, bytes: Some((1234, 1, 2)), phoenix: None });
+        }
+        let first = format!(r#"{{"d":{{"activities":[],"afk":false,"since":{},"status":"dnd"}},"op":3}}"#, mark(PHOENIXS, 0));
+        let second = format!(
+            r#"{{"d":{{"activities":[{{"name":"Custom Status","type":4,"state":"alt"}}],"afk":true,"since":{},"status":"idle"}},"op":3}}"#,
+            mark(PHOENIXS, 1)
+        );
+        let first: Value = serde_json::from_str(&rewrite(&first).unwrap()).unwrap();
+        let second: Value = serde_json::from_str(&rewrite(&second).unwrap()).unwrap();
+        assert_eq!((first["d"]["since"].as_u64(), second["d"]["since"].as_u64()), (Some(0), Some(1234)));
+        // The host's own on each repeats that gateway's, not the last sent.
+        let first: Value = serde_json::from_str(&rewrite(&own(0)).unwrap()).unwrap();
+        let second: Value = serde_json::from_str(&rewrite(&own(1)).unwrap()).unwrap();
+        assert_eq!((first["d"]["status"].as_str(), first["d"]["since"].as_u64()), (Some("dnd"), Some(0)));
+        assert_eq!((second["d"]["status"].as_str(), second["d"]["activities"][0]["state"].as_str()), (Some("idle"), Some("alt")));
+        GATEWAYS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn only_the_hosts_marks_are_marks() {
+        assert_eq!(marked(mark(PHOENIXS, 3)), Some((PHOENIXS, 3)));
+        assert_eq!(marked(mark(OWN, 0)), Some((OWN, 0)));
+        assert_eq!(marked(0), None);
+        assert_eq!(marked(1_797_661_084_480), None, "a time Phoenix went idle");
+        assert_eq!(marked(MARK | 7 << 8), None);
     }
 
     #[test]
