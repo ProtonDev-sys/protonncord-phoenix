@@ -4,6 +4,7 @@
 //! alone. Everything here is pure, from the JSON the host gives, so it is
 //! tested without Discord.
 
+use crate::automations;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -32,6 +33,8 @@ pub struct How {
     /// Asked with a slash command, which nobody else saw, rather than with a
     /// keyword in a message sent to the conversation.
     pub private: bool,
+    /// Run by an automation the user set up earlier, for a new message.
+    pub automated: bool,
 }
 
 /// How every request is worked on and answered. It says nothing of the
@@ -76,7 +79,10 @@ the answer to a request only they should see. At most {PRIVATE_CHARS} characters
 - Neither, when there is nothing left to post or tell, such as when you already sent what they asked where they asked.\n",
         how.limit
     ));
-    text.push_str(if how.private {
+    text.push_str(if how.automated {
+        "\nThis is an automation they set up earlier, run on its own for the new message marked >>>. Nobody asked just now: do \
+what the automation says. Post a message only if it says to answer or reply; otherwise act, or end with neither part.\n"
+    } else if how.private {
         "\nThey asked privately, with a slash command: nobody else saw the request. Answer in private, unless they asked for \
 something to be said in the conversation (\"answer this guy\", \"tell them…\"); then post it as the message.\n"
     } else {
@@ -85,6 +91,20 @@ asked for the answer somewhere else. \"Dm me\" or \"tell me privately\" means th
 nobody can DM themselves. Anywhere else (\"send it to…\"), deliver it with your tools. Then post nothing, or only a short \
 message saying where it went.\n"
     });
+    if !how.automated {
+        let (open, close) = automations::TAG;
+        let (stop, unstop) = automations::STOP_TAG;
+        text.push_str(&format!(
+            "\n\
+Automations. When they ask for something to happen from now on, each time something happens (\"react to every message \
+Ann sends with 🔥\", \"whenever someone in #help asks about X, answer them\"), set it up rather than doing it once: write \
+{open}{{…}}{close} for each, its JSON having \"name\" (a few words), \"from\" (the user IDs whose messages it is for) \
+and/or \"in\" (the channel IDs it is for), \"says\" (text a message must contain, if any), and one of \"react\" (an \
+emoji, or a server's as name:id), \"reply\" (a fixed text, posted as them in reply) or \"ask\" (what you are to do with \
+each message when it needs judgment: you are run again for each one). \"until\" (\"YYYY-MM-DD HH:MM UTC\") or \"times\" \
+ends it. To stop one, write {stop}its ID{unstop}. Say in the private part what you set up or stopped.\n"
+        ));
+    }
     text
 }
 
@@ -117,7 +137,7 @@ pub fn delivery(said: &str, how: How) -> Delivery {
         if said.is_empty() {
             return Delivery::default();
         }
-        return if how.act || how.private {
+        return if how.act || how.private || how.automated {
             Delivery { message: None, private: Some(said.to_owned()) }
         } else {
             Delivery { message: Some(said.to_owned()), private: None }
@@ -129,7 +149,9 @@ pub fn delivery(said: &str, how: How) -> Delivery {
 /// `text` without the other tags, where one part ran into the next.
 fn strip_tags(text: &str) -> String {
     let mut text = text.to_owned();
-    for tag in [MESSAGE.0, MESSAGE.1, PRIVATE.0, PRIVATE.1] {
+    let (automation, unautomation) = automations::TAG;
+    let (stop, unstop) = automations::STOP_TAG;
+    for tag in [MESSAGE.0, MESSAGE.1, PRIVATE.0, PRIVATE.1, automation, unautomation, stop, unstop] {
         if let Some(at) = text.find(tag) {
             text.truncate(at);
         }
@@ -397,6 +419,10 @@ pub struct Asked<'a> {
     pub images: usize,
     pub sees_images: bool,
     pub private: bool,
+    /// The automation that asks, by name, for one run by an automation.
+    pub automation: Option<&'a str>,
+    /// The user's automations, a line each, as [`automations::listed`] has them.
+    pub automations: &'a str,
 }
 
 pub fn question(asked: &Asked<'_>) -> String {
@@ -424,8 +450,19 @@ pub fn question(asked: &Asked<'_>) -> String {
             text.push_str(&format!("- {} (ID {})\n", person.notes.join("; "), person.id));
         }
     }
-    let how = if asked.private { "privately, with a slash command" } else { "in the conversation" };
-    text.push_str(&format!("\nTheir request to you, made {how}: {}\n", asked.question));
+    if !asked.automations.is_empty() {
+        text.push_str(&format!("\nTheir automations now:\n{}", asked.automations));
+    }
+    match asked.automation {
+        Some(name) => text.push_str(&format!(
+            "\nTheir automation \"{name}\" asks you, about the new message marked >>>: {}\n",
+            asked.question
+        )),
+        None => {
+            let how = if asked.private { "privately, with a slash command" } else { "in the conversation" };
+            text.push_str(&format!("\nTheir request to you, made {how}: {}\n", asked.question));
+        }
+    }
     text
 }
 
@@ -533,7 +570,7 @@ mod tests {
     #[test]
     fn the_request_carries_the_conversation_and_the_ids_an_agent_needs() {
         let people = [Person { id: 2, notes: vec!["Sam".into()] }];
-        let asked = |private| {
+        let asked = |private, automation, automations| {
             question(&Asked {
                 me: 1,
                 my_name: "Me",
@@ -548,16 +585,21 @@ mod tests {
                 images: 1,
                 sees_images: true,
                 private,
+                automation,
+                automations,
             })
         };
-        let text = asked(false);
+        let text = asked(false, None, "");
         assert!(text.starts_with("You act for Me (user ID 1).\nWhat they say about themselves: I make plugins\n"));
         assert!(text.contains("Where: #general in Test (channel ID 77)\nNow: 2026-12-19 04:16 UTC\n"));
         assert!(text.contains("<conversation>\na\nb\n</conversation>"));
         assert!(text.contains("replying to this message (ID 20, marked >>> above):\n>>> Sam: b"));
         assert!(text.contains("- Sam (ID 2)"));
         assert!(text.ends_with("Their request to you, made in the conversation: who is this\n"));
-        assert!(asked(true).ends_with("made privately, with a slash command: who is this\n"));
+        assert!(asked(true, None, "").ends_with("made privately, with a slash command: who is this\n"));
+        let automated = asked(false, Some("Answer Sam"), "- ID 3: Answer Sam\n");
+        assert!(automated.contains("\nTheir automations now:\n- ID 3: Answer Sam\n"));
+        assert!(automated.ends_with("Their automation \"Answer Sam\" asks you, about the new message marked >>>: who is this\n"));
     }
 
     #[test]
@@ -571,8 +613,11 @@ mod tests {
 
     #[test]
     fn the_instructions_fit_how_it_was_asked() {
-        let how = How { limit: 280, act: false, private: false };
+        let how = How { limit: 280, act: false, private: false, automated: false };
         let open = instructions(how);
+        assert!(open.contains("<automation>{…}</automation>") && open.contains("<stop-automation>its ID</stop-automation>"));
+        let automated = instructions(How { automated: true, ..how });
+        assert!(automated.contains("Nobody asked just now") && !automated.contains("<automation>"), "an automation makes none");
         assert!(open.contains("At most 280 characters, with the link or the fact itself"));
         assert!(open.contains("everyone there saw the request") && open.contains("\"Dm me\" or \"tell me privately\" means the private part"));
         assert!(!open.contains("on their own PC"), "one that cannot act is not told it can");
@@ -587,7 +632,7 @@ mod tests {
 
     #[test]
     fn what_an_agent_wrote_is_delivered_by_its_tags() {
-        let how = How { limit: 280, act: true, private: false };
+        let how = How { limit: 280, act: true, private: false, automated: false };
         let both = "I checked the repo.\n<message>it's in the docs</message>\n<private>I read docs/platforms.md</private>";
         assert_eq!(
             delivery(both, how),

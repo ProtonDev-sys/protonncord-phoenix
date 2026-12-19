@@ -7,13 +7,101 @@
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-/// How hard a model thinks, as the page names it and as the backends take
-/// it: quick answers come soonest.
-pub const EFFORTS: &[(&str, &str)] = &[("Quick", "low"), ("Balanced", "medium"), ("Deep", "high")];
+/// How hard a model thinks, as the backends take it, least first. Each
+/// backend takes some of them, and a tool's may differ by model.
+pub const LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
-/// The effort `word` names, as the backends take it; low for anything else.
+/// The level `word` names; low for anything else, as askers kept before
+/// there was a choice answered.
 pub fn effort(word: &str) -> &'static str {
-    EFFORTS.iter().map(|(_, effort)| *effort).find(|effort| *effort == word).unwrap_or("low")
+    level(word).unwrap_or("low")
+}
+
+/// The level `word` names, if it is one.
+pub fn level(word: &str) -> Option<&'static str> {
+    LEVELS.iter().copied().find(|level| *level == word)
+}
+
+/// A level as the page names it.
+pub fn level_name(level: &str) -> &'static str {
+    match level {
+        "none" => "None",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra high",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        "persistent" => "Persistent",
+        _ => "",
+    }
+}
+
+fn rank(level: &str) -> usize {
+    LEVELS.iter().position(|known| *known == level).unwrap_or(0)
+}
+
+/// The levels `model` of `backend` takes, least first; `listed` is what its
+/// tool listed for it, where it lists them, empty for a model it lists with
+/// none. None for one that thinks as it does.
+pub fn levels(backend: Backend, model: &str, listed: Option<&[&'static str]>) -> Vec<&'static str> {
+    let model = if model.is_empty() { backend.default_model() } else { model };
+    let listed = listed.map(<[&str]>::to_vec);
+    let mut levels = match backend {
+        // Claude Code's own `--effort`.
+        Backend::ClaudeCode => vec!["low", "medium", "high", "xhigh", "max"],
+        // Codex lists each model's, and the Antigravity CLI a model for
+        // each of its levels.
+        Backend::Codex | Backend::AntigravityCli => listed.unwrap_or_else(|| vec!["low", "medium", "high"]),
+        Backend::GrokCli | Backend::Xai => Vec::new(),
+        Backend::Anthropic => {
+            let fifth = ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5"];
+            if fifth.iter().any(|family| model.starts_with(family)) || ["claude-opus-4-7", "claude-opus-4-8"].iter().any(|family| model.starts_with(family)) {
+                vec!["low", "medium", "high", "xhigh", "max"]
+            } else if model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6") {
+                vec!["low", "medium", "high", "max"]
+            } else if model.starts_with("claude-opus-4-5") {
+                vec!["low", "medium", "high"]
+            } else {
+                Vec::new()
+            }
+        }
+        // Only OpenAI's reasoning models take one; Codex's list knows the
+        // levels of the ones it has.
+        Backend::OpenAi if reasons(model) => listed.unwrap_or_else(|| vec!["low", "medium", "high"]),
+        Backend::OpenAi => Vec::new(),
+        // OpenRouter gives a model that reasons the nearest it takes.
+        Backend::OpenRouter => vec!["low", "medium", "high"],
+        // Gemini 2.5 thinks within a budget of tokens, made from the level;
+        // later models take a level.
+        Backend::Gemini if model.starts_with("gemini-2.5") => vec!["low", "medium", "high"],
+        Backend::Gemini if later_gemini(model) => vec!["low", "high"],
+        Backend::Gemini => Vec::new(),
+    };
+    levels.sort_by_key(|level| rank(level));
+    levels.dedup();
+    levels
+}
+
+/// The level of `levels` to use for `chosen`: itself, else the deepest not
+/// deeper, else the least.
+pub fn fit(chosen: &'static str, levels: &[&'static str]) -> &'static str {
+    if levels.is_empty() || levels.contains(&chosen) {
+        return chosen;
+    }
+    levels.iter().rev().copied().find(|level| rank(level) <= rank(chosen)).unwrap_or(levels[0])
+}
+
+/// Whether an OpenAI model reasons: GPT-5 on, and the o-series.
+fn reasons(model: &str) -> bool {
+    let gpt = model.strip_prefix("gpt-").and_then(|rest| rest.split(['.', '-']).next()).and_then(|major| major.parse::<u32>().ok());
+    gpt.is_some_and(|major| major >= 5) || model.starts_with('o') && model[1..].starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether a Gemini model takes a thinking level: those after 2.5.
+fn later_gemini(model: &str) -> bool {
+    model.starts_with("gemini-") && !model.starts_with("gemini-1") && !model.starts_with("gemini-2")
 }
 
 /// The ways of answering, in the order the page lists them.
@@ -105,11 +193,6 @@ impl Backend {
         }
     }
 
-    /// Whether how hard it thinks can be chosen. Grok's models think as
-    /// they do: the Grok CLI ignores an effort and xAI's take none.
-    pub fn thinks(self) -> bool {
-        !matches!(self, Self::GrokCli | Self::Xai)
-    }
 }
 
 /// What keeps a tool that acts to the MCP servers the user chose: more
@@ -166,7 +249,7 @@ pub struct Prompt {
     /// Whether a tool on this PC may run commands and the MCP servers
     /// chosen first.
     pub act: bool,
-    /// How hard it thinks: low, medium or high.
+    /// How hard it thinks: one of [`LEVELS`] the model takes.
     pub effort: &'static str,
     /// For one that acts, what keeps it to the MCP servers the user chose.
     pub servers: Kept,
@@ -229,8 +312,7 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
                 body["tools"] = json!([{"type": "web_search"}]);
             }
             // Only OpenAI's reasoning models take an effort; xAI's take none.
-            let reasons = model.starts_with("gpt-5") || model.starts_with('o') && model[1..].starts_with(|c: char| c.is_ascii_digit());
-            if backend == Backend::OpenAi && reasons {
+            if backend == Backend::OpenAi && reasons(&model) {
                 body["reasoning"] = json!({"effort": prompt.effort});
             }
             let host = if backend == Backend::OpenAi { "api.openai.com" } else { "api.x.ai" };
@@ -282,8 +364,8 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
                     _ => 512,
                 };
                 body["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": budget});
-            } else if model.starts_with("gemini-") && !model.starts_with("gemini-1") && !model.starts_with("gemini-2") {
-                let level = if prompt.effort == "low" { "low" } else { "high" };
+            } else if later_gemini(&model) {
+                let level = fit(prompt.effort, &["low", "high"]);
                 body["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": level});
             }
             // The model is part of the path: only what a model's name can be.
@@ -303,12 +385,11 @@ pub fn http_request(backend: Backend, prompt: &Prompt, key: &str) -> Option<Http
 /// The body of a Messages API request.
 pub fn anthropic_body(model: &str, system: &str, messages: &[Value], web: bool, effort: &str) -> Value {
     let mut body = json!({"model": model, "max_tokens": 4096, "system": system, "messages": messages});
-    // The fifth generation takes an effort; older models do not all take it.
-    if ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5"]
-        .iter()
-        .any(|family| model.starts_with(family))
-    {
-        body["output_config"] = json!({"effort": effort});
+    // Models from Opus 4.5 on take an effort, each some of the levels;
+    // older ones take none.
+    let levels = levels(Backend::Anthropic, model, None);
+    if let Some(effort) = level(effort).filter(|_| !levels.is_empty()) {
+        body["output_config"] = json!({"effort": fit(effort, &levels)});
     }
     if web {
         let older = model.starts_with("claude-3") || model.contains("-4-5") || model.contains("-4-1") || model.starts_with("claude-opus-4-0") || model.starts_with("claude-sonnet-4-0");
@@ -595,6 +676,9 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
                 }
                 arguments
             };
+            // Its steps as it takes them, one event a line, to show while it
+            // works; its answer is the last.
+            arguments.push("--json".to_owned());
             arguments.extend(["-c".to_owned(), format!("web_search='{}'", if prompt.web { "live" } else { "disabled" })]);
             arguments.extend(["-c".to_owned(), format!("model_reasoning_effort='{}'", prompt.effort)]);
             if !prompt.model.is_empty() {
@@ -755,6 +839,33 @@ fn agy_answer(output: &str) -> Result<String, String> {
     if said.trim().is_empty() { Err("it wrote no answer".into()) } else { Ok(said.trim().to_owned()) }
 }
 
+/// Codex's answer, from the events it printed (`--json`), one a line: its
+/// final message. Without events, what it printed is the answer, or empty
+/// for one that failed, which its error output says.
+fn codex_answer(output: &str) -> Result<String, String> {
+    let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    if events.is_empty() {
+        return Ok(output.trim().to_owned());
+    }
+    let messages: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "item.completed" && event["item"]["type"] == "agent_message")
+        .map(|event| &event["item"])
+        .collect();
+    // Its last message is the answer; what it said before its steps is not.
+    let last = messages.iter().rfind(|item| item["phase"] == "final_answer").or_else(|| messages.last());
+    if let Some(text) = last.and_then(|item| item["text"].as_str()).filter(|text| !text.trim().is_empty()) {
+        return Ok(text.trim().to_owned());
+    }
+    match events.iter().rfind(|event| event["type"] == "turn.failed" || event["type"] == "error") {
+        Some(failed) => {
+            let why = failed["error"]["message"].as_str().or_else(|| failed["message"].as_str()).unwrap_or("it ended with an error");
+            Err(why.chars().take(200).collect())
+        }
+        None => Err("it wrote no answer".into()),
+    }
+}
+
 /// The conversation the Antigravity CLI kept of a run, to delete: it keeps
 /// every one, and has no switch not to.
 pub fn kept_conversation(backend: Backend, output: &[u8]) -> Option<String> {
@@ -822,6 +933,7 @@ pub fn read_tool(backend: Backend, code: i32, output: &[u8], errors: &[u8]) -> R
             Err(why) => return Err(format!("Grok CLI: {why}: {}", complaint())),
         },
         Backend::AntigravityCli => agy_answer(&output).map_err(|why| format!("Antigravity CLI: {why}"))?,
+        Backend::Codex => codex_answer(&output).map_err(|why| format!("Codex: {why}"))?,
         _ => output.trim().to_owned(),
     };
     if text.trim().is_empty() {
@@ -850,6 +962,32 @@ mod tests {
             servers: Kept::default(),
             number: 7,
         }
+    }
+
+    #[test]
+    fn each_backend_offers_the_levels_it_takes() {
+        assert_eq!(levels(Backend::ClaudeCode, "", None), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(levels(Backend::Codex, "gpt-6-luna", Some(&["xhigh", "low"])), ["low", "xhigh"]);
+        assert_eq!(levels(Backend::Codex, "", None), ["low", "medium", "high"]);
+        assert!(levels(Backend::AntigravityCli, "gemini-pro-orchestrator", Some(&[])).is_empty());
+        assert!(levels(Backend::GrokCli, "", None).is_empty());
+        assert_eq!(levels(Backend::Anthropic, "", None).len(), 5);
+        assert_eq!(levels(Backend::Anthropic, "claude-sonnet-4-6", None), ["low", "medium", "high", "max"]);
+        assert!(levels(Backend::Anthropic, "claude-haiku-4-5", None).is_empty());
+        assert_eq!(levels(Backend::OpenAi, "gpt-6.2-sol", None), ["low", "medium", "high"]);
+        assert!(levels(Backend::OpenAi, "gpt-4o", None).is_empty());
+        assert_eq!(levels(Backend::Gemini, "gemini-4-neon", None), ["low", "high"]);
+        assert_eq!(levels(Backend::Gemini, "", None), ["low", "medium", "high"], "gemini-2.5-flash takes a budget");
+        // A level a model does not take becomes the nearest it does.
+        assert_eq!(fit("xhigh", &["low", "medium", "high"]), "high");
+        assert_eq!(fit("medium", &["low", "high"]), "low");
+        assert_eq!(fit("none", &["low", "high"]), "low");
+        assert_eq!(fit("max", &[]), "max");
+        assert_eq!(effort("ultra"), "ultra");
+        assert_eq!(effort(""), "low");
+        assert_eq!(level_name("xhigh"), "Extra high");
+        let xhigh: Value = anthropic_body("claude-opus-4-6", "s", &[], false, "xhigh");
+        assert_eq!(xhigh["output_config"]["effort"], "high", "4.6 takes no xhigh");
     }
 
     #[test]
@@ -1042,6 +1180,17 @@ mod tests {
         assert_eq!(read_tool(Backend::ClaudeCode, 1, failed, b""), Err("Claude Code: Not logged in".into()));
         assert_eq!(read_tool(Backend::ClaudeCode, 1, b"", b"boom\n"), Err("Claude Code: boom".into()));
         assert_eq!(read_tool(Backend::Codex, 0, b"  answer\n", b"progress"), Ok("answer".into()));
+        let events = [
+            json!({"type": "thread.started", "thread_id": "01a2"}),
+            json!({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "I'll run it.", "phase": "commentary"}}),
+            json!({"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "echo hi", "status": "in_progress"}}),
+            json!({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "ok", "phase": "final_answer"}}),
+            json!({"type": "turn.completed", "usage": {}}),
+        ];
+        let printed: String = events.iter().map(|event| format!("{event}\n")).collect();
+        assert_eq!(read_tool(Backend::Codex, 0, printed.as_bytes(), b""), Ok("ok".into()));
+        let failed = format!("{}\n{}\n", events[0], json!({"type": "turn.failed", "error": {"message": "usage limit"}}));
+        assert_eq!(read_tool(Backend::Codex, 1, failed.as_bytes(), b""), Err("Codex: usage limit".into()));
         assert_eq!(
             read_tool(Backend::Codex, 1, b"", b"ERROR: You've hit your usage limit.\n"),
             Err("Codex: ERROR: You've hit your usage limit.".into())

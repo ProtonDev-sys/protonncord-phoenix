@@ -15,28 +15,32 @@
 //! message, to try it.
 
 mod askers;
+mod automations;
 mod backends;
 mod context;
 mod models;
+mod progress;
 mod servers;
 
 use askers::Asker;
+use automations::{Action, Automation};
 use backends::{Answer, Backend, Image, Kept, Prompt};
 use models::Listing;
 use servers::Servers;
 use context::{Delivery, How};
 use protoncord_phoenix_api::{
-    CONFLICT, Command, CommandOption, CommandReply, DENIED, Dialog, Host, Invocation, LogLevel, NAMED_CHANNEL, NAMED_USER, NOT_FOUND,
-    PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT, UNSUPPORTED, export_plugin,
+    CONFLICT, Chat, Command, CommandOption, CommandReply, DENIED, Dialog, EVENT_MESSAGE_CREATE, Event, Host, INVALID_ARGUMENT,
+    Invocation, LogLevel, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT, TimerAction,
+    UNSUPPORTED, event_bit, export_plugin,
     options::{Opt, Options, Row},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::c_void,
     sync::{
         Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -63,6 +67,15 @@ const SEEN: &str = "seen";
 const MODELS: &str = "models";
 /// Where each tool's MCP servers are kept, and those switched on.
 const SERVERS: &str = "servers";
+/// Where the automations are kept.
+const AUTOMATIONS: &str = "automations";
+/// The most times an automation runs in a while: a reaction or a reply in a
+/// minute, and its agent in an hour.
+const RUNS_A_MINUTE: usize = 20;
+const ASKS_AN_HOUR: usize = 10;
+/// How many of the messages it posted the plugin remembers, so that no
+/// automation runs for one.
+const POSTED: usize = 64;
 /// Where the options of before askers were kept.
 const OLD_OPTIONS: &str = "options";
 /// Where the API keys are kept, sealed for this plugin.
@@ -78,12 +91,59 @@ const MOST_PEOPLE: usize = 4;
 const API_TIME: Duration = Duration::from_secs(110);
 const TOOL_TIME: Duration = Duration::from_secs(180);
 const ACT_TIME: Duration = Duration::from_secs(1800);
+/// The most an older host lets a program run.
+const OLD_HOST_TIME: Duration = Duration::from_secs(300);
 /// The most requests worked on at once.
 const MOST_RUNS: usize = 4;
 /// What a slash command's one option is called.
 const TASK: &str = "task";
 /// How long a private note waits for the one shown before it to be closed.
 const NOTE_WAIT: Duration = Duration::from_secs(600);
+/// How often a request's message in chat looks for the tool's new steps,
+/// and how often at least it shows the time it has taken.
+const TICK: Duration = Duration::from_secs(2);
+const TIME_SHOWN: Duration = Duration::from_secs(8);
+
+/// A message in chat that only the user sees: a request while it is worked
+/// on, then what came of it.
+struct Live {
+    chat: Chat,
+    channel: u64,
+    message: u64,
+    /// The request, quoted at the top.
+    asked: String,
+}
+
+impl Live {
+    fn set(&self, text: &str) {
+        let _ = self.chat.update_local(self.channel, self.message, &format!("{}{text}", self.asked));
+    }
+}
+
+/// What a request's message says while it is worked on.
+fn working(act: bool, took: Duration) -> String {
+    let doing = if act { "Working on it" } else { "Thinking" };
+    format!("*{doing}… {}*", took_text(took))
+}
+
+/// A time taken, as `15 s` or `2 min 5 s`.
+fn took_text(took: Duration) -> String {
+    let seconds = took.as_secs();
+    if seconds < 60 { format!("{seconds} s") } else { format!("{} min {} s", seconds / 60, seconds % 60) }
+}
+
+/// The file in the plugin's folder that gets what a private request's tool
+/// prints as it prints it, for its message to show the steps: one a
+/// conversation and keyword, as only one such request runs at a time.
+fn output_file(job: &Job) -> Option<String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if !job.private || job.asker.backend.program().is_none() {
+        return None;
+    }
+    let mut keyword = DefaultHasher::new();
+    job.asker.keyword.to_lowercase().hash(&mut keyword);
+    Some(format!("output-{}-{:016x}.jsonl", job.channel, keyword.finish()))
+}
 /// How long a tool may take to list its models.
 const LIST_TIME: Duration = Duration::from_secs(60);
 /// What the question is reacted with while its answer is written.
@@ -114,6 +174,8 @@ struct Job {
     sent_at: u64,
     /// Asked with a slash command: nobody else saw it.
     private: bool,
+    /// The automation that asks, by name, for one run by an automation.
+    automation: Option<String>,
 }
 
 /// What came of a request, once delivered.
@@ -122,6 +184,15 @@ struct Done {
     posted: bool,
     /// What is for the user alone.
     private: Option<String>,
+    /// The automations it set up or stopped, a line each.
+    changes: Vec<String>,
+}
+
+/// What an agent wrote: what it delivers, and the automations it set up or
+/// stopped, a line each.
+struct Written {
+    delivery: Delivery,
+    changes: Vec<String>,
 }
 
 /// The 👀 on a question: the message it is on, and whether the answer is
@@ -152,8 +223,15 @@ struct State {
     unlisted: Mutex<HashMap<Backend, String>>,
     /// Backends whose models are being found.
     listing: Mutex<HashSet<Backend>>,
-    /// What each asker's model dropdown listed when the page was shown.
+    /// The levels of thinking each model of a tool takes, for the tools
+    /// that list them.
+    levels: Mutex<HashMap<Backend, models::Levels>>,
+    /// The keyword whose settings the page shows.
+    picked: AtomicUsize,
+    /// What each asker's model and thinking dropdowns listed when the page
+    /// was shown.
     shown: Mutex<Vec<Vec<String>>>,
+    shown_levels: Mutex<Vec<Vec<&'static str>>>,
     /// Each tool's MCP servers, why they could not be listed, the tools
     /// listing them, and the names the page showed.
     servers: Mutex<HashMap<Backend, Servers>>,
@@ -165,6 +243,13 @@ struct State {
     trial: Mutex<Trial>,
     /// The conversations and keywords requests are being worked on for.
     busy: Mutex<HashSet<(u64, String)>>,
+    automations: Mutex<Vec<Automation>>,
+    /// When each automation last ran, for its limit.
+    runs: Mutex<HashMap<u32, VecDeque<Instant>>>,
+    /// The newest messages the plugin posted.
+    posted: Mutex<VecDeque<u64>>,
+    /// Whether new messages are watched for automations.
+    watching: AtomicBool,
 }
 
 /// The message a send replies to, from Phoenix's JSON.
@@ -249,6 +334,11 @@ fn mentioned(text: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Where a tool's levels of thinking are kept, beside its models.
+fn levels_key(backend: Backend) -> String {
+    format!("{} levels", backend.name())
+}
+
 /// An asker's row's ID, `a2.model`, as the asker's place and the field.
 fn asker_row(id: &str) -> Option<(usize, &str)> {
     let (at, field) = id.strip_prefix('a')?.split_once('.')?;
@@ -266,6 +356,16 @@ fn server_row(id: &str) -> Option<(Backend, usize)> {
     let (backend, at) = id.strip_prefix("mcp.")?.split_once('.')?;
     let backend = backends::NAMES.get(backend.parse::<usize>().ok()?).map(|name| Backend::named(name))?;
     Some((backend, at.parse().ok()?))
+}
+
+/// An automation's row, `auto.3` or `auto.3.remove`: its ID, and whether it
+/// is its Remove button.
+fn automation_row(id: &str) -> Option<(u32, bool)> {
+    let rest = id.strip_prefix("auto.")?;
+    match rest.strip_suffix(".remove") {
+        Some(number) => Some((number.parse().ok()?, true)),
+        None => Some((rest.parse().ok()?, false)),
+    }
 }
 
 /// What a tool's run failing means for the user.
@@ -345,6 +445,40 @@ impl State {
                 Some((backend, models.into_iter().filter(|model| models::plain(model)).collect()))
             })
             .collect()
+    }
+
+    fn load_levels(host: Host) -> HashMap<Backend, models::Levels> {
+        let read = host.storage().and_then(|storage| storage.begin_read(MODELS)).ok();
+        [Backend::Codex, Backend::AntigravityCli]
+            .into_iter()
+            .filter_map(|backend| {
+                let kept = read.as_ref()?.get(levels_key(backend)).ok()??;
+                let kept: BTreeMap<String, Vec<String>> = serde_json::from_slice(&kept).ok()?;
+                let levels = kept
+                    .into_iter()
+                    .filter(|(model, _)| models::plain(model))
+                    .map(|(model, taken)| (model, taken.iter().filter_map(|level| backends::level(level)).collect()))
+                    .collect();
+                Some((backend, levels))
+            })
+            .collect()
+    }
+
+    /// The levels of thinking `model` of `backend` takes, least first.
+    fn levels_of(&self, backend: Backend, model: &str) -> Vec<&'static str> {
+        let all = self.levels.lock().unwrap_or_else(PoisonError::into_inner);
+        let listed = match backend {
+            Backend::Codex | Backend::AntigravityCli => all.get(&backend).and_then(|levels| {
+                if model.is_empty() { models::usual_levels(levels) } else { levels.get(model).cloned() }
+            }),
+            // Codex knows the levels of OpenAI's models it has.
+            Backend::OpenAi => {
+                let named = if model.is_empty() { backend.default_model() } else { model };
+                all.get(&Backend::Codex).and_then(|levels| levels.get(named).cloned())
+            }
+            _ => None,
+        };
+        backends::levels(backend, model, listed.as_deref())
     }
 
     fn load_servers(host: Host) -> HashMap<Backend, Servers> {
@@ -513,6 +647,7 @@ impl State {
             asker: asker.clone(),
             sent_at: 0,
             private: true,
+            automation: None,
         });
         CommandReply::Nothing
     }
@@ -564,14 +699,34 @@ impl State {
             title: "Keywords".into(),
             subtitle: "Start a message with one and your request, or use its slash command. Each answers with its own model".into(),
         }];
+        let name = |asker: &Asker| if asker.keyword.is_empty() { "New keyword".to_owned() } else { asker.keyword.clone() };
+        // One keyword's settings at a time, picked from a dropdown.
+        let picked = self.picked.load(Ordering::Relaxed).min(askers.len().saturating_sub(1));
+        if askers.len() > 1 {
+            lead.push(Row::Choice {
+                id: "pick".into(),
+                title: "Keyword".into(),
+                subtitle: "Its settings are below".into(),
+                options: askers.iter().map(name).collect(),
+                chosen: picked,
+            });
+        }
         let mut shown = Vec::with_capacity(askers.len());
+        let mut shown_levels = Vec::with_capacity(askers.len());
         for (at, asker) in askers.iter().enumerate() {
-            let name = if asker.keyword.is_empty() { "New keyword" } else { asker.keyword.as_str() };
-            lead.push(Row::Section { title: name.to_owned(), subtitle: String::new() });
+            let listed = models.get(&asker.backend).map(Vec::as_slice).unwrap_or_default();
+            let choices = models::choices(asker.backend, listed, &asker.model);
+            let levels = self.levels_of(asker.backend, &asker.model);
+            if at != picked {
+                shown.push(choices);
+                shown_levels.push(levels);
+                continue;
+            }
+            let name = name(asker);
             let command = askers::command(&asker.keyword);
             lead.push(Row::Input {
                 id: format!("a{at}.keyword"),
-                title: "Keyword".into(),
+                title: "Typed as".into(),
                 subtitle: if command.is_empty() {
                     "Start a message with it".into()
                 } else {
@@ -587,8 +742,6 @@ impl State {
                 options: backends::NAMES.iter().map(|name| (*name).to_owned()).collect(),
                 chosen: asker.backend as usize,
             });
-            let listed = models.get(&asker.backend).map(Vec::as_slice).unwrap_or_default();
-            let choices = models::choices(asker.backend, listed, &asker.model);
             let chosen = choices.iter().skip(1).position(|model| *model == asker.model).map_or(0, |at| at + 1);
             // A dropdown needs two names: until the models are found, the
             // usual one is said, and why there are no others.
@@ -611,15 +764,18 @@ impl State {
                 });
             }
             shown.push(choices);
-            if asker.backend.thinks() {
+            // The levels this model takes, as its backend names them.
+            if levels.len() > 1 {
+                let effort = backends::fit(asker.effort, &levels);
                 lead.push(Row::Choice {
                     id: format!("a{at}.effort"),
                     title: "Thinking".into(),
                     subtitle: "Deeper answers take longer".into(),
-                    options: backends::EFFORTS.iter().map(|(name, _)| (*name).to_owned()).collect(),
-                    chosen: backends::EFFORTS.iter().position(|(_, effort)| *effort == asker.effort).unwrap_or(0),
+                    options: levels.iter().map(|level| backends::level_name(level).to_owned()).collect(),
+                    chosen: levels.iter().position(|level| *level == effort).unwrap_or(0),
                 });
             }
+            shown_levels.push(levels);
             if asker.backend.program().is_some() {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
@@ -646,6 +802,7 @@ impl State {
             });
         }
         *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = shown;
+        *self.shown_levels.lock().unwrap_or_else(PoisonError::into_inner) = shown_levels;
 
         let mut apis: Vec<Backend> = askers.iter().map(|asker| asker.backend).filter(|backend| backend.key_variable().is_some()).collect();
         apis.sort_by_key(|backend| *backend as usize);
@@ -710,6 +867,27 @@ impl State {
         }
         *self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner) = shown_servers;
 
+        let automations = self.automations();
+        if !automations.is_empty() {
+            extra.push(Row::Section {
+                title: "Automations".into(),
+                subtitle: "Set up by an agent when you ask for something to happen from now on. Ask it to change or stop one".into(),
+            });
+        }
+        for automation in &automations {
+            extra.push(Row::Switch {
+                id: format!("auto.{}", automation.id),
+                title: automation.name.clone(),
+                subtitle: automations::about(automation, |id| self.name_of(id)),
+                checked: automation.on,
+            });
+            extra.push(Row::Button {
+                id: format!("auto.{}.remove", automation.id),
+                title: format!("Remove {}", automation.name),
+                subtitle: String::new(),
+                label: "Remove".into(),
+            });
+        }
         let trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
         extra.extend([
             Row::Section {
@@ -749,14 +927,28 @@ impl State {
             typed.and_then(|typed| self.save_key(backend, typed.trim())).map(|()| self.list_models(backend))
         } else if let Some(backend) = backend_row(id, "forget.") {
             self.save_key(backend, "")
+        } else if let Some((number, remove)) = automation_row(id) {
+            self.change_automations(|all| {
+                if remove {
+                    all.retain(|automation| automation.id != number);
+                } else if let Some(automation) = all.iter_mut().find(|automation| automation.id == number) {
+                    automation.on = value != 0;
+                }
+            })
         } else if let Some((backend, at)) = server_row(id) {
             let name = self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).and_then(|names| names.get(at).cloned());
             name.map_or(Ok(()), |name| self.change_servers(backend, |servers| servers.choose(&name, value != 0)))
         } else {
             match id {
+                "pick" => {
+                    self.picked.store(usize::from(value), Ordering::Relaxed);
+                    Ok(())
+                }
+                // The new keyword's settings show, to name it.
                 "add" => self.change(|askers| {
                     if askers.len() < askers::MOST {
                         askers.push(Asker::new("", Backend::ClaudeCode));
+                        self.picked.store(askers.len() - 1, Ordering::Relaxed);
                     }
                 }),
                 "try" => self.options.settings().input_text("try", 0).map(|typed| {
@@ -779,6 +971,10 @@ impl State {
         let mut listed = None;
         let picked = match field {
             "model" => self.shown.lock().unwrap_or_else(PoisonError::into_inner).get(at).and_then(|shown| models::picked(shown, value.into())),
+            _ => None,
+        };
+        let level = match field {
+            "effort" => self.shown_levels.lock().unwrap_or_else(PoisonError::into_inner).get(at).and_then(|shown| shown.get(usize::from(value)).copied()),
             _ => None,
         };
         let typed = match field {
@@ -806,8 +1002,8 @@ impl State {
                 }
                 "act" => askers[at].act = value != 0,
                 "effort" => {
-                    if let Some((_, effort)) = backends::EFFORTS.get(usize::from(value)) {
-                        askers[at].effort = effort;
+                    if let Some(level) = level {
+                        askers[at].effort = level;
                     }
                 }
                 "remove" if askers.len() > 1 => {
@@ -837,10 +1033,18 @@ impl State {
         let spawned = self.host.tasks().and_then(|tasks| {
             tasks.spawn(move || {
                 match state.find_models(backend) {
-                    Ok(models) => {
+                    Ok((models, levels)) => {
                         if let Ok(mut write) = state.host.storage().and_then(|storage| storage.begin_write(MODELS)) {
                             let kept = serde_json::to_vec(&models).unwrap_or_default();
-                            let _ = write.put(backend.name(), kept).and_then(|()| write.commit());
+                            let mut put = write.put(backend.name(), kept);
+                            if !levels.is_empty() {
+                                let kept = serde_json::to_vec(&levels).unwrap_or_default();
+                                put = put.and_then(|()| write.put(levels_key(backend), kept));
+                            }
+                            let _ = put.and_then(|()| write.commit());
+                        }
+                        if !levels.is_empty() {
+                            state.levels.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, levels);
                         }
                         state.models.lock().unwrap_or_else(PoisonError::into_inner).insert(backend, models);
                         state.unlisted.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
@@ -861,12 +1065,16 @@ impl State {
         }
     }
 
-    fn find_models(&self, backend: Backend) -> Result<Vec<String>, String> {
+    /// A backend's models, and the levels of thinking each takes where its
+    /// tool lists them.
+    fn find_models(&self, backend: Backend) -> Result<(Vec<String>, models::Levels), String> {
+        let mut levels = BTreeMap::new();
         let models = match models::listing(backend, self.key(backend).as_deref()) {
             Listing::Known(models) => models.iter().map(|model| (*model).to_owned()).collect(),
             // Until there is a key, the models found before stay.
             Listing::NeedsKey => {
-                return Ok(self.models.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned().unwrap_or_default());
+                let kept = self.models.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned().unwrap_or_default();
+                return Ok((kept, levels));
             }
             Listing::Printed(arguments) => {
                 let program = backend.program().unwrap_or_default();
@@ -877,6 +1085,7 @@ impl State {
                 if ran.exit_code != 0 {
                     return Err(backends::failed(backend, ran.exit_code, &ran.errors));
                 }
+                levels = models::read_levels(backend, &ran.output);
                 models::read_printed(backend, &ran.output)
             }
             Listing::Asked { url, headers } => {
@@ -894,7 +1103,7 @@ impl State {
                 models::read_asked(backend, &body)
             }
         };
-        if models.is_empty() { Err(format!("{} listed no models", backend.name())) } else { Ok(models) }
+        if models.is_empty() { Err(format!("{} listed no models", backend.name())) } else { Ok((models, levels)) }
     }
 
     /// Asks the page's question about the open conversation and shows the
@@ -923,7 +1132,7 @@ impl State {
             tasks.spawn(move || {
                 let started = Instant::now();
                 let (title, answer) = match state.trial_job(&typed).and_then(|job| Ok((state.write(&job)?, job.asker))) {
-                    Ok((written, asker)) => {
+                    Ok((Written { delivery: written, changes }, asker)) => {
                         let model = if asker.model.is_empty() { String::new() } else { format!(", {}", asker.model) };
                         let title = format!(
                             "{} answered in {:.1} s ({}{model})",
@@ -937,6 +1146,7 @@ impl State {
                             (None, Some(private)) => format!("For you alone: {private}"),
                             (None, None) => "It did what it was asked, and had nothing to post".to_owned(),
                         };
+                        let answer = changes.iter().fold(answer, |answer, change| format!("{answer}\n\nIt {change}"));
                         (title, answer)
                     }
                     Err(why) => ("No answer".to_owned(), why),
@@ -977,7 +1187,7 @@ impl State {
             Err(status) => return Err(format!("The open conversation could not be found ({status})")),
         };
         let account = self.host.messaging().and_then(|messaging| messaging.account()).map_err(|_| "Your account could not be found".to_owned())?;
-        Ok(Job { account, channel, target: 0, typed: typed.to_owned(), question, asker, sent_at: 0, private: false })
+        Ok(Job { account, channel, target: 0, typed: typed.to_owned(), question, asker, sent_at: 0, private: false, automation: None })
     }
 
     /// A message is on its way out: if it asks, an answer is written once
@@ -999,6 +1209,7 @@ impl State {
             asker: askers[at].clone(),
             sent_at: now_ms(),
             private: false,
+            automation: None,
         });
     }
 
@@ -1018,7 +1229,11 @@ impl State {
             };
             if let Some(why) = refused {
                 drop(busy);
-                self.tell(&why);
+                if job.automation.is_some() {
+                    self.host.log(LogLevel::INFO, &format!("an automation did not run: {why}"));
+                } else {
+                    self.tell(&why);
+                }
                 return;
             }
             busy.insert(key.clone());
@@ -1027,16 +1242,57 @@ impl State {
         let spawned = self.host.tasks().and_then(|tasks| {
             tasks.spawn(move || {
                 let started = Instant::now();
-                // A request made in the open is marked while it is worked on.
-                let eyes = (!job.private).then(|| state.put_eyes(&job));
+                // A request made in the open is marked while it is worked on;
+                // a private one shows in chat to the user alone, live.
+                let eyes = (!job.private && job.automation.is_none()).then(|| state.put_eyes(&job));
+                let live = job.private.then(|| state.show_live(&job, &working(job.asker.acts(), Duration::ZERO))).flatten();
+                // The tool's steps show as it takes them, read from what it
+                // prints; the time taken shows at least every few seconds.
+                let output = output_file(&job).and_then(|name| Some(state.host.data_dir().ok()?.join(name)));
+                let ticker = live.as_ref().and_then(|live| {
+                    let (chat, channel, message, asked, act) =
+                        (live.chat, live.channel, live.message, live.asked.clone(), job.asker.acts());
+                    let mut progress = output.clone().map(|path| progress::Progress::new(job.asker.backend, path));
+                    let mut shown_at = Instant::now();
+                    let tasks = state.host.tasks().ok()?;
+                    tasks
+                        .every(TICK, TICK, move || {
+                            let stepped = progress.as_mut().is_some_and(progress::Progress::read);
+                            if !stepped && shown_at.elapsed() < TIME_SHOWN {
+                                return TimerAction::Continue;
+                            }
+                            shown_at = Instant::now();
+                            let taken = progress.as_ref().map(|progress| progress.steps()).unwrap_or_default();
+                            let text = format!("{asked}{}{}", progress::shown(taken), working(act, started.elapsed()));
+                            match chat.update_local(channel, message, &text) {
+                                Ok(()) => TimerAction::Continue,
+                                Err(_) => TimerAction::Stop,
+                            }
+                        })
+                        .ok()
+                });
                 let done = state.answer(&job);
+                drop(ticker);
+                // How many steps it took, all read, said with the answer.
+                let steps = output.as_ref().map_or(0, |path| {
+                    let mut all = progress::Progress::new(job.asker.backend, path.clone());
+                    all.read();
+                    let _ = std::fs::remove_file(path);
+                    all.steps().iter().filter(|step| !step.starts_with('*')).count()
+                });
                 if let Some(eyes) = &eyes {
                     state.take_eyes(job.channel, eyes);
                 }
                 state.busy.lock().unwrap_or_else(PoisonError::into_inner).remove(&held);
                 let took = format!("{} in {:.0} s with {}", job.asker.keyword, started.elapsed().as_secs_f32(), job.asker.backend.name());
+                let stepped = match steps {
+                    0 => String::new(),
+                    1 => " · 1 step".to_owned(),
+                    steps => format!(" · {steps} steps"),
+                };
+                let footer = format!("\n-# {} · {}{stepped}", took_text(started.elapsed()), job.asker.backend.name());
                 match done {
-                    Ok(Done { posted, private }) => {
+                    Ok(Done { posted, private, changes }) => {
                         let what = match (posted, &private) {
                             (true, Some(_)) => "posted an answer and wrote you a note",
                             (true, None) => "posted an answer",
@@ -1045,13 +1301,30 @@ impl State {
                         };
                         let note = private.as_deref().map(|note| format!(": {}", short(note, 200))).unwrap_or_default();
                         state.set_status(format!("{took}: {what}{note}"));
-                        if let Some(note) = private {
-                            state.show_note(&job, &note);
+                        // What it set up or stopped is said with its note.
+                        let mut text = private.clone().unwrap_or_default();
+                        for change in &changes {
+                            text.push_str(&format!("\n\nIt {change}."));
+                        }
+                        if posted {
+                            text.push_str(if text.is_empty() { "*Posted its answer.*" } else { "\n\n*Posted its answer.*" });
+                        }
+                        if text.trim().is_empty() {
+                            text = "*Done, with nothing to post.*".to_owned();
+                        }
+                        let text = text.trim_start().to_owned();
+                        match &live {
+                            Some(live) => live.set(&format!("{text}{footer}")),
+                            None if private.is_some() || !changes.is_empty() => state.show_note(&job, &text),
+                            None => {}
                         }
                     }
                     Err(why) => {
                         state.set_status(format!("{took}: {why}"));
-                        state.tell(&format!("No answer: {why}"));
+                        match &live {
+                            Some(live) => live.set(&format!("**No answer:** {why}{footer}")),
+                            None => state.tell(&format!("No answer: {why}")),
+                        }
                     }
                 }
             })
@@ -1071,9 +1344,29 @@ impl State {
         }
     }
 
-    /// What an agent wrote for the user alone, in a window of its own. One
-    /// already open is waited on; without windows, it is a notification.
+    /// Shows `text` in the job's conversation to the user alone, under the
+    /// request; `None` where Phoenix cannot.
+    fn show_live(&self, job: &Job, text: &str) -> Option<Live> {
+        let chat = self.host.chat().ok()?;
+        let name = job.asker.keyword.trim_start_matches(['@', '/']);
+        let how = if job.private { "/" } else { "@" };
+        let asked = format!("> {how}{name} {}\n", short(&job.question.replace('\n', " "), 300));
+        match chat.show_local(job.channel, name, &format!("{asked}{text}")) {
+            Ok(message) => Some(Live { chat, channel: job.channel, message, asked }),
+            Err(status) => {
+                self.host.log(LogLevel::INFO, &format!("a message in chat could not be shown ({status}); a window shows it"));
+                None
+            }
+        }
+    }
+
+    /// Shows the user a note on a request: in chat, to them alone. Where
+    /// Phoenix cannot, it is a window of its own (one already open is waited
+    /// on), or a notification without windows.
     fn show_note(&self, job: &Job, note: &str) {
+        if self.show_live(job, note).is_some() {
+            return;
+        }
         let title = format!("{}: {}", job.asker.keyword, short(&job.question, 60));
         let waited = Instant::now();
         loop {
@@ -1151,24 +1444,210 @@ impl State {
 
     /// Adds or takes off the account's 👀 on a message; whether Phoenix took it.
     fn react(&self, channel: u64, message: u64, add: bool) -> bool {
+        self.react_with(channel, message, EYES, add)
+    }
+
+    fn react_with(&self, channel: u64, message: u64, emoji: &str, add: bool) -> bool {
         let reacted = self.host.expressions().and_then(|expressions| {
-            if add { expressions.react(channel, message, EYES) } else { expressions.unreact(channel, message, EYES) }
+            if add { expressions.react(channel, message, emoji) } else { expressions.unreact(channel, message, emoji) }
         });
         if let Err(status) = reacted {
             let what = if add { "added" } else { "taken off" };
-            self.host.log(LogLevel::WARN, &format!("the 👀 could not be {what} ({status})"));
+            self.host.log(LogLevel::WARN, &format!("the {emoji} could not be {what} ({status})"));
         }
         reacted.is_ok()
     }
 
+    fn load_automations(host: Host) -> Vec<Automation> {
+        let read = host.storage().and_then(|storage| storage.begin_read(AUTOMATIONS)).ok();
+        read.and_then(|read| read.get("list").ok().flatten()).map_or_else(Vec::new, |kept| automations::read(&kept))
+    }
+
+    fn automations(&self) -> Vec<Automation> {
+        self.automations.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Changes the automations, keeps them and watches for the messages
+    /// they are for.
+    fn change_automations(&self, change: impl FnOnce(&mut Vec<Automation>)) -> Result<(), Status> {
+        let mut all = self.automations.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut all);
+        let text = automations::write(&all);
+        drop(all);
+        self.watch();
+        let mut write = self.host.storage()?.begin_write(AUTOMATIONS)?;
+        write.put("list", text.as_bytes())?;
+        write.commit()
+    }
+
+    /// Watches new messages while an automation is on, and only then.
+    fn watch(&self) {
+        let wanted = self.automations.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|automation| automation.on);
+        if self.watching.load(Ordering::Acquire) == wanted {
+            return;
+        }
+        let Ok(events) = self.host.events() else { return };
+        let me = self.me.clone();
+        let done = if wanted {
+            events.subscribe(event_bit(EVENT_MESSAGE_CREATE), move |event| {
+                if let Some(state) = me.upgrade() {
+                    state.on_message(event);
+                }
+            })
+        } else {
+            events.unsubscribe()
+        };
+        match done {
+            Ok(()) => self.watching.store(wanted, Ordering::Release),
+            Err(status) => self.host.log(LogLevel::WARN, &format!("new messages could not be watched for automations ({status})")),
+        }
+    }
+
+    /// A person's or a conversation's name, for the page and the agents.
+    fn name_of(&self, id: u64) -> String {
+        let events = self.host.events().ok();
+        [NAMED_USER, NAMED_CHANNEL]
+            .into_iter()
+            .find_map(|kind| {
+                let found = events?.lookup(kind, id).ok()?;
+                let name = serde_json::from_str::<Value>(&found).ok()?["name"].as_str()?.to_owned();
+                (!name.is_empty()).then_some(name)
+            })
+            .map_or_else(|| id.to_string(), |name| format!("{name} ({id})"))
+    }
+
+    /// A new message: the automations it is for run, each within its limit.
+    fn on_message(self: &Arc<Self>, event: &Event<'_>) {
+        if event.kind != EVENT_MESSAGE_CREATE || event.message == 0 {
+            return;
+        }
+        if self.posted.lock().unwrap_or_else(PoisonError::into_inner).contains(&event.message) {
+            return;
+        }
+        let now = now_ms();
+        let message = automations::Message { channel: event.channel, author: event.user, text: event.text };
+        let mut due = Vec::new();
+        let mut changed = false;
+        {
+            let mut all = self.automations.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+            for automation in all.iter_mut().filter(|automation| automation.matches(&message, event.account, now)) {
+                let (most, within) = match automation.action {
+                    Action::Ask(_) => (ASKS_AN_HOUR, Duration::from_secs(3600)),
+                    _ => (RUNS_A_MINUTE, Duration::from_secs(60)),
+                };
+                let ran = runs.entry(automation.id).or_default();
+                while ran.front().is_some_and(|at| at.elapsed() > within) {
+                    ran.pop_front();
+                }
+                if ran.len() >= most {
+                    continue;
+                }
+                ran.push_back(Instant::now());
+                if let Some(left) = &mut automation.left {
+                    *left = left.saturating_sub(1);
+                    changed = true;
+                }
+                due.push(automation.clone());
+            }
+            // Those that have ended go.
+            let before = all.len();
+            all.retain(|automation| automation.left != Some(0) && (automation.until == 0 || now < automation.until));
+            changed |= all.len() != before;
+        }
+        if changed {
+            let _ = self.change_automations(|_| {});
+            let _ = self.show();
+        }
+        for automation in due {
+            match &automation.action {
+                Action::React(emoji) => {
+                    self.react_with(event.channel, event.message, emoji, true);
+                }
+                Action::Reply(text) => {
+                    let text = askers::not_asking(&context::fitted(text, "", 2000), &self.askers());
+                    if let Ok(actions) = self.host.actions()
+                        && let Ok(id) = actions.post(event.channel, &text, event.message, POST_NO_PINGS)
+                    {
+                        self.remember_posted(id);
+                    }
+                }
+                Action::Ask(ask) => {
+                    let askers = self.askers();
+                    let asker = askers.iter().find(|asker| asker.keyword.eq_ignore_ascii_case(&automation.keyword)).or(askers.first());
+                    let Some(asker) = asker else { continue };
+                    self.start(Job {
+                        account: event.account,
+                        channel: event.channel,
+                        target: event.message,
+                        typed: String::new(),
+                        question: ask.clone(),
+                        asker: asker.clone(),
+                        sent_at: 0,
+                        private: false,
+                        automation: Some(automation.name.clone()),
+                    });
+                }
+            }
+            self.host.log(LogLevel::INFO, &format!("automation {} ran", automation.id));
+        }
+    }
+
+    fn remember_posted(&self, id: u64) {
+        let mut posted = self.posted.lock().unwrap_or_else(PoisonError::into_inner);
+        posted.push_back(id);
+        if posted.len() > POSTED {
+            posted.pop_front();
+        }
+    }
+
+    /// Sets up and stops the automations an agent wrote of; what was done,
+    /// a line each.
+    fn apply_automations(&self, said: &str, keyword: &str) -> Vec<String> {
+        let next = self.automations().iter().map(|automation| automation.id).max().unwrap_or(0) + 1;
+        let asked = automations::asked(said, keyword, next, now_ms());
+        if asked.made.is_empty() && asked.stopped.is_empty() {
+            return Vec::new();
+        }
+        let mut changes = Vec::new();
+        let kept = self.change_automations(|all| {
+            for id in &asked.stopped {
+                if let Some(at) = all.iter().position(|automation| automation.id == *id) {
+                    changes.push(format!("stopped the automation {}", all.remove(at).name));
+                }
+            }
+            for made in asked.made {
+                match made {
+                    Ok(automation) if all.len() < automations::MOST => {
+                        changes.push(format!("set up the automation {}", automation.name));
+                        all.push(automation);
+                    }
+                    Ok(automation) => {
+                        changes.push(format!("could not set up {}: there are {} already", automation.name, automations::MOST));
+                    }
+                    Err(why) => changes.push(format!("could not set up an automation: {why}")),
+                }
+            }
+        });
+        if kept.is_err() {
+            changes.push("the automations could not be saved".into());
+        }
+        changes
+    }
+
     /// Works on a job and writes its answer, without delivering it: the
     /// message, made fit to post, and the note for the user alone.
-    fn write(&self, job: &Job) -> Result<Delivery, String> {
+    fn write(&self, job: &Job) -> Result<Written, String> {
         let backend = job.asker.backend;
-        let how = How { limit: bounded(&self.options.text("limit"), 50, 2000, 280), act: job.asker.acts(), private: job.private };
+        let how = How {
+            limit: bounded(&self.options.text("limit"), 50, 2000, 280),
+            act: job.asker.acts(),
+            private: job.private,
+            automated: job.automation.is_some(),
+        };
         let (prompt, my_name) = self.prompt(job, backend, how)?;
         let said = match backend.program() {
-            Some(program) => self.run_tool(backend, program, &prompt)?,
+            Some(program) => self.run_tool(backend, program, &prompt, output_file(job).as_deref())?,
             None => self.ask_api(backend, &prompt)?,
         };
         let written = context::delivery(&said, how);
@@ -1178,25 +1657,28 @@ impl State {
             .map(|message| askers::not_asking(&context::fitted(&message, &my_name, how.limit), &askers))
             .filter(|message| !message.is_empty());
         let private = written.private.map(|note| short_note(&note));
+        // An automation sets up no others.
+        let changes = if how.automated { Vec::new() } else { self.apply_automations(&said, &job.asker.keyword) };
         // One that acted may have done all it was asked with its tools.
-        if message.is_none() && private.is_none() && !how.act {
+        if message.is_none() && private.is_none() && changes.is_empty() && !how.act && !how.automated {
             return Err(format!("{} gave no answer", backend.name()));
         }
-        Ok(Delivery { message, private })
+        Ok(Written { delivery: Delivery { message, private }, changes })
     }
 
     /// Works on a job and posts its message.
     fn answer(&self, job: &Job) -> Result<Done, String> {
-        let Delivery { message, private } = self.write(job)?;
+        let Written { delivery: Delivery { message, private }, changes } = self.write(job)?;
         if let Some(text) = &message {
             let flags = if self.options.on("ping") { 0 } else { POST_NO_PINGS };
             let actions = self.host.actions().map_err(|_| "Allow Send messages first".to_owned())?;
-            actions.post(job.channel, text, job.target, flags).map_err(|status| match status {
+            let id = actions.post(job.channel, text, job.target, flags).map_err(|status| match status {
                 DENIED => "Allow Send messages first".to_owned(),
                 status => format!("Discord did not take the answer ({status})"),
             })?;
+            self.remember_posted(id);
         }
-        Ok(Done { posted: message.is_some(), private })
+        Ok(Done { posted: message.is_some(), private, changes })
     }
 
     /// Reads the conversation and the people in it, and writes what the
@@ -1224,7 +1706,8 @@ impl State {
         let mut messages = context::merge(&pages);
         // The question itself, if it has arrived: it is asked below.
         let mine = |message: &Value| id_of(&message["author"]["id"]) == job.account;
-        if let Some(at) = messages
+        if !job.typed.is_empty()
+            && let Some(at) = messages
             .iter()
             .rposition(|message| mine(message) && message["content"].as_str().is_some_and(|text| text.trim() == job.typed.trim()))
         {
@@ -1325,6 +1808,12 @@ impl State {
         let about = self.options.text("about");
         let question = context::readable(&job.question, &names);
         let now = utc(now_ms());
+        // The automations there are, for an agent that may change them.
+        let automations = if how.automated {
+            String::new()
+        } else {
+            automations::listed(&self.automations(), |id| self.name_of(id))
+        };
         let text = context::question(&context::Asked {
             me: job.account,
             my_name: &my_name,
@@ -1339,6 +1828,8 @@ impl State {
             images: pictures.len(),
             sees_images: !images.is_empty(),
             private: job.private,
+            automation: job.automation.as_deref(),
+            automations: &automations,
         });
         let act = how.act;
         let mut system = context::instructions(how);
@@ -1352,7 +1843,7 @@ impl State {
             web: self.options.on("web"),
             model: job.asker.model.clone(),
             act,
-            effort: job.asker.effort,
+            effort: backends::fit(job.asker.effort, &self.levels_of(backend, &job.asker.model)),
             servers: if act { self.servers_kept(backend)? } else { Kept::default() },
             number: NEXT_QUESTION.fetch_add(1, Ordering::Relaxed),
         };
@@ -1392,7 +1883,7 @@ impl State {
         Err(format!("{} kept searching without answering", backend.name()))
     }
 
-    fn run_tool(&self, backend: Backend, program: &str, prompt: &Prompt) -> Result<String, String> {
+    fn run_tool(&self, backend: Backend, program: &str, prompt: &Prompt, output_file: Option<&str>) -> Result<String, String> {
         let run = backends::tool_run(backend, prompt).ok_or("The model's name is not one plain word")?;
         let folder = self.host.data_dir().map_err(|_| "The plugin's folder could not be found".to_owned())?;
         for (name, bytes) in &run.files {
@@ -1404,13 +1895,22 @@ impl State {
         }
         let desktop = self.host.desktop().map_err(|_| "Allow Programs first".to_owned())?;
         let arguments: Vec<&str> = run.arguments.iter().map(String::as_str).collect();
-        let ran = desktop.run(&Run {
-            input: &run.input,
-            timeout: if prompt.act { ACT_TIME } else { TOOL_TIME },
-            max_output: 8 << 20,
-            environment: &run.environment,
-            ..Run::new(program, &arguments)
-        });
+        let run_for = |timeout| {
+            desktop.run(&Run {
+                input: &run.input,
+                timeout,
+                max_output: 8 << 20,
+                environment: &run.environment,
+                output_file: output_file.unwrap_or_default(),
+                ..Run::new(program, &arguments)
+            })
+        };
+        let timeout = if prompt.act { ACT_TIME } else { TOOL_TIME };
+        let ran = match run_for(timeout) {
+            // An older host allows five minutes at most.
+            Err(INVALID_ARGUMENT) if timeout > OLD_HOST_TIME => run_for(OLD_HOST_TIME),
+            ran => ran,
+        };
         // The question and its pictures do not stay on the disk.
         for (name, _) in run.files.iter().filter(|(name, _)| !backends::stays(name)) {
             let _ = std::fs::remove_file(folder.join(name));
@@ -1440,7 +1940,10 @@ impl Plugin for Agents {
             models: Mutex::new(State::load_models(host)),
             unlisted: Mutex::new(HashMap::new()),
             listing: Mutex::new(HashSet::new()),
+            levels: Mutex::new(State::load_levels(host)),
+            picked: AtomicUsize::new(0),
             shown: Mutex::new(Vec::new()),
+            shown_levels: Mutex::new(Vec::new()),
             servers: Mutex::new(State::load_servers(host)),
             unserved: Mutex::new(HashMap::new()),
             finding: Mutex::new(HashSet::new()),
@@ -1448,6 +1951,10 @@ impl Plugin for Agents {
             status: Mutex::new(String::new()),
             trial: Mutex::new(Trial::default()),
             busy: Mutex::new(HashSet::new()),
+            automations: Mutex::new(State::load_automations(host)),
+            runs: Mutex::new(HashMap::new()),
+            posted: Mutex::new(VecDeque::new()),
+            watching: AtomicBool::new(false),
         })))
     }
 
@@ -1469,6 +1976,7 @@ impl Plugin for Agents {
             self.0.list_servers(backend);
         }
         self.0.set_commands();
+        self.0.watch();
         let state = Arc::clone(&self.0);
         self.0.host.send_hooks()?.set(move |outgoing| {
             state.on_send(outgoing.account, outgoing.channel, outgoing.message, outgoing.body);
@@ -1552,5 +2060,8 @@ mod tests {
         assert_eq!(backend_row("keywords", "key."), None);
         assert_eq!(server_row("mcp.0.3"), Some((Backend::ClaudeCode, 3)));
         assert_eq!(server_row("mcp.x.3"), None);
+        assert_eq!(automation_row("auto.3"), Some((3, false)));
+        assert_eq!(automation_row("auto.12.remove"), Some((12, true)));
+        assert_eq!(automation_row("auto.x"), None);
     }
 }
