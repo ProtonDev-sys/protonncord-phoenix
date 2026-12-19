@@ -836,6 +836,10 @@ fn plan(image: &Image, sites: &[usize]) -> Result<Plan, String> {
     {
         return Err("the built-in name lookup cannot be hooked".into());
     }
+    // Both relays keep only `rcx`, the command, across their call into the
+    // host, which may change every other argument register before they go
+    // on into the lookup: it must read nothing else.
+    passes_on(image, sites[BUILTIN_NAME], 1, "built-in name lookup")?;
     for (site, what) in [
         (sites[AVAILABLE], "availability check"),
         (sites[OPTION_REQUIRED], "option lookup"),
