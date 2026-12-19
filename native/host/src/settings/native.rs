@@ -745,6 +745,21 @@ pub(crate) struct TextParts {
 
 const TEXT_WHAT: &str = "Phoenix's plain text field";
 
+/// `TextInput -> AnyElement` as the function at `function` reaches it:
+/// that function itself, or, since 2.0.102033, a form row's builder,
+/// `(out, &input, location)`, which hands the input as it came to its one
+/// call, the element, and lays the rest of the row out around it.
+fn text_element(image: &Image, function: usize) -> Option<usize> {
+    if names_control(image, function, TEXT_NAME) {
+        return Some(function);
+    }
+    let body = code::function(image, function).filter(|body| body.len() <= 64)?;
+    let [inner] = code::calls(&body)[..] else { return None };
+    let at = index_of(&body, inner.at)?;
+    (names_control(image, inner.target, TEXT_NAME) && code::argument_in(&body, at, Register::RDX) == Some(Register::RDX))
+        .then_some(inner.target)
+}
+
 /// `TextInput::new`, `TextInput -> AnyElement` and the input's size, read
 /// from the function at `row`, which makes an input on `side` of the ID
 /// `anchor`.
@@ -752,13 +767,13 @@ fn text_input_at(image: &Image, row: usize, anchor: &[u8], side: Side) -> Result
     let site = code::loads_text(image, row, anchor).ok_or_else(|| format!("{TEXT_WHAT} changed"))?;
     let body = body_of(image, row, TEXT_WHAT)?;
     let calls = code::calls(&body);
-    let named = |call: &&Call| names_control(image, call.target, TEXT_NAME);
-    let into_any = match side {
-        Side::Before => calls.iter().rev().filter(|call| call.at < site).find(named),
-        Side::After => calls.iter().filter(|call| call.at > site).find(named),
+    let element = |call: &Call| text_element(image, call.target).map(|into_any| (call.at, into_any));
+    let (made, into_any) = match side {
+        Side::Before => calls.iter().rev().filter(|call| call.at < site).find_map(element),
+        Side::After => calls.iter().filter(|call| call.at > site).find_map(element),
     }
     .ok_or_else(|| format!("{TEXT_WHAT} is not made an element beside its ID"))?;
-    let size = code::function(image, into_any.target)
+    let size = code::function(image, into_any)
         .and_then(|body| moved_size(&body))
         .ok_or("what makes a text input an element does not move it")?;
     // Made over its state, then built up to the element: after the ID
@@ -766,10 +781,10 @@ fn text_input_at(image: &Image, row: usize, anchor: &[u8], side: Side) -> Result
     let new = calls
         .iter()
         .rev()
-        .filter(|call| call.at < into_any.at && (side == Side::Before || call.at > site))
+        .filter(|call| call.at < made && (side == Side::Before || call.at > site))
         .find(|call| makes_over_entity(image, call.target))
         .ok_or_else(|| format!("{TEXT_WHAT} is not made over its state"))?;
-    Ok((new.target, into_any.target, size))
+    Ok((new.target, into_any, size))
 }
 
 pub(crate) fn text_at(image: &Image, row: usize, hint_row: usize) -> Result<TextParts, String> {
