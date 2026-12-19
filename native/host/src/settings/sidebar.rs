@@ -383,8 +383,19 @@ static ORIGINAL_NAV: OnceLock<BuildNav> = OnceLock::new();
 /// The renderer's prologue: eight pushes, then a frame large enough for
 /// `__chkstk` (0x11A8 bytes in 2208, 0x1898 in 2498).
 const HOST_RENDER: Pattern = Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 B8 ?? ?? 00 00 E8");
-const NAV_PROLOGUE: Pattern =
-    Pattern::new("55 41 56 56 57 53 48 81 EC B0 00 00 00 48 8D AC 24 80 00 00 00");
+/// `BuildNav`'s prologue when it is a function of its own: 0.1.0.2498's,
+/// and 2.0.101989's, which no longer inlines it into the renderer.
+const NAV_PROLOGUES: [Pattern; 2] = [
+    Pattern::new("55 41 56 56 57 53 48 81 EC B0 00 00 00 48 8D AC 24 80 00 00 00"),
+    Pattern::new("55 56 57 53 48 81 EC A8 00 00 00 48 8D AC 24 80 00 00 00"),
+];
+
+/// Whether `BuildNav` starts at `target`.
+fn is_nav_prologue(image: &Image, target: usize) -> bool {
+    NAV_PROLOGUES
+        .iter()
+        .any(|prologue| image.read(target, prologue.span()).is_some_and(|code| prologue.matches(code)))
+}
 const PUSH_PROLOGUE: Pattern =
     Pattern::new("55 41 56 56 57 53 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF");
 /// Inlined row insertion reserves one element of size A8h and alignment 8
@@ -399,7 +410,10 @@ const ICONS: Pattern = Pattern::new("48 8D 05 ?? ?? ?? ?? 44 0F B7 0C 78");
 const PAGE_ICON_FN: Pattern = Pattern::new("0F B6 C1 48 8D 0D ?? ?? ?? ?? 0F B7 04 41 C3");
 pub(crate) const GROUP_LOAD: Pattern =
     Pattern::new("48 8D 0D ?? ?? ?? ?? 48 8B 44 0E 30 48 8B 4C 0E 38 48 01 C1");
-const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D 18 E8 ?? ?? ?? ??");
+/// With nothing to add, `BuildNav` drops the rows (`mov rcx, r9; call
+/// drop_list`) and the content it kept in its frame (`mov rcx, [rbp+0x18]`
+/// in 2498, `[rbp+0x10]` in 2.0.101989).
+const NAV_DROP: Pattern = Pattern::new("4C 89 C9 E8 ?? ?? ?? ?? 90 48 8B 4D ?? E8 ?? ?? ?? ??");
 /// Inlined `BuildNav` indirect call site inside `render` (2.0.100863):
 /// `mov [rsp+0x20], reg; lea rcx, [rbp+disp32]; call [__guard_dispatch_icall_fptr]`,
 /// the register being rsi in 2.0.100863 and r14 in 2.0.101321
@@ -461,14 +475,14 @@ fn nav_call(image: &Image, render: usize) -> Result<usize, String> {
         return Err("settings sidebar renderer changed".into());
     }
     let body = crate::code::function(image, render).ok_or("missing settings host function")?;
-    let calls: Vec<usize> = crate::code::calls(&body)
+    // 2.0.101989 hands the output over from a callee-saved register
+    // (`lea rbx, [rbp+x]; ...; mov rcx, rbx`).
+    let calls: Vec<usize> = crate::code::calls_with_frame_aliases(&body)
         .into_iter()
         .filter(|call| {
             use crate::code::Value::Frame;
             matches!(call.args, [Frame(..), Frame(..), _, Frame(..)])
-                && image
-                    .read(call.target, NAV_PROLOGUE.span())
-                    .is_some_and(|code| NAV_PROLOGUE.matches(code))
+                && is_nav_prologue(image, call.target)
                 && image
                     .function_code(call.target)
                     .is_some_and(|code| !NAV_DROP.find_in(code).is_empty())
@@ -574,10 +588,7 @@ pub(super) fn locate_at(image: &Image, nav_site: usize, pages: Pages) -> Result<
             "native sidebar list drop",
         )?;
         let drop_list = direct_target(image, nav + nav_drop + 3)?;
-        if !image
-            .read(nav, NAV_PROLOGUE.span())
-            .is_some_and(|code| NAV_PROLOGUE.matches(code))
-        {
+        if !is_nav_prologue(image, nav) {
             return Err("settings sidebar prologues changed".into());
         }
         (NavHook::Function(nav), drop_list)

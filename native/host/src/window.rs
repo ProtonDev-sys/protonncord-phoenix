@@ -1,10 +1,11 @@
+use iced_x86::{Code, Mnemonic, OpKind, Register};
 use protoncord_hook::{Image, Pattern, memory};
 use protoncord_phoenix_api::{ERROR, INVALID_STATE, OK, Status};
 use std::{
     mem::size_of,
     sync::{
         Condvar, LazyLock, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicIsize, AtomicUsize, Ordering},
+        atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -126,6 +127,8 @@ fn show_balloon(id: u32, tip: &str, title: &str, body: &str, quiet: bool) -> Res
     shown.then_some(()).ok_or("could not display the notification")
 }
 static REFRESH_TOKEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// The forced redraw message, `WM_USER + 5` until 2.0.101989's `WM_USER + 4`.
+static REFRESH_MESSAGE: AtomicU32 = AtomicU32::new(WM_USER + 5);
 
 /// Phoenix's window procedure only accepts its forced redraw message,
 /// `WM_USER + 5`, when wParam equals a per-window validation number. Find the
@@ -137,12 +140,33 @@ static REFRESH_TOKEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
 pub(crate) const CHECK: Pattern =
     Pattern::new("8D ?? FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ??");
 
+/// 2.0.101989 compares wParam first, in the function that handles only
+/// Phoenix's own messages, then switches on the message through a table:
+/// `cmp r9, [rcx + offset]; jne; mov [rbp + x], rcx; lea eax, [r8 - 0x401];
+/// cmp eax, 0x13; ja`. Its forced redraw is `WM_USER + 4`, found by what
+/// that case does (see [`redraw_case`]).
+pub(crate) const CHECK_FIRST: Pattern = Pattern::new(
+    "4C 3B 89 ?? ?? ?? ?? 0F 85 ?? ?? ?? ?? 48 89 8D ?? ?? ?? ?? 41 8D 80 FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ??",
+);
+
+/// Where Phoenix checks a forced redraw, as the hook needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refresh {
+    /// The validation number's offset in the window's state.
+    pub(crate) offset: usize,
+    /// The message that asks for the redraw.
+    pub(crate) message: u32,
+}
+
 pub(crate) fn find_refresh_check(image: &Image) -> Result<usize, String> {
-    let sites: Vec<usize> = image
+    let mut sites: Vec<usize> = image
         .scan(CHECK)
         .into_iter()
-        .filter(|&site| refresh_token_offset(image, site).is_ok())
+        .chain(image.scan(CHECK_FIRST))
+        .filter(|&site| refresh_plan(image, site).is_ok())
         .collect();
+    sites.sort_unstable();
+    sites.dedup();
     match sites[..] {
         [site] => Ok(site),
         _ => Err(format!(
@@ -152,8 +176,113 @@ pub(crate) fn find_refresh_check(image: &Image) -> Result<usize, String> {
     }
 }
 
+/// The validation number's offset and the redraw message, read from the
+/// checked site.
+pub(crate) fn refresh_plan(image: &Image, site: usize) -> Result<Refresh, String> {
+    if image.is_code(site)
+        && image
+            .read(site, CHECK_FIRST.span())
+            .is_some_and(|code| CHECK_FIRST.matches(code))
+    {
+        return refresh_first(image, site);
+    }
+    let offset = refresh_token_offset(image, site)?;
+    Ok(Refresh { offset, message: WM_USER + 5 })
+}
+
+/// 2.0.101989's check: the offset is the first compare's, and the redraw
+/// is the one case of the switch that calls a function with the window's
+/// state, its handle and `true`, as `WM_USER + 5` did in 2.0.101652
+/// (`mov rcx, state; mov rdx, rsi; mov r8b, 1; call`).
+fn refresh_first(image: &Image, site: usize) -> Result<Refresh, String> {
+    let code = image
+        .read(site, CHECK_FIRST.span() + 0x40)
+        .ok_or("GPUI window validation check is unreadable")?;
+    let instructions: Vec<_> = crate::code::instructions(code, site).take(12).collect();
+    let offset = instructions
+        .first()
+        .filter(|compare| compare.mnemonic() == Mnemonic::Cmp && compare.op0_register() == Register::R9)
+        .and_then(|compare| crate::code::displacement(compare, Register::RCX))
+        .ok_or("GPUI window validation check does not compare a state field")?;
+    if !(0x400..=0x4000).contains(&offset) {
+        return Err(format!("GPUI window validation offset out of range ({offset:#x})"));
+    }
+    // `mov rsi, rdx` keeps the handle, then the table's address is loaded
+    // and indexed: `lea rdx, [table]; movsxd rax, [rdx + rax*4]; add rax,
+    // rdx; jmp rax`.
+    let handle = instructions
+        .iter()
+        .find(|instruction| {
+            is_register_move(instruction)
+                && instruction.op1_register() == Register::RDX
+        })
+        .map(|instruction| instruction.op0_register())
+        .ok_or("GPUI window message switch does not keep the window")?;
+    let table = instructions
+        .windows(4)
+        .find_map(|window| {
+            let [lea, load, add, jump] = window else { return None };
+            (lea.code() == Code::Lea_r64_m
+                && lea.is_ip_rel_memory_operand()
+                && load.mnemonic() == Mnemonic::Movsxd
+                && load.memory_base() == lea.op0_register()
+                && load.memory_index_scale() == 4
+                && add.mnemonic() == Mnemonic::Add
+                && jump.mnemonic() == Mnemonic::Jmp
+                && jump.op0_kind() == OpKind::Register)
+                .then(|| lea.ip_rel_memory_address() as usize)
+        })
+        .ok_or("GPUI window message switch has no table")?;
+    let mut redraws = Vec::new();
+    for case in 0..0x14u32 {
+        let entry = image.read(table + case as usize * 4, 4).ok_or("GPUI window message table is unreadable")?;
+        let target = table.wrapping_add_signed(i32::from_le_bytes(entry.try_into().unwrap()) as isize);
+        if image.function(target).map(|(start, _)| start) != image.function(site).map(|(start, _)| start) {
+            return Err("GPUI window message table leaves its function".into());
+        }
+        if redraw_case(image, target, handle) {
+            redraws.push(case);
+        }
+    }
+    match redraws[..] {
+        [case] => Ok(Refresh { offset, message: WM_USER + 1 + case }),
+        _ => Err(format!("GPUI forced redraw case: expected one match, found {}", redraws.len())),
+    }
+}
+
+/// Whether the case at `target` starts by calling a function with the
+/// window's state, its handle in `handle` and `true`.
+fn redraw_case(image: &Image, target: usize, handle: Register) -> bool {
+    let Some(code) = image.read(target, 32) else { return false };
+    let instructions: Vec<_> = crate::code::instructions(code, target).take(4).collect();
+    let [state, window, flag, call] = &instructions[..] else { return false };
+    state.mnemonic() == Mnemonic::Mov
+        && state.op0_register() == Register::RCX
+        && is_register_move(window)
+        && window.op0_register() == Register::RDX
+        && window.op1_register() == handle
+        && flag.code() == Code::Mov_r8_imm8
+        && flag.op0_register() == Register::R8L
+        && flag.immediate8() == 1
+        && call.code() == Code::Call_rel32_64
+}
+
+/// `mov r64, r64`, in either of its encodings.
+fn is_register_move(instruction: &iced_x86::Instruction) -> bool {
+    matches!(instruction.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+}
+
 /// The validation number's field offset, read from the checked site.
 pub(crate) fn refresh_token_offset(image: &Image, site: usize) -> Result<usize, String> {
+    if image.is_code(site)
+        && image
+            .read(site, CHECK_FIRST.span())
+            .is_some_and(|code| CHECK_FIRST.matches(code))
+    {
+        return refresh_first(image, site).map(|refresh| refresh.offset);
+    }
     if !image.is_code(site)
         || !image
             .read(site, CHECK.span())
@@ -186,8 +315,9 @@ pub(crate) fn refresh_token_offset(image: &Image, site: usize) -> Result<usize, 
     Ok(offset)
 }
 
-pub(crate) fn set_refresh_token_offset(offset: usize) {
-    REFRESH_TOKEN_OFFSET.store(offset, Ordering::Release);
+pub(crate) fn set_refresh(refresh: Refresh) {
+    REFRESH_MESSAGE.store(refresh.message, Ordering::Release);
+    REFRESH_TOKEN_OFFSET.store(refresh.offset, Ordering::Release);
 }
 
 /// Shortest time between two forced redraws: about one frame.
@@ -262,7 +392,7 @@ pub(crate) fn redraw(window: HWND) {
     {
         // SAFETY: the window class and its GPUI validation token were
         // checked immediately before posting its force-refresh message.
-        if unsafe { PostMessageW(window, WM_USER + 5, token, 0) } != 0 {
+        if unsafe { PostMessageW(window, REFRESH_MESSAGE.load(Ordering::Acquire), token, 0) } != 0 {
             return;
         }
     }

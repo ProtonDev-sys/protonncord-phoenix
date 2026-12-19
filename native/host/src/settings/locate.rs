@@ -24,6 +24,7 @@ const COMMON: &[&[u8]] = &[
     b"billing-loading",
     b"notifications-loading",
     b"accessibility-loading",
+    b"subscriptions-loading",
     b"phoenix-upload-logs",
     BUTTON_RENDER,
     super::native::FIELD_ANCHOR,
@@ -232,21 +233,35 @@ pub(crate) struct Section {
 }
 
 /// Placeholder IDs of unrelated settings pages, which only `host::section`
-/// loads together, since it renders every User Settings page.
-const SECTION_IDS: [&[u8]; 3] = [
+/// loads together, since it renders every User Settings page. A build may
+/// give one of these pages a renderer of its own: 2.0.101989 has no
+/// `notifications-loading` any more.
+const SECTION_IDS: [&[u8]; 4] = [
     b"billing-loading",
     b"notifications-loading",
     b"accessibility-loading",
+    b"subscriptions-loading",
 ];
+
+/// How many of [`SECTION_IDS`] the renderer must load.
+const SECTION_IDS_NEEDED: usize = 3;
 
 pub(crate) fn find_section(anchors: &Anchors) -> Result<usize, String> {
     let mut shared: Option<HashSet<usize>> = None;
+    let mut used = 0;
     for id in SECTION_IDS {
         let functions: HashSet<usize> = anchors.functions_loading(id).into_iter().collect();
+        if functions.is_empty() {
+            continue;
+        }
+        used += 1;
         shared = Some(match shared {
             Some(previous) => previous.intersection(&functions).copied().collect(),
             None => functions,
         });
+    }
+    if used < SECTION_IDS_NEEDED {
+        return Err(format!("settings page renderer: {used} of its page IDs are loaded"));
     }
     unique(
         shared.unwrap_or_default().into_iter().collect(),
@@ -264,7 +279,7 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
                     == Some(text)
         })
     };
-    if !SECTION_IDS.iter().all(|id| loads_text(id)) {
+    if SECTION_IDS.iter().filter(|id| loads_text(id)).count() < SECTION_IDS_NEEDED {
         return Err("settings page renderer changed".into());
     }
     // The state arrives in rdx and is copied to a callee-saved register,
