@@ -20,7 +20,8 @@ pub struct Asker {
     /// Whether it may run commands and the MCP servers chosen, for a tool
     /// on this PC.
     pub act: bool,
-    /// How hard it thinks, as the backends take it: low, medium or high.
+    /// How hard it thinks: one of the backends' levels, fitted to what its
+    /// model takes when asked.
     pub effort: &'static str,
 }
 
@@ -73,7 +74,7 @@ pub const DEFAULTS_SEEN: u32 = 3;
 
 /// Askers kept before 3 thought at low effort, which was the only one for a
 /// while and then the first; too little to work anything out, so they think
-/// at medium. Done once: one the user sets to Quick afterwards stays.
+/// at medium. Done once: one the user sets to Low afterwards stays.
 pub fn think_more(askers: &mut [Asker], seen: u32) {
     if seen < 3 {
         for asker in askers.iter_mut().filter(|asker| asker.effort == "low") {
@@ -260,7 +261,7 @@ mod tests {
         assert_eq!(kept.iter().map(|asker| asker.effort).collect::<Vec<_>>(), ["medium", "high", "medium"]);
         kept[0].effort = "low";
         think_more(&mut kept, DEFAULTS_SEEN);
-        assert_eq!(kept[0].effort, "low", "Quick chosen afterwards stays");
+        assert_eq!(kept[0].effort, "low", "Low chosen afterwards stays");
         assert_eq!(Asker::new("@x", Backend::ClaudeCode).effort, "medium");
     }
 
