@@ -57,10 +57,10 @@ const FRAME_ID: &[u8] = b"hover-barMessage Actions";
 /// `msg-bar-{}` in Rust's compact template form.
 const BUTTON_TEMPLATE: &[u8] = b"\x08msg-bar-\xc0";
 
-/// Where the props keep what the tweak reads, checked against the render.
-const MESSAGE: usize = 0x38;
-const OPEN_POPUP: usize = 0x6a;
-const DELETE_ONLY: usize = 0x4c;
+/// Where the props keep the message, the open pop-up and the Delete-only
+/// flag, which the render reads first. 2.0.101989's props have 0x20 bytes
+/// more before the message.
+const PROPS: [[usize; 3]; 2] = [[0x38, 0x6a, 0x4c], [0x58, 0x8a, 0x6c]];
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "Message hover bar",
@@ -134,7 +134,7 @@ fn reads_props(image: &Image, start: usize) -> bool {
         })
         .map(|instruction| instruction.memory_displacement64() as usize)
         .collect();
-    [MESSAGE, OPEN_POPUP, DELETE_ONLY].iter().all(|offset| read.contains(offset))
+    PROPS.iter().any(|offsets| offsets.iter().all(|offset| read.contains(offset)))
 }
 
 fn find_render(image: &Image) -> Site {
@@ -283,11 +283,14 @@ mod tests {
     /// in every kept build.
     #[test]
     fn finds_the_hover_bar_on_every_windows_build() {
-        let builds = protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").chain(
-            protoncord_hook::location::installed()
-                .filter(|path| path.is_file())
-                .map(|path| ("installed".to_owned(), path)),
-        );
+        let mut builds: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let older = protoncord_hook::builds::windows_history().into_iter().map(|(version, path)| (format!("win-x64/{version}"), path));
+        let installed = protoncord_hook::location::installed().filter(|path| path.is_file()).map(|path| ("installed".to_owned(), path));
+        for (target, path) in protoncord_hook::builds::all().into_iter().filter(|(target, _)| target == "win-x64").chain(older).chain(installed) {
+            if !builds.iter().any(|(_, other)| *other == path) {
+                builds.push((target, path));
+            }
+        }
         for (target, path) in builds {
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap_or_else(|error| panic!("{target}: {error}"));
