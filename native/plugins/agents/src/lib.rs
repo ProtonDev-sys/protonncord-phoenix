@@ -10,9 +10,10 @@
 //! CLI or Antigravity installed on this PC, signed in with the user's own
 //! subscription, or the API of Anthropic, OpenAI, xAI, OpenRouter or Google
 //! with their own key. A tool on this PC may be let act, with a shell and
-//! the MCP servers the user switches on, for as long as half an hour. The
-//! page asks a keyword about the open conversation without posting its
-//! message, to try it.
+//! the MCP servers the user switches on, for as long as half an hour. Each
+//! tool on this PC has Discord tools too, DiscordMCP's, served by this
+//! plugin with what its keyword may do in Discord. The page asks a keyword
+//! about the open conversation without posting its message, to try it.
 
 mod askers;
 mod automations;
@@ -22,16 +23,17 @@ mod models;
 mod progress;
 mod servers;
 
-use askers::Asker;
+use askers::{Asker, Discord};
 use automations::{Action, Automation};
-use backends::{Answer, Backend, Image, Kept, Prompt};
+use backends::{Answer, Backend, DiscordTools, Image, Kept, Prompt};
+use protonncord_discord_mcp_service::{Allowed, Clients, Service};
 use models::Listing;
 use servers::Servers;
 use context::{Delivery, How};
 use protoncord_phoenix_api::{
     CONFLICT, Chat, Command, CommandOption, CommandReply, DENIED, Dialog, EVENT_MESSAGE_CREATE, Event, Host, INVALID_ARGUMENT,
-    Invocation, LogLevel, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT, TimerAction,
-    UNSUPPORTED, event_bit, export_plugin,
+    Invocation, LogLevel, NAMED_CHANNEL, NAMED_USER, NOT_FOUND, PcStr, Plugin, POST_NO_PINGS, Request, Run, Status, TIMEOUT, TaskHandle,
+    TimerAction, UNSUPPORTED, event_bit, export_plugin,
     options::{Opt, Options, Row},
 };
 use serde_json::{Value, json};
@@ -40,7 +42,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -55,9 +57,18 @@ const OPTIONS: &[Opt] = &[
     Opt::switch("web", "Search the web", "To look up people and claims it does not know", true),
     Opt::switch("ping", "Ping who you reply to", "Off: the answer replies without a ping", false),
     Opt::text("about", "About you", "Anything it should know when it writes as you", ""),
-    Opt::section("Acting", "For keywords you let act"),
-    Opt::switch("t3", "T3 Code", "They may start and message your T3 Code threads, once T3 Code is installed", true),
 ];
+
+/// This plugin's ID, which names its folders.
+const ID: &str = "protonncord.agents";
+const VERSION: &str = "0.5.0";
+/// Where the page is, for a refusal to name the setting.
+const PLACE: &str = "ProtonnCord > Plugins > Agents";
+/// The folder in the plugin's own the Discord tools ask through.
+const DISCORD_FOLDER: &str = "discord";
+/// The one T3 Code switch there was for every keyword, in the options'
+/// storage, which a keyword follows until it has its own.
+const OLD_T3: &str = "t3";
 
 /// Where the askers are kept, and the models each backend listed.
 const ASKERS: &str = "askers";
@@ -95,6 +106,11 @@ const ACT_TIME: Duration = Duration::from_secs(1800);
 const OLD_HOST_TIME: Duration = Duration::from_secs(300);
 /// The most requests worked on at once.
 const MOST_RUNS: usize = 4;
+/// The folders the Grok CLI is run in to have the Discord tools, one for
+/// each request worked on at once and one for the page's own: it starts a
+/// folder's own servers only in a folder it is told to trust, and it keeps
+/// each folder it trusts in its list, so they are always the same few.
+const GROK_FOLDERS: usize = MOST_RUNS + 1;
 /// What a slash command's one option is called.
 const TASK: &str = "task";
 /// How long a private note waits for the one shown before it to be closed.
@@ -237,7 +253,18 @@ struct State {
     servers: Mutex<HashMap<Backend, Servers>>,
     unserved: Mutex<HashMap<Backend, String>>,
     finding: Mutex<HashSet<Backend>>,
-    shown_servers: Mutex<HashMap<Backend, Vec<String>>>,
+    /// The picked keyword's tool's servers as its dropdown listed them, and
+    /// the one picked there.
+    shown_servers: Mutex<Vec<String>>,
+    picked_server: AtomicUsize,
+    /// What answers the Discord tools of the runs, and what each run's
+    /// secret may do; `None` where its folder could not be made.
+    discord: Option<Arc<Service>>,
+    discord_runs: Arc<Runs>,
+    /// Which of the Grok CLI's folders a run has.
+    grok_folders: Arc<Mutex<[bool; GROK_FOLDERS]>>,
+    /// The T3 Code switch there was for every keyword.
+    old_t3: bool,
     /// What the page says of the last answer.
     status: Mutex<String>,
     trial: Mutex<Trial>,
@@ -248,8 +275,63 @@ struct State {
     runs: Mutex<HashMap<u32, VecDeque<Instant>>>,
     /// The newest messages the plugin posted.
     posted: Mutex<VecDeque<u64>>,
-    /// Whether new messages are watched for automations.
-    watching: AtomicBool,
+    /// The kinds of event subscribed to: new messages for automations, and
+    /// those the runs' Discord tools wait for.
+    watching: AtomicU64,
+}
+
+/// The runs that have the Discord tools: each one's secret, what it may do,
+/// and how often it asked. A secret is made for one run and forgotten when
+/// it ends.
+#[derive(Default)]
+struct Runs(Mutex<HashMap<String, (Allowed, u32)>>);
+
+impl Clients for Runs {
+    fn allowed(&self, secret: &str) -> Option<Allowed> {
+        let mut runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (allowed, asked) = runs.get_mut(secret)?;
+        *asked += 1;
+        Some(allowed.clone())
+    }
+}
+
+/// A run's hold on the Discord tools, given up when it is dropped: its
+/// secret is forgotten, and what it subscribed to ended.
+struct Granted {
+    host: Host,
+    service: Arc<Service>,
+    runs: Arc<Runs>,
+    secret: String,
+    keyword: String,
+    /// What the run is given: the server, with that secret.
+    tools: DiscordTools,
+    /// The Grok CLI's folder it runs in, for one of its runs.
+    _folder: Option<Taken>,
+}
+
+/// One of the Grok CLI's folders, taken for a run and given back when
+/// dropped.
+struct Taken {
+    folders: Arc<Mutex<[bool; GROK_FOLDERS]>>,
+    at: usize,
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.folders.lock().unwrap_or_else(PoisonError::into_inner)[self.at] = false;
+    }
+}
+
+impl Drop for Granted {
+    fn drop(&mut self) {
+        let asked = self.runs.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.secret).map_or(0, |(_, asked)| asked);
+        self.service.forget(&self.secret);
+        // How much, never what: that is the user's.
+        if asked > 0 {
+            let times = if asked == 1 { "once".to_owned() } else { format!("{asked} times") };
+            self.host.log(LogLevel::INFO, &format!("{}'s run used its Discord tools {times}", self.keyword));
+        }
+    }
 }
 
 /// The message a send replies to, from Phoenix's JSON.
@@ -349,13 +431,6 @@ fn asker_row(id: &str) -> Option<(usize, &str)> {
 fn backend_row(id: &str, prefix: &str) -> Option<Backend> {
     let at: usize = id.strip_prefix(prefix)?.parse().ok()?;
     backends::NAMES.get(at).map(|name| Backend::named(name))
-}
-
-/// A server's switch, `mcp.0.3`, as its tool and its place in the list.
-fn server_row(id: &str) -> Option<(Backend, usize)> {
-    let (backend, at) = id.strip_prefix("mcp.")?.split_once('.')?;
-    let backend = backends::NAMES.get(backend.parse::<usize>().ok()?).map(|name| Backend::named(name))?;
-    Some((backend, at.parse().ok()?))
 }
 
 /// An automation's row, `auto.3` or `auto.3.remove`: its ID, and whether it
@@ -518,18 +593,24 @@ impl State {
         tools
     }
 
-    /// Lists a tool's MCP servers and keeps the names.
-    fn list_servers_now(&self, backend: Backend) -> Result<Vec<String>, String> {
+    /// The names of a tool's MCP servers, as it lists them run with
+    /// `environment`.
+    fn listed(&self, backend: Backend, environment: &[(&str, &str)]) -> Result<Vec<String>, String> {
         let program = backend.program().unwrap_or_default();
         let arguments = servers::listing(backend).ok_or("It has no MCP servers")?;
         let desktop = self.host.desktop().map_err(|_| format!("Allow Programs ({program}) first"))?;
         let ran = desktop
-            .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
+            .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, environment, ..Run::new(program, arguments) })
             .map_err(|status| run_failed(backend, program, status))?;
         if ran.exit_code != 0 {
             return Err(backends::failed(backend, ran.exit_code, &ran.errors));
         }
-        let found = servers::read_listed(backend, &ran.output);
+        Ok(servers::read_listed(backend, &ran.output))
+    }
+
+    /// Lists a tool's MCP servers and keeps the names.
+    fn list_servers_now(&self, backend: Backend) -> Result<Vec<String>, String> {
+        let found = self.listed(backend, &[])?;
         let _ = self.change_servers(backend, |servers| servers.found.clone_from(&found));
         self.unserved.lock().unwrap_or_else(PoisonError::into_inner).remove(&backend);
         Ok(found)
@@ -558,14 +639,39 @@ impl State {
         }
     }
 
-    /// What keeps a run that acts to the servers chosen. The servers are
-    /// listed again first, so that one added since is not let in; a tool
-    /// that is kept from all of them without their names needs no list.
-    fn servers_kept(&self, backend: Backend) -> Result<Kept, String> {
+    /// The MCP servers `asker` lets its runs use: its own choice, or for
+    /// one from before keywords had their own, its tool's.
+    fn chosen(&self, asker: &Asker) -> Vec<String> {
+        asker.servers.clone().unwrap_or_else(|| self.servers(asker.backend).chosen)
+    }
+
+    /// What keeps a run to the MCP servers its keyword chose: none for one
+    /// that does not act. The servers are listed again first, so that one
+    /// added since is not let in; a tool that is kept from all of them
+    /// without their names needs no list. The Grok CLI is kept from all of
+    /// them by losing the tools that reach a server, which the Discord
+    /// tools need: given those, it is kept from each of the others by name.
+    fn servers_kept(&self, asker: &Asker, discord: bool) -> Result<Kept, String> {
+        let backend = asker.backend;
         if servers::listing(backend).is_none() {
             return Ok(Kept::default());
         }
-        let chosen = self.servers(backend).chosen;
+        let act = asker.acts();
+        let chosen = if act { self.chosen(asker) } else { Vec::new() };
+        if backend == Backend::GrokCli && discord && chosen.is_empty() {
+            // Claude Code's and Cursor's are left out by the variables; its
+            // own are left to name.
+            let listed = self
+                .listed(backend, backends::GROK_NO_SERVERS)
+                .map_err(|why| format!("Its MCP servers could not be listed: {why}"))?;
+            let mut kept = servers::kept(backend, &listed, &[backends::DISCORD.to_owned()])
+                .map_err(|why| format!("{why}, or set its In Discord to Nothing"))?;
+            kept.environment = backends::GROK_NO_SERVERS.to_vec();
+            return Ok(kept);
+        }
+        if !act {
+            return Ok(Kept::default());
+        }
         if chosen.is_empty() && servers::needs_no_list(backend) {
             return servers::kept(backend, &[], &[]);
         }
@@ -690,8 +796,109 @@ impl State {
         }
     }
 
-    /// The page: the keywords and who answers each, the keys they need,
-    /// the options, then a question to try and the last answer.
+    /// The key an API backend uses, and a button to forget one saved.
+    fn key_rows(&self, backend: Backend, rows: &mut Vec<Row>) {
+        let variable = backend.key_variable().unwrap_or_default();
+        let saved = self.saved_key(backend).is_some();
+        let subtitle = if saved {
+            "Sealed on this PC for this plugin. Type another to replace it".to_owned()
+        } else if std::env::var(variable).is_ok_and(|key| !key.trim().is_empty()) {
+            format!("Using {variable}. Type one to use instead")
+        } else {
+            format!("Not set: paste yours, or set {variable}")
+        };
+        rows.push(Row::Input {
+            id: format!("key.{}", backend as usize),
+            title: format!("{} key", backend.name().trim_end_matches(" API")),
+            subtitle,
+            value: String::new(),
+            secret: true,
+        });
+        if saved {
+            rows.push(Row::Button {
+                id: format!("forget.{}", backend as usize),
+                title: format!("Forget the {} key", backend.name().trim_end_matches(" API")),
+                subtitle: String::new(),
+                label: "Forget".into(),
+            });
+        }
+    }
+
+    /// What a keyword's runs may do in Discord with their Discord tools, and
+    /// whether what they send may ping.
+    fn discord_rows(&self, at: usize, asker: &Asker, rows: &mut Vec<Row>) {
+        if self.discord.is_none() {
+            rows.push(Row::Text { title: "In Discord".into(), subtitle: "No Discord tools: their folder could not be made".into() });
+            return;
+        }
+        let level = asker.discord();
+        rows.push(Row::Choice {
+            id: format!("a{at}.discord"),
+            title: "In Discord".into(),
+            subtitle: format!("{}. Done as you, wherever you are", level.about()),
+            options: Discord::ALL.iter().map(|level| level.name().to_owned()).collect(),
+            chosen: level as usize,
+        });
+        if level >= Discord::Write {
+            rows.push(Row::Switch {
+                id: format!("a{at}.pings"),
+                title: "Ping people".into(),
+                subtitle: "Off: what it sends notifies nobody it names".into(),
+                checked: asker.pings,
+            });
+        }
+    }
+
+    /// The MCP servers a keyword that acts may use: its tool's, picked from
+    /// a dropdown, each switched on for it alone.
+    fn server_rows(&self, at: usize, asker: &Asker, rows: &mut Vec<Row>) {
+        let backend = asker.backend;
+        if servers::listing(backend).is_none() {
+            return;
+        }
+        let found: Vec<String> = self.servers(backend).found.into_iter().take(servers::MOST).collect();
+        let chosen = self.chosen(asker);
+        if found.is_empty() {
+            let said = if self.finding.lock().unwrap_or_else(PoisonError::into_inner).contains(&backend) {
+                "Finding them…".to_owned()
+            } else {
+                self.unserved.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned().unwrap_or_else(|| format!("{} lists none", backend.name()))
+            };
+            rows.push(Row::Text { title: "MCP servers".into(), subtitle: said });
+        } else if found.len() == 1 {
+            rows.push(Row::Switch {
+                id: format!("a{at}.use"),
+                title: format!("Use {}", found[0]),
+                subtitle: format!("The one MCP server {} has. Off until you switch it on", backend.name()),
+                checked: chosen.contains(&found[0]),
+            });
+        } else {
+            let picked = self.picked_server.load(Ordering::Relaxed).min(found.len() - 1);
+            let on: Vec<&str> = found.iter().filter(|name| chosen.contains(name)).map(String::as_str).collect();
+            rows.push(Row::Choice {
+                id: format!("a{at}.server"),
+                title: "MCP server".into(),
+                subtitle: if on.is_empty() {
+                    format!("{} has {}, all off. Pick one to switch it on", backend.name(), found.len())
+                } else {
+                    format!("{} of {} on: {}", on.len(), found.len(), on.join(", "))
+                },
+                options: found.iter().map(|name| if chosen.contains(name) { format!("{name} (on)") } else { name.clone() }).collect(),
+                chosen: picked,
+            });
+            rows.push(Row::Switch {
+                id: format!("a{at}.use"),
+                title: format!("Use {}", found[picked]),
+                subtitle: String::new(),
+                checked: chosen.contains(&found[picked]),
+            });
+        }
+        *self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner) = found;
+    }
+
+    /// The page: the keywords, and each one's model, key, tools and servers
+    /// under a dropdown; the options, the automations, then a question to
+    /// try and the last answer.
     fn show(&self) -> Result<(), Status> {
         let askers = self.askers();
         let models = self.models.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -776,12 +983,25 @@ impl State {
                 });
             }
             shown_levels.push(levels);
+            if asker.backend.key_variable().is_some() {
+                self.key_rows(asker.backend, &mut lead);
+            }
             if asker.backend.program().is_some() {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
                     title: "Let it act".into(),
                     subtitle: "It may run commands and use the MCP servers you switch on, for up to half an hour, its auto mode approving each step. People in the chat can try to steer it".into(),
                     checked: asker.act,
+                });
+                self.discord_rows(at, asker, &mut lead);
+            }
+            if asker.acts() {
+                self.server_rows(at, asker, &mut lead);
+                lead.push(Row::Switch {
+                    id: format!("a{at}.t3"),
+                    title: "T3 Code".into(),
+                    subtitle: "Tell it how to start and message T3 Code's threads, when you ask for something to be done there".into(),
+                    checked: asker.t3.unwrap_or(self.old_t3),
                 });
             }
             if askers.len() > 1 {
@@ -804,69 +1024,7 @@ impl State {
         *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = shown;
         *self.shown_levels.lock().unwrap_or_else(PoisonError::into_inner) = shown_levels;
 
-        let mut apis: Vec<Backend> = askers.iter().map(|asker| asker.backend).filter(|backend| backend.key_variable().is_some()).collect();
-        apis.sort_by_key(|backend| *backend as usize);
-        apis.dedup();
-        if !apis.is_empty() {
-            lead.push(Row::Section { title: "Keys".into(), subtitle: "Sealed on this PC for this plugin".into() });
-        }
-        for backend in apis {
-            let variable = backend.key_variable().unwrap_or_default();
-            let saved = self.saved_key(backend).is_some();
-            let subtitle = if saved {
-                "Saved. Type another to replace it".to_owned()
-            } else if std::env::var(variable).is_ok_and(|key| !key.trim().is_empty()) {
-                format!("Using {variable}. Type one to use instead")
-            } else {
-                format!("Not set: paste yours, or set {variable}")
-            };
-            lead.push(Row::Input {
-                id: format!("key.{}", backend as usize),
-                title: format!("{} key", backend.name().trim_end_matches(" API")),
-                subtitle,
-                value: String::new(),
-                secret: true,
-            });
-            if saved {
-                lead.push(Row::Button {
-                    id: format!("forget.{}", backend as usize),
-                    title: format!("Forget the {} key", backend.name().trim_end_matches(" API")),
-                    subtitle: String::new(),
-                    label: "Forget".into(),
-                });
-            }
-        }
-
         let mut extra = Vec::new();
-        let mut shown_servers = HashMap::new();
-        for backend in self.acting_tools() {
-            let servers = self.servers(backend);
-            extra.push(Row::Section {
-                title: format!("{}'s MCP servers", backend.name()),
-                subtitle: "For keywords that act. Each stays off until you switch it on".into(),
-            });
-            let unserved = self.unserved.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned();
-            if servers.found.is_empty() {
-                let said = if self.finding.lock().unwrap_or_else(PoisonError::into_inner).contains(&backend) {
-                    "Finding them…".to_owned()
-                } else {
-                    unserved.unwrap_or_else(|| format!("{} lists none", backend.name()))
-                };
-                extra.push(Row::Text { title: "None yet".into(), subtitle: said });
-            }
-            let names: Vec<String> = servers.found.iter().take(servers::MOST).cloned().collect();
-            for (at, name) in names.iter().enumerate() {
-                extra.push(Row::Switch {
-                    id: format!("mcp.{}.{at}", backend as usize),
-                    title: name.clone(),
-                    subtitle: String::new(),
-                    checked: servers.chosen.contains(name),
-                });
-            }
-            shown_servers.insert(backend, names);
-        }
-        *self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner) = shown_servers;
-
         let automations = self.automations();
         if !automations.is_empty() {
             extra.push(Row::Section {
@@ -935,13 +1093,11 @@ impl State {
                     automation.on = value != 0;
                 }
             })
-        } else if let Some((backend, at)) = server_row(id) {
-            let name = self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).and_then(|names| names.get(at).cloned());
-            name.map_or(Ok(()), |name| self.change_servers(backend, |servers| servers.choose(&name, value != 0)))
         } else {
             match id {
                 "pick" => {
                     self.picked.store(usize::from(value), Ordering::Relaxed);
+                    self.picked_server.store(0, Ordering::Relaxed);
                     Ok(())
                 }
                 // The new keyword's settings show, to name it.
@@ -968,6 +1124,21 @@ impl State {
     }
 
     fn asker_event(&self, at: usize, field: &str, value: u8) -> Result<(), Status> {
+        if field == "server" {
+            self.picked_server.store(usize::from(value), Ordering::Relaxed);
+            return Ok(());
+        }
+        // The server the dropdown showed, and what the keyword had chosen.
+        let server = match field {
+            "use" => {
+                let found = self.shown_servers.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let picked = self.picked_server.load(Ordering::Relaxed).min(found.len().saturating_sub(1));
+                let Some(name) = found.get(picked).cloned() else { return Ok(()) };
+                let asker = self.askers().get(at).cloned();
+                asker.map(|asker| (name, self.chosen(&asker)))
+            }
+            _ => None,
+        };
         let mut listed = None;
         let picked = match field {
             "model" => self.shown.lock().unwrap_or_else(PoisonError::into_inner).get(at).and_then(|shown| models::picked(shown, value.into())),
@@ -992,6 +1163,8 @@ impl State {
                     if backend != askers[at].backend {
                         askers[at].backend = backend;
                         askers[at].model.clear();
+                        // Another tool's servers have other names.
+                        askers[at].servers = None;
                         listed = Some(backend);
                     }
                 }
@@ -1001,6 +1174,19 @@ impl State {
                     }
                 }
                 "act" => askers[at].act = value != 0,
+                "discord" => {
+                    if let Some(level) = Discord::ALL.get(usize::from(value)) {
+                        askers[at].discord = Some(*level);
+                    }
+                }
+                "pings" => askers[at].pings = value != 0,
+                "t3" => askers[at].t3 = Some(value != 0),
+                "use" => {
+                    if let Some((name, mut chosen)) = server.clone() {
+                        servers::choose(&mut chosen, &name, value != 0);
+                        askers[at].servers = Some(chosen);
+                    }
+                }
                 "effort" => {
                     if let Some(level) = level {
                         askers[at].effort = level;
@@ -1474,23 +1660,30 @@ impl State {
         change(&mut all);
         let text = automations::write(&all);
         drop(all);
-        self.watch();
+        // A failure is in the log; the list is kept all the same.
+        let _ = self.watch();
         let mut write = self.host.storage()?.begin_write(AUTOMATIONS)?;
         write.put("list", text.as_bytes())?;
         write.commit()
     }
 
-    /// Watches new messages while an automation is on, and only then.
-    fn watch(&self) {
-        let wanted = self.automations.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|automation| automation.on);
+    /// Watches new messages while an automation is on, and the events the
+    /// runs' Discord tools wait for while they wait; nothing otherwise.
+    fn watch(&self) -> Result<(), String> {
+        let automated = self.automations.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|automation| automation.on);
+        let wanted =
+            if automated { event_bit(EVENT_MESSAGE_CREATE) } else { 0 } | self.discord.as_ref().map_or(0, |service| service.kinds());
         if self.watching.load(Ordering::Acquire) == wanted {
-            return;
+            return Ok(());
         }
-        let Ok(events) = self.host.events() else { return };
+        let events = self.host.events().map_err(|status| format!("Events cannot be had ({status})."))?;
         let me = self.me.clone();
-        let done = if wanted {
-            events.subscribe(event_bit(EVENT_MESSAGE_CREATE), move |event| {
+        let done = if wanted != 0 {
+            events.subscribe(wanted, move |event| {
                 if let Some(state) = me.upgrade() {
+                    if let Some(service) = &state.discord {
+                        service.event(event);
+                    }
                     state.on_message(event);
                 }
             })
@@ -1498,8 +1691,14 @@ impl State {
             events.unsubscribe()
         };
         match done {
-            Ok(()) => self.watching.store(wanted, Ordering::Release),
-            Err(status) => self.host.log(LogLevel::WARN, &format!("new messages could not be watched for automations ({status})")),
+            Ok(()) => {
+                self.watching.store(wanted, Ordering::Release);
+                Ok(())
+            }
+            Err(status) => {
+                self.host.log(LogLevel::WARN, &format!("new messages and events could not be watched ({status})"));
+                Err(format!("Events could not be subscribed to ({status})."))
+            }
         }
     }
 
@@ -1639,13 +1838,18 @@ impl State {
     /// message, made fit to post, and the note for the user alone.
     fn write(&self, job: &Job) -> Result<Written, String> {
         let backend = job.asker.backend;
+        // The Discord tools are served to a tool on this PC, which starts
+        // their server; an API has no way to.
+        let granted = if backend.program().is_some() { self.grant(&job.asker) } else { None };
         let how = How {
             limit: bounded(&self.options.text("limit"), 50, 2000, 280),
             act: job.asker.acts(),
             private: job.private,
             automated: job.automation.is_some(),
+            discord: granted.as_ref().map_or(Discord::Nothing, |(_, level)| *level),
         };
-        let (prompt, my_name) = self.prompt(job, backend, how)?;
+        let (mut prompt, my_name) = self.prompt(job, backend, how)?;
+        prompt.discord = granted.as_ref().map(|(granted, _)| granted.tools.clone());
         let said = match backend.program() {
             Some(program) => self.run_tool(backend, program, &prompt, output_file(job).as_deref())?,
             None => self.ask_api(backend, &prompt)?,
@@ -1664,6 +1868,53 @@ impl State {
             return Err(format!("{} gave no answer", backend.name()));
         }
         Ok(Written { delivery: Delivery { message, private }, changes })
+    }
+
+    /// The Discord tools for one run of `asker`, as its In Discord setting
+    /// lets it have them, and that level; none for one let do nothing
+    /// there. The run's secret is good until what is returned is dropped.
+    fn grant(&self, asker: &Asker) -> Option<(Granted, Discord)> {
+        let level = asker.discord();
+        let service = self.discord.as_ref()?;
+        if level == Discord::Nothing {
+            return None;
+        }
+        let home = self.host.data_dir().ok()?;
+        // The Grok CLI reads the server from the folder it runs in.
+        let folder = if asker.backend == Backend::GrokCli {
+            let mut folders = self.grok_folders.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(at) = folders.iter().position(|taken| !taken) else {
+                self.host.log(LogLevel::WARN, "every folder of the Grok CLI's is in use: a run goes without its Discord tools");
+                return None;
+            };
+            folders[at] = true;
+            Some(Taken { folders: Arc::clone(&self.grok_folders), at })
+        } else {
+            None
+        };
+        let secret = protonncord_discord_mcp_service::secret();
+        let place = format!("{}'s In Discord setting, {PLACE}", asker.keyword);
+        let allowed = Allowed::new(level.needs(), asker.pings, place);
+        self.discord_runs.0.lock().unwrap_or_else(PoisonError::into_inner).insert(secret.clone(), (allowed, 0));
+        let tools = DiscordTools {
+            program: protonncord_discord_mcp_service::program(&home, ID),
+            folder: protonncord_discord_mcp_service::plain(service.folder()),
+            secret: secret.clone(),
+            files: asker.acts(),
+            home: protonncord_discord_mcp_service::plain(&home),
+            run_folder: folder.as_ref().map(|taken| format!("grok-{}", taken.at)).unwrap_or_default(),
+        };
+        let keyword = asker.keyword.clone();
+        let granted = Granted {
+            host: self.host,
+            service: Arc::clone(service),
+            runs: Arc::clone(&self.discord_runs),
+            secret,
+            keyword,
+            tools,
+            _folder: folder,
+        };
+        Some((granted, level))
     }
 
     /// Works on a job and posts its message.
@@ -1833,7 +2084,7 @@ impl State {
         });
         let act = how.act;
         let mut system = context::instructions(how);
-        if act && self.options.on("t3") {
+        if act && job.asker.t3.unwrap_or(self.old_t3) {
             system.push_str(context::T3_CODE);
         }
         let prompt = Prompt {
@@ -1844,8 +2095,9 @@ impl State {
             model: job.asker.model.clone(),
             act,
             effort: backends::fit(job.asker.effort, &self.levels_of(backend, &job.asker.model)),
-            servers: if act { self.servers_kept(backend)? } else { Kept::default() },
+            servers: self.servers_kept(&job.asker, how.discord != Discord::Nothing)?,
             number: NEXT_QUESTION.fetch_add(1, Ordering::Relaxed),
+            discord: None,
         };
         Ok((prompt, my_name))
     }
@@ -1888,6 +2140,10 @@ impl State {
         let folder = self.host.data_dir().map_err(|_| "The plugin's folder could not be found".to_owned())?;
         for (name, bytes) in &run.files {
             let path = folder.join(name);
+            if name.ends_with('/') {
+                std::fs::create_dir_all(&path).map_err(|error| format!("{name} could not be made: {error}"))?;
+                continue;
+            }
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| format!("{name}'s folder could not be made: {error}"))?;
             }
@@ -1911,9 +2167,16 @@ impl State {
             Err(INVALID_ARGUMENT) if timeout > OLD_HOST_TIME => run_for(OLD_HOST_TIME),
             ran => ran,
         };
-        // The question and its pictures do not stay on the disk.
+        // The question and its pictures do not stay on the disk, nor the
+        // folders made for them.
         for (name, _) in run.files.iter().filter(|(name, _)| !backends::stays(name)) {
-            let _ = std::fs::remove_file(folder.join(name));
+            let path = folder.join(name);
+            let _ = if name.ends_with('/') { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
+            for parent in path.ancestors().skip(1).take_while(|parent| *parent != folder) {
+                if std::fs::remove_dir(parent).is_err() {
+                    break;
+                }
+            }
         }
         let ran = ran.map_err(|status| run_failed(backend, program, status))?;
         // Nor in the tool's own history, for one that keeps each.
@@ -1927,38 +2190,67 @@ impl State {
     }
 }
 
-struct Agents(Arc<State>);
+struct Agents(Arc<State>, Option<TaskHandle>);
 
 impl Plugin for Agents {
     fn new(host: Host) -> Result<Self, Status> {
         let options = Options::load(host, OPTIONS)?;
-        Ok(Self(Arc::new_cyclic(|me| State {
-            host,
-            me: me.clone(),
-            options,
-            askers: Mutex::new(State::load_askers(host)),
-            models: Mutex::new(State::load_models(host)),
-            unlisted: Mutex::new(HashMap::new()),
-            listing: Mutex::new(HashSet::new()),
-            levels: Mutex::new(State::load_levels(host)),
-            picked: AtomicUsize::new(0),
-            shown: Mutex::new(Vec::new()),
-            shown_levels: Mutex::new(Vec::new()),
-            servers: Mutex::new(State::load_servers(host)),
-            unserved: Mutex::new(HashMap::new()),
-            finding: Mutex::new(HashSet::new()),
-            shown_servers: Mutex::new(HashMap::new()),
-            status: Mutex::new(String::new()),
-            trial: Mutex::new(Trial::default()),
-            busy: Mutex::new(HashSet::new()),
-            automations: Mutex::new(State::load_automations(host)),
-            runs: Mutex::new(HashMap::new()),
-            posted: Mutex::new(VecDeque::new()),
-            watching: AtomicBool::new(false),
-        })))
+        let discord_runs = Arc::new(Runs::default());
+        let discord = host.data_dir().ok().and_then(|folder| {
+            let served = Service::new(host, folder.join(DISCORD_FOLDER), Box::new(Arc::clone(&discord_runs)), VERSION);
+            served.inspect_err(|error| host.log(LogLevel::WARN, &format!("the Discord tools' folder could not be made: {error}"))).ok()
+        });
+        // The switch there was for every keyword, which each follows until
+        // it has its own.
+        let old_t3 = host
+            .storage()
+            .and_then(|storage| storage.begin_read("options"))
+            .and_then(|read| read.get(OLD_T3.as_bytes()))
+            .map_or(true, |saved| saved.is_none_or(|bytes| bytes.first() == Some(&1)));
+        Ok(Self(
+            Arc::new_cyclic(|me| State {
+                host,
+                me: me.clone(),
+                options,
+                askers: Mutex::new(State::load_askers(host)),
+                models: Mutex::new(State::load_models(host)),
+                unlisted: Mutex::new(HashMap::new()),
+                listing: Mutex::new(HashSet::new()),
+                levels: Mutex::new(State::load_levels(host)),
+                picked: AtomicUsize::new(0),
+                shown: Mutex::new(Vec::new()),
+                shown_levels: Mutex::new(Vec::new()),
+                servers: Mutex::new(State::load_servers(host)),
+                unserved: Mutex::new(HashMap::new()),
+                finding: Mutex::new(HashSet::new()),
+                shown_servers: Mutex::new(Vec::new()),
+                picked_server: AtomicUsize::new(0),
+                discord,
+                discord_runs,
+                grok_folders: Arc::new(Mutex::new([false; GROK_FOLDERS])),
+                old_t3,
+                status: Mutex::new(String::new()),
+                trial: Mutex::new(Trial::default()),
+                busy: Mutex::new(HashSet::new()),
+                automations: Mutex::new(State::load_automations(host)),
+                runs: Mutex::new(HashMap::new()),
+                posted: Mutex::new(VecDeque::new()),
+                watching: AtomicU64::new(0),
+            }),
+            None,
+        ))
     }
 
     fn start(&mut self) -> Result<(), Status> {
+        if let Some(service) = &self.0.discord {
+            // The events the runs' Discord tools wait for come with the
+            // plugin's own.
+            let me = Arc::downgrade(&self.0);
+            service.set_listener(move |_| {
+                me.upgrade().map_or(Ok(()), |state| state.watch())
+            });
+            self.1 = service.start()?;
+        }
         self.0.options.publish(TITLE, DESCRIPTION)?;
         self.0.show()?;
         // SAFETY: the state outlives the registration; the host drains
@@ -1976,12 +2268,20 @@ impl Plugin for Agents {
             self.0.list_servers(backend);
         }
         self.0.set_commands();
-        self.0.watch();
+        let _ = self.0.watch();
         let state = Arc::clone(&self.0);
         self.0.host.send_hooks()?.set(move |outgoing| {
             state.on_send(outgoing.account, outgoing.channel, outgoing.message, outgoing.body);
             None
         })
+    }
+
+    fn stop(&mut self) -> Result<(), Status> {
+        self.1 = None;
+        if let Some(service) = &self.0.discord {
+            service.stop("Agents was switched off.");
+        }
+        Ok(())
     }
 }
 
@@ -2000,8 +2300,8 @@ export_plugin! {
     type: Agents,
     id: "protonncord.agents",
     name: "Agents",
-    version: "0.4.0",
-    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "channels", "profiles", "messaging", "navigation", "expressions", "commands"]
+    version: "0.5.0",
+    capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "features", "channels", "profiles", "messaging", "navigation", "expressions", "commands"]
 }
 
 #[cfg(test)]
@@ -2058,8 +2358,7 @@ mod tests {
         assert_eq!(backend_row("forget.8", "forget."), Some(Backend::Gemini));
         assert_eq!(backend_row("key.99", "key."), None);
         assert_eq!(backend_row("keywords", "key."), None);
-        assert_eq!(server_row("mcp.0.3"), Some((Backend::ClaudeCode, 3)));
-        assert_eq!(server_row("mcp.x.3"), None);
+        assert_eq!(asker_row("a0.discord"), Some((0, "discord")));
         assert_eq!(automation_row("auto.3"), Some((3, false)));
         assert_eq!(automation_row("auto.12.remove"), Some((12, true)));
         assert_eq!(automation_row("auto.x"), None);

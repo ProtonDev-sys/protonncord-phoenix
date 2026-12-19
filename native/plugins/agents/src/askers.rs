@@ -4,12 +4,76 @@
 //! while `@grok` is the Grok CLI.
 
 use crate::backends::Backend;
+use protonncord_discord_mcp_service::Need;
 use serde_json::{Value, json};
 
 /// The most askers kept.
 pub const MOST: usize = 8;
 /// The longest keyword kept.
 const LONGEST: usize = 40;
+
+/// What an agent may do in Discord, from least to most, each taking in the
+/// one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Discord {
+    Nothing,
+    Read,
+    Write,
+    Organise,
+    Everything,
+}
+
+impl Discord {
+    pub const ALL: [Self; 5] = [Self::Nothing, Self::Read, Self::Write, Self::Organise, Self::Everything];
+
+    /// Its name in the dropdown.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nothing => "Nothing",
+            Self::Read => "Read",
+            Self::Write => "Read and write",
+            Self::Organise => "Read, write and organise",
+            Self::Everything => "All of it",
+        }
+    }
+
+    /// What it lets an agent do, as the page says it.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Nothing => "No Discord tools: it sees only the conversation it is asked in",
+            Self::Read => "Your servers, channels, DMs, messages, members and profiles, anywhere you are",
+            Self::Write => "Reading, and sending, replying, reacting and editing or deleting your own messages",
+            Self::Organise => "Writing, and folders, mutes, read marks, notes, friend requests, blocks and new DMs",
+            Self::Everything => "Organising, and moderating, managing and joining or leaving servers, and the rest",
+        }
+    }
+
+    /// The kinds of action it takes in.
+    pub fn needs(self) -> Vec<Need> {
+        let ladder: [&[Need]; 5] = [
+            &[],
+            &[Need::Read],
+            &[Need::Send, Need::Own],
+            &[Need::Organise, Need::Friends],
+            &[Need::Moderate, Need::Servers, Need::Other],
+        ];
+        ladder.iter().take(self as usize + 1).flat_map(|needs| needs.iter().copied()).collect()
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Nothing => "nothing",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Organise => "organise",
+            Self::Everything => "everything",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.word() == word)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asker {
@@ -23,15 +87,59 @@ pub struct Asker {
     /// How hard it thinks: one of the backends' levels, fitted to what its
     /// model takes when asked.
     pub effort: &'static str,
+    /// What it may do in Discord; `None` until chosen, see [`Self::discord`].
+    pub discord: Option<Discord>,
+    /// Whether what it sends in Discord may mention people.
+    pub pings: bool,
+    /// The MCP servers of its tool it may use when it acts; `None` until
+    /// chosen: those switched on for its tool before each keyword had its
+    /// own.
+    pub servers: Option<Vec<String>>,
+    /// Whether one that acts is told it may start and message the user's T3
+    /// Code threads; `None` until chosen: the one switch there was before.
+    pub t3: Option<bool>,
 }
 
 impl Asker {
     pub fn new(keyword: &str, backend: Backend) -> Self {
-        Self { keyword: keyword.to_owned(), backend, model: String::new(), act: false, effort: "medium" }
+        Self {
+            keyword: keyword.to_owned(),
+            backend,
+            model: String::new(),
+            act: false,
+            effort: "medium",
+            discord: None,
+            pings: false,
+            servers: None,
+            t3: None,
+        }
     }
 
     fn json(&self) -> Value {
-        json!({"keyword": self.keyword, "backend": self.backend.name(), "model": self.model, "act": self.act, "effort": self.effort})
+        let mut kept = json!({
+            "keyword": self.keyword,
+            "backend": self.backend.name(),
+            "model": self.model,
+            "act": self.act,
+            "effort": self.effort,
+            "pings": self.pings,
+        });
+        if let Some(discord) = self.discord {
+            kept["discord"] = json!(discord.word());
+        }
+        if let Some(servers) = &self.servers {
+            kept["servers"] = json!(servers);
+        }
+        if let Some(t3) = self.t3 {
+            kept["t3"] = json!(t3);
+        }
+        kept
+    }
+
+    /// What it may do in Discord: until chosen, it reads, and one that acts
+    /// writes too.
+    pub fn discord(&self) -> Discord {
+        self.discord.unwrap_or(if self.acts() { Discord::Write } else { Discord::Read })
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -43,6 +151,12 @@ impl Asker {
             // Askers kept before there was a choice answered at low effort;
             // [`think_more`] raises those.
             effort: crate::backends::effort(value["effort"].as_str().unwrap_or_default()),
+            discord: value["discord"].as_str().and_then(Discord::from_word),
+            pings: value["pings"] == true,
+            servers: value["servers"]
+                .as_array()
+                .map(|servers| servers.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
+            t3: value["t3"].as_bool(),
         })
     }
 
@@ -283,11 +397,36 @@ mod tests {
         list[1].model = "claude-sonnet-5-5".into();
         list[1].act = true;
         list[2].effort = "high";
+        list[0].discord = Some(Discord::Organise);
+        list[0].pings = true;
+        list[1].servers = Some(vec!["Roblox_Studio".into()]);
+        list[1].t3 = Some(false);
         assert_eq!(read(write(&list).as_bytes()), Some(list));
         assert_eq!(read(b"not json"), None);
         assert_eq!(keyword("  @my,\n  bot  "), "@my bot");
         assert!(Asker { act: true, ..Asker::new("@x", Backend::ClaudeCode) }.acts());
         assert!(!Asker { act: true, ..Asker::new("@x", Backend::Anthropic) }.acts(), "an API has no tools here");
+    }
+
+    #[test]
+    fn each_level_of_discord_takes_in_the_one_before() {
+        assert!(Discord::Nothing.needs().is_empty());
+        assert_eq!(Discord::Read.needs(), [Need::Read]);
+        assert_eq!(Discord::Write.needs(), [Need::Read, Need::Send, Need::Own]);
+        assert_eq!(Discord::Everything.needs().len(), Need::ALL.len(), "all of it is every kind");
+        for need in Need::ALL {
+            assert!(Discord::Everything.needs().contains(&need), "{need:?}");
+        }
+        // Until chosen, a keyword reads, and one that acts writes too.
+        assert_eq!(Asker::new("@x", Backend::Codex).discord(), Discord::Read);
+        assert_eq!(Asker { act: true, ..Asker::new("@x", Backend::Codex) }.discord(), Discord::Write);
+        assert_eq!(Asker { act: true, discord: Some(Discord::Nothing), ..Asker::new("@x", Backend::Codex) }.discord(), Discord::Nothing);
+        for level in Discord::ALL {
+            assert_eq!(Discord::from_word(level.word()), Some(level));
+        }
+        // Kept before there was a choice: none of the new fields.
+        let old = read(br#"[{"keyword":"@x","backend":"Claude Code","model":"","act":true,"effort":"high"}]"#).unwrap();
+        assert_eq!((old[0].discord, old[0].pings, old[0].servers.clone(), old[0].t3), (None, false, None, None));
     }
 
     #[test]

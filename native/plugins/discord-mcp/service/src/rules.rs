@@ -51,12 +51,15 @@ impl Need {
         }
     }
 
-    /// What a tool is told when the switch is off.
-    pub fn refusal(self) -> String {
-        format!(
-            "The user has \"{}\" switched off for AI tools (ProtonnCord > Plugins > DiscordMCP). Do not try another way; tell them it is off.",
-            self.title()
-        )
+    /// Its place in a set of kinds, as [`crate::Allowed`] keeps them.
+    pub fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
+    /// What a tool is told when the switch is off; `place` is where the
+    /// user switches it on.
+    pub fn refusal(self, place: &str) -> String {
+        format!("The user has \"{}\" switched off for this ({place}). Do not try another way; tell them it is off.", self.title())
     }
 }
 
@@ -261,7 +264,7 @@ mod tests {
         options.sort_unstable();
         options.dedup();
         assert_eq!(options.len(), Need::ALL.len());
-        assert!(Need::Send.refusal().contains("Send messages"));
+        assert!(Need::Send.refusal("ProtonnCord > Plugins > DiscordMCP").contains("\"Send messages\" switched off for this (ProtonnCord > Plugins > DiscordMCP)"));
     }
 
     #[test]

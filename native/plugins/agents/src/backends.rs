@@ -256,7 +256,94 @@ pub struct Prompt {
     /// A number of this question's own, in the names of the files written
     /// for it: two asked at once keep theirs apart.
     pub number: u32,
+    /// The Discord tools it is given, for a tool on this PC.
+    pub discord: Option<DiscordTools>,
 }
+
+/// The name the Discord tools' server has for a tool: its tools are
+/// `mcp__protonncord__…` to Claude Code.
+pub const DISCORD: &str = "protonncord";
+
+/// The Discord tools a run is given: the tool server, started by the tool
+/// with this run's own secret, which the plugin answers with what the
+/// keyword may do in Discord.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscordTools {
+    /// The tool server's program.
+    pub program: String,
+    /// The folder it asks through.
+    pub folder: String,
+    pub secret: String,
+    /// Whether it may send any file of this PC, for one that acts: others
+    /// send only what they downloaded.
+    pub files: bool,
+    /// The plugin's data folder, where the tools run: by path, for a tool
+    /// run in a folder of its own.
+    pub home: String,
+    /// That folder, in the plugin's data folder, for a tool that reads the
+    /// server from the folder it runs in: the Grok CLI.
+    pub run_folder: String,
+}
+
+impl DiscordTools {
+    /// The variables the server is started with.
+    fn environment(&self) -> Vec<(&'static str, &str)> {
+        use protonncord_discord_mcp_service::{DOWNLOADS, FILES_VARIABLE, FOLDER_VARIABLE, SECRET_VARIABLE};
+        let mut environment = vec![(FOLDER_VARIABLE, self.folder.as_str()), (SECRET_VARIABLE, self.secret.as_str())];
+        if !self.files {
+            environment.push((FILES_VARIABLE, DOWNLOADS));
+        }
+        environment
+    }
+
+    /// The server as an `mcpServers` entry, for Claude Code.
+    fn entry(&self) -> Value {
+        let environment: serde_json::Map<String, Value> =
+            self.environment().into_iter().map(|(name, value)| (name.to_owned(), json!(value))).collect();
+        json!({ "command": self.program, "args": [], "env": environment })
+    }
+
+    /// The server as TOML for Codex's `-c` and the Grok CLI's config: its
+    /// command, and its variables as one inline table.
+    fn toml(&self) -> (String, String) {
+        let environment: Vec<String> =
+            self.environment().into_iter().map(|(name, value)| format!("{name}={}", toml_text(value))).collect();
+        (toml_text(&self.program), format!("{{{}}}", environment.join(",")))
+    }
+}
+
+/// `text` as a TOML string.
+fn toml_text(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            character if character.is_control() => quoted.push_str(&format!("\\u{:04X}", character as u32)),
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// `text` as a YAML string, for the Antigravity CLI's agent file.
+fn yaml_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''").replace(['\n', '\r'], " "))
+}
+
+/// An empty git repository, as the files and folders (named with a `/` at
+/// the end) in its `.git`.
+const GROK_REPOSITORY: &[(&str, &str)] = &[
+    ("HEAD", "ref: refs/heads/main\n"),
+    ("config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"),
+    ("objects/", ""),
+    ("refs/heads/", ""),
+];
+
+/// The Antigravity CLI's tool that reaches MCP servers.
+const AGY_SERVER_TOOL: &str = "call_mcp_tool";
 
 impl Prompt {
     fn model(&self, backend: Backend) -> String {
@@ -473,6 +560,8 @@ pub struct ToolRun {
     pub arguments: Vec<String>,
     pub environment: Vec<(&'static str, &'static str)>,
     pub input: Vec<u8>,
+    /// Written in the plugin's data folder for the run, by name; a name
+    /// with a `/` at the end is an empty folder.
     pub files: Vec<(String, Vec<u8>)>,
 }
 
@@ -489,22 +578,31 @@ fn agy_agent(number: u32) -> (String, String) {
     (name, file)
 }
 
-/// What the Antigravity CLI is told besides, as the Grok CLI is: what it has.
-fn agy_note(prompt: &Prompt) -> &'static str {
-    match (prompt.act, prompt.web) {
-        (true, _) => "",
-        (false, true) => {
-            "\n\nThis is not a coding task. The only tool that works here is web search: no files, no shell, nothing \
-else, so do not try them. Search when the answer needs a fact you are not sure of."
+/// What a tool that may not act is told it has.
+fn what_works(prompt: &Prompt) -> &'static str {
+    match (prompt.web, prompt.discord.is_some()) {
+        (true, false) => {
+            "The only tool that works here is web search: no files, no shell, nothing else, so do not try them. Search \
+when the answer needs a fact you are not sure of."
         }
-        (false, false) => "\n\nThis is not a coding task. No tool works here, so do not try any: answer from what you are given.",
+        (false, false) => "No tool works here, so do not try any: answer from what you are given.",
+        (true, true) => {
+            "The tools that work here are web search and the Discord tools: no files, no shell, nothing else, so do not \
+try them. Search when the answer needs a fact you are not sure of."
+        }
+        (false, true) => "The only tools that work here are the Discord tools: no files, no shell, nothing else, so do not try them.",
     }
+}
+
+/// What the Antigravity CLI is told besides, as the Grok CLI is: what it has.
+fn agy_note(prompt: &Prompt) -> String {
+    if prompt.act { String::new() } else { format!("\n\nThis is not a coding task. {}", what_works(prompt)) }
 }
 
 /// The agent the Antigravity CLI is run as: the instructions, and its tools
 /// named one by one, none of its own besides. Unless it may act it has at
-/// most a web search; one that acts has a shell and a file reader too, and
-/// the user's MCP servers only when one is chosen.
+/// most a web search and the Discord tools; one that acts has a shell and a
+/// file reader too, and the user's MCP servers only when one is chosen.
 fn agy_agent_file(prompt: &Prompt, name: &str) -> String {
     let mut tools: Vec<&str> = if prompt.act { vec!["run_command", "command_status", "view_file"] } else { Vec::new() };
     if prompt.web {
@@ -513,9 +611,16 @@ fn agy_agent_file(prompt: &Prompt, name: &str) -> String {
             tools.push("read_url_content");
         }
     }
+    // The Discord tools' server is the agent's own, named here.
+    let servers = prompt.discord.as_ref().map_or_else(String::new, |discord| {
+        tools.push(AGY_SERVER_TOOL);
+        let environment: String =
+            discord.environment().into_iter().map(|(name, value)| format!("      {name}: {}\n", yaml_text(value))).collect();
+        format!("mcpServers:\n  - name: {DISCORD}\n    command: {}\n    args: []\n    env:\n{environment}", yaml_text(&discord.program))
+    });
     format!(
         "---\nname: {name}\ndescription: Writes one Discord message for the user.\ntools: [{}]\nexcludeDefaultComponents: true\n\
-inheritMcp: {}\n---\n# Answer\n{}{}\n",
+inheritMcp: {}\n{servers}---\n# Answer\n{}{}\n",
         tools.join(", "),
         prompt.act && prompt.servers.servers,
         prompt.system,
@@ -546,14 +651,7 @@ pub const GROK_SERVER_TOOLS: &str = "CallMcpTool,GetMcpTools,FetchMcpResource,Li
 /// parts of its answer count. It runs a coding agent's own instructions
 /// first, which have it say what it is about to do.
 fn grok_note(prompt: &Prompt) -> String {
-    let tools = match (prompt.act, prompt.web) {
-        (true, _) => "",
-        (false, true) => {
-            " The only tool that works here is web search: no files, no shell, nothing else, so do not try them. \
-Search when the answer needs a fact you are not sure of."
-        }
-        (false, false) => " No tool works here, so do not try any: answer from what you are given.",
-    };
+    let tools = if prompt.act { String::new() } else { format!(" {}", what_works(prompt)) };
     format!(
         "\n\nThis is not a coding task.{tools} End with the tagged parts as told above, at the very end: whatever you write \
 outside them is thrown away."
@@ -772,6 +870,9 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
         }
         _ => return None,
     };
+    if let Some(discord) = &prompt.discord {
+        give_discord(backend, prompt, discord, &mut run);
+    }
     // A model's name is one plain word; anything else would be more than a
     // name on the command line.
     if !prompt.model.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/' | b':' | b'[' | b']')) {
@@ -779,6 +880,98 @@ pub fn tool_run(backend: Backend, prompt: &Prompt) -> Option<ToolRun> {
     }
     run.arguments.shrink_to_fit();
     Some(run)
+}
+
+/// Gives a run its Discord tools: the tool server, which the tool starts
+/// with the run's own secret, and its tools allowed, as nobody is there to
+/// approve each call. What they may do is the plugin's to say, from what
+/// the keyword may do in Discord.
+fn give_discord(backend: Backend, prompt: &Prompt, discord: &DiscordTools, run: &mut ToolRun) {
+    let arguments = &mut run.arguments;
+    match backend {
+        Backend::ClaudeCode => {
+            // Beside the servers it has, or for one kept from the user's,
+            // the only one: `--strict-mcp-config` takes this file's.
+            let name = format!("discord-{}.json", prompt.number);
+            run.files.push((name.clone(), json!({ "mcpServers": { DISCORD: discord.entry() } }).to_string().into_bytes()));
+            arguments.extend(["--mcp-config".to_owned(), name]);
+            let tools = format!("mcp__{DISCORD}");
+            match arguments.iter().position(|argument| argument == "--allowedTools") {
+                Some(at) => arguments[at + 1] = format!("{},{tools}", arguments[at + 1]),
+                None => arguments.extend(["--allowedTools".to_owned(), tools]),
+            }
+        }
+        Backend::Codex => {
+            let (command, environment) = discord.toml();
+            let server = format!("mcp_servers.{DISCORD}");
+            let settings = [
+                format!("{server}.command={command}"),
+                format!("{server}.args=[]"),
+                format!("{server}.env={environment}"),
+                format!("{server}.default_tools_approval_mode=\"approve\""),
+            ];
+            // Before the `-` that says the question comes on its input.
+            let at = arguments.len().saturating_sub(1);
+            arguments.splice(at..at, settings.into_iter().flat_map(|setting| ["-c".to_owned(), setting]));
+        }
+        Backend::GrokCli => {
+            // Run in a folder of its own, whose config names the server: a
+            // run can give the Grok CLI a server no other way. It starts a
+            // folder's servers only once told to trust it.
+            let folder = if discord.run_folder.is_empty() { format!("grok-{}", prompt.number) } else { discord.run_folder.clone() };
+            let (command, environment) = discord.toml();
+            let config = format!("[mcp_servers.{DISCORD}]\ncommand = {command}\nargs = []\nenabled = true\nenv = {environment}\n");
+            run.files.push((format!("{folder}/.grok/config.toml"), config.into_bytes()));
+            // A repository of its own, empty: the Grok CLI trusts the whole
+            // repository a folder is in, and a nested one is a workspace of
+            // its own, so its trust reaches no further than this folder.
+            for (name, bytes) in GROK_REPOSITORY {
+                run.files.push((format!("{folder}/.git/{name}"), bytes.as_bytes().to_vec()));
+            }
+            let home = std::path::Path::new(&discord.home);
+            // The question's file, by its whole path from there.
+            if let Some(at) = arguments.iter().position(|argument| argument == "--prompt-file") {
+                arguments[at + 1] = home.join(&arguments[at + 1]).display().to_string();
+            }
+            arguments.extend(["--cwd".to_owned(), home.join(&folder).display().to_string(), "--trust".to_owned()]);
+            if !prompt.act {
+                // Its tools that reach servers, in its list of tools, and
+                // kept from the user's servers by their names.
+                if let Some(at) = arguments.iter().position(|argument| argument == "--disallowed-tools") {
+                    arguments.drain(at..at + 2);
+                }
+                match arguments.iter().position(|argument| argument == "--tools") {
+                    Some(at) => arguments[at + 1] = format!("{},{GROK_SERVER_TOOLS}", arguments[at + 1]),
+                    None => arguments.extend(["--tools".to_owned(), GROK_SERVER_TOOLS.to_owned()]),
+                }
+                arguments.extend(prompt.servers.arguments.iter().cloned());
+            }
+            arguments.extend(["--allow".to_owned(), format!("mcp__{DISCORD}")]);
+        }
+        Backend::AntigravityCli => {
+            // The agent's own file names the server; its calls are allowed.
+            let allow = json!(format!("mcp({DISCORD}/*)"));
+            match arguments.iter().position(|argument| argument == "--settings") {
+                Some(at) => {
+                    let mut settings: Value = serde_json::from_str(&arguments[at + 1]).unwrap_or_else(|_| json!({}));
+                    if !settings["permissions"].is_object() {
+                        settings["permissions"] = json!({});
+                    }
+                    match settings["permissions"]["allow"].as_array_mut() {
+                        Some(allowed) => allowed.push(allow),
+                        None => settings["permissions"]["allow"] = json!([allow]),
+                    }
+                    arguments[at + 1] = settings.to_string();
+                }
+                None => {
+                    // Before `--print=`, which ends them.
+                    let at = arguments.len().saturating_sub(1);
+                    arguments.splice(at..at, ["--settings".to_owned(), json!({"permissions": {"allow": [allow]}}).to_string()]);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Claude Code's input: one user message, the pictures first.
@@ -961,6 +1154,7 @@ mod tests {
             effort: "low",
             servers: Kept::default(),
             number: 7,
+            discord: None,
         }
     }
 
@@ -1170,6 +1364,112 @@ mod tests {
         assert!(grok.environment.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")) && grok.environment.len() == 10);
         let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
         assert!(!blocks[0]["text"].as_str().unwrap().contains("tool works here"));
+    }
+
+    fn discord() -> DiscordTools {
+        DiscordTools {
+            program: r"C:\P\plugins\protonncord.agents\protonncord-discord-mcp.exe".into(),
+            folder: r"C:\P\data\protonncord.agents\discord".into(),
+            secret: "s".repeat(43),
+            files: false,
+            home: r"C:\P\data\protonncord.agents".into(),
+            run_folder: "grok-2".into(),
+        }
+    }
+
+    #[test]
+    fn every_tool_on_this_pc_is_given_the_discord_tools_with_its_runs_secret() {
+        let given = |backend, act, web| tool_run(backend, &Prompt { act, discord: Some(discord()), ..prompt(web) }).unwrap();
+        let secret = discord().secret;
+
+        // Claude Code: a config file of its own, its tools allowed, as
+        // nobody is there to approve them.
+        let claude = given(Backend::ClaudeCode, false, false);
+        assert!(claude.arguments.windows(2).any(|pair| pair == ["--mcp-config", "discord-7.json"]));
+        let (_, config) = claude.files.iter().find(|(name, _)| name == "discord-7.json").unwrap();
+        assert!(!stays("discord-7.json"), "the secret goes with the run");
+        let config: Value = serde_json::from_slice(config).unwrap();
+        let server = &config["mcpServers"]["protonncord"];
+        assert_eq!(server["command"], discord().program);
+        assert_eq!(server["args"], json!([]));
+        assert_eq!(server["env"]["PROTONNCORD_DISCORD_MCP_DIR"], discord().folder);
+        assert_eq!(server["env"]["PROTONNCORD_DISCORD_MCP_SECRET"], secret);
+        assert_eq!(server["env"]["PROTONNCORD_DISCORD_MCP_FILES"], "downloads", "one that does not act sends only what it downloaded");
+        let joined = claude.arguments.join(" ");
+        assert!(joined.contains("--restricted --strict-mcp-config") && joined.contains("--allowedTools mcp__protonncord"));
+        assert!(!joined.contains(&secret), "the secret is not on the command line");
+        let searching = given(Backend::ClaudeCode, false, true).arguments.join(" ");
+        assert!(searching.contains("--allowedTools WebSearch,mcp__protonncord"));
+        let acting = Prompt { act: true, discord: Some(DiscordTools { files: true, ..discord() }), ..prompt(false) };
+        let acting = tool_run(Backend::ClaudeCode, &acting).unwrap();
+        let (_, config) = acting.files.iter().find(|(name, _)| name == "discord-7.json").unwrap();
+        assert!(!String::from_utf8_lossy(config).contains("PROTONNCORD_DISCORD_MCP_FILES"), "one that acts sends any file");
+
+        // Codex: the server in settings, before the `-` that says the
+        // question is on its input, its tools approved.
+        let codex = given(Backend::Codex, false, false);
+        assert_eq!(codex.arguments.last().unwrap(), "-");
+        let joined = codex.arguments.join(" ");
+        assert!(joined.contains(r#"-c mcp_servers.protonncord.command="C:\\P\\plugins\\protonncord.agents\\protonncord-discord-mcp.exe""#));
+        assert!(joined.contains("-c mcp_servers.protonncord.args=[]"));
+        assert!(joined.contains(&format!(
+            r#"-c mcp_servers.protonncord.env={{PROTONNCORD_DISCORD_MCP_DIR="C:\\P\\data\\protonncord.agents\\discord",PROTONNCORD_DISCORD_MCP_SECRET="{secret}",PROTONNCORD_DISCORD_MCP_FILES="downloads"}}"#
+        )));
+        assert!(joined.contains(r#"-c mcp_servers.protonncord.default_tools_approval_mode="approve""#));
+        assert!(joined.contains("--ignore-user-config"), "none of the user's own servers");
+
+        // The Grok CLI: run in a folder of its own, whose config names the
+        // server; its tools that reach servers are back, the user's own
+        // servers kept out by name.
+        let kept = Kept { arguments: vec!["--deny".into(), "mcp__mine".into()], environment: GROK_NO_SERVERS.to_vec(), servers: false };
+        let grok = tool_run(Backend::GrokCli, &Prompt { discord: Some(discord()), servers: kept, ..prompt(true) }).unwrap();
+        let (_, config) = grok.files.iter().find(|(name, _)| name == "grok-2/.grok/config.toml").unwrap();
+        let config = String::from_utf8(config.clone()).unwrap();
+        assert!(config.starts_with("[mcp_servers.protonncord]\ncommand = \"C:\\\\P\\\\plugins\\\\protonncord.agents\\\\"), "{config}");
+        assert!(config.contains("\nargs = []\nenabled = true\nenv = {PROTONNCORD_DISCORD_MCP_DIR="), "{config}");
+        // A repository of its own, so that its trust ends at the folder.
+        let made: Vec<&str> = grok.files.iter().map(|(name, _)| name.as_str()).filter(|name| name.starts_with("grok-2/.git/")).collect();
+        assert_eq!(made, ["grok-2/.git/HEAD", "grok-2/.git/config", "grok-2/.git/objects/", "grok-2/.git/refs/heads/"]);
+        assert!(grok.files.iter().filter(|(name, _)| name.ends_with('/')).all(|(_, bytes)| bytes.is_empty()));
+        let joined = grok.arguments.join(" ");
+        assert!(joined.contains(r"--prompt-file C:\P\data\protonncord.agents\question-7.json"), "{joined}");
+        assert!(joined.contains(r"--cwd C:\P\data\protonncord.agents\grok-2 --trust"), "{joined}");
+        assert!(joined.contains(&format!("--tools web_search,{GROK_SERVER_TOOLS} ")) && !joined.contains("--disallowed-tools"), "{joined}");
+        assert!(joined.ends_with("--deny mcp__mine --allow mcp__protonncord"), "{joined}");
+        assert!(grok.environment.contains(&("GROK_CLAUDE_MCPS_ENABLED", "false")), "nor Claude Code's servers");
+        let blocks: Value = serde_json::from_slice(&grok.files[0].1).unwrap();
+        assert!(blocks[0]["text"].as_str().unwrap().contains("web search and the Discord tools"));
+        let acting = given(Backend::GrokCli, true, false).arguments.join(" ");
+        assert!(acting.contains("--cwd") && acting.ends_with("--allow mcp__protonncord") && !acting.contains("--tools"), "{acting}");
+
+        // The Antigravity CLI: the server in its agent's file, its calls
+        // allowed in settings that go before `--print=`.
+        let agy = given(Backend::AntigravityCli, false, false);
+        assert_eq!(agy.arguments.last().unwrap(), "--print=");
+        let at = agy.arguments.iter().position(|argument| argument == "--settings").unwrap();
+        assert_eq!(agy.arguments[at + 1], r#"{"permissions":{"allow":["mcp(protonncord/*)"]}}"#);
+        let agent = String::from_utf8_lossy(&agy.files[0].1).into_owned();
+        assert!(agent.contains("\ntools: [call_mcp_tool]\n"), "{agent}");
+        assert!(agent.contains(&format!(
+            "mcpServers:\n  - name: protonncord\n    command: 'C:\\P\\plugins\\protonncord.agents\\protonncord-discord-mcp.exe'\n    args: []\n    env:\n      PROTONNCORD_DISCORD_MCP_DIR: 'C:\\P\\data\\protonncord.agents\\discord'\n      PROTONNCORD_DISCORD_MCP_SECRET: '{secret}'\n"
+        )), "{agent}");
+        assert!(agent.contains("The only tools that work here are the Discord tools"));
+        // Beside the rules that keep it from the user's other servers.
+        let denied = Kept { arguments: vec!["--settings".into(), r#"{"permissions":{"deny":["mcp(x/*)"]}}"#.into()], environment: Vec::new(), servers: true };
+        let agy = tool_run(Backend::AntigravityCli, &Prompt { act: true, servers: denied, discord: Some(discord()), ..prompt(false) }).unwrap();
+        let at = agy.arguments.iter().position(|argument| argument == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&agy.arguments[at + 1]).unwrap();
+        assert_eq!(settings, json!({"permissions": {"deny": ["mcp(x/*)"], "allow": ["mcp(protonncord/*)"]}}));
+
+        // An API is given none: it has no way to start the server.
+        assert!(tool_run(Backend::Anthropic, &Prompt { discord: Some(discord()), ..prompt(false) }).is_none());
+    }
+
+    #[test]
+    fn text_in_the_tools_settings_stays_text() {
+        assert_eq!(toml_text(r#"C:\a "b""#), r#""C:\\a \"b\"""#);
+        assert_eq!(toml_text("a\nb"), r#""a\u000Ab""#);
+        assert_eq!(yaml_text("it's\nhere"), "'it''s here'");
     }
 
     #[test]
