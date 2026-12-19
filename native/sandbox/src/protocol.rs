@@ -178,6 +178,9 @@ pub mod host {
     pub const CHAT_JUMP: u16 = 441;
     pub const CHAT_HISTORY: u16 = 442;
     pub const CHAT_SEARCH: u16 = 443;
+    pub const CHAT_SHOW_LOCAL: u16 = 444;
+    pub const CHAT_UPDATE_LOCAL: u16 = 445;
+    pub const CHAT_HIDE_LOCAL: u16 = 446;
     pub const ACTIONS_POST: u16 = 470;
     pub const ACTIONS_PIN: u16 = 471;
     pub const ACTIONS_MEMBERS: u16 = 472;

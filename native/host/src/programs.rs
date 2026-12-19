@@ -230,14 +230,22 @@ impl Drop for Listed {
 
 /// Reads all of `from`, keeping at most `keep` bytes, and sets `more` once
 /// there was more than that.
-fn drain(mut from: impl Read, keep: usize, more: &AtomicBool) -> Vec<u8> {
+fn drain(mut from: impl Read, keep: usize, more: &AtomicBool, mut copy: Option<std::fs::File>) -> Vec<u8> {
     let (mut kept, mut buffer) = (Vec::new(), [0u8; 16 * 1024]);
     loop {
         match from.read(&mut buffer) {
             Ok(0) | Err(_) => return kept,
             Ok(read) => {
                 let room = keep.saturating_sub(kept.len());
-                kept.extend_from_slice(&buffer[..read.min(room)]);
+                let taken = &buffer[..read.min(room)];
+                kept.extend_from_slice(taken);
+                // The copy is for the plugin to read while it runs: a
+                // write it refuses leaves it as it was.
+                if let Some(file) = copy.as_mut()
+                    && file.write_all(taken).and_then(|()| file.flush()).is_err()
+                {
+                    copy = None;
+                }
                 if read > room {
                     more.store(true, Ordering::Relaxed);
                 }
@@ -248,7 +256,8 @@ fn drain(mut from: impl Read, keep: usize, more: &AtomicBool) -> Vec<u8> {
 
 /// Runs `program` (found on Phoenix's `PATH`) for the plugin generation
 /// `owner`, in `folder`, with `environment` set over Phoenix's own, and
-/// waits for it.
+/// waits for it. What it prints also goes to `output_file`, if any, as it
+/// prints it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     owner: u64,
@@ -257,6 +266,7 @@ pub(crate) fn run(
     environment: &[(&str, &str)],
     input: &[u8],
     folder: &Path,
+    output_file: Option<&Path>,
     timeout_ms: u32,
     max_output: u64,
 ) -> Result<Ran, Refused> {
@@ -280,6 +290,10 @@ pub(crate) fn run(
     if batch(&path) && environment.iter().any(|(_, value)| value.contains(BATCH_SPECIAL)) {
         return Err(Refused::Invalid("a variable for a batch file holds a character cmd.exe reads"));
     }
+    let copy = match output_file {
+        Some(file) => Some(std::fs::File::create(file).map_err(|error| Refused::Failed(format!("cannot make its output file: {error}")))?),
+        None => None,
+    };
     let job = Job::new()?;
     let mut child = Command::new(&path)
         .args(arguments)
@@ -317,11 +331,11 @@ pub(crate) fn run(
     let too_much = Arc::new(AtomicBool::new(false));
     let printed = thread::spawn({
         let too_much = Arc::clone(&too_much);
-        move || stdout.map_or_else(Vec::new, |stdout| drain(stdout, max_output, &too_much))
+        move || stdout.map_or_else(Vec::new, |stdout| drain(stdout, max_output, &too_much, copy))
     });
     // Error output past what is kept is read and dropped.
     let failed = thread::spawn(move || {
-        stderr.map_or_else(Vec::new, |stderr| drain(stderr, protoncord_phoenix_api::MAX_RUN_ERRORS, &AtomicBool::new(false)))
+        stderr.map_or_else(Vec::new, |stderr| drain(stderr, protoncord_phoenix_api::MAX_RUN_ERRORS, &AtomicBool::new(false), None))
     });
 
     let deadline = Instant::now() + timeout;
@@ -409,19 +423,24 @@ mod tests {
     fn a_program_gets_its_input_and_gives_its_output() {
         let folder = std::env::temp_dir();
         // `sort` reads everything it is given and prints it back in order.
-        let ran = run(u64::MAX - 1, "sort", &[], &[], b"b\r\na\r\n", &folder, 10_000, 0).unwrap();
+        let ran = run(u64::MAX - 1, "sort", &[], &[], b"b\r\na\r\n", &folder, None, 10_000, 0).unwrap();
         assert_eq!(ran.code, 0);
         assert_eq!(String::from_utf8_lossy(&ran.output).replace("\r\n", "\n"), "a\nb\n");
-        assert_eq!(run(u64::MAX - 1, "no-such-program-here", &[], &[], b"", &folder, 1_000, 0).unwrap_err(), Refused::Missing);
+        assert_eq!(run(u64::MAX - 1, "no-such-program-here", &[], &[], b"", &folder, None, 1_000, 0).unwrap_err(), Refused::Missing);
+        // What it prints goes to the output file too.
+        let copy = folder.join(format!("protoncord-run-copy-{}.txt", std::process::id()));
+        let ran = run(u64::MAX - 1, "sort", &[], &[], b"d\r\nc\r\n", &folder, Some(&copy), 10_000, 0).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), ran.output);
+        let _ = std::fs::remove_file(&copy);
         let large = "x\r\n".repeat(4096);
-        assert_eq!(run(u64::MAX - 1, "sort", &[], &[], large.as_bytes(), &folder, 10_000, 100).unwrap_err(), Refused::TooLarge);
+        assert_eq!(run(u64::MAX - 1, "sort", &[], &[], large.as_bytes(), &folder, None, 10_000, 100).unwrap_err(), Refused::TooLarge);
     }
 
     #[test]
     fn a_program_gets_the_variables_set_for_it() {
         let folder = std::env::temp_dir();
         let said = [("CMD_SAID", "two words")];
-        let ran = run(u64::MAX - 4, "cmd", &["/d", "/c", "echo %CMD_SAID% %CMD_UNSAID%"], &said, b"", &folder, 10_000, 0).unwrap();
+        let ran = run(u64::MAX - 4, "cmd", &["/d", "/c", "echo %CMD_SAID% %CMD_UNSAID%"], &said, b"", &folder, None, 10_000, 0).unwrap();
         assert_eq!(String::from_utf8_lossy(&ran.output).trim(), "two words %CMD_UNSAID%");
     }
 
@@ -431,14 +450,14 @@ mod tests {
         // `ping` to no one waits about a second a try.
         let waiting = ["-n", "30", "127.0.0.1"];
         let started = Instant::now();
-        assert_eq!(run(u64::MAX - 2, "ping", &waiting, &[], b"", &folder, 500, 0).unwrap_err(), Refused::Timeout);
+        assert_eq!(run(u64::MAX - 2, "ping", &waiting, &[], b"", &folder, None, 500, 0).unwrap_err(), Refused::Timeout);
         assert!(started.elapsed() < Duration::from_secs(10));
         let stopper = thread::spawn(|| {
             thread::sleep(Duration::from_millis(500));
             revoke(u64::MAX - 3);
         });
         let started = Instant::now();
-        assert_eq!(run(u64::MAX - 3, "ping", &waiting, &[], b"", &folder, 60_000, 0).unwrap_err(), Refused::Revoked);
+        assert_eq!(run(u64::MAX - 3, "ping", &waiting, &[], b"", &folder, None, 60_000, 0).unwrap_err(), Refused::Revoked);
         assert!(started.elapsed() < Duration::from_secs(10));
         stopper.join().unwrap();
     }

@@ -704,6 +704,9 @@ impl PluginContext {
                 jump: extensions::chat_jump,
                 history: extensions::chat_history,
                 search: extensions::chat_search,
+                show_local: extensions::chat_show_local,
+                update_local: extensions::chat_update_local,
+                hide_local: extensions::chat_hide_local,
             },
             render: RenderApiV1 {
                 struct_size: size_of::<RenderApiV1>() as u32,

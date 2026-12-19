@@ -1086,6 +1086,24 @@ fn channel_server(store: usize, channel: u64) -> Option<u64> {
     (word(&value, 0)? == 1).then(|| word(&value, 8)).flatten().filter(|&guild| guild != 0)
 }
 
+/// Whether the client state `store` has `channel` in the same map; `None`
+/// when the map cannot be read. With several accounts signed in, it tells
+/// whose state a channel is in.
+pub(crate) fn has_channel(store: usize, channel: u64) -> Option<bool> {
+    let layout = LAYOUT.get()?;
+    let multiplier = memory::read_usize(memory::read_usize(layout.multiplier)?)? as u64;
+    let table = memory::read(store + layout.channels, 0x28)?;
+    let (ctrl, mask, seed) = (word(&table, 0)? as usize, word(&table, 8)? as usize, word(&table, 0x20)?);
+    if ctrl < 0x10000 {
+        return None;
+    }
+    let bucket_of = |index: usize| ctrl.wrapping_sub((index + 1) * layout.channels_bucket);
+    let found = probe(ctrl, mask, hash(channel, seed, multiplier), |index| {
+        memory::read_usize(bucket_of(index)) == Some(channel as usize)
+    });
+    Some(found.is_some())
+}
+
 /// Read again at most this often: a line asks every frame.
 const FRESH: Duration = Duration::from_millis(500);
 

@@ -434,7 +434,10 @@ fn worker() {
         }
         *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = false;
         match send_own() {
-            Ok(()) => sent_at = Some(Instant::now()),
+            Ok(()) => {
+                log("presence", "INFO", "sent the presence again for the plugins' activities");
+                sent_at = Some(Instant::now());
+            }
             Err(why) => log("presence", "INFO", &format!("the presence was not sent again: {why}")),
         }
     }
@@ -475,8 +478,15 @@ fn send_own() -> Result<(), String> {
         send(out.as_mut_ptr(), &raw const holder, command.as_ptr());
     }
     release(client);
-    log("presence", "INFO", "sent the presence again for the plugins' activities");
     Ok(())
+}
+
+/// Sends the presence again as it is, for the dispatch Discord answers it
+/// with, `SESSIONS_REPLACE`: the host applies its own dispatches on the
+/// thread applying Discord's (see `local_messages.rs`).
+pub(crate) fn ask_for_dispatch() -> Result<(), String> {
+    available()?;
+    send_own()
 }
 
 /// Takes a weak reference to the `Arc` whose allocation is at `inner`, as
@@ -638,7 +648,10 @@ unsafe extern "C" fn sessions_stub() {
 }
 
 /// Called on the thread applying `SESSIONS_REPLACE`, before its handler.
-unsafe extern "C" fn sessions_before(_out: *mut u8, _store: *const u8, dispatch: *const Dispatch) {
+unsafe extern "C" fn sessions_before(_out: *mut u8, store: *const u8, dispatch: *const Dispatch, effects: *mut std::ffi::c_void) {
+    // SAFETY: the store and effects Phoenix gives this dispatch's handler,
+    // on the thread applying it, before the handler has started.
+    unsafe { crate::local_messages::apply(store as usize, effects) };
     let _ = std::panic::catch_unwind(|| {
         if dispatch.is_null() {
             return;

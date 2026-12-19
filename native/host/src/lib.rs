@@ -24,6 +24,7 @@ mod events;
 mod header;
 mod hover_bar;
 mod knowledge;
+mod local_messages;
 mod quick_reactions;
 mod media;
 mod member_lists;

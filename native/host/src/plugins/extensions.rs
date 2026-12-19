@@ -1189,6 +1189,48 @@ pub(super) unsafe extern "C" fn chat_search(
     unsafe { chat_read(context, query, sink, |query| crate::chat::search(channel, query)) }
 }
 
+pub(super) unsafe extern "C" fn chat_show_local(context: *mut c_void, channel: u64, local: PcStr, message: *mut u64) -> Status {
+    catch_host_status(|| {
+        if message.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let (context, _guard) = match permitted(context, "chat", &["messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(local) = pc_str(local, "local message") else { return INVALID_ARGUMENT };
+        match crate::local_messages::show(&context.id, &context.granted().name, channel, local) {
+            Ok(id) => {
+                // SAFETY: checked above; the plugin lends it for the call.
+                unsafe { *message = id };
+                OK
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn chat_update_local(context: *mut c_void, channel: u64, message: u64, local: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "chat", &["messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(local) = pc_str(local, "local message") else { return INVALID_ARGUMENT };
+        crate::local_messages::update(&context.id, channel, message, local).map_or_else(|status| status, |()| OK)
+    })
+}
+
+pub(super) unsafe extern "C" fn chat_hide_local(context: *mut c_void, channel: u64, message: u64) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "chat", &["messages:display"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        crate::local_messages::hide(&context.id, channel, message).map_or_else(|status| status, |()| OK)
+    })
+}
+
 pub(super) unsafe extern "C" fn expressions_set_rules(context: *mut c_void, rules: PcStr) -> Status {
     catch_host_status(|| {
         let (context, _guard) = match permitted(context, "expressions", &["discord:interface"]) {
