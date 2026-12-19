@@ -256,10 +256,25 @@ pub(crate) fn names_source(image: &Image, function: usize, suffix: &[u8]) -> boo
     })
 }
 
+/// Whether `body[index]` is the stack probe of a large frame: `call
+/// __chkstk`, followed by `sub rsp, rax`. The probe keeps every register but
+/// r10 and r11.
+fn is_stack_probe(body: &[Instruction], index: usize) -> bool {
+    body[index].mnemonic() == Mnemonic::Call
+        && body.get(index + 1).is_some_and(|next| {
+            next.mnemonic() == Mnemonic::Sub
+                && next.op0_kind() == OpKind::Register
+                && next.op0_register() == Register::RSP
+                && next.op1_kind() == OpKind::Register
+                && next.op1_register() == Register::RAX
+        })
+}
+
 /// Which of the function's incoming argument registers (rcx, rdx, r8, r9)
 /// `register` still holds a copy of just before `body[index]`, following
 /// `mov reg, reg` copies from the entry. Any other write to a register, and
-/// any call for the volatile ones, ends what it holds.
+/// any call for the volatile ones, ends what it holds; the stack probe of a
+/// large frame (`call __chkstk; sub rsp, rax`) ends only r10 and r11.
 ///
 /// The walk follows the code's branches forwards: what comes after a
 /// return or an unconditional jump is reached only by the jumps to it, so
@@ -277,13 +292,17 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
         }
     }
     let mut info = InstructionInfoFactory::new();
-    let mut transfer = |holds: &mut Holds, instruction: &Instruction| {
+    let mut transfer = |holds: &mut Holds, instruction: &Instruction, probe: bool| {
         if instruction.mnemonic() == Mnemonic::Call {
             holds.retain(|&(held, _)| {
-                !matches!(
-                    held,
-                    Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
-                )
+                if probe {
+                    !matches!(held, Register::R10 | Register::R11)
+                } else {
+                    !matches!(
+                        held,
+                        Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
+                    )
+                }
             });
             return;
         }
@@ -320,7 +339,8 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
     // What forward branches bring to the instructions they go to.
     let mut pending: std::collections::HashMap<u64, Option<Holds>> = std::collections::HashMap::new();
     let end = body.get(index)?.ip();
-    for instruction in &body[..=index] {
+    for (at, instruction) in body[..=index].iter().enumerate() {
+        let probe = is_stack_probe(body, at);
         let mut arriving = current.take();
         if let Some(Some(branched)) = pending.remove(&instruction.ip()) {
             meet(&mut arriving, &branched);
@@ -332,8 +352,8 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
                 .find(|&&(held, _)| held == register.full_register())
                 .map(|&(_, argument)| argument);
         }
-        transfer(&mut straight, instruction);
-        transfer(&mut holds, instruction);
+        transfer(&mut straight, instruction, probe);
+        transfer(&mut holds, instruction, probe);
         match instruction.flow_control() {
             FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
                 let target = instruction.near_branch_target();
@@ -351,6 +371,54 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
     None
 }
 
+/// As [`argument_in`], and also through a frame slot: when the last write
+/// to `register` before `body[index]` (in a straight walk back) loads it
+/// from `[rbp/rsp + disp]`, and the function writes that slot only once,
+/// before that load, by storing an incoming argument there, and never takes
+/// its address, the register holds that argument.
+pub(crate) fn argument_in_or_slot(body: &[Instruction], index: usize, register: Register) -> Option<Register> {
+    if let Some(argument) = argument_in(body, index, register) {
+        return Some(argument);
+    }
+    let loaded = last_write(body, index, register)?;
+    let load = &body[loaded];
+    if load.code() != Code::Mov_r64_rm64
+        || load.op1_kind() != OpKind::Memory
+        || !matches!(load.memory_base(), Register::RBP | Register::RSP)
+        || load.memory_index() != Register::None
+    {
+        return None;
+    }
+    let slot = (load.memory_base(), load.memory_displacement64());
+    let mut info = InstructionInfoFactory::new();
+    let mut stored = None;
+    for (at, instruction) in body.iter().enumerate() {
+        if instruction.code() == Code::Lea_r64_m
+            && instruction.memory_index() == Register::None
+            && (instruction.memory_base(), instruction.memory_displacement64()) == slot
+        {
+            return None;
+        }
+        let writes = info.info(instruction).used_memory().iter().any(|memory| {
+            is_write(memory.access())
+                && memory.index() == Register::None
+                && (memory.base(), memory.displacement()) == slot
+        });
+        if !writes {
+            continue;
+        }
+        if stored.is_some()
+            || at >= loaded
+            || instruction.code() != Code::Mov_rm64_r64
+            || instruction.op1_kind() != OpKind::Register
+        {
+            return None;
+        }
+        stored = Some(argument_in(body, at, instruction.op1_register())?);
+    }
+    stored
+}
+
 /// The fields read through the function's incoming argument `register`: the
 /// displacement of each `mov reg, [copy + disp]`. Copies are
 /// followed through `mov reg, reg` and through frame slots it is stored in
@@ -362,13 +430,9 @@ pub(crate) fn argument_fields(body: &[Instruction], register: Register) -> Vec<u
     let mut fields = Vec::new();
     for (index, instruction) in body.iter().enumerate() {
         if instruction.mnemonic() == Mnemonic::Call {
-            // `__chkstk`, followed by `sub rsp, rax`, keeps every register.
-            let probe = body.get(index + 1).is_some_and(|next| {
-                next.mnemonic() == Mnemonic::Sub
-                    && next.op0_register() == Register::RSP
-                    && next.op1_register() == Register::RAX
-            });
-            if !probe {
+            if is_stack_probe(body, index) {
+                holders.retain(|held| !matches!(held, Register::R10 | Register::R11));
+            } else {
                 holders.retain(|held| !VOLATILE.contains(held));
             }
             continue;

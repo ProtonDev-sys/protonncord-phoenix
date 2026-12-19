@@ -21,10 +21,21 @@ pub(super) fn unique<T: PartialEq + std::fmt::Debug>(mut found: Vec<T>, what: &s
 /// The string literals the locators anchor on.
 const COMMON: &[&[u8]] = &[
     b"a11y-underline",
-    b"billing-loading",
-    b"notifications-loading",
-    b"accessibility-loading",
-    b"subscriptions-loading",
+    SECTION_IDS[0],
+    SECTION_IDS[1],
+    SECTION_IDS[2],
+    SECTION_IDS[3],
+    SECTION_IDS[4],
+    SECTION_IDS[5],
+    SECTION_IDS[6],
+    SECTION_IDS[7],
+    SECTION_IDS[8],
+    SECTION_IDS[9],
+    SECTION_IDS[10],
+    SECTION_IDS[11],
+    SECTION_IDS[12],
+    SECTION_IDS[13],
+    SECTION_IDS[14],
     b"phoenix-upload-logs",
     BUTTON_RENDER,
     super::native::FIELD_ANCHOR,
@@ -234,41 +245,105 @@ pub(crate) struct Section {
     calls: Vec<Call>,
 }
 
-/// Placeholder IDs of unrelated settings pages, which only `host::section`
-/// loads together, since it renders every User Settings page. A build may
-/// give one of these pages a renderer of its own: 2.0.101989 has no
-/// `notifications-loading` any more.
-const SECTION_IDS: [&[u8]; 4] = [
+/// Placeholder IDs of User Settings pages, which `host::section` shows
+/// while a page loads, since it renders every User Settings page that has
+/// no renderer of its own. Discord gives pages renderers of their own build
+/// by build, and their IDs leave `host::section`: it loads 15 of these on
+/// 2.0.101321, 13 on 2.0.101652, 8 on 2.0.101989 and 6 on 2.0.102028 (where
+/// `subscriptions-loading` and `nitro-loading` are gone). Other renderers'
+/// placeholders (`guild-overview-loading` and the like) are not among them.
+const SECTION_IDS: [&[u8]; 15] = [
     b"billing-loading",
     b"notifications-loading",
     b"accessibility-loading",
     b"subscriptions-loading",
+    b"family-center-loading",
+    b"build-overrides-loading",
+    b"developer-options-loading",
+    b"overlay-loading",
+    b"nitro-loading",
+    b"guild-boosting-loading",
+    b"gift-inventory-loading",
+    b"phoenix-switch-loading",
+    b"system-loading",
+    b"privacy-loading",
+    b"messaging-loading",
 ];
 
 /// How many of [`SECTION_IDS`] the renderer must load.
 const SECTION_IDS_NEEDED: usize = 3;
 
+/// The renderer is the one function that loads at least
+/// [`SECTION_IDS_NEEDED`] of [`SECTION_IDS`]. [`section_at`] then checks
+/// how it reads its state.
 pub(crate) fn find_section(anchors: &Anchors) -> Result<usize, String> {
-    let mut shared: Option<HashSet<usize>> = None;
+    let mut loaded: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let mut used = 0;
     for id in SECTION_IDS {
-        let functions: HashSet<usize> = anchors.functions_loading(id).into_iter().collect();
-        if functions.is_empty() {
-            continue;
+        let functions = anchors.functions_loading(id);
+        used += usize::from(!functions.is_empty());
+        for function in functions {
+            *loaded.entry(function).or_default() += 1;
         }
-        used += 1;
-        shared = Some(match shared {
-            Some(previous) => previous.intersection(&functions).copied().collect(),
-            None => functions,
-        });
     }
     if used < SECTION_IDS_NEEDED {
         return Err(format!("settings page renderer: {used} of its page IDs are loaded"));
     }
-    unique(
-        shared.unwrap_or_default().into_iter().collect(),
-        "settings page renderer",
-    )
+    let mut found: Vec<usize> = loaded
+        .into_iter()
+        .filter(|&(_, count)| count >= SECTION_IDS_NEEDED)
+        .map(|(function, _)| function)
+        .collect();
+    found.sort_unstable();
+    unique(found, "settings page renderer")
+}
+
+/// How many instructions after keeping its state the renderer reads the
+/// active page: within [`PAGE_READ_EARLY`] in every build until 2.0.101989,
+/// later in 2.0.102028.
+const PAGE_READ_WITHIN: usize = 128;
+const PAGE_READ_EARLY: usize = 64;
+
+/// Whether the byte read at `body[index]` is switched on: compared with a
+/// page there (`cmp byte [state+off], imm8`), or loaded into a register
+/// that is compared with a page or indexes a jump table before anything
+/// else is written to it.
+fn dispatches_on(body: &[Instruction], index: usize) -> bool {
+    use iced_x86::InstructionInfoFactory;
+    let read = &body[index];
+    if read.mnemonic() == Mnemonic::Cmp {
+        return read.op0_kind() == OpKind::Memory && read.op1_kind() == OpKind::Immediate8;
+    }
+    if read.op0_kind() != OpKind::Register {
+        return false;
+    }
+    let page = read.op0_register().full_register();
+    let mut info = InstructionInfoFactory::new();
+    for instruction in body.iter().skip(index + 1).take(8) {
+        let compared = instruction.mnemonic() == Mnemonic::Cmp
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().full_register() == page
+            && matches!(instruction.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32 | OpKind::Immediate8to32);
+        // `movsxd rax, [table + rax*4]`
+        let indexes = instruction.op_count() == 2
+            && instruction.op1_kind() == OpKind::Memory
+            && instruction.memory_index().full_register() == page
+            && instruction.memory_index_scale() == 4;
+        if compared || indexes {
+            return true;
+        }
+        let writes = info.info(instruction).used_registers().iter().any(|used| {
+            used.register().full_register() == page
+                && matches!(
+                    used.access(),
+                    iced_x86::OpAccess::Write | iced_x86::OpAccess::ReadWrite | iced_x86::OpAccess::CondWrite | iced_x86::OpAccess::ReadCondWrite
+                )
+        });
+        if writes || instruction.mnemonic() == Mnemonic::Call {
+            return false;
+        }
+    }
+    false
 }
 
 pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, String> {
@@ -299,11 +374,16 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
         .map(|(index, instruction)| (index, instruction.op0_register()))
         .ok_or("settings page renderer does not keep its state")?;
     // 2208 loads it (`mov bl, [state+off]`), 2498 compares it with a page
-    // (`cmp byte [state+off], 0x19`).
-    let page_offset = body[copy + 1..]
+    // (`cmp byte [state+off], 0x19`), within 64 instructions of the copy.
+    // 2.0.102028 first hands the state to a function that reads the page
+    // itself, and reads it later: there the read must be what the renderer
+    // switches on (`movzx eax, byte [state+off]`, then a jump table).
+    let (read, page_offset) = body
         .iter()
-        .take(64)
-        .find_map(|instruction| {
+        .enumerate()
+        .skip(copy + 1)
+        .take(PAGE_READ_WITHIN)
+        .find_map(|(index, instruction)| {
             let byte_read = instruction.op_count() == 2
                 && instruction.memory_size().size() == 1
                 && match (instruction.op0_kind(), instruction.op1_kind()) {
@@ -311,10 +391,16 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
                     (OpKind::Memory, OpKind::Immediate8) => instruction.mnemonic() == Mnemonic::Cmp,
                     _ => false,
                 };
-            byte_read.then(|| code::displacement(instruction, state)).flatten()
+            byte_read.then(|| code::displacement(instruction, state)).flatten().map(|offset| (index, offset))
         })
-        .filter(|offset| (0x100..0x2000).contains(offset))
+        .filter(|&(_, offset)| (0x100..0x2000).contains(&offset))
         .ok_or("settings page renderer does not read the active page")?;
+    if code::last_write(&body, read, state) != Some(copy) {
+        return Err("settings page renderer reads the page from something else".into());
+    }
+    if read - copy > PAGE_READ_EARLY && !dispatches_on(&body, read) {
+        return Err("settings page renderer does not switch on the page it reads".into());
+    }
     let calls = code::calls(&body);
     Ok(Section {
         function,

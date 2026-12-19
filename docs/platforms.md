@@ -32,6 +32,10 @@ cargo test --locked -p protoncord-phoenix-host --lib locates_every_target_build 
 Remove-Item Env:PROTONCORD_PHOENIX
 ```
 
+Discord publishes the newest Phoenix of each channel in a public manifest, `https://updates.discord.com/distributions/phoenix/manifests/latest?channel=canary&platform=win&arch=x64` (and `ptb`, `stable`). Its `full.url` is the whole build in the same `.distro` form, whose SHA-256 is `full.package_sha256`; the executable is `files/Discord.exe` (`DiscordCanary.exe`, `DiscordPTB.exe`) beside `files/ThirdPartyNotices.html`. `curl -sSfL <full.url> | brotli -d | tar -xf - files/DiscordCanary.exe` unpacks a canary build's executable; check the download against `full.package_sha256`.
+
+Changes reach canary days before stable: those of 2.0.101989, on stable from 18 December 2026, were in no canary build of 11 December. Checking each canary build as it comes out leaves time to follow a change before it reaches users. Fixes for builds not yet on stable go to the `canary` branch; once stable ships the change they are checked against the stable build itself, completed, and merged into `main` for a release.
+
 The installed build and an explicit candidate must each pass all checks. If neither is supplied, the newest offline Windows x64 target is the required build. With no images at all the test reports a skip. A nonexistent explicit candidate fails the test.
 
 The test compares fresh and cached plans for every Windows x64 image and checks that reading the Windows reference offline agrees with the Windows loader’s mapping. It also covers earlier Windows releases in the build folders and, when using the default location, versioned folders under `~/.protonncord/phoenix-backup`. Missing features in historical builds are reported without making those releases the support baseline. No Discord code runs.
@@ -40,20 +44,21 @@ The test compares fresh and cached plans for every Windows x64 image and checks 
 
 | Windows x64 build | Sites found | Plan checks passed |
 |---|---:|---:|
-| 2.0.101321 | 194 of 194 | 79 of 79 |
-| 2.0.100863 development | 194 of 194 | 79 of 79 |
-| 0.1.0.2498 | 192 of 194 | 73 of 79 |
-| 0.1.0.2208 | 190 of 194 | 71 of 78 |
+| 2.0.101989 | 195 of 195 | 81 of 81 |
+| 2.0.101652 | 195 of 195 | 81 of 81 |
+| 2.0.101321 | 195 of 195 | 81 of 81 |
+| 2.0.100863 development | 195 of 195 | 81 of 81 |
+| 0.1.0.2498 | 191 of 195 | 76 of 81 |
 
-The earlier builds lack some of the current settings controls. The oldest build also fails checks for message projection and waiting sends. Without projection, its media viewer check cannot run, so it has one fewer check. A successful offline plan does not exercise the running client or a signed-in account.
+0.1.0.2498 lacks the settings controls ProtonnCord's pages now use: dropdowns, text fields, the colour picker and sliders. A successful offline plan does not exercise the running client or a signed-in account.
 
 | Other 0.1.0.2498 target | Sites found |
 |---|---:|
-| macOS x64 | 78 of 194 |
-| Linux x64 | 37 of 194 |
-| Windows ARM64 | 37 of 194 |
-| macOS ARM64 | 28 of 194 |
-| Linux ARM64 | 6 of 194 |
+| macOS x64 | 76 of 195 |
+| Windows ARM64 | 37 of 195 |
+| Linux x64 | 35 of 195 |
+| macOS ARM64 | 28 of 195 |
+| Linux ARM64 | 6 of 195 |
 
 These targets remain unsupported. The current implementation depends on Windows x64 layouts and calling conventions.
 
