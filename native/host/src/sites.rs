@@ -227,6 +227,7 @@ impl Sites {
         let mut patterns = vec![
             settings::SIDEBAR_GROUP_LOAD,
             window::CHECK,
+            window::CHECK_FIRST,
             settings::native::NEW_ENTITY,
         ];
         patterns.extend(settings::visibility_patterns());
