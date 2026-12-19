@@ -130,6 +130,31 @@ Observed with a drop probe, since removed, which dropped a test PNG on the @Prot
 - **Store fields.** The channel map moved to `+0x3af0` (was `+0x3690`), the relationship table to `+0xbf90` (was `+0xad08`, still read from `is_message_blocked`), the message table `get_message` reads to `+0xa2a0` (was `+0x3a78`). The host reads none of these itself.
 - **Unchanged and checked:** the `Message` layout (author `+0x1d0`, ID `+0x1e8`, channel `+0x1f0`, reference `+0x218` with its kind option at `+0x60`/`+0x61`, interaction `+0x240`, metadata `+0x280`, kind `+0x2ab`, 0x2b0 bytes), `User.bot` (`+0x82`), a relationship entry (0x80 bytes, ignored flag and type 6 and 5 bytes before its end), and the arguments of every hooked function: `build_timeline_items` (seven), `VecDeque::as_slices`, `TimelineSelector::tick`, the grouping step and the reply row's helper are the same code; `update_read_state(store, &Message, kind)`, `update_last_msg(store, &Message)`, `should_desktop_notify(store, &Message)` (called from a helper `receiveMessage` calls, as in 0.1.0.2498, where 2.0.101652 called it directly) and `should_play_sound(store, &Message, flag, channel)` read their arguments as before; `update_dm_unread` still takes a channel and stays unhooked; the reply header builder still takes the store seventh. `should_play_sound` now also saves `r14`, so its first instructions that can move are 15 bytes.
 
+## Secure Messaging in 2.0.101989 (native/host/src/projection.rs, reveal.rs)
+
+- **Row message.** The row renderer (`discord_desktop_message_row::chat::row_body`, `0xdf31426`, frame 0x48a8) keeps its `Arc<Message>` at `this+0x7e0`. Rows kept it at `+0x7c0` up to 0.1.0.2498, `+0x7d0` in 2.0.100863, `+0x7b8` in 2.0.101321 and `+0x7c8` in 2.0.101652. Every build also reads other fields from that list: 2.0.101989 reads a byte at `+0x7c0`, 2.0.101652 loads `+0x7e0`, and since 2.0.101321 `+0x7d0` is an ID. A field read alone no longer says where the message is, so the host takes the known field that the row loads a pointer from and then reads a message's ID, channel and author through. Those reads are 16 bytes past the arc's counts: `+0x1e8`, `+0x1f0` and `+0x1d0` in 2.0, `+0x1d8`, `+0x1e0` and `+0x1c0` in 0.1.0. They also give the layout. Exactly one field must qualify.
+- **Row cache.** The row passes its cache entry past its first word with `lea rcx, [rdi + 8]` (`r14` in 2.0.101652). Any general register but `rsp` and `rbp` is accepted.
+- **PreparedMessage.** It shrank to 0x700 bytes (0x8b8 in 2.0.101652). Its media `Vec` is at `+0x160` and the theme at `+0xa8` of the prepare context. It is still looked up as an `Option<Box<dyn Any>>` and checked by type ID (vtable `+0x18`). The row moves it out with `memcpy` into `r14` (`r15` in 2.0.101652) and releases the box with `__rust_dealloc(ptr, 0x700, 8)`. The host reads the destination register from the copy.
+- **Markdown.** The `rules` parser (`libdiscord_markup::parser`, `0x115f6b40`) takes eight arguments. In 2.0.101652 `parse_md` passed one word as 0; it now stores 16 zero bytes there (`[rsp+0x28]` and `[rsp+0x30]`). The flag byte (`sete` on `cmp byte [opts+0x48], 2`) moved to the fourth stack argument, `[rsp+0x38]`. The detour passes on eight. 2.0.101652 reads seven of them and 2.0.100863 six.
+- **Checked.** Plans now refuse any function that projection hooks or calls if it takes more arguments than it is given, and so does the markdown plan. On 2.0.101989 the counts are:
+
+  | Function | Arguments |
+  |---|---|
+  | Row renderer | 11 |
+  | Row comparison | 2 |
+  | Media viewer content builder | 5 |
+  | Message parser | 1 |
+  | `Message::drop` | 1 |
+  | `Message::clone` | 2 |
+  | `Arc::<Message>::new` | 1 |
+  | `Arc::<PreparedMessage>::new` | 1 |
+  | Post-prepare media | 2 |
+  | Prepare context accessor | 1 |
+  | Lookup | 6 |
+  | Box release | 2 |
+
+  The `Message` layout is unchanged: 0x2b0 bytes, and `Message::drop` and `Message::clone` touch the same fields as in 2.0.101652.
+
 ## Message rendering (implemented: native/host/src/render.rs)
 
 - Plugins' renderers reuse the two sites above. Changed text goes through the row projection (`projection::rebuild_with_text`): the row's `Message` is cloned with the renderer's text, prepared by Phoenix's own code the way the row prepares it (see "Changes in 0.1.0.2498"), and swapped in for the draw, as Secure Messaging's rows are. Phoenix gives a row a new `Message` when a reaction is added or removed, with the same text, so a translated, rendered or late-revealed row is rebuilt when its message is another one; the renderers' answer or the translation is kept. The host holds a weak reference to the message a row was rebuilt from, so no later message takes its address while the rebuilt one is kept. Hidden messages are left out by the timeline filter of `blocked_messages.rs`, which runs while any renderer may hide.
