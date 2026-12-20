@@ -1488,6 +1488,7 @@ pub(crate) fn revoke_generation(generation: u64) {
         }
     });
     drop(cache);
+    crate::replies::forget();
     media::revoke_generation(generation);
     unfurl::clear_cache();
     if rebuild {
@@ -1510,6 +1511,7 @@ pub(crate) fn invalidate_all() {
     entries.clear();
     cache.stale.clear();
     cache.refreshing.clear();
+    crate::replies::forget();
     media::clear_decrypted();
     unfurl::clear_cache();
     drop(cache);
@@ -2260,7 +2262,49 @@ fn process_job(job: Job) {
         cache.rebuild_once.insert(key.message);
         drop(cache);
         window::refresh();
+    } else {
+        drop(cache);
     }
+    // Replies quoting the message show it opened from now on; those built
+    // before it was are prepared again. A row-only projection opened
+    // nothing a reply may quote.
+    if !proj.row_only {
+        let replies = crate::replies::opened(key.channel, key.message, key.author, &job.envelope, &proj.text);
+        crate::replies::redraw(&replies);
+    }
+}
+
+/// Opens `message` of `channel`, written by `author`, though no row of it
+/// is drawn: a reply quotes it. Nothing is asked while the message has a
+/// projection of any version, finished, pending or failed, so a reply's
+/// older copy never takes the place of what its own row shows.
+pub(crate) fn request(channel: u64, message: u64, author: u64, envelope: &str) {
+    if !available() || !looks_like_pcem(envelope.as_bytes()) {
+        return;
+    }
+    let Some(generation) = PROJECTOR
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|registered| registered.generation)
+    else {
+        return;
+    };
+    let key = Key { channel, message, author, digest: sha256(envelope.as_bytes()) };
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.entries.keys().any(|old| old.channel == channel && old.message == message) {
+        return;
+    }
+    let ticket = cache.begin(key, generation);
+    drop(cache);
+    enqueue(Job {
+        generation,
+        key,
+        ticket,
+        envelope: envelope.to_owned(),
+        retry: false,
+        refresh: false,
+    });
 }
 
 fn build_synthetic_message_json(
@@ -3027,8 +3071,12 @@ unsafe extern "C" fn row_detour(
         || crate::blocked_messages::should_force_row(this)
         || crate::render::should_force_row(this)
         || crate::header::should_force_row(this)
-        || crate::reveal::should_force_row(this);
+        || crate::reveal::should_force_row(this)
+        || crate::replies::should_force_row(this);
     ROW_KEY.set(None);
+    // A reply header Phoenix builds while preparing this row is told the
+    // message it quotes then (`blocked_messages::reply_hidden`).
+    crate::replies::leave();
     let (guard, proj_force) = if PROJECTION_ACTIVE.load(Ordering::Acquire) {
         if let Some(ops) = hooks.ops {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -3063,6 +3111,7 @@ unsafe extern "C" fn row_detour(
         slot.set(prev);
         res
     });
+    crate::replies::leave();
     drop(guard);
     if let Some((channel, message)) = row_key {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { band_row(channel, message, out) }));
