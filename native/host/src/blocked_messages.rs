@@ -406,11 +406,15 @@ fn checks_byte_imm(body: &[Instruction], signed_disp: i64, imm: u64) -> bool {
 /// 2208 does it inline; 2498 calls a small predicate on the entry's start,
 /// `cmp byte [rcx + type], 2; setne al; and al, [rcx + type - 1]`.
 fn checks_ignored(image: &Image, body: &[Instruction]) -> bool {
-    if checks_byte_imm(body, -6, 0) && checks_byte_imm(body, -5, u64::from(RELATIONSHIP_BLOCKED)) {
-        return true;
-    }
-    body.windows(3).any(|window| {
-        let [step, copy, call] = window else { return false };
+    (checks_byte_imm(body, -6, 0) && checks_byte_imm(body, -5, u64::from(RELATIONSHIP_BLOCKED)))
+        || ignored_predicate(image, body).is_some()
+}
+
+/// The small predicate `body` calls on a relationship entry to test "ignored
+/// and not blocked", as from 0.1.0.2498 (see [`checks_ignored`]).
+fn ignored_predicate(image: &Image, body: &[Instruction]) -> Option<usize> {
+    body.windows(3).find_map(|window| {
+        let [step, copy, call] = window else { return None };
         // `add reg, -size; mov rcx, reg; call predicate`
         if step.mnemonic() != Mnemonic::Add
             || step.op0_kind() != OpKind::Register
@@ -422,14 +426,12 @@ fn checks_ignored(image: &Image, body: &[Instruction]) -> bool {
             || call.mnemonic() != Mnemonic::Call
             || call.op0_kind() != OpKind::NearBranch64
         {
-            return false;
+            return None;
         }
         let size = (step.immediate(1) as i64).wrapping_neg();
         // A leaf without unwind data: decode up to its `ret`.
         let target = call.near_branch_target() as usize;
-        let Some(bytes) = image.read(target, 0x20) else {
-            return false;
-        };
+        let bytes = image.read(target, 0x20)?;
         let mut predicate: Vec<Instruction> = Vec::new();
         for ins in code::instructions(bytes, target) {
             predicate.push(ins);
@@ -438,7 +440,7 @@ fn checks_ignored(image: &Image, body: &[Instruction]) -> bool {
             }
         }
         if predicate.last().is_none_or(|ins| ins.mnemonic() != Mnemonic::Ret) {
-            return false;
+            return None;
         }
         let predicate = &predicate[..];
         let reads = |disp: i64| {
@@ -451,10 +453,100 @@ fn checks_ignored(image: &Image, body: &[Instruction]) -> bool {
                 })
             })
         };
-        checks_byte_imm(predicate, size - 5, u64::from(RELATIONSHIP_BLOCKED))
+        (checks_byte_imm(predicate, size - 5, u64::from(RELATIONSHIP_BLOCKED))
             && predicate.iter().any(|ins| ins.mnemonic() == Mnemonic::Setne)
-            && reads(size - 6)
+            && reads(size - 6))
+        .then_some(target)
     })
+}
+
+/// How Phoenix asks whether a message comes from a blocked or ignored user:
+/// `is_message_blocked` and `is_message_ignored`, which the timeline still
+/// calls one after the other, and, from 2.0.102036, a check that does both
+/// at once, which badges, notifications and sounds call instead of the two.
+struct MessageChecks {
+    blocked: usize,
+    ignored: usize,
+    /// The checks that do both, where the build has them.
+    either: Vec<usize>,
+}
+
+impl MessageChecks {
+    /// With every check that does both: found through the calls to the
+    /// predicate, so cheap only while the image's calls are indexed.
+    fn found(image: &Image, blocked: usize, ignored: usize) -> Self {
+        let either = EitherShape::of(image, blocked, ignored)
+            .map(|shape| {
+                caller_functions(image, shape.predicate)
+                    .into_iter()
+                    .filter(|&function| shape.matches(image, function))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { blocked, ignored, either }
+    }
+
+    /// With the checks that do both among the functions `callers` call.
+    fn called_by(image: &Image, blocked: usize, ignored: usize, callers: &[usize]) -> Self {
+        let either = EitherShape::of(image, blocked, ignored)
+            .map(|shape| {
+                let mut either: Vec<usize> = callers
+                    .iter()
+                    .filter_map(|&caller| code::call_targets(image, caller))
+                    .flatten()
+                    .filter(|&function| shape.matches(image, function))
+                    .collect();
+                either.sort_unstable();
+                either.dedup();
+                either
+            })
+            .unwrap_or_default();
+        Self { blocked, ignored, either }
+    }
+
+    /// Whether `function` asks about a message's users: it calls both
+    /// checks, or one that does both.
+    fn made_by(&self, image: &Image, function: usize) -> bool {
+        code::call_targets(image, function).is_some_and(|targets| {
+            (targets.contains(&self.blocked) && targets.contains(&self.ignored))
+                || targets.iter().any(|target| self.either.contains(target))
+        })
+    }
+}
+
+/// What a check that asks in one go whether a message's author, or the user
+/// behind its interaction, is blocked or ignored looks like (2.0.102036). It
+/// reads the same `Message` fields and relationship table as
+/// `is_message_blocked`, tests the blocked type itself, and calls the
+/// "ignored and not blocked" predicate `is_message_ignored` calls.
+struct EitherShape {
+    blocked: usize,
+    ignored: usize,
+    layout: MessageLayout,
+    table: u64,
+    predicate: usize,
+}
+
+impl EitherShape {
+    /// The shape, where `is_message_ignored` calls a predicate (from
+    /// 0.1.0.2498).
+    fn of(image: &Image, blocked: usize, ignored: usize) -> Option<Self> {
+        let layout = detect_message_layout(&code::function(image, blocked)?)?;
+        let table = relationships_len_offset(image, blocked).ok()?;
+        let predicate = ignored_predicate(image, &code::function(image, ignored)?)?;
+        Some(Self { blocked, ignored, layout, table, predicate })
+    }
+
+    fn matches(&self, image: &Image, function: usize) -> bool {
+        function != self.blocked
+            && function != self.ignored
+            && code::function(image, function).is_some_and(|body| {
+                detect_message_layout(&body) == Some(self.layout)
+                    && uses_disp(&body, self.table)
+                    && checks_byte_imm(&body, -5, u64::from(RELATIONSHIP_BLOCKED))
+                    && ignored_predicate(image, &body) == Some(self.predicate)
+            })
+    }
 }
 
 /// `VecDeque::as_slices` in `build`: the first function it calls after the
@@ -1018,19 +1110,21 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
         .into_iter()
         .collect();
 
+    let checks: Result<MessageChecks, String> = msg_rel
+        .as_ref()
+        .map(|&(is_msg_blocked, is_msg_ignored)| MessageChecks::found(image, is_msg_blocked, is_msg_ignored))
+        .map_err(Clone::clone);
+
     let (update_read_state, update_last_msg, update_dm_unread, should_notify) =
-        match &msg_rel {
-            Ok((is_msg_blocked, is_msg_ignored)) => {
-                let (is_msg_blocked, is_msg_ignored) = (*is_msg_blocked, *is_msg_ignored);
-                let calls_both = |f: usize| {
-                    code::call_targets(image, f).is_some_and(|ts| {
-                        ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored)
-                    })
-                };
+        match &checks {
+            Ok(checks) => {
+                // Whether a function asks if the message's users are blocked or
+                // ignored.
+                let checks_users = |f: usize| checks.made_by(image, f);
                 // Push-replay / batch dispatch can also load `receiveMessage`
                 // without loading `RELATIONSHIP_ADD`, but only the real
                 // `receiveMessage` handler calls both `is_mention` and
-                // `mention_kind` (at least two distinct `calls_both` helpers).
+                // `mention_kind` (at least two distinct `checks_users` helpers).
                 let receive_msg = unique(
                     anchors
                         .functions_loading(RECEIVE_MESSAGE_ANCHOR)
@@ -1040,7 +1134,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                                 && fn_size(image, f).is_some_and(|sz| sz > 10_000)
                                 && code::call_targets(image, f).is_some_and(|ts| {
                                     let distinct: HashSet<usize> =
-                                        ts.into_iter().filter(|&t| calls_both(t)).collect();
+                                        ts.into_iter().filter(|&t| checks_users(t)).collect();
                                     distinct.len() >= 2
                                 })
                         }),
@@ -1056,13 +1150,13 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                         let mut mention_fns = HashSet::new();
                         for i in 0..targets.len() {
                             let t = targets[i];
-                            if !calls_both(t) {
+                            if !checks_users(t) {
                                 continue;
                             }
-                            // Does `t` call another `calls_both` helper? If so, `t` is `mention_kind`,
+                            // Does `t` call another `checks_users` helper? If so, `t` is `mention_kind`,
                             // and the very next call is `update_read_state`.
                             let t_callees = code::call_targets(image, t).unwrap_or_default();
-                            if t_callees.iter().any(|&sub| sub != t && calls_both(sub)) {
+                            if t_callees.iter().any(|&sub| sub != t && checks_users(sub)) {
                                 if let Some(&next) = targets.get(i + 1) {
                                     read_cands.push(next);
                                 }
@@ -1081,12 +1175,12 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                         // 2208 and 2.0 call `should_desktop_notify` directly; 2498 calls
                         // it from a helper that passes the message on.
                         let is_notify = |t: usize| {
-                            calls_both(t)
+                            checks_users(t)
                                 && !mention_fns.contains(&t)
                                 && !code::call_targets(image, t)
                                     .unwrap_or_default()
                                     .iter()
-                                    .any(|&sub| sub != t && calls_both(sub))
+                                    .any(|&sub| sub != t && checks_users(sub))
                         };
                         let mut notify_cands: Vec<usize> =
                             targets.iter().copied().filter(|&t| is_notify(t)).collect();
@@ -1094,7 +1188,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                             notify_cands = targets
                                 .iter()
                                 .copied()
-                                .filter(|&t| !calls_both(t))
+                                .filter(|&t| !checks_users(t))
                                 .filter_map(|t| code::call_targets(image, t))
                                 .flatten()
                                 .filter(|&t| is_notify(t))
@@ -1118,10 +1212,9 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
             ),
         };
 
-    let should_sound = match &msg_rel {
-        Ok((is_msg_blocked, is_msg_ignored)) => {
-            let (is_msg_blocked, is_msg_ignored) = (*is_msg_blocked, *is_msg_ignored);
-            let msg_kind = code::function(image, is_msg_blocked)
+    let should_sound = match &checks {
+        Ok(checks) => {
+            let msg_kind = code::function(image, checks.blocked)
                 .and_then(|body| detect_message_layout(&body))
                 .map(|layout| layout.msg_kind);
             // The sound settings page loads the name too, but calls no
@@ -1134,9 +1227,7 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Sites {
                     .flatten()
                     .filter(|&t| {
                         fn_size(image, t).is_some_and(|sz| (120..350).contains(&sz))
-                            && code::call_targets(image, t).is_some_and(|ts| {
-                                ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored)
-                            })
+                            && checks.made_by(image, t)
                             && code::function(image, t).is_some_and(|body| match msg_kind {
                                 Some(off) => checks_byte_imm(
                                     &body,
@@ -1463,14 +1554,13 @@ pub(crate) fn plan(
     let update_dm_unread = code::function(image, update_dm_unread)
         .is_some_and(|body| code::argument_fields(&body, Register::RDX).contains(&layout.msg_channel))
         .then_some(update_dm_unread);
-    if !code::call_targets(image, should_notify)
-        .is_some_and(|ts| ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored))
-    {
+    // Plans run after the call index is gone: look only at what these call.
+    let checks =
+        MessageChecks::called_by(image, is_msg_blocked, is_msg_ignored, &[should_notify, should_sound]);
+    if !checks.made_by(image, should_notify) {
         return Err("should_desktop_notify changed".into());
     }
-    if !code::call_targets(image, should_sound)
-        .is_some_and(|ts| ts.contains(&is_msg_blocked) && ts.contains(&is_msg_ignored))
-    {
+    if !checks.made_by(image, should_sound) {
         return Err("should_play_sound changed".into());
     }
 
