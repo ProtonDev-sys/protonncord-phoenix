@@ -329,12 +329,33 @@ fn resolve_digest(digest: [u8; 32], bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// The plaintext a row projection opened `envelope` (by its SHA-256) as,
+/// if it is still kept. Whose message that was is `replies.rs`'s to say.
+pub(crate) fn projected_text(envelope: &[u8; 32]) -> Option<zeroize::Zeroizing<String>> {
+    FAST_CACHE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(envelope)
+        .map(|entry| zeroize::Zeroizing::new(entry.text.to_string()))
+}
+
+/// The decrypting plugin's label for `bytes`, an envelope: never the
+/// plaintext a projection opened it as.
+pub(crate) fn label(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let slot = DECRYPTOR.read().unwrap_or_else(PoisonError::into_inner);
+    (slot.as_ref()?.decrypt)(composer::last_channel(), text)
+}
+
 fn maybe_decrypt(ptr: *const u8, len: usize) -> Option<String> {
     if !ptr.is_null() && (24..=MAX_TEXT).contains(&len) {
         // SAFETY: Phoenix passes a valid UTF-8 `&str` slice `(ptr, len)` for this call.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
         if looks_like_pcem_prefix(bytes) {
-            return std::panic::catch_unwind(|| resolve_for_render(bytes))
+            // A reply's header quoting this envelope shows it opened only
+            // as the message it quotes. What the header draws is not the
+            // row's own text, so it is not noted as rendered.
+            return std::panic::catch_unwind(|| crate::replies::quoted_text(bytes).or_else(|| resolve_for_render(bytes)))
                 .ok()
                 .flatten();
         }

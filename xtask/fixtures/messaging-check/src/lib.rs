@@ -230,6 +230,100 @@ fn edit(host: Host, mode: &str) -> Result<()> {
     Err("the message was never edited".into())
 }
 
+/// For `cargo xtask live-reply`: posts one encrypted text, the quoted
+/// message, and shows it only as a row of its own (`row_only`: nothing a
+/// reply quoting it may show) until the harness has replied to it from
+/// Phoenix. The reply must be sealed and answer that message. Some seconds
+/// later the quoted message is opened for real, and the harness reads the
+/// reply's header and Copy Text before and after.
+fn reply(host: Host) -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+    let messaging = host.messaging().map_err(|s| format!("messaging interface: {s}"))?;
+    let log = |text: &str| host.log(LogLevel::INFO, text);
+    let (account, _) = confirm(host)?;
+    let (local, channel) = (account.to_string(), CHANNEL.to_string());
+    messaging
+        .set_protected(account, *CHANNEL, true)
+        .map_err(|s| format!("set_protected: status {s}"))?;
+    let now = pcem::now();
+    let identity = Arc::new(pcem::Identity::generate(now).map_err(|_| "identity")?);
+    let open = move |identity: &pcem::Identity, envelope: &str| {
+        let local = account.to_string();
+        let own = identity.public(&local).ok()?;
+        let plain = pcem::Envelope::parse(envelope, &CHANNEL.to_string(), &local)
+            .and_then(|envelope| envelope.decrypt(identity, &local, &own))
+            .ok()?;
+        Some(attachment::parse(&plain).ok()?.text)
+    };
+    let counter = Arc::new(AtomicU64::new(2));
+    let sending = identity.clone();
+    messaging
+        .set_encryptor(move |account, channel, text| {
+            if channel != *CHANNEL {
+                return None;
+            }
+            let next = counter.fetch_add(1, Ordering::Relaxed);
+            pcem::encrypt(&sending, &account.to_string(), &channel.to_string(), &[], text, &[], pcem::now(), next).ok()
+        })
+        .map_err(|s| format!("set_encryptor: status {s}"))?;
+
+    let marker = format!("ProtonnCord reply check {now}");
+    let envelope = pcem::encrypt(&identity, &local, &channel, &[], &marker, &[], now, 1).map_err(|_| "encrypt text")?;
+    // Whether the quoted message is opened for real yet.
+    let opened = Arc::new(AtomicBool::new(false));
+    let (projecting, quoted, showing) = (identity.clone(), envelope.clone(), opened.clone());
+    messaging
+        .set_projector(move |channel, _, author, wire| {
+            if channel != *CHANNEL || author != account {
+                return None;
+            }
+            let text = open(&projecting, wire)?;
+            let json = if wire == quoted && !showing.load(Ordering::Acquire) {
+                serde_json::json!({ "text": format!("reply target {now}"), "row_only": true })
+            } else {
+                serde_json::json!({ "text": text })
+            };
+            Some(json.to_string())
+        })
+        .map_err(|s| format!("set_projector: status {s}"))?;
+    let history = |after: u64| -> Result<Vec<Value>> {
+        serde_json::from_str(&messaging.fetch(*CHANNEL, after).map_err(|s| format!("fetch: status {s}"))?)
+            .map_err(|_| "fetch: not a JSON array".to_owned())
+    };
+    messaging.post(*CHANNEL, &envelope).map_err(|s| format!("post text: status {s}"))?;
+    let id: u64 = history(0)?
+        .iter()
+        .find(|m| m["content"].as_str() == Some(&envelope) && m["author"]["id"].as_str() == Some(&local))
+        .and_then(|m| m["id"].as_str()?.parse().ok())
+        .ok_or("fetch: the posted message is missing from history")?;
+    log(&format!("reply: posted {marker}"));
+
+    // The harness replies to it from the message's menu.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let typed = loop {
+        if Instant::now() > deadline {
+            return Err("nothing answered the quoted message".into());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let answer = history(id)?
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"].as_str() == Some(&id.to_string()));
+        let Some(answer) = answer else { continue };
+        let content = answer["content"].as_str().ok_or("fetch: the reply has no content")?;
+        // Anything but a sealed reply here would be a leak.
+        break open(&identity, content).ok_or("the reply left unsealed")?;
+    };
+    log(&format!("reply: sealed: {typed}"));
+    std::thread::sleep(Duration::from_secs(15));
+    opened.store(true, Ordering::Release);
+    messaging.reproject(*CHANNEL, id).map_err(|s| format!("reproject: status {s}"))?;
+    log("reply: the quoted message is opened");
+    Ok(())
+}
+
 /// A short checksum of a file, for the harness to compare with its own.
 fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
@@ -605,6 +699,16 @@ impl Plugin for Check {
             self.host
                 .tasks()?
                 .spawn(move || match attach(host) {
+                    Ok(()) => host.log(LogLevel::INFO, "PASS"),
+                    Err(step) => host.log(LogLevel::ERROR, &format!("FAIL: {step}")),
+                })?
+                .detach();
+            return Ok(());
+        }
+        if std::env::var_os("PROTONCORD_LIVE_REPLY").is_some() {
+            self.host
+                .tasks()?
+                .spawn(move || match reply(host) {
                     Ok(()) => host.log(LogLevel::INFO, "PASS"),
                     Err(step) => host.log(LogLevel::ERROR, &format!("FAIL: {step}")),
                 })?
