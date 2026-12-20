@@ -231,11 +231,12 @@ fn edit(host: Host, mode: &str) -> Result<()> {
 }
 
 /// For `cargo xtask live-reply`: posts one encrypted text, the quoted
-/// message, and shows it only as a row of its own (`row_only`: nothing a
-/// reply quoting it may show) until the harness has replied to it from
-/// Phoenix. The reply must be sealed and answer that message. Some seconds
-/// later the quoted message is opened for real, and the harness reads the
-/// reply's header and Copy Text before and after.
+/// message, and shows it only as a row of its own (`row_only` with no
+/// `quote`: nothing a reply quoting it may show) until the harness has
+/// replied to it from Phoenix. The reply must be sealed and answer that
+/// message. Some seconds later the quoted message is opened for real, as
+/// Secure Messaging opens one (`row_only`, quoted as its text), and the
+/// harness reads the reply's header and Copy Text before and after.
 fn reply(host: Host) -> Result<()> {
     use std::sync::{
         Arc,
@@ -284,7 +285,7 @@ fn reply(host: Host) -> Result<()> {
             let json = if wire == quoted && !showing.load(Ordering::Acquire) {
                 serde_json::json!({ "text": format!("reply target {now}"), "row_only": true })
             } else {
-                serde_json::json!({ "text": text })
+                serde_json::json!({ "text": text, "row_only": true, "tone": "secure", "quote": text })
             };
             Some(json.to_string())
         })

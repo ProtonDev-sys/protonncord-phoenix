@@ -2071,6 +2071,11 @@ struct PluginProjection {
     /// How the row is set apart, if it is.
     #[serde(default)]
     tone: Option<Tone>,
+    /// What a `row_only` row's message shows where that very message is
+    /// quoted: the header of a reply to it, and its Copy Text. A projection
+    /// that is not `row_only` is quoted as its text.
+    #[serde(default)]
+    quote: Option<String>,
     /// The account opening the row turned link previews on: the links in
     /// `text` go to Discord's link preview service and the row shows the
     /// embeds it makes.
@@ -2086,6 +2091,7 @@ const MAX_PROJECTED_TEXT: usize = 256 * 1024;
 fn parse_projection(raw: &str) -> Option<PluginProjection> {
     serde_json::from_str::<PluginProjection>(raw).ok().filter(|projection| {
         projection.text.len() <= MAX_PROJECTED_TEXT
+            && projection.quote.as_ref().is_none_or(|quote| quote.len() <= MAX_PROJECTED_TEXT)
             && projection.menu.len() <= MOST_ROW_ITEMS
             && projection.menu.iter().all(RowItem::valid)
     })
@@ -2266,12 +2272,12 @@ fn process_job(job: Job) {
         drop(cache);
     }
     // Replies quoting the message show it opened from now on; those built
-    // before it was are prepared again. A row-only projection opened
-    // nothing a reply may quote.
-    if !proj.row_only {
-        let replies = crate::replies::opened(key.channel, key.message, key.author, &job.envelope, &proj.text);
-        crate::replies::redraw(&replies);
-    }
+    // before it was are prepared again. A row-only text is quoted only as
+    // what the projection says to quote: the row may be a failure or a
+    // warning, or its text may describe files.
+    let quote = if proj.row_only { proj.quote.as_deref() } else { Some(proj.text.as_str()) };
+    let replies = crate::replies::opened(key.channel, key.message, key.author, &job.envelope, quote);
+    crate::replies::redraw(&replies);
 }
 
 /// Opens `message` of `channel`, written by `author`, though no row of it
@@ -3509,6 +3515,12 @@ mod tests {
         assert!(row.row_only);
         assert!(parse_projection(r#"{"row_only":true}"#).is_none());
         assert!(parse_projection("not json").is_none());
+        // What a row-only message is quoted as, when it says.
+        assert_eq!(row.quote, None);
+        let quoted = parse_projection(r#"{"text":"hi, and a photo","row_only":true,"quote":"hi"}"#).unwrap();
+        assert_eq!(quoted.quote.as_deref(), Some("hi"));
+        let long = format!(r#"{{"text":"hi","row_only":true,"quote":"{}"}}"#, "a".repeat(MAX_PROJECTED_TEXT + 1));
+        assert!(parse_projection(&long).is_none());
     }
 
     #[test]
