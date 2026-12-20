@@ -330,10 +330,127 @@ pub(super) unsafe extern "C" fn desktop_run(
                     programs::Refused::Timeout => TIMEOUT,
                     programs::Refused::TooLarge => BUFFER_TOO_SMALL,
                     programs::Refused::Revoked => INVALID_STATE,
+                    programs::Refused::Busy => CONFLICT,
                     programs::Refused::Failed(_) => ERROR,
                 }
             }
         }
+    })
+}
+
+/// Starts a program as `desktop_run` does and leaves it running.
+pub(super) unsafe extern "C" fn desktop_start(context: *mut c_void, request: *const RunRequestV1, handle: *mut u64) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        // SAFETY: the plugin lends the request for this call.
+        let Some(request) = (unsafe { RunRequestV1::lent(request) }) else {
+            return INVALID_ARGUMENT;
+        };
+        if handle.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let (Ok(program), Ok(arguments), Ok(input), Ok(environment)) = (
+            pc_str(request.program, "program"),
+            pc_str(request.arguments, "arguments"),
+            pc_bytes(request.input),
+            pc_str(request.environment, "environment"),
+        ) else {
+            return INVALID_ARGUMENT;
+        };
+        if !protoncord_sandbox::grants::valid_program(program)
+            || arguments.len() > MAX_RUN_ARGUMENTS
+            || environment.len() > MAX_RUN_ENVIRONMENT
+            || input.len() > protoncord_phoenix_api::MAX_PROCESS_WRITE
+        {
+            return INVALID_ARGUMENT;
+        }
+        if !context.granted().scopes.allows_run(program) {
+            context.logger.line(&context.id, "WARN", "start refused: not a program this plugin was approved for");
+            return DENIED;
+        }
+        let (arguments, environment) = match (programs::arguments(arguments), programs::environment(program, environment)) {
+            (Ok(arguments), Ok(environment)) => (arguments, environment),
+            (Err(refused), _) | (_, Err(refused)) => {
+                context.logger.line(&context.id, "WARN", &format!("start refused: {refused:?}"));
+                return INVALID_ARGUMENT;
+            }
+        };
+        let owner = context.generation.id();
+        match programs::start(owner, program, &arguments, &environment, input, &context.data_dir) {
+            Ok(started) => {
+                if !context.generation.is_active() {
+                    programs::revoke(owner);
+                    return INVALID_STATE;
+                }
+                context.logger.line(&context.id, "INFO", &format!("started {program}, left running"));
+                // SAFETY: checked above; the plugin's to write through.
+                unsafe { handle.write(started) };
+                OK
+            }
+            Err(refused) => {
+                if refused == programs::Refused::Missing {
+                    context.logger.line(&context.id, "INFO", &format!("{program} was not found, so it did not start"));
+                } else {
+                    context.logger.line(&context.id, "WARN", &format!("{program} did not start: {refused:?}"));
+                }
+                match refused {
+                    programs::Refused::Invalid(_) => INVALID_ARGUMENT,
+                    programs::Refused::Missing => NOT_FOUND,
+                    programs::Refused::Busy => CONFLICT,
+                    programs::Refused::Timeout | programs::Refused::TooLarge | programs::Refused::Failed(_) => ERROR,
+                    programs::Refused::Revoked => INVALID_STATE,
+                }
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_write(context: *mut c_void, handle: u64, bytes: PcBytes) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(bytes) = pc_bytes(bytes) else { return INVALID_ARGUMENT };
+        if bytes.len() > protoncord_phoenix_api::MAX_PROCESS_WRITE {
+            return INVALID_ARGUMENT;
+        }
+        if programs::write(context.generation.id(), handle, bytes) { OK } else { NOT_FOUND }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_read(context: *mut c_void, handle: u64, timeout_ms: u32, sink: *const BytesSinkV1) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() || timeout_ms > protoncord_phoenix_api::MAX_PROCESS_WAIT_MS {
+            return INVALID_ARGUMENT;
+        }
+        let wait = std::time::Duration::from_millis(u64::from(timeout_ms));
+        match programs::read(context.generation.id(), handle, wait, protoncord_phoenix_api::MAX_PROCESS_READ) {
+            Ok(bytes) => {
+                // SAFETY: checked above; the plugin lends the sink for this call.
+                unsafe { ((*sink).write)((*sink).context, PcBytes::from_borrowed(&bytes)) };
+                OK
+            }
+            Err(programs::Unread::Waited) => TIMEOUT,
+            Err(programs::Unread::Ended) => NOT_FOUND,
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_end(context: *mut c_void, handle: u64) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if programs::end(context.generation.id(), handle) { OK } else { NOT_FOUND }
     })
 }
 

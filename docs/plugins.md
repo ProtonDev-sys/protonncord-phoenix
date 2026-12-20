@@ -190,6 +190,18 @@ A message that is only a link to an image shows the link above the image, where 
 
 A code block sent without a language, such as ```` ```let x = 1;``` ````, is drawn highlighted as the language it looks like: Rust, Python, JavaScript, TypeScript, JSON, HTML, CSS, C, C++, C#, Java, Go, shell, SQL, Lua, YAML, PHP or Ruby. A block it is not sure of is left plain. Only how chat shows it changes; the message stays as it was sent.
 
+## TabComplete
+
+Typing a code block in the message box works as it does in an editor. Inside a block opened with a language, such as ```` ```lua ````:
+
+- **Tab** indents to the next level, or every line of a selection, and **Shift+Tab** takes a level back out.
+- **Enter** keeps the line's indentation and goes a level deeper after `then`, `do`, `function(...)`, `{`, `:` in Python and the like; a closing `end`, `else` or `}` moves back out. In Luau it writes the `end` of an `if`, `for` or `function` for you. Outside a code block Enter sends as always.
+- A list of suggestions opens over the message box as you type: keywords, Roblox's globals, services (`game:GetService("`), members after `.` and `:`, C and C++ headers after `#include <`, and words already in the message. **Tab** or **Enter** picks one, **Up** and **Down** move through it, **Escape** closes it, **Ctrl+Space** opens it, and a click picks a row. It opens under the word being typed, in the colours, corners and shadow of the theme in use, and each suggestion is coloured as code blocks colour that kind of code.
+
+Settings has a row per language: whether TabComplete works in its blocks, the words after the fence that name it (`lua luau rbx roblox` for Luau), and how many spaces a level is. **Language server** installs a language's server with one button, where there is one to download for Windows: luau-lsp (with Roblox's types and API documentation), clangd for C and C++, and rust-analyzer. **Update** gets its newest release and **Remove** deletes it. Pyright and the TypeScript server come from npm; one already on `PATH` is used. With a server running, its completions come first, so a Roblox script gets the types of `Instance.new("Part")`, the members of a service and the like; without one, or while it starts, the built-in lists are used.
+
+Phoenix's message box is read through Windows UI Automation and edited by typing keys into it, so a large edit far from the caret takes a moment. Conversations Secure Messaging protects are left alone.
+
 ## ExportMessages
 
 **Export Message** on a message's menu saves it to a file where you choose: one line with when it was sent, who sent it and its text, such as `[2026-12-05 02:52:13 UTC] Ann (ann): hello`. With **As JSON** on, it saves what Phoenix knows of the message as data instead. Attachments are not listed yet, and messages Secure Messaging protects cannot be exported.

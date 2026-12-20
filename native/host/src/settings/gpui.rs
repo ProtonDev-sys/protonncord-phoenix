@@ -2870,7 +2870,16 @@ fn disclosure(ui: &Builders, id: &str, title: &str, expanded: bool, action: Acti
     ui.set_style(&layer, ui.found.position, 1u8);
     ui.set_style(&layer, ui.found.inset, [0u64; 4]);
     ui.paint(&layer, tone::floating());
-    let layer = ui.child(layer, ui.words(title, ""));
+    // Taffy's Overflow::Hidden, for each axis: a title longer than the row
+    // is cut off at its end, not drawn on under what is beside the row.
+    const HIDDEN: u8 = 2;
+    let words = ui.words(title, "");
+    ui.fill(&words);
+    if let Some((_, overflow)) = ui.scroll {
+        ui.set_style(&words, overflow, [HIDDEN; 2]);
+        ui.set_style(&layer, overflow, [HIDDEN; 2]);
+    }
+    let layer = ui.child(layer, words);
     ui.child(holder, ui.child(layer, ui.words(arrow, "")))
 }
 
@@ -3546,6 +3555,7 @@ fn permission_label(permission: &Permission) -> String {
         "security_key" => ("Use your security key on", "site"),
         "usb" => ("Use", "USB device"),
         "messages:read_selected" => return "Read messages you select".into(),
+        "run" => return format!("Run {count} program{} outside the sandbox", if count == 1 { "" } else { "s" }),
         _ => return permission.detail.into(),
     };
     let plural = if count == 1 { "" } else { "s" };

@@ -164,6 +164,10 @@ pub mod host {
     pub const DESKTOP_SET_CLIPBOARD_TEXT: u16 = 263;
     pub const DESKTOP_OPEN_LINK: u16 = 264;
     pub const DESKTOP_RUN: u16 = 265;
+    pub const DESKTOP_START: u16 = 266;
+    pub const DESKTOP_WRITE: u16 = 267;
+    pub const DESKTOP_READ: u16 = 268;
+    pub const DESKTOP_END: u16 = 269;
     pub const COMMANDS_SET: u16 = 350;
     pub const SEND_INSERT_TEXT: u16 = 352;
     pub const SEND_SET_AHEAD: u16 = 353;
@@ -233,10 +237,15 @@ pub mod host {
 
     pub const SHORTCUTS_SET: u16 = 980;
     pub const SHORTCUTS_SET_HANDLER: u16 = 981;
+
+    pub const COMPOSER_SET_HANDLER: u16 = 990;
+    pub const COMPOSER_SET_KEYS: u16 = 991;
+    pub const COMPOSER_EDIT: u16 = 992;
+    pub const COMPOSER_READ: u16 = 993;
 }
 
 /// The host's interfaces, in the order both sides keep their tables.
-pub const INTERFACES: [&str; 43] = [
+pub const INTERFACES: [&str; 44] = [
     protoncord_phoenix_api::WINDOW_INTERFACE_NAME,
     protoncord_phoenix_api::SETTINGS_INTERFACE_NAME,
     protoncord_phoenix_api::FEATURES_INTERFACE_NAME,
@@ -285,6 +294,7 @@ pub const INTERFACES: [&str; 43] = [
     protoncord_phoenix_api::UPLOADS_INTERFACE_NAME,
     protoncord_phoenix_api::LISTS_INTERFACE_NAME,
     protoncord_phoenix_api::SHORTCUTS_INTERFACE_NAME,
+    protoncord_phoenix_api::COMPOSER_INTERFACE_NAME,
 ];
 
 pub const WINDOW: usize = 0;
@@ -325,3 +335,4 @@ pub const UPLOADS: usize = 40;
 pub const OVERLAY: usize = 39;
 pub const LISTS: usize = 41;
 pub const SHORTCUTS: usize = 42;
+pub const COMPOSER: usize = 43;

@@ -4,6 +4,7 @@ mod drag;
 mod backdrop;
 mod catalogue;
 mod clipboard;
+mod code;
 mod e2e;
 mod files;
 mod headless;
@@ -18,6 +19,7 @@ mod setup;
 mod smoke;
 mod theme_editor;
 mod themes;
+mod uia;
 
 use std::process::ExitCode;
 

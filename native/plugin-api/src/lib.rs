@@ -71,6 +71,8 @@ mod overlay;
 pub use overlay::*;
 mod shortcuts;
 pub use shortcuts::*;
+mod composer;
+pub use composer::*;
 
 pub const ABI_MINOR: u16 = 9;
 pub const ABI_VERSION: u32 = ((ABI_MAJOR as u32) << 16) | ABI_MINOR as u32;
@@ -3144,7 +3146,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(DesktopApiV1, set_clipboard_text), 80);
         assert_eq!(std::mem::offset_of!(DesktopApiV1, open_link), 88);
         assert_eq!(std::mem::offset_of!(DesktopApiV1, run), 96);
-        assert_eq!(size_of::<DesktopApiV1>(), 104);
+        assert_eq!(size_of::<DesktopApiV1>(), 136);
         assert_eq!(size_of::<RunRequestV1>(), 96);
         assert_eq!(RUN_REQUEST_FIRST_SIZE, 64);
         assert_eq!(RUN_REQUEST_SECOND_SIZE, 80);

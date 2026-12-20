@@ -1533,6 +1533,82 @@ impl Inner {
                     }
                 }));
             }
+            host::DESKTOP_START => {
+                let (program, arguments, input, environment) = (call.str()?, call.str()?, call.bytes()?, call.str()?);
+                let request = RunRequestV1 {
+                    struct_size: size_of::<RunRequestV1>() as u32,
+                    timeout_ms: 0,
+                    program: PcStr::from_borrowed(program),
+                    arguments: PcStr::from_borrowed(arguments),
+                    input: PcBytes::from_borrowed(input),
+                    max_output: 0,
+                    environment: PcStr::from_borrowed(environment),
+                    output_file: PcStr::from_borrowed(""),
+                };
+                let mut handle = 0u64;
+                // A host from before `start` has a shorter table.
+                let status = self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(DesktopApiV1, end) + 8 {
+                        return UNSUPPORTED;
+                    }
+                    (table.start)(table.context, &request, &mut handle)
+                });
+                reply.i32(status).u64(handle);
+            }
+            host::DESKTOP_WRITE => {
+                let (handle, data) = (call.u64()?, call.bytes()?);
+                reply.i32(self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(DesktopApiV1, end) + 8 {
+                        return UNSUPPORTED;
+                    }
+                    (table.write)(table.context, handle, PcBytes::from_borrowed(data))
+                }));
+            }
+            host::DESKTOP_READ => {
+                let (handle, timeout_ms) = (call.u64()?, call.u32()?);
+                let mut output = Gathered(Vec::new());
+                let sink = output.sink();
+                let status = self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(DesktopApiV1, end) + 8 {
+                        return UNSUPPORTED;
+                    }
+                    (table.read)(table.context, handle, timeout_ms, &sink)
+                });
+                reply.i32(status).bytes(&output.0);
+            }
+            host::DESKTOP_END => {
+                let handle = call.u64()?;
+                reply.i32(self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(DesktopApiV1, end) + 8 {
+                        return UNSUPPORTED;
+                    }
+                    (table.end)(table.context, handle)
+                }));
+            }
+            host::COMPOSER_SET_HANDLER => {
+                let (handler, user) = (call.u64()?, call.u64()?);
+                reply.i32(self.with(protocol::COMPOSER, |table: &ComposerApiV1| unsafe {
+                    if handler == 0 {
+                        (table.set_handler)(table.context, None, null_mut())
+                    } else {
+                        // An event is delivered as a menu click is.
+                        (table.set_handler)(table.context, Some(remote_menu_click as ComposerEventFn), self.remember([handler, 0], user))
+                    }
+                }));
+            }
+            host::COMPOSER_SET_KEYS | host::COMPOSER_EDIT => {
+                let json = call.str()?;
+                reply.i32(self.with(protocol::COMPOSER, |table: &ComposerApiV1| unsafe {
+                    let call = if method == host::COMPOSER_SET_KEYS { table.set_keys } else { table.edit };
+                    call(table.context, PcStr::from_borrowed(json))
+                }));
+            }
+            host::COMPOSER_READ => {
+                let mut output = Gathered(String::new());
+                let sink = output.sink();
+                let status = self.with(protocol::COMPOSER, |table: &ComposerApiV1| unsafe { (table.read)(table.context, &sink) });
+                reply.i32(status).str(&output.0);
+            }
             host::LISTS_REFRESH => {
                 reply.i32(self.with(protocol::LISTS, |table: &ListsApiV1| unsafe { (table.refresh)(table.context) }));
             }

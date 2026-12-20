@@ -17,7 +17,7 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE,
     WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
     WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+    WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
     WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
@@ -204,10 +204,66 @@ pub(crate) fn plugin_headers(headers: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+thread_local! {
+    /// Where the last plugin request answered with a redirect points.
+    static LOCATION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The most redirects a plugin's GET follows.
+const PLUGIN_REDIRECTS: usize = 5;
+
+/// Where a redirect from `url` to `location` goes: an `https://` URL, or a
+/// path on the same host.
+fn redirected(url: &str, location: &str) -> Option<String> {
+    if location.starts_with("https://") {
+        return Some(location.to_owned());
+    }
+    let (host, _) = plugin_target(url).ok()?;
+    location.starts_with('/').then(|| format!("https://{host}{location}"))
+}
+
 /// One HTTPS request for a plugin, to a host `allowed` says it may reach.
-/// Ended early by [`revoke`] for `owner`.
+/// A GET or HEAD follows redirects to hosts `allowed` says it may reach
+/// too, with the plugin's headers only while it stays on the first host;
+/// a redirect anywhere else is the answer. Ended early by [`revoke`] for
+/// `owner`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plugin_request(
+    owner: u64,
+    allowed: &dyn Fn(&str) -> bool,
+    method: &str,
+    url: &str,
+    headers: &str,
+    body: &[u8],
+    timeout_ms: u32,
+    max_response: u64,
+) -> Result<(u32, Vec<u8>), Refused> {
+    let mut url = url.to_owned();
+    let first = plugin_target(&url).map_err(Refused::Invalid)?.0.to_owned();
+    for _ in 0..=PLUGIN_REDIRECTS {
+        let same = plugin_target(&url).is_ok_and(|(host, _)| host == first);
+        LOCATION.with(|location| location.borrow_mut().take());
+        let answer =
+            plugin_request_once(owner, allowed, method, &url, if same { headers } else { "" }, body, timeout_ms, max_response)?;
+        let location = LOCATION.with(|location| location.borrow_mut().take());
+        match (answer.0, location) {
+            (301 | 302 | 303 | 307 | 308, Some(location)) if matches!(method, "GET" | "HEAD") => {
+                // Only to a host the plugin may reach: elsewhere, the
+                // redirect itself is the answer, as before redirects were
+                // followed.
+                match redirected(&url, &location) {
+                    Some(next) if plugin_target(&next).is_ok_and(|(host, _)| allowed(host)) => url = next,
+                    _ => return Ok(answer),
+                }
+            }
+            _ => return Ok(answer),
+        }
+    }
+    Err(Refused::Failed("too many redirects".to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plugin_request_once(
     owner: u64,
     allowed: &dyn Fn(&str) -> bool,
     method: &str,
@@ -766,6 +822,23 @@ fn exchange(
         {
             return Err(last_error("no status"));
         }
+        if plugin.is_some() && (300..400).contains(&status) {
+            // Where it points, for `plugin_request` to follow.
+            let mut wide_location = vec![0u16; 4096];
+            let mut bytes = (wide_location.len() * 2) as u32;
+            if WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_LOCATION,
+                null(),
+                wide_location.as_mut_ptr().cast(),
+                &mut bytes,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                wide_location.truncate(bytes as usize / 2);
+                LOCATION.with(|location| *location.borrow_mut() = Some(String::from_utf16_lossy(&wide_location)));
+            }
+        }
         let mut response = Vec::new();
         // An answer read as it was sent says how long it is: one longer
         // than allowed is refused before any of it is read, and the
@@ -844,6 +917,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn redirects_stay_on_https() {
+        assert_eq!(redirected("https://github.com/a", "https://objects.example.com/b?c").as_deref(), Some("https://objects.example.com/b?c"));
+        assert_eq!(redirected("https://github.com/a", "/b").as_deref(), Some("https://github.com/b"));
+        assert_eq!(redirected("https://github.com/a", "http://github.com/b"), None);
+        assert_eq!(redirected("https://github.com/a", "b"), None);
+    }
 
     #[test]
     fn json_answers_come_gzipped_and_files_as_they_are() {

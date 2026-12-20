@@ -1945,6 +1945,105 @@ unsafe extern "C" fn desktop_run(
     }
 }
 
+unsafe extern "C" fn desktop_start(_: *mut c_void, request: *const RunRequestV1, handle: *mut u64) -> Status {
+    if handle.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the plugin lends the request for this call; `handle` was
+    // checked.
+    unsafe {
+        let Some(request) = RunRequestV1::lent(request) else {
+            return INVALID_ARGUMENT;
+        };
+        let (program, arguments, input, environment) = (
+            check!(text(request.program)),
+            check!(text(request.arguments)),
+            check!(bytes(request.input)),
+            check!(text(request.environment)),
+        );
+        if arguments.len() > MAX_RUN_ARGUMENTS || environment.len() > MAX_RUN_ENVIRONMENT || input.len() > MAX_PROCESS_WRITE {
+            return INVALID_ARGUMENT;
+        }
+        numbered(
+            ask(host::DESKTOP_START, |call| {
+                call.str(program).str(arguments).bytes(input).str(environment);
+            }),
+            handle,
+        )
+    }
+}
+
+unsafe extern "C" fn desktop_write(_: *mut c_void, handle: u64, data: PcBytes) -> Status {
+    // SAFETY: the plugin lends the bytes for this call.
+    let data = check!(unsafe { bytes(data) });
+    if data.len() > MAX_PROCESS_WRITE {
+        return INVALID_ARGUMENT;
+    }
+    status(host::DESKTOP_WRITE, |call| {
+        call.u64(handle).bytes(data);
+    })
+}
+
+unsafe extern "C" fn desktop_read(_: *mut c_void, handle: u64, timeout_ms: u32, sink: *const BytesSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    let Ok(reply) = ask(host::DESKTOP_READ, |call| {
+        call.u64(handle).u32(timeout_ms);
+    }) else {
+        return ERROR;
+    };
+    let mut reply = Reader::new(&reply);
+    let (Ok(status), Ok(printed)) = (reply.i32(), reply.bytes()) else {
+        return ERROR;
+    };
+    if status == OK && !printed.is_empty() {
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcBytes::from_borrowed(printed)) };
+    }
+    status
+}
+
+unsafe extern "C" fn desktop_end(_: *mut c_void, handle: u64) -> Status {
+    status(host::DESKTOP_END, |call| {
+        call.u64(handle);
+    })
+}
+
+unsafe extern "C" fn composer_set_handler(_: *mut c_void, handler: Option<ComposerEventFn>, user: *mut c_void) -> Status {
+    register(host::COMPOSER_SET_HANDLER, handler.map(|call| call as usize), user)
+}
+
+unsafe extern "C" fn composer_set_keys(_: *mut c_void, json: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let json = check!(unsafe { text(json) });
+    if json.len() > MAX_COMPOSER_KEYS_JSON {
+        return INVALID_ARGUMENT;
+    }
+    status(host::COMPOSER_SET_KEYS, |request| {
+        request.str(json);
+    })
+}
+
+unsafe extern "C" fn composer_edit(_: *mut c_void, json: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let json = check!(unsafe { text(json) });
+    if json.len() > MAX_COMPOSER_EDIT {
+        return INVALID_ARGUMENT;
+    }
+    status(host::COMPOSER_EDIT, |request| {
+        request.str(json);
+    })
+}
+
+unsafe extern "C" fn composer_read(_: *mut c_void, sink: *const TextSinkV1) -> Status {
+    if sink.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // SAFETY: the sink was checked.
+    unsafe { written(ask(host::COMPOSER_READ, |_| {}), sink) }
+}
+
 unsafe extern "C" fn menus_set_items(_: *mut c_void, items: *const MenuItemV1, count: usize) -> Status {
     if (items.is_null() && count != 0) || count > MAX_MENU_ITEMS {
         return INVALID_ARGUMENT;
@@ -2339,6 +2438,7 @@ struct Tables {
     uploads: UploadsApiV1,
     overlay: OverlayApiV1,
     shortcuts: ShortcutsApiV1,
+    composer: ComposerApiV1,
 }
 
 // SAFETY: the tables are never written, and their context pointers are null.
@@ -2384,6 +2484,7 @@ impl Tables {
             protocol::LISTS => (&raw const self.lists).cast(),
             protocol::OVERLAY => (&raw const self.overlay).cast(),
             protocol::SHORTCUTS => (&raw const self.shortcuts).cast(),
+            protocol::COMPOSER => (&raw const self.composer).cast(),
             protocol::UPLOADS => (&raw const self.uploads).cast(),
             _ => null(),
         }
@@ -2532,6 +2633,10 @@ static TABLES: Tables = Tables {
         set_clipboard_text: desktop_set_clipboard_text,
         open_link: desktop_open_link,
         run: desktop_run,
+        start: desktop_start,
+        write: desktop_write,
+        read: desktop_read,
+        end: desktop_end,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,
@@ -2738,6 +2843,15 @@ static TABLES: Tables = Tables {
         context: null_mut(),
         set: shortcuts_set,
         set_handler: shortcuts_set_handler,
+    },
+    composer: ComposerApiV1 {
+        struct_size: size_of::<ComposerApiV1>() as u32,
+        version: COMPOSER_INTERFACE_VERSION,
+        context: null_mut(),
+        set_handler: composer_set_handler,
+        set_keys: composer_set_keys,
+        edit: composer_edit,
+        read: composer_read,
     },
 };
 

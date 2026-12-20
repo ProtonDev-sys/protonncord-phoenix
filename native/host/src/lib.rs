@@ -43,6 +43,7 @@ mod probe;
 mod lists;
 mod overlay;
 mod pace;
+mod fields;
 mod shortcuts;
 mod picks;
 mod probe_open;

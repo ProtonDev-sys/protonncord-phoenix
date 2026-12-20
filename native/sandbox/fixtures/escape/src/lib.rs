@@ -339,6 +339,14 @@ fn ways_out(host: Host) -> Vec<String> {
                 ..protoncord_phoenix_api::Run::new("tool", &["-p", "two words"])
             });
             lines.push(format!("run={ran:?}"));
+            match desktop.start(&protoncord_phoenix_api::Run { input: b"go", ..protoncord_phoenix_api::Run::new("server", &["--stdio"]) }) {
+                Ok(process) => {
+                    lines.push(format!("start-write={:?}", process.write(b"ping")));
+                    lines.push(format!("start-read={:?}", process.read(Duration::from_millis(250))));
+                    // Dropping it ends it.
+                }
+                Err(status) => lines.push(format!("start={status}")),
+            }
         }
         Err(status) => lines.push(format!("desktop-missing={status}")),
     }

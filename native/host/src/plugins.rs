@@ -83,7 +83,7 @@ use protoncord_phoenix_api::{
     MEMBER_LIST_INTERFACE_VERSION, MemberListApiV1,
     LISTS_INTERFACE_VERSION, ListsApiV1,
     OVERLAY_INTERFACE_VERSION, OverlayApiV1,
-    SHORTCUTS_INTERFACE_VERSION, ShortcutsApiV1,
+    SHORTCUTS_INTERFACE_VERSION, ShortcutsApiV1, COMPOSER_INTERFACE_VERSION, ComposerApiV1,
 };
 use protoncord_sandbox::{
     grants::{self, Scopes},
@@ -439,6 +439,7 @@ struct PluginContext {
     lists: ListsApiV1,
     overlay: OverlayApiV1,
     shortcuts: ShortcutsApiV1,
+    composer: ComposerApiV1,
     settings_page: settings::SettingsProvider,
     scheduler: &'static TaskScheduler,
     store: PluginStorage,
@@ -645,6 +646,10 @@ impl PluginContext {
                 set_clipboard_text: system::desktop_set_clipboard_text,
                 open_link: system::desktop_open_link,
                 run: system::desktop_run,
+                start: system::desktop_start,
+                write: system::desktop_write,
+                read: system::desktop_read,
+                end: system::desktop_end,
             },
             devices: DevicesApiV1 {
                 struct_size: size_of::<DevicesApiV1>() as u32,
@@ -852,6 +857,15 @@ impl PluginContext {
                 set: extensions::shortcuts_set,
                 set_handler: extensions::shortcuts_set_handler,
             },
+            composer: ComposerApiV1 {
+                struct_size: size_of::<ComposerApiV1>() as u32,
+                version: COMPOSER_INTERFACE_VERSION,
+                context: null_mut(),
+                set_handler: extensions::composer_set_handler,
+                set_keys: extensions::composer_set_keys,
+                edit: extensions::composer_edit,
+                read: extensions::composer_read,
+            },
             settings_page: Arc::default(),
             scheduler,
             store,
@@ -904,6 +918,7 @@ impl PluginContext {
             (&raw mut (*raw).lists.context).write(pointer);
             (&raw mut (*raw).overlay.context).write(pointer);
             (&raw mut (*raw).shortcuts.context).write(pointer);
+            (&raw mut (*raw).composer.context).write(pointer);
         }
 
         let api = RawBox::new(HostApiV1 {
@@ -3865,6 +3880,7 @@ unsafe extern "C" fn host_get_interface(
                     LiveInterface::Lists => (&raw const context.lists).cast(),
                     LiveInterface::Overlay => (&raw const context.overlay).cast(),
                     LiveInterface::Shortcuts => (&raw const context.shortcuts).cast(),
+                    LiveInterface::Composer => (&raw const context.composer).cast(),
                     LiveInterface::Uploads => (&raw const context.uploads).cast(),
                     LiveInterface::Actions => {
                         // Members are kept from the first plugin that may ask.

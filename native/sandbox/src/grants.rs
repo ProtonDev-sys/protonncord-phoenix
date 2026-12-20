@@ -392,7 +392,7 @@ pub const KINDS: [Kind; 31] = [
     kind("read", "This PC", "Files", "Read these files"),
     kind("desktop:protected", "This PC", "Windows encryption", "Lock and unlock data with your Windows sign-in"),
     kind("environment", "This PC", "Environment", "Read these environment variables"),
-    kind("run", "This PC", "Programs", "Run these programs as you, outside the sandbox, and read what they print"),
+    kind("run", "This PC", "Programs", "Run these programs outside the sandbox, yours or copies it installs"),
     kind("security_key", "Devices", "Security key", "Sign in to these sites with your security key"),
     kind("usb", "Devices", "USB", "Use these USB devices"),
 ];

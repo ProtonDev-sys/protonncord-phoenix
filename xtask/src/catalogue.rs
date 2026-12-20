@@ -408,6 +408,18 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(240),
     action: Some(run_from_the_command_palette),
 }, Check {
+    // A Luau block typed in the test DM's message box comes out indented,
+    // with a suggestion picked from the list; nothing is sent.
+    folder: "tab-complete",
+    lines: &[
+        "[protonncord.tab-complete] active",
+        "text fields are read for plugins",
+        "showed the surface \"suggestions\"",
+    ],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(crate::code::tab_complete),
+}, Check {
     // Its page's Try it shows the scare, at 5% volume.
     folder: "jumpscare",
     lines: &[
