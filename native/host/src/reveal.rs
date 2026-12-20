@@ -329,15 +329,6 @@ fn resolve_digest(digest: [u8; 32], bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// The plaintext a row projection opened `envelope` (by its SHA-256) as,
-/// if it is still kept. Whose message that was is `replies.rs`'s to say.
-pub(crate) fn projected_text(envelope: &[u8; 32]) -> Option<zeroize::Zeroizing<String>> {
-    FAST_CACHE
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(envelope)
-        .map(|entry| zeroize::Zeroizing::new(entry.text.to_string()))
-}
 
 /// The decrypting plugin's label for `bytes`, an envelope: never the
 /// plaintext a projection opened it as.

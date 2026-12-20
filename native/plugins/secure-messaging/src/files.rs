@@ -192,6 +192,8 @@ fn opening_row(
     let cards = cached
         .and_then(|rows| opening_cards(bundle, rows, channel, detached))
         .or_else(|| history.and_then(|rows| opening_cards(bundle, rows, channel, detached)));
+    // The caption is the message's text; a detached text is not known yet.
+    let quote = detached.is_none().then(|| with_stickers(text.clone(), stickers));
     if detached.is_some() && text.is_empty() {
         text.push_str("Decrypting message…");
     } else if cards.is_none() {
@@ -200,7 +202,7 @@ fn opening_row(
         }
         text.push_str("Decrypting attachments…");
     }
-    row_json(&with_stickers(text, stickers), Some(cards.unwrap_or_default()), 0)
+    row_json(&with_stickers(text, stickers), quote.as_deref(), Some(cards.unwrap_or_default()), 0)
 }
 
 impl Shared {
@@ -243,7 +245,7 @@ impl Shared {
         match finished {
             Some(Finished::Opened { text: own, files, voice }) => {
                 let text = with_stickers(own.unwrap_or(text), stickers);
-                Some(row_json(&text, Some(files), if voice { 1 << 13 } else { 0 }))
+                Some(row_json(&text, Some(&text), Some(files), if voice { 1 << 13 } else { 0 }))
             }
             Some(Finished::Failed { altered }) => {
                 Some(failed_row(message, text, stickers, closed_noun(&bundle, detached), altered))
@@ -564,8 +566,11 @@ mod tests {
         ] {
             assert_eq!(retry_target(id), None);
         }
-        let normal: Value = serde_json::from_str(&row_json("hi", Some(Vec::new()), 0)).unwrap();
+        let normal: Value = serde_json::from_str(&row_json("hi", Some("hi"), Some(Vec::new()), 0)).unwrap();
         assert!(normal.get("menu").is_none());
+        assert_eq!(normal["quote"], "hi");
+        // A failed row is no text of the message: nothing quotes it.
+        assert!(altered.get("quote").is_none());
     }
 
     #[test]
