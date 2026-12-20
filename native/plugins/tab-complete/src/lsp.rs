@@ -98,7 +98,7 @@ impl Server {
             (Self::LuauLsp, "luau-lsp") => json!({
                 "platform": { "type": "roblox" },
                 "sourcemap": { "enabled": false },
-                "completion": { "enabled": true, "autocompleteEnd": false, "addParentheses": false, "imports": { "enabled": false } },
+                "completion": { "enabled": true, "autocompleteEnd": false, "addParentheses": true, "fillCallArguments": true, "imports": { "enabled": false } },
                 "diagnostics": { "workspace": false },
             }),
             _ => Value::Null,
@@ -117,6 +117,9 @@ pub struct Suggestion {
     /// What it is matched against what was typed.
     pub filter: String,
     pub sort: String,
+    /// What is typed with stops to fill in, when the server gave one,
+    /// such as a call with its arguments.
+    pub snippet: Option<String>,
 }
 
 /// Turns a snippet into its plain text: placeholders keep their default
@@ -174,10 +177,20 @@ pub fn suggestions(answer: &Value) -> Vec<Suggestion> {
         .take(300)
         .filter_map(|item| {
             let label = item["label"].as_str()?.trim().trim_start_matches('\u{2022}').trim().to_owned();
-            let snippet = item["insertTextFormat"].as_u64() == Some(2);
             let raw = item["textEdit"]["newText"].as_str().or(item["insertText"].as_str()).unwrap_or(&label);
-            let insert = if snippet { plain(raw) } else { raw.to_owned() };
-            if insert.is_empty() || insert.contains('\n') {
+            let snippet = (item["insertTextFormat"].as_u64() == Some(2) && raw.contains('$')).then(|| raw.to_owned());
+            let insert = match &snippet {
+                // A call: the name alone, for when its brackets are there.
+                Some(snippet) => {
+                    let text = plain(snippet);
+                    match text.find('(') {
+                        Some(bracket) if bracket > 0 && text[..bracket].chars().all(|c| c.is_alphanumeric() || c == '_') => text[..bracket].to_owned(),
+                        _ => text,
+                    }
+                }
+                None => raw.to_owned(),
+            };
+            if insert.is_empty() || raw.contains('\n') {
                 return None;
             }
             let detail = item["detail"].as_str().or(item["labelDetails"]["description"].as_str()).unwrap_or("");
@@ -188,6 +201,7 @@ pub fn suggestions(answer: &Value) -> Vec<Suggestion> {
                 sort: item["sortText"].as_str().unwrap_or(&label).to_owned(),
                 insert,
                 label,
+                snippet,
             })
         })
         .collect()
@@ -204,8 +218,7 @@ pub fn frame(message: &Value) -> Vec<u8> {
 /// Takes the whole messages off the front of `buffer`.
 pub fn unframe(buffer: &mut Vec<u8>) -> Vec<Value> {
     let mut out = Vec::new();
-    loop {
-        let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else { break };
+    while let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
         let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
         let length = head
             .lines()
@@ -293,7 +306,7 @@ impl Running {
                     "textDocument": {
                         "synchronization": { "didSave": false },
                         "completion": {
-                            "completionItem": { "snippetSupport": false, "documentationFormat": ["plaintext"] },
+                            "completionItem": { "snippetSupport": true, "documentationFormat": ["plaintext"] },
                             "contextSupport": true,
                         },
                     },
@@ -496,9 +509,12 @@ mod tests {
             { "label": "GetService", "kind": 2, "detail": "(self, name: string) -> Instance", "insertText": "GetService" },
             { "label": " vector", "kind": 7, "textEdit": { "newText": "vector", "range": {} }, "filterText": "vector" },
             { "label": "for", "kind": 15, "insertTextFormat": 2, "insertText": "for ${1:i} = 1, 10 do\n\t$0\nend" },
+            { "label": "FindFirstChild", "kind": 2, "insertTextFormat": 2, "insertText": "FindFirstChild(${1:name})$0" },
         ]});
         let found = suggestions(&answer);
-        assert_eq!(found.len(), 2, "many-line snippets are left out");
+        assert_eq!(found.len(), 3, "many-line snippets are left out");
+        assert_eq!((found[2].insert.as_str(), found[2].snippet.as_deref()), ("FindFirstChild", Some("FindFirstChild(${1:name})$0")));
+        assert_eq!(found[0].snippet, None);
         assert_eq!(found[0].kind, Kind::Method);
         assert_eq!(found[1].label, "vector");
         assert_eq!(found[1].insert, "vector");

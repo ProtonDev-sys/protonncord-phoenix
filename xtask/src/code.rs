@@ -1,7 +1,9 @@
 //! TabComplete's check (`plugin-check tab-complete`): in the test DM's
 //! message box, a Luau block typed with Tab, Shift+Tab and Enter comes out
-//! indented as an editor does it, and a suggestion is picked from the list
-//! with Tab. The text is read back through UI Automation (see uia.rs).
+//! indented as an editor does it, a suggestion is picked from the list
+//! with Tab, and a call's arguments are filled in one by one, Tab going
+//! from each to the next. The text is read back through UI Automation
+//! (see uia.rs).
 //! Nothing is sent: Enter is only pressed inside the block, and the box is
 //! emptied at the end.
 
@@ -17,15 +19,18 @@ const VK_RETURN: usize = 0x0D;
 const VK_SHIFT: usize = 0x10;
 const VK_CONTROL: usize = 0x11;
 const VK_BACK: usize = 0x08;
+const VK_END: usize = 0x23;
 
-/// Waits for the box to hold `wanted`, with the caret at its `|`.
+/// Waits for the box to hold `wanted`, with the caret at its `|`, or what
+/// is between its `«` and `»` selected.
 fn expect(message_box: &uia::MessageBox, wanted: &str, step: &str) -> Result {
-    let caret = wanted.find('|').map(|at| wanted[..at].encode_utf16().count());
-    let wanted = wanted.replacen('|', "", 1);
+    let units = |text: &str, mark: char| text.find(mark).map(|at| text[..at].replace(['«', '»', '|'], "").encode_utf16().count());
+    let caret = units(wanted, '|').map(|caret| (caret, caret)).or_else(|| units(wanted, '«').zip(units(wanted, '»')));
+    let wanted = wanted.replace(['|', '«', '»'], "");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let contents = message_box.contents()?;
-        let caret_right = caret.is_none_or(|caret| contents.start == caret && contents.end == caret);
+        let caret_right = caret.is_none_or(|(start, end)| contents.start == start && contents.end == end);
         if contents.text.replace('\r', "") == wanted && caret_right {
             println!("[{step}] {:?}", contents.text);
             return Ok(());
@@ -84,9 +89,12 @@ fn type_a_block(phoenix: &Phoenix, window: windows::Win32::Foundation::HWND, mes
     logged(phoenix, before, "showed the surface \"suggestions\"")?;
     thread::sleep(Duration::from_millis(400));
     screen::capture(window)?.save(&captures.join("tab-complete-suggestions.bmp"));
+    // `print` takes any number of values: the caret goes between its
+    // brackets.
     screen::press_key(window, VK_TAB, 0x0F);
-    expect(message_box, "```lua\nif x then\n    print|\nend", "suggestion")?;
-    screen::type_text(window, "(x)");
+    expect(message_box, "```lua\nif x then\n    print(|)\nend", "suggestion")?;
+    screen::type_text(window, "x");
+    screen::press_key(window, VK_END, 0x4F);
     expect(message_box, "```lua\nif x then\n    print(x)|\nend", "call")?;
     // Enter keeps the depth; Tab goes a level in, Shift+Tab back.
     screen::press_key(window, VK_RETURN, 0x1C);
@@ -95,10 +103,36 @@ fn type_a_block(phoenix: &Phoenix, window: windows::Win32::Foundation::HWND, mes
     expect(message_box, "```lua\nif x then\n    print(x)\n        |\nend", "tab")?;
     screen::press_with_key_state(window, &[VK_SHIFT], VK_TAB, 0x0F)?;
     expect(message_box, "```lua\nif x then\n    print(x)\n    |\nend", "shift+tab")?;
+    // A call with its arguments to fill in: each is selected in turn, to
+    // type over, and Tab goes on to the next, then past the brackets.
+    let before = phoenix.log().len();
+    screen::type_text(window, "math.cla");
+    logged(phoenix, before, "showed the surface \"suggestions\"")?;
+    thread::sleep(Duration::from_millis(400));
+    screen::capture(window)?.save(&captures.join("tab-complete-signature.bmp"));
+    screen::press_key(window, VK_TAB, 0x0F);
+    let call = "```lua\nif x then\n    print(x)\n    math.clamp";
+    expect(message_box, &format!("{call}(«x», min, max)\nend"), "arguments")?;
+    screen::type_text(window, "1");
+    expect(message_box, &format!("{call}(1|, min, max)\nend"), "first argument")?;
+    screen::press_key(window, VK_TAB, 0x0F);
+    expect(message_box, &format!("{call}(1, «min», max)\nend"), "second argument")?;
+    screen::type_text(window, "2");
+    screen::press_key(window, VK_TAB, 0x0F);
+    expect(message_box, &format!("{call}(1, 2, «max»)\nend"), "third argument")?;
+    screen::press_with_key_state(window, &[VK_SHIFT], VK_TAB, 0x0F)?;
+    expect(message_box, &format!("{call}(1, «2», max)\nend"), "back an argument")?;
+    screen::press_key(window, VK_TAB, 0x0F);
+    expect(message_box, &format!("{call}(1, 2, «max»)\nend"), "on again")?;
+    screen::type_text(window, "3");
+    screen::press_key(window, VK_TAB, 0x0F);
+    expect(message_box, &format!("{call}(1, 2, 3)|\nend"), "arguments filled in")?;
     // A table's brace opens a level too, with no end.
+    screen::press_key(window, VK_RETURN, 0x1C);
+    expect(message_box, "```lua\nif x then\n    print(x)\n    math.clamp(1, 2, 3)\n    |\nend", "next line")?;
     screen::type_text(window, "local t = {");
     screen::press_key(window, VK_RETURN, 0x1C);
-    expect(message_box, "```lua\nif x then\n    print(x)\n    local t = {\n        |\nend", "brace")?;
+    expect(message_box, "```lua\nif x then\n    print(x)\n    math.clamp(1, 2, 3)\n    local t = {\n        |\nend", "brace")?;
     screen::capture(window)?.save(&captures.join("tab-complete-block.bmp"));
     Ok(())
 }

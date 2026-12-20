@@ -3,6 +3,10 @@
 
 use crate::{
     blocks::{Block, Language, blocks},
+    declared::{Declared, declared},
+    highlight::{Role, highlight},
+    signatures::signature,
+    snippet,
     text::{is_word, line_start, word_start},
     words::{self, Kind},
 };
@@ -94,6 +98,9 @@ pub struct Item {
     pub filter: String,
     /// The order a language server gave, when one did.
     pub sort: String,
+    /// What is typed when it is picked, with stops to fill in, such as a
+    /// call's arguments: `print(${1:value})$0`. `insert` without one.
+    pub snippet: Option<String>,
 }
 
 impl Item {
@@ -105,6 +112,77 @@ impl Item {
             detail: detail.to_owned(),
             filter: label.to_owned(),
             sort: String::new(),
+            snippet: None,
+        }
+    }
+
+    /// A function's or method's signature, and its call to fill in, from
+    /// those the plugin knows, if it has none yet.
+    pub fn signed(mut self, language: Language, context: &Context) -> Self {
+        let (object, separator) = match context.place {
+            Place::Member => (context.object.as_str(), context.separator),
+            _ => ("", ""),
+        };
+        if matches!(self.kind, Kind::Function | Kind::Method)
+            && self.snippet.is_none()
+            && let Some(signature) = signature(language, object, separator, &self.label)
+        {
+            if self.detail.is_empty() {
+                self.detail = shown_signature(&signature.parameters, signature.returns);
+            }
+            self.snippet = Some(snippet::call(&self.label, &signature.parameters, language));
+        }
+        self
+    }
+
+    fn declared(declared: &Declared, language: Language) -> Self {
+        let mut item = Self::known(&declared.name, declared.kind, &declared.detail());
+        if let Some(parameters) = &declared.parameters {
+            item.snippet = Some(snippet::call(&declared.name, parameters, language));
+        }
+        item
+    }
+}
+
+/// `(a: number, b): string`, as the list shows a signature.
+fn shown_signature(parameters: &[String], returns: &str) -> String {
+    if returns.is_empty() { format!("({})", parameters.join(", ")) } else { format!("({}): {returns}", parameters.join(", ")) }
+}
+
+/// What the message itself holds that is worth suggesting: what its code
+/// declares, and its other words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Message {
+    pub declared: Vec<Declared>,
+    pub words: Vec<String>,
+}
+
+impl Message {
+    pub fn read(text: &str, language_of: impl Fn(&Block) -> Option<Language> + Copy, language: Language, typing: usize) -> Self {
+        let mut found: Vec<Declared> = Vec::new();
+        for block in blocks(text).iter().filter(|block| language_of(block) == Some(language)) {
+            for one in declared(&text[block.start..block.end], language) {
+                if !found.iter().any(|other| other.name == one.name && other.object == one.object) {
+                    found.push(one);
+                }
+            }
+        }
+        Self { declared: found, words: message_words(text, language_of, language, typing) }
+    }
+
+    /// What it adds to the suggestions for `context`, that `items` does not
+    /// have already.
+    pub fn add_to(&self, items: &mut Vec<Item>, context: &Context, language: Language) {
+        let object = (context.place == Place::Member).then_some(context.object.as_str());
+        for declared in &self.declared {
+            if declared.object.as_deref() == object && !items.iter().any(|item| item.label == declared.name) {
+                items.push(Item::declared(declared, language));
+            }
+        }
+        for word in &self.words {
+            if !items.iter().any(|item| item.label == *word) {
+                items.push(Item::known(word, Kind::Word, ""));
+            }
         }
     }
 }
@@ -137,23 +215,19 @@ pub fn message_words(text: &str, language_of: impl Fn(&Block) -> Option<Language
 }
 
 /// What the plugin itself suggests for `context`: the language's own
-/// words, and the message's.
-pub fn known(language: Language, context: &Context, message: &[String]) -> Vec<Item> {
-    let from = |list: Vec<words::Known>, detail: &str| -> Vec<Item> {
-        list.into_iter().map(|(label, kind)| Item::known(label, kind, detail)).collect()
+/// words, with the signatures it knows, and the message's.
+pub fn known(language: Language, context: &Context, message: &Message) -> Vec<Item> {
+    let from = |list: Vec<words::Known>| -> Vec<Item> {
+        list.into_iter().map(|(label, kind)| Item::known(label, kind, "").signed(language, context)).collect()
     };
     let mut items = match context.place {
-        Place::Service => from(words::services(), ""),
-        Place::Header => from(words::headers(language), ""),
-        Place::Member => from(words::members(language, &context.object, context.separator), ""),
-        Place::Code => from(words::globals(language), ""),
+        Place::Service => from(words::services()),
+        Place::Header => from(words::headers(language)),
+        Place::Member => from(words::members(language, &context.object, context.separator)),
+        Place::Code => from(words::globals(language)),
     };
     if matches!(context.place, Place::Code | Place::Member) {
-        for word in message {
-            if !items.iter().any(|item| item.label == *word) {
-                items.push(Item::known(word, Kind::Word, ""));
-            }
-        }
+        message.add_to(&mut items, context, language);
     }
     items
 }
@@ -225,6 +299,8 @@ const ROWS: usize = 8;
 /// size.
 const ROW: f32 = 30.0;
 const WIDTH: f32 = 340.0;
+/// The widest it grows, for long signatures.
+const MOST_WIDTH: f32 = 560.0;
 const INSET: f32 = 5.0;
 /// Where a label starts in its row.
 const LABEL: f32 = 10.0;
@@ -233,6 +309,32 @@ const MARGIN: f32 = 14.0;
 /// How far one character of code goes in the message box, at Phoenix's own
 /// text size: gg sans mono at 14 pixels.
 const CODE_ADVANCE: f32 = 8.1;
+/// Between a label and its detail.
+const GAP: f32 = 16.0;
+
+/// `detail` coloured, cut to `fits` characters with an ellipsis.
+fn shortened(detail: &str, fits: usize) -> Vec<(String, Role)> {
+    let pieces = highlight(detail);
+    let length: usize = pieces.iter().map(|(piece, _)| piece.chars().count()).sum();
+    if length <= fits {
+        return pieces;
+    }
+    if fits < 4 {
+        return Vec::new();
+    }
+    let mut left = fits - 1;
+    let mut out: Vec<(String, Role)> = Vec::new();
+    for (piece, role) in pieces {
+        if left == 0 {
+            break;
+        }
+        let kept: String = piece.chars().take(left).collect();
+        left -= kept.chars().count();
+        out.push((kept, role));
+    }
+    out.push(("\u{2026}".to_owned(), Role::Punctuation));
+    out
+}
 
 /// The list shown: what it suggests, which row is picked, and the word it
 /// completes.
@@ -312,8 +414,24 @@ impl Menu {
         (ROW * self.look.scale).round()
     }
 
+    /// Wide enough for the longest label and its detail among those
+    /// shown, between `WIDTH` and `MOST_WIDTH`: the same while the list is
+    /// gone through, so it does not jump.
     fn width(&self) -> f32 {
-        (WIDTH * self.look.scale).round()
+        let scale = self.look.scale;
+        let (advance, detail_advance) = (CODE_ADVANCE * scale, CODE_ADVANCE * 12.0 / 14.0 * scale);
+        let needed = self
+            .shown
+            .iter()
+            .map(|item| {
+                let detail = item.detail.chars().count() as f32 * detail_advance;
+                item.label.chars().count() as f32 * advance + if detail > 0.0 { GAP + detail } else { 0.0 }
+            })
+            .fold(0.0, f32::max)
+            // A character spare, so that no label is cut by a rounding.
+            + advance
+            + (INSET + LABEL) * 2.0;
+        needed.clamp(WIDTH * scale, MOST_WIDTH * scale).round()
     }
 
     fn margin(&self) -> f32 {
@@ -378,17 +496,23 @@ impl Menu {
         let typed = self.context.typed.as_str();
         let size = 14.0 * look.scale;
         let detail_size = 12.0 * look.scale;
+        let advance = CODE_ADVANCE * look.scale;
+        let detail_advance = CODE_ADVANCE * detail_size / 14.0;
         let inner = list - INSET * 2.0;
         for (at, item) in self.shown.iter().enumerate().skip(self.top).take(ROWS) {
             let y = margin + INSET + (at - self.top) as f32 * row;
             if at == self.selected {
                 drawing.rect(margin + INSET, y, inner, row, (radius - INSET).max(3.0).min(row / 2.0), &look.selected);
             }
-            // The detail, such as a function's signature from a language
-            // server, takes at most two fifths of the row, right-aligned.
-            let detail = if item.detail.is_empty() { 0.0 } else { (inner * 0.4).round() };
+            // The detail, a signature or a type, right-aligned in what
+            // the label leaves, and never less than a third of the row.
             let label_x = margin + INSET + LABEL;
-            let label_width = inner - LABEL * 2.0 - detail - if detail > 0.0 { 8.0 } else { 0.0 };
+            let room = inner - LABEL * 2.0;
+            let needed = item.label.chars().count() as f32 * advance + GAP;
+            let fits = ((room - needed).max(room / 3.0) / detail_advance).floor() as usize;
+            let detail = shortened(&item.detail, fits);
+            let detail_width = detail.iter().map(|(piece, _)| piece.chars().count()).sum::<usize>() as f32 * detail_advance;
+            let label_width = room - if detail_width > 0.0 { detail_width + GAP } else { 0.0 };
             drawing.text(
                 Text::new(&item.label, label_x, y, label_width, row).font("code").size(size).color(look.kind(item.kind)).valign(Align::Center),
             );
@@ -401,14 +525,18 @@ impl Menu {
             {
                 drawing.text(Text::new(start, label_x, y, label_width, row).font("code").size(size).color(&look.strong).valign(Align::Center));
             }
-            if detail > 0.0 {
+            // In the code font, each piece coloured as code colours it.
+            let mut x = margin + INSET + inner - LABEL - detail_width;
+            for (piece, role) in &detail {
+                let width = piece.chars().count() as f32 * detail_advance;
                 drawing.text(
-                    Text::new(&item.detail, margin + INSET + inner - LABEL - detail, y, detail, row)
+                    Text::new(piece, x, y, width + detail_advance, row)
+                        .font("code")
                         .size(detail_size)
-                        .color(&look.muted)
-                        .align(Align::End)
+                        .color(look.role(*role))
                         .valign(Align::Center),
                 );
+                x += width;
             }
         }
         // Where the rows shown are among all of them.
@@ -473,6 +601,36 @@ mod tests {
     }
 
     #[test]
+    fn calls_come_with_their_signatures() {
+        let text = "```lua\nlocal function test(a: number, b) return true end\nlocal part = Instance.new(\"Part\")\nte";
+        let message = Message::read(text, |block| Some(Language::named(&block.word)), Language::Luau, text.len());
+        let context = context_at(&format!("{text}|"), Language::Luau);
+        let items = known(Language::Luau, &context, &message);
+        let test = items.iter().find(|item| item.label == "test").expect("declared");
+        assert_eq!(
+            (test.kind, test.detail.as_str(), test.snippet.as_deref()),
+            (Kind::Function, "(a: number, b)", Some("test(${1:a}, ${2:b})$0"))
+        );
+        let part = items.iter().find(|item| item.label == "part").expect("declared");
+        assert_eq!((part.kind, part.detail.as_str(), part.snippet.as_deref()), (Kind::Variable, "Part", None));
+        let print = items.iter().find(|item| item.label == "print").expect("global");
+        assert!(print.snippet.is_some() && print.detail.starts_with('('), "{print:?}");
+        // A method's signature, after its object.
+        let members = known(Language::Luau, &context_at("```lua\ngame:GetSer|", Language::Luau), &Message::default());
+        let service = members.iter().find(|item| item.label == "GetService").expect("method");
+        assert!(service.snippet.as_deref().is_some_and(|snippet| snippet.starts_with("GetService(${1:")), "{service:?}");
+    }
+
+    #[test]
+    fn signatures_are_cut_to_fit() {
+        let all = shortened("(a: number, b): string", 40);
+        assert_eq!(all.iter().map(|(piece, _)| piece.as_str()).collect::<String>(), "(a: number, b): string");
+        let cut = shortened("(a: number, b): string", 8);
+        assert_eq!(cut.iter().map(|(piece, _)| piece.as_str()).collect::<String>(), "(a: num\u{2026}");
+        assert!(shortened("(a: number)", 2).is_empty());
+    }
+
+    #[test]
     fn message_words_are_collected() {
         let text = "```lua\nlocal playerCount = 0\nplayerC\n```\n```py\npython_only = 1\n```";
         let typing = text.find("playerC\n").unwrap() + 7;
@@ -515,5 +673,18 @@ mod tests {
         assert!((placed.y + placed.height - MARGIN - 494.0).abs() < 0.01, "{placed:?}");
         let placed = menu.placement((100.0, 500.0, 600.0, 60.0), 70);
         assert!((placed.x - (100.0 + 600.0 - WIDTH - MARGIN)).abs() < 0.01, "{placed:?}");
+    }
+
+    #[test]
+    fn the_list_widens_for_signatures() {
+        let context = || Context { place: Place::Code, start: 0, typed: "cl".into(), object: String::new(), separator: "" };
+        let short = Menu::new(vec![Item::known("clamp", Kind::Function, "(x)")], context(), Look::default());
+        assert_eq!(short.width(), WIDTH);
+        let long = "(x: number, min: number, max: number): number";
+        let wide = Menu::new(vec![Item::known("clamp", Kind::Function, long)], context(), Look::default());
+        assert!(wide.width() > WIDTH && wide.width() <= MOST_WIDTH, "{}", wide.width());
+        // All of it fits, uncut.
+        let room = wide.width() - (INSET + LABEL) * 2.0 - 5.0 * CODE_ADVANCE - GAP;
+        assert_eq!(shortened(long, (room / (CODE_ADVANCE * 12.0 / 14.0)).floor() as usize).len(), highlight(long).len());
     }
 }

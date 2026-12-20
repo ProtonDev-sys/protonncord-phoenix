@@ -761,7 +761,7 @@ fn moves(stops: &[usize], from: usize, to: usize) -> usize {
 /// selected; `from..to` is replaced with `typed`, and the caret ends at
 /// `caret`. Selections are made from the caret leftwards, so the caret is
 /// first put at `to`.
-fn strokes(text: &[u16], selection: (usize, usize), (from, to): (usize, usize), typed: &str, caret: usize) -> Vec<Stroke> {
+fn strokes(text: &[u16], selection: (usize, usize), (from, to): (usize, usize), typed: &str, caret: usize, select: usize) -> Vec<Stroke> {
     let stops = caret_stops(text);
     let mut out = Vec::new();
     let (start, end) = selection;
@@ -804,6 +804,9 @@ fn strokes(text: &[u16], selection: (usize, usize), (from, to): (usize, usize), 
     } else {
         out.extend(std::iter::repeat_n(Stroke::Key { code: VK_LEFT, shift: false }, moves(&stops, caret, landed)));
     }
+    // What is left selected after the caret, such as an argument to type
+    // over.
+    out.extend(std::iter::repeat_n(Stroke::Key { code: VK_RIGHT, shift: true }, moves(&stops, caret, caret + select)));
     out
 }
 
@@ -891,7 +894,7 @@ fn settle(reader: &Reader, done: impl Fn(&Field) -> bool) -> Option<Field> {
 /// An edit a plugin asked for.
 #[derive(Debug, PartialEq)]
 enum Asked {
-    Replace { version: u64, from: usize, to: usize, text: String, caret: usize },
+    Replace { version: u64, from: usize, to: usize, text: String, caret: usize, select: usize },
     Press { version: u64, key: Key },
 }
 
@@ -907,7 +910,7 @@ fn parse_edit(json: &str) -> Result<Asked, &'static str> {
         let key = Key::parse(press.as_str().ok_or("the key is not text")?)?;
         return Ok(Asked::Press { version, key });
     }
-    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "version" | "start" | "end" | "text" | "caret")) {
+    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "version" | "start" | "end" | "text" | "caret" | "select")) {
         let _ = key;
         return Err("the edit has something the host does not know");
     }
@@ -919,7 +922,11 @@ fn parse_edit(json: &str) -> Result<Asked, &'static str> {
     if from > to {
         return Err("the start is after the end");
     }
-    Ok(Asked::Replace { version, from, to, text: text.to_owned(), caret })
+    let select = match object.get("select") {
+        Some(select) => select.as_u64().ok_or("the selection is not a number")? as usize,
+        None => 0,
+    };
+    Ok(Asked::Replace { version, from, to, text: text.to_owned(), caret, select })
 }
 
 /// Makes an edit the plugin asked for, on the reading thread, with the
@@ -946,7 +953,7 @@ fn run_edit(reader: &Reader, request: &str, version: u64, field: Option<Field>) 
             }
             if post(&[stroke], |stroke| matches!(stroke, Stroke::Key { shift: true, .. })) { OK } else { ERROR }
         }
-        Asked::Replace { version: asked, from, to, text, caret } => {
+        Asked::Replace { version: asked, from, to, text, caret, select } => {
             if asked != version {
                 return CONFLICT;
             }
@@ -956,30 +963,34 @@ fn run_edit(reader: &Reader, request: &str, version: u64, field: Option<Field>) 
             let mut expected: Vec<u16> = field.text[..from].to_vec();
             expected.extend(text.encode_utf16());
             expected.extend_from_slice(&field.text[to..]);
-            if caret > expected.len() {
+            let selected = caret.saturating_add(select);
+            if selected > expected.len() {
                 return INVALID_ARGUMENT;
             }
-            let keys = strokes(&field.text, (field.start, field.end), (from, to), &text, caret);
+            let keys = strokes(&field.text, (field.start, field.end), (from, to), &text, caret, select);
             if keys.len() > 8192 {
                 return INVALID_ARGUMENT;
             }
             if !post(&keys, |stroke| matches!(stroke, Stroke::Key { shift: true, .. })) {
                 return ERROR;
             }
-            let shown = settle(reader, |now| now.text == expected && now.start == caret && now.end == caret);
+            let shown = settle(reader, |now| now.text == expected && now.start == caret && now.end == selected);
             match shown {
-                Some(now) if now.text == expected && now.start == caret && now.end == caret => {
+                Some(now) if now.text == expected && now.start == caret && now.end == selected => {
                     note(Some(now));
                     OK
                 }
                 Some(now) if now.text == expected && now.start == now.end => {
-                    // The text is right and the caret is off: move it once.
+                    // The text is right and the caret is off: move it once,
+                    // and select again.
                     let stops = caret_stops(&now.text);
                     let code = if caret > now.start { VK_RIGHT } else { VK_LEFT };
-                    let fix = vec![Stroke::Key { code, shift: false }; moves(&stops, now.start, caret)];
-                    post(&fix, |_| false);
-                    let now = settle(reader, |now| now.start == caret && now.end == caret);
-                    let right = now.as_ref().is_some_and(|now| now.text == expected && now.start == caret);
+                    let (low, high) = (now.start.min(caret), now.start.max(caret));
+                    let mut fix = vec![Stroke::Key { code, shift: false }; moves(&stops, low, high)];
+                    fix.extend(std::iter::repeat_n(Stroke::Key { code: VK_RIGHT, shift: true }, moves(&stops, caret, selected)));
+                    post(&fix, |stroke| matches!(stroke, Stroke::Key { shift: true, .. }));
+                    let now = settle(reader, |now| now.start == caret && now.end == selected);
+                    let right = now.as_ref().is_some_and(|now| now.text == expected && now.start == caret && now.end == selected);
                     note(now);
                     if right { OK } else { ERROR }
                 }
@@ -1045,14 +1056,14 @@ mod tests {
     fn an_edit_is_typed_where_it_goes() {
         let text = wide("local x = 1\n");
         // Typing at the caret: just the characters.
-        assert_eq!(strokes(&text, (12, 12), (12, 12), "ab", 14), [Stroke::Char(97), Stroke::Char(98)]);
+        assert_eq!(strokes(&text, (12, 12), (12, 12), "ab", 14, 0), [Stroke::Char(97), Stroke::Char(98)]);
         // Completing "lo" to "local" with the caret after "lo".
         let text = wide("lo");
-        let keys = strokes(&text, (2, 2), (0, 2), "local", 5);
+        let keys = strokes(&text, (2, 2), (0, 2), "local", 5, 0);
         assert_eq!(&keys[..2], [Stroke::Key { code: VK_LEFT, shift: true }; 2]);
         assert_eq!(keys.len(), 2 + 5);
         // A new line is Shift+Enter, and the caret goes back inside "()".
-        let keys = strokes(&wide("f("), (2, 2), (2, 2), "\n)", 3);
+        let keys = strokes(&wide("f("), (2, 2), (2, 2), "\n)", 3, 0);
         assert_eq!(
             keys,
             [Stroke::Key { code: VK_RETURN, shift: true }, Stroke::Char(41), Stroke::Key { code: VK_LEFT, shift: false }]
@@ -1060,21 +1071,33 @@ mod tests {
         // Removing the indent at the start of a line while the caret is
         // later in it: the caret goes to the end of the indent first.
         let text = wide("x\n    y()");
-        let keys = strokes(&text, (9, 9), (2, 6), "", 2 + 3);
+        let keys = strokes(&text, (9, 9), (2, 6), "", 2 + 3, 0);
         let lefts = keys.iter().take_while(|key| **key == Stroke::Key { code: VK_LEFT, shift: false }).count();
         assert_eq!(lefts, 3);
         assert_eq!(keys[lefts..lefts + 4], [Stroke::Key { code: VK_LEFT, shift: true }; 4]);
         assert_eq!(keys[lefts + 4], Stroke::Key { code: VK_BACK, shift: false });
         assert_eq!(keys[lefts + 5..], [Stroke::Key { code: VK_RIGHT, shift: false }; 3]);
         // Typing over the selection as it is.
-        assert_eq!(strokes(&wide("abc"), (0, 3), (0, 3), "z", 1), [Stroke::Char(122)]);
+        assert_eq!(strokes(&wide("abc"), (0, 3), (0, 3), "z", 1, 0), [Stroke::Char(122)]);
+        // A call with its argument selected: typed, back to the argument,
+        // then Shift+Right over it.
+        let keys = strokes(&wide("pri"), (3, 3), (0, 3), "print(x)", 6, 1);
+        assert_eq!(keys[keys.len() - 3..], [
+            Stroke::Key { code: VK_LEFT, shift: false },
+            Stroke::Key { code: VK_LEFT, shift: false },
+            Stroke::Key { code: VK_RIGHT, shift: true },
+        ]);
     }
 
     #[test]
     fn edits_are_read_strictly() {
         assert_eq!(
             parse_edit(r#"{"version":3,"start":1,"end":2,"text":"a\nb","caret":4}"#),
-            Ok(Asked::Replace { version: 3, from: 1, to: 2, text: "a\nb".into(), caret: 4 })
+            Ok(Asked::Replace { version: 3, from: 1, to: 2, text: "a\nb".into(), caret: 4, select: 0 })
+        );
+        assert_eq!(
+            parse_edit(r#"{"version":3,"start":0,"end":0,"text":"f(a)","caret":2,"select":1}"#),
+            Ok(Asked::Replace { version: 3, from: 0, to: 0, text: "f(a)".into(), caret: 2, select: 1 })
         );
         assert!(matches!(parse_edit(r#"{"version":3,"press":"Tab"}"#), Ok(Asked::Press { version: 3, .. })));
         for bad in [

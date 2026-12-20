@@ -80,12 +80,16 @@ pub struct ComposerEdit<'a> {
     pub end: usize,
     pub text: &'a str,
     pub caret: usize,
+    /// How many code units after the caret are left selected, so what is
+    /// typed next replaces them, as an argument filled in for the user is.
+    pub select: usize,
 }
 
 impl ComposerEdit<'_> {
     pub fn json(&self) -> String {
+        let select = if self.select > 0 { format!(r#","select":{}"#, self.select) } else { String::new() };
         format!(
-            r#"{{"version":{},"start":{},"end":{},"text":{},"caret":{}}}"#,
+            r#"{{"version":{},"start":{},"end":{},"text":{},"caret":{}{select}}}"#,
             self.version,
             self.start,
             self.end,
@@ -213,8 +217,10 @@ mod tests {
 
     #[test]
     fn edits_are_json() {
-        let edit = ComposerEdit { version: 7, start: 1, end: 3, text: "a\n\"b\"", caret: 6 };
+        let edit = ComposerEdit { version: 7, start: 1, end: 3, text: "a\n\"b\"", caret: 6, select: 0 };
         assert_eq!(edit.json(), r#"{"version":7,"start":1,"end":3,"text":"a\n\"b\"","caret":6}"#);
+        let edit = ComposerEdit { version: 7, start: 0, end: 0, text: "f(a)", caret: 2, select: 1 };
+        assert_eq!(edit.json(), r#"{"version":7,"start":0,"end":0,"text":"f(a)","caret":2,"select":1}"#);
         assert_eq!(press_json(2, "Tab"), r#"{"version":2,"press":"Tab"}"#);
     }
 }

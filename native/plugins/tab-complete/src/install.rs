@@ -18,8 +18,11 @@ pub const ROBLOX_DOCS: &str = "api-docs.json";
 const ROBLOX_TYPES_URL: &str = "https://luau-lsp.pages.dev/type-definitions/globalTypes.None.d.luau";
 const ROBLOX_DOCS_URL: &str = "https://luau-lsp.pages.dev/api-docs/en-us.json";
 
+/// A GitHub repository, and which of its release's files is for Windows.
+type Release = (&'static str, fn(&str) -> bool);
+
 /// Where a server's release is, and which of its files is for Windows.
-fn release(server: Server) -> Option<(&'static str, fn(&str) -> bool)> {
+fn release(server: Server) -> Option<Release> {
     match server {
         Server::LuauLsp => Some(("JohnnyMorganz/luau-lsp", |name| name == "luau-lsp-win64.zip")),
         Server::Clangd => Some(("clangd/clangd", |name| name.starts_with("clangd-windows-") && name.ends_with(".zip"))),

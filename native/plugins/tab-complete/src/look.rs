@@ -3,7 +3,7 @@
 //! Phoenix's menus in Discord's themes and in every theme of the user's.
 //! A suggestion is coloured as a code block colours that kind of code.
 
-use crate::words::Kind;
+use crate::{highlight::Role, words::Kind};
 use protoncord_phoenix_api::Host;
 use serde_json::Value;
 
@@ -134,6 +134,17 @@ impl Look {
             Kind::Constant => &self.constant,
             Kind::Snippet => &self.snippet,
             Kind::Word => &self.text,
+        }
+    }
+
+    /// The colour a piece of a signature is drawn in.
+    pub fn role(&self, role: Role) -> &str {
+        match role {
+            Role::Name => &self.variable,
+            Role::Type => &self.kind_type,
+            Role::Keyword => &self.keyword,
+            Role::Value => &self.constant,
+            Role::Punctuation => &self.muted,
         }
     }
 }

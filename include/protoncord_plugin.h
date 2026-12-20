@@ -1349,7 +1349,8 @@ typedef struct pc_shortcuts_api_v1 {
  * is not given those while a field has the keyboard. edit (messages:
  * rewrite, within a few seconds of the plugin's key or a click on something
  * of the plugin's) takes {"version", "start", "end", "text", "caret"},
- * replacing start..end with text and putting the caret at caret, or
+ * replacing start..end with text and putting the caret at caret, with
+ * "select" code units after it selected if that is given, or
  * {"version", "press": key}, giving Phoenix a key the plugin took; it
  * types, and returns once the field shows it: PC_CONFLICT when the text
  * changed since version, PC_NOT_FOUND when no field has the keyboard,

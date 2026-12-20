@@ -13,10 +13,14 @@
 mod blocks;
 mod complete;
 mod config;
+mod declared;
+mod highlight;
 mod indent;
 mod install;
 mod look;
 mod lsp;
+mod signatures;
+mod snippet;
 mod text;
 mod words;
 
@@ -73,6 +77,58 @@ struct State {
     /// Whether one of the plugin's edits is being typed: the states on
     /// the way are not the user's typing.
     editing: bool,
+    /// A call's arguments being filled in, which Tab goes between.
+    snippet: Option<Session>,
+}
+
+/// A snippet being filled in: its stops, as byte ranges of the field's
+/// text, the one being filled, and the text they are for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Session {
+    stops: Vec<(usize, usize)>,
+    at: usize,
+    text: String,
+}
+
+impl Session {
+    /// Follows the field to `now`. A change inside the stop being filled
+    /// moves the stops after it; one anywhere else ends the session, as
+    /// does one that cannot be told.
+    fn follow(&mut self, now: &str) -> bool {
+        let old = self.text.as_str();
+        if old == now {
+            return true;
+        }
+        let prefix = old.char_indices().zip(now.chars()).find(|((_, a), b)| a != b).map_or(old.len().min(now.len()), |((at, _), _)| at);
+        let most = old.len().min(now.len()) - prefix;
+        let mut suffix = 0;
+        for (a, b) in old.chars().rev().zip(now.chars().rev()) {
+            if a != b || suffix + a.len_utf8() > most {
+                break;
+            }
+            suffix += a.len_utf8();
+        }
+        let (from, to) = (prefix, old.len() - suffix);
+        let (start, end) = self.stops[self.at];
+        if from < start || to > end {
+            return false;
+        }
+        let moved = |at: usize| (at as isize + now.len() as isize - old.len() as isize).max(0) as usize;
+        for (index, stop) in self.stops.iter_mut().enumerate() {
+            if index == self.at {
+                stop.1 = moved(stop.1);
+            } else {
+                if stop.0 >= to && stop.0 > from {
+                    stop.0 = moved(stop.0);
+                }
+                if stop.1 >= to && stop.1 > from {
+                    stop.1 = moved(stop.1);
+                }
+            }
+        }
+        self.text = now.to_owned();
+        true
+    }
 }
 
 /// Suggestions to find, for the field as it was.
@@ -222,12 +278,16 @@ impl Shared {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = std::mem::replace(&mut state.field, field.clone());
         let Some(field) = field else {
+            state.snippet = None;
             self.close(&mut state);
             return;
         };
         let place = self.place(&field);
         if state.editing {
             return;
+        }
+        if state.snippet.as_mut().is_some_and(|session| !session.follow(&field.text)) {
+            state.snippet = None;
         }
         if place.is_none() || !field.collapsed() || field.version == state.own {
             self.close(&mut state);
@@ -311,6 +371,25 @@ impl Shared {
             self.press(&field, key);
             return;
         };
+        if matches!(key, "Tab" | "Shift+Tab")
+            && let Some(mut session) = state.snippet.take()
+            && session.follow(&field.text)
+            && field.start >= session.stops[session.at].0
+            && field.end <= session.stops[session.at].1
+        {
+            let next = if key == "Tab" { session.at + 1 } else { session.at.saturating_sub(1) };
+            let (start, end) = session.stops[next];
+            // The last stop is where the caret ends: the session with it.
+            if next + 1 < session.stops.len() {
+                session.at = next;
+                state.snippet = Some(session);
+            }
+            self.close(&mut state);
+            drop(state);
+            let change = Change { start: field.end, end: field.end, text: String::new(), caret: start };
+            self.apply(&field, &change, end - start);
+            return;
+        }
         let setup = self.config().setup(language).clone();
         let style = Style { width: setup.width, close_luau: setup.close_end };
         let change = match key {
@@ -326,7 +405,7 @@ impl Shared {
         self.close(&mut state);
         drop(state);
         if let Some(change) = change {
-            self.apply(&field, &change);
+            self.apply(&field, &change, 0);
         }
     }
 
@@ -339,11 +418,14 @@ impl Shared {
         }
     }
 
-    /// Makes `change` to the field as it was.
-    fn apply(&self, field: &Field, change: &Change) {
+    /// Makes `change` to the field as it was, leaving `select` bytes after
+    /// the caret selected.
+    fn apply(&self, field: &Field, change: &Change, select: usize) {
         let Ok(composer) = self.host.composer() else { return };
         let (start, end, caret) = change.units(&field.text);
-        let edit = ComposerEdit { version: field.version, start, end, text: &change.text, caret };
+        let after = change.apply(&field.text);
+        let select = text::units(&after, change.caret + select) - caret;
+        let edit = ComposerEdit { version: field.version, start, end, text: &change.text, caret, select };
         self.state.lock().unwrap_or_else(PoisonError::into_inner).editing = true;
         match composer.edit(&edit) {
             Ok(()) => {}
@@ -355,6 +437,9 @@ impl Shared {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.editing = false;
         if let Some(now) = now {
+            if state.snippet.as_mut().is_some_and(|session| !session.follow(&now.text)) {
+                state.snippet = None;
+            }
             state.own = now.version;
             let in_block = self.place(&now).is_some();
             state.field = Some(now);
@@ -376,8 +461,27 @@ impl Shared {
         if menu.start > caret || !field.collapsed() {
             return;
         }
-        let change = Change { start: menu.start, end: caret, text: item.insert.clone(), caret: menu.start + item.insert.len() };
-        self.apply(&field, &change);
+        // A call is typed with its arguments to fill in, unless its
+        // brackets are there already.
+        let snippet = item.snippet.as_deref().filter(|_| !field.text[caret..].starts_with('('));
+        let (text, stops) = match snippet {
+            Some(snippet) => {
+                let expanded = snippet::expand(snippet);
+                (expanded.text, expanded.stops)
+            }
+            None => (item.insert.clone(), Vec::new()),
+        };
+        let stops: Vec<(usize, usize)> = stops.iter().map(|(start, end)| (menu.start + start, menu.start + end)).collect();
+        let (to, select) = stops.first().map_or((menu.start + text.len(), 0), |(start, end)| (*start, end - start));
+        let change = Change { start: menu.start, end: caret, text, caret: to };
+        let expected = change.apply(&field.text);
+        self.apply(&field, &change, select);
+        if stops.len() > 1 {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.field.as_ref().is_some_and(|now| now.text == expected) {
+                state.snippet = Some(Session { stops, at: 0, text: expected });
+            }
+        }
     }
 
     fn on_overlay(&self, event: &OverlayEvent<'_>) {
@@ -395,11 +499,7 @@ impl Shared {
                 menu.scroll(event.delta() < 0);
                 self.show(&state);
             }
-            OVERLAY_EVENT_MOVE => {
-                if event.point().is_some_and(|(_, y)| menu.hover(y)) {
-                    self.show(&state);
-                }
-            }
+            OVERLAY_EVENT_MOVE if event.point().is_some_and(|(_, y)| menu.hover(y)) => self.show(&state),
             _ => {}
         }
     }
@@ -430,7 +530,7 @@ impl Shared {
         let field = &job.field;
         let context = complete::context(&field.text, field.start, &block, language);
         let config = self.config();
-        let message = complete::message_words(&field.text, |block| config.language(&block.word), language, field.start);
+        let message = complete::Message::read(&field.text, |block| config.language(&block.word), language, field.start);
         let mut pool = complete::known(language, &context, &message);
         let setup = config.setup(language);
         if setup.server
@@ -444,21 +544,21 @@ impl Shared {
             {
                 let mut items: Vec<Item> = found
                     .into_iter()
-                    .map(|found| Item {
-                        label: found.label,
-                        insert: found.insert,
-                        kind: found.kind,
-                        detail: found.detail,
-                        filter: found.filter,
-                        sort: found.sort,
+                    .map(|found| {
+                        Item {
+                            label: found.label,
+                            insert: found.insert,
+                            kind: found.kind,
+                            detail: found.detail,
+                            filter: found.filter,
+                            sort: found.sort,
+                            snippet: found.snippet,
+                        }
+                        .signed(language, &context)
                     })
                     .collect();
                 if matches!(context.place, complete::Place::Code | complete::Place::Member) {
-                    for word in &message {
-                        if !items.iter().any(|item| item.label == *word) {
-                            items.push(Item::known(word, words::Kind::Word, "in this message"));
-                        }
-                    }
+                    message.add_to(&mut items, &context, language);
                 }
                 pool = items;
             }
@@ -869,6 +969,26 @@ mod tests {
         assert_eq!(typed(Some(&field("ab", 2)), &field("ab", 0)), None);
         assert_eq!(typed(Some(&field("ab", 2)), &field("xab", 3)), None);
         assert_eq!(typed(None, &field("ab", 2)), None);
+    }
+
+    #[test]
+    fn a_snippet_follows_what_is_typed_in_it() {
+        // `f(a, b)` with `a` (2..3) being filled, then `b` (5..6), then the end.
+        let mut session = Session { stops: vec![(2, 3), (5, 6), (7, 7)], at: 0, text: "f(a, b)".into() };
+        assert!(session.follow("f(x, b)"));
+        assert!(session.follow("f(xyz, b)"));
+        assert_eq!(session.stops, [(2, 5), (7, 8), (9, 9)]);
+        assert!(session.follow("f(, b)"));
+        assert_eq!(session.stops, [(2, 2), (4, 5), (6, 6)]);
+        assert!(session.follow("f(1, b)"));
+        assert_eq!(session.stops, [(2, 3), (5, 6), (7, 7)]);
+        session.at = 1;
+        assert!(session.follow("f(1, value)"));
+        assert_eq!(session.stops, [(2, 3), (5, 10), (11, 11)]);
+        // A change outside the stop being filled ends it.
+        assert!(!session.follow("g(1, value)"));
+        let mut session = Session { stops: vec![(2, 3), (4, 4)], at: 0, text: "f(a)".into() };
+        assert!(!session.follow("f(a) x"));
     }
 
     #[test]
