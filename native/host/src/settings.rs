@@ -576,7 +576,27 @@ type SectionFn = unsafe extern "C" fn(
     cx: *mut c_void,
 ) -> *mut gpui::RawAnyElement;
 
+/// The renderer from 2.0.102034, with GPUI's wrapper inlined into it: see
+/// [`locate::SectionArguments::Packed`]. `scope` is a `u16` in `edx`.
+type PackedSectionFn = unsafe extern "C" fn(
+    sret: *mut gpui::RawAnyElement,
+    scope: usize,
+    arguments: *const PackedSection,
+) -> *mut gpui::RawAnyElement;
+
+/// What [`PackedSectionFn`] is given in `r8`: [`SectionFn`]'s arguments
+/// after `sret`, in order.
+#[repr(C)]
+struct PackedSection {
+    host_state: *mut c_void,
+    host_data: *mut c_void,
+    host_vtable: *const c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+}
+
 static ORIGINAL_SECTION: OnceLock<SectionFn> = OnceLock::new();
+static ORIGINAL_PACKED_SECTION: OnceLock<PackedSectionFn> = OnceLock::new();
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static PAGE_READY: OnceLock<()> = OnceLock::new();
 
@@ -810,12 +830,22 @@ pub(crate) fn install(image: &Image, plan: Plan) -> Result<(), String> {
                     })
             })
             .and_then(|()| patches.apply(sidebar.old_row_count(), &1usize.to_le_bytes()))
-            .and_then(|()| {
-                let trampoline =
-                    patches.hook(section.function, protoncord_hook::detour!(section_detour, 6))?;
-                ORIGINAL_SECTION
-                    .set(std::mem::transmute::<usize, SectionFn>(trampoline))
-                    .map_err(|_| "settings render hook was installed twice".to_owned())
+            .and_then(|()| match section.arguments {
+                locate::SectionArguments::Registers => {
+                    let trampoline =
+                        patches.hook(section.function, protoncord_hook::detour!(section_detour, 6))?;
+                    ORIGINAL_SECTION
+                        .set(std::mem::transmute::<usize, SectionFn>(trampoline))
+                        .map_err(|_| "settings render hook was installed twice".to_owned())
+                }
+                locate::SectionArguments::Packed => {
+                    const _: () = assert!(locate::PACKED_ARGUMENTS == 3);
+                    let trampoline =
+                        patches.hook(section.function, protoncord_hook::detour!(packed_section_detour, 3))?;
+                    ORIGINAL_PACKED_SECTION
+                        .set(std::mem::transmute::<usize, PackedSectionFn>(trampoline))
+                        .map_err(|_| "settings render hook was installed twice".to_owned())
+                }
             })
             .and_then(|()| sidebar::install_hooks(&mut patches, sidebar))
     };
@@ -1519,27 +1549,58 @@ unsafe extern "C" fn section_detour(
     window: *mut c_void,
     cx: *mut c_void,
 ) -> *mut gpui::RawAnyElement {
-    if PAGE_READY.get().is_some() && !host_state.is_null() && !sret.is_null() {
-        // SAFETY: Phoenix supplies the live settings state. Consume navigation
-        // here as well in case it renders the content before the sidebar.
-        let (page, switched) = unsafe { sidebar::resolve_page(host_state.cast()) };
-        if switched {
-            crate::window::refresh();
-        }
-        if page == protonncord_page() {
-            // Discord's own fields are made with the window and `App` of
-            // the page being drawn.
-            let _frame = native::frame(window, cx);
-            if std::panic::catch_unwind(|| gpui::render(sret)).unwrap_or(false) {
-                return sret;
-            }
-        }
+    // SAFETY: Phoenix's arguments to its settings page renderer.
+    if unsafe { render_section(sret, host_state, window, cx) } {
+        return sret;
     }
     let Some(original) = ORIGINAL_SECTION.get().copied() else {
         return sret;
     };
     // SAFETY: all arguments are forwarded to the verified original function.
     unsafe { original(sret, host_state, host_data, host_vtable, window, cx) }
+}
+
+unsafe extern "C" fn packed_section_detour(
+    sret: *mut gpui::RawAnyElement,
+    scope: usize,
+    arguments: *const PackedSection,
+) -> *mut gpui::RawAnyElement {
+    // SAFETY: the renderer is given its arguments by reference, as the
+    // locator checked; they outlive the call.
+    if let Some(packed) = unsafe { arguments.as_ref() }
+        && unsafe { render_section(sret, packed.host_state, packed.window, packed.cx) }
+    {
+        return sret;
+    }
+    let Some(original) = ORIGINAL_PACKED_SECTION.get().copied() else {
+        return sret;
+    };
+    // SAFETY: all arguments are forwarded to the verified original function.
+    unsafe { original(sret, scope, arguments) }
+}
+
+/// Draws the ProtonnCord page into `sret` when it is the page being shown,
+/// and whether it did.
+///
+/// # Safety
+/// The arguments are those Phoenix gives its settings page renderer.
+unsafe fn render_section(sret: *mut gpui::RawAnyElement, host_state: *mut c_void, window: *mut c_void, cx: *mut c_void) -> bool {
+    if PAGE_READY.get().is_none() || host_state.is_null() || sret.is_null() {
+        return false;
+    }
+    // SAFETY: Phoenix supplies the live settings state. Consume navigation
+    // here as well in case it renders the content before the sidebar.
+    let (page, switched) = unsafe { sidebar::resolve_page(host_state.cast()) };
+    if switched {
+        crate::window::refresh();
+    }
+    if page != protonncord_page() {
+        return false;
+    }
+    // Discord's own fields are made with the window and `App` of the page
+    // being drawn.
+    let _frame = native::frame(window, cx);
+    std::panic::catch_unwind(|| gpui::render(sret)).unwrap_or(false)
 }
 
 static LAST_ACTION_ERROR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));

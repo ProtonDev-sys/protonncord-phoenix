@@ -81,6 +81,7 @@ const QUESTS: &[&[u8]] = &[
     crate::quests::ANCHOR,
     crate::quests::BOUNTY_ANCHOR,
     crate::quests::HOME_ANCHOR,
+    crate::quests::HOME_TABS,
 ];
 const TRANSLATION: &[&[u8]] = &[
     crate::translation::MENU_ANCHOR,
@@ -239,19 +240,41 @@ impl<'a> Anchors<'a> {
 pub(crate) struct Section {
     pub(crate) function: usize,
     pub(crate) page_offset: usize,
+    /// How the renderer is called, which its hook must follow.
+    pub(crate) arguments: SectionArguments,
     /// The renderer's code, decoded once; it is one of Phoenix's largest
     /// functions and several locators read it.
     body: Vec<Instruction>,
     calls: Vec<Call>,
 }
 
+/// How the settings page renderer takes its arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SectionArguments {
+    /// `fn(out, state, data, vtable, window, cx)`: every build until
+    /// 2.0.102033, where a GPUI wrapper `fn(out, scope, &[state, data,
+    /// vtable, window, cx])` unpacks the five for it.
+    Registers,
+    /// `fn(out, scope, &[state, data, vtable, window, cx])`: from
+    /// 2.0.102034 that wrapper is inlined into the renderer.
+    Packed,
+}
+
+/// The fields of [`SectionArguments::Packed`]'s third argument.
+const PACKED_FIELDS: usize = 5;
+
+/// How many arguments the renderer of [`SectionArguments::Packed`] reads,
+/// and its hook passes on.
+pub(crate) const PACKED_ARGUMENTS: usize = 3;
+
 /// Placeholder IDs of User Settings pages, which `host::section` shows
 /// while a page loads, since it renders every User Settings page that has
 /// no renderer of its own. Discord gives pages renderers of their own build
 /// by build, and their IDs leave `host::section`: it loads 15 of these on
-/// 2.0.101321, 13 on 2.0.101652, 8 on 2.0.101989 and 6 on 2.0.102028 (where
-/// `subscriptions-loading` and `nitro-loading` are gone). Other renderers'
-/// placeholders (`guild-overview-loading` and the like) are not among them.
+/// 2.0.101321, 13 on 2.0.101652, 8 on 2.0.101989, 6 on 2.0.102028 (where
+/// `subscriptions-loading` and `nitro-loading` are gone) and 4 on 2.0.102033
+/// and 2.0.102034. Other renderers' placeholders (`guild-overview-loading`
+/// and the like) are not among them.
 const SECTION_IDS: [&[u8]; 15] = [
     b"billing-loading",
     b"notifications-loading",
@@ -359,25 +382,16 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
     if SECTION_IDS.iter().filter(|id| loads_text(id)).count() < SECTION_IDS_NEEDED {
         return Err("settings page renderer changed".into());
     }
-    // The state arrives in rdx and is copied to a callee-saved register,
-    // then the active page is read as a byte of it.
-    let (copy, state) = body
-        .iter()
-        .take(64)
-        .enumerate()
-        .find(|(_, instruction)| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.op1_kind() == OpKind::Register
-                && instruction.op1_register() == Register::RDX
-        })
-        .map(|(index, instruction)| (index, instruction.op0_register()))
-        .ok_or("settings page renderer does not keep its state")?;
+    // The renderer keeps its state in a callee-saved register, then reads
+    // the active page as a byte of it.
+    let (copy, state, arguments) = kept_state(image, function, &body)?;
     // 2208 loads it (`mov bl, [state+off]`), 2498 compares it with a page
     // (`cmp byte [state+off], 0x19`), within 64 instructions of the copy.
     // 2.0.102028 first hands the state to a function that reads the page
     // itself, and reads it later: there the read must be what the renderer
     // switches on (`movzx eax, byte [state+off]`, then a jump table).
+    // 2.0.102034 reads it the same way, 93 instructions after it loads the
+    // state from its packed arguments.
     let (read, page_offset) = body
         .iter()
         .enumerate()
@@ -405,9 +419,59 @@ pub(crate) fn section_at(image: &Image, function: usize) -> Result<Section, Stri
     Ok(Section {
         function,
         page_offset,
+        arguments,
         body,
         calls,
     })
+}
+
+/// The register-to-register copy of the incoming argument `from` among the
+/// renderer's first 64 instructions: its index and the register it goes to.
+fn kept_argument(body: &[Instruction], from: Register) -> Option<(usize, Register)> {
+    body.iter()
+        .take(64)
+        .enumerate()
+        .find(|(_, instruction)| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == from
+        })
+        .map(|(index, instruction)| (index, instruction.op0_register()))
+}
+
+/// Where the renderer keeps its state: the instruction that writes it to
+/// the register it is read through, that register, and how the renderer is
+/// called.
+///
+/// The packed form keeps its third argument (`mov args, r8`) and reads the
+/// five fields from it (`mov r64, [args + 8 * field]`) while it still holds
+/// them, the state first, and it reads no argument past the third.
+/// Otherwise the state arrives in `rdx` and is copied (`mov state, rdx`).
+fn kept_state(image: &Image, function: usize, body: &[Instruction]) -> Result<(usize, Register, SectionArguments), String> {
+    let three = protoncord_hook::arguments::arguments(image, function).is_some_and(|takes| takes <= PACKED_ARGUMENTS);
+    let packed = kept_argument(body, Register::R8).filter(|_| three).and_then(|(keep, args)| {
+        let mut fields = [None; PACKED_FIELDS];
+        for (index, instruction) in body.iter().enumerate().skip(keep + 1).take(64) {
+            if instruction.code() != Code::Mov_r64_rm64 || instruction.op1_kind() != OpKind::Memory {
+                continue;
+            }
+            let Some(offset) = code::displacement(instruction, args) else { continue };
+            if offset % 8 == 0
+                && offset / 8 < PACKED_FIELDS
+                && code::last_write(body, index, args) == Some(keep)
+            {
+                fields[offset / 8].get_or_insert((index, instruction.op0_register()));
+            }
+        }
+        fields.iter().all(Option::is_some).then_some(fields[0]).flatten()
+    });
+    if let Some((load, state)) = packed {
+        return Ok((load, state, SectionArguments::Packed));
+    }
+    kept_argument(body, Register::RDX)
+        .map(|(copy, state)| (copy, state, SectionArguments::Registers))
+        .ok_or_else(|| "settings page renderer does not keep its state".into())
 }
 
 /// The jump-table entry `is_page_visible` uses for the ProtonnCord page, and
@@ -1522,6 +1586,7 @@ mod tests {
             &sites.quest_home,
         )
         .unwrap();
+        eprintln!("{}", quests.describe_home(image.base()));
         let translation = crate::translation::plan(
             &image,
             &sites.translation_menu,
