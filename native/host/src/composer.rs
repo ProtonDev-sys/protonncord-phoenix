@@ -752,14 +752,22 @@ pub(crate) fn plan(
     let clickable_tooltip = find_clickable_tooltip(image, reply_mention).ok();
 
     // 5. `Div::child<Option<AnyElement>>` inside `composer_render`: copies
-    //    `div_size` bytes, loads a 32-byte `AnyElement` from `[r8]` + `[r8+0x10]`
-    //    via `movups`, and addresses `parent.children` via `lea rcx, [rdx+disp]`.
+    //    `div_size` bytes, addresses `parent.children` via `lea rcx, [rdx+disp]`
+    //    and takes the 32-byte element from `r8` (see `div_child_any_form`).
+    //    Each crate that uses it has its own copy, compiled one way or the
+    //    other. Up to 2.0.102041 the renderer has one that loads the element
+    //    itself, and 2.0.101989 also reaches one that hands it on; that one
+    //    is taken only where there is none of the first, as in 2.0.102045.
+    let forms: Vec<(usize, ChildForm)> = render_calls
+        .iter()
+        .filter_map(|call| Some((call.target, div_child_any_form(image, call.target, div_size)?)))
+        .collect();
+    let of_form = |form: ChildForm| -> Vec<usize> {
+        forms.iter().filter(|&&(_, found)| found == form).map(|&(target, _)| target).collect()
+    };
+    let loading = of_form(ChildForm::Loads);
     let div_child_any = unique(
-        render_calls
-            .iter()
-            .map(|call| call.target)
-            .filter(|&target| is_div_child_any(image, target, div_size))
-            .collect(),
+        if loading.is_empty() { of_form(ChildForm::HandsOn) } else { loading },
         "Div::child<Option<AnyElement>>",
     )?;
 
@@ -1071,27 +1079,25 @@ fn find_clickable_tooltip(image: &Image, reply_mention: usize) -> Result<usize, 
     unique(matches, "Clickable::tooltip")
 }
 
-fn is_div_child_any(image: &Image, function: usize, div_size: usize) -> bool {
+/// How a `Div::child<Option<AnyElement>>` gets its element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildForm {
+    /// It loads the element from `[r8]` and `[r8 + 0x10]` itself.
+    Loads,
+    /// It hands `r8` on, as it came, to the extend it calls first, which
+    /// loads exactly the 32 bytes from `[rdx]` and `[rdx + 0x10]`.
+    HandsOn,
+}
+
+/// Whether `function` is `Div::child<Option<AnyElement>>(out, div, element)`,
+/// and in which form: it copies `div_size` bytes (the `Div`, moved out),
+/// addresses the `Div`'s children with `lea rcx, [rdx + disp]`, and extends
+/// them with the 32-byte element at `r8`.
+fn div_child_any_form(image: &Image, function: usize, div_size: usize) -> Option<ChildForm> {
     if !copies_size(image, function, div_size) {
-        return false;
+        return None;
     }
-    let Some(body) = code::function(image, function) else {
-        return false;
-    };
-    let loads_lo = body.iter().any(|ins| {
-        ins.op1_kind() == OpKind::Memory
-            && ins.memory_base() == Register::R8
-            && ins.memory_index() == Register::None
-            && ins.memory_displacement64() == 0
-            && ins.op0_register().is_xmm()
-    });
-    let loads_hi = body.iter().any(|ins| {
-        ins.op1_kind() == OpKind::Memory
-            && ins.memory_base() == Register::R8
-            && ins.memory_index() == Register::None
-            && ins.memory_displacement64() == 16
-            && ins.op0_register().is_xmm()
-    });
+    let body = code::function(image, function)?;
     let takes_children_vec = body.iter().any(|ins| {
         ins.code() == Code::Lea_r64_m
             && ins.op0_register() == Register::RCX
@@ -1100,7 +1106,62 @@ fn is_div_child_any(image: &Image, function: usize, div_size: usize) -> bool {
             && ins.memory_displacement64() > 0
             && ins.memory_displacement64() < div_size as u64
     });
-    loads_lo && loads_hi && takes_children_vec
+    if !takes_children_vec {
+        None
+    } else if loads_element(&body, Register::R8) {
+        Some(ChildForm::Loads)
+    } else {
+        passes_element_on(&body)
+            .and_then(|extend| code::function(image, extend))
+            .is_some_and(|extend| starts_loading_element(&extend))
+            .then_some(ChildForm::HandsOn)
+    }
+}
+
+/// The function `body` calls first, if it gives it `body`'s third argument
+/// (`r8`) as its second (`rdx`), as it came.
+fn passes_element_on(body: &[iced_x86::Instruction]) -> Option<usize> {
+    let first = code::calls(body).into_iter().next()?;
+    let index = body.iter().position(|ins| ins.ip() as usize == first.at)?;
+    (code::argument_in(body, index, Register::RDX) == Some(Register::R8)).then_some(first.target)
+}
+
+/// Whether `body` loads 16 bytes from `[base]` into an xmm register and
+/// another 16 from `[base + 0x10]`: an `AnyElement`, 32 bytes, read where
+/// `base` points.
+fn loads_element(body: &[iced_x86::Instruction], base: Register) -> bool {
+    let loads = |displacement: u64| {
+        body.iter().any(|ins| {
+            ins.op1_kind() == OpKind::Memory
+                && ins.memory_base() == base
+                && ins.memory_index() == Register::None
+                && ins.memory_displacement64() == displacement
+                && ins.op0_register().is_xmm()
+        })
+    };
+    loads(0) && loads(16)
+}
+
+/// Whether `body` starts by loading a 32-byte element from where its second
+/// argument points, still the incoming `rdx`, before it calls anything: the
+/// children's extend a `Div::child` hands its element to. It reads the two
+/// halves into xmm registers and nothing else there, as an extend with a
+/// larger item does.
+fn starts_loading_element(body: &[iced_x86::Instruction]) -> bool {
+    let before_calls = body.iter().position(|ins| ins.mnemonic() == Mnemonic::Call).unwrap_or(body.len());
+    let mut reads: Vec<(u64, bool)> = body[..before_calls]
+        .iter()
+        .enumerate()
+        .filter(|&(index, ins)| {
+            ins.op1_kind() == OpKind::Memory
+                && ins.memory_base() == Register::RDX
+                && ins.memory_index() == Register::None
+                && code::argument_in(body, index, Register::RDX) == Some(Register::RDX)
+        })
+        .map(|(_, ins)| (ins.memory_displacement64(), ins.op0_register().is_xmm()))
+        .collect();
+    reads.sort_unstable();
+    reads == [(0, true), (16, true)]
 }
 
 /// Hooks `composer_render` and `when_apps`.
@@ -1574,6 +1635,62 @@ mod tests {
         stride[5] = 0xe0;
         stride[6] = 3; // shl eax, 3
         assert_eq!(table(&stride), None);
+    }
+
+    #[test]
+    fn follows_the_element_div_child_adds() {
+        let decode = |bytes: &[u8]| code::instructions(bytes, 0x10_0000).collect::<Vec<_>>();
+        // 2.0.102041: movups xmm0, [r8]; movups xmm1, [r8 + 0x10]; ...;
+        // lea rcx, [rdx + 0x40]; lea rdx, [rbp - 0x30]; call extend
+        let loads_it = decode(&[
+            0x55, 0x56, 0x48, 0x83, 0xec, 0x58, 0x48, 0x8d, 0x6c, 0x24, 0x50, 0x48, 0xc7, 0x45, 0x00, 0xfe, 0xff,
+            0xff, 0xff, 0x48, 0x89, 0xce, 0x41, 0x0f, 0x10, 0x00, 0x41, 0x0f, 0x10, 0x48, 0x10, 0x0f, 0x29, 0x4d,
+            0xe0, 0x0f, 0x29, 0x45, 0xd0, 0x48, 0x89, 0x55, 0xf8, 0x48, 0x8d, 0x4a, 0x40, 0x48, 0x8d, 0x55, 0xd0,
+            0xe8, 0x78, 0x3d, 0x45, 0x00,
+        ]);
+        assert!(loads_element(&loads_it, Register::R8));
+        assert_eq!(passes_element_on(&loads_it), None);
+        // 2.0.102045: lea rcx, [rdx + 0x40]; mov rdx, r8; call extend
+        let passes_it = decode(&[
+            0x55, 0x56, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x6c, 0x24, 0x30, 0x48, 0xc7, 0x45, 0x00, 0xfe, 0xff,
+            0xff, 0xff, 0x48, 0x89, 0xce, 0x48, 0x89, 0x55, 0xf8, 0x48, 0x8d, 0x4a, 0x40, 0x4c, 0x89, 0xc2, 0xe8,
+            0x0a, 0x53, 0xff, 0xff,
+        ]);
+        assert!(!loads_element(&passes_it, Register::R8));
+        assert_eq!(passes_element_on(&passes_it), Some(0x10_0000 + 38 - 0xacf6));
+        // Its extend: movups xmm0, [rdx]; movups xmm1, [rdx + 0x10], then
+        // the size hint of an `Option`.
+        let extend = decode(&[
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x00,
+            0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x45, 0x60, 0xfe, 0xff, 0xff,
+            0xff, 0x48, 0x89, 0xce, 0x0f, 0x10, 0x02, 0x0f, 0x10, 0x4a, 0x10, 0x0f, 0x29, 0x45, 0x20, 0x0f, 0x29,
+            0x4d, 0x30, 0x31, 0xd2, 0x48, 0x83, 0x7d, 0x20, 0x00, 0x0f, 0x95, 0xc2, 0xc6, 0x45, 0x5f, 0x01, 0xe8,
+            0x08, 0x31, 0x4b, 0x00,
+        ]);
+        assert!(starts_loading_element(&extend));
+        // The same `Div`'s extend with a 0x90-byte iterator copies it whole.
+        let other = decode(&[
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x28, 0x02,
+            0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0xa0, 0x01, 0x00, 0x00,
+            0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x8d, 0xb8, 0x00, 0x00, 0x00, 0x41, 0xb8, 0x90,
+            0x00, 0x00, 0x00, 0xe8, 0xe5, 0x56, 0x31, 0x08,
+        ]);
+        assert!(!starts_loading_element(&other));
+        // 2.0.101989's extend with a 0x38-byte item reads past the 32 bytes:
+        // movups xmm2, [rdx + 0x20]; mov rax, [rdx + 0x30]
+        let larger = decode(&[
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x38, 0x01,
+            0x00, 0x00, 0x48, 0x8d, 0xac, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x85, 0xb0, 0x00, 0x00, 0x00,
+            0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0xce, 0x0f, 0x10, 0x02, 0x0f, 0x10, 0x4a, 0x10, 0x0f, 0x10, 0x52,
+            0x20, 0x0f, 0x29, 0x45, 0x60, 0x48, 0x8b, 0x42, 0x30, 0x48, 0x89, 0x85, 0x90, 0x00, 0x00, 0x00, 0x0f,
+            0x29, 0x95, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x29, 0x4d, 0x70, 0x31, 0xd2, 0x83, 0x7d, 0x60, 0x00, 0x0f,
+            0x95, 0xc2, 0xc6, 0x85, 0xaf, 0x00, 0x00, 0x00, 0x00, 0xe8, 0x9f, 0x0e, 0x6a, 0x04,
+        ]);
+        assert!(!starts_loading_element(&larger));
+        // Loads made after `rdx` was overwritten are not of the argument:
+        // mov rdx, [rcx]; movups xmm0, [rdx]; movups xmm1, [rdx + 0x10]
+        let elsewhere = decode(&[0x48, 0x8b, 0x11, 0x0f, 0x10, 0x02, 0x0f, 0x10, 0x4a, 0x10, 0xc3]);
+        assert!(!starts_loading_element(&elsewhere));
     }
 
     #[test]
