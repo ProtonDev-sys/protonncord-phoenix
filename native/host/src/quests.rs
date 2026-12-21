@@ -66,13 +66,15 @@ enum Home {
     /// Quest Home's renderer, `fn(out, state, window, cx)`, which its view's
     /// GPUI wrapper calls and wraps: every build until 2.0.102033.
     Renderer(usize),
-    /// From 2.0.102034 the page is drawn by that wrapper itself, around the
-    /// quest list, so there is no function that returns the page alone.
+    /// From 2.0.102034 the page is drawn around the quest list by that
+    /// wrapper itself (until 2.0.102036), or by a function that returns the
+    /// page's unwrapped `Div` to it (from 2.0.102041), so no function
+    /// returns the page as an element.
     Wrapped(Wrapped),
 }
 
-/// The end of Quest Home's view wrapper, where it hands the finished page
-/// to `wrap(out, &scope, page)`. `wrap` turns the page into an `AnyElement`
+/// Where Quest Home's view wrapper hands the finished page to
+/// `wrap(out, &scope, page)`. `wrap` turns the page into an `AnyElement`
 /// in `out` (with the scope that was current while it was drawn). The host
 /// lets it, then swaps that element for the plugin's, still within the
 /// scope, as the renderer's hook did.
@@ -149,14 +151,14 @@ pub(crate) fn find_home(anchors: &settings::Anchors) -> Site {
         .collect();
     match found[..] {
         [site] => Ok(site),
-        [] => find_page(anchors, &headed),
+        [] => find_page(anchors, &headed).map(|page| view_wrapper(anchors.image, page)),
         _ => Err("Quest Home renderer is unavailable".into()),
     }
 }
 
 /// From 2.0.102034: the one function that loads the tabs, does not load the
-/// heading, and calls a function that does. That is Quest Home's view
-/// wrapper, with the page inlined into it, calling the quest list.
+/// heading, and calls a function that does. That is Quest Home's page,
+/// calling the quest list.
 fn find_page(anchors: &settings::Anchors, headed: &[usize]) -> Site {
     let found: Vec<usize> = anchors
         .functions_loading(HOME_TABS)
@@ -175,20 +177,66 @@ fn calls_list(image: &Image, page: usize, headed: &[usize]) -> bool {
     code::call_targets(image, page).is_some_and(|targets| targets.iter().any(|target| headed.contains(target)))
 }
 
-/// Checks the page drawn by its view's wrapper at `page` and finds where it
-/// is wrapped (see [`Wrapped`]).
-fn wrapped_at(image: &Image, page: usize) -> Result<Wrapped, String> {
+/// The function that wraps Quest Home's page at `page`: the page itself
+/// while its view's GPUI wrapper is inlined into it (2.0.102034 to
+/// 2.0.102036), otherwise that wrapper, the page's one caller (from
+/// 2.0.102041). Run while the call index is built: the plan, which checks
+/// what this picked, cannot ask for callers cheaply.
+fn view_wrapper(image: &Image, page: usize) -> usize {
+    if wraps(image, page).is_ok() {
+        return page;
+    }
+    let callers: BTreeSet<usize> = image
+        .call_references(&[page])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    match callers.into_iter().collect::<Vec<_>>()[..] {
+        [wrapper] if wraps(image, wrapper).is_ok() => wrapper,
+        // The plan says why the page is not wrapped.
+        _ => page,
+    }
+}
+
+/// Whether `function` is Quest Home's page: it loads the tabs, does not
+/// load the heading, and calls a function that does (the quest list).
+fn is_page(image: &Image, function: usize) -> bool {
+    code::loads_text(image, function, HOME_TABS).is_some()
+        && code::loads_text(image, function, HOME_ANCHOR).is_none()
+        && code::call_targets(image, function).is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|&target| code::loads_text(image, target, HOME_ANCHOR).is_some())
+        })
+}
+
+/// Checks Quest Home's view wrapper at `wrapper` and finds where it wraps
+/// the page (see [`Wrapped`]).
+fn wrapped_at(image: &Image, wrapper: usize) -> Result<Wrapped, String> {
+    let (call, element) = wraps(image, wrapper)?;
+    let drop = element_drop(image, wrapper).ok_or("Quest Home's element drop was not found")?;
+    Ok(Wrapped { call, element, drop })
+}
+
+/// The one call in `wrapper` that hands Quest Home's page to `wrap`, and
+/// where `wrap` puts the element. `wrapper` is the page itself, with its
+/// view's GPUI wrapper inlined into it, or that wrapper, calling the page.
+fn wraps(image: &Image, wrapper: usize) -> Result<(usize, usize), String> {
     let changed = || "Quest Home renderer changed".to_owned();
-    if code::loads_text(image, page, HOME_TABS).is_none() || code::loads_text(image, page, HOME_ANCHOR).is_some() {
-        return Err(changed());
-    }
-    let body = code::function(image, page).ok_or_else(changed)?;
+    let body = code::function(image, wrapper).ok_or_else(changed)?;
     let calls = code::calls(&body);
-    if !calls.iter().any(|call| code::loads_text(image, call.target, HOME_ANCHOR).is_some()) {
-        return Err(changed());
-    }
-    // The page is built in the wrapper's frame and handed over by address,
-    // with the scope beside it.
+    // The page is built in a slot of the wrapper's frame and handed over by
+    // address, with the scope beside it. When the page is a function of its
+    // own, the wrapper calls it once, with that slot for its result.
+    let page = if is_page(image, wrapper) {
+        None
+    } else {
+        let pages: Vec<&code::Call> = calls.iter().filter(|call| is_page(image, call.target)).collect();
+        match pages[..] {
+            [page] if matches!(page.args[0], Value::Frame(..)) => Some(page),
+            _ => return Err(changed()),
+        }
+    };
     let mut wraps: Vec<(usize, usize)> = Vec::new();
     let mut checked = BTreeSet::new();
     for call in &calls {
@@ -202,8 +250,13 @@ fn wrapped_at(image: &Image, page: usize) -> Result<Wrapped, String> {
     let [(call, element)] = wraps[..] else {
         return Err(format!("Quest Home page is wrapped {} times", wraps.len()));
     };
-    let drop = element_drop(image, page).ok_or("Quest Home's element drop was not found")?;
-    Ok(Wrapped { call, element, drop })
+    if let Some(page) = page {
+        let given = calls.iter().find(|other| other.at == call).map(|other| other.args[2]);
+        if call < page.at || given != Some(page.args[0]) {
+            return Err("Quest Home's wrap is not given the page".into());
+        }
+    }
+    Ok((call, element))
 }
 
 /// Where `wrap(out, &scope, page)` at `function` puts the page as an
@@ -282,14 +335,14 @@ fn writes_rax(instruction: &Instruction) -> bool {
 }
 
 /// Discord's drop of an `AnyElement`, from the render closure that calls
-/// the view's wrapper at `page` (its one caller). That closure puts the
+/// the view's wrapper at `wrapper` (its one caller). That closure puts the
 /// element it gets into its result, dropping the one already there first:
 /// `cmp qword ptr [slot], 0; je over; ...; call drop; over:`, then the 32
 /// bytes stored at `[slot]` and `[slot + 16]`. The drop releases the
 /// reference count the element holds first.
-fn element_drop(image: &Image, page: usize) -> Option<usize> {
+fn element_drop(image: &Image, wrapper: usize) -> Option<usize> {
     let callers: BTreeSet<usize> = image
-        .call_references(&[page])
+        .call_references(&[wrapper])
         .into_iter()
         .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
         .collect();
@@ -299,7 +352,7 @@ fn element_drop(image: &Image, page: usize) -> Option<usize> {
     let body = code::function(image, closure)?;
     let call = body
         .iter()
-        .position(|instruction| instruction.mnemonic() == Mnemonic::Call && instruction.near_branch_target() == page as u64)?;
+        .position(|instruction| instruction.mnemonic() == Mnemonic::Call && instruction.near_branch_target() == wrapper as u64)?;
     let test = (call + 1..body.len().saturating_sub(1)).find(|&index| {
         let instruction = &body[index];
         instruction.code() == Code::Cmp_rm64_imm8
