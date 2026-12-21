@@ -1895,30 +1895,7 @@ unsafe fn resolve_referenced_message(
     if !embedded.is_null() {
         return Some(embedded);
     }
-    if let Some(ref_type_off) = layout.msg_reference_type
-        && unsafe { msg.add(ref_type_off).read() } != 0
-    {
-        return None;
-    }
-    let msg_ref = unsafe { msg.add(layout.msg_reference).cast::<*const u8>().read() };
-    if msg_ref.is_null() {
-        return None;
-    }
-    if layout.msg_reference_type.is_none()
-        && unsafe { msg_ref.add(OFF_REF_TYPE_OPT_TAG).read() } == 1
-        && unsafe { msg_ref.add(OFF_REF_TYPE_OPT_VAL).read() } != 0
-    {
-        return None;
-    }
-    let msg_tag = unsafe { msg_ref.add(OFF_REF_MSG_TAG).cast::<u32>().read() };
-    let chan_tag = unsafe { msg_ref.add(OFF_REF_CHAN_TAG).cast::<u32>().read() };
-    if msg_tag != 1 || chan_tag != 1 {
-        return None;
-    }
-    let message_id = unsafe { msg_ref.add(OFF_REF_MSG_ID).cast::<u64>().read() };
-    let channel_id = unsafe { msg_ref.add(OFF_REF_CHAN_ID).cast::<u64>().read() };
-    let found = unsafe { (hooks.get_message)(store, channel_id, message_id) };
-    (!found.is_null()).then_some(found)
+    unsafe { referenced_in_store(hooks, store, msg) }
 }
 
 unsafe fn message_suppression(
@@ -2350,7 +2327,71 @@ unsafe extern "C" fn reply_hidden(msg: *const u8, store: *const c_void) -> bool 
     let Some(hooks) = HOOKS.get() else {
         return false;
     };
+    // The header is built next, on this thread: tell Secure Messaging which
+    // message it quotes, so an envelope there shows opened only as that one.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { note_quoted(hooks, store, msg) }));
     unsafe { reply_target_hidden(hooks, store, msg) }
+}
+
+/// Tells `replies` that the header of the reply `msg` is being built, and
+/// which messages it may quote: the copy the reply holds, and the message
+/// in Phoenix's store, which the header prefers once it is loaded. Only
+/// envelopes are kept.
+///
+/// # Safety
+/// `msg` must be a live `Message` and `store` Phoenix's message store.
+unsafe fn note_quoted(hooks: &Hooks, store: *const c_void, msg: *const u8) {
+    let layout = hooks.layout;
+    let reply = unsafe {
+        (msg.add(layout.msg_channel).cast::<u64>().read(), msg.add(layout.msg_id).cast::<u64>().read())
+    };
+    let embedded = match layout.msg_referenced_tag {
+        Some(tag_off) if unsafe { msg.add(tag_off).cast::<u32>().read() } != 1 => std::ptr::null(),
+        _ => unsafe { msg.add(layout.msg_referenced_msg).cast::<*const u8>().read() },
+    };
+    let stored = unsafe { referenced_in_store(hooks, store, msg) };
+    let quoted = [embedded, stored.unwrap_or(std::ptr::null())]
+        .into_iter()
+        .filter(|target| !target.is_null())
+        .filter_map(|target| {
+            // SAFETY: a referenced message is live while the reply is.
+            let (channel, id, author, content) = unsafe { crate::projection::message_text(target) }?;
+            crate::replies::Quoted::new(channel, id, author, content)
+        });
+    crate::replies::enter(reply, quoted);
+}
+
+/// The message the reply `msg` answers, looked up in Phoenix's store by the
+/// IDs of its reference. `None` for a forward or a message not loaded.
+///
+/// # Safety
+/// As [`resolve_referenced_message`].
+unsafe fn referenced_in_store(hooks: &Hooks, store: *const c_void, msg: *const u8) -> Option<*const u8> {
+    let layout = hooks.layout;
+    if let Some(ref_type_off) = layout.msg_reference_type
+        && unsafe { msg.add(ref_type_off).read() } != 0
+    {
+        return None;
+    }
+    let msg_ref = unsafe { msg.add(layout.msg_reference).cast::<*const u8>().read() };
+    if msg_ref.is_null() {
+        return None;
+    }
+    if layout.msg_reference_type.is_none()
+        && unsafe { msg_ref.add(OFF_REF_TYPE_OPT_TAG).read() } == 1
+        && unsafe { msg_ref.add(OFF_REF_TYPE_OPT_VAL).read() } != 0
+    {
+        return None;
+    }
+    let msg_tag = unsafe { msg_ref.add(OFF_REF_MSG_TAG).cast::<u32>().read() };
+    let chan_tag = unsafe { msg_ref.add(OFF_REF_CHAN_TAG).cast::<u32>().read() };
+    if msg_tag != 1 || chan_tag != 1 {
+        return None;
+    }
+    let message_id = unsafe { msg_ref.add(OFF_REF_MSG_ID).cast::<u64>().read() };
+    let channel_id = unsafe { msg_ref.add(OFF_REF_CHAN_ID).cast::<u64>().read() };
+    let found = unsafe { (hooks.get_message)(store, channel_id, message_id) };
+    (!found.is_null()).then_some(found)
 }
 
 /// Whether the reply `msg` answers a message the timeline leaves out: one

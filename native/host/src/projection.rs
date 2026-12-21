@@ -1488,6 +1488,7 @@ pub(crate) fn revoke_generation(generation: u64) {
         }
     });
     drop(cache);
+    crate::replies::forget();
     media::revoke_generation(generation);
     unfurl::clear_cache();
     if rebuild {
@@ -1510,6 +1511,7 @@ pub(crate) fn invalidate_all() {
     entries.clear();
     cache.stale.clear();
     cache.refreshing.clear();
+    crate::replies::forget();
     media::clear_decrypted();
     unfurl::clear_cache();
     drop(cache);
@@ -2069,6 +2071,11 @@ struct PluginProjection {
     /// How the row is set apart, if it is.
     #[serde(default)]
     tone: Option<Tone>,
+    /// What a `row_only` row's message shows where that very message is
+    /// quoted: the header of a reply to it, and its Copy Text. A projection
+    /// that is not `row_only` is quoted as its text.
+    #[serde(default)]
+    quote: Option<String>,
     /// The account opening the row turned link previews on: the links in
     /// `text` go to Discord's link preview service and the row shows the
     /// embeds it makes.
@@ -2084,6 +2091,7 @@ const MAX_PROJECTED_TEXT: usize = 256 * 1024;
 fn parse_projection(raw: &str) -> Option<PluginProjection> {
     serde_json::from_str::<PluginProjection>(raw).ok().filter(|projection| {
         projection.text.len() <= MAX_PROJECTED_TEXT
+            && projection.quote.as_ref().is_none_or(|quote| quote.len() <= MAX_PROJECTED_TEXT)
             && projection.menu.len() <= MOST_ROW_ITEMS
             && projection.menu.iter().all(RowItem::valid)
     })
@@ -2260,7 +2268,49 @@ fn process_job(job: Job) {
         cache.rebuild_once.insert(key.message);
         drop(cache);
         window::refresh();
+    } else {
+        drop(cache);
     }
+    // Replies quoting the message show it opened from now on; those built
+    // before it was are prepared again. A row-only text is quoted only as
+    // what the projection says to quote: the row may be a failure or a
+    // warning, or its text may describe files.
+    let quote = if proj.row_only { proj.quote.as_deref() } else { Some(proj.text.as_str()) };
+    let replies = crate::replies::opened(key.channel, key.message, key.author, &job.envelope, quote);
+    crate::replies::redraw(&replies);
+}
+
+/// Opens `message` of `channel`, written by `author`, though no row of it
+/// is drawn: a reply quotes it. Nothing is asked while the message has a
+/// projection of any version, finished, pending or failed, so a reply's
+/// older copy never takes the place of what its own row shows.
+pub(crate) fn request(channel: u64, message: u64, author: u64, envelope: &str) {
+    if !available() || !looks_like_pcem(envelope.as_bytes()) {
+        return;
+    }
+    let Some(generation) = PROJECTOR
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|registered| registered.generation)
+    else {
+        return;
+    };
+    let key = Key { channel, message, author, digest: sha256(envelope.as_bytes()) };
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.entries.keys().any(|old| old.channel == channel && old.message == message) {
+        return;
+    }
+    let ticket = cache.begin(key, generation);
+    drop(cache);
+    enqueue(Job {
+        generation,
+        key,
+        ticket,
+        envelope: envelope.to_owned(),
+        retry: false,
+        refresh: false,
+    });
 }
 
 fn build_synthetic_message_json(
@@ -3027,8 +3077,12 @@ unsafe extern "C" fn row_detour(
         || crate::blocked_messages::should_force_row(this)
         || crate::render::should_force_row(this)
         || crate::header::should_force_row(this)
-        || crate::reveal::should_force_row(this);
+        || crate::reveal::should_force_row(this)
+        || crate::replies::should_force_row(this);
     ROW_KEY.set(None);
+    // A reply header Phoenix builds while preparing this row is told the
+    // message it quotes then (`blocked_messages::reply_hidden`).
+    crate::replies::leave();
     let (guard, proj_force) = if PROJECTION_ACTIVE.load(Ordering::Acquire) {
         if let Some(ops) = hooks.ops {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -3063,6 +3117,7 @@ unsafe extern "C" fn row_detour(
         slot.set(prev);
         res
     });
+    crate::replies::leave();
     drop(guard);
     if let Some((channel, message)) = row_key {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { band_row(channel, message, out) }));
@@ -3460,6 +3515,12 @@ mod tests {
         assert!(row.row_only);
         assert!(parse_projection(r#"{"row_only":true}"#).is_none());
         assert!(parse_projection("not json").is_none());
+        // What a row-only message is quoted as, when it says.
+        assert_eq!(row.quote, None);
+        let quoted = parse_projection(r#"{"text":"hi, and a photo","row_only":true,"quote":"hi"}"#).unwrap();
+        assert_eq!(quoted.quote.as_deref(), Some("hi"));
+        let long = format!(r#"{{"text":"hi","row_only":true,"quote":"{}"}}"#, "a".repeat(MAX_PROJECTED_TEXT + 1));
+        assert!(parse_projection(&long).is_none());
     }
 
     #[test]

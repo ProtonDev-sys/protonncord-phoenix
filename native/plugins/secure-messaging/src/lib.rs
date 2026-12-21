@@ -1366,7 +1366,8 @@ impl Shared {
     fn project_opened(&self, channel: u64, message_id: u64, author: &str, user: u64, plain: &str) -> Option<String> {
         let content = pcem::attachment::parse(plain).ok()?;
         let Some(bundle) = content.bundle else {
-            return Some(row_json(&files::with_stickers(content.text, &content.stickers), None, 0));
+            let text = files::with_stickers(content.text, &content.stickers);
+            return Some(row_json(&text, Some(&text), None, 0));
         };
         // Just sealed here by the sender: served from RAM, with no round trip.
         let local = if content.detached.is_none() {
@@ -1448,7 +1449,7 @@ impl Shared {
         } else {
             0u32
         };
-        Some(row_json(&text, Some(attachments_json), voice_flag))
+        Some(row_json(&text, Some(&text), Some(attachments_json), voice_flag))
     }
 
     /// Avoid downloading or sealing a file for a known blocked chat. seal_body
@@ -2248,12 +2249,23 @@ fn with_link_previews(row: String) -> String {
 /// Keep all decrypted content scoped to its authenticated row, including
 /// captions, detached text and files. An empty replacement clears the PCAF.
 /// The row is drawn in the green band of an opened encrypted message.
-fn row_json(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32) -> String {
-    toned_row_json(text, files, flags, "secure")
+/// `quote` is the message's own text, shown where that very message is
+/// quoted (a reply's header, Copy Text): none while it is not known, and
+/// never a status line such as "Decrypting attachments…".
+fn row_json(text: &str, quote: Option<&str>, files: Option<Vec<serde_json::Value>>, flags: u32) -> String {
+    let mut row = toned_row(text, files, flags, "secure");
+    if let Some(quote) = quote.filter(|quote| !quote.is_empty()) {
+        row["quote"] = serde_json::Value::String(quote.to_owned());
+    }
+    row.to_string()
 }
 
 /// As `row_json`, in band `tone`: `secure`, `warning` or `danger`.
 fn toned_row_json(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32, tone: &str) -> String {
+    toned_row(text, files, flags, tone).to_string()
+}
+
+fn toned_row(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32, tone: &str) -> serde_json::Value {
     serde_json::json!({
         "text": text,
         "row_only": true,
@@ -2261,7 +2273,7 @@ fn toned_row_json(text: &str, files: Option<Vec<serde_json::Value>>, flags: u32,
         "attachments": files.unwrap_or_default(),
         "flags": flags,
         "tone": tone,
-    }).to_string()
+    })
 }
 
 /// What a message row's envelope is to the account.
@@ -2576,7 +2588,7 @@ mod inline_tests {
 
     #[test]
     fn a_row_asks_for_link_previews_only_when_its_account_wants_them() {
-        let row = row_json("see https://example.org/a", None, 0);
+        let row = row_json("see https://example.org/a", None, None, 0);
         let plain: serde_json::Value = serde_json::from_str(&row).unwrap();
         assert!(plain.get("link_previews").is_none());
         let asked: serde_json::Value = serde_json::from_str(&with_link_previews(row)).unwrap();
@@ -2607,10 +2619,12 @@ mod inline_tests {
         assert_eq!(inline_label("PCEK1:ordinary text"), None);
         assert_eq!(inline_label("PCEM3:ordinary text"), None);
         for files in [None, Some(vec![serde_json::json!({"filename": "a.txt"})])] {
-            let raw = row_json(secret, files.clone(), 0);
+            let raw = row_json(secret, Some(secret), files.clone(), 0);
             let row: serde_json::Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(row["text"], secret);
             assert_eq!(row["row_only"], true);
+            // Quoted only where this very message is: the host's to keep.
+            assert_eq!(row["quote"], secret);
             assert_eq!(row["replace_attachments"], files.is_some());
             assert_eq!(row["attachments"], serde_json::json!(files.unwrap_or_default()));
         }
@@ -3112,6 +3126,6 @@ export_plugin! {
     type: SecureMessaging,
     id: "protonncord.secure-messaging",
     name: "Secure Messaging",
-    version: "0.4.10",
+    version: "0.4.11",
     capabilities: ["messaging", "settings", "tasks", "desktop", "devices"]
 }

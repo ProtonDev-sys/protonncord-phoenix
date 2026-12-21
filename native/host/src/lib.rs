@@ -54,6 +54,7 @@ mod reactions;
 mod recipe;
 mod theme_edit;
 mod render;
+mod replies;
 mod requests;
 mod reveal;
 mod sealed;

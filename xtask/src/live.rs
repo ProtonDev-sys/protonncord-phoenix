@@ -484,6 +484,151 @@ pub fn edit() -> Result {
     Ok(())
 }
 
+/// `live-reply`: the fixture posts one encrypted text in the @Protonn test
+/// DM and shows it only as a row of its own ("reply target …"), which a
+/// reply may not quote. This replies to it from its menu, and the fixture
+/// checks the reply left sealed. Until the fixture opens the message for
+/// real, the reply's header must not show its text, and Copy Text on it
+/// copies its envelope. Once it is opened, the reply's header shows its
+/// text without anything else being done, and Copy Text copies the text.
+/// The host's send probe ends the test Phoenix at any message or typing
+/// indicator for another conversation.
+pub fn reply() -> Result {
+    let channel = channel()?;
+    files::build()?;
+    let home = files::test_home("live-reply")?;
+    let plugin = install::install_plugin(
+        &files::root().join("xtask").join("fixtures").join("messaging-check"),
+        &home.join("plugins"),
+    )?;
+    set_enabled(&plugin, true)?;
+    let phoenix = Phoenix::launch(
+        &home,
+        &[
+            ("PROTONCORD_LIVE_CHANNEL", &channel),
+            ("PROTONCORD_LIVE_REPLY", "1"),
+            // The reply is sent from the composer: the trace probe lets it
+            // go and ends the process before anything for another
+            // conversation leaves.
+            ("PROTONCORD_PROBE_TRACE", "1"),
+            ("PROTONCORD_PROBE_CHANNEL", &channel),
+        ],
+    )?;
+    println!("Started Phoenix PID {}", phoenix.pid);
+    let marker = wait_for_step(&phoenix, "reply: posted ", Duration::from_secs(180))?;
+    println!("Posted an encrypted message: {marker}");
+    let stamp = marker.rsplit(' ').next().unwrap_or_default().to_owned();
+    // OCR reads small text less surely: the end of the stamp is enough.
+    let tail = stamp[stamp.len().saturating_sub(6)..].to_owned();
+    let captures = home.join("captures");
+    std::fs::create_dir_all(&captures).map_err(|error| error.to_string())?;
+    let (window, _) = open_conversation(&phoenix, &captures, "reply")?;
+    let read = |name: &str| -> Result<Vec<screen::Line>> {
+        let capture = screen::capture(window)?;
+        capture.save(&captures.join(format!("{name}.bmp")));
+        screen::read_text(&capture)
+    };
+    let is_target = |line: &screen::Line| line.text.contains("target") && line.text.contains(&tail);
+    let quotes = |line: &screen::Line| line.text.contains("check") && line.text.contains(&tail);
+    let is_answer = |line: &screen::Line| line.text.contains("reply to") && line.text.contains(&tail);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let target = loop {
+        if let Some(line) = read("reply-target")?.into_iter().find(is_target) {
+            break line;
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the posted message is not shown as \"reply target {stamp}\"; see {}",
+                captures.join("reply-target.bmp").display()
+            ));
+        }
+        thread::sleep(Duration::from_secs(2));
+    };
+
+    let _saved = crate::clipboard::Saved::take();
+    crate::clipboard::empty();
+    crate::catalogue::click_in_menu(window, &captures, "reply-copy-unopened", target.center(), Some("Reply"), "Copy Text")?;
+    let copied = crate::clipboard::text().unwrap_or_default();
+    if !copied.starts_with("PCEM3:") {
+        return Err(format!(
+            "Copy Text on a message not opened copied {:?}, not its envelope",
+            copied.chars().take(40).collect::<String>()
+        ));
+    }
+    println!("Copy Text on the message not opened copied its envelope");
+
+    crate::catalogue::click_in_menu(window, &captures, "reply-start", target.center(), Some("Copy Text"), "Reply")?;
+    thread::sleep(Duration::from_secs(1));
+    let answer = format!("reply to {stamp}");
+    screen::type_text(window, &answer);
+    thread::sleep(Duration::from_millis(800));
+    screen::capture(window)?.save(&captures.join("reply-typed.bmp"));
+    screen::press_enter(window);
+    let sealed = wait_for_step(&phoenix, "reply: sealed: ", Duration::from_secs(120))?;
+    if sealed != answer {
+        return Err(format!("the reply was sealed as {sealed:?}, not {answer:?}"));
+    }
+    println!("The reply left sealed");
+
+    // The fixture opens the quoted message some seconds after the reply.
+    thread::sleep(Duration::from_secs(4));
+    let before = read("reply-before")?;
+    let answered = before.iter().filter(|line| is_answer(line)).max_by_key(|line| line.y).ok_or_else(|| {
+        format!("the reply is not shown; see {}", captures.join("reply-before.bmp").display())
+    })?;
+    if let Some(shown) = before.iter().find(|line| quotes(line)) {
+        return Err(format!("the message's text shows before it was opened: {:?}", shown.text));
+    }
+    println!("Before the message was opened, nothing showed its text (the reply is at y={})", answered.y);
+
+    wait_for_step(&phoenix, "reply: the quoted message is opened", Duration::from_secs(60))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (opened, header) = loop {
+        thread::sleep(Duration::from_secs(2));
+        let lines = read("reply-after")?;
+        let answered = lines.iter().filter(|line| is_answer(line)).max_by_key(|line| line.y).cloned();
+        // The message's own row, then the reply's header, above the reply.
+        let mut quoting: Vec<&screen::Line> =
+            lines.iter().filter(|line| quotes(line) && answered.as_ref().is_some_and(|answer| line.y < answer.y)).collect();
+        quoting.sort_by_key(|line| line.y);
+        if let [opened, .., header] = quoting[..] {
+            break (opened.clone(), header.clone());
+        }
+        if Instant::now() > deadline {
+            // Only what lies between the message and the reply: the rest of
+            // the window is the account's own conversations and servers.
+            let read: Vec<&str> = match (quoting.first(), &answered) {
+                (Some(first), Some(answer)) => lines
+                    .iter()
+                    .filter(|line| line.y >= first.y && line.y <= answer.y)
+                    .map(|line| line.text.as_str())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            return Err(format!(
+                "the reply's header does not show the opened message's text; see {} (between the message and the reply: {read:?})",
+                captures.join("reply-after.bmp").display()
+            ));
+        }
+    };
+    println!("The reply's header shows {:?}, under the message's own {:?}", header.text, opened.text);
+
+    crate::clipboard::empty();
+    crate::catalogue::click_in_menu(window, &captures, "reply-copy-opened", opened.center(), Some("Reply"), "Copy Text")?;
+    let copied = crate::clipboard::text().unwrap_or_default();
+    if copied != marker {
+        return Err(format!(
+            "Copy Text on the opened message copied {:?}, not {marker:?}",
+            copied.chars().take(60).collect::<String>()
+        ));
+    }
+    println!("Copy Text on the opened message copied its text");
+    wait_for_step(&phoenix, "PASS", Duration::from_secs(10))?;
+    println!("Screenshots: {}", captures.display());
+    Ok(())
+}
+
 /// The fixture's checksum of a file.
 fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))

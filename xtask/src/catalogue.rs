@@ -5420,7 +5420,7 @@ fn pick_from_the_menu_at(window: HWND, captures: &Path, name: &str, at: (i32, i3
 
 /// Right-clicks `at` and clicks `item` on the menu that opens, if it reads
 /// `confirm`, saving captures of the menu and of what followed.
-fn click_in_menu(window: HWND, captures: &Path, name: &str, at: (i32, i32), confirm: Option<&str>, item: &str) -> Result {
+pub(crate) fn click_in_menu(window: HWND, captures: &Path, name: &str, at: (i32, i32), confirm: Option<&str>, item: &str) -> Result {
     let shown = open_menu(window, captures, name, at, &[Some(item), confirm])?;
     if let Some(confirm) = confirm
         && !menu_has(&shown, confirm)

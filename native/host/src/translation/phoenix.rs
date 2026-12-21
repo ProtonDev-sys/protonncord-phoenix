@@ -15,7 +15,7 @@ use protoncord_hook::{Image, Pattern};
 use std::{
     cell::RefCell,
     ffi::c_void,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, Mutex, OnceLock, PoisonError, atomic::Ordering},
 };
 
 pub(crate) const MENU_ANCHOR: &[u8] = b"MessageContextMenu";
@@ -1587,6 +1587,10 @@ unsafe extern "C" fn menu(
         };
         (result, slot.replace(previous))
     });
+    // Before any item of the host's: a plugin's item may have Copy Text's icon.
+    if readable {
+        let _ = std::panic::catch_unwind(|| unsafe { copy_opened_text(out, options) });
+    }
     // Not added as Copy Text went by: put under it in the finished menu.
     if let Some(message) = left {
         let _ = std::panic::catch_unwind(|| unsafe { place_translate_item(out, message) });
@@ -1871,6 +1875,131 @@ unsafe fn is_copy_text(item: *const u8, layout: Layout) -> bool {
     unsafe { item.cast::<usize>().read() == 2 && item.add(layout.icon).cast::<u16>().read_unaligned() == COPY_TEXT_ICON }
 }
 
+/// The vtable of an `Rc<dyn Fn>`: drop (null for a closure with nothing to
+/// drop), size, alignment, then `call_once`, `call_mut` and `call`.
+#[repr(C)]
+struct ClickVtable {
+    drop: Option<unsafe extern "C" fn(*mut u8)>,
+    size: usize,
+    alignment: usize,
+    click: [Click; 3],
+}
+
+/// Copy Text's own vtable, and the one standing in for it on encrypted
+/// messages. Only one is ever wrapped: Copy Text is one closure of one
+/// builder, and the stand-in's drop has to know which drop to pass on to.
+static COPY_ORIGINAL: OnceLock<(usize, Option<unsafe extern "C" fn(*mut u8)>)> = OnceLock::new();
+static COPY_WRAPPER: OnceLock<&'static ClickVtable> = OnceLock::new();
+
+/// What each wrapped Copy Text copies, by its closure's address.
+static COPY_TEXTS: Mutex<Vec<(usize, zeroize::Zeroizing<String>)>> = Mutex::new(Vec::new());
+/// The most wrapped Copy Text items kept at once: an open menu has one.
+const MOST_COPY_TEXTS: usize = 16;
+
+/// Copy Text on an encrypted message copies the text its row shows: the
+/// plaintext the row projection opened that very message as (see
+/// `replies.rs`), not its envelope. Phoenix's item stays where it is and
+/// keeps its closure; only what a click on it does changes. A message not
+/// opened, or opened only as a copy, keeps Phoenix's Copy Text.
+///
+/// # Safety
+/// `list` must be the `Vec` of native items the message menu's builder
+/// returned, and `options` its options, whose message is live.
+unsafe fn copy_opened_text(list: Ptr, options: Ptr) -> Option<()> {
+    let fields = *OPTIONS.get()?;
+    // SAFETY: as in `menu_message`.
+    let message = unsafe { options.cast::<u8>().add(fields.message).cast::<*const u8>().read() };
+    if message.is_null() {
+        return None;
+    }
+    // SAFETY: the menu's message is live until its builder returned.
+    let (channel, id, author, content) = unsafe { crate::projection::message_text(message) }?;
+    let quoted = crate::replies::Quoted::new(channel, id, author, content)?;
+    let text = crate::replies::text_of(&quoted)?;
+    let layout = layout();
+    // SAFETY: passed on from the caller.
+    let (pointer, length) = unsafe { item_list(list) }?;
+    // The last item with the icon: Copy, for text selected in the message,
+    // has it too, further up the menu, and copies what the row shows.
+    let item = (0..length)
+        .rev()
+        .map(|index| (pointer + index * layout.size) as *mut u8)
+        .find(|&item| unsafe { is_copy_text(item, layout) })?;
+    // SAFETY: an action item is `[2, 0, Rc<dyn Fn>, vtable]`, then its base.
+    unsafe { wrap_copy(item.cast::<usize>(), text) }
+}
+
+/// Makes the action item at `item` copy `text` when clicked.
+///
+/// # Safety
+/// `item` must be a built native action item, which owns its `Rc<dyn Fn>`.
+unsafe fn wrap_copy(item: *mut usize, text: zeroize::Zeroizing<String>) -> Option<()> {
+    let (rc, vtable) = unsafe { (item.add(2).read(), item.add(3).read()) };
+    if rc == 0 || vtable == 0 || !crate::menus::readable(vtable, size_of::<ClickVtable>()) {
+        return None;
+    }
+    // SAFETY: checked readable; a `dyn Fn` vtable starts with these.
+    let original = unsafe { &*(vtable as *const ClickVtable) };
+    let wrapper = if Some(vtable) == COPY_WRAPPER.get().map(|wrapper| *wrapper as *const ClickVtable as usize) {
+        // Already ours: only the text changes.
+        *COPY_WRAPPER.get()?
+    } else {
+        let &(known, _) = COPY_ORIGINAL.get_or_init(|| (vtable, original.drop));
+        if known != vtable {
+            return None;
+        }
+        *COPY_WRAPPER.get_or_init(|| {
+            Box::leak(Box::new(ClickVtable {
+                drop: Some(drop_copy),
+                size: original.size,
+                alignment: original.alignment,
+                click: [click_copy; 3],
+            }))
+        })
+    };
+    let alignment = wrapper.alignment;
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    // The closure follows the counts, at its alignment.
+    let closure = rc + 16usize.next_multiple_of(alignment);
+    let mut texts = COPY_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+    texts.retain(|(at, _)| *at != closure);
+    if texts.len() >= MOST_COPY_TEXTS {
+        return None;
+    }
+    texts.push((closure, text));
+    drop(texts);
+    // SAFETY: the item's vtable slot; the stand-in has the closure's own
+    // size, alignment and drop.
+    unsafe { item.add(3).write(wrapper as *const ClickVtable as usize) };
+    Some(())
+}
+
+/// A wrapped Copy Text's click: the text it copies, put on the clipboard.
+unsafe extern "C" fn click_copy(closure: *const OnClick, _: Ptr, _: Ptr, _: Ptr) {
+    let closure = closure as usize;
+    let _ = std::panic::catch_unwind(|| {
+        let texts = COPY_TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, text)) = texts.iter().find(|(at, _)| *at == closure) {
+            crate::desktop::set_clipboard_text(crate::window::handle(), text);
+        }
+    });
+}
+
+/// A wrapped Copy Text's drop: its text goes, then Phoenix's closure is
+/// dropped as it would have been.
+unsafe extern "C" fn drop_copy(closure: *mut u8) {
+    let at = closure as usize;
+    let _ = std::panic::catch_unwind(|| {
+        COPY_TEXTS.lock().unwrap_or_else(PoisonError::into_inner).retain(|(kept, _)| *kept != at);
+    });
+    if let Some(&(_, Some(drop))) = COPY_ORIGINAL.get() {
+        // SAFETY: the closure is Phoenix's, of the type this drop is for.
+        unsafe { drop(closure) };
+    }
+}
+
 /// The `Vec` of native items at `list`, as (pointer, length), if it is
 /// one: each item starts with its variant.
 ///
@@ -1990,7 +2119,11 @@ unsafe extern "C" fn parse(
         // either a borrowed string pair or a null tag followed by an Arc
         // string pair.
         let id = unsafe { key.cast::<u8>().add(*KEY_ID.get()?).cast::<u64>().read() };
-        if !rebuild(id) {
+        // A reply's header quoting this message: the cache is given what the
+        // header shows, so it parses again once the message is opened rather
+        // than keep what it parsed for the envelope before.
+        let quoted = crate::replies::quotes(id);
+        if !quoted && !rebuild(id) {
             return None;
         }
         let [data, len_or_pair] = unsafe { input.read() };
@@ -2006,6 +2139,12 @@ unsafe extern "C" fn parse(
         let source =
             std::str::from_utf8(unsafe { std::slice::from_raw_parts(data as *const u8, len) })
                 .ok()?;
+        if quoted && let Some(shown) = crate::replies::quoted_text(source.as_bytes()) {
+            return Some(Arc::from(shown));
+        }
+        if quoted && !rebuild(id) {
+            return None;
+        }
         replacement(id, source)
     })
     .ok()
@@ -2073,6 +2212,43 @@ pub(crate) fn should_force_row(this: Ptr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_text_on_an_opened_message_keeps_its_closure_and_copies_the_text() {
+        use std::sync::atomic::AtomicUsize;
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn dropped(closure: *mut u8) {
+            DROPPED.store(closure as usize, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn clicked(_: *const OnClick, _: Ptr, _: Ptr, _: Ptr) {}
+        let copy_text: &'static ClickVtable =
+            Box::leak(Box::new(ClickVtable { drop: Some(dropped), size: 8, alignment: 8, click: [clicked; 3] }));
+        // `Rc<dyn Fn>`: the counts, then the closure.
+        let rc: &'static mut [usize; 3] = Box::leak(Box::new([1, 1, 0xab]));
+        let closure = rc.as_ptr() as usize + 16;
+        let mut item = [2, 0, rc.as_ptr() as usize, copy_text as *const ClickVtable as usize, 0, 0];
+        // SAFETY: an action item of this test's, owning its closure.
+        unsafe { wrap_copy(item.as_mut_ptr(), zeroize::Zeroizing::new("hello".to_owned())) }.expect("wrapped");
+        assert_eq!(item[2], rc.as_ptr() as usize, "the closure is Phoenix's still");
+        assert_ne!(item[3], copy_text as *const ClickVtable as usize);
+        // SAFETY: the stand-in vtable `wrap_copy` wrote.
+        let wrapper = unsafe { &*(item[3] as *const ClickVtable) };
+        assert_eq!((wrapper.size, wrapper.alignment), (8, 8));
+        let kept = |at: usize| COPY_TEXTS.lock().unwrap().iter().find(|(kept, _)| *kept == at).map(|(_, text)| text.to_string());
+        assert_eq!(kept(closure).as_deref(), Some("hello"));
+        // Dropped as Phoenix drops it: the text goes, and Phoenix's drop runs.
+        // SAFETY: the closure the stand-in was written for.
+        unsafe { wrapper.drop.expect("a drop")(closure as *mut u8) };
+        assert_eq!(DROPPED.load(Ordering::SeqCst), closure);
+        assert_eq!(kept(closure), None);
+        // Another closure type is never wrapped: its drop would be unknown.
+        let other: &'static ClickVtable =
+            Box::leak(Box::new(ClickVtable { drop: None, size: 16, alignment: 8, click: [clicked; 3] }));
+        let mut item = [2, 0, rc.as_ptr() as usize, other as *const ClickVtable as usize, 0, 0];
+        // SAFETY: as above.
+        assert!(unsafe { wrap_copy(item.as_mut_ptr(), zeroize::Zeroizing::new("hello".to_owned())) }.is_none());
+        assert_eq!(item[3], other as *const ClickVtable as usize);
+    }
 
     #[test]
     fn a_menu_is_opened_on_the_first_snowflake_after_out() {

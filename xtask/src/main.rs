@@ -62,7 +62,10 @@ Usage: cargo xtask <command>
   live-forward         Forward a message and a message with a file into the
                        protected @Protonn test DM and check each arrived as an
                        encrypted copy
-  live-menu            Open Secure Messaging's menu from the lock in the @Protonn
+  live-reply           Reply to an encrypted message in the @Protonn test DM and
+                       check the reply's header and Copy Text show its text
+                       once it is opened, and only then
+  live-menu           Open Secure Messaging's menu from the lock in the @Protonn
                        test DM: a dialog over the dimmed window that keeps the
                        mouse from what is under it, and scrolls; sends nothing
   live-translate       Pick languages in Translate's menu, send and translate in the @Protonn test DM
@@ -90,7 +93,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-drop" | "live-soak" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-reply" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-drop" | "live-soak" | "startup-time" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -121,6 +124,7 @@ fn main() -> ExitCode {
         ["live-edit"] => live::edit(),
         ["live-attach"] => live::attach(),
         ["live-forward"] => live::forward(),
+        ["live-reply"] => live::reply(),
         ["live-menu"] => live::menu(),
         ["live-translate"] => live::translate(),
         ["live-mcp"] => live::mcp(),
