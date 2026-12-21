@@ -2622,9 +2622,11 @@ impl Messaging {
     }
 
     /// Registers a background message projector invoked when Phoenix renders a
-    /// PCEM message row. Return JSON `{ text, attachments, replace_attachments, flags, row_only, link_previews }`.
+    /// PCEM message row. Return JSON `{ text, attachments, replace_attachments, flags, row_only, quote, link_previews }`.
     /// Set `row_only` to true for private text so it stays on the authenticated
-    /// row, including captions and files. Text is limited to 256 KiB. Set
+    /// row, including captions and files. A `row_only` row may set `quote`,
+    /// the message's own text, shown where that very message is quoted (a
+    /// reply's header, Copy Text). Text is limited to 256 KiB. Set
     /// `link_previews` to true only when the user asked for previews: the host
     /// then sends the links in `text` to Discord's link preview service and
     /// shows the embeds it makes. Legacy `embed_urls` are ignored.

@@ -253,6 +253,36 @@ pub fn uninstall() -> Result {
 mod tests {
     use super::*;
 
+    /// Every plugin's manifest names the ID, name and version its library
+    /// was compiled with: a host refuses a plugin whose two disagree, so a
+    /// version raised in one alone installs a plugin that never starts.
+    #[test]
+    fn every_manifest_matches_its_compiled_descriptor() {
+        let plugins = files::root().join("native").join("plugins");
+        let (mut checked, mut wrong) = (0, Vec::new());
+        for folder in folders(&plugins, "plugin.json") {
+            let source = fs::read_to_string(folder.join("src").join("lib.rs")).unwrap_or_default();
+            let Some(start) = source.find("export_plugin! {") else { continue };
+            let block = &source[start..start + source[start..].find('}').expect("the macro's end")];
+            let field = |name: &str| {
+                let at = block.find(&format!("{name}: \"")).map(|at| at + name.len() + 3)?;
+                Some(block[at..at + block[at..].find('"')?].to_owned())
+            };
+            let text = fs::read_to_string(folder.join("plugin.json")).expect("a readable manifest");
+            let manifest: serde_json::Value =
+                serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).expect("a JSON manifest");
+            checked += 1;
+            for key in ["id", "name", "version"] {
+                let compiled = field(key);
+                if compiled.as_deref() != manifest[key].as_str() {
+                    wrong.push(format!("{}: {key} {:?} in plugin.json, {compiled:?} compiled", folder.display(), manifest[key]));
+                }
+            }
+        }
+        assert!(checked > 10, "only {checked} plugins found");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A text option is a field on the plugin's page, and its manifest
     /// declares it as one: no plugin keeps the Change button that opened a
     /// window for it, or asks to show windows it never shows.
