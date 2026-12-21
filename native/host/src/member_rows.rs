@@ -575,14 +575,16 @@ fn loads(instruction: &Instruction, base: Register, displacement: u64) -> bool {
 /// [id+4]`, the map at `lea r, [cx + entities]`) and a `TypeId` check
 /// (`mov rax, [vtable + slot]`, then `pcmpeqb` with the type's ID), then
 /// finds the item with `lookup([model + at] + add, key)`, tests it, and
-/// takes the context at `lea r, [state + context]`.
+/// takes the context at `lea r, [state + context]` (2.0.102047: `mov r,
+/// state; add r, context`), which it is checked to copy the server and the
+/// channel from.
 ///
 /// 2.0.101652's is a closure body `fn(u8, &captures)`: it keeps its
 /// captures (`rdx`) in a register and loads the handles, the key and `cx`
 /// from them. 2.0.101989's takes `(&handles, key, &flags, cx)` as 2.0's
 /// first builds did: the IDs' pointers are loaded from `[rcx]` and
-/// `[rcx + 8]`, the key is passed on from `rdx`, and the map is
-/// `lea r, [r9 + entities]`.
+/// `[rcx + 8]` (2.0.102047: through the frame slot `rcx` is kept in), the
+/// key is passed on from `rdx`, and the map is `lea r, [r9 + entities]`.
 fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLayout> {
     let head = &body[..body.len().min(160)];
     // The entity lookups: calls given an entity's ID in `edx` and `r8d`.
@@ -645,7 +647,7 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
             Some(at)
         }
         // 2.0.101989: the IDs' pointers are the handles' two words, the
-        // first argument's.
+        // first argument's, kept in a register or (2.0.102047) a frame slot.
         None => {
             let from_handles = |(slot_at, id): (usize, Register), displacement: u64| {
                 let Some(at) = crate::code::last_write(head, slot_at, id) else { return false };
@@ -653,7 +655,7 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
                 load.code() == Code::Mov_r64_rm64
                     && load.memory_index() == Register::None
                     && load.memory_displacement64() == displacement
-                    && crate::code::argument_in(head, at, load.memory_base()) == Some(Register::RCX)
+                    && crate::code::argument_in_or_slot(body, at, load.memory_base()) == Some(Register::RCX)
             };
             if !from_handles(first_id, 0) || !from_handles(second_id, 8) {
                 return None;
@@ -679,7 +681,7 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
     // `mov rcx, [model + at]; add rcx, add; mov rdx, key; call lookup`, its
     // result tested, the model being what the second lookup returned. In
     // 2.0.101989 the key is the function's own `rdx`, passed on.
-    let (index, lookup, items_at, items_add) = head.iter().enumerate().skip(second + 1).find_map(|(index, call)| {
+    let (lookup, items_at, items_add) = head.iter().enumerate().skip(second + 1).find_map(|(index, call)| {
         if !call.is_call_near() || (cx.is_none() && crate::code::argument_in(head, index, Register::RDX) != Some(Register::RDX)) {
             return None;
         }
@@ -698,15 +700,17 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
         let tested = head[index + 1..(index + 8).min(head.len())]
             .iter()
             .any(|test| test.code() == Code::Test_rm64_r64 && test.op0_register() == Register::RAX && test.op1_register() == Register::RAX);
-        (from_second && tested).then(|| (index, call.near_branch_target() as usize, field.memory_displacement64() as usize, add.immediate(1) as usize))
+        (from_second && tested).then(|| (call.near_branch_target() as usize, field.memory_displacement64() as usize, add.immediate(1) as usize))
     })?;
     // The context: `lea r, [state + context]`, the state kept in a register
-    // or a stack slot from the first lookup's result.
+    // or a stack slot from the first lookup's result. Up to 2.0.102045 that
+    // is just before or after the item's lookup; 2.0.102047 makes it later,
+    // where a heading takes it, as `mov r, state; add r, context`.
     let mut info = InstructionInfoFactory::new();
     let mut state_regs = vec![Register::RAX];
     let mut state_slots: Vec<u64> = Vec::new();
     let mut context = None;
-    for instruction in &head[first + 1..(index + 16).min(head.len())] {
+    for instruction in &head[first + 1..] {
         if instruction.mnemonic() == Mnemonic::Call {
             state_regs.retain(|reg| !matches!(reg, Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11));
             continue;
@@ -717,6 +721,13 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
             && state_regs.contains(&instruction.memory_base())
         {
             context = usize::try_from(instruction.memory_displacement64()).ok().filter(|&disp| disp > 0 && disp < 0x1000);
+            break;
+        }
+        if matches!(instruction.code(), Code::Add_rm64_imm8 | Code::Add_rm64_imm32)
+            && instruction.op0_kind() == OpKind::Register
+            && state_regs.contains(&instruction.op0_register())
+        {
+            context = usize::try_from(instruction.immediate(1)).ok().filter(|&disp| disp > 0 && disp < 0x1000);
             break;
         }
         if instruction.code() == Code::Mov_rm64_r64
@@ -750,7 +761,8 @@ fn captured_rows_layout_of(image: &Image, body: &[Instruction]) -> Option<RowsLa
     let context = context?;
     let apart = lookup != entity;
     let near = cx.is_none_or(|cx| cx < 0x100);
-    (reads_member_item(body) && apart && items_at < 0x1000 && items_add < 0x100 && near && entities < 0x1000).then_some(RowsLayout {
+    let checked = reads_member_item(body) && copies_context(body, context);
+    (checked && apart && items_at < 0x1000 && items_add < 0x100 && near && entities < 0x1000).then_some(RowsLayout {
         state: entity,
         model: entity,
         lookup,
@@ -776,6 +788,31 @@ fn is_slot_of(instruction: &Instruction, slots: &[u64]) -> bool {
         && instruction.memory_base() == Register::RBP
         && instruction.memory_index() == Register::None
         && slots.contains(&instruction.memory_displacement64())
+}
+
+/// Whether the row function copies a member row's context from `[base +
+/// context]`: the server and the channel, two `Option<u64>`s read as the
+/// host reads them, four words loaded from one base a few instructions
+/// apart, the base untouched in between.
+fn copies_context(body: &[Instruction], context: usize) -> bool {
+    let word_of = |load: &Instruction, displacement: usize| {
+        (load.code() == Code::Mov_r64_rm64
+            && load.op1_kind() == OpKind::Memory
+            && load.memory_index() == Register::None
+            && load.memory_displacement64() == displacement as u64
+            && !matches!(load.memory_base(), Register::None | Register::RSP | Register::RBP | Register::RIP))
+        .then(|| load.memory_base())
+    };
+    body.iter().enumerate().any(|(at, first)| {
+        let Some(base) = word_of(first, context) else { return false };
+        let after = &body[at + 1..(at + 12).min(body.len())];
+        // A load may overwrite its own base: it still reads the old one.
+        let end = after
+            .iter()
+            .position(|next| next.op0_kind() == OpKind::Register && next.op0_register().full_register() == base)
+            .map_or(after.len(), |written| written + 1);
+        [8, 0x10, 0x18].into_iter().all(|step| after[..end].iter().any(|load| word_of(load, context + step) == Some(base)))
+    })
 }
 
 /// The new list's row function and its layout, or `None` in a build
