@@ -12,16 +12,18 @@ use crate::{desktop, devices, net, programs};
 use protoncord_phoenix_api::{
     BUFFER_TOO_SMALL, BytesSinkV1, CANCELLED, CONFLICT, DENIED, DIALOG_BUTTON, DIALOG_CLOSED,
     DIALOG_INVALIDATED, DIALOG_MARKDOWN, DIALOG_MAX_BUTTONS, DesktopActiveFn, DesktopDialogV1, ERROR,
-    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, MAX_CLIPBOARD_TEXT, MAX_RUN_ARGUMENTS, MAX_RUN_ENVIRONMENT, NOT_FOUND, NetRequestV1, OK,
+    INVALID_ARGUMENT, INVALID_HANDLE, INVALID_STATE, MAX_ASK_REASON, MAX_ASKED, MAX_CLIPBOARD_TEXT, MAX_RUN_ARGUMENTS, MAX_RUN_ENVIRONMENT, NOT_FOUND, NetRequestV1, OK,
     PcBytes,
     PcHandle, PcStr, RunRequestV1,
     SECURITY_KEY_HMAC_SECRET, SECURITY_KEY_LARGE_BLOB, SecurityKeyRequestV1, SecurityKeyResultV1, Status,
     TIMEOUT, TextSinkV1, UNSUPPORTED, USB_MAX_ENDPOINTS, UsbDeviceV1, UsbEndpointV1, UsbInterfaceV1,
 };
+use protoncord_sandbox::grants::{self, Scopes};
 use std::{
+    collections::HashMap,
     ffi::c_void,
     path::{Component, Path},
-    sync::atomic::Ordering,
+    sync::{LazyLock, Mutex, PoisonError, atomic::Ordering},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -32,6 +34,31 @@ const CLICK_MS: u64 = 5_000;
 const MAX_DIALOGS: usize = 2;
 /// The most a USB read may ask for at once.
 const MAX_USB_READ: u32 = 1 << 20;
+
+/// What each plugin, by its ID, asked for while it ran and the user allowed,
+/// besides its manifest's: set from what they decided each time the
+/// plugins are gone over, and at once when they allow more.
+static ASKED: LazyLock<Mutex<HashMap<String, Scopes>>> = LazyLock::new(Mutex::default);
+
+/// Sets what the plugin `id` holds besides its manifest's.
+pub(super) fn set_asked(id: &str, scopes: Scopes) {
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if scopes.is_empty() {
+        asked.remove(id);
+    } else {
+        asked.insert(id.to_owned(), scopes);
+    }
+}
+
+fn asked_allows(context: &PluginContext, allows: impl Fn(&Scopes) -> bool) -> bool {
+    ASKED.lock().unwrap_or_else(PoisonError::into_inner).get(&context.id).is_some_and(allows)
+}
+
+/// Whether the plugin may run `program`: its manifest lists it, or the
+/// user allowed it while it ran, and they left it on.
+fn allows_run(context: &PluginContext, program: &str) -> bool {
+    context.granted().scopes.allows_run(program) || asked_allows(context, |scopes| scopes.allows_run(program))
+}
 
 /// A structure a plugin lends, if it is at least the size this host knows.
 ///
@@ -130,7 +157,7 @@ pub(super) unsafe extern "C" fn net_request(
         let scopes = &context.granted().scopes;
         let answer = net::plugin_request(
             context.generation.id(),
-            &|host| scopes.allows_host(host),
+            &|host| scopes.allows_host(host) || asked_allows(context, |asked| asked.allows_host(host)),
             method,
             url,
             headers,
@@ -280,7 +307,7 @@ pub(super) unsafe extern "C" fn desktop_run(
         {
             return INVALID_ARGUMENT;
         }
-        if !context.granted().scopes.allows_run(program) {
+        if !allows_run(context, program) {
             context.logger.line(&context.id, "WARN", "run refused: not a program this plugin was approved for");
             return DENIED;
         }
@@ -367,7 +394,7 @@ pub(super) unsafe extern "C" fn desktop_start(context: *mut c_void, request: *co
         {
             return INVALID_ARGUMENT;
         }
-        if !context.granted().scopes.allows_run(program) {
+        if !allows_run(context, program) {
             context.logger.line(&context.id, "WARN", "start refused: not a program this plugin was approved for");
             return DENIED;
         }
@@ -439,7 +466,13 @@ pub(super) unsafe extern "C" fn desktop_read(context: *mut c_void, handle: u64, 
                 OK
             }
             Err(programs::Unread::Waited) => TIMEOUT,
-            Err(programs::Unread::Ended) => NOT_FOUND,
+            Err(programs::Unread::Ended) => {
+                if let Some((program, code)) = programs::ended(context.generation.id(), handle) {
+                    let how = code.map_or_else(|| "without an exit code".to_owned(), |code| format!("with exit code {code:#x}"));
+                    context.logger.line(&context.id, "INFO", &format!("{program} ended {how}"));
+                }
+                NOT_FOUND
+            }
         }
     })
 }
@@ -971,5 +1004,136 @@ pub(super) unsafe extern "C" fn devices_usb_close(context: *mut c_void, handle: 
         };
         // Closing is allowed while unloading, which is when destructors run.
         if devices::usb_close(context.generation.id(), handle) { OK } else { NOT_FOUND }
+    })
+}
+
+/// The entries a plugin wrote one a line, trimmed, without empty lines.
+fn entry_lines(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
+}
+
+/// An entry as the user is shown it.
+fn asked_line(entry: &str) -> String {
+    match entry.split_once(':') {
+        Some(("run", program)) => format!("Run {program} on this PC, outside the sandbox, as you"),
+        Some(("net", host)) => format!("Connect to {host}"),
+        _ => entry.to_owned(),
+    }
+}
+
+/// The plugins' data folder, where what the user decided is kept.
+fn data_folder() -> Option<std::path::PathBuf> {
+    super::DATA.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Has the plugins gone over again: their pages show what changed.
+fn plugins_changed() {
+    if let Some(signal) = super::RECONCILE.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        signal.trigger();
+    }
+}
+
+pub(super) unsafe extern "C" fn desktop_ask_permission(context: *mut c_void, entries: PcStr, reason: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let (Ok(entries), Ok(reason)) = (pc_str(entries, "permissions"), pc_str(reason, "reason")) else {
+            return INVALID_ARGUMENT;
+        };
+        let entries = entry_lines(entries);
+        let reason = reason.trim();
+        if entries.is_empty()
+            || entries.len() > MAX_ASKED
+            || reason.len() > MAX_ASK_REASON
+            || reason.chars().any(char::is_control)
+        {
+            return INVALID_ARGUMENT;
+        }
+        let capabilities: Vec<String> = context.capabilities.iter().cloned().collect();
+        if let Some(why) = entries.iter().find_map(|entry| grants::askable(entry, &capabilities).err()) {
+            context.logger.line(&context.id, "WARN", &format!("asked for more, refused: {why}"));
+            return INVALID_ARGUMENT;
+        }
+        // What it holds already is not asked for again.
+        let holds = |entry: &str| match entry.split_once(':') {
+            Some(("run", program)) => allows_run(context, program),
+            Some(("net", host)) => {
+                context.granted().scopes.allows_host(host) || asked_allows(context, |asked| asked.allows_host(host))
+            }
+            _ => false,
+        };
+        let wanted: Vec<String> = entries.into_iter().filter(|entry| !holds(entry)).collect();
+        if wanted.is_empty() {
+            return OK;
+        }
+        if !clicked(context) {
+            context.logger.line(&context.id, "WARN", "asked for more without the user having just clicked something of its own");
+            return DENIED;
+        }
+        let Some(data) = data_folder() else { return INVALID_STATE };
+        let Some(_showing) = Showing::begin(context) else {
+            return CONFLICT;
+        };
+        let name = match context.granted().name.as_str() {
+            "" => context.id.as_str(),
+            name => name,
+        };
+        let mut body = format!("{name} asks to:\n\n");
+        for entry in &wanted {
+            body.push_str(&format!("\u{2022} {}\n", asked_line(entry)));
+        }
+        if !reason.is_empty() {
+            body.push_str(&format!("\nIt says: \u{201c}{reason}\u{201d}\n"));
+        }
+        body.push_str(&format!("\nYou can switch this off later on {name}'s Permissions page."));
+        let title = format!("{name} asks for more");
+        let active = || context.generation.is_active();
+        match desktop::show(&title, &body, false, &["Allow", "Don't allow"], None, &active) {
+            Ok(desktop::Outcome::Button(0)) if context.generation.is_active() => {
+                if let Err(error) = grants::add(&data, &context.id, &wanted) {
+                    context.logger.line(&context.id, "WARN", &format!("cannot keep what was allowed: {error}"));
+                    return ERROR;
+                }
+                set_asked(&context.id, grants::decided(&data, &context.id).extra());
+                context.logger.line(&context.id, "INFO", &format!("allowed while it ran: {}", wanted.join(", ")));
+                plugins_changed();
+                OK
+            }
+            Ok(_) => {
+                context.logger.line(&context.id, "INFO", &format!("not allowed: {}", wanted.join(", ")));
+                DENIED
+            }
+            Err(why) => {
+                context.logger.line(&context.id, "WARN", &format!("cannot ask for more: {why:?}"));
+                ERROR
+            }
+        }
+    })
+}
+
+pub(super) unsafe extern "C" fn desktop_give_back(context: *mut c_void, entries: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match enter(context, "desktop") {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(entries) = pc_str(entries, "permissions") else {
+            return INVALID_ARGUMENT;
+        };
+        let entries = entry_lines(entries);
+        if entries.is_empty() || entries.len() > MAX_ASKED {
+            return INVALID_ARGUMENT;
+        }
+        let Some(data) = data_folder() else { return INVALID_STATE };
+        if let Err(error) = grants::give_back(&data, &context.id, &entries) {
+            context.logger.line(&context.id, "WARN", &format!("cannot give back what was allowed: {error}"));
+            return ERROR;
+        }
+        set_asked(&context.id, grants::decided(&data, &context.id).extra());
+        context.logger.line(&context.id, "INFO", &format!("gave back: {}", entries.join(", ")));
+        plugins_changed();
+        OK
     })
 }

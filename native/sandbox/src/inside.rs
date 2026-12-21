@@ -2010,6 +2010,28 @@ unsafe extern "C" fn desktop_end(_: *mut c_void, handle: u64) -> Status {
     })
 }
 
+unsafe extern "C" fn desktop_ask_permission(_: *mut c_void, entries: PcStr, reason: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let (entries, reason) = unsafe { (check!(text(entries)), check!(text(reason))) };
+    if entries.len() > MAX_ASKED * 300 || reason.len() > MAX_ASK_REASON {
+        return INVALID_ARGUMENT;
+    }
+    status(host::DESKTOP_ASK_PERMISSION, |call| {
+        call.str(entries).str(reason);
+    })
+}
+
+unsafe extern "C" fn desktop_give_back(_: *mut c_void, entries: PcStr) -> Status {
+    // SAFETY: the plugin lends the text for this call.
+    let entries = check!(unsafe { text(entries) });
+    if entries.len() > MAX_ASKED * 300 {
+        return INVALID_ARGUMENT;
+    }
+    status(host::DESKTOP_GIVE_BACK, |call| {
+        call.str(entries);
+    })
+}
+
 unsafe extern "C" fn composer_set_handler(_: *mut c_void, handler: Option<ComposerEventFn>, user: *mut c_void) -> Status {
     register(host::COMPOSER_SET_HANDLER, handler.map(|call| call as usize), user)
 }
@@ -2637,6 +2659,8 @@ static TABLES: Tables = Tables {
         write: desktop_write,
         read: desktop_read,
         end: desktop_end,
+        ask_permission: desktop_ask_permission,
+        give_back: desktop_give_back,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,

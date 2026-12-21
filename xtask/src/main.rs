@@ -78,7 +78,8 @@ Usage: cargo xtask <command>
                        if Discord answered any request 401
   startup-time [runs]  Compare Phoenix's window time with and without ProtonnCord
   plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
-                       separate Phoenix and check its log
+                       separate Phoenix and check its log (<name>:<check> for
+                       a further check of it)
   run <seconds> [plugin=<name> ...] [NAME=value ...]
                        Start a separate Phoenix with those bundled plugins on and
                        that environment for a while

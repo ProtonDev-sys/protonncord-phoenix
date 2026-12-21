@@ -347,6 +347,8 @@ fn ways_out(host: Host) -> Vec<String> {
                 }
                 Err(status) => lines.push(format!("start={status}")),
             }
+            lines.push(format!("ask-permission={:?}", desktop.ask_permission(&["run:node", "net:example.org"], "to run it")));
+            lines.push(format!("give-back={:?}", desktop.give_back(&["run:node"])));
         }
         Err(status) => lines.push(format!("desktop-missing={status}")),
     }

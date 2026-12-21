@@ -8,7 +8,9 @@
 //! rust-analyzer), or else from the words the plugin knows of the
 //! language and the words in the message. Each language's blocks can be
 //! switched off, named by other words, or indented by other widths, and
-//! the plugin installs luau-lsp, clangd and rust-analyzer itself.
+//! the plugin installs luau-lsp, clangd and rust-analyzer itself. Any other
+//! server is found in Mason's registry and installed from the settings, or
+//! added by its command, for the blocks it is named for.
 
 mod blocks;
 mod complete;
@@ -19,6 +21,8 @@ mod indent;
 mod install;
 mod look;
 mod lsp;
+mod registry;
+mod servers;
 mod signatures;
 mod snippet;
 mod text;
@@ -29,7 +33,9 @@ use complete::{Item, Menu};
 use config::{Config, WIDTHS};
 use indent::Style;
 use look::Look;
-use lsp::{Running, Server};
+use lsp::{Running, Server, Spec};
+use registry::Package;
+use servers::Added;
 use protoncord_phoenix_api::{
     COMPOSER_CHANGED, COMPOSER_KEY, CONFLICT, ComposerEdit, ComposerEvent, Host, LogLevel, NOT_FOUND, OVERLAY_EVENT_CLICK,
     OVERLAY_EVENT_MOVE, OVERLAY_EVENT_WHEEL, OverlayEvent, PcStr, Plugin, Status, export_plugin,
@@ -131,6 +137,30 @@ impl Session {
     }
 }
 
+/// Servers whose package names are the plugin's own, installed from their
+/// language's settings, and that language.
+const BUILT_IN: [(&str, Language); 3] = [("luau-lsp", Language::Luau), ("clangd", Language::C), ("rust-analyzer", Language::Rust)];
+
+/// The most servers a search shows.
+const MOST_FOUND: usize = 8;
+
+/// The settings page's search of Mason's registry, and the server it shows.
+#[derive(Default)]
+struct Finder {
+    packages: Option<Arc<Vec<Package>>>,
+    loading: bool,
+    error: Option<String>,
+    query: String,
+    /// The names of the servers found, as their rows show.
+    found: Vec<String>,
+    /// The added server whose rows show; past the last, adding one's own.
+    chosen: usize,
+    command: String,
+    words: String,
+    /// How adding one's own went.
+    told: Option<String>,
+}
+
 /// Suggestions to find, for the field as it was.
 struct Job {
     field: Field,
@@ -145,11 +175,13 @@ struct Shared {
     job: Mutex<Option<Job>>,
     woken: Condvar,
     stopping: AtomicBool,
-    servers: Mutex<HashMap<Server, Arc<Running>>>,
+    /// The servers running, by their keys.
+    servers: Mutex<HashMap<String, Arc<Running>>>,
     /// Servers that were not found, until the page or an install changes.
-    missing: Mutex<HashSet<Server>>,
+    missing: Mutex<HashSet<String>>,
     /// What an install under way is doing, or how the last one ended.
-    installing: Mutex<HashMap<Server, String>>,
+    installing: Mutex<HashMap<String, String>>,
+    finder: Mutex<Finder>,
     /// The language whose settings the page shows.
     picked: Mutex<Language>,
     /// The theme's look, and when it was read.
@@ -533,13 +565,20 @@ impl Shared {
         let message = complete::Message::read(&field.text, |block| config.language(&block.word), language, field.start);
         let mut pool = complete::known(language, &context, &message);
         let setup = config.setup(language);
-        if setup.server
-            && let Some(server) = Server::of(language)
-            && let Some(running) = self.server(server, language)
+        // A server added for the block's name, before the language's own.
+        let chosen = self.host.data_dir().ok().and_then(|folder| match config.added_for(&block.word) {
+            Some(added) => Some((added.spec(&folder), servers::language_of(&block.word))),
+            None if setup.server => Server::of(language)
+                .map(|server| (server.spec(&folder, language), (language.lsp_id().to_owned(), language.extension().to_owned()))),
+            None => None,
+        });
+        if let Some((spec, (language_id, extension))) = chosen
+            && let Some(running) = self.server(spec)
         {
             let code = &field.text[block.start..block.end];
             let at = position(code, field.start - block.start);
-            if let Some(found) = running.complete("message", language, code, at, context.trigger(), Duration::from_millis(1500))
+            let kind = (language_id.as_str(), extension.as_str());
+            if let Some(found) = running.complete("message", kind, code, at, context.trigger(), Duration::from_millis(1500))
                 && !found.is_empty()
             {
                 let mut items: Vec<Item> = found
@@ -601,46 +640,56 @@ impl Shared {
         }
     }
 
-    /// The language server for `server`, started if it is not running.
-    fn server(&self, server: Server, language: Language) -> Option<Arc<Running>> {
-        if self.installing.lock().unwrap_or_else(PoisonError::into_inner).get(&server).is_some_and(|told| told.ends_with('…')) {
+    /// Whether an install of the server `key` is under way.
+    fn busy(&self, key: &str) -> bool {
+        self.installing.lock().unwrap_or_else(PoisonError::into_inner).get(key).is_some_and(|told| told.ends_with('…'))
+    }
+
+    /// The language server `spec` starts, started if it is not running.
+    fn server(&self, spec: Spec) -> Option<Arc<Running>> {
+        if self.busy(&spec.key) {
             return None;
         }
         let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(running) = servers.get(&server) {
+        if let Some(running) = servers.get(&spec.key) {
             if running.is_alive() {
                 return Some(Arc::clone(running));
             }
-            servers.remove(&server);
+            servers.remove(&spec.key);
         }
-        if self.missing.lock().unwrap_or_else(PoisonError::into_inner).contains(&server) {
+        if self.missing.lock().unwrap_or_else(PoisonError::into_inner).contains(&spec.key) {
             return None;
         }
-        match Running::start(self.host, server, language) {
+        let (key, program) = (spec.key.clone(), spec.program.clone());
+        match Running::start(self.host, spec) {
             Ok(running) => {
-                self.host.log(LogLevel::INFO, &format!("started {}", server.program()));
-                servers.insert(server, Arc::clone(&running));
+                self.host.log(LogLevel::INFO, &format!("started {program}"));
+                servers.insert(key, Arc::clone(&running));
                 drop(servers);
                 self.publish();
                 Some(running)
             }
             Err(NOT_FOUND) => {
-                self.missing.lock().unwrap_or_else(PoisonError::into_inner).insert(server);
+                self.missing.lock().unwrap_or_else(PoisonError::into_inner).insert(key);
                 drop(servers);
                 self.publish();
                 None
             }
             Err(status) => {
-                self.host.log(LogLevel::WARN, &format!("{} did not start: status {status}", server.program()));
+                self.host.log(LogLevel::WARN, &format!("{program} did not start: status {status}"));
                 None
             }
         }
     }
 
-    fn stop_server(&self, server: Server) {
-        if let Some(running) = self.servers.lock().unwrap_or_else(PoisonError::into_inner).remove(&server) {
+    fn stop_server(&self, key: &str) {
+        if let Some(running) = self.servers.lock().unwrap_or_else(PoisonError::into_inner).remove(key) {
             running.stop();
         }
+    }
+
+    fn is_running(&self, key: &str) -> bool {
+        self.servers.lock().unwrap_or_else(PoisonError::into_inner).get(key).is_some_and(|running| running.is_alive())
     }
 
     // -----------------------------------------------------------------
@@ -675,9 +724,9 @@ impl Shared {
     fn server_status(&self, server: Server) -> (String, Option<String>) {
         let folder = self.host.data_dir().ok();
         let ours = folder.as_deref().and_then(|folder| install::installed(folder, server));
-        let running = self.servers.lock().unwrap_or_else(PoisonError::into_inner).get(&server).is_some_and(|running| running.is_alive());
-        let missing = self.missing.lock().unwrap_or_else(PoisonError::into_inner).contains(&server);
-        if let Some(told) = self.installing.lock().unwrap_or_else(PoisonError::into_inner).get(&server) {
+        let running = self.is_running(server.program());
+        let missing = self.missing.lock().unwrap_or_else(PoisonError::into_inner).contains(server.program());
+        if let Some(told) = self.installing.lock().unwrap_or_else(PoisonError::into_inner).get(server.program()) {
             return (told.clone(), ours);
         }
         let status = match (&ours, running, missing) {
@@ -747,7 +796,7 @@ impl Shared {
                 checked: setup.server,
             });
             if install::can_install(server) {
-                let busy = self.installing.lock().unwrap_or_else(PoisonError::into_inner).get(&server).is_some_and(|told| told.ends_with('…'));
+                let busy = self.busy(server.program());
                 rows.push(Row::Button {
                     id: "lang.install".into(),
                     title: if ours.is_some() { "Update".into() } else { "Install".into() },
@@ -770,7 +819,301 @@ impl Shared {
                 rows.push(Row::Text { title: "Install it yourself".into(), subtitle: server.how_to_get().into() });
             }
         }
+        self.server_rows(&config, &mut rows);
         let _ = self.options.set_extra(rows);
+    }
+
+    /// How an added server stands, for its row.
+    fn added_status(&self, added: &Added) -> String {
+        let key = added.key();
+        if let Some(told) = self.installing.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return told.clone();
+        }
+        let blocks = added.words.first().map_or_else(String::new, |word| format!("{word} "));
+        if !added.on {
+            "Off".into()
+        } else if self.is_running(&key) {
+            "Running".into()
+        } else if self.missing.lock().unwrap_or_else(PoisonError::into_inner).contains(&key) {
+            format!("{} was not found", added.program)
+        } else if added.version.is_empty() {
+            format!("Starts in the first {blocks}block")
+        } else {
+            format!("{}, starts in the first {blocks}block", added.version)
+        }
+    }
+
+    /// The rows of the servers the user can add: a search of Mason's
+    /// registry, what it found, and the server picked from those added.
+    fn server_rows(&self, config: &Config, rows: &mut Vec<Row>) {
+        let finder = self.finder.lock().unwrap_or_else(PoisonError::into_inner);
+        rows.push(Row::Section { title: "More language servers".into(), subtitle: "Find one in Mason's registry, or add your own".into() });
+        let searched = match (&finder.packages, finder.loading, &finder.error) {
+            (_, true, _) => "Loading Mason's registry…".to_owned(),
+            (None, false, Some(error)) => format!("Mason's registry could not be loaded: {error}"),
+            (Some(_), false, _) if !finder.query.is_empty() && finder.found.is_empty() => format!("Nothing to install for “{}”", finder.query),
+            _ => "A name or a language, as zig or yaml, then Enter".to_owned(),
+        };
+        rows.push(Row::Input { id: "find".into(), title: "Find a server".into(), subtitle: searched, value: finder.query.clone(), secret: false });
+        let packages = finder.packages.as_deref().map_or(&[][..], Vec::as_slice);
+        for (index, name) in finder.found.iter().enumerate() {
+            let Some(package) = packages.iter().find(|package| package.name == *name) else { continue };
+            let key = format!("added:{name}");
+            let kept = config.servers.iter().find(|added| added.name == *name);
+            let built_in = BUILT_IN.iter().any(|(built_in, _)| built_in == name);
+            let label = if self.busy(&key) {
+                "Installing…"
+            } else if built_in {
+                "Built in"
+            } else {
+                match kept {
+                    Some(kept) if kept.version == package.version => "Installed",
+                    Some(_) => "Update",
+                    None => "Install",
+                }
+            };
+            let about: String = package.description.chars().take(90).collect();
+            let about = if about.len() < package.description.len() { format!("{}…", about.trim_end()) } else { about };
+            let source = package.plan.as_ref().map_or("", |plan| plan.source());
+            let subtitle = match self.installing.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+                Some(told) => told.clone(),
+                None if built_in => "Installed from its language above".to_owned(),
+                None => format!("{} · {source} {} · {about}", package.languages.join(", "), package.version),
+            };
+            rows.push(Row::Button { id: format!("found.{index}"), title: name.clone(), subtitle, label: label.into() });
+        }
+        if !config.servers.is_empty() {
+            let mut options: Vec<String> = config.servers.iter().map(|added| added.name.clone()).collect();
+            options.push("Add your own…".into());
+            rows.push(Row::Choice {
+                id: "srv".into(),
+                title: "Your servers".into(),
+                subtitle: String::new(),
+                options,
+                chosen: finder.chosen.min(config.servers.len()),
+            });
+        }
+        if let Some(added) = config.servers.get(finder.chosen) {
+            rows.push(Row::Switch { id: "srv.on".into(), title: "Use it".into(), subtitle: self.added_status(added), checked: added.on });
+            rows.push(Row::Input {
+                id: "srv.words".into(),
+                title: "Block names".into(),
+                subtitle: "The words after ``` it serves, before their language's own server".into(),
+                value: added.words.join(" "),
+                secret: false,
+            });
+            rows.push(Row::Input {
+                id: "srv.args".into(),
+                title: "Started with".into(),
+                subtitle: format!("What follows {} when it starts", added.program),
+                value: added.arguments.join(" "),
+                secret: false,
+            });
+            let newer = added
+                .package
+                .as_ref()
+                .and_then(|name| packages.iter().find(|package| package.name == *name))
+                .filter(|package| package.version != added.version);
+            if let Some(newer) = newer {
+                rows.push(Row::Button {
+                    id: "srv.update".into(),
+                    title: "Update".into(),
+                    subtitle: format!("To {}, from Mason's registry", newer.version),
+                    label: if self.busy(&added.key()) { "Working…".into() } else { "Update".into() },
+                });
+            }
+            rows.push(Row::Button {
+                id: "srv.remove".into(),
+                title: "Remove".into(),
+                subtitle: if added.home.is_some() {
+                    "Deletes it, and gives back what it was allowed".into()
+                } else {
+                    "Gives back what it was allowed".into()
+                },
+                label: "Remove".into(),
+            });
+        } else {
+            rows.push(Row::Input {
+                id: "own.command".into(),
+                title: "Your own server".into(),
+                subtitle: "The program on PATH and what it is started with, as gopls serve".into(),
+                value: finder.command.clone(),
+                secret: false,
+            });
+            rows.push(Row::Input {
+                id: "own.words".into(),
+                title: "Block names".into(),
+                subtitle: "The words after ``` it serves, as go golang".into(),
+                value: finder.words.clone(),
+                secret: false,
+            });
+            rows.push(Row::Button {
+                id: "own.add".into(),
+                title: "Add it".into(),
+                subtitle: finder.told.clone().unwrap_or_else(|| "You are asked to let the plugin run it".into()),
+                label: "Add".into(),
+            });
+        }
+    }
+
+    /// Searches the registry for what was typed, loading it first.
+    fn find(self: &Arc<Self>, query: String) {
+        let mut finder = self.finder.lock().unwrap_or_else(PoisonError::into_inner);
+        finder.query = query.trim().chars().take(80).collect();
+        let found = |packages: &[Package], query: &str| -> Vec<String> {
+            registry::search(packages, query, MOST_FOUND).iter().map(|package| package.name.clone()).collect()
+        };
+        match finder.packages.clone() {
+            Some(packages) => finder.found = found(&packages, &finder.query),
+            None if finder.loading || finder.query.is_empty() => {}
+            None => {
+                finder.loading = true;
+                let shared = Arc::clone(self);
+                let _ = std::thread::Builder::new().name("tab-complete-registry".into()).spawn(move || {
+                    let loaded = servers::registry(shared.host);
+                    {
+                        let mut finder = shared.finder.lock().unwrap_or_else(PoisonError::into_inner);
+                        finder.loading = false;
+                        match loaded {
+                            Ok(packages) => {
+                                finder.found = found(&packages, &finder.query);
+                                finder.packages = Some(Arc::new(packages));
+                                finder.error = None;
+                            }
+                            Err(error) => {
+                                shared.host.log(LogLevel::WARN, &format!("Mason's registry was not loaded: {error}"));
+                                finder.error = Some(error);
+                            }
+                        }
+                    }
+                    shared.publish();
+                });
+            }
+        }
+    }
+
+    /// The registry's package `name`, when it is loaded.
+    fn package(&self, name: &str) -> Option<Package> {
+        let finder = self.finder.lock().unwrap_or_else(PoisonError::into_inner);
+        finder.packages.as_ref()?.iter().find(|package| package.name == name).cloned()
+    }
+
+    /// Installs a server from the registry on a thread of its own, which
+    /// first asks the user to allow what it runs.
+    fn install_package(self: &Arc<Self>, package: Package) {
+        let key = format!("added:{}", package.name);
+        {
+            let mut installing = self.installing.lock().unwrap_or_else(PoisonError::into_inner);
+            if installing.get(&key).is_some_and(|told| told.ends_with('…')) {
+                return;
+            }
+            installing.insert(key.clone(), "Starting…".to_owned());
+        }
+        self.publish();
+        let shared = Arc::clone(self);
+        let _ = std::thread::Builder::new().name("tab-complete-install".into()).spawn(move || {
+            shared.stop_server(&key);
+            let told = |what: &str| {
+                shared.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), format!("{what}…"));
+                shared.publish();
+            };
+            let ended = match servers::install(shared.host, &package, &told) {
+                Ok(added) => {
+                    shared.host.log(LogLevel::INFO, &format!("installed {} {}", package.name, package.version));
+                    let at = shared.config.lock().unwrap_or_else(PoisonError::into_inner).add(added);
+                    shared.finder.lock().unwrap_or_else(PoisonError::into_inner).chosen = at;
+                    shared.save();
+                    format!("{} installed", package.version)
+                }
+                Err(error) => {
+                    shared.host.log(LogLevel::WARN, &format!("{} was not installed: {error}", package.name));
+                    format!("Not installed: {error}")
+                }
+            };
+            shared.missing.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+            shared.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(key, ended);
+            shared.publish();
+        });
+    }
+
+    /// Adds the user's own server, on a thread of its own, which asks them
+    /// to allow it.
+    fn add_own(self: &Arc<Self>) {
+        if self.config().servers.len() >= config::MOST_SERVERS {
+            self.finder.lock().unwrap_or_else(PoisonError::into_inner).told = Some("There are as many servers as can be".into());
+            return;
+        }
+        let (command, words) = {
+            let mut finder = self.finder.lock().unwrap_or_else(PoisonError::into_inner);
+            finder.told = Some("Waiting for you to allow it…".into());
+            (finder.command.clone(), config::words(&finder.words))
+        };
+        let shared = Arc::clone(self);
+        let _ = std::thread::Builder::new().name("tab-complete-add".into()).spawn(move || {
+            let told = match servers::own(shared.host, &command, &words) {
+                Ok(added) => {
+                    let key = added.key();
+                    shared.stop_server(&key);
+                    shared.missing.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+                    let at = shared.config.lock().unwrap_or_else(PoisonError::into_inner).add(added);
+                    shared.save();
+                    let mut finder = shared.finder.lock().unwrap_or_else(PoisonError::into_inner);
+                    (finder.chosen, finder.command, finder.words) = (at, String::new(), String::new());
+                    None
+                }
+                Err(error) => Some(format!("Not added: {error}")),
+            };
+            shared.finder.lock().unwrap_or_else(PoisonError::into_inner).told = told;
+            shared.publish();
+        });
+    }
+
+    /// A change to the added server the page shows.
+    fn change_added(&self, change: impl FnOnce(&mut Added)) -> bool {
+        let chosen = self.finder.lock().unwrap_or_else(PoisonError::into_inner).chosen;
+        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(added) = config.servers.get_mut(chosen) else { return false };
+        change(added);
+        let key = added.key();
+        drop(config);
+        // It starts again as it is now.
+        self.stop_server(&key);
+        self.missing.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+        true
+    }
+
+    /// Removes the added server the page shows, on a thread of its own: its
+    /// process may take a moment to end before its files can go.
+    fn remove_added(self: &Arc<Self>) {
+        let chosen = self.finder.lock().unwrap_or_else(PoisonError::into_inner).chosen;
+        let config = self.config();
+        let Some(added) = config.servers.get(chosen).cloned() else { return };
+        let key = added.key();
+        {
+            let mut installing = self.installing.lock().unwrap_or_else(PoisonError::into_inner);
+            if installing.get(&key).is_some_and(|told| told.ends_with('…')) {
+                return;
+            }
+            installing.insert(key.clone(), "Removing…".to_owned());
+        }
+        self.stop_server(&key);
+        let others: Vec<Added> = config.servers.iter().filter(|other| other.name != added.name).cloned().collect();
+        let shared = Arc::clone(self);
+        let _ = std::thread::Builder::new().name("tab-complete-remove".into()).spawn(move || {
+            match servers::remove(shared.host, &added, &others) {
+                Ok(()) => {
+                    shared.config.lock().unwrap_or_else(PoisonError::into_inner).servers.retain(|kept| kept.name != added.name);
+                    shared.installing.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+                    shared.save();
+                    shared.host.log(LogLevel::INFO, &format!("removed {}", added.name));
+                }
+                Err(error) => {
+                    shared.host.log(LogLevel::WARN, &format!("{} was not removed: {error}", added.name));
+                    shared.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(key, format!("Not removed: {error}"));
+                }
+            }
+            shared.publish();
+        });
     }
 
     fn setting(self: &Arc<Self>, id: &str, value: u8) {
@@ -787,13 +1130,11 @@ impl Shared {
             "lang.end" => self.config.lock().unwrap_or_else(PoisonError::into_inner).setup_mut(picked).close_end = value != 0,
             "lang.server" => {
                 self.config.lock().unwrap_or_else(PoisonError::into_inner).setup_mut(picked).server = value != 0;
-                if value == 0
-                    && let Some(server) = Server::of(picked)
-                {
-                    self.stop_server(server);
-                }
                 if let Some(server) = Server::of(picked) {
-                    self.missing.lock().unwrap_or_else(PoisonError::into_inner).remove(&server);
+                    if value == 0 {
+                        self.stop_server(server.program());
+                    }
+                    self.missing.lock().unwrap_or_else(PoisonError::into_inner).remove(server.program());
                 }
             }
             "lang.width" => {
@@ -814,12 +1155,73 @@ impl Shared {
             "lang.remove" => {
                 changed = false;
                 if let Some(server) = Server::of(picked) {
-                    self.stop_server(server);
+                    self.stop_server(server.program());
                     let told = match install::remove(self.host, server) {
                         Ok(()) => "Removed".to_owned(),
                         Err(error) => error,
                     };
-                    self.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(server, told);
+                    self.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(server.program().to_owned(), told);
+                }
+            }
+            "find" => {
+                changed = false;
+                if let Ok(typed) = self.options.settings().input_text(id, 0) {
+                    self.find(typed);
+                }
+            }
+            "srv" => {
+                changed = false;
+                self.finder.lock().unwrap_or_else(PoisonError::into_inner).chosen = usize::from(value);
+            }
+            "srv.on" => changed = self.change_added(|added| added.on = value != 0),
+            "srv.words" => match self.options.settings().input_text(id, 0) {
+                Ok(typed) => changed = self.change_added(|added| added.words = config::words(&typed)),
+                Err(_) => changed = false,
+            },
+            "srv.args" => match self.options.settings().input_text(id, 0) {
+                Ok(typed) => {
+                    changed = self.change_added(|added| added.arguments = typed.split_whitespace().take(64).map(str::to_owned).collect());
+                }
+                Err(_) => changed = false,
+            },
+            "srv.update" => {
+                changed = false;
+                let chosen = self.finder.lock().unwrap_or_else(PoisonError::into_inner).chosen;
+                let package = self.config().servers.get(chosen).and_then(|added| added.package.clone()).and_then(|name| self.package(&name));
+                if let Some(package) = package {
+                    self.install_package(package);
+                }
+            }
+            "srv.remove" => {
+                changed = false;
+                self.remove_added();
+            }
+            "own.command" | "own.words" => {
+                changed = false;
+                if let Ok(typed) = self.options.settings().input_text(id, 0) {
+                    let mut finder = self.finder.lock().unwrap_or_else(PoisonError::into_inner);
+                    let typed: String = typed.chars().take(400).collect();
+                    if id == "own.command" {
+                        finder.command = typed;
+                    } else {
+                        finder.words = typed;
+                    }
+                }
+            }
+            "own.add" => {
+                changed = false;
+                self.add_own();
+            }
+            found if found.starts_with("found.") => {
+                changed = false;
+                let at = found["found.".len()..].parse::<usize>().ok();
+                let name = at.and_then(|at| self.finder.lock().unwrap_or_else(PoisonError::into_inner).found.get(at).cloned());
+                if let Some(name) = name {
+                    if let Some((_, language)) = BUILT_IN.iter().find(|(built_in, _)| *built_in == name) {
+                        *self.picked.lock().unwrap_or_else(PoisonError::into_inner) = *language;
+                    } else if let Some(package) = self.package(&name) {
+                        self.install_package(package);
+                    }
                 }
             }
             _ => {
@@ -837,19 +1239,20 @@ impl Shared {
 
     /// Installs `server` on a thread of its own, telling the page how it goes.
     fn install(self: &Arc<Self>, server: Server, roblox: bool) {
+        let key = server.program().to_owned();
         {
             let mut installing = self.installing.lock().unwrap_or_else(PoisonError::into_inner);
-            if installing.get(&server).is_some_and(|told| told.ends_with('…')) {
+            if installing.get(&key).is_some_and(|told| told.ends_with('…')) {
                 return;
             }
-            installing.insert(server, "Starting…".to_owned());
+            installing.insert(key.clone(), "Starting…".to_owned());
         }
         self.publish();
         let shared = Arc::clone(self);
         let _ = std::thread::Builder::new().name("tab-complete-install".into()).spawn(move || {
-            shared.stop_server(server);
+            shared.stop_server(&key);
             let told = |what: &str| {
-                shared.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(server, format!("{what}…"));
+                shared.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), format!("{what}…"));
                 shared.publish();
             };
             let result = install::install(shared.host, server, roblox, &told);
@@ -863,8 +1266,8 @@ impl Shared {
                     format!("Not installed: {error}")
                 }
             };
-            shared.missing.lock().unwrap_or_else(PoisonError::into_inner).remove(&server);
-            shared.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(server, ended);
+            shared.missing.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+            shared.installing.lock().unwrap_or_else(PoisonError::into_inner).insert(key, ended);
             shared.publish();
         });
     }
@@ -892,6 +1295,7 @@ impl Plugin for TabComplete {
             servers: Mutex::new(HashMap::new()),
             missing: Mutex::new(HashSet::new()),
             installing: Mutex::new(HashMap::new()),
+            finder: Mutex::new(Finder::default()),
             picked: Mutex::new(Language::Luau),
             look: Mutex::new(None),
         });

@@ -3146,7 +3146,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(DesktopApiV1, set_clipboard_text), 80);
         assert_eq!(std::mem::offset_of!(DesktopApiV1, open_link), 88);
         assert_eq!(std::mem::offset_of!(DesktopApiV1, run), 96);
-        assert_eq!(size_of::<DesktopApiV1>(), 136);
+        assert_eq!(std::mem::offset_of!(DesktopApiV1, end), 128);
+        assert_eq!(std::mem::offset_of!(DesktopApiV1, ask_permission), 136);
+        assert_eq!(std::mem::offset_of!(DesktopApiV1, give_back), 144);
+        assert_eq!(size_of::<DesktopApiV1>(), 152);
         assert_eq!(size_of::<RunRequestV1>(), 96);
         assert_eq!(RUN_REQUEST_FIRST_SIZE, 64);
         assert_eq!(RUN_REQUEST_SECOND_SIZE, 80);

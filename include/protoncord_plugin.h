@@ -1593,7 +1593,26 @@ typedef struct pc_desktop_api_v1 {
     pc_status (PC_CALL *write)(void *context, uint64_t handle, pc_bytes bytes);
     pc_status (PC_CALL *read)(void *context, uint64_t handle, uint32_t timeout_ms, const pc_bytes_sink_v1 *sink);
     pc_status (PC_CALL *end)(void *context, uint64_t handle);
+    /* Appended after end, so check struct_size: asks the user, in a window
+     * of the host's, to allow the plugin more while it runs, as when they
+     * install a tool with it. entries is one or more lines (at most
+     * PC_MAX_ASKED), each "run:<program>" (a program to run, as under
+     * permissions.run, which needs the desktop capability) or
+     * "net:<host>" (a site to reach, which needs net); reason says why, in
+     * at most PC_MAX_ASK_REASON bytes. Works only within a few seconds of
+     * the user clicking something of the plugin's, and waits for their
+     * answer. PC_OK at once when the plugin already has them all;
+     * PC_DENIED when the user said no, PC_CONFLICT while another window of
+     * the plugin's is open. What they allow is kept, listed on the plugin's
+     * Permissions page and switched off there like the manifest's. */
+    pc_status (PC_CALL *ask_permission)(void *context, pc_str entries, pc_str reason);
+    /* Appended with ask_permission: gives back entries (lines, as above)
+     * the plugin asked for while it ran and needs no longer, such as a
+     * program it removed. The manifest's own are kept. */
+    pc_status (PC_CALL *give_back)(void *context, pc_str entries);
 } pc_desktop_api_v1;
+#define PC_MAX_ASKED 8u
+#define PC_MAX_ASK_REASON 200u
 #define PC_MAX_PROCESSES 4u
 #define PC_MAX_PROCESS_WRITE (4u << 20)
 #define PC_MAX_PROCESS_READ (4u << 20)
@@ -1737,7 +1756,8 @@ static_assert(sizeof(pc_net_request_v1) == 80, "unexpected pc_net_request_v1 lay
 static_assert(sizeof(pc_net_api_v1) == 24, "unexpected pc_net_api_v1 layout");
 static_assert(sizeof(pc_desktop_dialog_v1) == 88, "unexpected pc_desktop_dialog_v1 layout");
 static_assert(sizeof(pc_run_request_v1) == 96, "unexpected pc_run_request_v1 layout");
-static_assert(sizeof(pc_desktop_api_v1) == 136, "unexpected pc_desktop_api_v1 layout");
+static_assert(offsetof(pc_desktop_api_v1, ask_permission) == 136, "unexpected desktop v1 prefix size");
+static_assert(sizeof(pc_desktop_api_v1) == 152, "unexpected pc_desktop_api_v1 layout");
 static_assert(sizeof(pc_security_key_request_v1) == 88, "unexpected pc_security_key_request_v1 layout");
 static_assert(sizeof(pc_security_key_result_v1) == 72, "unexpected pc_security_key_result_v1 layout");
 static_assert(sizeof(pc_usb_device_v1) == 32, "unexpected pc_usb_device_v1 layout");

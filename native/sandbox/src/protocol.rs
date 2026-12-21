@@ -168,6 +168,8 @@ pub mod host {
     pub const DESKTOP_WRITE: u16 = 267;
     pub const DESKTOP_READ: u16 = 268;
     pub const DESKTOP_END: u16 = 269;
+    pub const DESKTOP_ASK_PERMISSION: u16 = 270;
+    pub const DESKTOP_GIVE_BACK: u16 = 271;
     pub const COMMANDS_SET: u16 = 350;
     pub const SEND_INSERT_TEXT: u16 = 352;
     pub const SEND_SET_AHEAD: u16 = 353;

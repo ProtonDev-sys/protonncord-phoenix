@@ -19,6 +19,19 @@ use std::{
     time::Duration,
 };
 
+/// How a language server is started: by the program under `run`, with
+/// its arguments. Each runs once, by its key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spec {
+    pub key: String,
+    pub program: String,
+    pub arguments: Vec<String>,
+    /// The server the plugin knows, whose settings it gives.
+    pub builtin: Option<Server>,
+    /// What it is told in `initialize`.
+    pub initialization: Value,
+}
+
 /// A language server the plugin knows how to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Server {
@@ -49,6 +62,17 @@ impl Server {
             Self::Pyright => "pyright-langserver",
             Self::TypeScript => "typescript-language-server",
             Self::RustAnalyzer => "rust-analyzer",
+        }
+    }
+
+    /// How it is started, for blocks in `language`.
+    pub fn spec(self, folder: &Path, language: Language) -> Spec {
+        Spec {
+            key: self.program().to_owned(),
+            program: self.program().to_owned(),
+            arguments: self.arguments(folder),
+            builtin: Some(self),
+            initialization: self.initialization(language),
         }
     }
 
@@ -261,7 +285,7 @@ pub fn uri(path: &Path) -> String {
 
 /// A language server running for the plugin.
 pub struct Running {
-    pub server: Server,
+    pub spec: Spec,
     process: Process,
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, SyncSender<Value>>>,
@@ -275,15 +299,16 @@ pub struct Running {
 impl Running {
     /// Starts the server and has it set itself up on a thread of its own.
     /// `NOT_FOUND` when it is not installed.
-    pub fn start(host: Host, server: Server, language: Language) -> Result<Arc<Self>, Status> {
+    pub fn start(host: Host, spec: Spec) -> Result<Arc<Self>, Status> {
         let folder = host.data_dir()?;
         let scratch = folder.join("scratch");
         let _ = std::fs::create_dir_all(&scratch);
-        let arguments = server.arguments(&folder);
-        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-        let process = host.desktop()?.start(&Run::new(server.program(), &arguments))?;
+        let arguments: Vec<&str> = spec.arguments.iter().map(String::as_str).collect();
+        let process = host.desktop()?.start(&Run::new(&spec.program, &arguments))?;
+        let initialization = spec.initialization.clone();
+        let program = spec.program.clone();
         let running = Arc::new(Self {
-            server,
+            spec,
             process,
             next: AtomicU64::new(1),
             waiting: Mutex::new(HashMap::new()),
@@ -301,7 +326,7 @@ impl Running {
                 "processId": null,
                 "rootUri": root,
                 "workspaceFolders": [{ "uri": root, "name": "scratch" }],
-                "initializationOptions": server.initialization(language),
+                "initializationOptions": initialization,
                 "capabilities": {
                     "textDocument": {
                         "synchronization": { "didSave": false },
@@ -317,10 +342,10 @@ impl Running {
                 Some(_) => {
                     starting.notify("initialized", json!({}));
                     starting.ready.store(true, Ordering::Release);
-                    starting.host.log(LogLevel::INFO, &format!("{} is ready", server.program()));
+                    starting.host.log(LogLevel::INFO, &format!("{program} is ready"));
                 }
                 None => {
-                    starting.host.log(LogLevel::WARN, &format!("{} did not start", server.program()));
+                    starting.host.log(LogLevel::WARN, &format!("{program} did not start"));
                     starting.stop();
                 }
             }
@@ -357,9 +382,9 @@ impl Running {
                 Err(TIMEOUT) => {}
                 Err(status) => {
                     if status != NOT_FOUND {
-                        self.host.log(LogLevel::WARN, &format!("{} could not be read: status {status}", self.server.program()));
+                        self.host.log(LogLevel::WARN, &format!("{} could not be read: status {status}", self.spec.program));
                     } else {
-                        self.host.log(LogLevel::INFO, &format!("{} ended", self.server.program()));
+                        self.host.log(LogLevel::INFO, &format!("{} ended", self.spec.program));
                     }
                     self.alive.store(false, Ordering::Release);
                     self.waiting.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -385,7 +410,10 @@ impl Running {
             (Some(method), Some(id)) => {
                 let result = if method == "workspace/configuration" {
                     let items = message["params"]["items"].as_array().cloned().unwrap_or_default();
-                    Value::Array(items.iter().map(|item| self.server.settings(item["section"].as_str().unwrap_or(""))).collect())
+                    let section = |item: &Value| {
+                        self.spec.builtin.map_or(Value::Null, |server| server.settings(item["section"].as_str().unwrap_or("")))
+                    };
+                    Value::Array(items.iter().map(section).collect())
                 } else {
                     Value::Null
                 };
@@ -422,11 +450,12 @@ impl Running {
     }
 
     /// What may follow the caret at `(line, character)` of `text`, the code
-    /// block as a document named `name`.
+    /// block as a document named `name`, in the language whose ID and file
+    /// extension are `kind`.
     pub fn complete(
         &self,
         name: &str,
-        language: Language,
+        (language_id, extension): (&str, &str),
         text: &str,
         (line, character): (usize, usize),
         trigger: Option<char>,
@@ -436,14 +465,14 @@ impl Running {
             return None;
         }
         let folder = self.host.data_dir().ok()?.join("scratch");
-        let document = uri(&folder.join(format!("{name}.{}", language.extension())));
+        let document = uri(&folder.join(format!("{name}.{extension}")));
         {
             let mut documents = self.documents.lock().unwrap_or_else(PoisonError::into_inner);
             match documents.get_mut(&document) {
                 None => {
                     self.notify(
                         "textDocument/didOpen",
-                        json!({ "textDocument": { "uri": document, "languageId": language.lsp_id(), "version": 1, "text": text } }),
+                        json!({ "textDocument": { "uri": document, "languageId": language_id, "version": 1, "text": text } }),
                     );
                     documents.insert(document.clone(), (1, text.to_owned()));
                 }

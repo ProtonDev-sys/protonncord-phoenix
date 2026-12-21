@@ -45,7 +45,7 @@ pub fn installed(folder: &Path, server: Server) -> Option<String> {
     std::fs::read_to_string(home(folder, server).join("version.txt")).ok().map(|version| version.trim().to_owned())
 }
 
-fn get(host: Host, url: &str, most: usize) -> Result<Vec<u8>, String> {
+pub fn get(host: Host, url: &str, most: usize) -> Result<Vec<u8>, String> {
     let headers = [("Accept", "application/vnd.github+json, */*")];
     let request = Request { headers: &headers, timeout: Duration::from_secs(120), max_response: most, ..Request::get(url) };
     match host.net().and_then(|net| net.request(&request)) {
@@ -118,6 +118,113 @@ pub fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         files.push((name, content));
     }
     Ok(files)
+}
+
+/// What a gzip file holds, checked.
+pub fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let broken = || "the archive is damaged".to_owned();
+    if bytes.len() < 18 || bytes[..3] != [0x1f, 0x8b, 8] {
+        return Err(broken());
+    }
+    let flags = bytes[3];
+    let mut at = 10;
+    if flags & 4 != 0 {
+        at += 2 + u16_at(bytes, at).ok_or_else(broken)?;
+    }
+    for flag in [8, 16] {
+        if flags & flag != 0 {
+            at += bytes.get(at..).ok_or_else(broken)?.iter().position(|&byte| byte == 0).ok_or_else(broken)? + 1;
+        }
+    }
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    let end = bytes.len() - 8;
+    let (crc, size) = (u32_at(bytes, end).ok_or_else(broken)? as u32, u32_at(bytes, end + 4).ok_or_else(broken)?);
+    let content = miniz_oxide::inflate::decompress_to_vec_with_limit(bytes.get(at..end).ok_or_else(broken)?, 1 << 30).map_err(|_| broken())?;
+    // The size is kept modulo 4 GiB.
+    if content.len() as u32 as usize != size || protonncord_plugin_kit::zip::crc32(&content) != crc {
+        return Err(broken());
+    }
+    Ok(content)
+}
+
+/// An octal number of a tar header.
+fn octal(field: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(field).ok()?.trim_matches(|c: char| c == '\0' || c == ' ');
+    if text.is_empty() { Some(0) } else { usize::from_str_radix(text, 8).ok() }
+}
+
+/// The files a tar archive holds, by name.
+pub fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let broken = || "the archive is damaged".to_owned();
+    let text = |field: &[u8]| String::from_utf8_lossy(field.split(|&byte| byte == 0).next().unwrap_or(&[])).into_owned();
+    let mut files = Vec::new();
+    let mut at = 0;
+    let mut long_name: Option<String> = None;
+    while at + 512 <= bytes.len() {
+        let header = &bytes[at..at + 512];
+        if header.iter().all(|&byte| byte == 0) {
+            break;
+        }
+        let size = octal(&header[124..136]).ok_or_else(broken)?;
+        let data = bytes.get(at + 512..at + 512 + size).ok_or_else(broken)?;
+        at += 512 + size.div_ceil(512) * 512;
+        let mut name = text(&header[0..100]);
+        if &header[257..262] == b"ustar" {
+            let prefix = text(&header[345..500]);
+            if !prefix.is_empty() {
+                name = format!("{prefix}/{name}");
+            }
+        }
+        match header[156] {
+            // A GNU long name, for the entry after it.
+            b'L' => long_name = Some(text(data)),
+            // A pax header: its path is the next entry's name.
+            b'x' => {
+                long_name = String::from_utf8_lossy(data)
+                    .lines()
+                    .find_map(|line| line.split_once(' ')?.1.strip_prefix("path=").map(str::to_owned))
+                    .or(long_name);
+            }
+            b'0' | 0 | b'7' => {
+                let name = long_name.take().unwrap_or(name);
+                files.push((name.trim_start_matches("./").to_owned(), data.to_vec()));
+            }
+            _ => long_name = None,
+        }
+    }
+    Ok(files)
+}
+
+/// Unpacks a release's `file` into `home`: a ZIP or tar archive, a gzipped
+/// file or a program. Only what is in `strip`, when it names a folder of
+/// the archive, is unpacked, as the top of `home`.
+pub fn unpack(home: &Path, file: &str, bytes: &[u8], strip: &str) -> Result<(), String> {
+    let lower = file.to_ascii_lowercase();
+    let files = if lower.ends_with(".zip") || lower.ends_with(".vsix") {
+        unzip(bytes)?
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        untar(&gunzip(bytes)?)?
+    } else if lower.ends_with(".gz") {
+        vec![(file[..file.len() - 3].to_owned(), gunzip(bytes)?)]
+    } else {
+        vec![(file.to_owned(), bytes.to_vec())]
+    };
+    let top = Some(strip.trim_matches('/')).filter(|top| !top.is_empty());
+    let mut placed = 0;
+    for (name, content) in &files {
+        let Some(path) = place(home, name, top) else { continue };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("cannot make {}: {error}", parent.display()))?;
+        }
+        std::fs::write(&path, content).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        placed += 1;
+    }
+    if placed == 0 {
+        return Err(format!("{file} holds nothing of the server's"));
+    }
+    Ok(())
 }
 
 /// Where a file of the archive goes under `home`: its path without the
@@ -227,6 +334,52 @@ mod tests {
         rebuilt.extend_from_slice(&directory);
         deflated = rebuilt;
         assert_eq!(unzip(&deflated).unwrap(), [("x.txt".to_owned(), vec![b'x'; 1000])]);
+    }
+
+    /// A gzip file of `content`, as gzip writes one with a name.
+    fn gzipped(content: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 0];
+        out.extend_from_slice(b"name.tar\0");
+        out.extend(miniz_oxide::deflate::compress_to_vec(content, 6));
+        out.extend_from_slice(&protonncord_plugin_kit::zip::crc32(content).to_le_bytes());
+        out.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn tar_entry(name: &str, kind: u8, content: &[u8]) -> Vec<u8> {
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[124..135].copy_from_slice(format!("{:011o}", content.len()).as_bytes());
+        header[156] = kind;
+        header[257..262].copy_from_slice(b"ustar");
+        let mut out = header;
+        out.extend_from_slice(content);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+        out
+    }
+
+    #[test]
+    fn tar_and_gzip_are_unpacked() {
+        let mut tar = tar_entry("./srv/", b'5', b"");
+        tar.extend(tar_entry("./srv/bin/srv.exe", b'0', b"MZ program"));
+        tar.extend(tar_entry("././@LongLink", b'L', b"srv/lib/a-very-long-name.lua\0"));
+        tar.extend(tar_entry("srv/lib/a-very-lo", b'0', &[9; 700]));
+        tar.extend([0; 1024]);
+        let files = untar(&tar).unwrap();
+        assert_eq!(files, [("srv/bin/srv.exe".to_owned(), b"MZ program".to_vec()), ("srv/lib/a-very-long-name.lua".to_owned(), vec![9; 700])]);
+        assert_eq!(gunzip(&gzipped(&tar)).unwrap(), tar);
+        let mut damaged = gzipped(&tar);
+        let last = damaged.len() - 5;
+        damaged[last] ^= 1;
+        assert!(gunzip(&damaged).is_err());
+        let home = std::env::temp_dir().join(format!("tab-complete-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        unpack(&home, "srv-1.0-windows.tar.gz", &gzipped(&tar), "srv").unwrap();
+        assert!(home.join("bin").join("srv.exe").is_file() && home.join("lib").join("a-very-long-name.lua").is_file());
+        unpack(&home, "tool.exe.gz", &gzipped(b"MZ tool"), "").unwrap();
+        assert_eq!(std::fs::read(home.join("tool.exe")).unwrap(), b"MZ tool");
+        assert!(unpack(&home, "srv.tar.gz", &gzipped(&tar), "other").is_err(), "nothing of the server's");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

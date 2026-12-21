@@ -1040,9 +1040,10 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
             let (x, y) = draft.center();
             screen::click(window, x, y);
             thread::sleep(Duration::from_millis(500));
-            // End, then back over all of it.
-            screen::press_key(window, 0x23, 0x4F);
-            screen::press_backspace(window, 400);
+            // All of it selected and deleted at once: a Backspace more in
+            // an empty box is a key Phoenix or a plugin may act on.
+            screen::press_with_key_state(window, &[0x11], 0x41, 0x1E)?;
+            screen::press_backspace(window, 1);
             // The placeholder is back once the last of it is gone.
             for _ in 0..10 {
                 thread::sleep(Duration::from_secs(1));

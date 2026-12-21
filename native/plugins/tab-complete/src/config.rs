@@ -1,10 +1,13 @@
 //! How each language's blocks behave: whether the plugin works in them,
 //! the words after ```` ``` ```` that name the language, how wide a level
-//! of indentation is, and whether its language server is used. Kept as
-//! JSON in the plugin's storage.
+//! of indentation is, and whether its language server is used; and the
+//! language servers the user added. Kept as JSON in the plugin's storage.
 
-use crate::blocks::Language;
+use crate::{blocks::Language, servers::Added};
 use serde_json::{Value, json};
+
+/// The most servers that can be added.
+pub const MOST_SERVERS: usize = 32;
 
 /// The widths a level may be.
 pub const WIDTHS: [usize; 4] = [2, 3, 4, 8];
@@ -42,11 +45,13 @@ impl Setup {
 pub struct Config {
     /// Each language's, in the order of [`Language::ALL`].
     setups: Vec<Setup>,
+    /// The servers the user added, each by its own name.
+    pub servers: Vec<Added>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { setups: Language::ALL.iter().map(|language| Setup::default_for(*language)).collect() }
+        Self { setups: Language::ALL.iter().map(|language| Setup::default_for(*language)).collect(), servers: Vec::new() }
     }
 }
 
@@ -76,7 +81,8 @@ impl Config {
     }
 
     /// The language a block whose fence says `word` is in, if the plugin
-    /// works in it: the language that lists the word, or else "Other".
+    /// works in it: the language that lists the word, or else "Other",
+    /// which a server added for the word works in when it is off.
     pub fn language(&self, word: &str) -> Option<Language> {
         let word = word.to_lowercase();
         let named = Language::ALL[..Language::ALL.len() - 1]
@@ -84,7 +90,28 @@ impl Config {
             .copied()
             .find(|language| !word.is_empty() && self.setup(*language).words.contains(&word))
             .unwrap_or(Language::Other);
-        self.setup(named).on.then_some(named)
+        (self.setup(named).on || (named == Language::Other && self.added_for(&word).is_some())).then_some(named)
+    }
+
+    /// The added server for blocks whose fence says `word`: the first that
+    /// is on and lists it.
+    pub fn added_for(&self, word: &str) -> Option<&Added> {
+        let word = word.to_lowercase();
+        (!word.is_empty()).then(|| self.servers.iter().find(|added| added.on && added.words.contains(&word)))?
+    }
+
+    /// Keeps `added`, in place of one of its name.
+    pub fn add(&mut self, added: Added) -> usize {
+        match self.servers.iter().position(|kept| kept.name == added.name) {
+            Some(at) => {
+                self.servers[at] = added;
+                at
+            }
+            None => {
+                self.servers.push(added);
+                self.servers.len() - 1
+            }
+        }
     }
 
     pub fn json(&self) -> Value {
@@ -105,7 +132,7 @@ impl Config {
                 )
             })
             .collect();
-        json!({ "languages": languages })
+        json!({ "languages": languages, "servers": self.servers.iter().map(Added::json).collect::<Vec<_>>() })
     }
 
     /// What was kept, over the defaults: anything missing or wrong keeps
@@ -126,6 +153,11 @@ impl Config {
             if let Some(list) = kept["words"].as_array() {
                 let typed: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
                 setup.words = words(&typed.join(" "));
+            }
+        }
+        for added in value["servers"].as_array().into_iter().flatten().filter_map(Added::from_json) {
+            if config.servers.len() < MOST_SERVERS && !config.servers.iter().any(|kept| kept.name == added.name) {
+                config.servers.push(added);
             }
         }
         config
@@ -161,5 +193,33 @@ mod tests {
         let odd = Config::from_json(&json!({ "languages": { "Luau": { "width": 5, "on": "yes" } } }));
         assert_eq!(odd, Config::default());
         assert_eq!(words("a a  B,c"), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn added_servers_are_kept_and_serve_their_blocks() {
+        let zls = Added {
+            name: "zls".into(),
+            package: Some("zls".into()),
+            version: "0.17.1".into(),
+            program: "zls".into(),
+            file: None,
+            before: Vec::new(),
+            arguments: Vec::new(),
+            words: vec!["zig".into()],
+            home: Some("zls".into()),
+            entries: vec!["run:zls".into()],
+            on: true,
+        };
+        let mut config = Config::default();
+        assert_eq!(config.add(zls.clone()), 0);
+        let mut newer = zls.clone();
+        newer.version = "0.18.0".into();
+        assert_eq!(config.add(newer), 0, "one of the same name is replaced");
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.added_for("ZIG").map(|added| added.name.as_str()), Some("zls"));
+        assert_eq!(config.added_for(""), None);
+        assert_eq!(Config::from_json(&config.json()), config);
+        config.servers[0].on = false;
+        assert_eq!(config.added_for("zig"), None);
     }
 }

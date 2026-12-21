@@ -271,6 +271,15 @@ pub type DesktopWriteFn = unsafe extern "C" fn(*mut c_void, u64, PcBytes) -> Sta
 pub type DesktopReadFn = unsafe extern "C" fn(*mut c_void, u64, u32, *const BytesSinkV1) -> Status;
 /// `(context, handle)`: ends the program and what it started.
 pub type DesktopEndFn = unsafe extern "C" fn(*mut c_void, u64) -> Status;
+/// `(context, entries, reason)`: asks the user for more while the plugin
+/// runs. See [`Desktop::ask_permission`].
+pub type DesktopAskPermissionFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
+/// `(context, entries)`: gives back what was asked for while it ran.
+pub type DesktopGiveBackFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
+/// The most entries one [`Desktop::ask_permission`] asks for.
+pub const MAX_ASKED: usize = 8;
+/// The longest reason it gives, in bytes.
+pub const MAX_ASK_REASON: usize = 200;
 
 #[repr(C)]
 pub struct DesktopApiV1 {
@@ -296,6 +305,9 @@ pub struct DesktopApiV1 {
     pub write: DesktopWriteFn,
     pub read: DesktopReadFn,
     pub end: DesktopEndFn,
+    /// Appended after `end`: check `struct_size`.
+    pub ask_permission: DesktopAskPermissionFn,
+    pub give_back: DesktopGiveBackFn,
 }
 
 /// A program to run, for [`Desktop::run`].
@@ -775,6 +787,50 @@ impl Desktop {
     /// first; its timeout, maximum output and output file are not used.
     /// `UNSUPPORTED` on hosts without it, `NOT_FOUND` when it is not
     /// installed, `CONFLICT` with `MAX_PROCESSES` already running.
+    /// Asks the user, in a window of the host's, to allow the plugin more
+    /// while it runs: as when they install a tool with it, the program to
+    /// run it by. Each entry is `run:<program>` (as under `permissions.run`,
+    /// with the `desktop` capability) or `net:<host>` (with `net`);
+    /// `reason` says why. Works only within a few seconds of the user
+    /// clicking something of the plugin's, and waits for their answer:
+    /// `Ok` at once when the plugin has them all already, `DENIED` when the
+    /// user said no, `CONFLICT` while another window of the plugin's is
+    /// open, `UNSUPPORTED` on hosts without it. What they allow is kept,
+    /// and listed on the plugin's Permissions page with the manifest's.
+    pub fn ask_permission(self, entries: &[&str], reason: &str) -> Result<(), Status> {
+        if entries.is_empty() || entries.len() > MAX_ASKED || entries.iter().any(|entry| entry.contains(['\n', '\r'])) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let lines = entries.join("\n");
+        // SAFETY: as in `start`; `give_back` is the last field read.
+        let status = unsafe {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, give_back) + 8 {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            (table.ask_permission)(table.context, PcStr::from_borrowed(&lines), PcStr::from_borrowed(reason))
+        };
+        status_result(status)
+    }
+
+    /// Gives back what [`Desktop::ask_permission`] got and the plugin needs
+    /// no longer, such as a program it removed. The manifest's are kept.
+    pub fn give_back(self, entries: &[&str]) -> Result<(), Status> {
+        if entries.is_empty() || entries.len() > MAX_ASKED || entries.iter().any(|entry| entry.contains(['\n', '\r'])) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let lines = entries.join("\n");
+        // SAFETY: as in `ask_permission`.
+        let status = unsafe {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, give_back) + 8 {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            (table.give_back)(table.context, PcStr::from_borrowed(&lines))
+        };
+        status_result(status)
+    }
+
     pub fn start(self, run: &Run<'_>) -> Result<Process, Status> {
         let line_end = |text: &str| text.contains(['\n', '\r']);
         if run.arguments.iter().any(|argument| line_end(argument))

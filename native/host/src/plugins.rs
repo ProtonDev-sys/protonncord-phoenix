@@ -650,6 +650,8 @@ impl PluginContext {
                 write: system::desktop_write,
                 read: system::desktop_read,
                 end: system::desktop_end,
+                ask_permission: system::desktop_ask_permission,
+                give_back: system::desktop_give_back,
             },
             devices: DevicesApiV1 {
                 struct_size: size_of::<DevicesApiV1>() as u32,
@@ -2168,7 +2170,10 @@ impl Manager {
                 decided_by_report.push(Some(decided));
                 continue;
             }
-            // It runs with the permissions the user left on.
+            // It runs with the permissions the user left on, and what it
+            // asked for while it ran that they left on: checked at each
+            // use, so that changes without the plugin starting again.
+            system::set_asked(&manifest.id, decided.extra());
             let allowed = decided.limit(&manifest.permissions);
             let stamp = manifest.enabled.then(|| fingerprint(&directory, &manifest, &allowed));
             if let Some(index) = self
@@ -2392,7 +2397,7 @@ impl Manager {
                 && let Some(decided) = decided
             {
                 report.approved = decided.reviewed(&report.permissions);
-                report.permissions = decided.mark(std::mem::take(&mut report.permissions));
+                report.permissions = decided.mark(grants::listed_with(std::mem::take(&mut report.permissions), &decided.added));
             }
         }
         self.last_reports = reports.clone();
@@ -3484,14 +3489,15 @@ pub(crate) fn switch(directory: &Path, enabled: bool, shown: &BTreeSet<String>) 
 /// user just did in settings. A running plugin starts again with it.
 pub(crate) fn permit(directory: &Path, key: &str, allow: bool) -> Result<(), String> {
     let manifest = read_manifest(directory)?;
-    let asked = grants::describe(&manifest.permissions);
-    let permission =
-        asked.iter().find(|permission| permission.key == key).ok_or("This plugin no longer asks for that.")?;
     let data = DATA
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
         .ok_or("plugins are not running")?;
+    // What it asked for while it ran is switched with the manifest's.
+    let asked = grants::listed_with(grants::describe(&manifest.permissions), &grants::decided(&data, &manifest.id).added);
+    let permission =
+        asked.iter().find(|permission| permission.key == key).ok_or("This plugin no longer asks for that.")?;
     grants::decide(&data, &manifest.id, permission, allow)
         .map_err(|error| format!("cannot save what was allowed: {error}"))?;
     if let Some(signal) = RECONCILE.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {

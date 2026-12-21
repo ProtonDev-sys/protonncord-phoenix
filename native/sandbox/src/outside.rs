@@ -1585,6 +1585,24 @@ impl Inner {
                     (table.end)(table.context, handle)
                 }));
             }
+            host::DESKTOP_ASK_PERMISSION => {
+                let (entries, reason) = (call.str()?, call.str()?);
+                reply.i32(self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(DesktopApiV1, give_back) + 8 {
+                        return UNSUPPORTED;
+                    }
+                    (table.ask_permission)(table.context, PcStr::from_borrowed(entries), PcStr::from_borrowed(reason))
+                }));
+            }
+            host::DESKTOP_GIVE_BACK => {
+                let entries = call.str()?;
+                reply.i32(self.with(protocol::DESKTOP, |table: &DesktopApiV1| unsafe {
+                    if (table.struct_size as usize) < std::mem::offset_of!(DesktopApiV1, give_back) + 8 {
+                        return UNSUPPORTED;
+                    }
+                    (table.give_back)(table.context, PcStr::from_borrowed(entries))
+                }));
+            }
             host::COMPOSER_SET_HANDLER => {
                 let (handler, user) = (call.u64()?, call.u64()?);
                 reply.i32(self.with(protocol::COMPOSER, |table: &ComposerApiV1| unsafe {

@@ -23,7 +23,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     io::{Read, Write},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -35,6 +35,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
+    Security::{ACL, GetFileSecurityW, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION},
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
@@ -185,8 +186,9 @@ pub(crate) fn find(name: &str, path: Option<OsString>) -> Option<PathBuf> {
 }
 
 /// Where `name` is for a plugin whose folder is `folder`: on `PATH`, or
-/// else where the plugin put a copy of its own, `programs\<name>\<name>.exe`
-/// or `programs\<name>\bin\<name>.exe` in its folder. `PATH` comes first,
+/// else where the plugin put a copy of its own, `programs\<name>\<name>.exe`,
+/// `programs\<name>\bin\<name>.exe` or, in a Python environment made there,
+/// `programs\<name>\Scripts\<name>.exe` in its folder. `PATH` comes first,
 /// so a plugin never stands in for a program the user has.
 pub(crate) fn locate(name: &str, folder: &Path) -> Option<PathBuf> {
     find(name, std::env::var_os("PATH")).or_else(|| own(name, folder))
@@ -194,7 +196,79 @@ pub(crate) fn locate(name: &str, folder: &Path) -> Option<PathBuf> {
 
 fn own(name: &str, folder: &Path) -> Option<PathBuf> {
     let home = folder.join("programs").join(name);
-    [home.join(format!("{name}.exe")), home.join("bin").join(format!("{name}.exe"))].into_iter().find(|file| file.is_file())
+    let file = format!("{name}.exe");
+    let found = [home.join(&file), home.join("bin").join(&file), home.join("Scripts").join(&file)].into_iter().find(|file| file.is_file())?;
+    take_over(&found);
+    Some(found)
+}
+
+/// Whether `file` carries a mandatory label below medium, as everything a
+/// plugin writes from its sandbox does.
+fn labelled_low(file: &Path) -> bool {
+    let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut needed = 0u32;
+    // SAFETY: a size query of a NUL-terminated name.
+    unsafe { GetFileSecurityW(name.as_ptr(), LABEL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return false;
+    }
+    let mut descriptor = vec![0u64; (needed as usize).div_ceil(8)];
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut list: *mut ACL = std::ptr::null_mut();
+    // SAFETY: the buffer is as large as asked for, and aligned; the list
+    // points into it, read while it lives.
+    let entries = unsafe {
+        if GetFileSecurityW(name.as_ptr(), LABEL_SECURITY_INFORMATION, descriptor.as_mut_ptr().cast(), needed, &mut needed) == 0
+            || GetSecurityDescriptorSacl(descriptor.as_mut_ptr().cast(), &mut present, &mut list, &mut defaulted) == 0
+            || present == 0
+            || list.is_null()
+        {
+            return false;
+        }
+        let header = list.read_unaligned();
+        (std::slice::from_raw_parts(list.cast::<u8>(), usize::from(header.AclSize)).to_vec(), header.AceCount)
+    };
+    let (bytes, count) = entries;
+    let mut at = size_of::<ACL>();
+    for _ in 0..count {
+        let Some(entry) = bytes.get(at..at + 4) else { break };
+        let size = usize::from(u16::from_le_bytes([entry[2], entry[3]]));
+        // A mandatory label: its header and mask, then the label's SID,
+        // S-1-16-<level>.
+        if entry[0] == 0x11
+            && let Some(sid) = bytes.get(at + 8..at + size)
+            && sid.len() >= 12
+            && sid[1] == 1
+            && sid[7] == 16
+        {
+            return u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]) < 0x2000;
+        }
+        if size == 0 {
+            break;
+        }
+        at += size;
+    }
+    false
+}
+
+/// Windows starts a program at no higher an integrity level than its
+/// file's label, so a copy the plugin wrote from its sandbox would run low,
+/// unable to read the files beside it or use the desktop, not as the user
+/// the user allowed it to run as. The host writes it again as its own,
+/// unlabelled, when it is labelled low; a copy that is running is left as
+/// it is.
+fn take_over(file: &Path) {
+    if !labelled_low(file) {
+        return;
+    }
+    let mut taken = file.as_os_str().to_owned();
+    taken.push(".taken");
+    let taken = PathBuf::from(taken);
+    let written = std::fs::read(file).and_then(|bytes| std::fs::write(&taken, bytes)).and_then(|()| std::fs::rename(&taken, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&taken);
+    }
 }
 
 fn batch(program: &Path) -> bool {
@@ -406,6 +480,11 @@ const MOST_UNREAD: usize = 64 << 20;
 struct Session {
     owner: u64,
     job: Job,
+    /// Its name, and how it ended once its output did: its exit code, if
+    /// it gave one in time, told once.
+    program: String,
+    child: Mutex<Option<std::process::Child>>,
+    ended: Mutex<Option<Option<i32>>>,
     input: Mutex<Option<std::process::ChildStdin>>,
     /// What it printed and nobody has read, and whether its output ended.
     output: Mutex<(Vec<u8>, bool)>,
@@ -425,6 +504,14 @@ impl Session {
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<u64, Arc<Session>>>> = LazyLock::new(Mutex::default);
+
+/// How a program the plugin `owner` left running ended, once its output
+/// did: its name and exit code. Told once.
+pub(crate) fn ended(owner: u64, handle: u64) -> Option<(String, Option<i32>)> {
+    let session = session(owner, handle)?;
+    let code = session.ended.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+    Some((session.program.clone(), code))
+}
 
 /// A program the plugin `owner` has running, by its handle.
 fn session(owner: u64, handle: u64) -> Option<Arc<Session>> {
@@ -483,6 +570,9 @@ pub(crate) fn start(
     let session = Arc::new(Session {
         owner,
         job,
+        program: program.to_owned(),
+        child: Mutex::new(Some(child)),
+        ended: Mutex::new(None),
         input: Mutex::new(stdin),
         output: Mutex::new((Vec::new(), false)),
         printed: std::sync::Condvar::new(),
@@ -494,6 +584,21 @@ pub(crate) fn start(
         loop {
             let read = stdout.as_mut().map_or(Ok(0), |stdout| stdout.read(&mut buffer));
             let Some(session) = reading.upgrade() else { return };
+            if matches!(read, Ok(0) | Err(_)) {
+                // Its exit code, if it ends soon after its output does.
+                let child = session.child.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let code = child.and_then(|mut child| {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => return status.code(),
+                            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                            _ => return None,
+                        }
+                    }
+                });
+                *session.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
+            }
             let mut output = session.output.lock().unwrap_or_else(PoisonError::into_inner);
             match read {
                 Ok(0) | Err(_) => {
@@ -513,8 +618,6 @@ pub(crate) fn start(
             }
         }
     });
-    // Nothing waits for the child: the job ends it, and its handle closes.
-    drop(child);
     let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).insert(id, session);
     Ok(id)
@@ -684,7 +787,31 @@ mod tests {
         assert_eq!(own("lsp", &plugin), Some(plugin.join("programs").join("lsp").join("bin").join("lsp.exe")));
         std::fs::write(plugin.join("programs").join("lsp").join("lsp.cmd"), b"").unwrap();
         assert_eq!(own("lsp", &plugin), Some(plugin.join("programs").join("lsp").join("bin").join("lsp.exe")), "programs only");
+        // A Python environment's own program.
+        std::fs::create_dir_all(plugin.join("programs").join("pylsp").join("Scripts")).unwrap();
+        std::fs::write(plugin.join("programs").join("pylsp").join("Scripts").join("pylsp.exe"), b"").unwrap();
+        assert_eq!(own("pylsp", &plugin), Some(plugin.join("programs").join("pylsp").join("Scripts").join("pylsp.exe")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_written_from_the_sandbox_is_taken_over() {
+        let folder = std::env::temp_dir().join(format!("protoncord-take-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let home = folder.join("programs").join("tool");
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("tool.exe");
+        std::fs::write(&file, b"MZ tool").unwrap();
+        assert!(!labelled_low(&file));
+        // Labelled low, as the sandbox's files are.
+        let labelled = Command::new("icacls").arg(&file).args(["/setintegritylevel", "low"]).output().unwrap();
+        assert!(labelled.status.success(), "{}", String::from_utf8_lossy(&labelled.stdout));
+        assert!(labelled_low(&file));
+        assert_eq!(own("tool", &folder), Some(file.clone()));
+        assert!(!labelled_low(&file), "written again by the host");
+        assert_eq!(std::fs::read(&file).unwrap(), b"MZ tool");
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1, "nothing left beside it");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

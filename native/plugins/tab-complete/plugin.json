@@ -10,7 +10,7 @@
   "permissions": {
     "messages": ["rewrite"],
     "discord": ["interface"],
-    "net": ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "luau-lsp.pages.dev"],
+    "net": ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "luau-lsp.pages.dev", "raw.githubusercontent.com"],
     "run": ["luau-lsp", "clangd", "pyright-langserver", "typescript-language-server", "rust-analyzer"]
   },
   "description": "Tab, Shift+Tab and Enter indent inside code blocks as an editor does, and suggestions complete what you type, from a language server when one is installed.",
