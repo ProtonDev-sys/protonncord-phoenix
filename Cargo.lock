@@ -765,7 +765,7 @@ dependencies = [
  "ed25519-dalek",
  "protoncord-hook",
  "protoncord-sandbox",
- "serde",
+ "protoncord-update",
  "serde_json",
  "sha2 0.11.2",
  "windows-sys 0.61.2",
@@ -775,8 +775,11 @@ dependencies = [
 name = "protoncord-launcher"
 version = "0.4.26"
 dependencies = [
+ "ed25519-dalek",
  "protoncord-hook",
+ "protoncord-update",
  "serde_json",
+ "sha2 0.11.2",
  "windows-sys 0.61.2",
 ]
 
@@ -819,6 +822,7 @@ dependencies = [
  "protoncord-hook",
  "protoncord-phoenix-api",
  "protoncord-sandbox",
+ "protoncord-update",
  "protonncord-pcem",
  "serde",
  "serde_json",
@@ -868,6 +872,16 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "serde_json",
+]
+
+[[package]]
+name = "protoncord-update"
+version = "0.4.26"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -2924,6 +2938,7 @@ dependencies = [
  "protoncord-hook",
  "protoncord-installer",
  "protoncord-sandbox",
+ "protoncord-update",
  "protonncord-plugin-kit",
  "serde_json",
  "sha2 0.10.9",

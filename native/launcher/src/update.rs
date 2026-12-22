@@ -7,6 +7,7 @@
 //! before Discord starts, when none of the runtime's files are in use.
 
 use crate::inject;
+use protoncord_update::{KEY, Ready, VerifyingKey, key, staged_name, update_lock, version};
 use std::{
     ffi::OsStr,
     fs,
@@ -30,95 +31,122 @@ pub(crate) fn host(named: &Path) -> Result<PathBuf, String> {
     if named.file_name() != Some(OsStr::new(CURRENT)) {
         return Ok(named.to_owned());
     }
-    let name = fs::read_to_string(named).map_err(|error| format!("cannot read which runtime is installed: {error}"))?;
-    let name = name.trim();
-    if !runtime_name(name) {
-        return Err("the file naming the installed runtime does not name one".into());
+    let library = |pointer: &Path| {
+        let name = fs::read_to_string(pointer).ok()?;
+        let name = name.trim();
+        runtime_name(name).then(|| named.with_file_name(name).join(HOST))
+    };
+    let active = library(named);
+    if let Some(path) = &active
+        && path.is_file()
+    {
+        return Ok(path.clone());
     }
-    Ok(named.with_file_name(name).join(HOST))
+    if let Some(path) = library(&named.with_file_name("previous")).filter(|path| path.is_file()) {
+        return Ok(path);
+    }
+    Err("No complete ProtonnCord runtime was found. Run the setup program to repair the installation.".into())
 }
 
 /// A runtime's folder is named by a digest of its files.
 fn runtime_name(name: &str) -> bool {
-    name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-/// A setup program's name as the host stages it: one file, in `updates`.
-fn staged_name(name: &str) -> bool {
-    name.len() <= 100
-        && name.starts_with("ProtonnCord-Setup")
-        && name.ends_with(".exe")
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-}
-
-/// A version as three numbers, compared as numbers.
-fn version(text: &str) -> Option<[u32; 3]> {
-    let mut parts = text.split('.').map(|part| {
-        (!part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    });
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
-}
-
-/// The setup program waiting in `updates`, if one is and it is newer than
-/// `installed`. It is tried once: what names it is removed before it runs.
-/// One that is not newer was staged before a newer ProtonnCord was put in
-/// by hand, and installing it would go back a version: it is removed.
-fn staged(updates: &Path, installed: &str) -> Option<PathBuf> {
-    let ready = updates.join("ready.json");
-    let text = fs::read_to_string(&ready).ok()?;
-    let _ = fs::remove_file(&ready);
-    let named: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let name = named.get("installer")?.as_str()?;
-    let installer = staged_name(name).then(|| updates.join(name)).filter(|installer| installer.is_file())?;
-    let newer = named
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .and_then(version)
-        .is_some_and(|staged| version(installed).is_some_and(|installed| staged > installed));
-    if !newer {
-        let _ = fs::remove_file(installer);
-        return None;
-    }
-    Some(installer)
+    name.len() == 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Installs the update the host left in `local\updates`, if there is one.
 /// Discord starts either way: with the new runtime when this worked, with
-/// the one it had when it did not. A setup program that failed is named in
-/// `failed.txt`, so that the host does not fetch the same one again.
+/// the one it had when it did not. What names the update stays until setup
+/// ends, so a start that was cut short tries again. A setup program that
+/// failed is named in `failed.txt`, so that the host does not offer the
+/// same one again unasked.
 pub(crate) fn apply_staged(local: &Path) {
+    if !local.join("updates").join("ready.json").is_file() {
+        return;
+    }
+    let Some(verifying) = key(KEY) else { return };
+    apply_verified(local, &verifying, run_installer);
+}
+
+/// [`apply_staged`] with the key a release has to be signed with, and what
+/// runs its setup program. One that is not newer than what is installed was
+/// staged before a newer ProtonnCord was put in by hand: it is removed.
+fn apply_verified(local: &Path, verifying: &VerifyingKey, install: impl FnOnce(&Path) -> bool) {
     let updates = local.join("updates");
-    let Some(installer) = staged(&updates, env!("CARGO_PKG_VERSION")) else {
+    let Ok(_guard) = update_lock(&updates) else { return };
+    let marker = updates.join("ready.json");
+    let Ok(release) = Ready::read(&marker, verifying) else {
+        // Not what the host writes for a signed release: nothing is run for
+        // it, and the host's next check writes it again.
+        let _ = fs::remove_file(marker);
         return;
     };
-    let installed = Command::new(&installer)
-        .arg("--update")
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
+    let name = staged_name(&release.version);
+    let installer = updates.join(&name);
+    let runtime = local.join("runtime");
+    let current = fs::read_to_string(runtime.join(CURRENT))
         .ok()
-        .is_some_and(|mut setup| {
-            let started = Instant::now();
-            loop {
-                match setup.try_wait() {
-                    Ok(Some(status)) => return status.success(),
-                    Ok(None) if started.elapsed() < LONGEST_UPDATE => std::thread::sleep(Duration::from_millis(50)),
-                    _ => {
-                        let _ = setup.kill();
-                        return false;
-                    }
-                }
-            }
-        });
+        .filter(|id| runtime_name(id.trim()))
+        .and_then(|id| fs::read_to_string(runtime.join(id.trim()).join("version")).ok())
+        .and_then(|text| version(text.trim()))
+        .or_else(|| version(env!("CARGO_PKG_VERSION")));
+    if version(&release.version) <= current {
+        let _ = fs::remove_file(marker);
+        let _ = fs::remove_file(installer);
+        return;
+    }
+    let file = match release.verified_file(&installer) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            let _ = fs::remove_file(marker);
+            return;
+        }
+        // It may only be in use now, so it is kept for the next start.
+        Err(_) => return,
+    };
+    // Held open, so what runs is what was checked.
+    let installed = install(&installer);
+    drop(file);
     let failed = updates.join("failed.txt");
     if installed {
         let _ = fs::remove_file(failed);
-    } else if let Some(name) = installer.file_name() {
-        let _ = fs::write(failed, name.to_string_lossy().as_bytes());
+    } else if fs::write(failed, name).is_err() {
+        return;
     }
-    let _ = fs::remove_file(installer);
+    let _ = fs::remove_file(marker);
+    if installed {
+        let _ = fs::remove_file(installer);
+    }
+}
+
+fn run_installer(installer: &Path) -> bool {
+    let Ok(mut setup) = Command::new(installer)
+        .arg("--update")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    else {
+        return false;
+    };
+    let started = Instant::now();
+    loop {
+        match setup.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < LONGEST_UPDATE => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                if setup.kill().is_ok() {
+                    let _ = setup.wait();
+                }
+                return false;
+            }
+        }
+    }
 }
 
 /// `--restart <pid> <Discord.exe>`: ends that Discord, or with 0 every one
@@ -148,7 +176,8 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
         if launcher.is_some() && !running.is_empty() {
             // Phoenix owns the account stores. Ask it to flush them and wait
             // for the exact processes we found before opening the launcher.
-            let waits = running.iter()
+            let waits = running
+                .iter()
                 .filter_map(|&id| inject::ParentWait::open_matching(id, &program))
                 .collect::<Vec<_>>();
             if waits.is_empty() {
@@ -160,7 +189,10 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
                 .spawn()
                 .map_err(|error| format!("could not ask Discord to quit: {error}"))?;
             let deadline = Instant::now() + Duration::from_secs(30);
-            if !waits.iter().all(|process| process.exited_within(deadline.saturating_duration_since(Instant::now()))) {
+            if !waits
+                .iter()
+                .all(|process| process.exited_within(deadline.saturating_duration_since(Instant::now())))
+            {
                 return Err("Discord did not finish closing. Quit it from the tray and start it again.".into());
             }
             let _ = quit.try_wait();
@@ -177,7 +209,9 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
         if let Some(folder) = start.parent() {
             again.current_dir(folder);
         }
-        again.spawn().map_err(|error| format!("cannot start Discord again: {error}"))?;
+        again
+            .spawn()
+            .map_err(|error| format!("cannot start Discord again: {error}"))?;
         Ok(0)
     })())
 }
@@ -234,74 +268,155 @@ mod tests {
         let current = runtime.join(CURRENT);
         assert!(host(&current).is_err());
         fs::write(&current, "0123456789abcdef\r\n").unwrap();
+        assert!(host(&current).is_err());
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        fs::write(&library, b"runtime").unwrap();
+        assert_eq!(host(&current), Ok(library.clone()));
+        fs::write(runtime.join("previous"), "0123456789abcdef").unwrap();
+        fs::write(&current, "0000000000000001").unwrap();
+        assert_eq!(host(&current), Ok(library.clone()));
+        fs::write(&current, "damaged").unwrap();
         assert_eq!(host(&current), Ok(library));
-        for bad in ["", "..", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0", "..\\..\\elsewhere\\x", "route"] {
+        fs::remove_file(runtime.join("previous")).unwrap();
+        for bad in [
+            "",
+            "..",
+            "0123456789ABCDEF",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "..\\..\\elsewhere\\x",
+            "route",
+        ] {
             fs::write(&current, bad).unwrap();
             assert!(host(&current).is_err(), "{bad}");
         }
         fs::remove_dir_all(runtime).unwrap();
     }
 
-    #[test]
-    fn a_staged_update_is_one_plainly_named_setup_program_tried_once() {
-        let updates = folder("staged");
-        assert_eq!(staged(&updates, "1.2.2"), None);
-        let name = "ProtonnCord-Setup-1.2.3.exe";
-        fs::write(updates.join(name), b"MZ").unwrap();
-        let ready = updates.join("ready.json");
-        for bad in [
-            r#"{"installer":"..\\ProtonnCord-Setup-1.2.3.exe"}"#,
-            r#"{"installer":"C:\\Windows\\System32\\cmd.exe"}"#,
-            r#"{"installer":"cmd.exe"}"#,
-            r#"{"installer":"ProtonnCord-Setup-9.exe"}"#,
-            r#"{"installer":7}"#,
-            "not json",
-        ] {
-            fs::write(&ready, bad).unwrap();
-            assert_eq!(staged(&updates, "1.2.2"), None, "{bad}");
-            assert!(!ready.exists(), "{bad}");
-        }
-        fs::write(&ready, format!(r#"{{"installer":"{name}","version":"1.2.3"}}"#)).unwrap();
-        assert_eq!(staged(&updates, "1.2.2"), Some(updates.join(name)));
-        assert_eq!(staged(&updates, "1.2.2"), None);
-        fs::remove_dir_all(updates).unwrap();
+    fn stage_fixture(local: &Path, version: &str) -> VerifyingKey {
+        stage_bytes(local, version, b"installer fixture")
     }
 
-    #[test]
-    fn a_staged_update_that_is_not_newer_is_removed_not_installed() {
-        let updates = folder("older");
-        let name = "ProtonnCord-Setup-0.4.21.exe";
-        let ready = updates.join("ready.json");
-        for (named, installed) in [
-            (r#""version":"0.4.21""#, "0.4.22"),
-            (r#""version":"0.4.21""#, "0.4.21"),
-            (r#""version":"0.4.21""#, "0.10.0"),
-            (r#""version":"x""#, "0.4.1"),
-            ("\"other\":1", "0.4.1"),
-        ] {
-            fs::write(updates.join(name), b"MZ").unwrap();
-            fs::write(&ready, format!(r#"{{"installer":"{name}",{named}}}"#)).unwrap();
-            assert_eq!(staged(&updates, installed), None, "{named} over {installed}");
-            assert!(!ready.exists() && !updates.join(name).exists(), "{named} over {installed}");
-        }
-        fs::write(updates.join(name), b"MZ").unwrap();
-        fs::write(&ready, format!(r#"{{"installer":"{name}","version":"0.4.21"}}"#)).unwrap();
-        assert_eq!(staged(&updates, "0.4.9"), Some(updates.join(name)));
-        fs::remove_dir_all(updates).unwrap();
-    }
-
-    #[test]
-    fn a_staged_update_that_does_not_install_is_remembered_and_removed() {
-        let local = folder("failed");
+    fn stage_bytes(local: &Path, version: &str, bytes: &[u8]) -> VerifyingKey {
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
         let updates = local.join("updates");
         fs::create_dir_all(&updates).unwrap();
-        let name = "ProtonnCord-Setup-1.2.3.exe";
-        // Not a program at all: it cannot even start.
-        fs::write(updates.join(name), b"not a program").unwrap();
-        fs::write(updates.join("ready.json"), format!(r#"{{"installer":"{name}","version":"999.0.0"}}"#)).unwrap();
-        apply_staged(&local);
-        assert_eq!(fs::read_to_string(updates.join("failed.txt")).unwrap(), name);
-        assert!(!updates.join(name).exists() && !updates.join("ready.json").exists());
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let signing = SigningKey::from_bytes(&[5; 32]);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "version": version, "size": bytes.len(), "sha256": hex(&Sha256::digest(bytes)),
+        }))
+        .unwrap();
+        let signature = hex(&signing.sign(&manifest).to_bytes()).into_bytes();
+        let key = signing.verifying_key();
+        let (marker, _) = Ready::new(manifest, signature, &key).unwrap();
+        fs::write(updates.join(&marker.installer), bytes).unwrap();
+        fs::write(updates.join("ready.json"), serde_json::to_vec(&marker).unwrap()).unwrap();
+        key
+    }
+
+    #[test]
+    fn two_launchers_run_a_signed_executable_only_once() {
+        let local = folder("two-launchers");
+        let exe = fs::read(std::env::current_exe().unwrap()).unwrap();
+        let verifying = stage_bytes(&local, "99.0.0", &exe);
+        let launches = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    apply_verified(&local, &verifying, |path| {
+                        launches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // A real Windows process creation with the read lock held.
+                        Command::new(path)
+                            .arg("--list")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output()
+                            .unwrap()
+                            .status
+                            .success()
+                    })
+                });
+            }
+        });
+        assert_eq!(launches.into_inner(), 1);
+        assert!(!local.join("updates/failed.txt").exists());
+        assert!(!local.join("updates/ready.json").exists());
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn launch_checks_the_marker_installer_and_installed_version() {
+        let local = folder("staged");
+        let updates = local.join("updates");
+        let ready = updates.join("ready.json");
+        let path = updates.join(staged_name("9.9.9"));
+        let reject = |_: &Path| -> bool { panic!("unexpected launch") };
+        let verifying = stage_fixture(&local, "9.9.9");
+        apply_verified(&local, &key(KEY).unwrap(), reject);
+        assert!(!ready.exists());
+        for field in ["installer", "version", "signature", "manifest"] {
+            stage_fixture(&local, "9.9.9");
+            let mut marker: serde_json::Value = serde_json::from_slice(&fs::read(&ready).unwrap()).unwrap();
+            marker[field] = "changed".into();
+            fs::write(&ready, serde_json::to_vec(&marker).unwrap()).unwrap();
+            apply_verified(&local, &verifying, reject);
+            assert!(!ready.exists());
+        }
+        stage_fixture(&local, "9.9.9");
+        fs::write(&path, b"installer fixturE").unwrap();
+        apply_verified(&local, &verifying, reject);
+        assert!(!ready.exists());
+        let runtime = local.join("runtime");
+        let current = runtime.join("0123456789abcdef");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(runtime.join(CURRENT), "0123456789abcdef").unwrap();
+        // One that is not newer is removed, however the numbers are written.
+        for installed in ["9.9.9", "9.9.10", "9.10.0", "10.0.0"] {
+            fs::write(current.join("version"), installed).unwrap();
+            stage_fixture(&local, "9.9.9");
+            apply_verified(&local, &verifying, reject);
+            assert!(!ready.exists() && !path.exists(), "over {installed}");
+        }
+        fs::write(current.join("version"), "9.9.8").unwrap();
+        stage_fixture(&local, "9.9.9");
+        let mut ran = false;
+        apply_verified(&local, &verifying, |_| {
+            ran = true;
+            true
+        });
+        assert!(ran && !ready.exists() && !path.exists());
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn a_verified_update_is_locked_and_only_consumed_after_setup_finishes() {
+        let local = folder("failed");
+        let updates = local.join("updates");
+        let ready = updates.join("ready.json");
+        let verifying = stage_fixture(&local, "9.9.9");
+        apply_verified(&local, &verifying, |path| {
+            assert!(ready.exists());
+            assert!(fs::write(path, b"replacement").is_err());
+            false
+        });
+        assert_eq!(
+            fs::read_to_string(updates.join("failed.txt")).unwrap(),
+            staged_name("9.9.9")
+        );
+        assert!(!ready.exists());
+        assert!(updates.join(staged_name("9.9.9")).exists());
+        stage_fixture(&local, "9.9.9");
+        let mut calls = 0;
+        for _ in 0..2 {
+            apply_verified(&local, &verifying, |_| {
+                calls += 1;
+                true
+            });
+        }
+        assert_eq!(calls, 1);
+        assert!(!ready.exists() && !updates.join("failed.txt").exists());
+        assert!(!updates.join(staged_name("9.9.9")).exists());
         fs::remove_dir_all(local).unwrap();
     }
 }

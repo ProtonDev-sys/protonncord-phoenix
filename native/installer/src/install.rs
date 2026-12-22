@@ -6,15 +6,22 @@
 //! use and `runtime\route` holds the launcher Windows starts Discord
 //! through: the one thing that needs an administrator, once, since neither
 //! moves when the runtime does. Plugins and themes go to
-//! `%APPDATA%\ProtonnCord`, where the user's own are.
+//! `%APPDATA%\ProtonnCord`, where the user's own are. An install happens
+//! whole or not at all (`batch.rs`), and the runtime it replaces is kept in
+//! case the new one's files are damaged later.
+
+mod batch;
 
 use crate::payload::{Payload, digest, digest_more};
+use batch::Batch;
 use serde_json::{Map, Value};
 use std::{
+    collections::HashSet,
     fs, io,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -24,6 +31,8 @@ const LAUNCHER: &str = "protoncordw.exe";
 const TOOL: &str = "protoncord.exe";
 /// The library a runtime is: what the launcher loads into Discord.
 const HOST: &str = "protoncord_phoenix_host.dll";
+/// What a runtime has at least.
+const NEEDED: [&str; 4] = [TOOL, LAUNCHER, HOST, "protoncord-plugin.exe"];
 /// The setup program's own copy, which uninstalls.
 pub const SETUP: &str = "ProtonnCord-Setup.exe";
 
@@ -69,6 +78,11 @@ impl Places {
         self.runtime().join("current")
     }
 
+    /// Names the runtime that was in use before, as `current` does.
+    fn previous(&self) -> PathBuf {
+        self.runtime().join("previous")
+    }
+
     fn route(&self) -> PathBuf {
         self.runtime().join("route").join(LAUNCHER)
     }
@@ -77,8 +91,7 @@ impl Places {
     pub fn installed(&self) -> Option<PathBuf> {
         let name = fs::read_to_string(self.current()).ok()?;
         let name = name.trim();
-        let named = name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        named.then(|| self.runtime().join(name)).filter(|folder| folder.join(TOOL).is_file())
+        runtime_name(name).then(|| self.runtime().join(name)).filter(|folder| folder.join(TOOL).is_file())
     }
 
     /// The version that is installed, if one is.
@@ -114,43 +127,11 @@ fn told(what: &str, path: &Path, error: impl std::fmt::Display) -> String {
     format!("cannot {what} {}: {error}", path.display())
 }
 
-/// Writes beside `destination` and renames, so nothing ever reads half a
-/// file.
-fn replace(destination: &Path, bytes: &[u8]) -> io::Result<()> {
-    let partial = destination.with_extension(format!("{}.partial", std::process::id()));
-    fs::write(&partial, bytes)?;
-    fs::rename(&partial, destination).inspect_err(|_| {
-        let _ = fs::remove_file(&partial);
-    })
-}
-
-/// [`replace`] for a program that may be running, which Windows lets be
-/// renamed but not written over: the one in use is moved aside and removed
-/// by a later install.
-fn replace_program(destination: &Path, bytes: &[u8]) -> io::Result<()> {
-    if fs::read(destination).ok().as_deref() == Some(bytes) {
-        return Ok(());
-    }
-    let folder = destination.parent().expect("a program in a folder");
-    fs::create_dir_all(folder)?;
-    for old in fs::read_dir(folder)?.flatten().map(|entry| entry.path()) {
-        if old.extension().is_some_and(|extension| extension == "old") {
-            let _ = fs::remove_file(old);
-        }
-    }
-    if replace(destination, bytes).is_ok() {
-        return Ok(());
-    }
-    let aside = destination.with_extension(format!("{}.old", std::process::id()));
-    fs::rename(destination, aside)?;
-    replace(destination, bytes)
-}
-
 /// Puts the files of `payload`'s runtime in their folder and returns it.
 /// Nothing uses them until `current` names it.
 fn runtime_files(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
     let files = payload.runtime();
-    for needed in [TOOL, LAUNCHER, HOST, "protoncord-plugin.exe"] {
+    for needed in NEEDED {
         if !files.iter().any(|(name, _)| *name == needed) {
             return Err(format!("this setup program has no {needed}"));
         }
@@ -163,28 +144,12 @@ fn runtime_files(payload: &Payload, places: &Places) -> Result<PathBuf, String> 
     }
     let name = format!("{hash:016x}");
     let folder = places.runtime().join(&name);
-    fs::create_dir_all(&folder).map_err(|error| told("create", &folder, error))?;
+    let mut staged = Batch::default();
     for (file, bytes) in files {
-        let destination = folder.join(file);
-        // Installed before, its files may be in use and are what they
-        // should be already.
-        if fs::read(&destination).ok().as_deref() != Some(bytes) {
-            replace(&destination, bytes).map_err(|error| told("write", &destination, error))?;
-        }
+        staged.add(&folder.join(file), bytes, false);
     }
-    let version = folder.join("version");
-    replace(&version, payload.version.as_bytes()).map_err(|error| told("write", &version, error))?;
-    Ok(folder)
-}
-
-/// Installs the runtime of `payload` and makes it the one in use.
-fn runtime(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
-    let folder = runtime_files(payload, places)?;
-    let launcher = payload.runtime().into_iter().find(|(file, _)| *file == LAUNCHER).expect("checked above").1;
-    replace_program(&places.route(), launcher).map_err(|error| told("write", &places.route(), error))?;
-    // Last, once everything it names is there.
-    let name = folder.file_name().expect("a runtime's folder is named").as_encoded_bytes();
-    replace(&places.current(), name).map_err(|error| told("write", &places.current(), error))?;
+    staged.add(&folder.join("version"), payload.version.as_bytes(), false);
+    staged.commit(|| Ok(()))?;
     Ok(folder)
 }
 
@@ -193,7 +158,10 @@ fn runtime(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
 /// look at the Discord installed, so that the first start with this version
 /// need not. Installing it later finds both done.
 pub fn prepare(payload: &Payload, places: &Places) -> Result<(), String> {
-    let folder = runtime_files(payload, places)?;
+    let folder = {
+        let _lock = installation_lock(places)?;
+        runtime_files(payload, places)?
+    };
     let looked = look_ahead(&folder, places)?.wait().map_err(|error| error.to_string())?;
     looked.success().then_some(()).ok_or_else(|| "Discord could not be looked at ahead of its next start".into())
 }
@@ -224,6 +192,63 @@ fn object(text: &[u8], what: &str) -> Result<Map<String, Value>, String> {
 /// written before the manifest, so a running host never sees a manifest
 /// that names a library that is not there.
 pub fn plugin(files: &[(&str, &[u8])], plugins: &Path, approve: bool) -> Result<PathBuf, String> {
+    let mut batch = Batch::default();
+    let staged = stage_plugin(&mut batch, files, plugins, approve)?;
+    batch.commit(|| Ok(()))?;
+    staged.replace_older();
+    Ok(staged.folder)
+}
+
+/// A plugin whose files are in a [`Batch`].
+struct Staged {
+    id: String,
+    folder: PathBuf,
+    library: String,
+}
+
+impl Staged {
+    /// Once it is installed: takes away what earlier versions of it left.
+    /// None of it is used any more, so what cannot be removed only stays.
+    fn replace_older(&self) {
+        // A plugin renamed since it was installed is the same plugin: what
+        // the user allowed it is the new one's, and the old folder goes. Its
+        // data is moved by the host, once nothing has it open, which gives
+        // it what the user allowed too if that cannot be done here.
+        let plugins = self.folder.parent().expect("a plugin is in the plugins folder");
+        for old in protoncord_sandbox::grants::former_ids(&self.id) {
+            if let Some(home) = plugins.parent() {
+                let _ = protoncord_sandbox::grants::adopt(&home.join("data"), old, &self.id);
+            }
+            let _ = fs::remove_dir_all(plugins.join(old));
+        }
+        // Earlier versions installed libraries under names with a digest.
+        let stem = format!("{}-", self.library.trim_end_matches(".dll"));
+        for entry in fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&stem) && name.ends_with(".dll") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Whether the user has the plugin in `folder` switched on. `None` when it
+/// is not there, or its manifest is damaged: the new one mends that, and is
+/// on or off as it comes. One that cannot be read now is an error, since
+/// what it says would be lost.
+fn switched_on(folder: &Path) -> Result<Option<bool>, String> {
+    let path = folder.join("plugin.json");
+    let text = match fs::read(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(told("read", &path, error)),
+    };
+    // A manifest without the switch is one that is on.
+    Ok(object(&text, "").ok().and_then(|manifest| manifest.get("enabled").map_or(Some(true), Value::as_bool)))
+}
+
+/// Adds the files [`plugin`] installs to `batch`.
+fn stage_plugin<'a>(batch: &mut Batch<'a>, files: &[(&str, &'a [u8])], plugins: &Path, approve: bool) -> Result<Staged, String> {
     let file = |name: &str| files.iter().find(|(file, _)| *file == name).map(|(_, bytes)| *bytes);
     let manifest_bytes = file("plugin.json").ok_or("a plugin has no plugin.json")?;
     let mut manifest = object(manifest_bytes, "plugin.json")?;
@@ -234,67 +259,51 @@ pub fn plugin(files: &[(&str, &[u8])], plugins: &Path, approve: bool) -> Result<
     let plain = |name: &str| {
         !name.is_empty()
             && !name.starts_with('.')
+            && !name.ends_with('.')
             && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
     };
-    if !plain(&id) || !plain(&library) {
+    if !plain(&id) || !plain(&library) || library.eq_ignore_ascii_case("plugin.json") {
         return Err(format!("the plugin {id:?} is not named as a plugin is"));
     }
     let bytes = file(&library).ok_or_else(|| format!("the plugin {id} came without {library}"))?;
     let destination = plugins.join(&id);
-    let data = plugins.parent().ok_or("the plugins folder has no parent")?.join("data");
-    let read = |folder: &Path| fs::read(folder.join("plugin.json")).ok().and_then(|text| object(&text, "").ok());
-    // A plugin renamed since it was installed is the same plugin: it is on
-    // if it was, with what the user allowed it, and the old folder goes.
-    // Its data is moved by the host, once nothing has it open.
-    let mut installed = read(&destination);
+    // A plugin renamed since it was installed is on if it was.
+    let mut enabled = switched_on(&destination)?;
     for old in protoncord_sandbox::grants::former_ids(&id) {
-        let folder = plugins.join(old);
-        if installed.is_none() {
-            installed = read(&folder);
-        }
-        protoncord_sandbox::grants::adopt(&data, old, &id).map_err(|error| format!("cannot give {id} what {old} was allowed: {error}"))?;
-        let _ = fs::remove_dir_all(&folder);
-    }
-    fs::create_dir_all(&destination).map_err(|error| told("create", &destination, error))?;
-    if let Some(installed) = installed {
-        // A manifest without the switch is one that is on.
-        manifest.insert("enabled".into(), installed.get("enabled").cloned().unwrap_or(Value::Bool(true)));
-    }
-    // Earlier versions installed libraries under names with a digest.
-    let stem = library.trim_end_matches(".dll");
-    for entry in fs::read_dir(&destination).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&format!("{stem}-")) && name.ends_with(".dll") {
-            let _ = fs::remove_file(entry.path());
+        if enabled.is_none() {
+            enabled = switched_on(&plugins.join(old))?;
         }
     }
-    let target = destination.join(&library);
-    if fs::read(&target).ok().as_deref() != Some(bytes) {
-        replace(&target, bytes).map_err(|error| told("write", &target, error))?;
+    if let Some(enabled) = enabled {
+        manifest.insert("enabled".into(), enabled.into());
     }
+    batch.add(&destination.join(&library), bytes, false);
     // What comes with it for something else to run, which may be running.
-    let programs: Vec<String> =
-        manifest.get("programs").and_then(Value::as_array).into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect();
-    for program in &programs {
-        if !plain(program) || *program == library || program == "plugin.json" {
-            return Err(format!("the plugin {id} names a program {program:?} that is not named as one is"));
+    let mut used = HashSet::from([library.to_ascii_lowercase(), "plugin.json".to_owned()]);
+    if let Some(programs) = manifest.get("programs") {
+        let programs = programs.as_array().ok_or_else(|| format!("invalid program list for {id}"))?;
+        for program in programs {
+            let program = program.as_str().ok_or_else(|| format!("invalid program for {id}"))?;
+            if !plain(program) || !used.insert(program.to_ascii_lowercase()) {
+                return Err(format!("the plugin {id} names a program {program:?} that is not named as one is"));
+            }
+            let bytes = file(program).ok_or_else(|| format!("the plugin {id} came without {program}"))?;
+            batch.add(&destination.join(program), bytes, true);
         }
-        let bytes = file(program).ok_or_else(|| format!("the plugin {id} came without {program}"))?;
-        let target = destination.join(program);
-        replace_program(&target, bytes).map_err(|error| told("write", &target, error))?;
     }
     if approve {
+        let data = plugins.parent().ok_or("the plugins folder has no parent")?.join("data");
+        for old in protoncord_sandbox::grants::former_ids(&id) {
+            protoncord_sandbox::grants::adopt(&data, old, &id).map_err(|error| format!("cannot give {id} what {old} was allowed: {error}"))?;
+        }
         let text = String::from_utf8_lossy(manifest_bytes);
         protoncord_sandbox::grants::approve_manifest_text(&data, &text)
             .map_err(|error| format!("cannot approve {id}: {error}"))?;
     }
     let mut text = serde_json::to_string_pretty(&Value::Object(manifest)).map_err(|error| error.to_string())?;
     text.push('\n');
-    let target = destination.join("plugin.json");
-    if fs::read(&target).ok().as_deref() != Some(text.as_bytes()) {
-        replace(&target, text.as_bytes()).map_err(|error| told("write", &target, error))?;
-    }
-    Ok(destination)
+    batch.add(&destination.join("plugin.json"), text.into_bytes(), false);
+    Ok(Staged { id, folder: destination, library })
 }
 
 /// The themes the user removed on the Themes page, which keeps their
@@ -309,16 +318,20 @@ fn was_removed(removed: &str, name: &str) -> bool {
 /// Adds the example themes that are not there. One the user has, and
 /// whatever they changed in it, is left as it is; one they removed stays
 /// removed.
-fn themes(payload: &Payload, places: &Places) -> Result<(), String> {
-    let removed = fs::read_to_string(places.home.join("themes").join(REMOVED_THEMES)).unwrap_or_default();
+fn themes<'a>(batch: &mut Batch<'a>, payload: &'a Payload, places: &Places) -> Result<(), String> {
+    let path = places.home.join("themes").join(REMOVED_THEMES);
+    let removed = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(told("read", &path, error)),
+    };
     for (name, files) in payload.folders("themes") {
         let folder = places.home.join("themes").join(name);
         if folder.exists() || was_removed(&removed, name) {
             continue;
         }
-        fs::create_dir_all(&folder).map_err(|error| told("create", &folder, error))?;
         for (file, bytes) in files {
-            fs::write(folder.join(file), bytes).map_err(|error| told("write", &folder.join(file), error))?;
+            batch.add(&folder.join(file), bytes, false);
         }
     }
     Ok(())
@@ -362,40 +375,99 @@ fn set_route(runtime: &Path, places: &Places, route: Route) -> Result<(), String
     }
 }
 
-/// Removes the runtimes that are not `current`. One a running Discord has
+/// Removes the runtimes that are neither `current` nor `previous`, which
+/// the launcher uses when `current` is damaged. One a running Discord has
 /// loaded cannot be removed and is left for the next install.
-fn remove_old_runtimes(places: &Places, current: &Path) {
+fn remove_old_runtimes(places: &Places, current: &Path, previous: Option<&Path>) {
     for entry in fs::read_dir(places.runtime()).into_iter().flatten().flatten() {
         let path = entry.path();
-        if path.is_dir() && path != current && entry.file_name() != "route" {
+        let ours = path.is_dir() && entry.file_name().to_str().is_some_and(runtime_name);
+        if ours && path != current && Some(path.as_path()) != previous {
             let _ = fs::remove_dir_all(path);
         }
     }
 }
 
-/// Installs `payload`: the runtime, then the route to it, then the plugins
-/// and themes. Returns the runtime's folder. A Discord that is running
-/// keeps the runtime it has until it is started again.
+/// A runtime's folder is named by a digest of its files.
+fn runtime_name(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn complete(runtime: &Path) -> bool {
+    NEEDED.iter().all(|name| runtime.join(name).is_file())
+}
+
+/// The runtime in use before the one that is, if it is still whole.
+fn previous_runtime(places: &Places) -> Option<PathBuf> {
+    let name = fs::read_to_string(places.previous()).ok()?;
+    let name = name.trim();
+    runtime_name(name).then(|| places.runtime().join(name)).filter(|runtime| complete(runtime))
+}
+
+/// Held by whoever installs or removes something: another setup program
+/// waits for it, as when Discord starts, and installs an update, while the
+/// one it had running still prepares it.
+fn installation_lock(places: &Places) -> Result<fs::File, String> {
+    const LONGEST: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+    fs::create_dir_all(&places.local).map_err(|error| told("create", &places.local, error))?;
+    let path = places.local.join("install.lock");
+    protoncord_update::lock(&path, LONGEST).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => "ProtonnCord is already being installed".to_owned(),
+        _ => told("lock", &path, error),
+    })
+}
+
+/// Installs `payload`: the runtime, the plugins and themes, then the route
+/// to it. All of it or, on an error, nothing. Returns the runtime's folder.
+/// A Discord that is running keeps the runtime it has until it is started
+/// again.
 pub fn apply(payload: &Payload, places: &Places, options: Options) -> Result<PathBuf, String> {
-    let previous = places.installed();
-    let folder = runtime(payload, places)?;
-    if let Err(error) = set_route(&folder, places, options.route) {
-        // Without the route nothing would start what was just installed:
-        // what was in use stays in use.
-        if let Some(previous) = previous.as_ref().and_then(|previous| previous.file_name()) {
-            let _ = replace(&places.current(), previous.to_string_lossy().as_bytes());
-        } else {
-            let _ = fs::remove_file(places.current());
+    install(payload, places, options, options.route == Route::Quiet)
+}
+
+/// [`apply`] with nobody to ask: never puts an older version over a newer.
+pub fn unattended(payload: &Payload, places: &Places, route: Route) -> Result<PathBuf, String> {
+    install(payload, places, Options { route, approve: false }, true)
+}
+
+fn install(payload: &Payload, places: &Places, options: Options, only_newer: bool) -> Result<PathBuf, String> {
+    let _lock = installation_lock(places)?;
+    if only_newer {
+        let version = protoncord_update::version;
+        let ours = version(&payload.version).ok_or_else(|| format!("{:?} is not a version", payload.version))?;
+        if let Some(installed) = places.version()
+            && version(&installed).is_some_and(|installed| installed > ours)
+        {
+            return Err(format!("ProtonnCord {installed} is installed, which is newer than {}", payload.version));
         }
-        return Err(error);
     }
+    let previous = places.installed();
+    let folder = runtime_files(payload, places)?;
+    let mut batch = Batch::default();
     let plugins = places.home.join("plugins");
+    let mut staged: Vec<Staged> = Vec::new();
     for (_, files) in payload.folders("plugins") {
         let files: Vec<(&str, &[u8])> = files.into_iter().collect();
-        plugin(&files, &plugins, options.approve)?;
+        let plugin = stage_plugin(&mut batch, &files, &plugins, options.approve)?;
+        if staged.iter().any(|other| other.id.eq_ignore_ascii_case(&plugin.id)) {
+            return Err(format!("this setup program has the plugin {} twice", plugin.id));
+        }
+        staged.push(plugin);
     }
-    themes(payload, places)?;
-    remove_old_runtimes(places, &folder);
+    themes(&mut batch, payload, places)?;
+    let launcher = payload.runtime().into_iter().find(|(name, _)| *name == LAUNCHER).expect("checked above").1;
+    batch.add(&places.route(), launcher, true);
+    let name = |runtime: &Path| runtime.file_name().expect("a runtime's folder is named").as_encoded_bytes().to_vec();
+    let previous = previous.filter(|old| *old != folder && complete(old)).or_else(|| previous_runtime(places));
+    if let Some(previous) = &previous {
+        batch.add(&places.previous(), name(previous), false);
+    }
+    // Last, once everything it names is there.
+    batch.add(&places.current(), name(&folder), false);
+    // Without the route nothing would start what was just installed.
+    batch.commit(|| set_route(&folder, places, options.route))?;
+    staged.iter().for_each(Staged::replace_older);
+    remove_old_runtimes(places, &folder, previous.as_deref());
     Ok(folder)
 }
 
@@ -423,6 +495,7 @@ pub fn restart(places: &Places) -> Result<(), String> {
 /// closed first when `close`, since it holds the runtime's files open, and
 /// started again without ProtonnCord.
 pub fn remove(places: &Places, route: Route, everything: bool, close: bool) -> Result<(), String> {
+    let _lock = installation_lock(places)?;
     if route != Route::Leave
         && let Some(runtime) = places.installed()
     {
@@ -504,6 +577,56 @@ mod tests {
 
     const QUIETLY: Options = Options { route: Route::Leave, approve: false };
 
+    /// Exercise two complete published packages without launching a program,
+    /// registering an installation or touching the real settings folders.
+    #[test]
+    #[ignore = "needs two downloaded release directories"]
+    fn upgrade_signed_packages_offline() {
+        use protoncord_update::{Ready, KEY, key, version};
+        let load = |variable: &str| {
+            let folder = PathBuf::from(std::env::var_os(variable).expect("release folder"));
+            let (_, release) = Ready::new(
+                fs::read(folder.join("update.json")).unwrap(),
+                fs::read(folder.join("update.json.sig")).unwrap(),
+                &key(KEY).unwrap(),
+            ).unwrap();
+            let path = folder.join(SETUP);
+            let _verified = release.verified_file(&path).unwrap();
+            let payload = Payload::unpack(&fs::read(path).unwrap()).unwrap().unwrap();
+            assert_eq!(payload.version, release.version);
+            payload
+        };
+        let places = places("signed-pair");
+        let older = load("PROTONCORD_TEST_PREVIOUS");
+        let old = apply(&older, &places, QUIETLY).unwrap();
+        let first = version(&older.version).unwrap();
+        drop(older);
+        let plugin = places.home.join("plugins/protonncord.secure-messaging/plugin.json");
+        let mut manifest = object(&fs::read(&plugin).unwrap(), "manifest").unwrap();
+        manifest.insert("enabled".into(), true.into());
+        fs::write(&plugin, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let data = places.home.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("user-data"), b"unchanged").unwrap();
+        let newer = load("PROTONCORD_TEST_NEXT");
+        assert!(version(&newer.version).unwrap() > first);
+        let now = std::time::Instant::now();
+        let new = apply(&newer, &places, QUIETLY).unwrap();
+        eprintln!("upgrade {:?} for {} plugins", now.elapsed(), newer.folders("plugins").len());
+        assert_ne!(old, new);
+        assert_eq!(places.installed(), Some(new.clone()));
+        assert_eq!(previous_runtime(&places), Some(old));
+        assert_eq!(places.version(), Some(newer.version.clone()));
+        assert_eq!(object(&fs::read(&plugin).unwrap(), "manifest").unwrap()["enabled"], true);
+        assert_eq!(fs::read(data.join("user-data")).unwrap(), b"unchanged");
+        let current_time = fs::metadata(places.current()).unwrap().modified().unwrap();
+        let now = std::time::Instant::now();
+        assert_eq!(apply(&newer, &places, QUIETLY).unwrap(), new);
+        eprintln!("unchanged reinstall {:?}", now.elapsed());
+        assert_eq!(fs::metadata(places.current()).unwrap().modified().unwrap(), current_time);
+        clean(&places);
+    }
+
     #[test]
     fn a_new_version_is_a_new_folder_and_the_users_own_choices_stay() {
         let places = places("versions");
@@ -537,7 +660,7 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(places.installed(), Some(second.clone()));
         assert_eq!(places.version().as_deref(), Some("1.1.0"));
-        assert!(!first.exists(), "the runtime no longer in use was left");
+        assert_eq!(previous_runtime(&places), Some(first.clone()));
         assert_eq!(fs::read(places.route()).unwrap(), b"launcher 1.1.0");
         assert_eq!(manifest()["enabled"], true);
         assert_eq!(fs::read(plugin.join("example.dll")).unwrap(), b"plugin 1.1.0");
@@ -554,6 +677,96 @@ mod tests {
         remove(&places, Route::Leave, true, false).unwrap();
         assert!(!places.home.join("plugins").exists() && !places.home.join("themes").exists());
         assert!(places.home.join("vault.bin").is_file());
+        clean(&places);
+    }
+
+    #[test]
+    fn an_interrupted_batch_preserves_the_previous_files_on_a_late_file_error() {
+        let places = places("late-rename");
+        let first = apply(&payload("1.0.0"), &places, QUIETLY).unwrap();
+        let mut batch = Batch::default();
+        let original = places.home.join("plugins/example.plugin/example.dll");
+        batch.add(&original, b"new library".as_slice(), false);
+        let later = places.home.join("plugins/example.plugin/new.dll");
+        batch.add(&later, b"second library".as_slice(), false);
+        batch.stage().unwrap();
+        // Something else takes the second one's place meanwhile.
+        fs::create_dir(&later).unwrap();
+        assert!(batch.commit(|| Ok(())).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"plugin 1.0.0");
+        assert_eq!(places.installed(), Some(first));
+        assert!(later.is_dir());
+        clean(&places);
+    }
+
+    #[test]
+    fn a_damaged_manifest_is_mended_and_one_that_cannot_be_read_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let places = places("damaged-manifest");
+        let first = apply(&payload("1.0.0"), &places, QUIETLY).unwrap();
+        let manifest = places.home.join("plugins/example.plugin/plugin.json");
+        let on = br#"{"id":"example.plugin","library":"example.dll","enabled":true}"#;
+        fs::write(&manifest, on).unwrap();
+        // Open for no one else, it might say anything: nothing is installed.
+        let held = fs::File::options().read(true).share_mode(0).open(&manifest).unwrap();
+        assert!(apply(&payload("2.0.0"), &places, QUIETLY).unwrap_err().contains("plugin.json"));
+        assert_eq!(places.installed(), Some(first));
+        drop(held);
+        assert_eq!(fs::read(&manifest).unwrap(), on);
+        fs::write(&manifest, b"{").unwrap();
+        apply(&payload("2.0.0"), &places, QUIETLY).unwrap();
+        assert_eq!(object(&fs::read(&manifest).unwrap(), "").unwrap()["enabled"], false, "as it comes");
+        clean(&places);
+    }
+
+    #[test]
+    fn an_install_in_progress_cannot_be_overwritten() {
+        let places = places("busy");
+        apply(&payload("1.0.0"), &places, QUIETLY).unwrap();
+        let lock = fs::File::open(places.local.join("install.lock")).unwrap();
+        lock.lock().unwrap();
+        let result = apply(&payload("2.0.0"), &places, QUIETLY);
+        assert!(result.unwrap_err().contains("already being installed"));
+        assert!(remove(&places, Route::Leave, false, false).unwrap_err().contains("already being installed"));
+        assert_eq!(places.version().as_deref(), Some("1.0.0"));
+        drop(lock);
+        clean(&places);
+    }
+
+    #[test]
+    fn late_failure_restores_the_route_plugin_and_active_pointer() {
+        let places = places("late-failure");
+        let first = apply(&payload("1.0.0"), &places, QUIETLY).unwrap();
+        let dir = places.home.join("plugins/example.plugin");
+        let before = fs::read(dir.join("plugin.json")).unwrap();
+        let mut changed = payload("1.1.0");
+        changed.files.iter_mut().find(|(name, _)| name.ends_with("plugin.json")).unwrap().1 =
+            br#"{"id":"example.plugin","version":"2","library":"example.dll"}"#.to_vec();
+        let result = apply(&changed, &places, Options { route: Route::Quiet, approve: false });
+        assert!(result.unwrap_err().contains("Discord Phoenix is not installed"));
+        assert_eq!(places.installed(), Some(first));
+        assert_eq!(fs::read(places.route()).unwrap(), b"launcher 1.0.0");
+        assert_eq!(fs::read(dir.join("example.dll")).unwrap(), b"plugin 1.0.0");
+        assert_eq!(fs::read(dir.join("plugin.json")).unwrap(), before);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+        clean(&places);
+    }
+
+    #[test]
+    fn a_bad_plugin_or_downgrade_never_activates_a_new_runtime() {
+        let places = places("preflight");
+        let first = apply(&payload("1.0.0"), &places, QUIETLY).unwrap();
+        let mut broken = payload("2.0.0");
+        broken.files.push(("plugins/z/plugin.json".into(), br#"{"id":"bad","library":"absent.dll"}"#.to_vec()));
+        assert!(apply(&broken, &places, QUIETLY).unwrap_err().contains("absent.dll"));
+        assert_eq!(places.installed(), Some(first));
+        assert_eq!(fs::read(places.home.join("plugins/example.plugin/example.dll")).unwrap(), b"plugin 1.0.0");
+        assert!(apply(&payload("0.8.0"), &places, Options {route: Route::Quiet, approve: false}).unwrap_err().contains("newer"));
+        assert!(unattended(&payload("0.8.0"), &places, Route::Ask).unwrap_err().contains("newer"));
+        let custom = places.runtime().join("user-files");
+        fs::create_dir(&custom).unwrap();
+        apply(&payload("3.0.0"), &places, QUIETLY).unwrap();
+        assert!(custom.is_dir());
         clean(&places);
     }
 
@@ -659,6 +872,11 @@ mod tests {
 
     #[test]
     fn a_program_in_use_is_moved_aside_for_the_new_one() {
+        let replace_program = |path: &Path, bytes: &[u8]| {
+            let mut batch = Batch::default();
+            batch.add(path, bytes, true);
+            batch.commit(|| Ok(()))
+        };
         let places = places("in-use");
         let route = places.route();
         fs::create_dir_all(route.parent().unwrap()).unwrap();
