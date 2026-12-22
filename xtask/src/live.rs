@@ -980,7 +980,7 @@ pub(crate) fn show_the_dm_list(window: HWND) {
 /// account's own panel at the foot, whose name may read the same. A click
 /// on either opens a profile.
 fn in_the_dm_list(line: &screen::Line, view: &screen::Capture) -> bool {
-    names_the_conversation(&line.text) && line.x < view.width / 3 && line.y > 90 && line.bottom < view.height - 110
+    names_the_conversation(&line.text) && line.x < view.list_end() && line.y > 90 && line.bottom < view.height - 110
 }
 
 /// A test Phoenix's window with the @Protonn conversation open in it, found
@@ -1009,7 +1009,7 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     home_view.save(&captures.join(format!("{name}-home.bmp")));
     let row = lines.iter().filter(|line| in_the_dm_list(line, &home_view)).min_by_key(|line| line.x).ok_or_else(|| {
         let list: Vec<&str> =
-            lines.iter().filter(|line| line.x < home_view.width / 3).map(|line| line.text.as_str()).take(30).collect();
+            lines.iter().filter(|line| line.x < home_view.list_end()).map(|line| line.text.as_str()).take(30).collect();
         format!("no \"{CONVERSATION}\" row in the DM list, which reads {list:?}")
     })?;
     let (x, y) = row.center();
@@ -1483,8 +1483,9 @@ pub(crate) fn server_wanted() -> Option<String> {
 /// first that is not a folder. Clicking a server opens the text channel last
 /// read in it (never a voice channel); the window's title, `#channel |
 /// Server - Discord`, must then name a text channel of that server, or
-/// nothing more is done. Folders are never clicked, since opening one is
-/// kept in the account's settings. Returns the window and the title.
+/// nothing more is done. A folder is told by its tooltip, which lists its
+/// servers; one with a name of its own reads like a server, and is clicked
+/// again to leave it as it was. Returns the window and the title.
 pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, String)> {
     let mut opened = None;
     visit_server_channels(phoenix, captures, name, 1, |window, title| {
@@ -1500,7 +1501,7 @@ pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str
 /// not, the next server down the list is opened and given to `visit`, up
 /// to `most` servers; a server that opens something other than a text
 /// channel is then passed over. Returns whether a visit found what it
-/// looked for. Only servers' icons are clicked.
+/// looked for.
 pub(crate) fn visit_server_channels(
     phoenix: &Phoenix,
     captures: &Path,
@@ -1550,7 +1551,7 @@ pub(crate) fn visit_server_channels(
             let chosen = !folder && wanted.as_ref().is_none_or(|wanted| tip.to_lowercase().contains(&wanted.to_lowercase()));
             seen.push((y, tip.clone()));
             if chosen {
-                visited += 1;
+                let from = screen::title(window);
                 screen::click(window, rail, y);
                 // The title follows the channel a moment after it opens.
                 let deadline = Instant::now() + Duration::from_secs(15);
@@ -1562,6 +1563,14 @@ pub(crate) fn visit_server_channels(
                         break;
                     }
                 }
+                if title == from {
+                    println!("{name}: \"{tip}\" is a folder; passed over");
+                    screen::click(window, rail, y);
+                    thread::sleep(Duration::from_secs(1));
+                    y += 24;
+                    continue;
+                }
+                visited += 1;
                 thread::sleep(Duration::from_secs(2));
                 let opened = screen::capture(window)?;
                 let shot = if visited == 1 { format!("{name}-server.bmp") } else { format!("{name}-server-{visited}.bmp") };
