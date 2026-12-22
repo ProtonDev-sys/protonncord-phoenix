@@ -89,6 +89,9 @@ struct Report {
     /// anything was installed.
     planned: Duration,
     cache: CacheStatus,
+    /// Searches of the whole image that neither the cache nor the index
+    /// answered: none, on a start with a verified cache.
+    searches: usize,
     settings: Result<(), String>,
     redraw: Result<(), String>,
     send: Result<(), String>,
@@ -166,9 +169,11 @@ pub(crate) fn prepare() -> crash_guard::Mode {
     let result = std::panic::catch_unwind(|| {
         let image = Image::main_module()?;
         let build = BUILD.get_or_init(|| Build::running(&image));
+        crate::timeline::step("identified");
         if crash_guard::begin(&image, &build.id) == crash_guard::Mode::Off {
             return Ok(None);
         }
+        crate::timeline::step("guarded");
         // The test shell must precede any feature that uses it.
         crate::probe_open::install();
         run(image, build).map(Some)
@@ -230,6 +235,11 @@ pub(crate) fn save_developer_icon(icon: u16) {
     }
 }
 
+/// One feature's [`check`], timed.
+fn checked<T>(name: &'static str, work: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe) -> Result<T, String> {
+    crate::timeline::part("check", name, || check(work))
+}
+
 /// The per-feature plans for one set of sites.
 struct Plans {
     settings: Result<settings::Plan, String>,
@@ -251,11 +261,11 @@ struct Plans {
 impl Plans {
     fn new(image: &Image, sites: &Sites, ui: UiFeatures) -> Self {
         let plan_settings_and_composer = || {
-            let settings = check(|| settings::plan(image, sites));
+            let settings = checked("settings", || settings::plan(image, sites));
             let composer = ui.messaging.then(|| match &settings {
                 Ok(plan) => {
                     let (div_new, div_size) = plan.div_info();
-                    check(|| composer::plan(
+                    checked("composer", || composer::plan(
                         image,
                         &sites.composer_render,
                         &sites.composer_when_apps,
@@ -275,7 +285,7 @@ impl Plans {
         };
         let plan_projection = || {
             (ui.messaging || ui.translation).then(|| {
-                check(|| projection::plan(
+                checked("projection", || projection::plan(
                     image,
                     &sites.translation_row,
                     &sites.message_parse,
@@ -289,7 +299,7 @@ impl Plans {
             })
         };
         let plan_blocked = || {
-            check(|| blocked_messages::plan(
+            checked("blocked messages", || blocked_messages::plan(
                 image,
                 &sites.blocked_spam_redaction,
                 &sites.blocked_build_timeline,
@@ -308,59 +318,61 @@ impl Plans {
                 &sites.blocked_reply_call,
             ))
         };
-        let plan_core = || {
-            let redraw = sites
-                .refresh_check
-                .clone()
-                .and_then(|site| check(|| window::refresh_plan(image, site)));
-            let send = check(|| send::plan(
-                image,
-                &sites.send_body,
-                &sites.send_rest,
-                &sites.send_executor,
-                &sites.send_serializer,
-            ));
-            let palette = ui.theme.then(|| {
-                check(|| palette::plan(
+        let plan_palette = || {
+            ui.theme.then(|| {
+                checked("palette", || palette::plan(
                     image,
                     &sites.theme_init,
                     &sites.theme_sync,
                     &sites.theme_update_sat,
                     &sites.theme_lookups,
                 ))
-            });
-            let fonts = ui.theme.then(|| check(|| crate::fonts::plan(image, &sites.font_resolve)));
-            let reveal = ui
-                .messaging
-                .then(|| check(|| reveal::plan(image, &sites.markdown_parse, &sites.markdown_old)));
-            let editing = ui
-                .messaging
-                .then(|| check(|| editing::plan(image, &sites.edit_text)));
-            let quests = check(|| quests::plan(
-                image,
-                &sites.quest_bar,
-                &sites.bounty_bar,
-                &sites.quest_home,
-            ));
-            let translation = ui.translation.then(|| {
-                check(|| translation::plan(
+            })
+        };
+        let plan_translation = || {
+            ui.translation.then(|| {
+                checked("translation", || translation::plan(
                     image,
                     &sites.translation_menu,
                     &sites.translation_content,
                     &sites.translation_row,
                     [&sites.menu_user, &sites.menu_channel, &sites.menu_guild, &sites.menu_role, &sites.menu_profile_role],
                 ))
-            });
-            let spotify = check(|| spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium));
+            })
+        };
+        let plan_core = || {
+            let redraw = sites
+                .refresh_check
+                .clone()
+                .and_then(|site| checked("redraw", || window::refresh_plan(image, site)));
+            let send = checked("send", || send::plan(
+                image,
+                &sites.send_body,
+                &sites.send_rest,
+                &sites.send_executor,
+                &sites.send_serializer,
+            ));
+            let fonts = ui.theme.then(|| checked("fonts", || crate::fonts::plan(image, &sites.font_resolve)));
+            let reveal = ui
+                .messaging
+                .then(|| checked("reveal", || reveal::plan(image, &sites.markdown_parse, &sites.markdown_old)));
+            let editing = ui
+                .messaging
+                .then(|| checked("editing", || editing::plan(image, &sites.edit_text)));
+            let quests = checked("quests", || quests::plan(
+                image,
+                &sites.quest_bar,
+                &sites.bounty_bar,
+                &sites.quest_home,
+            ));
+            let spotify = checked("spotify", || spotify::plan(image, &sites.spotify_pause, &sites.spotify_premium));
             (
                 redraw,
                 send,
-                palette,
                 fonts,
                 reveal,
                 editing,
                 quests,
-                translation,
                 spotify,
             )
         };
@@ -369,15 +381,19 @@ impl Plans {
             (settings, composer),
             projection,
             blocked_messages,
-            (redraw, send, palette, fonts, reveal, editing, quests, translation, spotify),
+            palette,
+            translation,
+            (redraw, send, fonts, reveal, editing, quests, spotify),
             tweaks,
         ) = std::thread::scope(|scope| {
             let settings = task(scope, plan_settings_and_composer);
             let projection = task(scope, plan_projection);
             let blocked = task(scope, plan_blocked);
+            let palette = task(scope, plan_palette);
+            let translation = task(scope, plan_translation);
             let core = task(scope, plan_core);
             let tweaks = crate::tweaks::plan(image, &sites.tweaks);
-            (settings(), projection(), blocked(), core(), tweaks)
+            (settings(), projection(), blocked(), palette(), translation(), core(), tweaks)
         });
         Self {
             settings,
@@ -471,17 +487,33 @@ pub(crate) fn plan_results(
     ui: UiFeatures,
     target: &str,
 ) -> Vec<(&'static str, Result<(), String>)> {
+    // As a first start does, keeping what the checks search for.
+    image.remember(protoncord_hook::Answers::default());
     let plans = Plans::new(image, sites, ui);
     let mut results = Vec::new();
     plans.visit_checks(|name, result| results.push((name, result.map_err(str::to_owned))));
     // The search index has already been dropped by Sites::find.
     if image.format() == protoncord_hook::Format::Pe && image.arch() == protoncord_hook::Arch::X86_64 {
         let text = sites::format(image, target, sites, &plans.checks()).expect("every Windows site must be cacheable");
-        let start = Instant::now();
         let mut cached = sites::parse(&text, image, target).expect("a saved cache should reload");
-        assert!(checked_plans(image, &cached, ui).is_some(), "{target}: warm and cold checks disagree");
+        image.remember(std::mem::take(&mut cached.answers));
+        let searched = image.searches();
+        // As often as shows what it costs on a machine with other work.
+        let mut quickest = Duration::MAX;
+        for _ in 0..10 {
+            let start = Instant::now();
+            let _decoded = crate::code::keep_decoded();
+            assert!(checked_plans(image, &cached, ui).is_some(), "{target}: warm and cold checks disagree");
+            quickest = quickest.min(start.elapsed());
+        }
         let passed = results.iter().filter(|(_, result)| result.is_ok()).count();
-        eprintln!("{target}: {passed} of {} plan checks passed, cache verification {:?}", results.len(), start.elapsed());
+        eprintln!(
+            "{target}: {passed} of {} plan checks passed, cache verification {quickest:?}, {} answers in {} bytes",
+            results.len(),
+            image.answers().len(),
+            text.len()
+        );
+        assert_eq!(image.searches(), searched, "{target}: a start with a cache searched the whole image");
         // Model a changed relationship with an in-bounds, but wrong,
         // location. Passing the record checksum alone must not suffice.
         if matches!(&plans.palette, Some(Ok(_))) {
@@ -517,18 +549,20 @@ fn install_ui<T, U>(
 /// code `install` patches.
 pub(crate) unsafe fn guarded<T>(
     image: &Image,
-    name: &str,
+    name: &'static str,
     install: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     if let Some(why) = crash_guard::refused(name) {
         return Err(why);
     }
-    // SAFETY: the caller's guarantee, passed on.
-    let (result, footprint) = unsafe { protoncord_hook::hook::transaction(install) };
-    if result.is_ok() {
-        crash_guard::installed(image, name, &footprint);
-    }
-    result
+    crate::timeline::part("install", name, || {
+        // SAFETY: the caller's guarantee, passed on.
+        let (result, footprint) = unsafe { protoncord_hook::hook::transaction(install) };
+        if result.is_ok() {
+            crash_guard::installed(image, name, &footprint);
+        }
+        result
+    })
 }
 
 fn run(image: Image, build: &Build) -> Result<Report, String> {
@@ -539,16 +573,23 @@ fn run(image: Image, build: &Build) -> Result<Report, String> {
     let path = local.as_ref().map(|root| Record::Sites.path(root, &build.id));
     let key = format!("{}-{}{}{}", build.id, u8::from(ui.messaging), u8::from(ui.translation), u8::from(ui.theme));
     let mut cache = CacheStatus::Uncached;
+    // Until everything is installed: the installs ask for the functions the
+    // checks did.
+    let mut decoded = None;
     let cached = path.as_ref().and_then(|path| {
         if crash_guard::recovering() {
             cache = CacheStatus::Recovery;
             return None;
         }
         match sites::load(path, &image, &key) {
-            Ok(entry) => {
+            Ok(mut entry) => {
+                // The checks and installs search the image too: what they
+                // found last time is kept with the sites.
+                image.remember(std::mem::take(&mut entry.answers));
+                decoded = Some(crate::code::keep_decoded());
                 let plans = checked_plans(&image, &entry, ui);
                 cache = if plans.is_some() { CacheStatus::Verified } else { CacheStatus::Rebuilt };
-                plans
+                plans.map(|plans| (entry.sites, plans))
             }
             Err(miss) => {
                 cache = match miss {
@@ -560,22 +601,28 @@ fn run(image: Image, build: &Build) -> Result<Report, String> {
             }
         }
     });
-    let plans = if let Some(plans) = cached {
+    let mut index = None;
+    let (sites, plans) = if let Some(cached) = cached {
         if let Some(icon) = local.as_ref().and_then(|root| load_cached_developer_icon(root, &build.id)) {
             settings::set_cached_developer_icon(icon);
         }
-        plans
+        cached
     } else {
+        // What a rejected cache remembered goes with it.
+        image.forget();
+        drop(decoded.take());
+        // Held until everything is installed, so that every search is
+        // answered from the one pass over the image.
+        index = Some(sites::index(&image, ui));
         let sites = Sites::find(&image, ui);
+        image.remember(protoncord_hook::Answers::default());
+        decoded = Some(crate::code::keep_decoded());
         let plans = Plans::new(&image, &sites, ui);
-        if let Some(path) = path
-            && let Some(text) = sites::format(&image, &key, &sites, &plans.checks())
-        {
-            *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, text));
-        }
-        plans
+        (sites, plans)
     };
+    let checks = plans.checks();
     let planned = start.elapsed();
+    crate::timeline::step("checked");
 
     // Every feature reading messages uses the layout the row renderer
     // showed, whether or not the projection hook itself goes in.
@@ -586,7 +633,7 @@ fn run(image: Image, build: &Build) -> Result<Report, String> {
     // SAFETY: Phoenix's main thread has not reached its entry point, so no
     // patched code is running. Keep trampoline pages writable for the batch
     // and restore RX + flush icache once at the end.
-    let _hook_batch = unsafe { protoncord_hook::hook::begin_batch() };
+    let hook_batch = unsafe { protoncord_hook::hook::begin_batch() };
     // Each feature goes in wholly or not at all (see `guarded`), so one
     // that fails part way leaves nothing of itself in Phoenix.
     // SAFETY: as above, Phoenix is not running yet.
@@ -634,10 +681,21 @@ fn run(image: Image, build: &Build) -> Result<Report, String> {
     let backdrop = unsafe { guarded(&image, "Theme backgrounds", || crate::backdrop::install(&image)) };
     // SAFETY: as above.
     unsafe { crate::tweaks::install(&image, plans.tweaks) };
+    drop(hook_batch);
+    // A cache that left something to search for is written again, whole.
+    if (cache != CacheStatus::Verified || image.searches() > 0)
+        && let Some(path) = path
+        && let Some(text) = sites::format(&image, &key, &sites, &checks)
+    {
+        *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, text));
+    }
+    drop((index, decoded));
+    crate::timeline::step("installed");
     Ok(Report {
         elapsed: start.elapsed(),
         planned,
         cache,
+        searches: image.searches(),
         settings,
         redraw,
         send,
@@ -829,14 +887,18 @@ pub(crate) fn log(logger: &Logger) {
         "startup",
         "INFO",
         &format!(
-            "prepared {} in {:.1} ms ({}: {:.1} ms finding and checking, {:.1} ms installing)",
+            "prepared {} in {:.1} ms ({}: {:.1} ms finding and checking, {:.1} ms installing, {} searches of the image)",
             build_label(),
             report.elapsed.as_secs_f64() * 1000.0,
             report.cache.label(),
             report.planned.as_secs_f64() * 1000.0,
-            report.elapsed.saturating_sub(report.planned).as_secs_f64() * 1000.0
+            report.elapsed.saturating_sub(report.planned).as_secs_f64() * 1000.0,
+            report.searches
         ),
     );
+    for line in crate::timeline::lines() {
+        logger.line("startup", "DEBUG", &line);
+    }
     match &report.settings {
         Ok(()) => logger.line(
             "settings",

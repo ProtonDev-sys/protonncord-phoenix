@@ -23,10 +23,12 @@ use crate::{
 };
 use iced_x86::{Code, Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
+use serde::{Deserialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::c_void,
+    ops::Bound,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -85,8 +87,11 @@ struct State {
     colors_size: usize,
     arc_inner_size: usize,
     token_offsets: BTreeMap<String, usize>,
-    /// Phoenix's own themes' colours, by theme ID (`dark`, `light`, ...).
-    builtins: BTreeMap<String, BTreeMap<String, u32>>,
+    /// The themes built into Phoenix, as the JSON it reads them from.
+    themes: &'static [u8],
+    /// Their colours, by theme ID (`dark`, `light`, ...), once one is asked
+    /// for.
+    builtins: OnceLock<BTreeMap<String, BTreeMap<String, u32>>>,
 }
 
 // SAFETY: immutable after startup install; holds only Phoenix function pointers and static layout metadata.
@@ -155,7 +160,7 @@ pub(crate) fn find_sites(anchors: &Anchors) -> FoundSites {
     // Keep the full-image part of token validation in the discovery pass,
     // while the shared search index is available.
     let lookups = init.as_ref().ok().and_then(|&address| {
-        let (offsets, _) = parse_embedded_tokens(anchors.image, address).ok()?;
+        let offsets = embedded_themes(anchors.image, address).and_then(token_offsets).ok()?;
         let first = offsets.keys().next()?;
         Some(token_lookups(anchors.image, first))
     }).unwrap_or_default();
@@ -218,7 +223,8 @@ pub(crate) struct Plan {
     colors_size: usize,
     arc_inner_size: usize,
     token_offsets: BTreeMap<String, usize>,
-    builtins: BTreeMap<String, BTreeMap<String, u32>>,
+    /// Where the themes built into Phoenix are, and how long they are.
+    themes: (usize, usize),
 }
 
 /// Validates cached sites and resolves every function pointer and token offset
@@ -238,7 +244,8 @@ pub(crate) fn plan(
     if code::loads_text(image, init_fn, BUILTIN_THEME_PARSES).is_none() {
         return Err("built-in theme initializer changed".into());
     }
-    let (token_offsets, builtins) = parse_embedded_tokens(image, init_fn)?;
+    let themes = embedded_themes(image, init_fn)?;
+    let token_offsets = token_offsets(themes)?;
     // Phoenix's own lookup of a token by name says where each one is; the
     // themes ProtonnCord writes go there, so every one must agree.
     verify_token_offsets(image, &token_offsets, lookups)?;
@@ -319,7 +326,7 @@ pub(crate) fn plan(
         colors_size,
         arc_inner_size,
         token_offsets,
-        builtins,
+        themes: (themes.as_ptr() as usize, themes.len()),
     })
 }
 
@@ -398,11 +405,9 @@ fn find_refresh_windows(image: &Image, after_sync: &[code::Call]) -> Option<usiz
     None
 }
 
-/// Each token's byte offset in `Colors`, and the colours of each of
-/// Phoenix's own themes, from the themes JSON built into Phoenix.
-type Embedded = (BTreeMap<String, usize>, BTreeMap<String, BTreeMap<String, u32>>);
-
-fn parse_embedded_tokens(image: &Image, init_fn: usize) -> Result<Embedded, String> {
+/// The themes JSON built into Phoenix, from its initializer's first call to
+/// parse it.
+fn embedded_themes(image: &Image, init_fn: usize) -> Result<&[u8], String> {
     let body = code::function(image, init_fn).ok_or("built-in theme initializer is unmapped")?;
     let (json_ptr, json_len) = code::calls(&body)
         .into_iter()
@@ -416,36 +421,59 @@ fn parse_embedded_tokens(image: &Image, init_fn: usize) -> Result<Embedded, Stri
         })
         .ok_or("cannot locate embedded themes JSON slice")?;
     let len = usize::try_from(json_len).map_err(|_| "embedded themes JSON length invalid")?;
-    let raw = image
-        .read(json_ptr, len)
-        .ok_or("embedded themes JSON is unmapped")?;
-    let root: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|e| format!("cannot parse embedded themes JSON: {e}"))?;
-    embedded_tokens(&root)
+    image.read(json_ptr, len).ok_or_else(|| "embedded themes JSON is unmapped".to_owned())
 }
 
-fn embedded_tokens(root: &serde_json::Value) -> Result<Embedded, String> {
-    let themes = root
-        .get("themes")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("embedded themes JSON has no themes")?;
-    let colors = themes
-        .first()
-        .and_then(|theme| theme.get("colors"))
-        .and_then(serde_json::Value::as_object)
-        .ok_or("embedded themes JSON has no themes[0].colors")?;
+/// The first element of an array; the others are only read past.
+struct First<T>(Option<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for First<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Elements<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Elements<T> {
+            type Value = First<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an array")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut elements: A) -> Result<First<T>, A::Error> {
+                let first = elements.next_element()?;
+                while elements.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(First(first))
+            }
+        }
+        deserializer.deserialize_seq(Elements(std::marker::PhantomData))
+    }
+}
+
+/// Each token's byte offset in `Colors`: they are laid out by name.
+fn token_offsets(themes: &[u8]) -> Result<BTreeMap<String, usize>, String> {
+    #[derive(Deserialize)]
+    struct Themes {
+        themes: First<Theme>,
+    }
+    #[derive(Deserialize)]
+    struct Theme {
+        colors: BTreeMap<String, IgnoredAny>,
+    }
+    let themes: Themes = serde_json::from_slice(themes).map_err(|e| format!("cannot parse embedded themes JSON: {e}"))?;
+    let colors = themes.themes.0.ok_or("embedded themes JSON has no themes")?.colors;
     if colors.len() < 100 {
         return Err(format!("unexpected embedded token count: {}", colors.len()));
     }
-    let mut names: Vec<&str> = colors.keys().map(String::as_str).collect();
-    names.sort_unstable();
-    let map: BTreeMap<String, usize> = names
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| (name.to_owned(), index * 4))
-        .collect();
-    // Each built-in theme with every token, or it is not offered as a base.
-    let builtins = themes
+    Ok(colors.into_keys().enumerate().map(|(index, name)| (name, index * 4)).collect())
+}
+
+/// The colours of each of Phoenix's own themes. One without all `tokens` of
+/// them is not offered as a base.
+fn builtin_colours(themes: &[u8], tokens: usize) -> BTreeMap<String, BTreeMap<String, u32>> {
+    #[derive(Deserialize)]
+    struct Themes {
+        themes: Vec<serde_json::Value>,
+    }
+    let Ok(root) = serde_json::from_slice::<Themes>(themes) else { return BTreeMap::new() };
+    root.themes
         .iter()
         .filter_map(|theme| {
             let id = theme.get("id")?.as_str()?;
@@ -455,10 +483,9 @@ fn embedded_tokens(root: &serde_json::Value) -> Result<Embedded, String> {
                 .iter()
                 .filter_map(|(token, value)| Some((token.clone(), crate::theme::parse_color(value.as_str()?)?)))
                 .collect();
-            (colors.len() == map.len()).then(|| (id.to_owned(), colors))
+            (colors.len() == tokens).then(|| (id.to_owned(), colors))
         })
-        .collect();
-    Ok((map, builtins))
+        .collect()
 }
 
 /// The most bytes of `Colors`' own fields after its tokens.
@@ -589,6 +616,62 @@ enum Held {
     Name { at: i64, len: usize },
 }
 
+/// What each register holds at a point of a straight walk. It is seldom
+/// more than a few, so a list is quicker than a map.
+#[derive(Default)]
+struct Registers(Vec<(Register, Held)>);
+
+impl Registers {
+    fn get(&self, register: Register) -> Option<Held> {
+        self.0.iter().find(|(held, _)| *held == register).map(|&(_, value)| value)
+    }
+
+    fn forget(&mut self, register: Register) {
+        self.0.retain(|(held, _)| *held != register);
+    }
+
+    fn set(&mut self, register: Register, value: Held) {
+        self.forget(register);
+        self.0.push((register, value));
+    }
+
+    /// A call keeps only what its callee must restore.
+    fn call(&mut self) {
+        self.0.retain(|(register, _)| {
+            !matches!(
+                register,
+                Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
+            ) && !(Register::ZMM0..=Register::ZMM5).contains(register)
+        });
+    }
+}
+
+/// The bytes of a name that comparisons have fixed so far. Every read of it
+/// starts below 128 ([`name_operand`]) and is 16 bytes at most.
+struct Compared {
+    bytes: [Option<u8>; 144],
+    len: usize,
+    /// Two comparisons asked for different bytes in one place.
+    clash: bool,
+}
+
+impl Compared {
+    const NONE: Self = Self { bytes: [None; 144], len: 0, clash: false };
+
+    fn add(&mut self, at: i64, bytes: &[u8]) {
+        for (at, &byte) in (at as usize..).zip(bytes) {
+            self.clash |= self.bytes[at].replace(byte).is_some_and(|before| before != byte);
+            self.len = self.len.max(at + 1);
+        }
+    }
+
+    /// The name, if every byte up to its last known one is known.
+    fn name(&self) -> Option<String> {
+        let bytes = self.bytes[..self.len].iter().copied().collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok().filter(|_| !self.clash && self.len != 0)
+    }
+}
+
 /// `[base + disp]` with a base other than the stack, the frame or `rip`:
 /// where the name being looked up is read.
 fn name_operand(instruction: &iced_x86::Instruction, operand: u32) -> Option<(i64, usize)> {
@@ -605,6 +688,30 @@ fn immediate_bytes(value: u64) -> [u8; 16] {
     bytes
 }
 
+/// The token `bytes` start with, if they start with only one.
+fn only_token_starting<'a>(offsets: &'a BTreeMap<String, usize>, bytes: &[u8]) -> Option<&'a str> {
+    let text = std::str::from_utf8(bytes).unwrap_or_else(|end| std::str::from_utf8(&bytes[..end.valid_up_to()]).unwrap_or_default());
+    // Whatever `text` starts with sorts before it, and so does whatever
+    // the part it shares with the token before it starts with.
+    let mut rest = Bound::Included(text);
+    let mut only = None;
+    while let Some((token, _)) = offsets.range::<str, _>((Bound::Unbounded, rest)).next_back() {
+        let shared = token.bytes().zip(text.bytes()).take_while(|(one, other)| one == other).count();
+        rest = if shared < token.len() {
+            // Tokens are plain ASCII, so any length of one ends a character.
+            match text.get(..shared) {
+                None | Some("") => break,
+                Some(shared) => Bound::Included(shared),
+            }
+        } else if only.replace(token.as_str()).is_none() {
+            Bound::Excluded(token)
+        } else {
+            return None;
+        };
+    }
+    only
+}
+
 /// Checks token offsets in Phoenix's colour lookup as 2.0.101652 compiles
 /// it: a `match` on the name, its arms each `add r, offset; jmp exit` (the
 /// first token's straight to the exit, at 0), reached when the name equals
@@ -619,7 +726,7 @@ fn checked_in_match(
     body: &[iced_x86::Instruction],
     offsets: &BTreeMap<String, usize>,
 ) -> Result<usize, String> {
-    use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
+    use iced_x86::{FlowControl, InstructionInfoFactory};
     // The exit: where most `add r, imm; jmp exit` arms go.
     let mut exits: HashMap<u64, usize> = HashMap::new();
     for pair in body.windows(2) {
@@ -699,42 +806,28 @@ fn checked_in_match(
         ) {
             start -= 1;
         }
-        let mut held: HashMap<Register, Held> = HashMap::new();
-        let mut name: BTreeMap<i64, u8> = BTreeMap::new();
-        let mut clash = false;
+        let mut held = Registers::default();
+        let mut name = Compared::NONE;
         let mut literal: Option<usize> = None;
         let mut length: Option<usize> = None;
         let mut called = false;
         for instruction in &body[start..branch] {
             if instruction.flow_control() == FlowControl::ConditionalBranch {
-                name.clear();
-                clash = false;
+                name = Compared::NONE;
                 literal = None;
                 length = None;
                 called = false;
                 continue;
             }
             if instruction.mnemonic() == Mnemonic::Call {
-                held.retain(|register, _| {
-                    !matches!(
-                        register,
-                        Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
-                    ) && !(Register::ZMM0..=Register::ZMM5).contains(register)
-                });
+                held.call();
                 called = true;
                 continue;
             }
             let reg = |operand: u32| {
                 (instruction.op_kind(operand) == OpKind::Register).then(|| instruction.op_register(operand).full_register())
             };
-            let get = |operand: u32| reg(operand).and_then(|register| held.get(&register).copied());
-            let mut compared = |at: i64, bytes: &[u8]| {
-                for (step, &byte) in bytes.iter().enumerate() {
-                    if name.insert(at + step as i64, byte).is_some_and(|before| before != byte) {
-                        clash = true;
-                    }
-                }
-            };
+            let get = |operand: u32| reg(operand).and_then(|register| held.get(register));
             let mut set: Option<(Register, Held)> = None;
             let mnemonic = instruction.mnemonic();
             match mnemonic {
@@ -795,7 +888,7 @@ fn checked_in_match(
                         _ => None,
                     };
                     if let Some((at, len, bytes)) = pair.filter(|&(_, len, _)| len <= 8) {
-                        compared(at, &bytes[..len]);
+                        name.add(at, &bytes[..len]);
                     }
                 }
                 Mnemonic::Movzx | Mnemonic::Mov if reg(0).is_some_and(Register::is_gpr64) => {
@@ -852,23 +945,18 @@ fn checked_in_match(
                     };
                     match (get(0), other) {
                         (Some(Held::Name { at, len }), Some(Held::Bytes(bytes)))
-                        | (Some(Held::Bytes(bytes)), Some(Held::Name { at, len })) => compared(at, &bytes[..len]),
+                        | (Some(Held::Bytes(bytes)), Some(Held::Name { at, len })) => name.add(at, &bytes[..len]),
                         _ => {}
                     }
                 }
                 _ => {}
             }
             // Whatever the instruction writes no longer holds what it did.
-            for used in info.info(instruction).used_registers() {
-                if matches!(
-                    used.access(),
-                    OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
-                ) {
-                    held.remove(&used.register().full_register());
-                }
+            if !held.0.is_empty() {
+                code::each_written(&mut info, instruction, |register| held.forget(register));
             }
             if let Some((register, value)) = set {
-                held.insert(register, value);
+                held.set(register, value);
             }
         }
         let token = if let Some(literal) = literal.filter(|_| called && whole_test) {
@@ -879,20 +967,11 @@ fn checked_in_match(
                     .filter(|token| offsets.contains_key(*token)),
                 None => {
                     let Some(bytes) = [96, 64, 48].into_iter().find_map(|len| image.read(literal, len)) else { continue };
-                    let mut starting = offsets.keys().filter(|token| bytes.starts_with(token.as_bytes()));
-                    match (starting.next(), starting.next()) {
-                        (Some(token), None) => Some(token.as_str()),
-                        _ => None,
-                    }
+                    only_token_starting(offsets, bytes)
                 }
             }
-        } else if literal.is_none() && !clash && !name.is_empty() {
-            let len = name.keys().next_back().map_or(0, |&last| last + 1);
-            let bytes: Option<Vec<u8>> = (0..len).map(|at| name.get(&at).copied()).collect();
-            bytes
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .and_then(|token| offsets.get_key_value(token).map(|(token, _)| token.as_str()))
+        } else if literal.is_none() {
+            name.name().and_then(|token| offsets.get_key_value(&token)).map(|(token, _)| token.as_str())
         } else {
             None
         };
@@ -942,7 +1021,10 @@ pub(crate) unsafe fn install(image: &Image, plan: Plan) -> Result<usize, String>
             colors_size: plan.colors_size,
             arc_inner_size: plan.arc_inner_size,
             token_offsets: plan.token_offsets,
-            builtins: plan.builtins,
+            // The plan read them there, in read-only data of the image,
+            // which stays mapped as long as the process runs.
+            themes: std::slice::from_raw_parts(plan.themes.0 as *const u8, plan.themes.1),
+            builtins: OnceLock::new(),
         }
     };
     STATE
@@ -993,7 +1075,8 @@ pub(crate) fn set_active_colors(tokens: &BTreeMap<String, u32>) -> usize {
 /// The colours of Phoenix's own theme `id` (`dark`, `darker`, `midnight` or
 /// `light`), once the palette hook is installed.
 pub(crate) fn builtin(id: &str) -> Option<&'static BTreeMap<String, u32>> {
-    STATE.get()?.builtins.get(id)
+    let state = STATE.get()?;
+    state.builtins.get_or_init(|| builtin_colours(state.themes, state.token_offsets.len())).get(id)
 }
 
 /// Names this Phoenix build accepts, in token order.
@@ -1643,17 +1726,39 @@ mod tests {
         };
         let mut short = colours(3);
         short.remove("token-007");
-        let root = serde_json::json!({ "themes": [
+        let themes = serde_json::json!({ "version": 1, "themes": [
             { "id": "dark", "colors": colours(1) },
             { "id": "light", "colors": colours(2) },
             // A theme without every token is not offered as a base.
             { "id": "partial", "colors": short },
-        ] });
-        let (offsets, builtins) = embedded_tokens(&root).unwrap();
+        ] })
+        .to_string();
+        let offsets = token_offsets(themes.as_bytes()).unwrap();
+        let builtins = builtin_colours(themes.as_bytes(), offsets.len());
         assert_eq!(offsets.len(), 120);
         assert_eq!(offsets["token-002"], 8);
         assert_eq!(builtins.keys().collect::<Vec<_>>(), ["dark", "light"]);
         assert_eq!(builtins["light"]["token-010"], 0x020a_00ff);
+    }
+
+    #[test]
+    fn a_token_is_told_from_its_first_bytes_only_when_no_other_fits() {
+        let offsets: BTreeMap<String, usize> =
+            ["bg", "bg-mod", "bg-mod-strong", "border", "text", "text-link"].into_iter().map(|token| (token.to_owned(), 0)).collect();
+        for (bytes, token) in [
+            (&b"border-other"[..], Some("border")),
+            (b"text\xff\x00", Some("text")),
+            (b"text-links", None),
+            (b"text-lin", Some("text")),
+            (b"bg-mod-stronger", None),
+            (b"bg-mist", Some("bg")),
+            (b"b", None),
+            (b"zebra", None),
+            (b"", None),
+            (b"\xff", None),
+        ] {
+            assert_eq!(only_token_starting(&offsets, bytes), token, "{}", bytes.escape_ascii());
+        }
     }
 
     #[test]
@@ -1718,7 +1823,7 @@ mod tests {
             assert!(plan.refresh_windows.is_some(), "{}: App::refresh_windows was not located", exe.display());
             assert!(plan.finish_update.is_some(), "{}: App::finish_update was not located", exe.display());
             let init = found.init.clone().unwrap_or_default();
-            let (offsets, _) = parse_embedded_tokens(&image, init).unwrap_or_default();
+            let offsets = embedded_themes(&image, init).and_then(token_offsets).unwrap_or_default();
             let checked = verify_token_offsets(&image, &offsets, &found.lookups);
             eprintln!("{}: Colors is {:#x} bytes, tokens checked: {checked:?} of {}", exe.display(), plan.colors_size, offsets.len());
         }

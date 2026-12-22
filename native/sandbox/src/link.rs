@@ -60,6 +60,8 @@ impl Budget {
     }
 
     /// Room for `bytes` more, given back when the result is dropped.
+    // Newer Rust calls it `try_update`; the workspace builds from 1.89 on.
+    #[allow(deprecated)]
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Reserved, Gone> {
         self.held
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {

@@ -1,4 +1,4 @@
-//! `smoke` and `startup-time`.
+//! `smoke`, `startup-time` and `memory`.
 
 use crate::{
     files::{self, Result},
@@ -7,9 +7,17 @@ use crate::{
 };
 use std::{
     fs,
-    process::Command,
+    path::Path,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::CloseHandle,
+    System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    },
 };
 
 const STARTUP: Duration = Duration::from_secs(60);
@@ -39,12 +47,8 @@ pub fn run() -> Result {
     ] {
         phoenix.wait_for_log(line, 1, STARTUP)?;
     }
-    if let Some(prepared) = phoenix
-        .log()
-        .lines()
-        .find(|line| line.contains("prepared Phoenix"))
-    {
-        println!("{}", prepared.split("] ").nth(1).unwrap_or(prepared));
+    for line in timeline(&home) {
+        println!("{line}");
     }
     println!("Startup: settings page and sidebar verified, plugin active.");
 
@@ -86,43 +90,144 @@ pub fn run() -> Result {
     Ok(())
 }
 
+/// Which Phoenix a comparison starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum With {
+    Nothing,
+    ProtonnCord,
+}
+
+impl With {
+    const BOTH: [Self; 2] = [Self::Nothing, Self::ProtonnCord];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Nothing => "Phoenix",
+            Self::ProtonnCord => "ProtonnCord",
+        }
+    }
+
+    /// Starts it, giving the process to stop with [`phoenix::stop`].
+    fn start(self, home: &Path) -> Result<u32> {
+        if self == Self::ProtonnCord {
+            let phoenix = Phoenix::launch(home, &[])?;
+            let pid = phoenix.pid;
+            // The caller stops it, once it has timed or measured it.
+            std::mem::forget(phoenix);
+            return Ok(pid);
+        }
+        let data = phoenix::test_data()?;
+        phoenix::fresh_start(&data);
+        let child = Command::new(files::phoenix()?)
+            .args(["--multi-instance", "--no-tray"])
+            .env(phoenix::DATA_DIR, data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        Ok(child.id())
+    }
+}
+
+fn median(mut values: Vec<u64>) -> u64 {
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
+/// What the host in `home` logged about where its start's time went.
+fn timeline(home: &Path) -> Vec<String> {
+    fs::read_to_string(home.join("logs").join("latest.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once("[startup] ").map(|(_, said)| said))
+        .filter(|said| ["prepared ", "slowest "].iter().any(|start| said.starts_with(start)) || said.contains(" to the host"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Times how long Phoenix takes to show its window, started directly and
-/// through ProtonnCord.
+/// through ProtonnCord. The first start of each fills the caches and is not
+/// counted.
 pub fn startup_time(runs: usize) -> Result {
     files::build()?;
     let home = files::test_home("startup-time")?;
-    let mut results: Vec<(&str, Vec<u128>)> =
-        vec![("Phoenix", Vec::new()), ("ProtonnCord", Vec::new())];
-    for run in 0..runs {
-        for (mode, times) in &mut results {
+    let mut results = With::BOTH.map(|with| (with, Vec::new()));
+    for run in 0..=runs {
+        for (with, times) in &mut results {
             let clock = Instant::now();
-            let pid = if *mode == "Phoenix" {
-                let data = phoenix::test_data()?;
-                phoenix::fresh_start(&data);
-                Command::new(files::phoenix()?)
-                    .args(["--multi-instance", "--no-tray"])
-                    .env(phoenix::DATA_DIR, data)
-                    .spawn()
-                    .map_err(|error| error.to_string())?
-                    .id()
-            } else {
-                let phoenix = Phoenix::launch(&home, &[])?;
-                let pid = phoenix.pid;
-                std::mem::forget(phoenix);
-                pid
-            };
+            let pid = with.start(&home)?;
             let shown = screen::wait_for_window(pid, Duration::from_secs(60));
-            let elapsed = clock.elapsed().as_millis();
+            let elapsed = clock.elapsed().as_millis() as u64;
+            // The host writes its log once the window is starting.
+            thread::sleep(Duration::from_millis(500));
             phoenix::stop(pid);
             shown?;
-            println!("run {} {mode}: {elapsed} ms", run + 1);
-            times.push(elapsed);
+            println!("run {run} {}: {elapsed} ms{}", with.name(), if run == 0 { ", not counted" } else { "" });
+            if *with == With::ProtonnCord {
+                for line in timeline(&home) {
+                    println!("    {line}");
+                }
+            }
+            if run > 0 {
+                times.push(elapsed);
+            }
             thread::sleep(Duration::from_secs(2));
         }
     }
-    for (mode, mut times) in results {
-        times.sort_unstable();
-        println!("{mode}: median {} ms", times[times.len() / 2]);
+    let [(_, alone), (_, with)] = results;
+    let (alone, with) = (median(alone), median(with));
+    println!("Phoenix: median {alone} ms\nProtonnCord: median {with} ms, {} ms more", with as i64 - alone as i64);
+    Ok(())
+}
+
+/// The memory only the process `pid` uses, committed and resident, in KiB.
+fn private_memory(pid: u32) -> Option<(u64, u64)> {
+    // SAFETY: the handle is only queried and closed, and the counters are as
+    // large as stated.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+        let read = K32GetProcessMemoryInfo(process, (&raw mut counters).cast(), counters.cb).as_bool();
+        let _ = CloseHandle(process);
+        read.then_some((counters.PrivateUsage as u64 / 1024, counters.PrivateWorkingSetSize as u64 / 1024))
     }
+}
+
+/// Compares the memory of Phoenix alone, of Phoenix with ProtonnCord and
+/// `plugins`, and of those plugins' own processes, `SETTLED` after the
+/// window shows.
+pub fn memory(plugins: &[&str]) -> Result {
+    const SETTLED: Duration = Duration::from_secs(40);
+    const RUNS: usize = 3;
+    files::build()?;
+    let home = files::test_home("memory")?;
+    for plugin in plugins {
+        crate::catalogue::install_approved(&home, plugin)?;
+    }
+    let mut medians = Vec::new();
+    for with in With::BOTH {
+        let (mut committed, mut resident) = (Vec::new(), Vec::new());
+        for run in 1..=RUNS {
+            let pid = with.start(&home)?;
+            let shown = screen::wait_for_window(pid, Duration::from_secs(60));
+            thread::sleep(SETTLED);
+            let phoenix = private_memory(pid);
+            let sandboxes: Vec<_> = phoenix::children(pid, "protoncord-plugin.exe").into_iter().filter_map(private_memory).collect();
+            phoenix::stop(pid);
+            shown?;
+            let (commit, set) = phoenix.ok_or("Phoenix ended before it was measured")?;
+            println!("run {run} {}: {} MB committed, {} MB resident", with.name(), commit / 1024, set / 1024);
+            if !sandboxes.is_empty() {
+                let (commit, set) = sandboxes.iter().fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+                println!("    {} plugin processes: {commit} KB committed, {set} KB resident", sandboxes.len());
+            }
+            committed.push(commit);
+            resident.push(set);
+            thread::sleep(Duration::from_secs(2));
+        }
+        medians.push((median(committed), median(resident)));
+    }
+    let more = |of: fn(&(u64, u64)) -> u64| (of(&medians[1]) as i64 - of(&medians[0]) as i64) as f64 / 1024.0;
+    println!("ProtonnCord in Phoenix: {:.1} MB more committed, {:.1} MB more resident", more(|one| one.0), more(|one| one.1));
     Ok(())
 }

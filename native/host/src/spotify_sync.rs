@@ -348,8 +348,7 @@ unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
             None => {
                 // Read before hooking: the hook rewrites the function's first bytes.
                 let layout = code::function(image, site)
-                    .as_deref()
-                    .and_then(request_poll_layout)
+                    .and_then(|body| request_poll_layout(&body))
                     .ok_or("a Spotify request poll changed")?;
                 // SAFETY: the caller guarantees nothing runs the function
                 // yet; the detour has its signature.
@@ -548,7 +547,7 @@ mod tests {
         let image = Image::open(&path, None).unwrap();
         let polls = find_polls(&image).unwrap();
         for &poll in &polls {
-            let layout = code::function(&image, poll).as_deref().and_then(request_poll_layout);
+            let layout = code::function(&image, poll).and_then(|body| request_poll_layout(&body));
             eprintln!("request poll {:x}: {layout:x?}", poll - image.base());
         }
         let sites: Vec<usize> = find(&image).into_iter().collect::<Result<_, _>>().unwrap();

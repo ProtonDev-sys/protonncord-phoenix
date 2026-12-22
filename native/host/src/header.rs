@@ -341,7 +341,7 @@ pub(crate) fn closure_layout(image: &Image, function: usize) -> Result<Layout, S
     }
     // What the prologue loads from `env`, by register.
     let mut env: HashMap<Register, usize> = HashMap::new();
-    for instruction in &body {
+    for instruction in body.iter() {
         if instruction.mnemonic() == Mnemonic::Call {
             break;
         }

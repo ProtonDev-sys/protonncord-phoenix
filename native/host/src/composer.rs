@@ -13,6 +13,7 @@
 
 use crate::{
     code::{self, Value},
+    compatibility::task,
     settings::{
         self, Anchors, DivChildAny, RawAnyElement, SharedString, StyleFields, intern,
         phoenix_alloc, rc_setter, style_fields,
@@ -27,7 +28,7 @@ use protoncord_phoenix_api::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::c_void,
     sync::{
         LazyLock, Mutex, OnceLock, PoisonError,
@@ -533,6 +534,27 @@ pub(crate) fn plan(
     let sticker_closure = sticker_closure.clone().ok();
     let send_closure = send_closure.clone()?;
     let reply_mention = reply_mention.clone()?;
+    // The longest of these checks, and it needs none of the others.
+    std::thread::scope(|scope| {
+        let tooltip = task(scope, || find_clickable_tooltip(image, reply_mention).ok());
+        plan_at(image, render, when_apps, apps_closure, apps_references, sticker_closure, send_closure, style_debug, div_new, div_size, tooltip)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_at(
+    image: &Image,
+    render: usize,
+    when_apps: usize,
+    apps_closure: usize,
+    apps_references: &[usize],
+    sticker_closure: Option<usize>,
+    send_closure: usize,
+    style_debug: &Site,
+    div_new: usize,
+    div_size: usize,
+    tooltip: impl FnOnce() -> Option<usize>,
+) -> Result<Plan, String> {
     let style = style_fields(image, style_debug.clone()?)?;
 
     if code::loads_text(image, render, COMPOSER_FIELD).is_none() {
@@ -742,6 +764,8 @@ pub(crate) fn plan(
     let svg_color = unique(
         send_callees
             .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .filter(|&target| is_svg_hsla_color(image, target, svg_size, &style))
             .collect(),
         "Svg::text_color(Hsla)",
@@ -749,7 +773,7 @@ pub(crate) fn plan(
 
     // 4. Optional `Clickable::tooltip` inside `reply_mention` (2.0.100863 moved
     //    tooltips to a separate `Tooltip` wrapper, leaving `aria_label` on `Clickable`).
-    let clickable_tooltip = find_clickable_tooltip(image, reply_mention).ok();
+    let clickable_tooltip = tooltip();
 
     // 5. `Div::child<Option<AnyElement>>` inside `composer_render`: copies
     //    `div_size` bytes, loads a 32-byte `AnyElement` from `[r8]` + `[r8+0x10]`
@@ -758,6 +782,8 @@ pub(crate) fn plan(
         render_calls
             .iter()
             .map(|call| call.target)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .filter(|&target| is_div_child_any(image, target, div_size))
             .collect(),
         "Div::child<Option<AnyElement>>",
@@ -795,6 +821,12 @@ pub(crate) fn plan(
 /// Whether `function` copies `size` bytes via either `mov ecx, size; rep movsb`
 /// or `mov r8d, size; call memcpy`.
 fn copies_size(image: &Image, function: usize, size: usize) -> bool {
+    // Most functions asked about copy something else, and need no decoding
+    // to tell.
+    let Ok(number) = u32::try_from(size) else { return false };
+    if image.function_code(function).is_none_or(|code| memchr::memmem::find(code, &number.to_le_bytes()).is_none()) {
+        return false;
+    }
     code::function(image, function).is_some_and(|body| {
         body.iter().any(|ins| {
             ins.code() == Code::Mov_r32_imm32
@@ -808,7 +840,7 @@ fn copy_size(image: &Image, function: usize) -> Option<usize> {
     let body = code::function(image, function)?;
     let mut ecx = None;
     let mut r8d = None;
-    for ins in &body {
+    for ins in body.iter() {
         if ins.code() == Code::Mov_r32_imm32 {
             match ins.op0_register() {
                 Register::ECX => ecx = Some(ins.immediate(1) as usize),
@@ -1010,16 +1042,29 @@ fn is_svg_hsla_color(
     reads_r8_xmm && writes_some_tag
 }
 
+/// Whether `function`, or one it calls within `depth` calls, loads `text`.
+/// `tried` holds those that do not, and how many calls deep that was looked
+/// into.
 fn reaches_text(
     image: &Image,
     function: usize,
     text: &[u8],
     depth: u8,
-    seen: &mut HashSet<usize>,
+    tried: &mut HashMap<usize, u8>,
 ) -> bool {
-    if !seen.insert(function) {
+    if tried.get(&function).is_some_and(|&from| from >= depth) {
         return false;
     }
+    // Before looking, so that a function calling itself ends.
+    tried.insert(function, depth);
+    if reaches_text_in(image, function, text, depth, tried) {
+        tried.remove(&function);
+        return true;
+    }
+    false
+}
+
+fn reaches_text_in(image: &Image, function: usize, text: &[u8], depth: u8, tried: &mut HashMap<usize, u8>) -> bool {
     if code::loads_text(image, function, text).is_some() {
         return true;
     }
@@ -1042,15 +1087,15 @@ fn reaches_text(
                     break;
                 }
             }
-            insns
+            insns.into()
         }
     };
-    for ins in &body {
+    for ins in body.iter() {
         if matches!(ins.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
             && ins.op0_kind() == OpKind::NearBranch64
         {
             let target = ins.near_branch64() as usize;
-            if reaches_text(image, target, text, depth - 1, seen) {
+            if reaches_text(image, target, text, depth - 1, tried) {
                 return true;
             }
         }
@@ -1062,11 +1107,12 @@ fn find_clickable_tooltip(image: &Image, reply_mention: usize) -> Result<usize, 
     let site = code::loads_text(image, reply_mention, REPLY_MENTION_ON)
         .ok_or("reply-mention toggle changed")?;
     let body = code::function(image, reply_mention).ok_or("reply-mention toggle is unmapped")?;
+    let mut tried = HashMap::new();
     let matches: Vec<usize> = code::calls(&body)
         .into_iter()
         .filter(|call| call.at > site)
         .map(|call| call.target)
-        .filter(|&target| reaches_text(image, target, b"mana-tooltip-hover", 4, &mut HashSet::new()))
+        .filter(|&target| reaches_text(image, target, b"mana-tooltip-hover", 4, &mut tried))
         .collect();
     unique(matches, "Clickable::tooltip")
 }

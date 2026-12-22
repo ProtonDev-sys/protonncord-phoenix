@@ -199,8 +199,8 @@ pub fn stop(pid: u32) {
     }
 }
 
-/// Phoenix executables descended from `root`; nothing else is matched.
-fn phoenix_descendants(root: u32) -> Vec<u32> {
+/// Every process, as its ID, its parent's and its executable's name.
+fn processes() -> Vec<(u32, u32, String)> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -224,6 +224,21 @@ fn phoenix_descendants(root: u32) -> Vec<u32> {
         }
         let _ = CloseHandle(snapshot);
     }
+    processes
+}
+
+/// The processes called `name` that `parent` started.
+pub fn children(parent: u32, name: &str) -> Vec<u32> {
+    processes()
+        .into_iter()
+        .filter(|(_, of, called)| *of == parent && called.eq_ignore_ascii_case(name))
+        .map(|(pid, ..)| pid)
+        .collect()
+}
+
+/// Phoenix executables descended from `root`; nothing else is matched.
+fn phoenix_descendants(root: u32) -> Vec<u32> {
+    let processes = processes();
     let mut found = Vec::new();
     let mut parents = vec![root];
     while let Some(parent) = parents.pop() {

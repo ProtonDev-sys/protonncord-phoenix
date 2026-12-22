@@ -74,6 +74,7 @@ mod test_account;
 mod test_input;
 mod text_size;
 mod theme;
+mod timeline;
 mod translation;
 mod tweaks;
 mod ui_thread;
@@ -193,6 +194,7 @@ fn initialize(module: HINSTANCE) {
     if INITIALIZED.swap(true, Ordering::AcqRel) {
         return;
     }
+    timeline::step("loaded");
     // Defer pre-entry patching out of DllMain via a user APC on this same
     // thread. Because the launcher loads this DLL via `QueueUserAPC(LoadLibraryW)`
     // during `LdrInitializeThunk`'s `NtTestAlert`, `KiUserApcDispatcher` calls
@@ -253,6 +255,7 @@ fn initialize_pre_entry() {
     if is_phoenix_subprocess() {
         return;
     }
+    timeline::step("started");
     // A panic in this DLL is caught and reported. The default hook would
     // print it and may symbolize a backtrace, which loads dbghelp.dll, so
     // record the message only.
@@ -265,6 +268,7 @@ fn initialize_pre_entry() {
         test_input::install();
         test_account::install();
     }
+    timeline::step("ready");
     // SAFETY: starts the background worker thread; runs after pre-entry hooks
     // are in place and without holding the Windows loader lock.
     unsafe {
