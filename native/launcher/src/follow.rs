@@ -10,6 +10,11 @@
 //! Phoenix is held there, has the runtime queued on its first thread as
 //! `inject` does for a Phoenix it starts itself, and is let go; anything
 //! else is let go at once. Nothing is followed after Phoenix is found.
+//!
+//! The launcher ends as soon as it has started Phoenix, and Windows reports
+//! a process only once its first thread runs. On a busy PC that is after the
+//! launcher's end, so what the launcher started is looked up as it ends, and
+//! waited for.
 
 use crate::inject;
 use std::{
@@ -45,6 +50,9 @@ use windows_sys::{
 /// The loader's breakpoint in a 32-bit process on 64-bit Windows.
 const STATUS_WX86_BREAKPOINT: NTSTATUS = 0x4000_001F;
 const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC000_0004_u32 as NTSTATUS;
+
+/// How long a process started before the launcher ended is waited for.
+const LATE: Duration = Duration::from_secs(60);
 
 /// What becomes of a process the launcher starts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,12 +125,20 @@ pub fn follow(
         launcher: info.dwProcessId,
         host: inject::wide(host),
         attached: vec![info.dwProcessId],
+        reported: vec![info.dwProcessId],
+        late: Vec::new(),
         broken: Vec::new(),
         followed: Followed { exit_code: None, loaded: None },
         failure: None,
     };
-    let deadline = Instant::now() + longest;
-    while !session.attached.is_empty() && session.followed.loaded.is_none() && session.failure.is_none() {
+    let mut deadline = Instant::now() + longest;
+    while session.followed.loaded.is_none() && session.failure.is_none() {
+        if session.attached.is_empty() {
+            if session.late.is_empty() {
+                break;
+            }
+            deadline = deadline.min(Instant::now() + LATE);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -154,6 +170,10 @@ struct Session {
     host: Vec<u16>,
     /// Processes still debugged here.
     attached: Vec<u32>,
+    /// Every process Windows has reported.
+    reported: Vec<u32>,
+    /// Those started by one that has ended, and not reported yet.
+    late: Vec<u32>,
     /// Processes past the loader's breakpoint (and, for 32-bit ones, past
     /// WoW64's), by code.
     broken: Vec<(u32, NTSTATUS)>,
@@ -170,12 +190,18 @@ impl Session {
             CREATE_PROCESS_DEBUG_EVENT => {
                 let created = unsafe { event.u.CreateProcessInfo };
                 close(created.hFile);
+                self.reported.push(pid);
+                self.late.retain(|&id| id != pid);
                 if pid != self.launcher {
                     return self.child(&created, pid, tid, classify);
                 }
             }
             EXIT_PROCESS_DEBUG_EVENT => {
                 self.attached.retain(|&id| id != pid);
+                // It is still there until this event is continued, so no
+                // other process has its number, and it starts nothing more.
+                let started = inject::started_by(pid).unwrap_or_default();
+                self.late.extend(started.into_iter().filter(|id| !self.reported.contains(id)));
                 if pid == self.launcher {
                     self.followed.exit_code = Some(unsafe { event.u.ExitProcess.dwExitCode });
                 }
