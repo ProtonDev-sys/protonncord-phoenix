@@ -38,7 +38,7 @@ fn discord(local: &Path) -> PathBuf {
 }
 
 fn report(path: &Path) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(report) = fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
             return report;

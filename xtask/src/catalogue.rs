@@ -8154,7 +8154,11 @@ fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen
         thread::sleep(Duration::from_secs(1));
         let capture = screen::capture(window)?;
         capture.save(&captures.join(format!("{name}.bmp")));
-        let lines = screen::read_text(&capture)?;
+        // Its small headings on a theme's colours are missed now and then in
+        // the whole window: the profile, in its middle, is read enlarged too.
+        let (width, height) = (capture.width, capture.height);
+        let mut lines = screen::read_text(&capture)?;
+        lines.extend(screen::read_text_in(&capture, (width / 4, 0, width * 3 / 4, height), 2)?);
         screen::press_escape(window);
         thread::sleep(Duration::from_secs(1));
         // The heading alone, which OCR may misread on a theme's colours

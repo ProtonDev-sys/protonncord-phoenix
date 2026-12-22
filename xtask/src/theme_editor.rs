@@ -241,6 +241,8 @@ fn labels(ui: &Ui, label: &str, name: &str) -> Result<Vec<Line>> {
             }
         }
     }
+    // Reading the whole window drops the label of a button now and then.
+    found.extend(ui.read_closely(&capture)?.into_iter().filter(|line| loose(&line.text) == wanted));
     Ok(found)
 }
 

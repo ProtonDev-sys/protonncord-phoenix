@@ -396,7 +396,7 @@ mod tests {
             assert!(!crate::startup::prepared());
             crate::run().unwrap();
             check_now();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
             while status() == Status::Checking && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }

@@ -196,7 +196,7 @@ impl Ui<'_> {
     /// whole window drops a word now and then, a card's title or the label
     /// of its button, that is read once the page is cut out and drawn
     /// twice the size.
-    fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
+    pub(crate) fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
         // Right of the settings sidebar, as far as the page's rows reach: in
         // a window no wider than settings, to its edge.
         let (left, right) =
@@ -753,9 +753,12 @@ impl Ui<'_> {
         };
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            let (_, lines) = self.read(name)?;
-            let found = lines.iter().find(|line| shows(line) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12);
-            if let Some(found) = found {
+            let (capture, lines) = self.read(name)?;
+            let there = |line: &&Line| shows(line) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12;
+            if let Some(found) = lines.iter().find(there) {
+                return Ok(found.clone());
+            }
+            if let Some(found) = self.read_closely(&capture)?.iter().find(there) {
                 return Ok(found.clone());
             }
             if Instant::now() > deadline {
