@@ -17,7 +17,6 @@ use std::{ffi::c_void, sync::Arc};
 const TITLE: &str = "CommandPalette";
 const DESCRIPTION: &str = "Search and run actions from a palette over Phoenix's window.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Palette", ""),
     Opt::text("keys", "Shortcut", "", "Ctrl+Shift+P"),
     Opt::switch("themes", "Themes", "", true),
 ];

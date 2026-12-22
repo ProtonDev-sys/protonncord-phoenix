@@ -13,7 +13,6 @@ use std::{ffi::c_void, sync::Arc};
 const TITLE: &str = "SecretRingTone";
 const DESCRIPTION: &str = "Incoming calls always ring with Discord's secret ringtone.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Ringtone", ""),
     Opt::switch("snow", "Snow Halation", "", false),
 ];
 const RINGING: &str = "call_ringing";

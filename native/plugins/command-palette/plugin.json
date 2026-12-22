@@ -19,7 +19,6 @@
     "title": "CommandPalette",
     "description": "Search and run actions from a palette over Phoenix's window.",
     "items": [
-      {"kind": "section", "title": "Palette"},
       {"kind": "input", "id": "keys", "title": "Shortcut", "value": "Ctrl+Shift+P"},
       {"kind": "switch", "id": "themes", "title": "Themes", "checked": true}
     ]

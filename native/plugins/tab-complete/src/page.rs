@@ -242,7 +242,7 @@ impl View<'_> {
         if picked == Language::Luau {
             rows.push(Row::Switch {
                 id: "lang.end".into(),
-                title: "Enter writes the end".into(),
+                title: "Enter adds the closing end".into(),
                 subtitle: String::new(),
                 checked: setup.close_end,
             });

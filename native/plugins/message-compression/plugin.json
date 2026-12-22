@@ -15,7 +15,6 @@
     "title": "MessageCompression",
     "description": "Compresses a message longer than Discord allows so it fits, and expands such messages when shown.",
     "items": [
-      {"kind": "section", "title": "Compressing"},
       {"kind": "switch", "id": "nitro", "title": "I have Nitro", "checked": false}
     ]
   }

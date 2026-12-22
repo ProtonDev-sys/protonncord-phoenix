@@ -9,7 +9,6 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Volume", ""),
     Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
 ];
 

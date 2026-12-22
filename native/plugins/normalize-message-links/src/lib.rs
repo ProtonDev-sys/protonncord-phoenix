@@ -17,7 +17,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Links", ""),
     Opt::switch("shown", "In messages shown", "", true),
     Opt::switch("sent", "In messages you send", "", true),
 ];

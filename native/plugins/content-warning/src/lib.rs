@@ -14,7 +14,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Warnings", ""),
     Opt::field("words", "Trigger words", "spider, blood", ""),
     Opt::switch("name", "Say which words it holds", "", true),
 ];

@@ -15,7 +15,6 @@
     "title": "CustomUserColors",
     "description": "Draws the names of users you list in colours you pick.",
     "items": [
-      {"kind": "section", "title": "Colours"},
       {"kind": "input", "id": "colors", "title": "Users and colours", "hint": "name = #ff8800, …"},
       {"kind": "switch", "id": "over_roles", "title": "Over role colours", "checked": true}
     ]

@@ -10,7 +10,6 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Images", ""),
     Opt::switch("original", "Original files", "GIFs then always play", false),
 ];
 

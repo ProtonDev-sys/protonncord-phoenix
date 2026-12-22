@@ -226,7 +226,7 @@ pub fn tab_complete_servers(phoenix: &Phoenix, captures: &Path) -> Result {
     thread::sleep(Duration::from_secs(1));
     ui.press("Add", "servers-own-add")?;
     // It is told what is missing before anybody is asked anything.
-    ui.wait_for(|text| text.starts_with("Type the block names"), "that it has no blocks", "servers-own-wordless")?;
+    ui.wait_for(|text| text.starts_with("Type the names after"), "that it has no blocks", "servers-own-wordless")?;
     // The command's row has the first of the two fields for block names
     // above it: the one below is the server's.
     ui.press("Try again", "servers-own-again")?;

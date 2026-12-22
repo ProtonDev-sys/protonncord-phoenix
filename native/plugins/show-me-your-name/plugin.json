@@ -15,7 +15,6 @@
     "title": "ShowMeYourName",
     "description": "Shows usernames beside display names and nicknames.",
     "items": [
-      {"kind": "section", "title": "Names"},
       {"kind": "switch", "id": "username_first", "title": "Username first", "subtitle": "username (Display Name)", "checked": false},
       {"kind": "switch", "id": "username_only", "title": "Username only", "checked": false}
     ]

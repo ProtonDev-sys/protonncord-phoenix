@@ -13,7 +13,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Blocking", ""),
     Opt::field("words", "Blocked words", "spoiler, the ending", ""),
     Opt::switch("regex", "Regular expressions", "", false),
     Opt::switch("case", "Match case", "", false),

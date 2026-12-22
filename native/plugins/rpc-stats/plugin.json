@@ -15,7 +15,6 @@
     "title": "RpcStats",
     "description": "Adds an activity to your profile counting the messages you send.",
     "items": [
-      {"kind": "section", "title": "Stats"},
       {"kind": "switch", "id": "on", "title": "Show the activity", "subtitle": "While Activity Privacy shares your activity", "checked": true},
       {"kind": "input", "id": "title", "title": "Title", "value": "RPCStats"},
       {"kind": "switch", "id": "all_time", "title": "Count all time, not today", "checked": false}

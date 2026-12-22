@@ -20,7 +20,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Stats", ""),
     Opt::switch("on", "Show the activity", "While Activity Privacy shares your activity", true),
     Opt::text("title", "Title", "", "RPCStats"),
     Opt::switch("all_time", "Count all time, not today", "", false),

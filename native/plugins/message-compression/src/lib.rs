@@ -27,7 +27,6 @@ const BITS: u32 = 14;
 const MOST_SHOWN: usize = 16 << 10;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Compressing", ""),
     Opt::switch("nitro", "I have Nitro", "", false),
 ];
 

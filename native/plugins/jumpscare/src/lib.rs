@@ -24,8 +24,7 @@ use std::{
 const TITLE: &str = "Jumpscare";
 const DESCRIPTION: &str = "A small chance of a jumpscare whenever you open a channel.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Scare", ""),
-    Opt::text("chance", "One in this many channels", "", "1000"),
+    Opt::number("chance", "One in this many channels", 1.0, 1_000_000.0, "1000"),
     Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
 ];
 

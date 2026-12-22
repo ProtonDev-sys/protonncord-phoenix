@@ -2369,7 +2369,10 @@ impl Builders {
         };
         let search = matches!(action, Action::Focus { search: true, .. });
         let mut field = controls.field(key, placeholder, commit, search)?;
-        Some(self.child_any(child_any, self.column(0.0), &mut field))
+        let holder = self.column(0.0);
+        // Where it is, so a press in it is known from one that leaves it.
+        self.place(&holder, What::Field(key));
+        Some(self.child_any(child_any, holder, &mut field))
     }
 
     /// A dropdown: its button, and while it is open its list. The list
@@ -3895,7 +3898,6 @@ fn panel(ui: &Builders) -> Div {
 fn review_card(ui: &Builders, plugin: &PluginReport) -> Div {
     let card = ui.card();
     ui.outline(&card, 1.0, tone::waiting());
-    // What saying yes allows is said, not left to be found out.
     let text = ui.words(&format!("Turn on {}?", plugin_name(plugin)), "");
     ui.fill(&text);
     let row = ui.child(ui.row(8.0), text);
@@ -3971,7 +3973,8 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
     };
     let items = page.map(|page| page.items).unwrap_or_default();
     let shortcuts = crate::shortcuts::listed(id);
-    let has_settings = !items.is_empty() || !shortcuts.is_empty();
+    // A heading with nothing under it is no setting.
+    let has_settings = !items.iter().all(|item| matches!(item, super::PageItem::Section { .. })) || !shortcuts.is_empty();
     let review = asks(plugin);
     let active = match selected {
         Page::Permissions(_) if !plugin.permissions.is_empty() => Page::Permissions(id),

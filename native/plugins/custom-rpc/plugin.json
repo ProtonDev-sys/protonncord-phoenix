@@ -22,7 +22,7 @@
       {"kind": "input", "id": "details", "title": "First line"},
       {"kind": "input", "id": "state", "title": "Second line"},
       {"kind": "switch", "id": "elapsed", "title": "Time elapsed", "checked": true},
-      {"kind": "input", "id": "stream", "title": "Stream link", "hint": "Twitch or YouTube"},
+      {"kind": "input", "id": "stream", "title": "Stream link", "hint": "https://www.twitch.tv/…"},
       {"kind": "section", "title": "Images and buttons"},
       {"kind": "input", "id": "app", "title": "Images from application", "hint": "Your application ID"},
       {"kind": "input", "id": "large", "title": "Large image", "hint": "Its name there"},

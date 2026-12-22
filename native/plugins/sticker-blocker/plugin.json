@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["menus", "render", "settings", "storage"],
   "permissions": { "messages": ["read", "display"], "discord": ["interface"] },
-  "description": "Block stickers you do not want to see.",
+  "description": "Right-click a message with a sticker to block the sticker.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Emotes", "Utility"],
   "settings": {
     "title": "StickerBlocker",
-    "description": "Block stickers you do not want to see.",
+    "description": "Right-click a message with a sticker to block the sticker.",
     "items": [
       {"kind": "section", "title": "Blocked stickers"}
     ]

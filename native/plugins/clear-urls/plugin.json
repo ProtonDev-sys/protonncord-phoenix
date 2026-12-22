@@ -15,7 +15,6 @@
     "title": "ClearURLs",
     "description": "Removes tracking from links in the messages you send.",
     "items": [
-      {"kind": "section", "title": "Cleaning"},
       {"kind": "switch", "id": "edits", "title": "Edited messages too", "checked": true},
       {"kind": "text", "title": "Rules", "subtitle": "From ClearURLs, updated daily"}
     ]

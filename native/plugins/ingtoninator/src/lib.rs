@@ -22,7 +22,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Ingtoninator", ""),
     Opt::switch("on", "Add -ington", "", true),
     Opt::switch("button", "Button beside the message box", "", true),
 ];

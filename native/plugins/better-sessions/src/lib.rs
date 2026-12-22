@@ -15,7 +15,7 @@ use std::{
 };
 
 const NAME: &str = "BetterSessions";
-const DESCRIPTION: &str = "Notifies you when a new device signs in to your account.";
+const DESCRIPTION: &str = "Notifies you when a new device signs in to your account. Those already signed in at the first check are not reported.";
 /// Where the hashes of the sessions seen are kept.
 const NAMESPACE: &str = "sessions";
 /// How often the devices are read once a read worked.

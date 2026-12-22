@@ -88,8 +88,8 @@ fn seen_rows(seen: &[Seen]) -> Vec<Row> {
     }
     for activity in seen {
         let app = match &activity.app {
-            Some(app) => format!("application {app}"),
-            None => "no application ID".into(),
+            Some(app) => format!("app {app}"),
+            None => "no app".into(),
         };
         rows.push(Row::Text { title: activity.name.clone(), subtitle: format!("{}, {app}", kind_name(activity.kind)) });
     }
@@ -294,9 +294,9 @@ mod tests {
         assert_eq!(shown.len(), 2);
         let rows = seen_rows(&shown);
         let Row::Text { subtitle, .. } = &rows[1] else { panic!("not text") };
-        assert_eq!(subtitle, "Playing, application 123");
+        assert_eq!(subtitle, "Playing, app 123");
         let Row::Text { subtitle, .. } = &rows[2] else { panic!("not text") };
-        assert_eq!(subtitle, "Listening, no application ID");
+        assert_eq!(subtitle, "Listening, no app");
         assert_eq!(seen_rows(&[]).len(), 2);
     }
 

@@ -10,7 +10,6 @@ use protonncord_plugin_kit::header::{Decoration, Headed, headed};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Names", ""),
     Opt::switch("username_first", "Username first", "username (Display Name)", false),
     Opt::switch("username_only", "Username only", "", false),
 ];

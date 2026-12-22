@@ -12,7 +12,6 @@ use std::{ffi::c_void, sync::Arc};
 const ITEM: &str = "view-raw";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Window", ""),
     Opt::switch("data", "The message's data, as JSON", "", true),
 ];
 

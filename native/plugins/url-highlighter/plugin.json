@@ -15,7 +15,6 @@
     "title": "UrlHighlighter",
     "description": "Highlights links that match your patterns.",
     "items": [
-      {"kind": "section", "title": "Links"},
       {"kind": "input", "id": "patterns", "title": "Links to highlight", "hint": "*github.com/*, …"},
       {"kind": "input", "id": "colour", "title": "Colour", "hint": "#faa61a", "value": "#faa61a"}
     ]

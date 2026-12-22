@@ -9,7 +9,6 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Idle", ""),
     Opt::switch("never", "Never go idle", "", false),
     Opt::number("minutes", "Idle after (minutes)", 10.0, 1440.0, "10"),
 ];

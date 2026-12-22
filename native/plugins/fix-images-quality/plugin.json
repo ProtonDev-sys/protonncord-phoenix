@@ -15,7 +15,6 @@
     "title": "FixImagesQuality",
     "description": "Images in chat load at full resolution.",
     "items": [
-      {"kind": "section", "title": "Images"},
       {"kind": "switch", "id": "original", "title": "Original files", "subtitle": "GIFs then always play", "checked": false}
     ]
   }

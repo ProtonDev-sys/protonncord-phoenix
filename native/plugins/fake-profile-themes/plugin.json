@@ -18,7 +18,7 @@
       {"kind": "section", "title": "Profiles"},
       {"kind": "switch", "id": "nitro_first", "title": "Nitro colours first", "checked": true},
       {"kind": "section", "title": "Your colours"},
-      {"kind": "input", "id": "colours", "title": "Primary and accent", "hint": "#5865f2, #eb459e", "value": "#5865f2,#eb459e"},
+      {"kind": "input", "id": "colours", "title": "Primary and accent", "hint": "#5865f2, #eb459e", "value": "#5865f2, #eb459e"},
       {"kind": "button", "id": "copy", "title": "Colours for your bio", "label": "Copy"}
     ]
   }

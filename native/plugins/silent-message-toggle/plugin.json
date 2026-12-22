@@ -15,7 +15,6 @@
     "title": "SilentMessageToggle",
     "description": "A button beside the message box sends your next messages without notifying anyone.",
     "items": [
-      {"kind": "section", "title": "Silent messages"},
       {"kind": "switch", "id": "once", "title": "Turn off after one message", "checked": true},
       {"kind": "switch", "id": "everywhere", "title": "One setting for every conversation", "checked": false},
       {"kind": "switch", "id": "remember", "title": "Keep it after a restart", "subtitle": "", "checked": false}

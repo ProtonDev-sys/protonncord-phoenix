@@ -871,8 +871,8 @@ impl State {
         } else if found.len() == 1 {
             rows.push(Row::Switch {
                 id: format!("a{at}.use"),
-                title: format!("Use {}", found[0]),
-                subtitle: format!("The one MCP server {} has. Off until you switch it on", backend.name()),
+                title: format!("MCP server: {}", found[0]),
+                subtitle: String::new(),
                 checked: chosen.contains(&found[0]),
             });
         } else {
@@ -882,7 +882,7 @@ impl State {
                 id: format!("a{at}.server"),
                 title: "MCP server".into(),
                 subtitle: if on.is_empty() {
-                    format!("{} has {}, all off. Pick one to switch it on", backend.name(), found.len())
+                    format!("None of {} on", found.len())
                 } else {
                     format!("{} of {} on: {}", on.len(), found.len(), on.join(", "))
                 },
@@ -907,7 +907,7 @@ impl State {
         let models = self.models.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut lead = vec![Row::Section {
             title: "Keywords".into(),
-            subtitle: "Start a message with one".into(),
+            subtitle: String::new(),
         }];
         let name = |asker: &Asker| if asker.keyword.is_empty() { "New keyword".to_owned() } else { asker.keyword.clone() };
         // One keyword's settings at a time, picked from a dropdown.
@@ -1053,7 +1053,7 @@ impl State {
         extra.extend([
             Row::Section {
                 title: "Try it".into(),
-                subtitle: "The answer shows here, not in the conversation".into(),
+                subtitle: "About the open conversation; the answer shows here".into(),
             },
             Row::Field {
                 id: "try".into(),

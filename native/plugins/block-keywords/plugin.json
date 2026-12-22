@@ -15,7 +15,6 @@
     "title": "BlockKeywords",
     "description": "Hides messages holding words you block.",
     "items": [
-      {"kind": "section", "title": "Blocking"},
       {"kind": "input", "id": "words", "title": "Blocked words", "hint": "spoiler, the ending"},
       {"kind": "switch", "id": "regex", "title": "Regular expressions", "checked": false},
       {"kind": "switch", "id": "case", "title": "Match case", "checked": false}

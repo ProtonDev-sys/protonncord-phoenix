@@ -144,7 +144,7 @@ impl Plugin for SendTimestamps {
     fn start(&mut self) -> Result<(), Status> {
         self.settings.publish_page(
             "SendTimestamps",
-            "Turns a time you write in backticks into a timestamp everyone sees in their own time zone.",
+            "A time in backticks, such as `18:30` or `6:30 pm`, is sent as one everyone sees in their own time zone.",
         )?;
         let user: *mut c_void = (self as *mut Self).cast();
         // SAFETY: the plugin instance outlives the registration; the host

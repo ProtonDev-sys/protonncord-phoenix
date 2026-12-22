@@ -241,7 +241,7 @@ impl Plugin for StickerBlocker {
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
         shared.load();
-        shared.options.publish("StickerBlocker", "Block stickers you do not want to see.")?;
+        shared.options.publish("StickerBlocker", "Right-click a message with a sticker to block the sticker.")?;
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.

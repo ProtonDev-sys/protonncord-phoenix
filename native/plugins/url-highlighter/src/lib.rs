@@ -14,11 +14,12 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Links", ""),
     Opt::field("patterns", "Links to highlight", "*github.com/*, …", ""),
-    Opt::field("colour", "Colour", "#faa61a", "#faa61a"),
+    Opt::field("colour", "Colour", COLOUR, COLOUR),
 ];
 
+/// The highlight's colour until another is typed.
+const COLOUR: &str = "#faa61a";
 /// The highlight's alpha when the colour gives none.
 const ALPHA: u32 = 0x59;
 /// The most links highlighted in one message.
@@ -136,10 +137,10 @@ impl UrlHighlighter {
             .map(str::to_owned)
             .collect();
         let written = self.options.text("colour");
-        let parsed = colour(&written);
+        let parsed = colour(if written.is_empty() { COLOUR } else { &written });
         self.options.set_notice(&if parsed.is_some() { String::new() } else { format!("Not a colour: {written}") });
         *self.settings.write().unwrap_or_else(PoisonError::into_inner) =
-            Settings { patterns, colour: parsed.unwrap_or_else(|| format!("#faa61a{ALPHA:02x}")) };
+            Settings { patterns, colour: parsed.unwrap_or_else(|| format!("{COLOUR}{ALPHA:02x}")) };
     }
 }
 

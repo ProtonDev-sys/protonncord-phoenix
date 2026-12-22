@@ -15,7 +15,6 @@
     "title": "BaseDecoder",
     "description": "Decodes the Base64 in a message and shows it.",
     "items": [
-      {"kind": "section", "title": "Window"},
       {"kind": "switch", "id": "encoded", "title": "Show the Base64 too", "checked": false}
     ]
   }

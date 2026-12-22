@@ -17,7 +17,6 @@ use std::{
 const TITLE: &str = "AnonymiseFileNames";
 const DESCRIPTION: &str = "Gives the files you send random names.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Names", ""),
     Opt::number("length", "Random letters", 1.0, 64.0, "7"),
     Opt::field("fixed", "One name for every file", "image", ""),
     Opt::switch("time", "The time instead of letters", "", false),

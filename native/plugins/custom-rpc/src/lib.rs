@@ -23,7 +23,7 @@ const OPTIONS: &[Opt] = &[
     Opt::text("details", "First line", "", ""),
     Opt::text("state", "Second line", "", ""),
     Opt::switch("elapsed", "Time elapsed", "", true),
-    Opt::field("stream", "Stream link", "Twitch or YouTube", ""),
+    Opt::field("stream", "Stream link", "https://www.twitch.tv/…", ""),
     Opt::section("Images and buttons", ""),
     Opt::field("app", "Images from application", "Your application ID", ""),
     Opt::field("large", "Large image", "Its name there", ""),

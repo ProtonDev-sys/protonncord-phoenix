@@ -10,7 +10,6 @@ use protonncord_plugin_kit::edit_content;
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Signature", ""),
     Opt::switch("on", "Add a signature", "", true),
     Opt::text("name", "Signature", "", "a chronic discord user"),
     Opt::text("header", "Before it", "", ">"),

@@ -42,7 +42,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Rules", ""),
     Opt::switch("edits", "Edited messages too", "", true),
 ];
 

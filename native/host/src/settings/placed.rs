@@ -157,6 +157,14 @@ pub(crate) fn dropdown_at(x: f32, y: f32) -> Option<&'static str> {
     })
 }
 
+/// The text field that, where it was last laid out, holds the point.
+pub(crate) fn field_at(x: f32, y: f32) -> Option<&'static str> {
+    tagged().slots.iter().flatten().find_map(|&(what, place)| match what {
+        What::Field(key) if place.is_some_and(|place| place.holds(x, y)) => Some(key),
+        _ => None,
+    })
+}
+
 /// Has `told` hear of every tagged thing laid out somewhere new, with
 /// whoever else was asked to. It runs on Phoenix's UI thread, while
 /// Phoenix lays a frame out.

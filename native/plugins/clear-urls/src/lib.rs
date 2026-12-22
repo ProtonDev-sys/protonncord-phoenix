@@ -30,7 +30,6 @@ const KEY_JSON: &str = "json";
 const KEY_FETCHED: &str = "fetched";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Cleaning", ""),
     Opt::switch("edits", "Edited messages too", "", true),
 ];
 

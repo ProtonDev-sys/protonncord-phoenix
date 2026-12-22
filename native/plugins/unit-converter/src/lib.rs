@@ -14,7 +14,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Units", ""),
     Opt::switch("metric", "I use metric", "", false),
 ];
 

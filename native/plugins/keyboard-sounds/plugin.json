@@ -18,7 +18,6 @@
     "title": "KeyboardSounds",
     "description": "Plays Opera GX or osu! sounds as you type.",
     "items": [
-      {"kind": "section", "title": "Sounds"},
       {"kind": "input", "id": "volume", "title": "Volume (%)", "value": "100"},
       {"kind": "switch", "id": "osu", "title": "osu!, not Opera GX", "checked": false}
     ]

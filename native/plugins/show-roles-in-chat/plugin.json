@@ -15,7 +15,6 @@
     "title": "ShowRolesInChat",
     "description": "Shows the author's highest server role on their messages.",
     "items": [
-      {"kind": "section", "title": "Roles"},
       {"kind": "switch", "id": "bots", "title": "Bots", "checked": false},
       {"kind": "input", "id": "hidden", "title": "Hidden roles", "hint": "Role names or IDs"}
     ]

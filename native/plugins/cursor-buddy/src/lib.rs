@@ -27,13 +27,13 @@ const DESCRIPTION: &str = "A pet that follows your mouse over Phoenix's window."
 const OPTIONS: &[Opt] = &[
     Opt::section("Buddy", ""),
     Opt::switch("horse", "Fatass Horse, not Oneko", "", false),
-    Opt::text("speed", "Pixels a step", "", "10"),
+    Opt::number("speed", "Pixels a step", 0.0, 200.0, "10"),
     Opt::number("fps", "Steps a second", 1.0, 60.0, "24"),
     Opt::section("Oneko", ""),
     Opt::field("fur", "Fur colour", "#FFFFFF", "#FFFFFF"),
     Opt::field("outline", "Outline colour", "#000000", "#000000"),
     Opt::section("Fatass Horse", ""),
-    Opt::text("size", "Size (pixels)", "", "120"),
+    Opt::number("size", "Size (pixels)", 16.0, 480.0, "120"),
     Opt::switch("fade", "Fade near the mouse", "", true),
     Opt::switch("roam", "Roam when the mouse is still", "", true),
 ];

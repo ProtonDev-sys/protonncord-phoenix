@@ -132,12 +132,19 @@ fn named(options: &[&'static str], text: &str, default: &'static str) -> &'stati
 /// The number `typed` is, held from `low` to `high`, as it is kept. `None`
 /// for what is no number.
 fn held(typed: &str, low: f64, high: f64) -> Option<String> {
-    let number: f64 = typed.trim().trim_end_matches('%').trim_end().replace(',', ".").parse().ok()?;
+    let typed = typed.trim().trim_end_matches('%').trim_end();
+    let whole = low.fract() == 0.0 && high.fract() == 0.0;
+    // Where numbers are whole, the comma of "1,440" parts its thousands.
+    let thousands = |typed: &str| {
+        let mut parts = typed.split(',');
+        parts.next().is_some_and(|first| (1..=3).contains(&first.len())) && parts.all(|part| part.len() == 3)
+    };
+    let typed = if whole && thousands(typed) { typed.replace(',', "") } else { typed.replace(',', ".") };
+    let number: f64 = typed.parse().ok()?;
     if number.is_nan() {
         return None;
     }
     let held = number.clamp(low, high);
-    let whole = low.fract() == 0.0 && high.fract() == 0.0;
     Some(if whole { held.round() } else { held }.to_string())
 }
 
@@ -240,8 +247,14 @@ impl Options {
             };
             values.push(match *option {
                 Opt::Switch { default, .. } => Value::Switch(saved.map_or(default, |bytes| bytes.first() == Some(&1))),
-                Opt::Text { default, .. } | Opt::Field { default, .. } | Opt::Number { default, .. } => Value::Text(
+                Opt::Text { default, .. } | Opt::Field { default, .. } => Value::Text(
                     saved.and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_else(|| default.to_owned()),
+                ),
+                // One saved before the option was a number may be anything.
+                Opt::Number { low, high, default, .. } => Value::Text(
+                    saved
+                        .and_then(|bytes| held(std::str::from_utf8(&bytes).ok()?, low, high))
+                        .unwrap_or_else(|| default.to_owned()),
                 ),
                 Opt::Choice { options, default, .. } => {
                     let saved = saved.and_then(|bytes| String::from_utf8(bytes).ok());
@@ -449,6 +462,9 @@ mod tests {
         assert_eq!(volume("33.6").as_deref(), Some("34"));
         assert_eq!(volume("loud"), None);
         assert_eq!(volume("nan"), None);
+        assert_eq!(volume("33,6").as_deref(), Some("34"));
+        assert_eq!(held("1,440", 10.0, 2000.0).as_deref(), Some("1440"));
+        assert_eq!(held("1,440", 10.0, 1000.5).as_deref(), Some("10"));
         // A range with a fraction in it keeps fractions, typed either way.
         let speed = |typed| held(typed, 0.5, 1.5);
         assert_eq!(speed("1,25").as_deref(), Some("1.25"));

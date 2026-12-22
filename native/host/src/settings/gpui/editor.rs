@@ -557,8 +557,8 @@ fn colours_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
             _ => None,
         };
         let rows = vec![
-            colour("Background", moved.as_deref().unwrap_or("The window. Its panels are steps of it."), "palette.background"),
-            colour("Accent", "Buttons, links, switches and whatever is chosen.", "palette.accent"),
+            colour("Background", moved.as_deref().unwrap_or_default(), "palette.background"),
+            colour("Accent", "", "palette.accent"),
             colour("Text", "Left alone, it is made to read well on the background.", "palette.text"),
         ];
         section(ui, Some(("Main colours", "Every other colour is made from these three, and kept readable.")), rows)
@@ -673,7 +673,7 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
             }
         }
     };
-    let mut shape = vec![number_row(ui, view, radius, "Corners", "How round every corner is.", &corners)];
+    let mut shape = vec![number_row(ui, view, radius, "Corners", "", &corners)];
     let shadows = match manifest.get("shadows") {
         None | Some(Value::Bool(true)) => 0,
         Some(Value::String(colour)) if !colour.eq_ignore_ascii_case("none") => 2,
@@ -681,14 +681,14 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
     };
     let options = ["Phoenix's own", "None", "Coloured"].map(str::to_owned);
     let values = [None, Some("false".to_owned()), Some("\"#000000cc\"".to_owned())];
-    shape.push(choice_row(ui, "Shadows", "Under menus, dialogs and pop-outs.", "shadows", &options, shadows, &values));
+    shape.push(choice_row(ui, "Shadows", "", "shadows", &options, shadows, &values));
     if shadows == 2 {
-        shape.push(colour_row(ui, view, theme, "Shadow colour", "How much of it is seen is how strong the shadows are.", "shadows"));
+        shape.push(colour_row(ui, view, theme, "Shadow colour", "", "shadows"));
     }
     let size = &NUMBERS[theme_editor::TEXT_SIZE];
-    shape.push(number_row(ui, view, size, "Text size", "All of Phoenix's text, against its own size.", &percent(size)));
+    shape.push(number_row(ui, view, size, "Text size", "", &percent(size)));
     let saturation = &NUMBERS[theme_editor::SATURATION];
-    shape.push(number_row(ui, view, saturation, "Saturation", "From grey to full colour.", &percent(saturation)));
+    shape.push(number_row(ui, view, saturation, "Saturation", "", &percent(saturation)));
     if !manifest.get("palette").is_some_and(Value::is_object) {
         let bases = ["The account's", "Dark", "Darker", "Midnight", "Light"].map(str::to_owned);
         let values = [None, Some("\"dark\""), Some("\"darker\""), Some("\"midnight\""), Some("\"light\"")].map(|value| value.map(str::to_owned));
@@ -723,11 +723,11 @@ fn shape_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
         choice_row(ui, title, detail, path, &options, chosen, &values)
     };
     let fonts = vec![
-        font("Text", "Messages, names and menus.", "fonts.text"),
-        font("Headings", "Titles and the names of pages.", "fonts.headings"),
-        font("Code", "Code blocks and what is written between backticks.", "fonts.code"),
+        font("Text", "", "fonts.text"),
+        font("Headings", "", "fonts.headings"),
+        font("Code", "", "fonts.code"),
     ];
-    vec![section(ui, Some(("Shape and text", "")), shape), section(ui, Some(("Fonts", "Any font Windows has.")), fonts)]
+    vec![section(ui, Some(("Shape and text", "")), shape), section(ui, Some(("Fonts", "")), fonts)]
 }
 
 /// The image behind Phoenix, and how it is shown.
@@ -736,7 +736,7 @@ fn background_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
     let image = crate::theme_edit::value(manifest, "background.image").and_then(Value::as_str).filter(|image| !image.trim().is_empty());
     let failure = theme.background.as_ref().and_then(|background| crate::backdrop::failure(&background.path));
     let line = match (image, failure) {
-        (None, _) => "A picture behind Phoenix: PNG, JPEG, WebP, BMP or an animated GIF.".to_owned(),
+        (None, _) => String::new(),
         (Some(image), Some(error)) => format!("{image} could not be shown: {error}"),
         (Some(image), None) => image.to_owned(),
     };
@@ -760,14 +760,14 @@ fn background_tab(ui: &Builders, view: &View, theme: &ThemeEntry) -> Vec<Div> {
             Some("tile") => 3,
             _ => 0,
         };
-        rows.push(choice_row(ui, "Fit", "Cover fills the window, Contain shows all of the image.", "background.fit", &fits, fit, &values));
+        rows.push(choice_row(ui, "Fit", "", "background.fit", &fits, fit, &values));
         let percent = |number: &Number| format!("{:.0}%", number.value(manifest) * 100.0);
         let strength = &NUMBERS[theme_editor::IMAGE_OPACITY];
-        rows.push(number_row(ui, view, strength, "Strength", "How much of the image shows.", &percent(strength)));
+        rows.push(number_row(ui, view, strength, "Image opacity", "", &percent(strength)));
         let dim = &NUMBERS[theme_editor::IMAGE_DIM];
-        rows.push(number_row(ui, view, dim, "Dim", "Darkens it, so text over it reads.", &percent(dim)));
+        rows.push(number_row(ui, view, dim, "Dim", "", &percent(dim)));
         let panels = &NUMBERS[theme_editor::IMAGE_SURFACES];
-        rows.push(number_row(ui, view, panels, "Panels", "How solid the panels over it stay.", &percent(panels)));
+        rows.push(number_row(ui, view, panels, "Panel opacity", "", &percent(panels)));
     }
     vec![section(ui, Some(("Background", "")), rows)]
 }
@@ -801,12 +801,8 @@ pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate:
     let about = vec![
         ui.preview(&Preview::of(Some(theme))),
         labelled("Name", "", ui.theme_field(theme_editor::NAME, "Name", TEXT_FIELD)),
-        labelled("Description", "A line under its name on the Themes page.", ui.theme_field(theme_editor::DESCRIPTION, "Nothing yet", TEXT_FIELD)),
-        labelled(
-            "Use this theme",
-            if active { "What is changed here shows in Phoenix as it is changed." } else { "Switch it on to see what is changed as it is changed." },
-            using,
-        ),
+        labelled("Description", "", ui.theme_field(theme_editor::DESCRIPTION, "Nothing yet", TEXT_FIELD)),
+        labelled("Use this theme", "", using),
     ];
     let mut root = root.with(section(ui, None, about));
     if let Some(error) = &theme.error {

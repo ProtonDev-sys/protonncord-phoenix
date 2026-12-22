@@ -45,7 +45,6 @@ impl SilentTyping {
 
     fn publish(&self, state: State) -> Result<(), Status> {
         self.settings.set_items(&[
-            SettingsItem::Section { title: "Typing", subtitle: "" },
             SettingsItem::Switch {
                 id: "hide",
                 title: "Hide that you are typing",

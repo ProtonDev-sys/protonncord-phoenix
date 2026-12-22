@@ -11,7 +11,6 @@ use protonncord_plugin_kit::{edit_content, outside_code};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Capitals", ""),
     Opt::field("blocked", "Leave sentences starting with", "http, www", "http, https, ok"),
 ];
 

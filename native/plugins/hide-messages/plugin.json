@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["menus", "render", "settings", "storage"],
   "permissions": { "messages": ["read", "display", "hide"], "discord": ["interface"] },
-  "description": "Hide messages from chat.",
+  "description": "Right-click a message to hide it.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Utility"],
   "settings": {
     "title": "HideMessages",
-    "description": "Hide messages from chat.",
+    "description": "Right-click a message to hide it.",
     "items": [
       {"kind": "section", "title": "Hidden messages"},
       {"kind": "switch", "id": "keep", "title": "Keep hidden after a restart", "checked": false}

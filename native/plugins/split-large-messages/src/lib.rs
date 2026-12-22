@@ -21,7 +21,6 @@ const SHORTEST_WAIT: f64 = 0.5;
 const LONGEST_WAIT: f64 = 10.0;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Splitting", ""),
     Opt::switch("lines", "At line ends first", "", true),
     Opt::switch("nitro", "I have Nitro", "", false),
     Opt::number("wait", "Seconds between parts", 0.5, 10.0, "1"),

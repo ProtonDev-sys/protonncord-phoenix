@@ -62,7 +62,7 @@ Nobody sees you typing: Phoenix's typing requests never reach Discord. A button 
 
 ## Signature
 
-Ends each message you send with a line of your own: **Signature** sets it, and **Header** what comes before it (`>` quotes it). A button beside the message box turns it on and off. Edits keep the signature the message was sent with.
+Ends each message you send with a line of your own: **Signature** sets it, and **Before it** what comes before it (`>` quotes it). A button beside the message box turns it on and off. Edits keep the signature the message was sent with.
 
 ## SilentMessageToggle
 
@@ -70,11 +70,11 @@ A button beside the message box sends your messages without notifying anyone, as
 
 ## WriteUpperCase
 
-Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Left as they are** (`http, https, ok` to begin with) are not changed, and neither is code.
+Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Leave sentences starting with** (`http, https, ok` to begin with) are not changed, and neither is code.
 
 ## TalkInReverse
 
-Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. **Edited messages** reverses a message when you edit it too; it is off to begin with.
+Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. **Edited messages too** reverses a message when you edit it too; it is off to begin with.
 
 ## PolishWording
 
@@ -114,7 +114,7 @@ The plugin's page lists them too.
 
 ## GoogleThat
 
-Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Link text** on, the message shows what you searched for, linked to the search.
+Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Show the search, not the address** on, the message shows what you searched for, linked to the search.
 
 ## CustomCommands
 
@@ -156,7 +156,7 @@ Links into Discord Canary and PTB (`canary.discord.com`, `ptb.discord.com`) beco
 
 ## BlockKeywords
 
-Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Patterns** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
+Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Regular expressions** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
 
 ## ToneIndicators
 
@@ -168,11 +168,11 @@ Amounts in the other system's units are converted into yours in a small line und
 
 ## ContentWarning
 
-A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Name the words** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
+A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Say which words it holds** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
 
 ## HideMessages
 
-**Hide Message** on a message's menu takes it out of chat. It comes back when Phoenix restarts, or with **Show again** on the settings page; with **Keep hidden** on, it stays hidden after a restart too. Hiding a DM from the list is not done yet.
+**Hide Message** on a message's menu takes it out of chat. It comes back when Phoenix restarts, or with **Show again** on the settings page; with **Keep hidden after a restart** on, it stays hidden after a restart too. Hiding a DM from the list is not done yet.
 
 ## HideAttachments
 
@@ -318,7 +318,7 @@ Other people's profiles are shown without their Nitro theme colours, in the plai
 
 ## FakeProfileThemes
 
-Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. **Nitro colours first** keeps a profile's real colours when it has both. To set yours, change **Colours** to your primary and accent colour (such as `#5865f2,#eb459e`), press **Copy 3y3** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
+Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. **Nitro colours first** keeps a profile's real colours when it has both. To set yours, change **Primary and accent** (such as `#5865f2, #eb459e`), press **Copy** at **Colours for your bio** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
 
 ## VoiceJoinMessages
 
@@ -342,7 +342,7 @@ Draws the names of the users you list in colours you pick. **Users and colours**
 
 ## IrcColors
 
-Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness** (10 to 90 percent) makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
+Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness (%)** (10 to 90) makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
 
 ## CustomTimestamps
 
@@ -430,7 +430,7 @@ Changes the type and text of the activities your profile shows: a game shown as 
 
 ## RpcStats
 
-Adds an activity, RPCStats by default, whose line counts the messages you have sent today, or with **All time** every message since the plugin started counting. Messages sent from any device count. Today's count starts again at local midnight. The original's Last.fm album and its picture are left out: the first needs a Last.fm API key, the second an application of your own.
+Adds an activity, RPCStats by default, whose line counts the messages you have sent today, or with **Count all time, not today** every message since the plugin started counting. Messages sent from any device count. Today's count starts again at local midnight. The original's Last.fm album and its picture are left out: the first needs a Last.fm API key, the second an application of your own.
 
 ## GameActivityToggle
 
@@ -468,7 +468,7 @@ The same tag goes after people's names in a server's member list, unless **Membe
 
 ## PlatformIndicators
 
-A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🎮 a console. **Words** writes Desktop, Mobile, Web or Console instead. Bots are left out unless **Bots** is on. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
+A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🎮 a console. **Words, not icons** writes Desktop, Mobile, Web or Console instead. Bots are left out unless **Bots** is on. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
 
 ## ShowTimeoutDuration
 
@@ -578,11 +578,11 @@ Pasting a link over selected text in the message box pastes the link in place of
 
 ## SplitLargeMessages
 
-A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **Nitro's limit** on), a second apart by default (**Seconds between parts**, 0.5 to 10). A part ends after a line end, else after a space, and mid-word only when there is neither. The first part replaces the message as you sent it, with its reply and attachments; the rest follow as new messages. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
+A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **I have Nitro** on), a second apart by default (**Seconds between parts**, 0.5 to 10). A part ends after a line end, else after a space, and mid-word only when there is neither. The first part replaces the message as you sent it, with its reply and attachments; the rest follow as new messages. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
 
 ## MessageCompression
 
-A message longer than Discord allows is sent compressed, so it fits, and messages sent that way are shown expanded. Text that repeats itself compresses well; text that does not may still be too long, and then Discord refuses it as before. The compressed text is the 🗜 mark and a run of CJK ideographs, which is what people without the plugin see. With **Nitro's limit** on, only messages over 4000 characters are compressed.
+A message longer than Discord allows is sent compressed, so it fits, and messages sent that way are shown expanded. Text that repeats itself compresses well; text that does not may still be too long, and then Discord refuses it as before. The compressed text is the 🗜 mark and a run of CJK ideographs, which is what people without the plugin see. With **I have Nitro** on, only messages over 4000 characters are compressed.
 
 ## InvisibleChat
 
@@ -610,7 +610,7 @@ Reads each short message sent to the conversation you have open out loud in an A
 
 ## KeyboardSounds
 
-Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu! sounds** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
+Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu!, not Opera GX** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
 
 ## ServerInfo
 
@@ -660,7 +660,7 @@ Incoming calls always ring with Discord's secret ringtone (`call_ringing_beat`),
 
 ## AnonymiseFileNames
 
-The files you send get random names of letters and digits, seven by default, and keep their extension (`.tar.gz` and the like whole). **Same name** gives every file one name of your choosing, such as `image`, and **Name by the time** names it by the time it is sent, in milliseconds. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
+The files you send get random names of letters and digits, seven by default, and keep their extension (`.tar.gz` and the like whole). **One name for every file** gives them all one name of your choosing, such as `image`, and **The time instead of letters** names it by the time it is sent, in milliseconds. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
 
 ## FixFileExtensions
 
@@ -680,7 +680,7 @@ In a server's member list, the line under the name of someone listening to Spoti
 
 ## BetterActivities
 
-In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Special first** is off, and **No games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
+In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Spotify and Twitch first** is off, and **Leave out games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
 
 ## ShowAllMessageButtons
 
@@ -692,7 +692,7 @@ A message's hover bar offers more quick reactions than Phoenix's three: up to **
 
 ## MessageColors
 
-A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it. **Colour the code** colours the code itself instead. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
+A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it. **Colour the code itself** colours the code itself instead. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
 
 ## UrlHighlighter
 

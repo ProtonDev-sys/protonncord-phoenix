@@ -11,7 +11,6 @@ use std::ffi::c_void;
 const DESCRIPTION: &str = "More quick reactions on a message's hover bar.";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Reactions", ""),
     Opt::number("count", "Quick reactions", 1.0, 20.0, "5"),
 ];
 

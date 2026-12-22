@@ -15,7 +15,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Colour codes", ""),
     Opt::switch("tint", "Colour the code itself", "", false),
 ];
 

@@ -13,7 +13,6 @@ use std::{ffi::c_void, sync::Arc};
 const ITEM: &str = "decode-base64";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Window", ""),
     Opt::switch("encoded", "Show the Base64 too", "", false),
 ];
 

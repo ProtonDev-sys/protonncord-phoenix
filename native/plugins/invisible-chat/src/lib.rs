@@ -23,7 +23,6 @@ const LINE: usize = 300;
 const LINES: usize = 8;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Passwords", "The first hides your messages"),
     Opt::text("passwords", "Passwords", "The first hides your messages", "password, Password"),
 ];
 

@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["commands", "actions", "desktop", "tasks", "settings", "storage"],
   "permissions": { "discord": ["interface"], "messages": ["send"], "account": ["activity"], "desktop": ["dialogs"] },
-  "description": "Sends links to what you are listening to on Spotify.",
+  "description": "Sends links to what you are listening to on Spotify, with /track, /album and /artist.",
   "authors": ["ProtonnCord"],
   "tags": ["Media", "Commands"],
   "settings": {
     "title": "SpotifyShareCommands",
-    "description": "Sends links to what you are listening to on Spotify.",
+    "description": "Sends links to what you are listening to on Spotify, with /track, /album and /artist.",
     "items": []
   }
 }

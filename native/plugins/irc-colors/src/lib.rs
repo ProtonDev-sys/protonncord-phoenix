@@ -10,7 +10,6 @@ use protonncord_plugin_kit::header::{Decoration, Headed, headed};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Colours", ""),
     Opt::number("lightness", "Lightness (%)", 10.0, 90.0, "70"),
     Opt::switch("over_roles", "Over role colours", "", false),
 ];

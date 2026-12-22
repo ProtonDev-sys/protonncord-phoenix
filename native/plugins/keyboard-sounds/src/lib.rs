@@ -17,7 +17,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Sounds", ""),
     Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
     Opt::switch("osu", "osu!, not Opera GX", "", false),
 ];

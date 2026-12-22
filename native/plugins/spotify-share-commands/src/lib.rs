@@ -16,7 +16,7 @@ use protonncord_plugin_kit::serde_json::{self, Value};
 use std::{ffi::c_void, sync::Arc};
 
 const TITLE: &str = "SpotifyShareCommands";
-const DESCRIPTION: &str = "Sends links to what you are listening to on Spotify.";
+const DESCRIPTION: &str = "Sends links to what you are listening to on Spotify, with /track, /album and /artist.";
 
 const COMMANDS: &[Command<'static>] = &[
     Command { name: "track", description: "Sends the Spotify link of the song you are listening to", options: &[] },

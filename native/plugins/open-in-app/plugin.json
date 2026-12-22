@@ -15,13 +15,12 @@
     "title": "OpenInApp",
     "description": "Links to music, games and chats open in their apps instead of the browser.",
     "items": [
-      {"kind": "section", "title": "Apps"},
       {"kind": "switch", "id": "spotify", "title": "Spotify", "checked": true},
       {"kind": "switch", "id": "steam", "title": "Steam", "checked": true},
       {"kind": "switch", "id": "epic", "title": "Epic Games Launcher", "checked": true},
       {"kind": "switch", "id": "tidal", "title": "TIDAL", "checked": true},
-      {"kind": "switch", "id": "apple-music", "title": "iTunes", "checked": true},
-      {"kind": "switch", "id": "vrchat", "title": "VRCX", "checked": true},
+      {"kind": "switch", "id": "apple-music", "title": "Apple Music, in iTunes", "checked": true},
+      {"kind": "switch", "id": "vrchat", "title": "VRChat, in VRCX", "checked": true},
       {"kind": "switch", "id": "telegram", "title": "Telegram", "checked": true}
     ]
   }

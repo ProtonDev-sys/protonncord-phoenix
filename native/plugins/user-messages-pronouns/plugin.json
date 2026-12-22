@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["header", "profiles", "settings", "tasks"],
   "permissions": { "messages": ["read", "display"], "account": ["profiles"] },
-  "description": "Shows people's pronouns on their messages.",
+  "description": "Shows people's pronouns on their messages once you have opened their profile.",
   "tags": ["Appearance", "Chat"],
   "authors": ["ProtonnCord"],
   "settings": {
     "title": "UserMessagesPronouns",
-    "description": "Shows people's pronouns on their messages.",
+    "description": "Shows people's pronouns on their messages once you have opened their profile.",
     "items": []
   }
 }

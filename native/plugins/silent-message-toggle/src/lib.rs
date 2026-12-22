@@ -14,7 +14,6 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Silent messages", ""),
     Opt::switch("once", "Turn off after one message", "", true),
     Opt::switch("everywhere", "One setting for every conversation", "", false),
     Opt::switch("remember", "Keep it after a restart", "", false),

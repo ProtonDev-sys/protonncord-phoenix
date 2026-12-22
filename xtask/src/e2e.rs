@@ -50,6 +50,19 @@ pub(crate) fn type_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path:
     Ui { window, captures: captures.to_path_buf(), phoenix }.type_beside(row, text, name)
 }
 
+/// As [`type_in_row`], stopping between the `parts` for longer than a field
+/// waits before it tells its plugin what is typed.
+pub(crate) fn type_slowly_in_row(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &std::path::Path,
+    row: &str,
+    parts: &[&str],
+    name: &str,
+) -> Result {
+    Ui { window, captures: captures.to_path_buf(), phoenix }.type_parts_beside(row, parts, name)
+}
+
 /// What the text field or dropdown of the row titled `row` shows, on the
 /// plugin page that is open.
 pub(crate) fn shown_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, row: &str, name: &str) -> Result<String> {
@@ -693,6 +706,11 @@ impl Ui<'_> {
     /// of what it holds, and leaves the field with Enter, which sends it
     /// to the plugin.
     pub(crate) fn type_beside(&self, title: &str, text: &str, name: &str) -> Result {
+        self.type_parts_beside(title, &[text], name)
+    }
+
+    /// As [`Ui::type_beside`], with a second and a half between the `parts`.
+    fn type_parts_beside(&self, title: &str, parts: &[&str], name: &str) -> Result {
         let field = self.beside(title, name)?;
         let (x, y) = field.center();
         screen::click(self.window, x, y);
@@ -704,7 +722,12 @@ impl Ui<'_> {
             screen::press_key(self.window, VK_END, 0x4f);
             screen::press_backspace(self.window, field.text.chars().count() + 80);
         }
-        screen::type_text(self.window, text);
+        for (at, part) in parts.iter().enumerate() {
+            if at > 0 {
+                thread::sleep(Duration::from_millis(1500));
+            }
+            screen::type_text(self.window, part);
+        }
         thread::sleep(Duration::from_millis(300));
         screen::press_enter(self.window);
         Ok(())

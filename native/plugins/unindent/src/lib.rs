@@ -10,7 +10,6 @@ use protonncord_plugin_kit::{edit_content, render::change_content};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Code blocks", ""),
     Opt::switch("shown", "In messages shown", "", true),
     Opt::switch("sent", "In messages you send", "", true),
 ];

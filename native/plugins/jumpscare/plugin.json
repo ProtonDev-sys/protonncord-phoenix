@@ -19,7 +19,6 @@
     "title": "Jumpscare",
     "description": "A small chance of a jumpscare whenever you open a channel.",
     "items": [
-      {"kind": "section", "title": "Scare"},
       {"kind": "input", "id": "chance", "title": "One in this many channels", "value": "1000"},
       {"kind": "input", "id": "volume", "title": "Volume (%)", "value": "100"},
       {"kind": "button", "id": "try", "title": "Try it", "label": "Show"}

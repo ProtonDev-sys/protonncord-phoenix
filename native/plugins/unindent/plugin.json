@@ -15,7 +15,6 @@
     "title": "Unindent",
     "description": "Trims the indentation code blocks share.",
     "items": [
-      {"kind": "section", "title": "Code blocks"},
       {"kind": "switch", "id": "shown", "title": "In messages shown", "checked": true},
       {"kind": "switch", "id": "sent", "title": "In messages you send", "checked": true}
     ]

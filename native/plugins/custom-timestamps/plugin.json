@@ -15,8 +15,7 @@
     "title": "CustomTimestamps",
     "description": "Writes message times in a format you choose.",
     "items": [
-      {"kind": "section", "title": "Format"},
-      {"kind": "input", "id": "format", "title": "Author line time", "subtitle": "YYYY MM DD ddd HH hh mm ss A [text]", "value": "YYYY-MM-DD HH:mm:ss"}
+      {"kind": "input", "id": "format", "title": "Author line time", "subtitle": "YYYY MM DD ddd HH hh mm ss A [as is]", "value": "YYYY-MM-DD HH:mm:ss"}
     ]
   }
 }

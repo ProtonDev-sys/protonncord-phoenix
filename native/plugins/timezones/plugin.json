@@ -15,7 +15,6 @@
     "title": "Timezones",
     "description": "Shows what time it was for the author of a message.",
     "items": [
-      {"kind": "section", "title": "Time zones"},
       {"kind": "input", "id": "zones", "title": "Users and time zones", "hint": "name = UTC+5:30, …"},
       {"kind": "switch", "id": "twelve_hour", "title": "12-hour clock", "checked": false}
     ]

@@ -108,7 +108,7 @@ impl Plugin for PermissionsViewer {
 
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
-        settings.publish_page("PermissionsViewer", "Shows what roles allow, and which roles give someone each permission.")?;
+        settings.publish_page("PermissionsViewer", "Shows what roles allow, and which roles give someone each permission, from a server's or a person's menu.")?;
         let host = self.host;
         let menus = host.menus()?;
         menus.set_handler(move |click| {

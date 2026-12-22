@@ -49,10 +49,10 @@ const OPTIONS: &[Opt] = &[
     Opt::field("webhook", "Webhook", "No tag", "Webhook"),
     Opt::field("owner", "Owner", "No tag", "Owner"),
     Opt::field("admin", "Admin", "No tag", "Admin"),
-    Opt::text("staff", "Staff", "Manages the server, channels or roles", "Staff"),
-    Opt::text("mod", "Mod", "Manages messages, kicks or bans", "Mod"),
-    Opt::text("voice_mod", "VC Mod", "Moves, mutes or deafens in voice", "VC Mod"),
-    Opt::text("chat_mod", "Chat Mod", "Times people out", "Chat Mod"),
+    Opt::Field { id: "staff", title: "Staff", subtitle: "Manages the server, channels or roles", hint: "No tag", default: "Staff" },
+    Opt::Field { id: "mod", title: "Mod", subtitle: "Manages messages, kicks or bans", hint: "No tag", default: "Mod" },
+    Opt::Field { id: "voice_mod", title: "VC Mod", subtitle: "Moves, mutes or deafens in voice", hint: "No tag", default: "VC Mod" },
+    Opt::Field { id: "chat_mod", title: "Chat Mod", subtitle: "Times people out", hint: "No tag", default: "Chat Mod" },
     Opt::section("Who", ""),
     Opt::switch("skip_bots", "Not on bots", "", false),
     Opt::switch("followed", "Followed channels", "", false),
@@ -205,7 +205,7 @@ mod tests {
             OPTIONS
                 .iter()
                 .find_map(|opt| match *opt {
-                    Opt::Text { id: option, default, .. } | Opt::Field { id: option, default, .. } if option == id => Some(default.to_owned()),
+                    Opt::Field { id: option, default, .. } if option == id => Some(default.to_owned()),
                     _ => None,
                 })
                 .unwrap_or_default()

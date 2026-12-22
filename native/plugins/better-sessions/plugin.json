@@ -8,12 +8,12 @@
   "enabled": false,
   "capabilities": ["account", "events", "settings", "storage", "tasks"],
   "permissions": { "account": ["sessions"], "discord": ["notifications"] },
-  "description": "Notifies you when a new device signs in to your account.",
+  "description": "Notifies you when a new device signs in to your account. Those already signed in at the first check are not reported.",
   "tags": ["Notifications", "Privacy"],
   "authors": ["ProtonnCord"],
   "settings": {
     "title": "BetterSessions",
-    "description": "Notifies you when a new device signs in to your account.",
+    "description": "Notifies you when a new device signs in to your account. Those already signed in at the first check are not reported.",
     "items": []
   }
 }

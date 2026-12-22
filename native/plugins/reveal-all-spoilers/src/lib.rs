@@ -24,8 +24,8 @@ const CHAT: &str = "chat";
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Menu items", ""),
-    Opt::switch(MESSAGE, "In the message", "", true),
-    Opt::switch(CHAT, "In the whole chat", "", true),
+    Opt::switch(MESSAGE, "Reveal Spoilers", "", true),
+    Opt::switch(CHAT, "Reveal Spoilers in Chat", "", true),
 ];
 
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;

@@ -9,7 +9,6 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Title", ""),
     Opt::field("name", "Name", "Discord", "ProtonnCord"),
 ];
 

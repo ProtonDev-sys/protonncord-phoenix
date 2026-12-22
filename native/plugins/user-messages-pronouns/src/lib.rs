@@ -15,7 +15,7 @@ use std::{
 };
 
 const NAME: &str = "UserMessagesPronouns";
-const DESCRIPTION: &str = "Shows people's pronouns on their messages.";
+const DESCRIPTION: &str = "Shows people's pronouns on their messages once you have opened their profile.";
 /// How often authors without pronouns yet are asked about again.
 const RECHECK: Duration = Duration::from_secs(3);
 

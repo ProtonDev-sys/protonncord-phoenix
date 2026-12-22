@@ -9,7 +9,6 @@ use protonncord_plugin_kit::header::{Decoration, Headed, assigned, assignments, 
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Colours", ""),
     Opt::field(
         "colors",
         "Users and colours",

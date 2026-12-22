@@ -15,7 +15,6 @@
     "title": "GameActivityToggle",
     "description": "A button beside the message box turns showing your game on and off.",
     "items": [
-      {"kind": "section", "title": "Game activity"},
       {"kind": "switch", "id": "share", "title": "Share your game", "checked": true},
       {"kind": "switch", "id": "button", "title": "Button beside the message box", "checked": true}
     ]

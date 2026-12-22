@@ -13,7 +13,6 @@ use std::{ffi::c_void, sync::Arc};
 const ITEM: &str = "export";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Export Message", ""),
     Opt::switch("json", "As JSON", "", false),
 ];
 

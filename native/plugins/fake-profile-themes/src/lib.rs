@@ -16,12 +16,14 @@ const DESCRIPTION: &str = "Profile theme colours without Nitro, hidden in the bi
 const NITRO_FIRST: &str = "nitro_first";
 const COLOURS: &str = "colours";
 const COPY: &str = "copy";
+/// The colours until others are typed.
+const FIRST: &str = "#5865f2, #eb459e";
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Profiles", ""),
     Opt::switch(NITRO_FIRST, "Nitro colours first", "", true),
     Opt::section("Your colours", ""),
-    Opt::field(COLOURS, "Primary and accent", "#5865f2, #eb459e", "#5865f2,#eb459e"),
+    Opt::field(COLOURS, "Primary and accent", FIRST, FIRST),
 ];
 
 /// Where Unicode's tag characters start: each stands for the ASCII
@@ -91,7 +93,8 @@ impl Shared {
             let _ = self.options.handle(id, value);
             return;
         }
-        let Some([primary, accent]) = typed(&self.options.text(COLOURS)) else {
+        let written = self.options.text(COLOURS);
+        let Some([primary, accent]) = typed(if written.is_empty() { FIRST } else { &written }) else {
             self.options.set_notice("The colours are not two hex colours, such as #5865f2,#eb459e.");
             return;
         };
@@ -204,7 +207,8 @@ mod tests {
         let items = manifest["settings"]["items"].as_array().unwrap();
         assert_eq!(items[1]["id"], NITRO_FIRST);
         assert_eq!(items[3]["id"], COLOURS);
-        assert_eq!(items[3]["value"], "#5865f2,#eb459e");
+        assert_eq!(items[3]["value"], FIRST);
+        assert_eq!(items[3]["hint"], FIRST);
         assert_eq!(items[4]["id"], COPY);
         assert_eq!(manifest["capabilities"], serde_json::json!(["profiles", "settings", "storage", "desktop"]));
         assert_eq!(manifest["tags"], serde_json::json!(["Appearance", "Customisation"]));

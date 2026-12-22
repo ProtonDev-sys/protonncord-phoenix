@@ -27,7 +27,7 @@ use std::{
 };
 
 const OPTIONS: &[Opt] =
-    &[Opt::section("Channel names", ""), Opt::field("kept", "Leave as they are", "Channel IDs", "")];
+    &[Opt::field("kept", "Leave as they are", "Channel IDs", "")];
 const KEEP_ITEM: &str = "keep-original-name";
 
 /// Discord's small capitals and the letters they stand for, as Equicord

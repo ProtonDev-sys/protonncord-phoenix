@@ -10,7 +10,6 @@ use protonncord_plugin_kit::header::{Decoration, Headed, Moment, assigned, assig
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Time zones", ""),
     Opt::field(
         "zones",
         "Users and time zones",

@@ -25,7 +25,7 @@
     "title": "Agents",
     "description": "Start a message with a keyword and a request, as a reply or not: it is sent as you typed it, and the answer follows as your next message, written as you. Or ask with the keyword's slash command, and only you see it.",
     "items": [
-      {"kind": "section", "title": "Keywords", "subtitle": "Start a message with one"},
+      {"kind": "section", "title": "Keywords"},
       {"kind": "choice", "id": "pick", "title": "Keyword", "options": ["@claude", "@grok", "@gemini", "@codex"], "chosen": 0},
       {"kind": "input", "id": "a0.keyword", "title": "Typed as", "subtitle": "Start a message with it, or use /claude to ask privately", "value": "@claude"},
       {"kind": "choice", "id": "a0.backend", "title": "Answer with", "subtitle": "Runs claude on this PC with your subscription. Run it once to sign in", "options": ["Claude Code", "Codex", "Grok CLI", "Antigravity CLI", "Anthropic API", "OpenAI API", "xAI API", "OpenRouter API", "Gemini API"], "chosen": 0},
@@ -41,7 +41,7 @@
       {"kind": "switch", "id": "web", "title": "Search the web", "checked": true},
       {"kind": "switch", "id": "ping", "title": "Ping who you reply to", "checked": false},
       {"kind": "input", "id": "about", "title": "About you", "hint": "What it should know", "value": ""},
-      {"kind": "section", "title": "Try it", "subtitle": "The answer shows here, not in the conversation"},
+      {"kind": "section", "title": "Try it", "subtitle": "About the open conversation; the answer shows here"},
       {"kind": "input", "id": "try", "title": "Question", "value": "", "hint": "@grok is this true"},
       {"kind": "button", "id": "ask", "title": "Ask it", "label": "Ask"}
     ]

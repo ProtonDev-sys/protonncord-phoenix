@@ -21,13 +21,12 @@ const APPS: &[(&str, &str)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Apps", ""),
     Opt::switch("spotify", "Spotify", "", true),
     Opt::switch("steam", "Steam", "", true),
     Opt::switch("epic", "Epic Games Launcher", "", true),
     Opt::switch("tidal", "TIDAL", "", true),
-    Opt::switch("apple-music", "iTunes", "", true),
-    Opt::switch("vrchat", "VRCX", "", true),
+    Opt::switch("apple-music", "Apple Music, in iTunes", "", true),
+    Opt::switch("vrchat", "VRChat, in VRCX", "", true),
     Opt::switch("telegram", "Telegram", "", true),
 ];
 
