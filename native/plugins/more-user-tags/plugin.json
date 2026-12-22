@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["header", "member_list", "settings", "storage"],
   "permissions": { "messages": ["read", "display"], "account": ["conversations"], "discord": ["interface"] },
-  "description": "Tags webhooks, server owners, admins and moderators on their messages and in the member list.",
+  "description": "Tags webhooks, server owners, admins and moderators beside their names.",
   "tags": ["Appearance", "Chat"],
   "authors": ["ProtonnCord"],
   "settings": {

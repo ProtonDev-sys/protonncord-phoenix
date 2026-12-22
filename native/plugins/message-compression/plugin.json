@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["send", "render", "client", "settings", "storage"],
   "permissions": { "messages": ["read", "display", "rewrite"] },
-  "description": "Compresses a message longer than Discord allows so it fits, and expands such messages when shown.",
+  "description": "Compresses messages longer than Discord allows so they fit.",
   "authors": ["ProtonnCord"],
   "tags": ["Chat", "Utility"],
   "settings": {

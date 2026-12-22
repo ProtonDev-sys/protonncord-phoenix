@@ -15,7 +15,7 @@
     "discord": ["interface", "notifications"],
     "desktop": ["clipboard"]
   },
-  "description": "Lets AI tools that speak MCP, such as Claude, Codex and Cursor, use your Discord: read, search, send, react, organise and more, each kind of action behind its own switch.",
+  "description": "Lets AI tools such as Claude, Codex and Cursor use your Discord.",
   "authors": ["ProtonnCord"],
   "tags": ["Utility", "Developers"],
   "settings": {

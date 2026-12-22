@@ -12,7 +12,7 @@
     "net": ["translate.googleapis.com", "api.openai.com", "api-free.deepl.com", "api.deepl.com", "translate.kagi.com", "translation.googleapis.com"],
     "environment": ["OPENAI_API_KEY", "DEEPL_API_KEY", "KAGI_SESSION_TOKEN", "GOOGLE_TRANSLATE_API_KEY"]
   },
-  "description": "Translates messages you right-click and, from a button beside the message box, what you send: free with Google Translate, or with your own OpenAI, DeepL, Kagi or Google Cloud key.",
+  "description": "Translates messages you right-click, and what you send.",
   "authors": ["ProtonnCord", "Vencord contributors"],
   "tags": ["Chat", "Utility"],
   "settings": {

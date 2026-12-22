@@ -25,7 +25,6 @@ use std::{
 /// The fields of the editor, among [`super::field`]'s; a colour's is
 /// [`HEX`] and then where the colour is in the `theme.json`.
 pub(crate) const NAME: &str = "theme-name";
-pub(crate) const DESCRIPTION: &str = "theme-description";
 pub(crate) const HEX: &str = "theme-hex:";
 
 /// The sliders a colour is picked with: hue, saturation, lightness and how
@@ -288,9 +287,9 @@ pub(crate) fn commit(key: &str, text: &str) {
     let text = text.trim();
     let mut error = None;
     change(true, |editing| match key {
-        NAME if text.is_empty() => error = Some("A theme needs a name.".to_owned()),
+        // The field goes back to the name it has.
+        NAME if text.is_empty() => {}
         NAME => theme_edit::set(&mut editing.manifest, "name", Some(text.into())),
-        DESCRIPTION => theme_edit::set(&mut editing.manifest, "description", (!text.is_empty()).then(|| text.into())),
         key => {
             let Some(path) = key.strip_prefix(HEX) else { return };
             let colour = match theme::parse_color(text) {
@@ -298,7 +297,7 @@ pub(crate) fn commit(key: &str, text: &str) {
                 Some(colour) => Some(colour),
                 None if text.is_empty() && optional(path) => None,
                 None => {
-                    error = Some(format!("“{text}” is not a colour. Write it like #5865f2."));
+                    error = Some(format!("“{text}” is not a colour like #5865f2"));
                     return;
                 }
             };
@@ -390,9 +389,12 @@ pub(crate) fn create() -> Result<String, String> {
     Ok(id)
 }
 
-/// Makes a copy of the theme `id`.
-pub(crate) fn duplicate(id: String) {
-    let _ = work("copying a theme", move || theme_edit::duplicate(&root()?, &id, &names()).map(|_| true));
+/// Makes a copy of the theme `id`. Returns the copy's ID.
+pub(crate) fn duplicate(id: &str) -> Result<String, String> {
+    let copy = theme_edit::duplicate(&root()?, id, &names())?;
+    super::reload_theme_catalog()?;
+    crate::log("theme", "INFO", &format!("copied the theme {id} as {copy}"));
+    Ok(copy)
 }
 
 /// Sends the theme `id` to the Recycle Bin; Discord's own colours are back
@@ -407,14 +409,53 @@ pub(crate) fn remove(id: String) {
     let _ = work("removing a theme", move || theme_edit::remove(&root()?, &id).map(|()| true));
 }
 
-/// Unpacks a theme's `.zip` that lies in the themes folder, and puts the
-/// zip in the Recycle Bin.
-pub(crate) fn unpack(file: String) {
-    let _ = work("unpacking a theme", move || {
-        let root = root()?;
-        theme_edit::import(&root, &root.join(&file))?;
-        theme_edit::recycle(&root.join(&file)).map(|()| true)
+/// The zips being unpacked.
+static UNPACKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether `file`, in the themes folder, is a zip being unpacked: there is
+/// nothing to say of it yet.
+pub(super) fn unpacking(file: &str) -> bool {
+    UNPACKING.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|zip| zip == file)
+}
+
+/// Unpacks each theme's `.zip` that was dropped in the themes folder, and
+/// puts the zip in the Recycle Bin. `folder` is what is in it now: a zip
+/// that could not be unpacked is tried again once it has changed.
+pub(super) fn unpack_dropped(folder: &[super::FolderEntry]) {
+    static TRIED: Mutex<Vec<super::FolderEntry>> = Mutex::new(Vec::new());
+    let mut tried = TRIED.lock().unwrap_or_else(PoisonError::into_inner);
+    tried.retain(|zip| folder.contains(zip));
+    let zips = folder.iter().filter(|entry| entry.0.to_ascii_lowercase().ends_with(".zip"));
+    let new: Vec<_> = zips.filter(|entry| !tried.contains(entry) && !unpacking(&entry.0)).cloned().collect();
+    if new.is_empty() {
+        return;
+    }
+    tried.extend(new.iter().cloned());
+    drop(tried);
+    let files: Vec<String> = new.into_iter().map(|(file, ..)| file).collect();
+    UNPACKING.lock().unwrap_or_else(PoisonError::into_inner).extend(files.iter().cloned());
+    let done = {
+        let files = files.clone();
+        move || UNPACKING.lock().unwrap_or_else(PoisonError::into_inner).retain(|zip| !files.contains(zip))
+    };
+    let finished = done.clone();
+    let started = work("unpacking a theme", move || {
+        // Each of them, then why the first that failed did.
+        let unpacked = root().and_then(|root| {
+            let one = |file: &String| {
+                let zip = root.join(file);
+                theme_edit::settled(&zip)?;
+                theme_edit::import(&root, &zip)?;
+                theme_edit::recycle(&zip)
+            };
+            files.iter().map(one).collect::<Vec<_>>().into_iter().collect::<Result<(), _>>()
+        });
+        finished();
+        unpacked.map(|()| true)
     });
+    if !started {
+        done();
+    }
 }
 
 /// One file dialog at a time.

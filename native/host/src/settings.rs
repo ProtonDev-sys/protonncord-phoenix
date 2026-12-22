@@ -130,6 +130,7 @@ impl Catalog {
             .ok_or("The themes folder is unavailable.")?;
         let mut themes = crate::theme::load(folder)
             .map_err(|error| format!("Could not refresh the themes folder: {error}"))?;
+        themes.retain(|theme| !theme_editor::unpacking(&theme.id));
         // The theme being edited is as its editor has it.
         theme_editor::overlay(&mut themes, folder);
         let active = crate::theme::saved_active(folder)
@@ -1163,8 +1164,7 @@ fn sidebar_label(image: &Image, site: usize) -> Result<SidebarLabel, String> {
 
 /// Finds the sidebar icons that take a search of Phoenix's data, once the
 /// settings pages are installed. Run off the UI thread, after startup: the
-/// Developer link has the plugins' icon until this is done, and if it
-/// fails.
+/// Developer link has angle brackets until this is done, and if it fails.
 pub(crate) fn find_icons() {
     if !is_available() {
         return;
@@ -1172,7 +1172,7 @@ pub(crate) fn find_icons() {
     let start = std::time::Instant::now();
     match sidebar::find_icons() {
         Ok(()) => crate::log("settings", "INFO", &format!("found the Developer page's icon in {:.0?}", start.elapsed())),
-        Err(error) => crate::log("settings", "WARN", &format!("the Developer page has the plugins' icon: {error}")),
+        Err(error) => crate::log("settings", "WARN", &format!("the Developer page keeps the angle brackets: {error}")),
     }
 }
 
@@ -1404,9 +1404,13 @@ fn refresh_catalog_on_open(page: sidebar::Page) -> Result<(), String> {
     reload_theme_catalog()
 }
 
+/// Something in the themes folder: its name, its size and when it was last
+/// written to.
+type FolderEntry = (String, u64, Option<std::time::SystemTime>);
+
 /// What the themes folder holds, cheaply: each entry's name with its
 /// `theme.json` size and time, and the active choice's time.
-fn themes_signature(folder: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
+fn themes_signature(folder: &Path) -> Vec<FolderEntry> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -1536,6 +1540,7 @@ pub(crate) fn watch_themes() {
                 let signature = themes_signature(&folder);
                 if last.as_ref() != Some(&signature) {
                     let first = last.is_none();
+                    theme_editor::unpack_dropped(&signature);
                     last = Some(signature);
                     if let Err(error) = reload_theme_catalog() {
                         crate::log("settings", "WARN", &error);

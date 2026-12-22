@@ -67,7 +67,7 @@ The menu shows only what there is to do: **Encrypt**, the other person's key whi
 
 ## Windows notifications
 
-Open **ProtonnCord → Plugins → Secure Messaging → Settings** and turn on **Text in notifications**. It is set for each account and starts off, also after a vault is imported. It needs Secure Messaging's Notifications permission. Windows can show the text on the lock screen and keeps it in its notification history. These notifications replace Discord's own and have none of their buttons. Windows plays no sound for them; Discord plays its message sound as it would have.
+Open **ProtonnCord → Plugins → Secure Messaging** and turn on **Text in notifications**. It is set for each account and starts off, also after a vault is imported. It needs Secure Messaging's Notifications permission. Windows can show the text on the lock screen and keeps it in its notification history. These notifications replace Discord's own and have none of their buttons. Windows plays no sound for them; Discord plays its message sound as it would have.
 
 Only messages that Discord and plugins' notification rules would notify about are eligible. The plugin checks the sender, conversation, message ID and known replay records with the displayed account's keys. The title is the sender's name as the message gives it. The text is up to 255 UTF-16 units of the message or its caption, on one line, or “Encrypted attachment” for files without a caption; no file is downloaded for it. Discord's usual notification shows instead for a spoiler, text sent as a file, a message that cannot be opened or verified, more than 5 notifications in 10 seconds, or when Windows refuses.
 

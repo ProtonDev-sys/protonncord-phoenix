@@ -32,9 +32,11 @@ On Discord's integrated Windows install, **Ctrl+R** in the main Phoenix window a
 
 ## Plugins and themes
 
-Click a plugin name to open its page. Use **Settings** to change options, **Permissions** to review access and **About** for the full description and version. Click a permission's label or arrow to see the exact sites, files or devices it covers. The switch alone changes access. When a plugin asks for approval, those details are shown automatically. The switch on each tile turns the plugin on or off. You can use your mouse's Back and Forward buttons to revisit ProtonnCord pages.
+Click a plugin to open its page: its settings, its permissions, and its version and authors. The switch on each tile turns the plugin on or off, and one that asks for permissions shows them before it is turned on. Click a permission's label or arrow to see the exact sites, files or devices it covers; its switch changes access. Your mouse's Back and Forward buttons go through ProtonnCord's pages.
 
-Choose one, two or three columns above the grid. Search matches words in the name, ID, description and categories. **Clear filters** resets search, category and on/off filters while keeping the layout.
+The plugins that are on come first. Search matches words in the name, ID, description and categories, and the button beside the folder's changes how many columns there are.
+
+Click a theme to use it, and its pencil to edit it.
 
 Everything of yours lives in `%APPDATA%\ProtonnCord`:
 
@@ -45,7 +47,7 @@ data\<plugin id>\
 logs\latest.log
 ```
 
-Both folders are watched: drop a folder in, replace a file or flip a switch, and it applies within about half a second. Nothing needs a restart. **Open folder** on each page opens the folder.
+Both folders are watched: drop a folder in, replace a file or flip a switch, and it applies within about half a second. Nothing needs a restart. The folder button on each page opens the folder.
 
 - **[Plugin API](docs/plugin-api.md)**: write a plugin in Rust (`protoncord-phoenix-api`) or C and C++ ([protoncord_plugin.h](include/protoncord_plugin.h)).
 - **[Themes](docs/themes.md)**: make one in the app with **New theme** on the Themes page, or write its `theme.json`: colours, fonts and background images.

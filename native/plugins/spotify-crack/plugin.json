@@ -8,7 +8,7 @@
   "enabled": false,
   "capabilities": ["spotify", "settings", "storage"],
   "permissions": { "discord": ["connections"] },
-  "description": "Listen along without Spotify Premium, and keep Spotify playing while you talk in voice.",
+  "description": "Listen along without Premium, and keep Spotify playing in voice.",
   "authors": ["ProtonnCord", "Vencord contributors"],
   "tags": ["Media", "Utility", "Activity"],
   "settings": {

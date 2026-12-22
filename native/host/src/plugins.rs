@@ -5408,9 +5408,12 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             validate_manifest(&manifest).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(!manifest.tags.is_empty(), "{} has no tags", path.display());
+            // A tile on the Plugins page draws two lines of it.
+            let length = manifest.description.chars().count();
+            assert!((1..=80).contains(&length), "{}: {length} characters", path.display());
             let page = manifest.settings.unwrap_or_else(|| panic!("{} declares no settings", path.display()));
             // One with nothing to set lists no rows, and its page opens on
-            // its permissions or on what it is.
+            // its permissions.
             assert!(!page.title.is_empty() && !page.description.is_empty(), "{}", path.display());
             seen += 1;
         }

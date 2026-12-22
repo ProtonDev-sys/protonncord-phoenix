@@ -17,7 +17,7 @@
     "api": ["quests"],
     "discord": ["interface", "notifications"]
   },
-  "description": "Puts a Complete button on Discord's quests and completes them one at a time; hides the Quest Bar.",
+  "description": "Completes Discord's quests for you, and hides the Quest Bar.",
   "tags": ["Utility", "Customisation"],
   "authors": [
     "ProtonnCord",
