@@ -685,21 +685,25 @@ impl Plan {
 
     /// Optional controls have independent fallbacks. A missing slider
     /// should not mask a new failure in a dropdown on the next launch.
-    pub(crate) fn control_checks(&self) -> [(&'static str, bool); 13] {
+    pub(crate) fn control_checks(&self) -> [(&'static str, Result<(), &str>); 13] {
+        fn found<T>(part: &Result<T, String>) -> Result<(), &str> {
+            part.as_ref().map(|_| ()).map_err(String::as_str)
+        }
+        let overflow = self.gpui.overflow.map(|_| ()).ok_or("a Div's overflow is not found");
         [
-            ("dialog layer", self.overlay.deferred.is_ok()),
-            ("dialog mouse input", self.overlay.hitbox_behavior.is_ok()),
-            ("field placement", self.overlay.insert_hitbox.is_ok()),
-            ("dialog scrolling", self.overlay.element_id.is_ok() && self.gpui.overflow.is_some()),
-            ("button width", self.overlay.full_width.is_ok()),
-            ("button size", self.overlay.button_size.is_ok()),
-            ("dropdown", self.native.select.is_ok()),
-            ("searchable dropdown", self.native.long_select.is_ok()),
-            ("search field", self.native.field.is_ok()),
-            ("field hint", self.native.hint.is_ok()),
-            ("text field", self.native.text.is_ok()),
-            ("colour picker", self.native.picker.is_ok()),
-            ("slider", self.native.slider.is_ok()),
+            ("dialog layer", found(&self.overlay.deferred)),
+            ("dialog mouse input", found(&self.overlay.hitbox_behavior)),
+            ("field placement", found(&self.overlay.insert_hitbox)),
+            ("dialog scrolling", found(&self.overlay.element_id).and(overflow)),
+            ("button width", found(&self.overlay.full_width)),
+            ("button size", found(&self.overlay.button_size)),
+            ("dropdown", found(&self.native.select)),
+            ("searchable dropdown", found(&self.native.long_select)),
+            ("search field", found(&self.native.field)),
+            ("field hint", found(&self.native.hint)),
+            ("text field", found(&self.native.text)),
+            ("colour picker", found(&self.native.picker)),
+            ("slider", found(&self.native.slider)),
         ]
     }
 }

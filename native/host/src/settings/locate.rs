@@ -39,11 +39,14 @@ const COMMON: &[&[u8]] = &[
     b"phoenix-upload-logs",
     BUTTON_RENDER,
     super::native::FIELD_ANCHOR,
-    super::native::SELECT_ANCHOR,
+    super::native::SELECT_ANCHORS[0].0,
+    super::native::SELECT_ANCHORS[1].0,
     super::native::LONG_SELECT_ANCHOR,
     super::native::LONG_HINT_ANCHOR,
     super::native::TEXT_ANCHORS[0].0,
     super::native::TEXT_ANCHORS[1].0,
+    super::native::TEXT_ANCHORS[2].0,
+    super::native::TEXT_ANCHORS[3].0,
     super::native::HINT_ANCHOR,
     super::native::PICKER_ANCHORS[0],
     super::native::PICKER_ANCHORS[1],
@@ -1478,8 +1481,8 @@ mod tests {
             overlay.element_id.clone().unwrap(),
             gpui.overflow.unwrap(),
         );
-        for (name, available) in settings_plan.control_checks() {
-            assert!(available, "the {name} failed its check");
+        for (name, result) in settings_plan.control_checks() {
+            assert!(result.is_ok(), "the {name} failed its check: {result:?}");
         }
         eprintln!("button size {:#x}", overlay.button_size.clone().unwrap());
         // Discord's own dropdown and text field.
