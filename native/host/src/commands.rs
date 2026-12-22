@@ -1608,14 +1608,14 @@ fn answer(found: &Found, channel: u64, name: &str, options: &str) -> Reply {
     reply
 }
 
-/// Shows a command's notice in a window of its own, on a thread of its own:
-/// Phoenix's thread is not kept waiting, and the window is the user's to
-/// close.
-fn show_notice(title: &str, name: &str, text: &str) {
-    let title = format!("/{name} - {title} (plugin)");
-    let text = text.to_owned();
+/// Shows a command's notice in a window of `plugin`'s, on a thread of its
+/// own: Phoenix's thread is not kept waiting, and the window is the user's
+/// to close.
+fn show_notice(plugin: &str, name: &str, text: &str) {
+    let (plugin, title, text) = (plugin.to_owned(), format!("/{name}"), text.to_owned());
     let spawned = std::thread::Builder::new().name("command notice".into()).spawn(move || {
-        if let Err(error) = crate::desktop::show(&title, &text, false, &[], None, &|| true) {
+        let whose = crate::desktop::Titled { title: &title, plugin: &plugin };
+        if let Err(error) = crate::desktop::show(&whose, &text, false, &[], None, &|| true) {
             log("commands", "WARN", &format!("cannot show a command's notice: {error:?}"));
         }
     });

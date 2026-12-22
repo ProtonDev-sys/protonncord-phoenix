@@ -4,7 +4,7 @@
 //! page: it is made visible, relabelled, given its own sidebar group, and
 //! rendered with Phoenix's own GPUI and Mana builders.
 
-mod field;
+pub(crate) mod field;
 mod gpui;
 pub(crate) mod native;
 pub(crate) use gpui::{
