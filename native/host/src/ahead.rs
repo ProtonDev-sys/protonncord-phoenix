@@ -127,3 +127,24 @@ pub(crate) fn watch() {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Changes;
+
+    #[test]
+    fn a_change_made_while_nobody_waits_is_told_on_the_next_wait() {
+        let folder = std::env::temp_dir().join(format!("protoncord-changes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let changes = Changes::of(&folder).unwrap();
+        for round in ["first", "second", "third"] {
+            std::fs::write(folder.join(round), round).unwrap();
+            let waited = std::time::Instant::now();
+            assert!(changes.wait(), "{round}");
+            assert!(waited.elapsed() < std::time::Duration::from_secs(5), "{round}");
+        }
+        drop(changes);
+        assert!(Changes::of(&folder.join("missing")).is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
