@@ -6438,9 +6438,9 @@ fn first_role(capture: &screen::Capture, lines: &[screen::Line]) -> Option<((i32
     Some(((pill.x + 16, y), pill.x, pill.text.clone()))
 }
 
-/// Opens a server channel (read only, see `crate::live::open_server_channel`)
-/// and finds an author there with a role: their profile, opened from their
-/// name, shows one. Returns the window, where the name is and the role as
+/// Opens server channels (read only, see `crate::live::open_server_channel`)
+/// until one has an author with a role: their profile, opened from their
+/// picture, shows one. Returns the window, where the picture is and the role as
 /// `first_role` gives it, with the profile left open. Nothing but names is
 /// clicked, and Escape closes each profile that shows no role.
 fn open_a_role(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, (i32, i32), ((i32, i32), i32, String))> {
@@ -6459,7 +6459,25 @@ fn open_an_authors_role(
     name: &str,
     wanted: impl Fn(&screen::Capture, &ShownRole) -> bool,
 ) -> Result<(HWND, (i32, i32), ShownRole, String)> {
-    let (window, _) = crate::live::open_server_channel(phoenix, captures, name)?;
+    let mut found = None;
+    crate::live::visit_server_channels(phoenix, captures, name, ROLE_SERVERS, |window, _| {
+        found = an_authors_role(window, captures, name, &wanted)?;
+        Ok(found.is_some())
+    })?;
+    found.ok_or_else(|| format!("no author's profile showed a role; see {name}-chat.bmp"))
+}
+
+/// The most servers opened to find an author with a role.
+const ROLE_SERVERS: usize = 6;
+
+/// The first author in the channel shown whose profile has a role `wanted`
+/// holds for, as `open_an_authors_role` returns them.
+fn an_authors_role(
+    window: HWND,
+    captures: &Path,
+    name: &str,
+    wanted: &impl Fn(&screen::Capture, &ShownRole) -> bool,
+) -> Result<Option<(HWND, (i32, i32), ShownRole, String)>> {
     thread::sleep(Duration::from_secs(5));
     let chat = screen::capture(window)?;
     chat.save(&captures.join(format!("{name}-chat.bmp")));
@@ -6479,31 +6497,28 @@ fn open_an_authors_role(
             thread::sleep(Duration::from_secs(1));
             continue;
         }
-        return Ok((window, *at, role, author.clone()));
+        return Ok(Some((window, *at, role, author.clone())));
     }
-    let read: Vec<&str> = authors.iter().map(|(author, _)| author.as_str()).collect();
-    Err(format!("no author's profile showed a role; the author lines read {read:?}; see {name}-chat.bmp"))
+    Ok(None)
 }
 
-/// Opens the profile of the name at `at` and returns its first role and
+/// What the profile opened from the picture `x` across reads: it opens right
+/// of the picture, 300 pixels wide. It is read by itself: OCR of the whole
+/// window reads the chat beside it into it, and can leave out one drawn over
+/// a picture of its own.
+fn read_profile(shown: &screen::Capture, x: i32) -> Result<Vec<screen::Line>> {
+    screen::read_text_in(shown, (x + 24, 0, x + 332, shown.height), 2)
+}
+
+/// Opens the profile of the picture at `at` and returns its first role and
 /// the capture, or closes it again and returns `None` when it shows none.
 fn role_in_profile(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32)) -> Result<Option<(ShownRole, screen::Capture)>> {
     screen::click(window, x, y);
     thread::sleep(Duration::from_secs(3));
     let profile = screen::capture(window)?;
     profile.save(&captures.join(format!("{name}.bmp")));
-    let mut lines = screen::read_text(&profile)?;
-    let mut role = first_role(&profile, &lines);
-    if role.is_none() {
-        // OCR of the whole window can leave out a profile drawn over a
-        // picture of its own (a festive one read nothing at all); the
-        // profile opens right of the name, and is read again from there.
-        let column = screen::read_text_in(&profile, (x + 40, 0, x + 400, profile.height), 2)?;
-        role = first_role(&profile, &column);
-        if role.is_none() {
-            lines.extend(column);
-        }
-    }
+    let lines = read_profile(&profile, x)?;
+    let role = first_role(&profile, &lines);
     if role.is_none() {
         let near: Vec<(&str, i32, i32)> = lines
             .iter()
@@ -6533,7 +6548,7 @@ fn copy_a_role_mention(phoenix: &Phoenix, captures: &Path) -> Result {
     }
     // The profile is opened again, if the click closed it.
     let after = screen::capture(window)?;
-    let pill = match first_role(&after, &screen::read_text(&after)?) {
+    let pill = match first_role(&after, &read_profile(&after, author.0)?) {
         Some((pill, _, _)) => pill,
         None => role_in_profile(window, captures, "role-mention-again", author)?.ok_or("the profile shows no role the second time")?.0.0,
     };
@@ -6541,7 +6556,7 @@ fn copy_a_role_mention(phoenix: &Phoenix, captures: &Path) -> Result {
     let mention = copied(&Some(id.clone()))?;
     screen::press_escape(window);
     if mention != format!("<@&{id}>") {
-        return Err("Copy Role Mention did not copy <@&id> for the role Copy Role ID gives".into());
+        return Err(format!("Copy Role Mention copied {mention:?}, not <@&id> of the role {id} Copy Role ID gives"));
     }
     println!("Copy Role Mention copied <@&id> for the role Copy Role ID gives.");
     Ok(())
