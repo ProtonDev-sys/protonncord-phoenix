@@ -97,12 +97,21 @@ enum {
     PC_SETTINGS_ITEM_SWITCH = 2, /* flipping sends the item's id with the new state */
     PC_SETTINGS_ITEM_SECTION = 3, /* a heading that starts a group of rows; since 1.6 */
     /* A line of text the user types, label holding it; checked marks a
-       secret, whose text is never shown. Leaving it changed sends its id
-       with value 0; input_text reads the text. Since 1.9. */
+       secret, whose text is never shown. A second line of label is what
+       an empty one says is typed in it; one without a title and subtitle is
+       as wide as the page. Leaving it changed sends its id with value 0;
+       input_text reads the text. Since 1.9. */
     PC_SETTINGS_ITEM_INPUT = 4,
     /* 2 to 16 options, the lines of label, with the one numbered checked
        chosen. Choosing one sends its id with the option's number. Since 1.9. */
-    PC_SETTINGS_ITEM_CHOICE = 5
+    PC_SETTINGS_ITEM_CHOICE = 5,
+    /* OR'd into a kind but SECTION: the row folds away under the row above
+       it, whose title opens and closes it. An earlier 1.9 host refuses the
+       page. */
+    PC_SETTINGS_ITEM_UNDER = 0x100,
+    /* OR'd into INPUT: Discord's search bar, whose text is sent as it is
+       typed. An earlier 1.9 host refuses the page. */
+    PC_SETTINGS_ITEM_SEARCH = 0x200
 };
 
 /* One row of a plugin's settings page, below its description. */
@@ -112,7 +121,8 @@ typedef struct pc_settings_item_v1 {
     pc_str id;       /* ASCII, at most 64 bytes; unused for text */
     pc_str title;
     pc_str subtitle;
-    pc_str label;    /* a button's label, an input's text, a choice's options */
+    pc_str label;    /* a button's label, an input's text, a choice's options,
+                        a tag at the end of a text or a switch */
     uint8_t checked; /* a switch's state, a secret input, a choice's option */
     uint8_t reserved[7];
 } pc_settings_item_v1;

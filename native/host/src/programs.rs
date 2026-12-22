@@ -188,16 +188,20 @@ pub(crate) fn find(name: &str, path: Option<OsString>) -> Option<PathBuf> {
 /// Where `name` is for a plugin whose folder is `folder`: on `PATH`, or
 /// else where the plugin put a copy of its own, `programs\<name>\<name>.exe`,
 /// `programs\<name>\bin\<name>.exe` or, in a Python environment made there,
-/// `programs\<name>\Scripts\<name>.exe` in its folder. `PATH` comes first,
-/// so a plugin never stands in for a program the user has.
+/// `programs\<name>\Scripts\<name>.exe` in its folder; and with none of
+/// those the batch file (`.cmd` or `.bat`) that starts one written in Java,
+/// say, in the first two. `PATH` comes first, so a plugin never stands in
+/// for a program the user has.
 pub(crate) fn locate(name: &str, folder: &Path) -> Option<PathBuf> {
     find(name, std::env::var_os("PATH")).or_else(|| own(name, folder))
 }
 
 fn own(name: &str, folder: &Path) -> Option<PathBuf> {
     let home = folder.join("programs").join(name);
-    let file = format!("{name}.exe");
-    let found = [home.join(&file), home.join("bin").join(&file), home.join("Scripts").join(&file)].into_iter().find(|file| file.is_file())?;
+    let found = [("", "exe"), ("bin", "exe"), ("Scripts", "exe"), ("", "cmd"), ("bin", "cmd"), ("", "bat"), ("bin", "bat")]
+        .map(|(inside, extension)| home.join(inside).join(format!("{name}.{extension}")))
+        .into_iter()
+        .find(|file| file.is_file())?;
     take_over(&found);
     Some(found)
 }
@@ -786,7 +790,13 @@ mod tests {
         std::fs::write(plugin.join("programs").join("lsp").join("bin").join("lsp.exe"), b"").unwrap();
         assert_eq!(own("lsp", &plugin), Some(plugin.join("programs").join("lsp").join("bin").join("lsp.exe")));
         std::fs::write(plugin.join("programs").join("lsp").join("lsp.cmd"), b"").unwrap();
-        assert_eq!(own("lsp", &plugin), Some(plugin.join("programs").join("lsp").join("bin").join("lsp.exe")), "programs only");
+        assert_eq!(own("lsp", &plugin), Some(plugin.join("programs").join("lsp").join("bin").join("lsp.exe")), "a program first");
+        // One that a batch file starts.
+        std::fs::create_dir_all(plugin.join("programs").join("jls").join("bin")).unwrap();
+        std::fs::write(plugin.join("programs").join("jls").join("bin").join("jls.sh"), b"").unwrap();
+        assert_eq!(own("jls", &plugin), None);
+        std::fs::write(plugin.join("programs").join("jls").join("bin").join("jls.bat"), b"").unwrap();
+        assert_eq!(own("jls", &plugin), Some(plugin.join("programs").join("jls").join("bin").join("jls.bat")));
         // A Python environment's own program.
         std::fs::create_dir_all(plugin.join("programs").join("pylsp").join("Scripts")).unwrap();
         std::fs::write(plugin.join("programs").join("pylsp").join("Scripts").join("pylsp.exe"), b"").unwrap();

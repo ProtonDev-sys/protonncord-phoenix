@@ -222,11 +222,20 @@ fn redirected(url: &str, location: &str) -> Option<String> {
     location.starts_with('/').then(|| format!("https://{host}{location}"))
 }
 
+/// Of a plugin's `headers`, those a redirect carries to another host: which
+/// part of the file is asked for, and nothing that may say who asks.
+fn carried(headers: &str) -> String {
+    headers
+        .split_inclusive("\r\n")
+        .filter(|line| line.split_once(':').is_some_and(|(name, _)| name.eq_ignore_ascii_case("range")))
+        .collect()
+}
+
 /// One HTTPS request for a plugin, to a host `allowed` says it may reach.
 /// A GET or HEAD follows redirects to hosts `allowed` says it may reach
-/// too, with the plugin's headers only while it stays on the first host;
-/// a redirect anywhere else is the answer. Ended early by [`revoke`] for
-/// `owner`.
+/// too, with the plugin's headers only while it stays on the first host,
+/// but for its `Range`; a redirect anywhere else is the answer. Ended
+/// early by [`revoke`] for `owner`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plugin_request(
     owner: u64,
@@ -240,11 +249,12 @@ pub(crate) fn plugin_request(
 ) -> Result<(u32, Vec<u8>), Refused> {
     let mut url = url.to_owned();
     let first = plugin_target(&url).map_err(Refused::Invalid)?.0.to_owned();
+    let elsewhere = carried(headers);
     for _ in 0..=PLUGIN_REDIRECTS {
         let same = plugin_target(&url).is_ok_and(|(host, _)| host == first);
         LOCATION.with(|location| location.borrow_mut().take());
         let answer =
-            plugin_request_once(owner, allowed, method, &url, if same { headers } else { "" }, body, timeout_ms, max_response)?;
+            plugin_request_once(owner, allowed, method, &url, if same { headers } else { &elsewhere }, body, timeout_ms, max_response)?;
         let location = LOCATION.with(|location| location.borrow_mut().take());
         match (answer.0, location) {
             (301 | 302 | 303 | 307 | 308, Some(location)) if matches!(method, "GET" | "HEAD") => {
@@ -917,6 +927,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_redirect_elsewhere_carries_only_the_part_asked_for() {
+        assert_eq!(carried("Authorization: secret\r\nrange: bytes=0-9\r\nAccept: */*\r\n"), "range: bytes=0-9\r\n");
+        assert_eq!(carried("X-Range: 1\r\n"), "");
+        assert_eq!(carried(""), "");
+    }
 
     #[test]
     fn redirects_stay_on_https() {

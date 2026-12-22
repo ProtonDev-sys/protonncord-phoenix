@@ -781,13 +781,7 @@ impl Desktop {
         status_result(status).map(|()| Ran { exit_code, output, errors })
     }
 
-    /// Starts a program named under `run` in the manifest's `permissions`
-    /// and leaves it running, to talk to over its standard input and
-    /// output, as a language server is. `run.input` is written to it
-    /// first; its timeout, maximum output and output file are not used.
-    /// `UNSUPPORTED` on hosts without it, `NOT_FOUND` when it is not
-    /// installed, `CONFLICT` with `MAX_PROCESSES` already running.
-    /// Asks the user, in a window of the host's, to allow the plugin more
+    /// Asks the user, in a dialog of the host's, to allow the plugin more
     /// while it runs: as when they install a tool with it, the program to
     /// run it by. Each entry is `run:<program>` (as under `permissions.run`,
     /// with the `desktop` capability) or `net:<host>` (with `net`);
@@ -831,6 +825,12 @@ impl Desktop {
         status_result(status)
     }
 
+    /// Starts a program named under `run` in the manifest's `permissions`
+    /// and leaves it running, to talk to over its standard input and
+    /// output, as a language server is. `run.input` is written to it
+    /// first; its timeout, maximum output and output file are not used.
+    /// `UNSUPPORTED` on hosts without it, `NOT_FOUND` when it is not
+    /// installed, `CONFLICT` with `MAX_PROCESSES` already running.
     pub fn start(self, run: &Run<'_>) -> Result<Process, Status> {
         let line_end = |text: &str| text.contains(['\n', '\r']);
         if run.arguments.iter().any(|argument| line_end(argument))

@@ -401,7 +401,9 @@ fn run(options: &Options) -> Result<u32, String> {
     if let Some(home) = &options.home {
         std::fs::create_dir_all(home)
             .map_err(|error| format!("could not create {}: {error}", home.display()))?;
-        let home = home.canonicalize().map_err(|error| error.to_string())?;
+        // Whole, as it has to be for another process, and as programs take
+        // one: npm, which a plugin may run in its folder, knows no `\\?\`.
+        let home = plain_path(home.canonicalize().map_err(|error| error.to_string())?);
         // SAFETY: this process is single-threaded until CreateProcessW. The
         // value is inherited by the child and never read by the launcher.
         unsafe { env::set_var("PROTONCORD_HOME", &home) };

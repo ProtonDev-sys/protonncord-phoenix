@@ -122,15 +122,42 @@ pub enum Row {
     /// number of the option picked. 2 to [`MAX_CHOICES`] options of up to
     /// 60 characters, or the host refuses the page.
     Choice { id: String, title: String, subtitle: String, options: Vec<String>, chosen: usize },
+    /// A text field that says `hint` while it is empty; with `search`,
+    /// Discord's search bar, whose text is sent as it is typed.
+    Field { id: String, title: String, subtitle: String, value: String, hint: String, search: bool },
+    /// A line of text or a switch with a few words in a tag at its end.
+    Tagged(String, Box<Row>),
+    /// A row that folds away under the row above it, whose title opens
+    /// and closes it.
+    Under(Box<Row>),
 }
 
 impl Row {
+    /// The row with `tag` at its end, or as it is for none.
+    pub fn tagged(self, tag: &str) -> Self {
+        if tag.is_empty() { self } else { Self::Tagged(tag.to_owned(), Box::new(self)) }
+    }
+
+    /// The row folded away under the one above it.
+    pub fn under(self) -> Self {
+        Self::Under(Box::new(self))
+    }
+
     /// The names a choice's dropdown lists, borrowed while its item is
     /// published.
     fn names(&self) -> Vec<&str> {
         match self {
             Self::Choice { options, .. } => options.iter().take(MAX_CHOICES).map(String::as_str).collect(),
+            Self::Tagged(_, row) | Self::Under(row) => row.names(),
             _ => Vec::new(),
+        }
+    }
+
+    fn row<'a>(&'a self, names: &'a [&'a str]) -> SettingsRow<'a> {
+        match self {
+            Self::Tagged(tag, row) => SettingsRow { tag, ..row.row(names) },
+            Self::Under(row) => SettingsRow { under: true, ..row.row(names) },
+            row => SettingsRow { item: row.item(names), tag: "", under: false },
         }
     }
 
@@ -146,6 +173,10 @@ impl Row {
             Self::Input { id, title, subtitle, value, secret } => {
                 SettingsItem::Input { id, title, subtitle, value, secret: *secret }
             }
+            Self::Field { id, title, subtitle, value, hint, search } => {
+                SettingsItem::Field { id, title, subtitle, value, hint, search: *search }
+            }
+            Self::Tagged(_, row) | Self::Under(row) => row.item(names),
         }
     }
 }
@@ -237,9 +268,10 @@ impl Options {
         let lead_names: Vec<Vec<&str>> = lead.iter().map(Row::names).collect();
         let extra_names: Vec<Vec<&str>> = extra.iter().map(Row::names).collect();
         let mut items = Vec::with_capacity(lead.len() + self.options.len() + extra.len() + 1);
-        items.extend(lead.iter().zip(&lead_names).map(|(row, names)| row.item(names)));
+        let plain = |item| SettingsRow { item, tag: "", under: false };
+        items.extend(lead.iter().zip(&lead_names).map(|(row, names)| row.row(names)));
         for (index, option) in self.options.iter().enumerate() {
-            items.push(match *option {
+            items.push(plain(match *option {
                 Opt::Section { title, subtitle } => SettingsItem::Section { title, subtitle },
                 Opt::Switch { id, title, subtitle, .. } => {
                     SettingsItem::Switch { id, title, subtitle, checked: values[index] == Value::Switch(true) }
@@ -258,13 +290,13 @@ impl Options {
                     };
                     SettingsItem::Choice { id, title, subtitle, options, chosen: chosen.unwrap_or(0) }
                 }
-            });
+            }));
         }
-        items.extend(extra.iter().zip(&extra_names).map(|(row, names)| row.item(names)));
+        items.extend(extra.iter().zip(&extra_names).map(|(row, names)| row.row(names)));
         if !notice.is_empty() {
-            items.push(SettingsItem::Text { title: "Could not do that", subtitle: &notice });
+            items.push(plain(SettingsItem::Text { title: "Could not do that", subtitle: &notice }));
         }
-        self.settings.set_items(&items)
+        self.settings.set_rows(&items)
     }
 
     /// Handles a settings event if it is one of the options': saves the new

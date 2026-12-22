@@ -350,7 +350,12 @@ pub(super) unsafe extern "C" fn desktop_run(
                 OK
             }
             Err(refused) => {
-                context.logger.line(&context.id, "WARN", &format!("run of {program} ended without an answer after {took} ms: {refused:?}"));
+                // What is not installed is looked for by running it.
+                if refused == programs::Refused::Missing {
+                    context.logger.line(&context.id, "INFO", &format!("{program} was not found, so it did not run"));
+                } else {
+                    context.logger.line(&context.id, "WARN", &format!("run of {program} ended without an answer after {took} ms: {refused:?}"));
+                }
                 match refused {
                     programs::Refused::Invalid(_) => INVALID_ARGUMENT,
                     programs::Refused::Missing => NOT_FOUND,
@@ -1012,6 +1017,49 @@ fn entry_lines(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
 }
 
+/// What the user is asked: may the plugin called `name` have `wanted`?
+fn question(name: &str, wanted: &[String], reason: &str) -> crate::overlay::Question {
+    let of = |kind: &str| -> Vec<String> {
+        wanted.iter().filter_map(|entry| entry.strip_prefix(kind)?.strip_prefix(':')).map(str::to_owned).collect()
+    };
+    let (programs, sites) = (of("run"), of("net"));
+    let title = match (programs.as_slice(), sites.as_slice()) {
+        ([program], []) => format!("Let {name} run {program}?"),
+        (programs, []) => format!("Let {name} run {} programs?", programs.len()),
+        ([], [site]) => format!("Let {name} connect to {site}?"),
+        ([], sites) => format!("Let {name} connect to {} sites?", sites.len()),
+        _ => format!("Let {name} do more?"),
+    };
+    let groups = [("Runs on this PC as you, outside the sandbox", programs), ("Connects to", sites)];
+    crate::overlay::Question {
+        title,
+        reason: reason.to_owned(),
+        groups: groups.into_iter().filter(|(_, listed)| !listed.is_empty()).collect(),
+        note: format!("You can take this back on {name}'s Permissions page."),
+    }
+}
+
+/// Asks the user whether `name` may have `wanted`, in Phoenix's window, or
+/// in one of Windows' own where there is none to ask in. A no when the
+/// plugin stops meanwhile.
+fn ask_user(name: &str, wanted: &[String], reason: &str, active: &dyn Fn() -> bool) -> Result<bool, String> {
+    if let Some(answer) = crate::overlay::ask(&question(name, wanted, reason), active) {
+        return Ok(answer == crate::overlay::Answer::Allowed);
+    }
+    let mut body = format!("{name} asks to:\n\n");
+    for entry in wanted {
+        body.push_str(&format!("\u{2022} {}\n", asked_line(entry)));
+    }
+    if !reason.is_empty() {
+        body.push_str(&format!("\nIt says: \u{201c}{reason}\u{201d}\n"));
+    }
+    body.push_str(&format!("\nYou can switch this off later on {name}'s Permissions page."));
+    match desktop::show(&format!("{name} asks for more"), &body, false, &["Allow", "Don't allow"], None, active) {
+        Ok(outcome) => Ok(matches!(outcome, desktop::Outcome::Button(0))),
+        Err(why) => Err(format!("{why:?}")),
+    }
+}
+
 /// An entry as the user is shown it.
 fn asked_line(entry: &str) -> String {
     match entry.split_once(':') {
@@ -1080,18 +1128,9 @@ pub(super) unsafe extern "C" fn desktop_ask_permission(context: *mut c_void, ent
             "" => context.id.as_str(),
             name => name,
         };
-        let mut body = format!("{name} asks to:\n\n");
-        for entry in &wanted {
-            body.push_str(&format!("\u{2022} {}\n", asked_line(entry)));
-        }
-        if !reason.is_empty() {
-            body.push_str(&format!("\nIt says: \u{201c}{reason}\u{201d}\n"));
-        }
-        body.push_str(&format!("\nYou can switch this off later on {name}'s Permissions page."));
-        let title = format!("{name} asks for more");
         let active = || context.generation.is_active();
-        match desktop::show(&title, &body, false, &["Allow", "Don't allow"], None, &active) {
-            Ok(desktop::Outcome::Button(0)) if context.generation.is_active() => {
+        match ask_user(name, &wanted, reason, &active) {
+            Ok(true) if active() => {
                 if let Err(error) = grants::add(&data, &context.id, &wanted) {
                     context.logger.line(&context.id, "WARN", &format!("cannot keep what was allowed: {error}"));
                     return ERROR;
@@ -1106,7 +1145,7 @@ pub(super) unsafe extern "C" fn desktop_ask_permission(context: *mut c_void, ent
                 DENIED
             }
             Err(why) => {
-                context.logger.line(&context.id, "WARN", &format!("cannot ask for more: {why:?}"));
+                context.logger.line(&context.id, "WARN", &format!("cannot ask for more: {why}"));
                 ERROR
             }
         }

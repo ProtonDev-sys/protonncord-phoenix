@@ -3,7 +3,7 @@
 //! of indentation is, and whether its language server is used; and the
 //! language servers the user added. Kept as JSON in the plugin's storage.
 
-use crate::{blocks::Language, servers::Added};
+use crate::{blocks::Language, lsp::Server, servers::Added};
 use serde_json::{Value, json};
 
 /// The most servers that can be added.
@@ -45,13 +45,24 @@ impl Setup {
 pub struct Config {
     /// Each language's, in the order of [`Language::ALL`].
     setups: Vec<Setup>,
-    /// The servers the user added, each by its own name.
+    /// The servers the user added, each by its own name, the last added
+    /// first: for blocks more than one is for, the first serves.
     pub servers: Vec<Added>,
+    /// The servers the plugin knows that the PC has without the plugin.
+    pub found: Vec<Server>,
+}
+
+/// The server for a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Serving<'a> {
+    Added(&'a Added),
+    BuiltIn(Server),
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { setups: Language::ALL.iter().map(|language| Setup::default_for(*language)).collect(), servers: Vec::new() }
+        let setups = Language::ALL.iter().map(|language| Setup::default_for(*language)).collect();
+        Self { setups, servers: Vec::new(), found: Vec::new() }
     }
 }
 
@@ -80,37 +91,68 @@ impl Config {
         &mut self.setups[index(language)]
     }
 
+    /// The language that lists `word`, lowercase, or else "Other".
+    fn named(&self, word: &str) -> Language {
+        Language::ALL[..Language::ALL.len() - 1]
+            .iter()
+            .copied()
+            .find(|language| !word.is_empty() && self.setup(*language).words.iter().any(|own| own == word))
+            .unwrap_or(Language::Other)
+    }
+
+    /// The servers added that are on and list `word`, lowercase.
+    fn added_for(&self, word: &str) -> impl Iterator<Item = &Added> {
+        self.servers.iter().filter(move |added| !word.is_empty() && added.on && added.words.iter().any(|own| own == word))
+    }
+
     /// The language a block whose fence says `word` is in, if the plugin
     /// works in it: the language that lists the word, or else "Other",
     /// which a server added for the word works in when it is off.
     pub fn language(&self, word: &str) -> Option<Language> {
         let word = word.to_lowercase();
-        let named = Language::ALL[..Language::ALL.len() - 1]
-            .iter()
-            .copied()
-            .find(|language| !word.is_empty() && self.setup(*language).words.contains(&word))
-            .unwrap_or(Language::Other);
-        (self.setup(named).on || (named == Language::Other && self.added_for(&word).is_some())).then_some(named)
+        let named = self.named(&word);
+        (self.setup(named).on || (named == Language::Other && self.added_for(&word).next().is_some())).then_some(named)
     }
 
-    /// The added server for blocks whose fence says `word`: the first that
-    /// is on and lists it.
-    pub fn added_for(&self, word: &str) -> Option<&Added> {
+    /// The server for blocks whose fence says `word`: one added for a few
+    /// languages, then the language's own when the PC has it (`here`), then
+    /// one added for many, then the language's own, which the PC may have
+    /// by now.
+    pub fn serving(&self, word: &str, here: impl Fn(Server) -> bool) -> Option<Serving<'_>> {
         let word = word.to_lowercase();
-        (!word.is_empty()).then(|| self.servers.iter().find(|added| added.on && added.words.contains(&word)))?
+        let named = self.named(&word);
+        let own = Server::of(named).filter(|_| self.setup(named).server);
+        self.added_for(&word)
+            .find(|added| !added.is_broad())
+            .map(Serving::Added)
+            .or_else(|| own.filter(|server| here(*server)).map(Serving::BuiltIn))
+            .or_else(|| self.added_for(&word).next().map(Serving::Added))
+            .or_else(|| own.map(Serving::BuiltIn))
     }
 
-    /// Keeps `added`, in place of one of its name.
-    pub fn add(&mut self, added: Added) -> usize {
-        match self.servers.iter().position(|kept| kept.name == added.name) {
-            Some(at) => {
-                self.servers[at] = added;
-                at
-            }
-            None => {
-                self.servers.push(added);
-                self.servers.len() - 1
-            }
+    /// Whether the server the plugin knows is used, in any of its languages.
+    pub fn uses(&self, server: Server) -> bool {
+        server.languages().any(|language| self.setup(language).server)
+    }
+
+    /// Uses the server the plugin knows, or not, in all of its languages.
+    pub fn use_server(&mut self, server: Server, on: bool) {
+        server.languages().for_each(|language| self.setup_mut(language).server = on);
+    }
+
+    /// Every word for the languages `words` name: a server for Python is
+    /// for each kind of block that is Python here.
+    pub fn all_names(&self, words: &[String]) -> Vec<String> {
+        let named = Language::ALL.iter().filter(|language| words.iter().any(|word| word == language.lsp_id()));
+        let more: Vec<String> = named.flat_map(|language| self.setup(*language).words.clone()).collect();
+        self::words(&[words, &more].concat().join(" "))
+    }
+
+    /// Keeps `added`, in place of one of its name, or else first.
+    pub fn add(&mut self, added: Added) {
+        match self.servers.iter_mut().find(|kept| kept.name == added.name) {
+            Some(kept) => *kept = added,
+            None => self.servers.insert(0, added),
         }
     }
 
@@ -132,7 +174,11 @@ impl Config {
                 )
             })
             .collect();
-        json!({ "languages": languages, "servers": self.servers.iter().map(Added::json).collect::<Vec<_>>() })
+        json!({
+            "languages": languages,
+            "servers": self.servers.iter().map(Added::json).collect::<Vec<_>>(),
+            "found": self.found.iter().map(|server| server.program()).collect::<Vec<_>>(),
+        })
     }
 
     /// What was kept, over the defaults: anything missing or wrong keeps
@@ -158,6 +204,11 @@ impl Config {
         for added in value["servers"].as_array().into_iter().flatten().filter_map(Added::from_json) {
             if config.servers.len() < MOST_SERVERS && !config.servers.iter().any(|kept| kept.name == added.name) {
                 config.servers.push(added);
+            }
+        }
+        for server in value["found"].as_array().into_iter().flatten().filter_map(|name| Server::named(name.as_str()?)) {
+            if !config.found.contains(&server) {
+                config.found.push(server);
             }
         }
         config
@@ -189,37 +240,69 @@ mod tests {
         let mut config = Config::default();
         config.setup_mut(Language::Python).width = 2;
         config.setup_mut(Language::Luau).server = false;
+        config.found = vec![Server::Clangd];
         assert_eq!(Config::from_json(&config.json()), config);
         let odd = Config::from_json(&json!({ "languages": { "Luau": { "width": 5, "on": "yes" } } }));
         assert_eq!(odd, Config::default());
         assert_eq!(words("a a  B,c"), ["a", "b", "c"]);
     }
 
+    fn added(name: &str, for_words: &str) -> Added {
+        let words = words(for_words);
+        Added { name: name.into(), program: name.into(), first_words: words.clone(), words, on: true, ..Added::default() }
+    }
+
+    /// The name of the server for `word`.
+    fn serving(config: &Config, word: &str, here: bool) -> Option<String> {
+        config.serving(word, |_| here).map(|serving| match serving {
+            Serving::Added(added) => added.name.clone(),
+            Serving::BuiltIn(server) => server.program().to_owned(),
+        })
+    }
+
     #[test]
     fn added_servers_are_kept_and_serve_their_blocks() {
-        let zls = Added {
-            name: "zls".into(),
-            package: Some("zls".into()),
-            version: "0.17.1".into(),
-            program: "zls".into(),
-            file: None,
-            before: Vec::new(),
-            arguments: Vec::new(),
-            words: vec!["zig".into()],
-            home: Some("zls".into()),
-            entries: vec!["run:zls".into()],
-            on: true,
-        };
         let mut config = Config::default();
-        assert_eq!(config.add(zls.clone()), 0);
-        let mut newer = zls.clone();
-        newer.version = "0.18.0".into();
-        assert_eq!(config.add(newer), 0, "one of the same name is replaced");
-        assert_eq!(config.servers.len(), 1);
-        assert_eq!(config.added_for("ZIG").map(|added| added.name.as_str()), Some("zls"));
-        assert_eq!(config.added_for(""), None);
+        config.add(added("zls", "zig"));
+        config.add(Added { version: "0.18.0".into(), ..added("zls", "zig") });
+        assert_eq!(config.servers.len(), 1, "one of the same name is replaced");
+        assert_eq!(config.servers[0].version, "0.18.0");
+        assert_eq!(serving(&config, "ZIG", false).as_deref(), Some("zls"));
+        assert_eq!(serving(&config, "", false), None);
         assert_eq!(Config::from_json(&config.json()), config);
+        // It works in its blocks even where no other unknown one does.
+        config.setup_mut(Language::Other).on = false;
+        assert_eq!((config.language("zig"), config.language("nim")), (Some(Language::Other), None));
         config.servers[0].on = false;
-        assert_eq!(config.added_for("zig"), None);
+        assert_eq!((serving(&config, "zig", false), config.language("zig")), (None, None));
+    }
+
+    #[test]
+    fn each_block_has_the_server_that_is_most_its_own() {
+        let mut config = Config::default();
+        assert_eq!(serving(&config, "py", false).as_deref(), Some("pyright-langserver"), "it may be there by now");
+        // One for everything serves only where no other does.
+        config.add(added("spelling", "md rust py js ts lua go"));
+        assert_eq!(serving(&config, "py", true).as_deref(), Some("pyright-langserver"));
+        assert_eq!(serving(&config, "py", false).as_deref(), Some("spelling"));
+        assert_eq!(serving(&config, "go", true).as_deref(), Some("spelling"));
+        config.add(added("ruff", "py python"));
+        config.add(added("pylsp", "py python"));
+        assert_eq!(serving(&config, "py", true).as_deref(), Some("pylsp"), "the last added");
+        config.servers[0].on = false;
+        assert_eq!(serving(&config, "py", true).as_deref(), Some("ruff"));
+        config.use_server(Server::Clangd, false);
+        assert!(!config.uses(Server::Clangd) && !config.setup(Language::Cpp).server && config.uses(Server::Pyright));
+        assert_eq!(serving(&config, "cpp", true), None);
+    }
+
+    #[test]
+    fn a_server_is_for_every_name_of_its_language() {
+        let mut config = Config::default();
+        config.setup_mut(Language::Python).words.push("django".into());
+        assert_eq!(config.all_names(&words("py python")), words("py python python3 py3 django"));
+        assert_eq!(config.all_names(&words("zig zir")), words("zig zir"));
+        // Lua is not Luau, though its blocks are named so.
+        assert_eq!(config.all_names(&words("lua")), words("lua"));
     }
 }

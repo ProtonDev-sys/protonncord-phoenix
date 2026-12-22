@@ -422,7 +422,7 @@ const CHECKS: &[Check] = &[Check {
     action: Some(crate::code::tab_complete),
 }, Check {
     // lua-language-server, found in Mason's registry from TabComplete's
-    // page and installed once the host's dialog is allowed, completes a lua
+    // page and installed once the host's question is allowed, completes a lua
     // block, and is removed, giving back what it was allowed.
     folder: "tab-complete:servers",
     lines: &[
@@ -437,6 +437,16 @@ const CHECKS: &[Check] = &[Check {
     environment: &[],
     within: Duration::from_secs(420),
     action: Some(crate::code::tab_complete_servers),
+}, Check {
+    // One server of each kind that is installed another way, each running
+    // in a block of its own: from Open VSX, with npm and pip, by a batch
+    // file, and one TabComplete knows itself. Needs Node.js, Python and
+    // Java, and downloads some 300 MB.
+    folder: "tab-complete:installs",
+    lines: &["[protonncord.tab-complete] active"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(crate::code::tab_complete_installs),
 }, Check {
     // Its page's Try it shows the scare, at 5% volume.
     folder: "jumpscare",

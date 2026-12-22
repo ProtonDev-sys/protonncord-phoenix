@@ -992,9 +992,21 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     let window = screen::wait_for_window(phoenix.pid, Duration::from_secs(30))?;
     screen::send_to_back(window);
     show_the_dm_list(window);
-    let home_view = screen::capture(window)?;
+    let mut home_view = screen::capture(window)?;
+    let mut lines = screen::read_text(&home_view)?;
+    // Streamer Mode comes on by itself while OBS runs, and cuts names short.
+    // It is this device's own setting, kept in the tests' own folder.
+    if lines.iter().any(|line| line.text.starts_with("Streamer Mode is enabled"))
+        && let Some(disable) = lines.iter().find(|line| line.text == "Disable" && line.y < 120)
+    {
+        println!("Streamer Mode is on; switching it off in the test Phoenix.");
+        let (x, y) = disable.center();
+        screen::click(window, x, y);
+        thread::sleep(Duration::from_secs(3));
+        home_view = screen::capture(window)?;
+        lines = screen::read_text(&home_view)?;
+    }
     home_view.save(&captures.join(format!("{name}-home.bmp")));
-    let lines = screen::read_text(&home_view)?;
     let row = lines.iter().filter(|line| in_the_dm_list(line, &home_view)).min_by_key(|line| line.x).ok_or_else(|| {
         let list: Vec<&str> =
             lines.iter().filter(|line| line.x < home_view.width / 3).map(|line| line.text.as_str()).take(30).collect();

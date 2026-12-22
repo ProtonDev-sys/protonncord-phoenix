@@ -200,6 +200,16 @@ pub fn send_to_back(window: HWND) {
     }
 }
 
+/// Whether the window can take real input, which [`send_to_back`] ends.
+/// Windows gives the keyboard back to a window whose dialog closed only
+/// while it can.
+pub fn enable(window: HWND, enabled: bool) {
+    // SAFETY: a plain window management call on a live window.
+    unsafe {
+        let _ = EnableWindow(window, enabled);
+    }
+}
+
 /// A window's pixels, as 32-bit BGRA rows from the top.
 pub struct Capture {
     pub width: i32,

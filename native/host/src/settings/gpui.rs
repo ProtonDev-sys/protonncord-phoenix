@@ -863,6 +863,9 @@ enum Action {
     RunChecks,
     CheckUpdates,
     PermissionDetails(&'static str, &'static str),
+    /// A row of a plugin's page or menu that others fold away under: it
+    /// opens or closes them.
+    Unfold(OpenRow),
     /// The "Discord default" switch: on clears the active theme.
     DefaultTheme,
     /// A theme switch: on makes it the active theme, off clears it.
@@ -889,6 +892,8 @@ enum Action {
         key: &'static str,
         input: bool,
         secret: bool,
+        /// Discord's search bar, where it can be made; else a line of text.
+        search: bool,
     },
     /// An option of a plugin's choice row: sent to the plugin as its index.
     PluginChoice {
@@ -1161,7 +1166,7 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
                 open_select(key, f32::from(height));
             }
         }
-        Some(Action::Focus { key, input, secret }) => {
+        Some(Action::Focus { key, input, secret, .. }) => {
             // A dropdown's search field moves through its list as well.
             let list = open_select_search().is_some_and(|search| search == key);
             if list {
@@ -1234,6 +1239,13 @@ fn run_action(action: *const u64, checked: Option<bool>, app: *mut c_void) {
             let mut open = PERMISSION_DETAILS.lock().unwrap_or_else(PoisonError::into_inner);
             if !open.insert((id, key)) {
                 open.remove(&(id, key));
+            }
+        }
+        Some(Action::Unfold(row)) => {
+            close_select();
+            let mut open = OPEN_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+            if !open.insert(row.clone()) {
+                open.remove(&row);
             }
         }
         Some(Action::CheckUpdates) => crate::update::check_now(),
@@ -1535,9 +1547,9 @@ mod tests {
 
     #[test]
     fn a_plugins_rows_are_grouped_under_its_headings() {
-        use super::super::PageItem;
-        let text = |title: &str| PageItem::Text { title: title.into(), subtitle: String::new() };
-        let switch = |id: &str| PageItem::Switch { id: id.into(), title: id.into(), subtitle: String::new(), checked: false };
+        use super::super::{Look, PageItem};
+        let text = |title: &str| PageItem::Text { title: title.into(), subtitle: String::new(), look: Look::default() };
+        let switch = |id: &str| PageItem::Switch { id: id.into(), title: id.into(), subtitle: String::new(), checked: false, look: Look::default() };
         let section = |title: &str| PageItem::Section { title: title.into(), subtitle: String::new() };
         // Without headings, controls and information each get a group.
         let items = [switch("a"), switch("b"), text("c")];
@@ -1551,6 +1563,18 @@ mod tests {
             [(None, 1), (Some("One"), 2), (Some("Two"), 0), (Some("Three"), 1)]
         );
         assert!(groups(&[]).is_empty());
+        // What folds away stays with the row it is under, in its group and
+        // out of sight until it is opened.
+        let under = |title: &str| PageItem::Text { title: title.into(), subtitle: String::new(), look: Look { under: true, ..Look::default() } };
+        let items = [switch("fold-a"), under("one"), under("two"), switch("b"), text("c"), under("three")];
+        assert_eq!(groups(&items).iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [4, 2]);
+        assert_eq!(folds(&items[..4]).iter().map(|(_, under)| under.len()).collect::<Vec<_>>(), [2, 0]);
+        // With nothing above it, it is a row like any other.
+        assert_eq!(folds(&items[1..3]).iter().map(|(_, under)| under.len()).collect::<Vec<_>>(), [1]);
+        let closed = menu_height("example.folds", 7, &items);
+        OPEN_ROWS.lock().unwrap().insert(open_row("example.folds", 7, &items[0]));
+        assert!(menu_height("example.folds", 7, &items) > closed);
+        assert_eq!(menu_height("example.folds", 8, &items), closed);
     }
 
     #[test]
@@ -1744,6 +1768,10 @@ mod tone {
     /// Phoenix's own primary buttons.
     pub(super) fn control() -> [u32; 4] {
         token("control-primary-background-default", 0x5865_f2ff)
+    }
+    /// What is said more quietly, as an arrow.
+    pub(super) fn muted() -> [u32; 4] {
+        token("text-muted", 0x9495_9cff)
     }
     /// A field's caret: the colour of its text.
     pub(super) fn caret() -> [u32; 4] {
@@ -2272,9 +2300,7 @@ impl Builders {
             Action::ThemeField { .. } => Some(super::theme_editor::commit as super::field::Commit),
             _ => None,
         };
-        // A field that only narrows a list is a search; one whose text is
-        // kept is a line of text.
-        let search = matches!(action, Action::Focus { input: false, .. });
+        let search = matches!(action, Action::Focus { search: true, .. });
         let mut field = controls.field(key, placeholder, commit, search)?;
         Some(self.child_any(child_any, self.column(0.0), &mut field))
     }
@@ -2508,7 +2534,9 @@ impl Builders {
     /// `secret`. `width` is about how wide the field is drawn, which
     /// decides how much of a long text is shown around the caret.
     fn field(&self, key: &'static str, placeholder: &str, secret: bool, input: bool, width: f32) -> Div {
-        self.field_with(key, placeholder, secret, width, Action::Focus { key, input, secret })
+        // A field that only narrows a list is a search; one whose text is
+        // kept is a line of text.
+        self.field_with(key, placeholder, secret, width, Action::Focus { key, input, secret, search: !input })
     }
 
     /// A text field whose click does `action`, which is to focus it.
@@ -2681,6 +2709,16 @@ impl Builders {
                 .fold(line, |line, label| self.child(line, self.tag(label, hsla(0.0, 0.0, 0.5, 0.16))));
             self.child(lines, line)
         })
+    }
+
+    /// A row's words, with a few more in a tag at its end.
+    fn tagged(&self, title: &str, subtitle: &str, tag: &str) -> Div {
+        let words = self.words(title, subtitle);
+        if tag.is_empty() {
+            return words;
+        }
+        self.fill(&words);
+        self.child(self.child(self.row(12.0), words), self.tag(tag, hsla(0.0, 0.0, 0.5, 0.16)))
     }
 
     /// A faint full-width line between rows.
@@ -2858,9 +2896,29 @@ static PLUGIN_COLUMNS: LazyLock<AtomicUsize> = LazyLock::new(|| {
 /// The label and its arrow share one native button. Keep the adjacent
 /// switch outside this hit target so inspecting access never changes it.
 fn disclosure(ui: &Builders, id: &str, title: &str, expanded: bool, action: Action) -> Div {
-    let arrow = if expanded { "⌄" } else { "›" };
+    title_button(ui, id, title, 0.0, action.clone(), |layer| with_arrow(ui, layer, id, expanded, action))
+}
+
+/// `row` with the arrow that says whether what is under it shows, which
+/// does `action` when it is clicked: the arrow Phoenix's dropdowns have,
+/// else as near as text comes, which is not clicked itself.
+fn with_arrow(ui: &Builders, mut row: Div, id: &str, expanded: bool, action: Action) -> Div {
+    let (icon, name, text) = if expanded { ("ChevronSmallDown", "Hide", "⌄") } else { ("ChevronSmallRight", "Show", "›") };
+    let clicked = || (ui.handler(action).cast::<c_void>(), (&raw const HANDLER_VTABLE).cast::<c_void>());
+    // SAFETY: the builders' buffer holds a `Div` of Phoenix's, this runs as
+    // it draws, and a clickable takes the handler a button does.
+    let drawn = unsafe {
+        crate::composer::add_icon(row.as_mut_ptr().cast(), (intern(&format!("{id}-arrow")), name), icon, 20.0, tone::muted().map(f32::from_bits), clicked)
+    };
+    if drawn { row } else { ui.child(row, ui.words(text, "")) }
+}
+
+/// A row's title as a button as wide as there is room, with what `more`
+/// adds at its end. They are drawn `lower` than the button's middle, so
+/// that its outline, which the keyboard gives it, clears what is under them.
+fn title_button(ui: &Builders, id: &str, title: &str, lower: f32, action: Action, more: impl FnOnce(Div) -> Div) -> Div {
     let Some(full) = ui.full_width else {
-        return ui.chip(id, &format!("{title} {arrow}"), false, action);
+        return more(ui.chip(id, title, false, action));
     };
     let mut button = ui.button(id, title, action);
     button.write(full, 1u8);
@@ -2869,6 +2927,7 @@ fn disclosure(ui: &Builders, id: &str, title: &str, expanded: bool, action: Acti
     let layer = ui.row(4.0);
     ui.set_style(&layer, ui.found.position, 1u8);
     ui.set_style(&layer, ui.found.inset, [0u64; 4]);
+    ui.set_style(&layer, ui.found.padding, u64::from((2.0 * lower).to_bits()) << 32);
     ui.paint(&layer, tone::floating());
     // Taffy's Overflow::Hidden, for each axis: a title longer than the row
     // is cut off at its end, not drawn on under what is beside the row.
@@ -2879,8 +2938,29 @@ fn disclosure(ui: &Builders, id: &str, title: &str, expanded: bool, action: Acti
         ui.set_style(&words, overflow, [HIDDEN; 2]);
         ui.set_style(&layer, overflow, [HIDDEN; 2]);
     }
-    let layer = ui.child(layer, words);
-    ui.child(holder, ui.child(layer, ui.words(arrow, "")))
+    ui.child(holder, more(ui.child(layer, words)))
+}
+
+/// The words of a row that opens others: its title, which is what is
+/// clicked, over `subtitle`.
+fn fold_head(ui: &Builders, id: &str, title: &str, subtitle: &str, action: Action) -> Div {
+    if subtitle.is_empty() {
+        return title_button(ui, id, title, 0.0, action, |title| title);
+    }
+    const LOWER: f32 = 4.0;
+    let title = title_button(ui, id, title, LOWER, action, |title| title);
+    let line = ui.text("", subtitle);
+    let head = ui.column(0.0);
+    if let Some(margin) = ui.found.margin {
+        let pixels = |pixels: f32| u64::from(pixels.to_bits()) << 32;
+        // Up over its own empty title, and as near the title as in any row.
+        ui.set_style(&line, margin, pixels(LOWER - 27.0));
+        // The title's button is taller than its line: over the top and the
+        // bottom (the third of four edges), as near them as in any row.
+        ui.set_style(&head, margin, pixels(-4.0 - LOWER));
+        ui.set_style(&head, margin + 0x10, pixels(-2.0));
+    }
+    ui.child(ui.child(head, title), line)
 }
 
 fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
@@ -2989,46 +3069,44 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
         format!("protonncord-citem-{plugin}-{channel}")
     };
     match item {
-        PageItem::Text { title, subtitle } | PageItem::Section { title, subtitle } => ui.words(title, subtitle),
+        PageItem::Section { title, subtitle } => ui.words(title, subtitle),
+        PageItem::Text { title, subtitle, look } => ui.tagged(title, subtitle, &look.tag),
         PageItem::Button { title, subtitle, .. } if !running => ui.words(title, subtitle),
-        PageItem::Button {
-            id,
-            title,
-            subtitle,
-            label,
-        } => ui.action_row(
-            &format!("{prefix}-{id}"),
-            title,
-            subtitle,
-            label,
-            action(id),
-        ),
-        PageItem::Switch {
-            id,
-            title,
-            subtitle,
-            checked,
-        } => ui.switch(
-            &format!("{prefix}-{id}"),
-            title,
-            subtitle,
-            *checked,
-            action(id),
-        ),
-        // With nobody to send it to, an input says what it holds.
-        PageItem::Input { title, subtitle, value, secret, .. } if !running => {
-            ui.words(title, if value.is_empty() || *secret { subtitle } else { value })
+        PageItem::Button { id, title, subtitle, label, .. } => {
+            ui.action_row(&format!("{prefix}-{id}"), title, subtitle, label, action(id))
         }
-        // A field and a dropdown stand beside their words, as a switch does.
-        PageItem::Input { id, title, subtitle, secret, .. } => {
+        PageItem::Switch { id, title, subtitle, checked, look } => {
+            let words = ui.tagged(title, subtitle, &look.tag);
+            ui.fill(&words);
+            ui.child(ui.child(ui.row(16.0), words), ui.toggle(&format!("{prefix}-{id}"), *checked, action(id)))
+        }
+        // With nobody to send it to, an input says what it holds.
+        PageItem::Input { title, subtitle, value, secret, look, .. } if !running => match value.as_str() {
+            _ if look.search => ui.small(&look.hint),
+            value => ui.words(title, if value.is_empty() || *secret { subtitle } else { value }),
+        },
+        // A field and a dropdown stand beside their words, as a switch does;
+        // a field with none is as wide as the page.
+        PageItem::Input { id, title, subtitle, secret, look, .. } => {
             let key = intern(&super::input_key(plugin, channel, id));
-            let field = ui.field(key, if *secret { "Paste it here" } else { "Type here" }, *secret, true, control_width(channel));
-            ui.fixed(&field, control_width(channel));
+            let hint = match look.hint.as_str() {
+                "" if look.search => "Search",
+                "" if *secret => "Paste it here",
+                "" => "Type here",
+                hint => hint,
+            };
+            let alone = title.is_empty() && subtitle.is_empty();
+            let width = if alone { page_width(channel) } else { control_width(channel) };
+            let field = ui.field_with(key, hint, *secret, width, Action::Focus { key, input: true, secret: *secret, search: look.search });
+            if alone {
+                return field;
+            }
+            ui.fixed(&field, width);
             let words = ui.words(title, subtitle);
             ui.fill(&words);
             ui.child(ui.child(ui.row(16.0), words), field)
         }
-        PageItem::Choice { id, title, subtitle, options, chosen } => {
+        PageItem::Choice { id, title, subtitle, options, chosen, .. } => {
             // Taffy's JustifyContent::FlexEnd.
             const END: u8 = 3;
             let choose = |index: usize| Action::PluginChoice { plugin, channel, item: id.clone(), index: index as u8 };
@@ -3058,8 +3136,7 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
                     let line = chips.into_iter().fold(line, |line, (_, chip)| ui.child(line, chip));
                     return ui.child(ui.child(ui.row(16.0), words), line);
                 }
-                let width = if channel == 0 { TAGS_WIDTH } else { MENU_WIDTH - 76.0 };
-                return ui.child(ui.child(ui.column(10.0), words), ui.chip_lines(chips, width));
+                return ui.child(ui.child(ui.column(10.0), words), ui.chip_lines(chips, page_width(channel)));
             };
             ui.fill(&words);
             let row = ui.child(ui.child(ui.row(16.0), words), button);
@@ -3074,6 +3151,97 @@ fn page_item(ui: &Builders, plugin: &'static str, channel: u64, item: &super::Pa
             }
         }
     }
+}
+
+/// How wide a row of a plugin's page or, for a composer menu's `channel`,
+/// of its dialog is.
+fn page_width(channel: u64) -> f32 {
+    if channel == 0 { TAGS_WIDTH } else { MENU_WIDTH - 76.0 }
+}
+
+/// A row others fold away under: its plugin, the composer menu's channel
+/// (0 on the plugin's page), and its ID, or its title if it has none.
+type OpenRow = (&'static str, u64, String);
+
+/// The rows whose folded rows show, until Discord closes.
+static OPEN_ROWS: LazyLock<Mutex<HashSet<OpenRow>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn open_row(plugin: &'static str, channel: u64, item: &super::PageItem) -> OpenRow {
+    use super::PageItem;
+    let name = match item {
+        PageItem::Text { title, .. } | PageItem::Section { title, .. } => title,
+        PageItem::Button { id, .. } | PageItem::Switch { id, .. } | PageItem::Input { id, .. } | PageItem::Choice { id, .. } => id,
+    };
+    (plugin, channel, name.clone())
+}
+
+fn is_unfolded(row: &OpenRow) -> bool {
+    OPEN_ROWS.lock().unwrap_or_else(PoisonError::into_inner).contains(row)
+}
+
+/// `items` each with the rows folded away under it. One with nothing above
+/// it to fold under is a row like any other.
+fn folds(items: &[super::PageItem]) -> Vec<(&super::PageItem, &[super::PageItem])> {
+    let mut rows = Vec::new();
+    let mut rest = items;
+    while let Some((item, after)) = rest.split_first() {
+        let (under, after) = after.split_at(after.iter().take_while(|item| item.is_under()).count());
+        rows.push((item, under));
+        rest = after;
+    }
+    rows
+}
+
+/// The rows of a card of a plugin's page or menu: each of `items`, those
+/// folded under another only while it is open.
+fn page_rows(ui: &Builders, plugin: &'static str, channel: u64, items: &[super::PageItem], running: bool) -> Vec<Div> {
+    folds(items)
+        .into_iter()
+        .map(|(item, under)| {
+            if under.is_empty() { page_item(ui, plugin, channel, item, running) } else { folding_row(ui, plugin, channel, item, under, running) }
+        })
+        .collect()
+}
+
+/// A row that `under` folds away beneath: its title is a button that opens
+/// and closes them, beside its own control. Open, they stand in a panel of
+/// their own under it.
+fn folding_row(ui: &Builders, plugin: &'static str, channel: u64, item: &super::PageItem, under: &[super::PageItem], running: bool) -> Div {
+    use super::PageItem;
+    let row = open_row(plugin, channel, item);
+    let open = is_unfolded(&row);
+    let id = format!("protonncord-fold-{plugin}-{channel}-{}", row.2);
+    let (title, subtitle, tag) = match item {
+        PageItem::Text { title, subtitle, look } | PageItem::Switch { title, subtitle, look, .. } => (title, subtitle, look.tag.as_str()),
+        PageItem::Section { title, subtitle }
+        | PageItem::Button { title, subtitle, .. }
+        | PageItem::Input { title, subtitle, .. }
+        | PageItem::Choice { title, subtitle, .. } => (title, subtitle, ""),
+    };
+    let head = fold_head(ui, &id, title, subtitle, Action::Unfold(row.clone()));
+    ui.fill(&head);
+    let line = ui.child(ui.row(16.0), head);
+    let end = ui.row(8.0);
+    let end = if tag.is_empty() { end } else { ui.child(end, ui.tag(tag, hsla(0.0, 0.0, 0.5, 0.16))) };
+    let line = ui.child(line, with_arrow(ui, end, &id, open, Action::Unfold(row)));
+    let send = |id: &str| Action::PluginItem { plugin, channel, item: id.to_owned() };
+    let line = match item {
+        PageItem::Switch { id: own, checked, .. } => ui.child(line, ui.toggle(&format!("{id}-switch"), *checked, send(own))),
+        PageItem::Button { id: own, label, .. } if running => {
+            let button = ui.button(&format!("{id}-button"), label, send(own));
+            ui.child(line, ui.child_button(ui.map(ui.flex, ui.div()), button))
+        }
+        _ => line,
+    };
+    if !open {
+        return line;
+    }
+    let panel = ui.column(8.0);
+    ui.set_edges(&panel, ui.found.corner_radii, 8.0);
+    ui.set_edges(&panel, ui.found.padding, 12.0);
+    ui.paint(&panel, hsla(0.0, 0.0, 0.5, 0.075));
+    let rows = under.iter().map(|item| page_item(ui, plugin, channel, item, running)).collect();
+    ui.child(ui.child(ui.column(10.0), line), lined(ui, panel, rows))
 }
 
 /// How tall an option in a dropdown's list is: a small button.
@@ -3505,7 +3673,7 @@ fn groups(items: &[super::PageItem]) -> Vec<Group<'_>> {
             Some(_) => rows.iter().take_while(|item| !is_section(item)).count(),
             None => {
                 let text = is_text(first);
-                rows.iter().take_while(|item| !is_section(item) && is_text(item) == text).count()
+                rows.iter().take_while(|item| !is_section(item) && (item.is_under() || is_text(item) == text)).count()
             }
         };
         let (group, after) = rows.split_at(length);
@@ -3629,6 +3797,11 @@ fn problem_card(ui: &Builders, (title, line, colour): (&str, String, [u32; 4])) 
 /// Plugin controls stay in the same place whether the plugin is running
 /// or disabled. Permissions and metadata follow the settings.
 fn plugin_section(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>) -> Div {
+    plugin_section_on(ui, heading, rows, hsla(0.0, 0.0, 0.5, 0.075))
+}
+
+/// [`plugin_section`] with its rows on `ground`.
+fn plugin_section_on(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>, ground: [u32; 4]) -> Div {
     let mut block = ui.column(10.0);
     if let Some((title, detail)) = heading {
         block = ui.child(block, ui.words(title, detail));
@@ -3639,7 +3812,7 @@ fn plugin_section(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>) 
     let panel = ui.column(8.0);
     ui.set_edges(&panel, ui.found.corner_radii, 10.0);
     ui.set_edges(&panel, ui.found.padding, 12.0);
-    ui.paint(&panel, hsla(0.0, 0.0, 0.5, 0.075));
+    ui.paint(&panel, ground);
     ui.child(block, lined(ui, panel, rows))
 }
 
@@ -3725,9 +3898,11 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         }
         return root.with(info);
     }
+    // What opens the rows under it is a button with a cover over its face,
+    // which takes a solid ground; every card of the page then has the same.
+    let ground = if items.iter().any(super::PageItem::is_under) { tone::floating() } else { hsla(0.0, 0.0, 0.5, 0.075) };
     for (heading, rows) in groups(&items) {
-        let rows = rows.iter().map(|item| page_item(ui, id, 0, item, running)).collect();
-        root = root.with(plugin_section(ui, heading, rows));
+        root = root.with(plugin_section_on(ui, heading, page_rows(ui, id, 0, rows, running), ground));
     }
     // The keys it has, while it runs: what each does beside its chord.
     if !shortcuts.is_empty() {
@@ -3945,9 +4120,9 @@ pub(crate) fn render(output: *mut RawAnyElement) -> bool {
 /// How wide a composer menu's dialog is.
 const MENU_WIDTH: f32 = 480.0;
 
-/// About how tall `items` come out as a composer menu's dialog: where it
-/// cannot scroll, this decides where the dialog goes.
-fn menu_height(items: &[super::PageItem]) -> f32 {
+/// About how tall `items` come out as `plugin`'s composer menu's dialog in
+/// `channel`: where it cannot scroll, this decides where the dialog goes.
+fn menu_height(plugin: &'static str, channel: u64, items: &[super::PageItem]) -> f32 {
     use super::PageItem;
     /// A row, and a second line under it where its words run past one.
     const ROW: f32 = 44.0;
@@ -3957,6 +4132,13 @@ fn menu_height(items: &[super::PageItem]) -> f32 {
     let mut height = 40.0 + 44.0;
     for (heading, rows) in groups(items) {
         height += 16.0 + if heading.is_some() { 32.0 } else { 0.0 };
+        let rows: Vec<&PageItem> = folds(rows)
+            .into_iter()
+            .flat_map(|(item, under)| {
+                let under = if is_unfolded(&open_row(plugin, channel, item)) { under } else { &[] };
+                std::iter::once(item).chain(under)
+            })
+            .collect();
         if rows.is_empty() {
             continue;
         }
@@ -4100,7 +4282,7 @@ pub(crate) fn wrap_composer_panel(
     // Where the dialog starts: with its rows as they are while no dropdown
     // is open, it is in the window's middle. An open dropdown's list makes
     // it longer downwards, so the dropdown stays under the mouse.
-    let top = ((height - menu_height(items)) / 2.0).max(MARGIN);
+    let top = ((height - menu_height(plugin_id, channel, items)) / 2.0).max(MARGIN);
     let panel = ui.column(16.0);
     ui.size(&panel, Some(MENU_WIDTH), None);
     // The heading and Close stay; the rows under them scroll in what the
@@ -4125,7 +4307,7 @@ pub(crate) fn wrap_composer_panel(
     );
     let panel = ui.child(panel, ui.header(title, subtitle, close));
     for (heading, group) in groups(items) {
-        let group = group.iter().map(|item| page_item(ui, plugin_id, channel, item, true)).collect();
+        let group = page_rows(ui, plugin_id, channel, group, true);
         rows = ui.child(rows, section(ui, heading, group));
     }
     let panel = ui.child(panel, rows);

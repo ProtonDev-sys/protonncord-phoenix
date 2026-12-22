@@ -2,10 +2,7 @@
 //! host's `Desktop::start`, told the code block as a document of its own,
 //! and asked what may follow the caret.
 
-use crate::{
-    blocks::Language,
-    words::Kind,
-};
+use crate::{blocks::Language, words::Kind};
 use protoncord_phoenix_api::{Host, LogLevel, NOT_FOUND, Process, Run, Status, TIMEOUT};
 use serde_json::{Value, json};
 use std::{
@@ -16,7 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How a language server is started: by the program under `run`, with
@@ -32,6 +29,14 @@ pub struct Spec {
     pub initialization: Value,
 }
 
+impl Spec {
+    /// The server's name, which is not always its program's: many are run
+    /// by `node`.
+    pub fn name(&self) -> &str {
+        self.key.strip_prefix("added:").unwrap_or(&self.key)
+    }
+}
+
 /// A language server the plugin knows how to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Server {
@@ -43,6 +48,18 @@ pub enum Server {
 }
 
 impl Server {
+    pub const ALL: [Self; 5] = [Self::LuauLsp, Self::Clangd, Self::Pyright, Self::TypeScript, Self::RustAnalyzer];
+
+    /// The one whose program is `program`.
+    pub fn named(program: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|server| server.program() == program)
+    }
+
+    /// The languages it is for.
+    pub fn languages(self) -> impl Iterator<Item = Language> {
+        Language::ALL.into_iter().filter(move |language| Self::of(*language) == Some(self))
+    }
+
     pub fn of(language: Language) -> Option<Self> {
         match language {
             Language::Luau => Some(Self::LuauLsp),
@@ -73,15 +90,6 @@ impl Server {
             arguments: self.arguments(folder),
             builtin: Some(self),
             initialization: self.initialization(language),
-        }
-    }
-
-    /// How to get it when the plugin cannot install it itself.
-    pub fn how_to_get(self) -> &'static str {
-        match self {
-            Self::Pyright => "npm install -g pyright",
-            Self::TypeScript => "npm install -g typescript typescript-language-server",
-            _ => "",
         }
     }
 
@@ -283,6 +291,9 @@ pub fn uri(path: &Path) -> String {
     out
 }
 
+/// What is told when a server is ready, or has ended by itself.
+pub type Changed = Box<dyn Fn(&Running) + Send + Sync>;
+
 /// A language server running for the plugin.
 pub struct Running {
     pub spec: Spec,
@@ -294,19 +305,24 @@ pub struct Running {
     /// The documents it was shown, by URI: the version and text last sent.
     documents: Mutex<HashMap<String, (i64, String)>>,
     host: Host,
+    started: Instant,
+    used: Mutex<Instant>,
+    changed: Changed,
 }
 
 impl Running {
     /// Starts the server and has it set itself up on a thread of its own.
-    /// `NOT_FOUND` when it is not installed.
-    pub fn start(host: Host, spec: Spec) -> Result<Arc<Self>, Status> {
+    /// `NOT_FOUND` when it is not installed. `changed` is called on threads
+    /// of its own, when it is ready and when it ends without
+    /// [`Running::stop`].
+    pub fn start(host: Host, spec: Spec, changed: Changed) -> Result<Arc<Self>, Status> {
         let folder = host.data_dir()?;
         let scratch = folder.join("scratch");
         let _ = std::fs::create_dir_all(&scratch);
         let arguments: Vec<&str> = spec.arguments.iter().map(String::as_str).collect();
         let process = host.desktop()?.start(&Run::new(&spec.program, &arguments))?;
         let initialization = spec.initialization.clone();
-        let program = spec.program.clone();
+        let name = spec.name().to_owned();
         let running = Arc::new(Self {
             spec,
             process,
@@ -316,6 +332,9 @@ impl Running {
             alive: AtomicBool::new(true),
             documents: Mutex::new(HashMap::new()),
             host,
+            started: Instant::now(),
+            used: Mutex::new(Instant::now()),
+            changed,
         });
         let reading = Arc::clone(&running);
         let _ = std::thread::Builder::new().name("tab-complete-lsp-read".into()).spawn(move || reading.read_loop());
@@ -342,11 +361,12 @@ impl Running {
                 Some(_) => {
                     starting.notify("initialized", json!({}));
                     starting.ready.store(true, Ordering::Release);
-                    starting.host.log(LogLevel::INFO, &format!("{program} is ready"));
+                    starting.host.log(LogLevel::INFO, &format!("{name} is ready"));
+                    (starting.changed)(&starting);
                 }
                 None => {
-                    starting.host.log(LogLevel::WARN, &format!("{program} did not start"));
-                    starting.stop();
+                    starting.host.log(LogLevel::WARN, &format!("{name} did not start"));
+                    starting.ended();
                 }
             }
         });
@@ -361,12 +381,42 @@ impl Running {
         self.alive.load(Ordering::Acquire)
     }
 
+    /// Whether it got as far as being ready, whether or not it still is.
+    pub fn was_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// When it was last asked for.
+    pub fn used(&self) -> Instant {
+        *self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// It is asked for now.
+    pub fn touch(&self) {
+        *self.used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
     pub fn stop(&self) {
         if self.alive.swap(false, Ordering::AcqRel) {
             let _ = self.process.write(&frame(&json!({ "jsonrpc": "2.0", "method": "exit" })));
             self.process.end();
         }
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// It ended by itself, or never answered: told once, unless it was
+    /// stopped.
+    fn ended(&self) {
+        let told = self.alive.swap(false, Ordering::AcqRel);
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        if told {
+            self.process.end();
+            (self.changed)(self);
+        }
     }
 
     fn read_loop(self: Arc<Self>) {
@@ -382,12 +432,11 @@ impl Running {
                 Err(TIMEOUT) => {}
                 Err(status) => {
                     if status != NOT_FOUND {
-                        self.host.log(LogLevel::WARN, &format!("{} could not be read: status {status}", self.spec.program));
+                        self.host.log(LogLevel::WARN, &format!("{} could not be read: status {status}", self.spec.name()));
                     } else {
-                        self.host.log(LogLevel::INFO, &format!("{} ended", self.spec.program));
+                        self.host.log(LogLevel::INFO, &format!("{} ended", self.spec.name()));
                     }
-                    self.alive.store(false, Ordering::Release);
-                    self.waiting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                    self.ended();
                     return;
                 }
             }
@@ -423,10 +472,9 @@ impl Running {
         }
     }
 
+    /// To one that has ended it goes nowhere: reading from it tells.
     fn send(&self, message: &Value) {
-        if self.process.write(&frame(message)).is_err() {
-            self.alive.store(false, Ordering::Release);
-        }
+        let _ = self.process.write(&frame(message));
     }
 
     fn notify(&self, method: &str, params: Value) {
