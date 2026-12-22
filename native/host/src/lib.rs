@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 mod actions;
+mod ahead;
 mod backdrop;
 mod blocked_messages;
 mod channels;
@@ -191,7 +192,7 @@ extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_voi
 
 fn initialize(module: HINSTANCE) {
     MODULE.store(module as usize, Ordering::Release);
-    if INITIALIZED.swap(true, Ordering::AcqRel) {
+    if INITIALIZED.swap(true, Ordering::AcqRel) || ahead::in_launcher() {
         return;
     }
     timeline::step("loaded");
@@ -389,6 +390,7 @@ fn run() -> io::Result<()> {
     let window = window::wait_for_main_window();
     logger.line("host", "INFO", "Phoenix main window is ready");
     drop_watch::watch();
+    ahead::watch();
     startup::notify();
     shortcuts::watch_restart();
     settings::watch_themes();

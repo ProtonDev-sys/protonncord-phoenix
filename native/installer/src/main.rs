@@ -4,8 +4,9 @@
 //! Run by itself it asks before doing anything. `--quiet` installs
 //! without a window, still asking Windows for an administrator if the
 //! route needs one; `--update` is what the launcher runs for an update the
-//! host downloaded, and never asks for anything. `--uninstall` is what
-//! Windows' list of installed apps runs.
+//! host downloaded, and never asks for anything; `--prepare` is what the
+//! host runs first, while Discord is open, and changes nothing in use.
+//! `--uninstall` is what Windows' list of installed apps runs.
 
 #![windows_subsystem = "windows"]
 
@@ -163,7 +164,9 @@ fn install_asking() -> Result<(), String> {
         Some(1) => return uninstall_asking(&places),
         _ => return Ok(()),
     }
-    install::apply(&payload, &places, Options { route: Route::Ask, approve: false })?;
+    let folder = install::apply(&payload, &places, Options { route: Route::Ask, approve: false })?;
+    // While the user reads the next dialog.
+    let _ = install::look_ahead(&folder, &places);
     list(&places, version)?;
     let heading = format!("ProtonnCord {version} is installed");
     let (text, start) = if install::running(&places) {
@@ -226,7 +229,7 @@ fn from_a_copy(arguments: &[String]) -> Option<Result<(), String>> {
 fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
     if let Some(unknown) = arguments.iter().find(|argument| {
-        !["--quiet", "--update", "--uninstall", "--no-self-update"].contains(&argument.as_str())
+        !["--quiet", "--update", "--prepare", "--uninstall", "--no-self-update"].contains(&argument.as_str())
     }) {
         return Err(format!("{unknown} is not something this setup program understands."));
     }
@@ -242,6 +245,9 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
             uninstall_asking(&places)
         };
         return res.map(|()| ExitCode::SUCCESS);
+    }
+    if has("--prepare") {
+        return install::prepare(&payload()?, &Places::standard()?).map(|()| ExitCode::SUCCESS);
     }
     if !has("--update")
         && !has("--no-self-update")
@@ -261,7 +267,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
-    let silent = arguments.iter().any(|argument| argument == "--quiet" || argument == "--update");
+    let silent = arguments.iter().any(|argument| ["--quiet", "--update", "--prepare"].contains(&argument.as_str()));
     match run(&arguments) {
         Ok(code) => code,
         Err(error) => {

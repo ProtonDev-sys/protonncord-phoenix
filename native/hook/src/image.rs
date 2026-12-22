@@ -23,7 +23,7 @@ use std::ffi::c_void;
 #[cfg(windows)]
 use windows_sys::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
-    LibraryLoader::GetModuleHandleW,
+    LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, GetModuleHandleW, LoadLibraryExW},
     Memory::{PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect},
     Threading::GetCurrentProcess,
 };
@@ -292,6 +292,23 @@ impl Image {
             return Err("the executable module is not mapped".into());
         }
         // SAFETY: the loader mapped a valid image at this base.
+        unsafe { Self::at(base) }
+    }
+
+    /// The executable at `path`, mapped as the loader maps one but never
+    /// run, for looking at a build other than this process's. It stays
+    /// mapped for the rest of the process.
+    #[cfg(windows)]
+    pub fn map(path: &Path) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the path ends with a zero. With this flag nothing of the
+        // module is run and nothing it imports is loaded.
+        let base = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES) } as usize;
+        if base == 0 {
+            return Err(format!("cannot map {}: {}", path.display(), std::io::Error::last_os_error()));
+        }
+        // SAFETY: the loader mapped the image there, and nothing unloads it.
         unsafe { Self::at(base) }
     }
 

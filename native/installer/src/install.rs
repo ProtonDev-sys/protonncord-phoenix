@@ -22,6 +22,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LAUNCHER: &str = "protoncordw.exe";
 /// The console tool of a runtime, which sets the route up.
 const TOOL: &str = "protoncord.exe";
+/// The library a runtime is: what the launcher loads into Discord.
+const HOST: &str = "protoncord_phoenix_host.dll";
 /// The setup program's own copy, which uninstalls.
 pub const SETUP: &str = "ProtonnCord-Setup.exe";
 
@@ -144,10 +146,11 @@ fn replace_program(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     replace(destination, bytes)
 }
 
-/// Installs the runtime of `payload` and makes it the one in use.
-fn runtime(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
+/// Puts the files of `payload`'s runtime in their folder and returns it.
+/// Nothing uses them until `current` names it.
+fn runtime_files(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
     let files = payload.runtime();
-    for needed in [TOOL, LAUNCHER, "protoncord_phoenix_host.dll", "protoncord-plugin.exe"] {
+    for needed in [TOOL, LAUNCHER, HOST, "protoncord-plugin.exe"] {
         if !files.iter().any(|(name, _)| *name == needed) {
             return Err(format!("this setup program has no {needed}"));
         }
@@ -171,11 +174,40 @@ fn runtime(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
     }
     let version = folder.join("version");
     replace(&version, payload.version.as_bytes()).map_err(|error| told("write", &version, error))?;
+    Ok(folder)
+}
+
+/// Installs the runtime of `payload` and makes it the one in use.
+fn runtime(payload: &Payload, places: &Places) -> Result<PathBuf, String> {
+    let folder = runtime_files(payload, places)?;
     let launcher = payload.runtime().into_iter().find(|(file, _)| *file == LAUNCHER).expect("checked above").1;
     replace_program(&places.route(), launcher).map_err(|error| told("write", &places.route(), error))?;
     // Last, once everything it names is there.
-    replace(&places.current(), name.as_bytes()).map_err(|error| told("write", &places.current(), error))?;
+    let name = folder.file_name().expect("a runtime's folder is named").as_encoded_bytes();
+    replace(&places.current(), name).map_err(|error| told("write", &places.current(), error))?;
     Ok(folder)
+}
+
+/// Does ahead what an update can have done while Discord still runs: puts
+/// the runtime's files where they go, without using them yet, and has it
+/// look at the Discord installed, so that the first start with this version
+/// need not. Installing it later finds both done.
+pub fn prepare(payload: &Payload, places: &Places) -> Result<(), String> {
+    let folder = runtime_files(payload, places)?;
+    let looked = look_ahead(&folder, places)?.wait().map_err(|error| error.to_string())?;
+    looked.success().then_some(()).ok_or_else(|| "Discord could not be looked at ahead of its next start".into())
+}
+
+/// Starts the runtime in `folder` looking at the Discord installed. It
+/// takes about a second, and nothing depends on it.
+pub fn look_ahead(folder: &Path, places: &Places) -> Result<std::process::Child, String> {
+    let tool = folder.join(TOOL);
+    Command::new(&tool)
+        .arg("--prepare")
+        .args([&folder.join(HOST), &places.phoenix])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| told("start", &tool, error))
 }
 
 fn object(text: &[u8], what: &str) -> Result<Map<String, Value>, String> {

@@ -145,12 +145,31 @@ fn timeline(home: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Has the launcher look at Phoenix ahead of its first start in `home`, as
+/// an update of Discord or of ProtonnCord does.
+fn look_ahead(home: &Path) -> Result {
+    let clock = Instant::now();
+    let release = files::release();
+    let status = Command::new(release.join("protoncord.exe"))
+        .arg("--prepare")
+        .args([release.join("protoncord_phoenix_host.dll"), files::phoenix()?])
+        .env("PROTONCORD_HOME", home)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("the launcher could not look at Phoenix ahead: {status}"));
+    }
+    println!("looked at Phoenix ahead of its first start in {} ms", clock.elapsed().as_millis());
+    Ok(())
+}
+
 /// Times how long Phoenix takes to show its window, started directly and
-/// through ProtonnCord. The first start of each fills the caches and is not
-/// counted.
+/// through ProtonnCord. The first start of each fills Phoenix's own caches
+/// and is not counted; ProtonnCord's must have been filled ahead of it.
 pub fn startup_time(runs: usize) -> Result {
     files::build()?;
     let home = files::test_home("startup-time")?;
+    look_ahead(&home)?;
     let mut results = With::BOTH.map(|with| (with, Vec::new()));
     for run in 0..=runs {
         for (with, times) in &mut results {
@@ -164,8 +183,12 @@ pub fn startup_time(runs: usize) -> Result {
             shown?;
             println!("run {run} {}: {elapsed} ms{}", with.name(), if run == 0 { ", not counted" } else { "" });
             if *with == With::ProtonnCord {
-                for line in timeline(&home) {
+                let timeline = timeline(&home);
+                for line in &timeline {
                     println!("    {line}");
+                }
+                if !timeline.iter().any(|line| line.contains("(Verified cache:") && line.contains(" 0 searches ")) {
+                    return Err("a start had to search Phoenix, though it was looked at ahead".into());
                 }
             }
             if run > 0 {

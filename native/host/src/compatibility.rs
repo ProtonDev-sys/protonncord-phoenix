@@ -43,12 +43,9 @@ pub(crate) struct Build {
 }
 
 impl Build {
-    pub(crate) fn running(image: &Image) -> Self {
-        Self::identify(
-            image.build(),
-            std::env::current_exe().ok().as_deref(),
-            crate::module_path().as_deref(),
-        )
+    /// The build `image` is, read from the file `phoenix`.
+    pub(crate) fn of(image: &Image, phoenix: Option<&Path>) -> Self {
+        Self::identify(image.build(), phoenix, crate::module_path().as_deref())
     }
 
     fn identify(header: (u32, u32, u32), phoenix: Option<&Path>, host: Option<&Path>) -> Self {
@@ -58,9 +55,13 @@ impl Build {
         for path in [phoenix, host] {
             // Include the actual channel and version directory. Do not store
             // local paths, or hash two entire binaries on every startup.
+            // Windows names one file in either case, and a build looked at
+            // ahead is not always named as Discord's launcher names it.
             digest.update([0]);
             if let Some(path) = path {
-                digest.update(path.as_os_str().as_encoded_bytes());
+                let path = path.as_os_str().to_ascii_lowercase();
+                let path = path.as_encoded_bytes();
+                digest.update(path.strip_prefix(br"\\?\").unwrap_or(path));
             }
             let identity = path
                 .and_then(|p| fs::metadata(p).ok())
@@ -227,7 +228,7 @@ mod tests {
     #[test]
     fn identity_is_for_the_running_channel_and_both_binaries() {
         let root = std::env::temp_dir().join(format!("pc-build-id-{}", std::process::id()));
-        let stable = root.join("Discord/phoenix-2.0.10/Discord.exe");
+        let stable = root.join(r"Discord\phoenix-2.0.10\Discord.exe");
         let ptb = root.join("DiscordPTB/phoenix-2.0.10/Discord.exe");
         let newer = root.join("Discord/phoenix-2.0.11/Discord.exe");
         let host = root.join("host.dll");
@@ -240,6 +241,9 @@ mod tests {
         assert!(first.cacheable);
         assert_eq!(first.label, "Discord 2.0.10");
         assert_eq!(first.id, build(&stable).id);
+        let named_otherwise = root.join(r"discord\Phoenix-2.0.10\DISCORD.exe");
+        assert_eq!(first.id, build(&named_otherwise).id);
+        assert_eq!(first.id, build(&PathBuf::from(format!(r"\\?\{}", stable.display()))).id);
         assert_ne!(first.id, build(&ptb).id);
         assert_eq!(build(&ptb).label, "Discord PTB 2.0.10");
         assert_ne!(first.id, build(&newer).id);

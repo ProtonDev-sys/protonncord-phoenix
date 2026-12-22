@@ -1158,21 +1158,18 @@ fn find_subtitle(image: &Image) -> Vec<Site> {
     vec![subtitle_site(image)]
 }
 
-/// That the cached site is a function's start; installing reads its
-/// layout.
+fn subtitle_layout(image: &Image, line: usize) -> Result<SubtitleLayout, String> {
+    let body = crate::code::function(image, line).ok_or("the function drawing the line under a name is not where it was")?;
+    subtitle_layout_of(&body, &loaders(image, LISTENING)).ok_or_else(|| "the line's layout was not read".into())
+}
+
 fn check_subtitle(image: &Image, sites: &[usize]) -> Result<(), String> {
-    match image.function(sites[0]) {
-        Some((start, _)) if start == sites[0] => Ok(()),
-        _ => Err("the function drawing the line under a name is not where it was".into()),
-    }
+    subtitle_layout(image, sites[0]).map(drop)
 }
 
 /// Nothing is hooked: the layout is kept for the lines the host makes.
 unsafe fn install_subtitle(image: &Image, sites: &[usize]) -> Result<(), String> {
-    let wording = loaders(image, LISTENING);
-    let body = crate::code::function(image, sites[0]).ok_or("the line's function is unreadable")?;
-    let layout = subtitle_layout_of(&body, &wording).ok_or("the line's layout was not read")?;
-    let _ = SUBTITLE_LAYOUT.set(layout);
+    let _ = SUBTITLE_LAYOUT.set(subtitle_layout(image, sites[0])?);
     Ok(())
 }
 

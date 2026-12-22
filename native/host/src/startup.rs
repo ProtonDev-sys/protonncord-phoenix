@@ -168,7 +168,7 @@ pub(crate) fn site_status(site: SiteKind) -> Result<(), String> {
 pub(crate) fn prepare() -> crash_guard::Mode {
     let result = std::panic::catch_unwind(|| {
         let image = Image::main_module()?;
-        let build = BUILD.get_or_init(|| Build::running(&image));
+        let build = BUILD.get_or_init(|| Build::of(&image, std::env::current_exe().ok().as_deref()));
         crate::timeline::step("identified");
         if crash_guard::begin(&image, &build.id) == crash_guard::Mode::Off {
             return Ok(None);
@@ -565,13 +565,42 @@ pub(crate) unsafe fn guarded<T>(
     })
 }
 
+/// What the record of a build's sites is for: the build, and the hooks
+/// they were found for.
+fn cache_key(build: &Build, ui: UiFeatures) -> String {
+    format!("{}-{}{}{}", build.id, u8::from(ui.messaging), u8::from(ui.translation), u8::from(ui.theme))
+}
+
+/// Finds and checks in the Phoenix at `phoenix`, which is not running, all
+/// that its first start would, and keeps it for that start.
+pub(crate) fn look_at(phoenix: &std::path::Path) -> Result<(), String> {
+    let image = Image::map(phoenix)?;
+    let build = Build::of(&image, Some(phoenix));
+    if !build.cacheable {
+        return Err("the build cannot be told from another".into());
+    }
+    let local = crate::local_directory().map_err(|error| error.to_string())?;
+    let (ui, path) = (UiFeatures::ALL, Record::Sites.path(&local, &build.id));
+    let key = cache_key(&build, ui);
+    if sites::load(&path, &image, &key).is_ok() {
+        return Ok(());
+    }
+    let _index = sites::index(&image, ui);
+    let sites = Sites::find(&image, ui);
+    image.remember(protoncord_hook::Answers::default());
+    let _decoded = crate::code::keep_decoded();
+    let checks = Plans::new(&image, &sites, ui).checks();
+    let text = sites::format(&image, &key, &sites, &checks).ok_or("what was found cannot be kept")?;
+    compatibility::write(&path, text.as_bytes()).map_err(|error| error.to_string())
+}
+
 fn run(image: Image, build: &Build) -> Result<Report, String> {
     let start = Instant::now();
     let ui = UiFeatures::ALL;
     let _ = SELECTED.set(ui);
     let local = crate::local_directory().ok().filter(|_| build.cacheable);
     let path = local.as_ref().map(|root| Record::Sites.path(root, &build.id));
-    let key = format!("{}-{}{}{}", build.id, u8::from(ui.messaging), u8::from(ui.translation), u8::from(ui.theme));
+    let key = cache_key(build, ui);
     let mut cache = CacheStatus::Uncached;
     // Until everything is installed: the installs ask for the functions the
     // checks did.

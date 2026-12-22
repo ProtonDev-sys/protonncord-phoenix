@@ -1,0 +1,110 @@
+//! Looks at a Discord build before it is first started.
+//!
+//! A build's first start searches the whole of it for what ProtonnCord
+//! needs, on Phoenix's main thread and before its window. But an update of
+//! Discord lies on the disk for a while before it runs. So while Discord is
+//! open, the build its launcher will start next is searched by a process of
+//! its own, `protoncordw --prepare`, and what it finds is kept where that
+//! build's first start looks. That start then checks it as any other does.
+//! An update of ProtonnCord does the same for the Discord installed (see
+//! [`crate::update`]).
+//!
+//! Nothing here is needed for anything to work: a build that was not looked
+//! at ahead is searched when it starts.
+
+use protoncord_hook::location;
+use std::{
+    os::windows::{ffi::{OsStrExt, OsStringExt}, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification, FindFirstChangeNotificationW,
+    },
+    System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, INFINITE, WaitForSingleObject},
+};
+
+/// The argument that has the launcher look at a build.
+const ARGUMENT: &str = "--prepare";
+/// The launchers, by either name. They load this library only to look at a
+/// build, and there is nothing in them for it to change.
+const LAUNCHERS: [&str; 2] = ["protoncordw.exe", "protoncord.exe"];
+/// How long after Discord started, and after its install state changed, the
+/// next build is looked for: neither is slowed down, nor read half-written.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// Whether this process is a launcher, not a Phoenix.
+pub(crate) fn in_launcher() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|image| image.file_name().is_some_and(|name| LAUNCHERS.iter().any(|launcher| name.eq_ignore_ascii_case(launcher))))
+}
+
+/// Looks at the Phoenix executable whose path is the `length` characters at
+/// `path`, and keeps what was found for its first start. For
+/// `protoncordw --prepare`; returns 0 when that start has what it needs.
+///
+/// # Safety
+/// `path` must point at `length` characters.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn protoncord_prepare_build(path: *const u16, length: usize) -> u32 {
+    // SAFETY: the caller's guarantee.
+    let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(path, length) }));
+    let looked = std::panic::catch_unwind(|| crate::startup::look_at(&path));
+    u32::from(!matches!(looked, Ok(Ok(()))))
+}
+
+/// Has the launcher beside `host` look at `phoenix`, and waits for it.
+pub(crate) fn look(host: &Path, phoenix: &Path) -> Result<(), String> {
+    let launcher = host.with_file_name(LAUNCHERS[0]);
+    let status = Command::new(&launcher)
+        .arg(ARGUMENT)
+        .args([host, phoenix])
+        .env("PROTONCORD_NO_UI", "1")
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .status()
+        .map_err(|error| format!("cannot start {}: {error}", launcher.display()))?;
+    if status.success() { Ok(()) } else { Err(format!("the launcher ended with {status}")) }
+}
+
+/// Waits for a file of `folder` to change; `false` if that cannot be told.
+fn changed(folder: &Path) -> bool {
+    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the path ends with a zero; the handle is closed once waited on.
+    unsafe {
+        let change = FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        if change == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let waited = WaitForSingleObject(change, INFINITE);
+        FindCloseChangeNotification(change);
+        waited == WAIT_OBJECT_0
+    }
+}
+
+/// Watches the install this Phoenix belongs to for the build that starts
+/// next, on a thread of its own. The standalone build has no next one: its
+/// updates replace the one folder it has.
+pub(crate) fn watch() {
+    let (Some(host), Ok(running)) = (crate::module_path(), std::env::current_exe()) else { return };
+    let Some(root) = location::launcher_for(&running).and_then(|launcher| launcher.parent().map(Path::to_owned)) else { return };
+    let _ = std::thread::Builder::new().name("protoncord-ahead".into()).stack_size(256 * 1024).spawn(move || {
+        let mut looked = running;
+        loop {
+            std::thread::sleep(SETTLE);
+            if let Some(next) = location::integrated_in(&root).filter(|next| *next != looked) {
+                let version = location::integrated_version(&next).unwrap_or("the next build").to_owned();
+                match look(&host, &next) {
+                    Ok(()) => crate::log("startup", "INFO", &format!("Discord {version} was looked at ahead of its first start")),
+                    Err(error) => crate::log("startup", "WARN", &format!("Discord {version} will be searched when it starts: {error}")),
+                }
+                looked = next;
+            }
+            if !changed(&root.join("install-state")) {
+                return;
+            }
+        }
+    });
+}

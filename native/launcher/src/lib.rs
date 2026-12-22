@@ -107,6 +107,7 @@ pub fn cli() -> ExitCode {
             };
         }
         if let Some(result) = update::restart(env::args_os().skip(1))
+            .or_else(|| update::prepare(env::args_os().skip(1)))
             .or_else(ifeo_route)
             .or_else(ifeo_launcher_route)
         {
@@ -143,6 +144,7 @@ pub fn cli() -> ExitCode {
 pub fn gui() -> ExitCode {
     #[cfg(windows)]
     let routed = update::restart(env::args_os().skip(1))
+        .or_else(|| update::prepare(env::args_os().skip(1)))
         .or_else(ifeo_route)
         .or_else(ifeo_launcher_route);
     #[cfg(not(windows))]
