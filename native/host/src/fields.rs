@@ -711,6 +711,12 @@ fn edit_key_state() {
     }
 }
 
+/// Whether an edit's keys are being taken: the thread's key state is what
+/// `edit_key_state` set, for no one's keyboard.
+pub(crate) fn holds_keys() -> bool {
+    SAVED.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
 fn end_of_edit() {
     if let Some(keys) = SAVED.lock().unwrap_or_else(PoisonError::into_inner).take() {
         // SAFETY: as in `edit_key_state`.
