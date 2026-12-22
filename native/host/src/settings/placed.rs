@@ -129,6 +129,13 @@ pub(crate) fn place(what: What<'_>) -> Option<Place> {
     tagged().slots.iter().flatten().find(|(held, _)| *held == what).and_then(|(_, place)| *place)
 }
 
+/// Forgets where `what` was, until it is laid out again.
+pub(crate) fn forget(what: What<'_>) {
+    if let Some((_, place)) = tagged().slots.iter_mut().flatten().find(|(held, _)| *held == what) {
+        *place = None;
+    }
+}
+
 /// The count of things laid out so far: what [`laid_since`] is asked with.
 pub(crate) fn clock() -> u64 {
     CLOCK.load(std::sync::atomic::Ordering::Acquire)
@@ -253,6 +260,8 @@ mod tests {
         assert!(laid_since(what, before) && !laid_since(what, clock()));
         assert_eq!(slider_at(20.0, 20.0), Some("placed-test-slider"));
         assert_eq!(slider_at(200.0, 20.0), None);
+        forget(what);
+        assert_eq!(place(what), None);
         tagged().slots[slot] = None;
     }
 }

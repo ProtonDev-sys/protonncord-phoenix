@@ -6874,7 +6874,10 @@ pub(crate) fn send_a_file(phoenix: &Phoenix, captures: &Path, name: &str, file: 
     for attempt in 0.. {
         let attached = screen::capture(window)?;
         attached.save(&captures.join(format!("{name}-attached.bmp")));
-        let read = screen::read_text(&attached)?;
+        let mut read = screen::read_text(&attached)?;
+        // Enlarged too, from the foot of the window, where it is.
+        let foot = (0, attached.height * 2 / 3, attached.width, attached.height);
+        read.extend(screen::read_text_in(&attached, foot, 2)?);
         if read.iter().any(|line| shows_file(&line.text, file)) {
             break;
         }
@@ -6934,9 +6937,13 @@ pub(crate) fn forward_a_shown_line(phoenix: &Phoenix, captures: &Path, name: &st
     if row.is_none() {
         // Not among the recent conversations it lists: found by name, in
         // the dialog's own search field and not the conversation's.
+        // The field's icon can read as a letter before its word.
         let field = listed
             .iter()
-            .find(|line| line.y > title.y && squeezed(&line.text) == "search")
+            .find(|line| {
+                let near = line.y > title.y && line.x > title.x - 20 && line.x < title.x + 200;
+                near && squeezed(&line.text).ends_with("search") && line.text.len() < 10
+            })
             .ok_or("the forward dialog has no search field")?;
         let (x, y) = field.center();
         let under = field.y + 20;

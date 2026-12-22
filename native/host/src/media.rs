@@ -11,7 +11,7 @@
 //! `crate::drafts`.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -67,9 +67,17 @@ struct Entry {
     name: String,
     mime: String,
     data: Zeroizing<Vec<u8>>,
+    /// Where the file starts in `data`: what is before it is never served.
+    offset: usize,
     /// Lazily extracted PNG thumbnail for `video/*` entries when Phoenix
     /// requests `?format=webp` (its video poster URL convention).
     poster: OnceLock<Option<Arc<Zeroizing<Vec<u8>>>>>,
+}
+
+impl Entry {
+    fn body(&self) -> &[u8] {
+        &self.data[self.offset..]
+    }
 }
 
 #[derive(Default)]
@@ -80,13 +88,17 @@ struct Cache {
 }
 
 impl Cache {
-    fn insert(&mut self, key: Key, entry: Arc<Entry>) -> Vec<u64> {
+    /// Adds `entry`: the other messages whose files made room for it, and
+    /// the files dropped, for the caller to erase once the cache is unlocked.
+    fn insert(&mut self, key: Key, entry: Arc<Entry>) -> (HashSet<u64>, Vec<Arc<Entry>>) {
+        let mut retired = Vec::new();
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+            retired.push(old);
             self.order.retain(|k| *k != key);
         }
         let needed = entry.data.len();
-        let mut evicted_messages = Vec::new();
+        let mut evicted_messages = HashSet::new();
         while !self.order.is_empty()
             && (self.entries.len() >= MAX_CACHE_ENTRIES
                 || self.total_bytes.saturating_add(needed) > MAX_CACHE_BYTES)
@@ -95,15 +107,16 @@ impl Cache {
                 && let Some(removed) = self.entries.remove(&oldest)
             {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+                retired.push(removed);
                 if oldest.message != key.message {
-                    evicted_messages.push(oldest.message);
+                    evicted_messages.insert(oldest.message);
                 }
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(needed);
         self.entries.insert(key, entry);
         self.order.push_back(key);
-        evicted_messages
+        (evicted_messages, retired)
     }
 
     fn get(&mut self, key: &Key, token: &str) -> Option<Arc<Entry>> {
@@ -119,13 +132,17 @@ impl Cache {
         Some(entry)
     }
 
-    fn revoke(&mut self, owner: u64) {
+    /// Takes out `owner`'s files, for the caller to erase once the cache is
+    /// unlocked.
+    fn revoke(&mut self, owner: u64) -> Vec<Arc<Entry>> {
+        let mut retired = Vec::new();
         let mut kept = VecDeque::with_capacity(self.order.len());
         for key in self.order.drain(..) {
             if let Some(entry) = self.entries.get(&key) {
                 if entry.owner == owner {
                     if let Some(removed) = self.entries.remove(&key) {
                         self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+                        retired.push(removed);
                     }
                 } else {
                     kept.push_back(key);
@@ -137,6 +154,7 @@ impl Cache {
             self.entries.shrink_to_fit();
             self.order.shrink_to_fit();
         }
+        retired
     }
 }
 
@@ -218,6 +236,25 @@ pub(crate) fn register(
     mime: &str,
     bytes: Vec<u8>,
 ) -> Result<String, &'static str> {
+    register_from(owner, channel, message, index, name, mime, Zeroizing::new(bytes), 0)
+}
+
+/// [`register`] for a file that starts `offset` bytes into `data`, which is
+/// kept as it is rather than moved down.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_from(
+    owner: u64,
+    channel: u64,
+    message: u64,
+    index: usize,
+    name: &str,
+    mime: &str,
+    data: Zeroizing<Vec<u8>>,
+    offset: usize,
+) -> Result<String, &'static str> {
+    if offset > data.len() {
+        return Err("the offset is past the file's end");
+    }
     let server = ensure_server()?;
     let safe_name = sanitize_name(name);
     let safe_mime = sanitize_mime(mime);
@@ -229,16 +266,18 @@ pub(crate) fn register(
         token: token.clone(),
         name: safe_name.clone(),
         mime: safe_mime,
-        data: Zeroizing::new(bytes),
+        data,
+        offset,
         poster: OnceLock::new(),
     });
-    let evicted = CACHE
+    let (evicted, retired) = CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(Key { channel, message, index }, entry);
-    for msg_id in evicted {
-        crate::projection::evict_message(msg_id);
+    if !evicted.is_empty() {
+        crate::projection::evict_messages(&evicted);
     }
+    drop(retired);
     Ok(format!(
         "http://127.0.0.1:{}/{}/{}/{}/{}/{}",
         server.port,
@@ -353,17 +392,29 @@ fn read_chunked(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: usize) -> 
     }
 }
 
-/// Drop previously issued file URLs along with the projections that own
-/// them. Draft uploads have a separate lifetime and cache.
-pub(crate) fn clear_decrypted() {
-    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Cache::default();
+/// Ends every file URL given so far, along with the projections that own
+/// them, and returns the files for the caller to drop: erasing them takes a
+/// while. Draft uploads have a separate lifetime and cache.
+pub(crate) fn take_decrypted() -> impl Sized {
+    std::mem::take(&mut *CACHE.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 pub(crate) fn revoke_generation(owner: u64) {
-    CACHE
+    let retired = CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .revoke(owner);
+    drop(retired);
+}
+
+/// Whether `url` gives a file: one of this server's does until the file is
+/// dropped, and of any other the host cannot say.
+pub(crate) fn serves(url: &str) -> bool {
+    let Some(Ok(server)) = SERVER.get() else { return true };
+    let Some(path) = url.strip_prefix(&format!("http://127.0.0.1:{}", server.port)) else { return true };
+    parse_media_path(path.split('?').next().unwrap_or(path)).is_some_and(|(key, token)| {
+        CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(&key, token).is_some()
+    })
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -488,7 +539,7 @@ fn entry_poster(entry: &Entry) -> Option<Arc<Zeroizing<Vec<u8>>>> {
     entry
         .poster
         .get_or_init(|| {
-            extract_video_poster_png(&entry.data, &entry.name, &entry.mime)
+            extract_video_poster_png(entry.body(), &entry.name, &entry.mime)
                 .map(|bytes| Arc::new(Zeroizing::new(bytes)))
         })
         .clone()
@@ -612,7 +663,7 @@ fn handle_connection(mut stream: TcpStream, expected_token: &str) -> std::io::Re
             } else {
                 poster_buf = None;
                 let _ = &poster_buf;
-                (entry.data.as_slice(), &entry.mime, entry.name.clone())
+                (entry.body(), &entry.mime, entry.name.clone())
             };
 
         let total = body_bytes.len();
@@ -664,11 +715,6 @@ fn handle_connection(mut stream: TcpStream, expected_token: &str) -> std::io::Re
             stream.write_all(slice)?;
         }
         stream.flush()?;
-        crate::log(
-            "media",
-            "INFO",
-            &format!("{method} {status} {} bytes ({mime})", slice.len()),
-        );
         if close_requested {
             let _ = stream.shutdown(Shutdown::Write);
             return Ok(());
@@ -1146,6 +1192,29 @@ mod tests {
             String::from_utf8_lossy(&buf[..split]).into_owned(),
             buf[split + 4..].to_vec(),
         )
+    }
+
+    #[test]
+    fn a_dropped_files_address_is_known_to_be_dead() {
+        let url = register(913, 18, 30, 0, "a b.png", "image/png", vec![1, 2, 3]).unwrap();
+        assert!(serves(&url) && serves(&format!("{url}?format=webp")));
+        let token = url.split('/').nth(3).unwrap();
+        assert!(!serves(&url.replace(token, &"0".repeat(64))));
+        assert!(serves("https://cdn.discordapp.com/attachments/1/2/a.png"), "not this server's to say");
+        revoke_generation(913);
+        assert!(!serves(&url));
+    }
+
+    #[test]
+    fn a_file_is_served_from_where_it_starts_never_what_is_before_it() {
+        let held = Zeroizing::new(b"private:hello".to_vec());
+        let url = register_from(912, 18, 29, 0, "a.txt", "text/plain", held, 8).unwrap();
+        assert_eq!(http_get(&url, "").1, b"hello");
+        let (headers, body) = http_get(&url, "Range: bytes=0-2\r\n");
+        assert!(headers.contains("Content-Range: bytes 0-2/5"));
+        assert_eq!(body, b"hel");
+        assert!(register_from(912, 18, 29, 1, "a.txt", "text/plain", Zeroizing::new(vec![1]), 2).is_err());
+        revoke_generation(912);
     }
 
     #[test]

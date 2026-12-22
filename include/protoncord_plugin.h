@@ -136,7 +136,9 @@ enum {
     PC_COMPOSER_DANGER = 4,
     /* OR'd into a state: shown in DMs and group DMs only, never in a
        server's channels. An earlier 1.9 host returns PC_UNSUPPORTED. */
-    PC_COMPOSER_DMS_ONLY = 0x100
+    PC_COMPOSER_DMS_ONLY = 0x100,
+    /* Request a "composer:closed" event when the menu is dismissed. */
+    PC_COMPOSER_NOTIFY_CLOSE = 0x200
 };
 
 /* Called on a host worker thread, never Phoenix's UI thread, so it may

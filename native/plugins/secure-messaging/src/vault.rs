@@ -405,7 +405,7 @@ pub enum LegacyVaultStatus {
     NotChecked,
     NotFound,
     ReadySoftware,
-    NeedsHardware(String),
+    NeedsHardware,
     Unreadable,
 }
 
@@ -512,7 +512,7 @@ fn legacy_status_from(
     };
     match stored.mode {
         Some("security_key") => match serde_json::from_slice::<HardwareVault>(&plaintext) {
-            Ok(hw) => LegacyVaultStatus::NeedsHardware(hw.profile.provider),
+            Ok(_) => LegacyVaultStatus::NeedsHardware,
             Err(_) => LegacyVaultStatus::Unreadable,
         },
         None => match serde_json::from_slice::<LegacyVault>(&plaintext) {

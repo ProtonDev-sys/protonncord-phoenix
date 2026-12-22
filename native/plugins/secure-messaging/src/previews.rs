@@ -17,34 +17,21 @@ impl Shared {
     }
 
     pub(super) fn preview_setting<'a>(&self, setting: Option<&'a (String, bool)>) -> SettingsItem<'a> {
-        let title = "Show decrypted Windows notifications";
+        let title = "Text in notifications";
         let unavailable = match self.preview_status.load(Ordering::Acquire) {
             protoncord_phoenix_api::OK => None,
-            protoncord_phoenix_api::DENIED => {
-                Some("Secure Messaging may not show notifications. Turn on its Notifications permission to use this.")
-            }
-            _ => Some("This version of ProtonnCord cannot show them. Discord keeps its usual notifications."),
+            protoncord_phoenix_api::DENIED => Some("Allow Notifications in Permissions first"),
+            _ => Some("Not in this version of ProtonnCord"),
         };
-        if let Some(subtitle) = unavailable {
-            return SettingsItem::Text { title, subtitle };
-        }
-        match setting {
-            Some((id, checked)) => SettingsItem::Switch {
-                id,
-                title,
-                subtitle: "Message text can show on the lock screen and stays in Windows' notification history. They replace Discord's own notifications.",
-                checked: *checked,
-            },
-            None => SettingsItem::Text {
-                title,
-                subtitle: "Waiting for this account's vault",
-            },
+        match setting.filter(|_| unavailable.is_none()) {
+            Some((id, checked)) => SettingsItem::Switch { id, title, subtitle: "", checked: *checked },
+            None => SettingsItem::Text { title, subtitle: unavailable.unwrap_or_default() },
         }
     }
 
-    pub(super) fn set_previews(&self, id: &str, enabled: bool) -> Result<String> {
+    pub(super) fn set_previews(&self, id: &str, enabled: bool) -> Result<()> {
         if self.preview_status.load(Ordering::Acquire) != protoncord_phoenix_api::OK {
-            return Err("Decrypted Windows notifications are unavailable");
+            return Err("Not in this version of ProtonnCord");
         }
         // A click queued before an account switch must not opt in the next account.
         let user = self.user()?;
@@ -52,11 +39,11 @@ impl Shared {
         let account = slot
             .as_mut()
             .filter(|a| a.user == user && id == format!("previews:{user}"))
-            .ok_or("The signed-in account changed. Check this account's settings")?;
+            .ok_or("The signed-in account changed")?;
         let mut next = account.state.clone();
         next.notification_previews = enabled;
-        account.save(next)?;
-        Ok(String::new())
+        // Off holds even if it could not be written.
+        if enabled { account.save(next) } else { account.save_restrictions(next) }
     }
 }
 
@@ -66,7 +53,10 @@ impl Keys {
         if !state.notification_previews || user == author || !pcem::timestamp((message >> 22) + 1_420_070_400_000) {
             return None;
         }
-        let plain = open_exact_row(&state, &user.to_string(), channel, &author.to_string(), message, wire)?;
+        let (envelope, plain) = open_exact_row(&state, &user.to_string(), channel, &author.to_string(), message, wire)?;
+        if state.live_conflict(message, &envelope, wire) {
+            return None;
+        }
         let content = pcem::attachment::parse(&plain).ok()?;
         if content.detached.is_some() {
             return None;
@@ -186,8 +176,14 @@ mod tests {
             None
         );
         alice.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
+        let public = alice.identity.public(ALICE).unwrap();
         keys.set(user, Arc::new(alice));
-        assert_eq!(preview(), None);
+        // What was sent before the new key was posted is still his. What
+        // comes with the old one after it may be anyone's.
+        assert!(preview().is_some());
+        let late = pcem::encrypt(&bob, BOB, CHANNEL, &[public], "late", &[], now + 200, 3).unwrap();
+        let posted = ((now + 200 - 1_420_070_400_000) << 22) | 1;
+        assert_eq!(keys.notification_preview(user, channel, posted, author, &late), None);
     }
 
     #[test]

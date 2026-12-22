@@ -308,6 +308,7 @@ pub(crate) struct ComposerState {
     pub(crate) tooltip: String,
     /// Shown in DMs and group DMs only, never in a server's channels.
     pub(crate) dms_only: bool,
+    pub(crate) notify_close: bool,
 }
 
 static HANDLERS: LazyLock<RwLock<BTreeMap<String, UiHandler>>> =
@@ -444,14 +445,28 @@ pub(crate) fn toggle_composer_menu(plugin: &str, channel: u64) -> bool {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(&key);
-    // A dropdown left open in a menu is closed with it.
+    let previous = open.take();
+    let opening = !shown || previous.as_ref() != Some(&key);
+    if opening {
+        gpui::menu_opens(plugin);
+        *open = Some(key.clone());
+    }
+    drop(open);
     gpui::close_select();
-    if shown && open.as_ref() == Some(&key) {
-        *open = None;
-        false
-    } else {
-        *open = Some(key);
-        true
+    if let Some(previous) = previous.filter(|old| !opening || *old != key) {
+        menu_closed(previous);
+    }
+    opening
+}
+
+// Dispatch outside the menu locks. Existing plugins opt in explicitly.
+fn menu_closed((plugin, channel): (String, u64)) {
+    let notify = COMPOSERS.read().unwrap_or_else(PoisonError::into_inner)
+        .get(&plugin)
+        .and_then(|states| states.get(&channel).or_else(|| states.get(&0)))
+        .is_some_and(|button| button.notify_close);
+    if notify {
+        dispatch(&plugin, protoncord_phoenix_api::COMPOSER_CLOSED_EVENT_ID, channel, 0);
     }
 }
 
@@ -472,8 +487,10 @@ pub(crate) fn close_composer_menu(plugin: &str, channel: u64) {
         .as_ref()
         .is_some_and(|(p, ch)| p == plugin && *ch == channel)
     {
-        *open = None;
+        let previous = open.take().expect("matched an open menu");
+        drop(open);
         gpui::close_select();
+        menu_closed(previous);
     }
 }
 
@@ -485,8 +502,10 @@ pub(crate) fn leave_composer_menu(channel: u64) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if open.as_ref().is_some_and(|(_, ch)| *ch != channel) {
-        *open = None;
+        let previous = open.take().expect("matched an open menu");
+        drop(open);
         gpui::close_select();
+        menu_closed(previous);
     }
 }
 
@@ -1621,6 +1640,22 @@ mod tests {
         assert!(toggle_composer_menu(plugin, channel));
         set_composer_menu(plugin, channel, None);
         close_composer_menu(plugin, channel);
+
+        let (send, recv) = std::sync::mpsc::channel();
+        set_handler(plugin, Some(Arc::new(move |id, channel, _| {
+            if id == protoncord_phoenix_api::COMPOSER_CLOSED_EVENT_ID {
+                send.send(channel).unwrap();
+            }
+        })));
+        set_composer(plugin, 0, Some(ComposerState {
+            state: 1, tooltip: String::new(), dms_only: true, notify_close: true,
+        }));
+        assert!(toggle_composer_menu(plugin, channel));
+        leave_composer_menu(channel + 1);
+        assert_eq!(recv.try_recv(), Ok(channel));
+        close_composer_menu(plugin, channel);
+        assert!(recv.try_recv().is_err());
+        unregister_provider(plugin);
     }
 
     #[test]
@@ -1775,7 +1810,7 @@ mod tests {
 
     #[test]
     fn a_composer_button_for_dms_alone_is_left_out_of_servers() {
-        let button = |state, dms_only| ComposerState { state, tooltip: String::new(), dms_only };
+        let button = |state, dms_only| ComposerState { state, tooltip: String::new(), dms_only, notify_close: false };
         let mut states = BTreeMap::new();
         states.insert(0, button(1, false));
         states.insert(7, button(2, false));
