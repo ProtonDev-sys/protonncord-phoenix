@@ -230,7 +230,7 @@ pub(crate) struct Section {
     pub(crate) page_offset: usize,
     /// The renderer's code, decoded once; it is one of Phoenix's largest
     /// functions and several locators read it.
-    body: Vec<Instruction>,
+    body: code::Body,
     calls: Vec<Call>,
 }
 
@@ -690,7 +690,7 @@ fn debug_fields(image: &Image, function: usize) -> Vec<(String, usize, usize)> {
     };
     let mut fields = Vec::new();
     let (mut value, mut vtable, mut name) = (None, None, None);
-    for instruction in &body {
+    for instruction in body.iter() {
         match instruction.code() {
             Code::Lea_r64_m if instruction.op0_register() == Register::R9 => {
                 value = (!instruction.is_ip_rel_memory_operand())

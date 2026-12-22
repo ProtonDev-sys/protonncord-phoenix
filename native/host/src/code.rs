@@ -6,6 +6,10 @@ use iced_x86::{
     OpKind, Register,
 };
 use protoncord_hook::Image;
+use std::{
+    collections::HashMap,
+    sync::{Arc, PoisonError, RwLock},
+};
 
 /// What a register holds at a call, as far as a linear walk can tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,9 +39,46 @@ pub(crate) fn instructions(code: &[u8], address: usize) -> impl Iterator<Item = 
         .filter(|instruction| !instruction.is_invalid())
 }
 
+/// A decoded function, shared by whoever asked for it.
+pub(crate) type Body = Arc<Vec<Instruction>>;
+
+/// Every function decoded while a [`KeepDecoded`] is held, by address.
+static DECODED: RwLock<Option<HashMap<usize, Body>>> = RwLock::new(None);
+
+/// Keeps each function decoded until dropped. The checks of a start ask for
+/// the same functions over and over, one of them 65 times.
+pub(crate) struct KeepDecoded(());
+
+/// Only for one image at a time, and before anything runs that changes the
+/// functions' code but the hooks, whose features checked it as it was.
+pub(crate) fn keep_decoded() -> KeepDecoded {
+    *DECODED.write().unwrap_or_else(PoisonError::into_inner) = Some(HashMap::new());
+    KeepDecoded(())
+}
+
+impl Drop for KeepDecoded {
+    fn drop(&mut self) {
+        *DECODED.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// The decoded function starting at `function`.
-pub(crate) fn function(image: &Image, function: usize) -> Option<Vec<Instruction>> {
-    Some(instructions(image.function_code(function)?, function).collect())
+pub(crate) fn function(image: &Image, function: usize) -> Option<Body> {
+    let kept = DECODED.read().unwrap_or_else(PoisonError::into_inner);
+    let keeping = kept.is_some();
+    if let Some(body) = kept.as_ref().and_then(|kept| kept.get(&function)) {
+        return Some(Arc::clone(body));
+    }
+    drop(kept);
+    let code = image.function_code(function)?;
+    // An instruction is four or five bytes on average.
+    let mut body = Vec::with_capacity(code.len() / 4);
+    body.extend(instructions(code, function));
+    let body = Arc::new(body);
+    if keeping && let Some(kept) = DECODED.write().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        kept.insert(function, Arc::clone(&body));
+    }
+    Some(body)
 }
 
 fn value_of(instruction: &Instruction) -> Value {
@@ -96,13 +137,16 @@ fn calls_in(body: &[Instruction], track_frame_aliases: bool) -> Vec<Call> {
     let mut info = InstructionInfoFactory::new();
     let mut registers = [Value::Unknown; 4];
     let mut aliases = [Value::Unknown; NONVOLATILE.len()];
-    let branch_targets: std::collections::HashSet<_> = body.iter()
-        .filter(|instruction| track_frame_aliases && matches!(
-            instruction.flow_control(),
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
-        ))
-        .map(Instruction::near_branch64)
-        .collect();
+    let branch_targets: std::collections::HashSet<_> = if track_frame_aliases {
+        body.iter()
+            .filter(|instruction| {
+                matches!(instruction.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch)
+            })
+            .map(Instruction::near_branch64)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut pushed = None;
     let mut found = Vec::new();
     for instruction in body {
@@ -139,20 +183,8 @@ fn calls_in(body: &[Instruction], track_frame_aliases: bool) -> Vec<Call> {
                 OpKind::Immediate8to64 | OpKind::Immediate32to64
             ))
         .then(|| instruction.immediate(0));
-        for used in info.info(instruction).used_registers() {
-            if !matches!(
-                used.access(),
-                OpAccess::Write
-                    | OpAccess::ReadWrite
-                    | OpAccess::CondWrite
-                    | OpAccess::ReadCondWrite
-            ) {
-                continue;
-            }
-            if let Some(slot) = ARGS
-                .iter()
-                .position(|&arg| arg == used.register().full_register())
-            {
+        each_written(&mut info, instruction, |written| {
+            if let Some(slot) = ARGS.iter().position(|&arg| arg == written) {
                 registers[slot] = if instruction.op0_register().full_register() == ARGS[slot] {
                     value
                 } else {
@@ -160,7 +192,7 @@ fn calls_in(body: &[Instruction], track_frame_aliases: bool) -> Vec<Call> {
                 };
             }
             if track_frame_aliases
-                && let Some(slot) = NONVOLATILE.iter().position(|&reg| reg == used.register().full_register())
+                && let Some(slot) = NONVOLATILE.iter().position(|&reg| reg == written)
             {
                 aliases[slot] = if instruction.op0_register() == NONVOLATILE[slot]
                     && matches!(value, Value::Frame(..))
@@ -170,9 +202,46 @@ fn calls_in(body: &[Instruction], track_frame_aliases: bool) -> Vec<Call> {
                     Value::Unknown
                 };
             }
-        }
+        });
     }
     found
+}
+
+/// Calls `written` with each register, by its whole name, that
+/// `instruction` writes or may write.
+///
+/// Asking the decoder's tables for it costs several times the decoding, and
+/// nearly every instruction writes the register it names first, or none.
+pub(crate) fn each_written(info: &mut InstructionInfoFactory, instruction: &Instruction, mut written: impl FnMut(Register)) {
+    match instruction.mnemonic() {
+        Mnemonic::Cmp | Mnemonic::Test => return,
+        Mnemonic::Mov
+        | Mnemonic::Lea
+        | Mnemonic::Movzx
+        | Mnemonic::Movsx
+        | Mnemonic::Movsxd
+        | Mnemonic::Add
+        | Mnemonic::Sub
+        | Mnemonic::And
+        | Mnemonic::Or
+        | Mnemonic::Xor
+        | Mnemonic::Movups
+        | Mnemonic::Movaps
+        | Mnemonic::Movdqu
+        | Mnemonic::Movdqa => {
+            if instruction.op0_kind() == OpKind::Register {
+                written(instruction.op0_register().full_register());
+            }
+            return;
+        }
+        _ if instruction.is_jcc_short_or_near() || instruction.is_jmp_short_or_near() => return,
+        _ => {}
+    }
+    for used in info.info(instruction).used_registers() {
+        if is_write(used.access()) {
+            written(used.register().full_register());
+        }
+    }
 }
 
 /// The direct call targets of the function at `address`, in order.
@@ -188,17 +257,26 @@ pub(crate) fn call_targets(image: &Image, address: usize) -> Option<Vec<usize>> 
 /// Whether the function starting at `function` has a `lea` of an address
 /// whose bytes start with `text`, and where.
 pub(crate) fn loads_text(image: &Image, function: usize, text: &[u8]) -> Option<usize> {
-    function_loads(image, function)?
-        .into_iter()
-        .find(|&(_, target)| image.read(target, text.len()) == Some(text))
-        .map(|(site, _)| site)
+    let code = image.function_code(function)?;
+    // Without decoding the function, which most asked about need for
+    // nothing else: `lea r64, [rip + disp32]` is REX.W, 8D, a ModRM byte
+    // naming `rip`, then the displacement from the next instruction. Other
+    // bytes that read so do not point at the text.
+    memchr::memchr_iter(0x8d, code).find_map(|at| {
+        let start = at.checked_sub(1).filter(|&start| matches!(code[start], 0x48 | 0x4c))?;
+        let &[modrm, ref displacement @ ..] = code.get(at + 1..at + 6)? else { return None };
+        let next = (function + at + 6) as i64;
+        let target = next + i64::from(i32::from_le_bytes(displacement.try_into().ok()?));
+        (modrm & 0xc7 == 0x05 && image.read(target as usize, text.len()) == Some(text)).then_some(function + start)
+    })
 }
 
 /// Every `lea r64, [rip + disp]` in the function starting at `function`, as
 /// `(instruction address, target)`.
 pub(crate) fn function_loads(image: &Image, function: usize) -> Option<Vec<(usize, usize)>> {
     Some(
-        instructions(image.function_code(function)?, function)
+        self::function(image, function)?
+            .iter()
             .filter(|instruction| {
                 instruction.code() == Code::Lea_r64_m && instruction.is_ip_rel_memory_operand()
             })
@@ -299,15 +377,7 @@ pub(crate) fn argument_in(body: &[Instruction], index: usize, register: Register
                 .map(|&(_, argument)| argument)
         })
         .flatten();
-        for used in info.info(instruction).used_registers() {
-            if matches!(
-                used.access(),
-                OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
-            ) {
-                let written = used.register().full_register();
-                holds.retain(|&(held, _)| held != written);
-            }
-        }
+        each_written(&mut info, instruction, |written| holds.retain(|&(held, _)| held != written));
         if let Some(argument) = copied {
             holds.push((instruction.op0_register(), argument));
         }
@@ -402,12 +472,7 @@ pub(crate) fn argument_fields(body: &[Instruction], register: Register) -> Vec<u
                 slots.retain(|&known| known != slot);
             }
         }
-        for used in info.info(instruction).used_registers() {
-            if is_write(used.access()) {
-                let written = used.register().full_register();
-                holders.retain(|&holder| holder != written);
-            }
-        }
+        each_written(&mut info, instruction, |written| holders.retain(|&holder| holder != written));
         holders.extend(held);
     }
     fields
@@ -441,11 +506,15 @@ pub(crate) fn last_write(body: &[Instruction], index: usize, register: Register)
         if instruction.mnemonic() == Mnemonic::Call {
             return VOLATILE.contains(&register);
         }
-        info.info(instruction)
-            .used_registers()
-            .iter()
-            .any(|used| is_write(used.access()) && used.register().full_register() == register)
+        writes(&mut info, instruction, register)
     })
+}
+
+/// Whether `instruction` writes `register`, a whole one.
+fn writes(info: &mut InstructionInfoFactory, instruction: &Instruction, register: Register) -> bool {
+    let mut found = false;
+    each_written(info, instruction, |written| found |= written == register);
+    found
 }
 
 /// The displacement of a memory operand, if it is `[base + disp]`.
@@ -485,11 +554,7 @@ pub(crate) fn field_sequence(body: &[Instruction], steps: &[FieldStep], window: 
                     return true;
                 }
                 let writes_base = body[next].mnemonic() == Mnemonic::Call && VOLATILE.contains(&base)
-                    || info
-                        .info(&body[next])
-                        .used_registers()
-                        .iter()
-                        .any(|used| is_write(used.access()) && used.register().full_register() == base);
+                    || writes(&mut info, &body[next], base);
                 if writes_base {
                     return false;
                 }
@@ -502,6 +567,70 @@ pub(crate) fn field_sequence(body: &[Instruction], steps: &[FieldStep], window: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over this test's own code: what the short way says is written is
+    /// what the decoder's tables say.
+    #[test]
+    fn written_registers_are_those_of_the_decoders_tables() {
+        let image = Image::main_module().unwrap();
+        let mut info = InstructionInfoFactory::new();
+        let mut compared = 0;
+        for section in image.sections().iter().filter(|section| section.executable) {
+            let code = image.read(section.address, section.len.min(8 << 20)).unwrap();
+            for instruction in instructions(code, section.address) {
+                let mut short = Vec::new();
+                each_written(&mut info, &instruction, |register| short.push(register));
+                let mut told: Vec<Register> = info
+                    .info(&instruction)
+                    .used_registers()
+                    .iter()
+                    .filter(|used| is_write(used.access()))
+                    .map(|used| used.register().full_register())
+                    .collect();
+                short.sort_unstable();
+                told.sort_unstable();
+                assert_eq!(short, told, "{instruction:?}");
+                compared += 1;
+            }
+        }
+        assert!(compared > 100_000, "{compared}");
+    }
+
+    /// Over this test's own code: text is found where the decoder has the
+    /// first load of it.
+    #[test]
+    fn a_functions_text_is_found_without_decoding_it() {
+        let image = Image::main_module().unwrap();
+        let mut compared = 0;
+        let mut next = image.sections().iter().find(|section| section.executable).unwrap().address;
+        while compared < 5_000 {
+            let Some((start, end)) = image.function(next) else {
+                next += 1;
+                continue;
+            };
+            next = end;
+            let loads = function_loads(&image, start).unwrap_or_default();
+            for &(_, target) in &loads {
+                let Some(text) = image.read(target, 12) else { continue };
+                let first = loads.iter().find(|&&(_, target)| image.read(target, 12) == Some(text)).unwrap().0;
+                assert_eq!(loads_text(&image, start, text), Some(first), "{start:#x}");
+                compared += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_function_is_decoded_once_while_kept() {
+        let image = Image::main_module().unwrap();
+        let start = image.function(tracks_call_arguments as *const () as usize).unwrap().0;
+        let apart = function(&image, start).unwrap();
+        let keep = keep_decoded();
+        let first = function(&image, start).unwrap();
+        assert_eq!(apart, first);
+        assert!(Arc::ptr_eq(&first, &function(&image, start).unwrap()));
+        drop(keep);
+        assert!(!Arc::ptr_eq(&first, &function(&image, start).unwrap()));
+    }
 
     #[test]
     fn tracks_call_arguments() {

@@ -27,16 +27,22 @@ pub fn run(seconds: &str, environment: &[&str]) -> Result {
     files::build()?;
     let home = files::test_home("run")?;
     for plugin in plugins {
-        let source = files::root().join("native").join("plugins").join(&plugin["plugin=".len()..]);
-        let installed = crate::install::install_plugin(&source, &home.join("plugins"))?;
-        protoncord_sandbox::grants::approve_manifest(&home.join("data"), &installed)?;
-        set_enabled(&installed, true)?;
+        install_approved(&home, &plugin["plugin=".len()..])?;
     }
     let phoenix = Phoenix::launch(&home, &environment)?;
     println!("Started Phoenix PID {}", phoenix.pid);
     thread::sleep(Duration::from_secs(seconds));
     println!("Log: {}", home.join("logs").join("latest.log").display());
     Ok(())
+}
+
+/// Installs the bundled plugin in `native/plugins/<folder>` into `home`,
+/// approved and switched on.
+pub fn install_approved(home: &Path, folder: &str) -> Result {
+    let source = files::root().join("native").join("plugins").join(folder);
+    let installed = crate::install::install_plugin(&source, &home.join("plugins"))?;
+    protoncord_sandbox::grants::approve_manifest(&home.join("data"), &installed)?;
+    set_enabled(&installed, true)
 }
 
 fn pairs<'a>(environment: &[&'a str]) -> Result<Vec<(&'a str, &'a str)>> {

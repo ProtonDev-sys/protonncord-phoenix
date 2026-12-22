@@ -2,7 +2,8 @@
 //!
 //! Finding the anchors scans hundreds of megabytes of code. Every later
 //! step decodes single functions from these sites and re-validates what it
-//! relies on, so the sites are cached per build: a launch with a valid cache
+//! relies on, so the sites are cached per build, with what those later
+//! steps' own searches of the image answered: a launch with a valid cache
 //! does no scanning. A stale or damaged cache only fails that validation,
 //! which falls back to a fresh search.
 
@@ -10,7 +11,7 @@ use crate::{
     blocked_messages, composer, editing, palette, projection, quests, reveal, send, settings,
     spotify, translation, window,
 };
-use protoncord_hook::Image;
+use protoncord_hook::{Answers, Image, image::IndexedCalls};
 use std::{fmt::Write as _, io, path::Path, time::Duration};
 use crate::compatibility::{self, check, task};
 
@@ -114,7 +115,7 @@ pub(crate) struct Sites {
 
 // Rediscover previously missing message constructors on the first launch
 // after updating, even if the previous incomplete cache is still fresh.
-const FORMAT: &str = "protoncord-sites 34";
+const FORMAT: &str = "protoncord-sites 35";
 const NAMES: [&str; 78] = [
     "label",
     "visibility",
@@ -218,35 +219,40 @@ fn pair(find: impl FnOnce() -> (Site, Site) + std::panic::UnwindSafe) -> (Site, 
     group(true, find).unwrap_or_else(|error| (Err(error.clone()), Err(error)))
 }
 
+/// Scans for all code patterns, calls, RIP-relative LEAs, read-only
+/// pointers and data strings in one parallel tiled pass over code and
+/// read-only data. Searches are answered from that while it is held.
+pub(crate) fn index(image: &Image, ui: crate::startup::UiFeatures) -> IndexedCalls<'_> {
+    let mut patterns = vec![
+        settings::SIDEBAR_GROUP_LOAD,
+        window::CHECK,
+        window::CHECK_FIRST,
+        settings::native::NEW_ENTITY,
+    ];
+    patterns.extend(settings::visibility_patterns());
+    if ui.messaging {
+        patterns.push(editing::COMPONENTS_TEST);
+        patterns.push(editing::COMPONENTS_TEST_V2);
+    }
+    patterns.extend(crate::tweaks::search_patterns());
+
+    let mut needles = settings::all_needles(ui);
+    needles.extend(crate::tweaks::search_needles());
+    needles.extend([
+        settings::native::STATE_NAME,
+        settings::native::STATE_SOURCE,
+        settings::native::PICKER_STATE,
+        settings::native::SLIDER_STATE,
+    ]);
+
+    image.index_search(&patterns, &needles)
+}
+
 impl Sites {
-    /// Searches the whole image.
+    /// Searches the whole image, with the [`index`] held by the caller or
+    /// one of its own.
     pub(crate) fn find(image: &Image, ui: crate::startup::UiFeatures) -> Self {
-        // Pre-scan all code patterns, calls, RIP-relative LEAs, read-only
-        // pointers and data strings in one parallel tiled pass over code and
-        // read-only data.
-        let mut patterns = vec![
-            settings::SIDEBAR_GROUP_LOAD,
-            window::CHECK,
-            window::CHECK_FIRST,
-            settings::native::NEW_ENTITY,
-        ];
-        patterns.extend(settings::visibility_patterns());
-        if ui.messaging {
-            patterns.push(editing::COMPONENTS_TEST);
-            patterns.push(editing::COMPONENTS_TEST_V2);
-        }
-        patterns.extend(crate::tweaks::search_patterns());
-
-        let mut needles = settings::all_needles(ui);
-        needles.extend(crate::tweaks::search_needles());
-        needles.extend([
-            settings::native::STATE_NAME,
-            settings::native::STATE_SOURCE,
-            settings::native::PICKER_STATE,
-            settings::native::SLIDER_STATE,
-        ]);
-
-        let _calls = image.index_search(&patterns, &needles);
+        let _index = (!image.is_indexed()).then(|| index(image, ui));
         let anchors = settings::Anchors::new(image, ui);
 
         let (
@@ -572,7 +578,7 @@ impl Sites {
     }
 }
 
-const MAX_CACHE: usize = 64 * 1024;
+const MAX_CACHE: usize = 256 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -585,6 +591,8 @@ pub(crate) enum Miss {
 pub(crate) struct Cached {
     pub(crate) sites: Sites,
     pub(crate) checks: String,
+    /// What the checks' and installs' own searches of the image answered.
+    pub(crate) answers: Answers,
     incomplete: bool,
 }
 
@@ -672,15 +680,14 @@ pub(crate) fn parse(text: &str, image: &Image, key: &str) -> Option<Cached> {
             hex => Ok(cache_address(image, name, usize::from_str_radix(hex, 16).ok()?)?),
         });
     }
-    if lines.next().is_some() {
-        return None;
-    }
+    let answers = Answers::parse(lines)?;
     let sites = Sites::from_fields(values.into_iter(), theme_lookups, composer_references)?;
-    valid_markers(image, &sites).then(|| Cached { sites, checks: checks.to_owned(), incomplete })
+    valid_markers(image, &sites).then(|| Cached { sites, checks: checks.to_owned(), answers, incomplete })
 }
 
-/// Formats a complete snapshot without touching disk. The worker writes it
-/// after startup. Never convert a bad address into a cached "not found".
+/// Formats a complete snapshot without touching disk, with what the image
+/// has [`remembered`](Image::remember). The worker writes it after startup.
+/// Never convert a bad address into a cached "not found".
 pub(crate) fn format(image: &Image, key: &str, sites: &Sites, checks: &str) -> Option<String> {
     let mut text = format!("{FORMAT}\nbuild {key}\nchecks {checks}\n");
     for (name, locations) in [
@@ -714,6 +721,7 @@ pub(crate) fn format(image: &Image, key: &str, sites: &Sites, checks: &str) -> O
             Err(_) => writeln!(text, "{name} -").ok()?,
         }
     }
+    text += &image.answers().text();
     let text = compatibility::checked(&text);
     (text.len() <= MAX_CACHE).then_some(text)
 }
@@ -750,7 +758,7 @@ mod tests {
         assert!(parse(&text.replace(&label, "label 2")).is_none());
         assert!(parse(&text[..text.len() - 1]).is_none());
         let payload = crate::compatibility::verified(&text).unwrap();
-        let old = payload.replacen(super::FORMAT, "protoncord-sites 33", 1);
+        let old = payload.replacen(super::FORMAT, "protoncord-sites 34", 1);
         assert!(parse(&crate::compatibility::checked(&old)).is_none());
         for wrong in ["wrong 1", "label 0", "label 2", "label ffffffffffffffff", "label xyz", "label 1\nextra 1"] {
             assert!(parse(&crate::compatibility::checked(&payload.replace(&label, wrong))).is_none());

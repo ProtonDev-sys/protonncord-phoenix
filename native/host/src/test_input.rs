@@ -16,6 +16,11 @@
 //! so a posted V pastes and a posted A selects everything. Likewise Shift
 //! reads as held while `Local\ProtonCordTestShift-<pid>` is set.
 //!
+//! What the user holds on the real keyboard never counts: Windows can put
+//! it in the key state of every thread, and a posted R with the user's Ctrl
+//! has Phoenix restart itself. Windows' own key state is asked only while
+//! `Local\ProtonCordTestWindowsKeys-<pid>` is set, by a test of just that.
+//!
 //! An input method (an emoji from Windows' panel, a word composed from
 //! several keys) leaves its finished text in the window's input context and
 //! says so with `WM_IME_COMPOSITION`. No test can type through one, so the
@@ -54,10 +59,11 @@ use windows_sys::{
     core::GUID,
 };
 
-/// The events that say Ctrl and Shift are held, and `GetKeyState` as
-/// Phoenix imported it.
+/// The events that say Ctrl and Shift are held, and that Windows' own key
+/// state is to be asked, and `GetKeyState` as Phoenix imported it.
 static CONTROL: OnceLock<usize> = OnceLock::new();
 static SHIFT: OnceLock<usize> = OnceLock::new();
+static WINDOWS_KEYS: OnceLock<usize> = OnceLock::new();
 static GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 
 /// The message that has the host compose text, once a test runs.
@@ -163,27 +169,38 @@ pub(crate) fn testing() -> bool {
     std::env::var_os("PROTONCORD_TEST_INPUT").is_some()
 }
 
-/// Whether the test holds the modifier `key` (Ctrl or Shift, either side)
-/// down, for the host's own reading of the modifiers, which does not go
-/// through Phoenix's import.
-pub(crate) fn holds(key: u16) -> bool {
+/// Whether the test holds the modifier `key` down: Ctrl or Shift, with the
+/// left one of each. `None` when the test does not say, and Windows is to
+/// be asked: for a key that is no modifier, for a while of a test of
+/// Windows' own key state, and when nothing is tested.
+pub(crate) fn modifier(key: u16) -> Option<bool> {
+    const VK_SHIFT: u16 = 0x10;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_MENU: u16 = 0x12;
+    const VK_LWIN: u16 = 0x5b;
+    const VK_RWIN: u16 = 0x5c;
+    const VK_LSHIFT: u16 = 0xa0;
+    const VK_RSHIFT: u16 = 0xa1;
+    const VK_LCONTROL: u16 = 0xa2;
+    const VK_RMENU: u16 = 0xa5;
+    // Made only under a test.
+    if WINDOWS_KEYS.get().is_none() || held(&WINDOWS_KEYS) {
+        return None;
+    }
     match key {
-        0x11 | 0xa2 | 0xa3 => held(&CONTROL),
-        0x10 | 0xa0 | 0xa1 => held(&SHIFT),
-        _ => false,
+        VK_CONTROL | VK_LCONTROL => Some(held(&CONTROL)),
+        VK_SHIFT | VK_LSHIFT => Some(held(&SHIFT)),
+        VK_MENU | VK_LWIN | VK_RWIN | VK_RSHIFT..=VK_RMENU => Some(false),
+        _ => None,
     }
 }
 
-/// Ctrl and Shift are down while the test says so; everything else as
+/// The modifiers are down while the test says so; everything else is as
 /// Windows says.
 unsafe extern "system" fn get_key_state(key: i32) -> i16 {
-    const VK_SHIFT: i32 = 0x10;
-    const VK_CONTROL: i32 = 0x11;
-    const VK_LSHIFT: i32 = 0xa0;
-    const VK_LCONTROL: i32 = 0xa2;
     const DOWN: i16 = i16::MIN;
-    if (matches!(key, VK_CONTROL | VK_LCONTROL) && held(&CONTROL)) || (matches!(key, VK_SHIFT | VK_LSHIFT) && held(&SHIFT)) {
-        return DOWN;
+    if let Some(down) = u16::try_from(key).ok().and_then(modifier) {
+        return if down { DOWN } else { 0 };
     }
     let original = GET_KEY_STATE.load(Ordering::Acquire);
     // SAFETY: Phoenix's own import, of this signature, saved before the
@@ -198,12 +215,12 @@ fn hold_control(image: &protoncord_hook::Image) {
         log("test-input", "ERROR", "Phoenix does not import GetKeyState");
         return;
     };
-    for (key, held) in [("Control", &CONTROL), ("Shift", &SHIFT)] {
+    for (key, held) in [("Control", &CONTROL), ("Shift", &SHIFT), ("WindowsKeys", &WINDOWS_KEYS)] {
         let name: Vec<u16> = event_name(key, std::process::id()).encode_utf16().chain([0]).collect();
         // SAFETY: a manual-reset event, not signalled, with a valid name.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
         if event.is_null() {
-            log("test-input", "ERROR", &format!("cannot make the event that holds {key}"));
+            log("test-input", "ERROR", &format!("cannot make the test's event {key}"));
             return;
         }
         let _ = held.set(event as usize);

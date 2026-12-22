@@ -75,6 +75,8 @@ Usage: cargo xtask <command>
   live-soak [lines]    Send lines (12) in the @Protonn test DM with no plugin on; fails
                        if Discord answered any request 401
   startup-time [runs]  Compare Phoenix's window time with and without ProtonnCord
+  memory [plugin...]   Compare Phoenix's memory with and without ProtonnCord and
+                       those bundled plugins
   plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
                        separate Phoenix and check its log
   run <seconds> [plugin=<name> ...] [NAME=value ...]
@@ -93,7 +95,7 @@ fn main() -> ExitCode {
     let starts_phoenix = matches!(
         args.first().copied(),
         Some(
-            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-reply" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-drop" | "live-soak" | "startup-time" | "plugin-check" | "run"
+            "smoke" | "setup-check" | "e2e" | "update-check" | "shots" | "backdrop" | "looks" | "themes" | "theme-editor" | "live-messaging" | "live-image" | "live-edit" | "live-attach" | "live-forward" | "live-reply" | "live-menu" | "live-translate" | "live-mcp" | "live-open" | "live-drop" | "live-soak" | "startup-time" | "memory" | "plugin-check" | "run"
         )
     );
     if starts_phoenix && let Some(result) = headless::rerun() {
@@ -141,6 +143,7 @@ fn main() -> ExitCode {
         ["theme-editor"] => theme_editor::run(),
         ["plugin-check", name] => catalogue::plugin_check(name),
         ["run", seconds, environment @ ..] => catalogue::run(seconds, environment),
+        ["memory", plugins @ ..] => smoke::memory(plugins),
         ["startup-time"] => smoke::startup_time(5),
         ["startup-time", runs] => runs
             .parse()
