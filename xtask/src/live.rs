@@ -969,10 +969,19 @@ pub(crate) fn composer_row(capture: &screen::Capture) -> Result<(screen::Line, V
 
 /// Phoenix opens on the channel the account showed last, which may be a
 /// server's: its home button, the first in the server list, shows the DM
-/// list.
+/// list, headed by "Find or start a conversation". Until Phoenix has
+/// connected there is neither, which is waited for.
 pub(crate) fn show_the_dm_list(window: HWND) {
-    screen::click(window, 44, 60);
-    thread::sleep(Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        screen::click(window, 44, 60);
+        thread::sleep(Duration::from_secs(2));
+        let shown = screen::capture(window).and_then(|home| screen::read_text(&home));
+        let connected = shown.is_ok_and(|lines| lines.iter().any(|line| line.text.contains("Find or start")));
+        if connected || Instant::now() > deadline {
+            return;
+        }
+    }
 }
 
 /// Whether `line` names @Protonn in the DM list: under the window's top
