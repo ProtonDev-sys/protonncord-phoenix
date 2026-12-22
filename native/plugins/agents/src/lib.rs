@@ -61,7 +61,7 @@ const OPTIONS: &[Opt] = &[
 
 /// This plugin's ID, which names its folders.
 const ID: &str = "protonncord.agents";
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.5.1";
 /// Where the page is, for a refusal to name the setting.
 const PLACE: &str = "ProtonnCord > Plugins > Agents";
 /// The folder in the plugin's own the Discord tools ask through.
@@ -515,16 +515,19 @@ impl State {
             .iter()
             .map(|name| Backend::named(name))
             .filter_map(|backend| {
-                let kept = read.as_ref()?.get(backend.name()).ok()??;
-                let models: Vec<String> = serde_json::from_slice(&kept).ok()?;
-                Some((backend, models.into_iter().filter(|model| models::plain(model)).collect()))
+                let kept = read.as_ref().and_then(|read| read.get(backend.name()).ok()?);
+                let kept = kept.and_then(|kept| serde_json::from_slice::<Vec<String>>(&kept).ok());
+                let kept = kept.map(|models| models.into_iter().filter(|model| models::plain(model)).collect());
+                // Claude Code's are known before it has listed them.
+                let kept = if backend == Backend::ClaudeCode { Some(models::with_newest(kept.unwrap_or_default())) } else { kept };
+                Some((backend, kept?))
             })
             .collect()
     }
 
     fn load_levels(host: Host) -> HashMap<Backend, models::Levels> {
         let read = host.storage().and_then(|storage| storage.begin_read(MODELS)).ok();
-        [Backend::Codex, Backend::AntigravityCli]
+        [Backend::ClaudeCode, Backend::Codex, Backend::AntigravityCli]
             .into_iter()
             .filter_map(|backend| {
                 let kept = read.as_ref()?.get(levels_key(backend)).ok()??;
@@ -543,7 +546,7 @@ impl State {
     fn levels_of(&self, backend: Backend, model: &str) -> Vec<&'static str> {
         let all = self.levels.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = match backend {
-            Backend::Codex | Backend::AntigravityCli => all.get(&backend).and_then(|levels| {
+            Backend::ClaudeCode | Backend::Codex | Backend::AntigravityCli => all.get(&backend).and_then(|levels| {
                 if model.is_empty() { models::usual_levels(levels) } else { levels.get(model).cloned() }
             }),
             // Codex knows the levels of OpenAI's models it has.
@@ -1256,17 +1259,16 @@ impl State {
     fn find_models(&self, backend: Backend) -> Result<(Vec<String>, models::Levels), String> {
         let mut levels = BTreeMap::new();
         let models = match models::listing(backend, self.key(backend).as_deref()) {
-            Listing::Known(models) => models.iter().map(|model| (*model).to_owned()).collect(),
             // Until there is a key, the models found before stay.
             Listing::NeedsKey => {
                 let kept = self.models.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned().unwrap_or_default();
                 return Ok((kept, levels));
             }
-            Listing::Printed(arguments) => {
+            Listing::Printed { arguments, input } => {
                 let program = backend.program().unwrap_or_default();
                 let desktop = self.host.desktop().map_err(|_| format!("Allow Programs ({program}) first"))?;
                 let ran = desktop
-                    .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
+                    .run(&Run { input, timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
                     .map_err(|status| run_failed(backend, program, status))?;
                 if ran.exit_code != 0 {
                     return Err(backends::failed(backend, ran.exit_code, &ran.errors));
@@ -2300,7 +2302,7 @@ export_plugin! {
     type: Agents,
     id: "protonncord.agents",
     name: "Agents",
-    version: "0.5.0",
+    version: "0.5.1",
     capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "features", "channels", "profiles", "messaging", "navigation", "expressions", "commands"]
 }
 
