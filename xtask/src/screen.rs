@@ -421,11 +421,12 @@ pub fn read_words(capture: &Capture) -> Result<Vec<(Line, Vec<Line>)>> {
 /// drawn `zoom` times larger first, with the lines placed back in the
 /// capture's pixels. OCR of the whole window drops small text and text
 /// over a busy picture, such as a role list in a profile drawn over a
-/// conversation, that it reads once the part is cut out and enlarged.
+/// conversation, that it reads once the part is cut out and enlarged. As
+/// [`read_parts`] does, it gives what stands apart in a line on its own too.
 pub fn read_text_in(capture: &Capture, (left, top, right, bottom): (i32, i32, i32, i32), zoom: i32) -> Result<Vec<Line>> {
     let zoomed = zoomed(capture, (left, top, right, bottom), zoom).ok_or("the part to read is outside the capture")?;
     let (left, top) = (left.clamp(0, capture.width), top.clamp(0, capture.height));
-    Ok(read_text(&zoomed)?
+    Ok(read_parts(&zoomed)?
         .into_iter()
         .map(|line| Line {
             x: left + line.x / zoom,
@@ -939,38 +940,52 @@ pub fn press_with_shift(pid: u32, window: HWND, vk: usize, scan: isize) -> Resul
 /// Posts a press of the key `vk` while the test Phoenix reads `held`
 /// (`Control` or `Shift`) as down.
 fn press_holding(held: &str, pid: u32, window: HWND, vk: usize, scan: isize) -> Result {
-    use windows::{
-        Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SetEvent},
-        },
-        core::HSTRING,
-    };
-    let name = HSTRING::from(format!("Local\\ProtonCordTest{held}-{pid}"));
-    // SAFETY: opens a named event of the test Phoenix for setting.
-    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) }
-        .map_err(|error| format!("the test Phoenix cannot be told {held} is held: {error}"))?;
-    // SAFETY: the event was opened above and is closed below.
-    unsafe {
-        let _ = SetEvent(event);
-    }
+    let _held = Told::new(held, pid)?;
     thread::sleep(Duration::from_millis(100));
     press_key(window, vk, scan);
     thread::sleep(Duration::from_millis(500));
-    // SAFETY: as above.
-    unsafe {
-        let _ = ResetEvent(event);
-        let _ = CloseHandle(event);
-    }
     Ok(())
+}
+
+/// One of the events the test Phoenix's host goes by for its keys (see
+/// native/host/src/test_input.rs), set until dropped.
+struct Told(windows::Win32::Foundation::HANDLE);
+
+impl Told {
+    fn new(event: &str, pid: u32) -> Result<Self> {
+        use windows::{
+            Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
+            core::HSTRING,
+        };
+        let name = HSTRING::from(format!("Local\\ProtonCordTest{event}-{pid}"));
+        // SAFETY: opens a named event of the test Phoenix, to set it.
+        unsafe {
+            let told = OpenEventW(EVENT_MODIFY_STATE, false, &name)
+                .map(Self)
+                .map_err(|error| format!("the test Phoenix cannot be told {event}: {error}"))?;
+            let _ = SetEvent(told.0);
+            Ok(told)
+        }
+    }
+}
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        // SAFETY: the event was opened for this and is used by nothing else.
+        unsafe {
+            let _ = windows::Win32::System::Threading::ResetEvent(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 /// Posts a press of the key `vk` while the window's own thread reads each
 /// key of `held` as down from Windows: its key state, which `GetKeyState`
 /// answers from, set through this thread's input attached to it. Nothing
 /// of the test's tells the host a key is held, as [`press_with_control`]
-/// does: what reads the key is what reads a keyboard's. The state is that
-/// of the test desktop's threads; the real keyboard is not used or changed.
+/// does, only that Windows is to be asked: what reads the key is what reads
+/// a keyboard's. The state is that of the test desktop's threads; the real
+/// keyboard is not used or changed.
 pub fn press_with_key_state(window: HWND, held: &[usize], vk: usize, scan: isize) -> Result {
     use windows::Win32::{
         System::Threading::{AttachThreadInput, GetCurrentThreadId},
@@ -979,7 +994,9 @@ pub fn press_with_key_state(window: HWND, held: &[usize], vk: usize, scan: isize
     // SAFETY: queries and settings of this thread's and the window's
     // thread's shared key state, and posted messages to a live window.
     unsafe {
-        let (ui, me) = (GetWindowThreadProcessId(window, None), GetCurrentThreadId());
+        let mut pid = 0;
+        let (ui, me) = (GetWindowThreadProcessId(window, Some(&mut pid)), GetCurrentThreadId());
+        let _asked = Told::new("WindowsKeys", pid)?;
         if !AttachThreadInput(me, ui, true).as_bool() {
             return Err("the test's input could not be attached to the window's thread".into());
         }
