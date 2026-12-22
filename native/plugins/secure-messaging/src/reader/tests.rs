@@ -72,17 +72,8 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     let peer = fixture["bobId"].as_str().unwrap();
     let channel = fixture["channel"].as_str().unwrap();
     let (vault, _) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
-    let mut account = Account {
-        user: user.parse().unwrap(),
-        vault,
-        state: State::new(serde_json::from_value(fixture["alice"].clone()).unwrap()),
-        keys: Default::default(),
-        write_failed: false,
-        revision: 0,
-        history: None,
-        pending_history: HistoryRequests::default(),
-        legacy_status: LegacyVaultStatus::NotFound,
-    };
+    let alice = State::new(serde_json::from_value(fixture["alice"].clone()).unwrap());
+    let mut account = Account::new(user.parse().unwrap(), vault, alice, Default::default(), LegacyVaultStatus::NotFound);
     let snapshot = Snapshot {
         kind: Kind::Dm,
         participant_user_ids: vec![peer.to_owned()],
@@ -100,11 +91,9 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     account.state.observe_announcement(public, now, now, now);
     account.state.verify(peer, &fp).unwrap();
     for count in 1..=2 {
-        account.history = Some((channel.parse().unwrap(), Vec::new()));
         let wire = account.seal_composer_text(channel, caption, || {
             panic!("a verified direct message requested group membership")
         }).unwrap();
-        assert!(account.history.is_none(), "saved state invalidates verified history");
         assert!(pcem::is_wire(&wire) && !wire.contains("private"));
         let env = pcem::Envelope::parse(&wire, channel, user).unwrap();
         assert_eq!(env.counter(), count);
@@ -127,33 +116,33 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     // Pausing keeps the host protection request and blocks both text and an
     // attachment descriptor without spending a counter, even after restart.
     account.state.conversations.get_mut(channel).unwrap().snapshot.kind = Kind::Dm;
+    let pending = Destination {
+        user: account.user,
+        channel: channel.parse().unwrap(),
+        chat: account.state.conversations[channel].clone(),
+    };
+    assert!(pending.check(&account).is_ok());
     let mut paused = account.state.clone();
     paused.pause(channel).unwrap();
     account.save(paused).unwrap();
+    assert!(pending.check(&account).is_err());
     assert!(account.seal_text(channel, "paused").is_err());
     assert!(account.seal_body(channel, "PCEA2:attachment", &[]).is_err());
     assert_eq!(account.state.send_counter, counter);
     drop(account);
     let (vault, stored) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
     let state = stored.unwrap();
-    assert_eq!(state.send_counter, 2);
+    // The file was written for the first message, ahead of the ones after
+    // it, and no other write took that back: a restart reuses no counter.
+    let counter = state.send_counter;
+    assert_eq!(counter, 1 + COUNTERS_AHEAD);
     assert!(state.conversations[channel].protected());
     assert_eq!(state.channel_status(channel), ChannelStatus::Paused);
     let mut state = state;
     let action = state.resume_id(user.parse().unwrap(), channel).unwrap();
     state.resume(user.parse().unwrap(), channel, snapshot, &action).unwrap();
     assert_eq!(state.channel_status(channel), ChannelStatus::On);
-    let mut account = Account {
-        user: user.parse().unwrap(),
-        vault,
-        state,
-        keys: Default::default(),
-        write_failed: false,
-        revision: 0,
-        history: None,
-        pending_history: HistoryRequests::default(),
-        legacy_status: LegacyVaultStatus::NotFound,
-    };
+    let mut account = Account::new(user.parse().unwrap(), vault, state, Default::default(), LegacyVaultStatus::NotFound);
     let path = temp.path().join("pcem").join(user).join("state.bin");
     std::fs::rename(&path, path.with_extension("bak")).unwrap();
     std::fs::create_dir(&path).unwrap();
@@ -166,7 +155,102 @@ fn outbound_only_releases_ciphertext_after_saving_counter() {
     attempted.notification_previews = true;
     assert!(account.save(attempted).is_err());
     assert!(!account.state.notification_previews);
-    assert!(!account.keys.get(account.user).unwrap().notification_previews);
+    assert!(account.keys.get(account.user).is_none_or(|published| !published.notification_previews));
+    assert_eq!(account.state.send_counter, counter);
+    let mut paused = account.state.clone();
+    paused.pause(channel).unwrap();
+    assert!(account.save_restrictions(paused).is_err());
+    let mut resumed = account.state.clone();
+    let action = resumed.resume_id(account.user, channel).unwrap();
+    let roster = resumed.conversations[channel].snapshot.clone();
+    resumed.resume(account.user, channel, roster, &action).unwrap();
+    assert!(account.save(resumed).is_err());
+    assert_eq!(account.state.channel_status(channel), ChannelStatus::Paused);
+    assert_eq!(account.keys.get(account.user).unwrap().channel_status(channel), ChannelStatus::Paused);
+    // A failed trust decision must not leak into the projection snapshot.
+    let other = "1100000000000000098";
+    let public = pcem::Identity::generate(now).unwrap().public(other).unwrap();
+    let fingerprint = public.fingerprint.clone();
+    let mut approved = account.state.clone();
+    approved.observe_announcement(public, now, now, now);
+    approved.verify(other, &fingerprint).unwrap();
+    assert!(account.save(approved).is_err());
+    assert!(!account.state.trusted_peers.contains_key(other));
+    assert!(!account.keys.get(account.user).unwrap().trusted_peers.contains_key(other));
+    // A later successful flush must not silently apply the failed Resume.
+    std::fs::remove_dir(&path).unwrap();
+    account.save_restrictions(account.state.clone()).unwrap();
+    assert!(!account.write_failed);
+    assert!(account.seal_text(channel, caption).is_err());
+    drop(account);
+    let (_, stored) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
+    let restored = stored.unwrap();
+    assert_eq!(restored.channel_status(channel), ChannelStatus::Paused);
+    assert!(!restored.trusted_peers.contains_key(other));
+}
+
+#[test]
+fn a_group_send_goes_to_who_is_still_there_and_never_to_a_newcomer() {
+    let (user, bob, carol, dan) = ("1250000000000000001", "1250000000000000002", "1250000000000000003", "1250000000000000004");
+    let channel = "1250000000000000009";
+    let temp = tempfile::tempdir().unwrap();
+    let (vault, _) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
+    let now = pcem::now();
+    let mut state = State::new(pcem::Identity::generate(now).unwrap());
+    for id in [bob, carol, dan] {
+        let key = pcem::Identity::generate(now).unwrap().public(id).unwrap();
+        state.observe_announcement(key.clone(), now, now, now);
+        state.verify(id, &key.fingerprint).unwrap();
+    }
+    let group = |ids: &[&str]| Snapshot {
+        kind: Kind::GroupDm,
+        participant_user_ids: ids.iter().map(|id| id.to_string()).collect(),
+    };
+    state.configure(channel, group(&[bob, carol]), &[bob.into(), carol.into()]).unwrap();
+    let mut account = Account::new(user.parse().unwrap(), vault, state, Default::default(), LegacyVaultStatus::NotFound);
+    // Carol left and Dan joined since the last message.
+    let wire = account.seal_composer_text(channel, "hello", || Ok(group(&[bob, dan]))).unwrap();
+    let envelope = pcem::Envelope::parse(&wire, channel, user).unwrap();
+    assert_eq!(envelope.recipient_ids().collect::<Vec<_>>(), [bob]);
+    assert_eq!(account.seal_composer_text(channel, "hello", || Ok(group(&[dan]))), Err("No recipients"));
+    let counter = account.state.send_counter;
+    drop(account);
+    let (_, stored) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
+    let stored = stored.unwrap();
+    assert!(stored.conversations[channel].selected_recipients.is_empty() && stored.conversations[channel].protected());
+    assert!(stored.send_counter >= counter);
+}
+
+#[test]
+fn share_is_offered_until_everyone_is_seen_to_have_the_key_in_use() {
+    let (user, bob, channel) = ("1250000000000000001", "1250000000000000002", "1250000000000000009");
+    let now = pcem::now();
+    let theirs = pcem::Identity::generate(now).unwrap();
+    let mut state = State::new(pcem::Identity::generate(now).unwrap());
+    let key = theirs.public(bob).unwrap();
+    state.observe_announcement(key.clone(), now, now, now);
+    state.verify(bob, &key.fingerprint).unwrap();
+    let message = |author: &str, content: String| DiscordMessage {
+        attachments: Vec::new(),
+        channel_id: Some(channel.into()),
+        id: "1250000000000000011".into(),
+        author: DiscordAuthor { id: author.into() },
+        content,
+        edited_timestamp: None,
+    };
+    let mine = state.identity.public(user).unwrap();
+    let to_me = message(bob, pcem::encrypt(&theirs, bob, channel, &[mine], "hi", &[], now, 1).unwrap());
+    let card = message(user, pcem::announce(&state.identity, user).unwrap());
+    let members = [bob.to_owned()];
+    let have = |state: &State, opened: &[DiscordMessage]| crate::all_have_key(state, user, channel, &members, opened);
+    assert!(have(&state, std::slice::from_ref(&to_me)));
+    assert!(!have(&state, &[]) && !have(&state, std::slice::from_ref(&card)));
+    let posted = |state: &State, by: &str| crate::own_key_posted(state, user, &[DiscordMessage { author: DiscordAuthor { id: by.into() }, ..card.clone() }]);
+    assert!(posted(&state, user) && !posted(&state, bob));
+    assert!(!crate::own_key_posted(&state, user, std::slice::from_ref(&to_me)));
+    // What they have, or was posted, is an old key once it is replaced.
+    state.replace_identity(pcem::Identity::generate(now).unwrap(), user, now).unwrap();
+    assert!(!have(&state, &[to_me]) && !posted(&state, user));
 }
 
 #[test]
@@ -179,17 +263,9 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     let user = fixture["aliceId"].as_str().unwrap();
     let peer = fixture["bobId"].as_str().unwrap();
     let channel = fixture["channel"].as_str().unwrap();
-    let mut account = Account {
-        user: user.parse().unwrap(),
-        vault: Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap().0,
-        state: State::new(serde_json::from_value(fixture["alice"].clone()).unwrap()),
-        keys: Default::default(),
-        write_failed: false,
-        revision: 0,
-        history: None,
-        pending_history: HistoryRequests::default(),
-        legacy_status: LegacyVaultStatus::NotFound,
-    };
+    let (vault, _) = Vault::open(temp.path(), user, crate::vault::Windows::Direct).unwrap();
+    let state = State::new(serde_json::from_value(fixture["alice"].clone()).unwrap());
+    let mut account = Account::new(user.parse().unwrap(), vault, state, Default::default(), LegacyVaultStatus::NotFound);
     let snapshot = Snapshot {
         kind: Kind::Dm,
         participant_user_ids: vec![peer.to_owned()],
@@ -245,7 +321,9 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     // The reader that accepted the original accepts the edit and never goes back.
     let mut after = row("1250000000000000010", user, &wire, 0);
     after.edited_timestamp = Some("2099-01-01T00:00:00Z".into());
-    let mut reader_state = account.state.clone();
+    // A separate reader has its own live replay window. Cloning an
+    // account snapshot intentionally shares the sender's window.
+    let mut reader_state: State = serde_json::from_slice(&serde_json::to_vec(&account.state).unwrap()).unwrap();
     let mut accept = |rows| accept_history(&mut reader_state, user, channel, &snapshot.participant_user_ids, rows).1;
     assert_eq!(accept(vec![original.clone()]).len(), 1);
     assert_eq!(accept(vec![after]).len(), 1);
@@ -301,14 +379,12 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     )
     .unwrap();
     let other = row("1250000000000000017", user, &ahead, 0);
-    let revision = account.revision;
     for _ in 0..2 {
         assert_eq!(
             account.seal_edit(channel, &other, "replacement", dm).err(),
             Some("This message was sent with a newer counter, so it cannot be edited here")
         );
         assert_eq!(account.state.send_counter, counter);
-        assert_eq!(account.revision, revision);
     }
     // The editor is not offered the text of a message whose edit is refused.
     for (id, unopened) in [
@@ -338,7 +414,38 @@ fn edits_reseal_own_messages_like_the_electron_client() {
         assert!(account.seal_edit(channel, &refused, text, dm).is_err(), "{text}");
         assert_eq!(account.state.send_counter, counter, "{text}");
     }
-    // A group whose membership changed needs review before an edit, as a send does.
+    // Someone selected since then can be sent new messages, but an edit
+    // must not hand them the original's attachment keys.
+    let third = "1100000000000000099";
+    let extra = pcem::Identity::generate(now).unwrap().public(third).unwrap();
+    let fp = extra.fingerprint.clone();
+    account.state.observe_announcement(extra, now, now, now);
+    account.state.verify(third, &fp).unwrap();
+    let mut group = Snapshot { kind: Kind::GroupDm, participant_user_ids: vec![peer.into(), third.into()] };
+    group.participant_user_ids.sort();
+    let pending = Destination {
+        user: account.user,
+        channel: channel.parse().unwrap(),
+        chat: account.state.conversations[channel].clone(),
+    };
+    account.state.configure(channel, group.clone(), &group.participant_user_ids).unwrap();
+    assert!(pending.check(&account).is_err());
+    assert_eq!(account.state.channel_status(channel), ChannelStatus::On);
+    for old in [&original, &original_file] {
+        let refused = account.seal_edit(channel, old, "private", || Ok(group.clone())).err();
+        assert!(refused.unwrap().starts_with("Not everyone here could read this message before."));
+        assert_eq!(account.state.send_counter, counter);
+    }
+    // Leaving someone out since is no reason to refuse.
+    let to_both = account.seal_text(channel, "to both").unwrap();
+    account.state.configure(channel, group.clone(), &snapshot.participant_user_ids).unwrap();
+    let wire = account
+        .seal_edit(channel, &row("1250000000000000013", user, &to_both, 0), "to one", || Ok(group.clone()))
+        .unwrap();
+    assert_eq!(read(&wire).0.recipient_ids().collect::<Vec<_>>(), [peer]);
+    let counter = account.state.send_counter;
+    account.state.configure(channel, snapshot.clone(), &snapshot.participant_user_ids).unwrap();
+    // An edit in a group needs to know who is in it, as a send does.
     account.state.conversations.get_mut(channel).unwrap().snapshot.kind = Kind::GroupDm;
     assert_eq!(
         account.seal_edit(channel, &original, "third", || Err("no authorized roster")).err(),
@@ -348,7 +455,7 @@ fn edits_reseal_own_messages_like_the_electron_client() {
     // And nothing is sealed once the conversation stops being protected.
     account.state.conversations.get_mut(channel).unwrap().snapshot.kind = Kind::Dm;
     account.seal_edit(channel, &original, "third", dm).unwrap();
-    account.state.conversations.get_mut(channel).unwrap().review_required = Some(Review::ParticipantChanged);
+    account.state.conversations.get_mut(channel).unwrap().review_required = Some(Review::LocalIdentityChanged);
     assert!(account.seal_edit(channel, &original, "fourth", dm).is_err());
     assert_eq!(account.state.send_counter, counter + 1);
 }

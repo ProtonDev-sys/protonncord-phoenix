@@ -980,7 +980,7 @@ pub(crate) fn show_the_dm_list(window: HWND) {
 /// account's own panel at the foot, whose name may read the same. A click
 /// on either opens a profile.
 fn in_the_dm_list(line: &screen::Line, view: &screen::Capture) -> bool {
-    names_the_conversation(&line.text) && line.x < view.width / 3 && line.y > 90 && line.bottom < view.height - 110
+    names_the_conversation(&line.text) && line.x < view.list_end() && line.y > 90 && line.bottom < view.height - 110
 }
 
 /// A test Phoenix's window with the @Protonn conversation open in it, found
@@ -1009,7 +1009,7 @@ pub(crate) fn open_conversation(phoenix: &Phoenix, captures: &Path, name: &str) 
     home_view.save(&captures.join(format!("{name}-home.bmp")));
     let row = lines.iter().filter(|line| in_the_dm_list(line, &home_view)).min_by_key(|line| line.x).ok_or_else(|| {
         let list: Vec<&str> =
-            lines.iter().filter(|line| line.x < home_view.width / 3).map(|line| line.text.as_str()).take(30).collect();
+            lines.iter().filter(|line| line.x < home_view.list_end()).map(|line| line.text.as_str()).take(30).collect();
         format!("no \"{CONVERSATION}\" row in the DM list, which reads {list:?}")
     })?;
     let (x, y) = row.center();
@@ -1483,8 +1483,9 @@ pub(crate) fn server_wanted() -> Option<String> {
 /// first that is not a folder. Clicking a server opens the text channel last
 /// read in it (never a voice channel); the window's title, `#channel |
 /// Server - Discord`, must then name a text channel of that server, or
-/// nothing more is done. Folders are never clicked, since opening one is
-/// kept in the account's settings. Returns the window and the title.
+/// nothing more is done. A folder is told by its tooltip, which lists its
+/// servers; one with a name of its own reads like a server, and is clicked
+/// again to leave it as it was. Returns the window and the title.
 pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, String)> {
     let mut opened = None;
     visit_server_channels(phoenix, captures, name, 1, |window, title| {
@@ -1500,7 +1501,7 @@ pub(crate) fn open_server_channel(phoenix: &Phoenix, captures: &Path, name: &str
 /// not, the next server down the list is opened and given to `visit`, up
 /// to `most` servers; a server that opens something other than a text
 /// channel is then passed over. Returns whether a visit found what it
-/// looked for. Only servers' icons are clicked.
+/// looked for.
 pub(crate) fn visit_server_channels(
     phoenix: &Phoenix,
     captures: &Path,
@@ -1550,7 +1551,7 @@ pub(crate) fn visit_server_channels(
             let chosen = !folder && wanted.as_ref().is_none_or(|wanted| tip.to_lowercase().contains(&wanted.to_lowercase()));
             seen.push((y, tip.clone()));
             if chosen {
-                visited += 1;
+                let from = screen::title(window);
                 screen::click(window, rail, y);
                 // The title follows the channel a moment after it opens.
                 let deadline = Instant::now() + Duration::from_secs(15);
@@ -1562,6 +1563,14 @@ pub(crate) fn visit_server_channels(
                         break;
                     }
                 }
+                if title == from {
+                    println!("{name}: \"{tip}\" is a folder; passed over");
+                    screen::click(window, rail, y);
+                    thread::sleep(Duration::from_secs(1));
+                    y += 24;
+                    continue;
+                }
+                visited += 1;
                 thread::sleep(Duration::from_secs(2));
                 let opened = screen::capture(window)?;
                 let shot = if visited == 1 { format!("{name}-server.bmp") } else { format!("{name}-server-{visited}.bmp") };
@@ -1676,15 +1685,25 @@ impl Dialog<'_> {
         path.display().to_string()
     }
 
-    /// The dialog's heading: a line that is its title and no more. The
-    /// conversation has "Shared a Secure Messaging key" in it, which is
-    /// not one.
+    /// The dialog's heading: a line that is its title and no more.
     fn heading(&self, lines: &[screen::Line]) -> Option<screen::Line> {
         lines.iter().find(|line| line.text.trim() == self.title).cloned()
     }
 
-    /// Clicks the composer button at `(x, y)` and waits for the dialog to
-    /// show all of `wanted`.
+    /// Whether the dialog shows `text`, as whole words of a line level with
+    /// its heading or under it. The conversation under the shade has words
+    /// of its own, such as its name over the dialog and "Shared a key".
+    fn shows(&self, lines: &[screen::Line], text: &str) -> bool {
+        let Ok((heading, close)) = self.top(lines) else { return false };
+        let wanted: Vec<_> = text.split_whitespace().collect();
+        lines
+            .iter()
+            .filter(|line| line.bottom > heading.y && line.x >= heading.x - 24 && line.x <= close.right + 24)
+            .any(|line| line.text.split_whitespace().collect::<Vec<_>>().windows(wanted.len()).any(|words| words == wanted))
+    }
+
+    /// Clicks `(x, y)`, the composer button or a control of the dialog, and
+    /// waits for the dialog to show all of `wanted`.
     fn open(&self, (x, y): (i32, i32), name: &str, wanted: &[&str]) -> Result<(screen::Capture, Vec<screen::Line>)> {
         screen::click(self.window, x, y);
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1692,12 +1711,18 @@ impl Dialog<'_> {
             thread::sleep(Duration::from_secs(1));
             let shown = screen::capture(self.window)?;
             let path = self.saved(&shown, name);
-            let lines = screen::read_text(&shown)?;
-            if self.heading(&lines).is_some() && wanted.iter().all(|wanted| shows(&lines, wanted)) {
+            let mut lines = screen::read_text(&shown)?;
+            if let Ok((heading, close)) = self.top(&lines) {
+                // Enlarged too: the name under the heading is small.
+                let area = (heading.x - 24, heading.y - 8, close.right + 24, shown.height);
+                lines.extend(screen::read_text_in(&shown, area, 2)?);
+            }
+            let missing: Vec<_> = wanted.iter().filter(|wanted| !self.shows(&lines, wanted)).collect();
+            if missing.is_empty() {
                 return Ok((shown, lines));
             }
             if Instant::now() > deadline {
-                return Err(format!("the menu did not open showing {wanted:?}; see {path}"));
+                return Err(format!("the menu did not show {missing:?}; see {path}"));
             }
         }
     }
@@ -1775,7 +1800,7 @@ fn over_the_window() -> Result {
     let title_before = title_bar(opened.width);
     println!("The title bar answers {title_before:?}.");
 
-    let all = ["Encrypt", "Fingerprint", CONVERSATION, "Recipients", "Your key", "Share", "Close"];
+    let all = ["Encrypt", CONVERSATION, "Your key", "Share", "Close"];
     let (shown, lines) = dialog.open((lock_x, field.center().1), "menu.bmp", &all)?;
     let path = captures.join("menu.bmp").display().to_string();
     // It is a dialog in the middle of the window, not a list at the lock
@@ -1787,6 +1812,20 @@ fn over_the_window() -> Result {
         return Err(format!(
             "the menu is not in the middle of the window (its middle is {middle}, the window's {}); see {path}",
             shown.width / 2
+        ));
+    }
+    // Its rows but the first may have come after it opened, under that one.
+    let foot = lines
+        .iter()
+        .filter(|line| line.y > heading.y && line.text.split_whitespace().any(|word| word == "Share"))
+        .map(|line| line.bottom)
+        .min()
+        .ok_or("no Share in the menu")?;
+    let level = (heading.y + foot) / 2;
+    if (level - shown.height / 2).abs() > shown.height / 12 {
+        return Err(format!(
+            "the menu is not half way down the window (its middle is at {level} of {}); see {path}",
+            shown.height
         ));
     }
     println!("The lock opens the menu in the middle of the window.");
@@ -1818,7 +1857,7 @@ fn over_the_window() -> Result {
     let held = screen::capture(window)?;
     let path = dialog.saved(&held, "menu-held.bmp");
     let held_lines = screen::read_text(&held)?;
-    if !shows(&held_lines, "Fingerprint") || !shows(&held_lines, "Share") {
+    if !dialog.shows(&held_lines, "Your key") || !dialog.shows(&held_lines, "Share") {
         return Err(format!("the wheel under the menu's shade closed it; see {path}"));
     }
     let (moved, left_out) = changed_except(&still, &held, above, &lively);
@@ -1858,14 +1897,56 @@ fn over_the_window() -> Result {
     dialog.closed_by(friends.center(), "A click beside it", "menu-beside.bmp")?;
     println!("A click beside it closes it, and Friends under the shade is not opened.");
 
-    let (_, lines) = dialog.open((lock_x, field.center().1), "menu-again.bmp", &["Fingerprint", "Close"])?;
+    let (_, lines) = dialog.open((lock_x, field.center().1), "menu-again.bmp", &["Your key", "Close"])?;
     let (_, close) = dialog.top(&lines)?;
     dialog.close(&close, "menu-closed.bmp")?;
     println!("Close closes it.");
+    turned_on_and_off(&dialog, (lock_x, field.center().1))?;
 
     no_lock_in_a_server(&phoenix, &captures, &opened, (lock_x, field.center().1))?;
     println!("Captures: {}", captures.display());
     Ok(())
+}
+
+/// Turns encryption on from the menu the lock at `lock` opens, and off
+/// again, in the test home's own vault: nothing is posted. The other person
+/// has shared no key, so the menu waits for it.
+fn turned_on_and_off(dialog: &Dialog<'_>, lock: (i32, i32)) -> Result {
+    const WAITS: &str = "Waiting for their key";
+    // The switch is at the end of its row, under the middle of Close.
+    let switch = |lines: &[screen::Line]| -> Result<(i32, i32)> {
+        let (_, close) = dialog.top(lines)?;
+        let row = lines.iter().find(|line| line.text.trim() == "Encrypt").ok_or("no Encrypt in the menu")?;
+        Ok((close.center().0, row.center().1))
+    };
+    let (_, lines) = dialog.open(lock, "encrypt-off.bmp", &["Encrypt", "Your key", "Close"])?;
+    let at = switch(&lines)?;
+    let (_, lines) = dialog.open(at, "encrypt-on.bmp", &[WAITS, "Your key"])?;
+    // The row it adds is under the switch, which stays under the mouse.
+    if (switch(&lines)?.1 - at.1).abs() > 3 {
+        return Err("the Encrypt switch moved when a row was added to its menu; see encrypt-on.bmp".into());
+    }
+    println!("Encrypt turns on, and the menu waits for their key.");
+    screen::click(dialog.window, switch(&lines)?.0, switch(&lines)?.1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Read twice: one reading of the window may miss the row that is to go.
+    let mut gone = 0;
+    let lines = loop {
+        thread::sleep(Duration::from_secs(1));
+        let shown = screen::capture(dialog.window)?;
+        let path = dialog.saved(&shown, "encrypt-off-again.bmp");
+        let lines = screen::read_text(&shown)?;
+        gone = if dialog.shows(&lines, "Your key") && !shows(&lines, WAITS) { gone + 1 } else { 0 };
+        if gone == 2 {
+            break lines;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the Encrypt switch did not turn encryption off; see {path}"));
+        }
+    };
+    println!("The same switch turns it off.");
+    let (_, close) = dialog.top(&lines)?;
+    dialog.close(&close, "menu-closed.bmp")
 }
 
 /// The lock is for DMs and group DMs alone. Opens a text channel of a

@@ -154,10 +154,7 @@ impl Shared {
     /// The sealed copy of `source`, a message as Discord's JSON object, that
     /// is sent to `destination` in place of the user's forward of it.
     pub(super) fn seal_forward(&self, user: u64, destination: u64, source: &str) -> Result<SealedFiles> {
-        if self.user()? != user {
-            return Err("The signed-in account changed");
-        }
-        self.check_destination(user, destination)?;
+        let target = self.check_destination(user, destination)?;
         let message: Value = serde_json::from_str(source).map_err(|_| GONE)?;
         let original = Original::of(&message)?;
         let content = original.body["content"].as_str().unwrap_or("");
@@ -177,14 +174,14 @@ impl Shared {
         };
         let copy = Zeroizing::new(forward::compose(&original.label, original.timestamp_ms(), &text, &embeds, &resolve));
         if files.is_empty() {
-            let envelope = self.seal(user, destination, &copy)?;
+            let envelope = self.seal(target, &copy)?;
             return Ok(SealedFiles { envelope, files: Vec::new() });
         }
         let files: Vec<FileToSeal> = files
             .iter()
             .map(|file| FileToSeal { name: &file.name, mime: &file.mime, data: &file.data, spoiler: file.spoiler })
             .collect();
-        self.seal_files(user, destination, &copy, &files)
+        self.seal_files(target, &copy, &files)
     }
 
     /// The text and files of an encrypted message, opened as what its author

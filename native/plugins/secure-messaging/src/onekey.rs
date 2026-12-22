@@ -17,13 +17,13 @@ const PACKET: usize = 64;
 const LIMIT: usize = 4096;
 const INVALID: &str = "OneKey returned an invalid response";
 const UNSUPPORTED: &str = "This OneKey interface or firmware is unsupported";
-const BUSY: &str = "OneKey is busy";
+const BUSY: &str = "Quit OneKey Desktop first";
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn failed(error: UsbError) -> &'static str {
     match error.status {
         CONFLICT => BUSY,
-        NOT_FOUND => "OneKey is unavailable",
+        NOT_FOUND => "Connect your OneKey",
         TIMEOUT => "OneKey timed out",
         CANCELLED => "OneKey was cancelled",
         DENIED => "Secure Messaging is not allowed to use this OneKey",

@@ -136,7 +136,9 @@ enum {
     PC_COMPOSER_DANGER = 4,
     /* OR'd into a state: shown in DMs and group DMs only, never in a
        server's channels. An earlier 1.9 host returns PC_UNSUPPORTED. */
-    PC_COMPOSER_DMS_ONLY = 0x100
+    PC_COMPOSER_DMS_ONLY = 0x100,
+    /* Request a "composer:closed" event when the menu is dismissed. */
+    PC_COMPOSER_NOTIFY_CLOSE = 0x200
 };
 
 /* Called on a host worker thread, never Phoenix's UI thread, so it may
@@ -1476,7 +1478,7 @@ typedef struct pc_net_api_v1 {
  * "dialogs", "save", "protected", "links"), permissions.read or
  * permissions.run, and returns PC_DENIED without. */
 #define PC_DIALOG_MARKDOWN 1u    /* Show the body's markdown as formatting. */
-#define PC_DIALOG_CLOSED 0u      /* Closed with Close, Escape or the title bar. */
+#define PC_DIALOG_CLOSED 0u      /* Closed with Close, its cross, Escape or a click beside it. */
 #define PC_DIALOG_INVALIDATED 1u /* Closed because active returned 0. */
 #define PC_DIALOG_BUTTON 2u      /* The first button; the second is one more. */
 #define PC_DIALOG_MAX_BUTTONS 5u
@@ -1490,7 +1492,7 @@ typedef struct pc_desktop_dialog_v1 {
     uint32_t flags;   /* PC_DIALOG_MARKDOWN */
     pc_str title;     /* The host adds the plugin's name. */
     pc_str body;
-    pc_str buttons;   /* Up to PC_DIALOG_MAX_BUTTONS labels, one a line. */
+    pc_str buttons;   /* Up to PC_DIALOG_MAX_BUTTONS labels, one a line; Close when empty. */
     pc_bytes image;   /* A PNG or JPEG shown under the text; empty for none. */
     pc_desktop_active_fn active; /* May be NULL. */
     void *user;

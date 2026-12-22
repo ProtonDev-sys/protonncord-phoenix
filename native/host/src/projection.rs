@@ -1457,6 +1457,8 @@ pub(crate) fn set_projector(
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.entries.clear();
     cache.rebuild_once.clear();
+    cache.stale.clear();
+    cache.refreshing.clear();
     drop(cache);
     window::refresh();
     Ok(())
@@ -1464,29 +1466,19 @@ pub(crate) fn set_projector(
 
 pub(crate) fn revoke_generation(generation: u64) {
     let mut slot = PROJECTOR.write().unwrap_or_else(PoisonError::into_inner);
-    if slot
-        .as_ref()
-        .is_some_and(|current| current.generation == generation)
-    {
+    let projector = slot.as_ref().is_some_and(|current| current.generation == generation);
+    if projector {
         *slot = None;
     }
     drop(slot);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let Cache {
-        entries,
-        rebuild_once,
-        ..
-    } = &mut *cache;
-    let mut rebuild = false;
-    entries.retain(|key, entry| {
-        if entry.owner() == generation {
-            rebuild = true;
-            rebuild_once.insert(key.message);
-            false
-        } else {
-            true
-        }
-    });
+    if projector {
+        // Its queued jobs never answer: a row that waited for one would
+        // never be asked about by the next projector.
+        cache.stale.clear();
+        cache.refreshing.clear();
+    }
+    let rebuild = cache.revoke(generation);
     drop(cache);
     crate::replies::forget();
     media::revoke_generation(generation);
@@ -1511,11 +1503,20 @@ pub(crate) fn invalidate_all() {
     entries.clear();
     cache.stale.clear();
     cache.refreshing.clear();
+    // The rows are drawn as their envelopes until they are projected again,
+    // so nothing a projection added to them stays.
+    *ROW_EXTRAS.lock().unwrap_or_else(PoisonError::into_inner) = Default::default();
+    ANY_ROW_MENUS.store(false, Ordering::Release);
+    ANY_ROW_TONES.store(false, Ordering::Release);
+    READY.notify_all();
     crate::replies::forget();
-    media::clear_decrypted();
+    // The files' URLs stop working now; erasing their bytes, which can take
+    // a while, waits until the UI thread can draw again.
+    let retired = media::take_decrypted();
     unfurl::clear_cache();
     drop(cache);
     window::refresh();
+    drop(retired);
 }
 
 /// Lets rows that could not be opened try again at once: Phoenix now shows
@@ -1568,20 +1569,29 @@ pub(crate) fn reaction_changed(channel: u64, message: u64) {
     }
 }
 
-/// Drops cached projections for `message` when its decrypted media bytes are
-/// evicted from `media::CACHE`, preventing stale 404 loopback URLs from
-/// leaving permanent grey boxes when the user scrolls back.
-pub(crate) fn evict_message(message: u64) {
+/// Drops the cached projections of `messages`, whose decrypted files were
+/// evicted from `media::CACHE`, and any projection of them still running:
+/// their URLs answer 404 and would leave grey boxes when the user scrolls
+/// back.
+pub(crate) fn evict_messages(messages: &HashSet<u64>) {
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).evict(messages);
+    READY.notify_all();
+}
+
+/// Puts the previews now fetched for `links` on the rows of `message` that
+/// still show those links. Their plugin is not asked again: projecting a row
+/// of encrypted files once more would download and open them again.
+fn add_previews(channel: u64, message: u64, links: &[String]) {
+    let Some(embeds) = unfurl::cached_embeds(links).filter(|embeds| !embeds.is_empty()) else {
+        return;
+    };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let Cache {
-        entries,
-        rebuild_once,
-        ..
-    } = &mut *cache;
-    let before = entries.len();
-    entries.retain(|key, _| key.message != message);
-    if entries.len() != before {
-        rebuild_once.insert(message);
+    let (added, ask) = cache.add_embeds(channel, message, links, &embeds);
+    drop(cache);
+    if ask {
+        reproject(channel, message);
+    } else if added {
+        window::refresh();
     }
 }
 
@@ -1608,9 +1618,27 @@ struct ReadyPayload {
     replace_embeds: bool,
     replace_stickers: bool,
     flags: u32,
+    /// The links in the row's text whose previews it shows, or will.
+    links: Vec<String>,
 }
 
 impl ReadyPayload {
+    /// The same row with `embeds`, once its links' previews are there. None
+    /// if it already has some.
+    fn with_embeds(&self, embeds: &[Value]) -> Option<Self> {
+        if self.replace_embeds {
+            return None;
+        }
+        let mut message: Value = serde_json::from_str(&self.json).ok()?;
+        message.as_object_mut()?.insert("embeds".into(), Value::Array(embeds.to_vec()));
+        Some(Self {
+            json: zeroize::Zeroizing::new(message.to_string()),
+            without_embeds: Some(self.json.clone()),
+            replace_embeds: true,
+            ..self.copy()
+        })
+    }
+
     /// The same payload in a buffer of its own, erased when dropped, to
     /// build a row from while the cache is unlocked.
     fn copy(&self) -> Self {
@@ -1622,6 +1650,7 @@ impl ReadyPayload {
             replace_embeds: self.replace_embeds,
             replace_stickers: self.replace_stickers,
             flags: self.flags,
+            links: self.links.clone(),
         }
     }
 }
@@ -1690,6 +1719,63 @@ struct Cache {
 }
 
 impl Cache {
+    /// Forgets the rows of projector `generation`: whether there were any.
+    fn revoke(&mut self, generation: u64) -> bool {
+        let Self { entries, rebuild_once, .. } = self;
+        let before = entries.len();
+        entries.retain(|key, entry| {
+            let gone = entry.owner() == generation;
+            if gone {
+                rebuild_once.insert(key.message);
+            }
+            !gone
+        });
+        entries.len() != before
+    }
+
+    /// Forgets everything about `messages`, whose files are gone.
+    fn evict(&mut self, messages: &HashSet<u64>) {
+        let Self { entries, rebuild_once, .. } = self;
+        entries.retain(|key, _| {
+            let gone = messages.contains(&key.message);
+            if gone {
+                rebuild_once.insert(key.message);
+            }
+            !gone
+        });
+        self.stale.retain(|key| !messages.contains(&key.message));
+        self.refreshing.retain(|key, _| !messages.contains(&key.message));
+        self.used.retain(|key, _| !messages.contains(&key.message));
+    }
+
+    /// Adds `embeds`, the previews of `links`, to `message`'s rows that show
+    /// those links: whether any row has them now, and whether one's plugin
+    /// must project it again to show them.
+    fn add_embeds(&mut self, channel: u64, message: u64, links: &[String], embeds: &[Value]) -> (bool, bool) {
+        let (mut added, mut ask) = (false, false);
+        for (_, entry) in self.entries.iter_mut().filter(|(key, _)| key.channel == channel && key.message == message) {
+            let next = match entry {
+                Entry::ReadyJson(payload) | Entry::Ready { payload, .. } if payload.links == links => {
+                    payload.with_embeds(embeds)
+                }
+                // A row built this moment has its projection taken out.
+                Entry::Native { .. } | Entry::Pending { .. } => {
+                    ask = true;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(next) = next {
+                *entry = Entry::ReadyJson(next);
+                added = true;
+            }
+        }
+        if added {
+            self.rebuild_once.insert(message);
+        }
+        (added, ask)
+    }
+
     /// Rows built for `message` are built again when next drawn: a zero
     /// source never matches a live message, so this holds when Phoenix
     /// changes the message in place. Whether any row was marked: changes
@@ -1765,6 +1851,10 @@ impl Cache {
         // after an edit must consult the plugin's current replay decisions.
         if !self.entries.contains_key(&key) {
             self.entries.retain(|old, _| old.message != key.message);
+            self.refreshing.retain(|old, _| old.message != key.message || *old == key);
+            // A row whose files were ready before its first drawing was
+            // finished is still asked about again.
+            self.stale.retain(|old| old.message != key.message || *old == key);
         }
         let ticket = self.clock;
         self.insert(key, Entry::Pending { generation, ticket });
@@ -1794,7 +1884,9 @@ impl Cache {
     /// Starts the projection again for a row a plugin asked about, if it
     /// did. The row goes on showing what it shows meanwhile.
     fn refresh_if_stale(&mut self, key: Key, generation: u64, envelope: &[u8]) {
-        if !self.stale.remove(&key) {
+        // One at a time: a second projection would take the place of the
+        // first and lose the opened files it came back with.
+        if self.refreshing.contains_key(&key) || !self.stale.remove(&key) {
             return;
         }
         let Ok(envelope) = std::str::from_utf8(envelope) else {
@@ -2129,6 +2221,7 @@ fn row_payload(generation: u64, key: Key, proj: &PluginProjection, embeds: &[Val
         replace_embeds: !embeds.is_empty(),
         replace_stickers: false,
         flags: proj.flags,
+        links: preview_urls(proj),
     }
 }
 
@@ -2182,33 +2275,49 @@ fn unfurl_loop(rx: std::sync::Arc<Mutex<mpsc::Receiver<UnfurlJob>>>) {
             }
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // The row is projected again, now with its previews cached: what
-            // it shows is then the plugin's current projection, never this
-            // job's copy of an older one.
             if unfurl::fetch(&job.urls, job.epoch) {
-                reproject(job.channel, job.message);
+                add_previews(job.channel, job.message, &job.urls);
             }
         }));
     }
 }
 
+/// Whether an attachment's URL still works, as far as the host knows: one
+/// of its own ends with the file it serves.
+fn serves(attachment: &Value) -> bool {
+    attachment.get("url").and_then(Value::as_str).is_none_or(media::serves)
+}
+
 fn process_job(job: Job) {
     let key = job.key;
     let generation = job.generation;
-    let raw = {
+    let projected = {
         let slot = PROJECTOR.read().unwrap_or_else(PoisonError::into_inner);
         let Some(reg) = slot.as_ref().filter(|r| r.generation == generation) else {
+            // Its plugin is gone; the next one is asked anew.
+            let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            if job.refresh && cache.live(key, job.ticket, true) {
+                cache.refreshing.remove(&key);
+            }
             return;
         };
         if !CACHE.lock().unwrap_or_else(PoisonError::into_inner).live(key, job.ticket, job.refresh) {
             return;
         }
-        (reg.project)(key.channel, key.message, key.author, &job.envelope)
+        let ask = || {
+            let raw = (reg.project)(key.channel, key.message, key.author, &job.envelope);
+            (raw.is_some(), raw.map(zeroize::Zeroizing::new).as_deref().and_then(|raw| parse_projection(raw)))
+        };
+        let first = ask();
+        // Files opened while the row was not drawn may have been dropped
+        // since, and their URLs with them. The plugin gives such a result
+        // once: asked again, it opens them anew.
+        if first.1.as_ref().is_some_and(|row| !row.attachments.iter().all(serves)) { ask() } else { first }
     };
-    let projection = raw.as_deref().and_then(parse_projection);
+    let (answered, projection) = projected;
     let Some(proj) = projection else {
         if !job.retry {
-            let reason = if raw.is_some() { "invalid or oversized projection" } else { "no projection" };
+            let reason = if answered { "invalid or oversized projection" } else { "no projection" };
             log("projection", "WARN", reason);
         }
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2227,7 +2336,7 @@ fn process_job(job: Job) {
     };
 
     // Previews already fetched show at once. The rest are fetched apart from
-    // the row, which is drawn meanwhile and projected again when they come.
+    // the row, which is drawn meanwhile and gains them when they come.
     let urls = preview_urls(&proj);
     let (embeds, missing) = match unfurl::cached_embeds(&urls) {
         Some(embeds) => (embeds, None),
@@ -2260,7 +2369,7 @@ fn process_job(job: Job) {
     cache.insert(key, entry);
     READY.notify_all();
     if let Some(urls) = missing {
-        // Queued with the entry in place, so the row it projects again is
+        // Queued with the entry in place, so the row it adds them to is
         // this one.
         enqueue_unfurl(UnfurlJob { epoch: unfurl::epoch(), channel: key.channel, message: key.message, urls });
     }
@@ -2758,6 +2867,7 @@ pub(crate) unsafe fn rebuild_with_text(
         replace_embeds: leave.media,
         replace_stickers: leave.stickers,
         flags: 0,
+        links: Vec::new(),
     };
     // SAFETY: `src_msg` is the data of a live `Arc<Message>`.
     let source = unsafe { Source::take(src_msg) }?;
@@ -3575,6 +3685,66 @@ mod tests {
         let plain: Value = serde_json::from_str(payload.without_embeds.as_deref().unwrap()).unwrap();
         assert_eq!(plain["embeds"], serde_json::json!([]));
         assert_eq!(plain["content"], json["content"]);
+    }
+
+    #[test]
+    fn previews_join_the_row_as_it_is_without_asking_its_plugin_again() {
+        let proj = parse_projection(r#"{
+            "text":"see https://example.org/a", "row_only":true, "link_previews":true, "replace_attachments":true,
+            "attachments":[{"filename":"opened.png","url":"http://127.0.0.1:1/t/1/9/0/opened.png"}]
+        }"#).unwrap();
+        let links = vec!["https://example.org/a".to_owned()];
+        let embeds = [serde_json::json!({"type":"link","url":"https://example.org/a","title":"A"})];
+        let mut cache = Cache::default();
+        cache.insert(key(9), Entry::ReadyJson(row_payload(7, key(9), &proj, &[])));
+        cache.insert(key(10), Entry::ReadyJson(row_payload(7, key(10), &proj, &[])));
+        // Another message, other links: nothing changes.
+        assert_eq!(cache.add_embeds(1, 11, &links, &embeds), (false, false));
+        assert_eq!(cache.add_embeds(1, 9, &["https://example.org/b".to_owned()], &embeds), (false, false));
+        assert_eq!(cache.add_embeds(1, 9, &links, &embeds), (true, false));
+        let Some(Entry::ReadyJson(payload)) = cache.entries.get(&key(9)) else { panic!("not ready") };
+        let json: Value = serde_json::from_str(&payload.json).unwrap();
+        assert_eq!(json["embeds"], serde_json::json!(embeds));
+        assert_eq!(json["attachments"][0]["filename"], "opened.png", "its opened files stay");
+        assert_eq!((payload.generation, payload.replace_attachments, payload.replace_embeds), (7, true, true));
+        let plain: Value = serde_json::from_str(payload.without_embeds.as_deref().unwrap()).unwrap();
+        assert_eq!(plain["embeds"], serde_json::json!([]));
+        assert!(cache.stale.is_empty() && cache.refreshing.is_empty());
+        assert_eq!(cache.rebuild_once, HashSet::from([9]));
+        // Once is enough.
+        assert_eq!(cache.add_embeds(1, 9, &links, &embeds), (false, false));
+        // A row Phoenix draws itself has no payload to add them to.
+        cache.insert(key(12), Entry::Native { generation: 7 });
+        assert_eq!(cache.add_embeds(1, 12, &links, &embeds), (false, true));
+        // Nor has one whose row is being built from it at this moment.
+        cache.begin(key(13), 7);
+        assert_eq!(cache.add_embeds(1, 13, &links, &embeds), (false, true));
+    }
+
+    #[test]
+    fn evicted_files_take_their_rows_and_running_projections_with_them() {
+        let mut cache = Cache::default();
+        for message in 1..=3 {
+            cache.insert(key(message), Entry::Native { generation: 1 });
+            cache.stale.insert(key(message));
+            cache.refreshing.insert(key(message), message);
+        }
+        cache.evict(&HashSet::from([1, 2]));
+        assert!(!cache.live(key(1), 1, true));
+        assert_eq!(cache.rebuild_once, HashSet::from([1, 2]));
+        assert_eq!((cache.stale.len(), cache.used.len()), (1, 1));
+        assert!(cache.entries.contains_key(&key(3)) && cache.live(key(3), 3, true));
+    }
+
+    #[test]
+    fn a_row_asked_about_while_it_is_projected_again_waits_its_turn() {
+        let mut cache = Cache::default();
+        cache.insert(key(3), Entry::Native { generation: 1 });
+        cache.refreshing.insert(key(3), 40);
+        cache.stale.insert(key(3));
+        cache.refresh_if_stale(key(3), 1, b"PCEM3:x");
+        assert!(cache.live(key(3), 40, true), "the running projection counts");
+        assert!(cache.stale.contains(&key(3)), "and the row is asked about again after it");
     }
 
     #[test]

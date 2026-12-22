@@ -262,7 +262,23 @@ pub(crate) fn find(anchors: &settings::Anchors) -> Found {
             "channel menu",
         )
     };
-    let guild = unique(loading_all(GUILD_MENU_ANCHORS), "server menu");
+    // As the user menu: its builder, or (since 2.0.101321) what plans it for
+    // its one caller, the builder (see `builds_server_menu_with`).
+    let guild = unique(
+        loading_all(GUILD_MENU_ANCHORS).into_iter().flat_map(|loader| {
+            if is_server_menu(image, loader) {
+                vec![loader]
+            } else {
+                image
+                    .call_references(&[loader])
+                    .into_iter()
+                    .filter_map(|(_, call)| image.function(call).map(|(start, _)| start))
+                    .filter(|&caller| builds_server_menu_with(image, caller).is_some())
+                    .collect()
+            }
+        }),
+        "server menu",
+    );
     let role = unique(anchors.functions_loading(ROLE_MENU_ANCHOR), "role menu");
     let copy_role_id = anchors.functions_loading(COPY_ROLE_ID_ANCHOR);
     let copy_role_callers: Vec<usize> = image
@@ -402,6 +418,59 @@ fn builds_user_menu_with(image: &Image, function: usize) -> Option<usize> {
             call.at > plan.at
                 && index_of(call).is_some_and(|index| code::argument_in(&body, index, Register::RCX) == Some(Register::RCX))
         })
+        .then_some(plan.target)
+}
+
+/// Whether `function` loads both of the server menu's labels.
+fn names_server_menu(image: &Image, function: usize) -> bool {
+    GUILD_MENU_ANCHORS.iter().all(|text| code::loads_text(image, function, text).is_some())
+}
+
+/// Whether `function` is the server menu's builder that names the menu
+/// itself, as until 2.0.100863: `fn(out, id, u32, window)`, which copies its
+/// third argument as the `u32` it is before anything is called.
+fn is_server_menu(image: &Image, function: usize) -> bool {
+    if !(at(image, function, SMALL_ENTRY) || at(image, function, LARGE_ENTRY)) || !names_server_menu(image, function) {
+        return false;
+    }
+    let Some(body) = code::function(image, function) else { return false };
+    body.iter()
+        .take_while(|instruction| instruction.ip() as usize - function < 0x80)
+        .any(|instruction| {
+            instruction.code() == Code::Mov_r32_rm32 && instruction.op1_register() == Register::R8D
+                || instruction.code() == Code::Mov_rm32_r32 && instruction.op1_register() == Register::R8D
+        })
+}
+
+/// The function that names the server menu, where `function` is the
+/// builder that has it plan the menu. Since 2.0.101321 the builder is a
+/// short `fn(out, id, u32, window)`: it has the menu planned into its frame
+/// (`fn(&mut plan, state, id, ...)`, the server's ID passed on in `r8`), and
+/// a later call turns the plan into the builder's `out`
+/// (`fn(out, &mut plan, ...)`). A plan is a `Vec` too, but not of menu items:
+/// each is 0x498 bytes in 2.0.101652 and 0x4b0 in 2.0.101989.
+fn builds_server_menu_with(image: &Image, function: usize) -> Option<usize> {
+    if image.function(function).is_none_or(|(start, _)| start != function) {
+        return None;
+    }
+    let body = code::function(image, function)?;
+    let calls = code::calls_with_frame_aliases(&body);
+    let passes = |call: &code::Call, register, argument| {
+        body.iter()
+            .position(|instruction| instruction.ip() as usize == call.at)
+            .is_some_and(|index| code::argument_in(&body, index, register) == Some(argument))
+    };
+    let slot = |value| match value {
+        code::Value::Frame(base, at) => Some((base, at)),
+        _ => None,
+    };
+    let (plan, planned) = calls.iter().find_map(|call| {
+        let planned = slot(call.args[0])?;
+        (passes(call, Register::R8, Register::RDX) && names_server_menu(image, call.target)).then_some((call, planned))
+    })?;
+    calls
+        .iter()
+        .any(|call| call.at > plan.at && slot(call.args[1]) == Some(planned) && passes(call, Register::RCX, Register::RCX))
         .then_some(plan.target)
 }
 
@@ -728,10 +797,7 @@ fn plan_other(image: &Image, index: usize, site: &Site) -> Result<usize, String>
                 && keeps_channel_menu_arguments(image, function)
                 && loads(&CHANNEL_MENU_ANCHORS)
         }
-        // Only the server menu's builder loads both its labels. Where it takes
-        // the server's ID has changed (second until 2.0.100863, third since
-        // 2.0.101321); its detour finds it by what it is (see `menu_id`).
-        2 => (at(image, function, SMALL_ENTRY) || at(image, function, LARGE_ENTRY)) && loads(&GUILD_MENU_ANCHORS),
+        2 => is_server_menu(image, function) || builds_server_menu_with(image, function).is_some(),
         4 => {
             (is_profile_role_menu(image, function) || inlined_profile_role_open_target(image, function).is_some())
                 && code::call_targets(image, function).is_some_and(|targets| {
@@ -1274,7 +1340,7 @@ macro_rules! other_menu {
     };
 }
 /// The ID a menu was opened on: the first of its builder's arguments after
-/// `out` that is a snowflake. Builders have moved it behind other
+/// `out` that is a snowflake. A builder may take it behind other
 /// arguments (a context, a flag); those are pointers, below 2^47 in user
 /// space, or small, and any snowflake of Discord's is at least 2^48.
 fn menu_id(arguments: [usize; 3]) -> Option<u64> {
@@ -1704,7 +1770,12 @@ unsafe fn add_plugin_items(list: Ptr, kinds: &[u32], target: menus::Target) {
     }
     // SAFETY: the checked builder returns its items in `out`.
     if unsafe { item_list(list) }.is_none() {
-        crate::log("menus", "WARN", &format!("menu {kinds:?} is not a list of items; nothing was added"));
+        // A menu is built again and again while it is open: said once a kind.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let kind = kinds.first().map_or(0, |kind| 1u32.wrapping_shl(*kind));
+        if SAID.fetch_or(kind, std::sync::atomic::Ordering::Relaxed) & kind == 0 {
+            crate::log("menus", "WARN", &format!("menu {kinds:?} is not a list of items; nothing was added"));
+        }
         return;
     }
     let orig = *APPEND.get().expect("append original");
@@ -2269,12 +2340,15 @@ mod tests {
         if let Some(installed) = protoncord_hook::builds::installed() {
             builds.push(("installed".into(), installed));
         }
+        builds.extend(
+            protoncord_hook::builds::windows_history().into_iter().map(|(version, path)| (format!("win-x64/{version}"), path)),
+        );
         // A build given to try, as `sites::tests::locates_every_target_build`.
         if let Some(candidate) = std::env::var_os("PROTONCORD_PHOENIX") {
             builds.push(("candidate".into(), candidate.into()));
         }
         for (target, path) in builds {
-            if !matches!(target.as_str(), "win-x64" | "installed" | "candidate") {
+            if !matches!(target.split('/').next(), Some("win-x64" | "installed" | "candidate")) {
                 continue;
             }
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));

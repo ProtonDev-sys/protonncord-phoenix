@@ -115,13 +115,19 @@ impl Drop for Showing<'_> {
     }
 }
 
+/// What the user knows a plugin by.
+fn called(context: &PluginContext) -> &str {
+    match context.granted().name.as_str() {
+        "" => context.id.as_str(),
+        name => name,
+    }
+}
+
 /// A title that says whose window it is, whatever the plugin calls it.
-fn titled(context: &PluginContext, title: &str) -> Option<String> {
+fn titled<'a>(context: &'a PluginContext, title: &'a str) -> Option<desktop::Titled<'a>> {
     let title = title.trim();
-    (title.chars().count() <= 120 && !title.chars().any(char::is_control)).then(|| {
-        let name = context.granted().name.as_str();
-        if title.is_empty() { format!("{name} (plugin)") } else { format!("{title} - {name} (plugin)") }
-    })
+    (title.chars().count() <= 120 && !title.chars().any(char::is_control))
+        .then(|| desktop::Titled { title, plugin: called(context) })
 }
 
 fn label(text: &str) -> bool {
@@ -1040,8 +1046,8 @@ fn question(name: &str, wanted: &[String], reason: &str) -> crate::overlay::Ques
 }
 
 /// Asks the user whether `name` may have `wanted`, in Phoenix's window, or
-/// in one of Windows' own where there is none to ask in. A no when the
-/// plugin stops meanwhile.
+/// in one of Windows' own where there is none to ask in: never in one that
+/// looks as a plugin's does. A no when the plugin stops meanwhile.
 fn ask_user(name: &str, wanted: &[String], reason: &str, active: &dyn Fn() -> bool) -> Result<bool, String> {
     if let Some(answer) = crate::overlay::ask(&question(name, wanted, reason), active) {
         return Ok(answer == crate::overlay::Answer::Allowed);
@@ -1054,7 +1060,7 @@ fn ask_user(name: &str, wanted: &[String], reason: &str, active: &dyn Fn() -> bo
         body.push_str(&format!("\nIt says: \u{201c}{reason}\u{201d}\n"));
     }
     body.push_str(&format!("\nYou can switch this off later on {name}'s Permissions page."));
-    match desktop::show(&format!("{name} asks for more"), &body, false, &["Allow", "Don't allow"], None, active) {
+    match desktop::dialog(&format!("{name} asks for more"), &body, false, &["Allow", "Don't allow"], None, active) {
         Ok(outcome) => Ok(matches!(outcome, desktop::Outcome::Button(0))),
         Err(why) => Err(format!("{why:?}")),
     }
@@ -1124,10 +1130,7 @@ pub(super) unsafe extern "C" fn desktop_ask_permission(context: *mut c_void, ent
         let Some(_showing) = Showing::begin(context) else {
             return CONFLICT;
         };
-        let name = match context.granted().name.as_str() {
-            "" => context.id.as_str(),
-            name => name,
-        };
+        let name = called(context);
         let active = || context.generation.is_active();
         match ask_user(name, &wanted, reason, &active) {
             Ok(true) if active() => {
