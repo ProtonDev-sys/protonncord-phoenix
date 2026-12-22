@@ -234,7 +234,7 @@ impl Builders {
     }
 
     /// Something laid over all of its parent, which takes no mouse.
-    fn over(&self, div: &Div) {
+    pub(super) fn over(&self, div: &Div) {
         const POSITION_ABSOLUTE: u8 = 1;
         self.set_style(div, self.found.position, POSITION_ABSOLUTE);
         self.set_style(div, self.found.inset, [0u64; 4]);
@@ -791,7 +791,7 @@ pub(super) fn page(ui: &Builders, root: Rows, id: &'static str, catalog: &crate:
     super::super::field::set_text(theme_editor::NAME, name);
     super::super::field::set_text(theme_editor::DESCRIPTION, description);
     let active = catalog.active_theme.as_deref() == Some(id);
-    let root = root.with(ui.heading(ui.row(12.0), name));
+    let root = root.with(ui.child(ui.top_row(12.0), ui.title(name)));
 
     let labelled = |title: &str, detail: &str, control: Div| {
         let words = ui.words(title, detail);

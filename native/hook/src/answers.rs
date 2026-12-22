@@ -19,8 +19,6 @@ pub(crate) enum Kind {
     Calls,
     /// Loads of an address.
     Loads,
-    /// Indirect calls through an address.
-    Indirect,
     /// Bytes in read-only data.
     Data,
     /// Bytes in code.
@@ -30,10 +28,9 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    const ALL: [(Self, &'static str); 6] = [
+    const ALL: [(Self, &'static str); 5] = [
         (Self::Calls, "calls"),
         (Self::Loads, "loads"),
-        (Self::Indirect, "indirect"),
         (Self::Data, "data"),
         (Self::Code, "code"),
         (Self::Pattern, "pattern"),

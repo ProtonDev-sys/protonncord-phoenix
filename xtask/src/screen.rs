@@ -311,6 +311,33 @@ pub fn read_text(capture: &Capture) -> Result<Vec<Line>> {
     Ok(read_words(capture)?.into_iter().map(|(line, _)| line).collect())
 }
 
+/// What [`read_text`] reads, then again the parts of each line that stand
+/// apart, such as a label and the dropdown beside it, which are read as
+/// one line when they are level: what to look for a control by.
+pub fn read_parts(capture: &Capture) -> Result<Vec<Line>> {
+    let read = read_words(capture)?;
+    let parts: Vec<Line> = read.iter().flat_map(|(_, words)| parts(words)).collect();
+    Ok(read.into_iter().map(|(line, _)| line).chain(parts).collect())
+}
+
+/// `words` in runs that follow one another, if there is more than one.
+fn parts(words: &[Line]) -> Vec<Line> {
+    let mut parts: Vec<Line> = Vec::new();
+    for word in words {
+        match parts.last_mut() {
+            // A space is about a quarter of the line's height.
+            Some(part) if word.x - part.right < (word.bottom - word.y).max(part.bottom - part.y) => {
+                part.text = format!("{} {}", part.text, word.text);
+                part.right = word.right;
+                part.y = part.y.min(word.y);
+                part.bottom = part.bottom.max(word.bottom);
+            }
+            _ => parts.push(word.clone()),
+        }
+    }
+    if parts.len() > 1 { parts } else { Vec::new() }
+}
+
 /// What [`read_text`] reads, each line with its words and where each is:
 /// buttons side by side are read as one line, and a word says where one of
 /// them is.
@@ -363,8 +390,11 @@ pub fn read_words(capture: &Capture) -> Result<Vec<(Line, Vec<Line>)>> {
             last.BoundingRect().map_err(ocr)?,
         );
         // The last word places the line: a row's icon is sometimes read
-        // as a first word, with a box that reaches into the next row.
-        let (x, y) = place(first.X, last.Y);
+        // as a first word, with a box that reaches into the next row. Each
+        // is turned back from its own corner: across a line, a picture
+        // taken for tilted by some degrees puts them rows apart.
+        let (x, _) = place(first.X, first.Y);
+        let (_, y) = place(last.X, last.Y);
         let (right, bottom) = place(last.X + last.Width, last.Y + last.Height);
         let mut placed = Vec::with_capacity(words.len());
         for word in &words {
@@ -1180,6 +1210,15 @@ pub fn click_surface(window: HWND, x: i32, y: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_with_a_wide_gap_has_parts() {
+        let word = |text: &str, x: i32, right: i32| Line { text: text.to_owned(), x, y: 10, right, bottom: 26 };
+        let read = parts(&[word("1", 0, 6), word("on", 11, 28), word("2", 53, 60), word("columns", 65, 120)]);
+        let seen: Vec<_> = read.iter().map(|part| (part.text.as_str(), part.x, part.right)).collect();
+        assert_eq!(seen, [("1 on", 0, 28), ("2 columns", 53, 120)]);
+        assert!(parts(&[word("one", 0, 20), word("line", 25, 50)]).is_empty());
+    }
 
     #[test]
     fn zooms_a_part_blending_its_pixels() {

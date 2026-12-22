@@ -166,7 +166,7 @@ impl Ui<'_> {
     pub(crate) fn read(&self, name: &str) -> Result<(Capture, Vec<Line>)> {
         let capture = screen::capture(self.window)?;
         capture.save(&self.captures.join(format!("{name}.bmp")));
-        let lines = screen::read_text(&capture)?;
+        let lines = screen::read_parts(&capture)?;
         Ok((capture, lines))
     }
 
