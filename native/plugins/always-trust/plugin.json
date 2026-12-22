@@ -14,8 +14,6 @@
   "settings": {
     "title": "AlwaysTrust",
     "description": "Links open without asking whether you want to leave Discord.",
-    "items": [
-      {"kind": "text", "title": "Trusted sites", "subtitle": "Your list of trusted sites stays as it is"}
-    ]
+    "items": []
   }
 }

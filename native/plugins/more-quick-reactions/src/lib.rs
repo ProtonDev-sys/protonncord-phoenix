@@ -11,8 +11,7 @@ use std::ffi::c_void;
 const DESCRIPTION: &str = "More quick reactions on a message's hover bar.";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Reactions", ""),
-    Opt::text("count", "Quick reactions", "How many the hover bar offers, from 1 to 20", "5"),
+    Opt::number("count", "Quick reactions", 1.0, 20.0, "5"),
 ];
 
 struct MoreQuickReactions {

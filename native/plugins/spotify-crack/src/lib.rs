@@ -25,13 +25,13 @@ const OPTIONS: [Toggle; 2] = [
         id: "premium",
         flag: SPOTIFY_PREMIUM,
         title: "Listen along without Premium",
-        subtitle: "Applies when Spotify next updates, such as when you play something.",
+        subtitle: "Once you next play something",
     },
     Toggle {
         id: "no-auto-pause",
         flag: SPOTIFY_NO_AUTO_PAUSE,
         title: "Keep Spotify playing while you talk",
-        subtitle: "In voice channels.",
+        subtitle: "",
     },
 ];
 

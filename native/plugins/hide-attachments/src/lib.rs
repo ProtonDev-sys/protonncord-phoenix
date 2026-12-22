@@ -23,7 +23,7 @@ const SHOW: &str = "show";
 /// The line drawn where the media was.
 const HIDDEN: &str = "Media hidden";
 
-const OPTIONS: &[Opt] = &[Opt::section("Hidden media", "Hide Media on a message's menu draws it without its attachments and embeds")];
+const OPTIONS: &[Opt] = &[Opt::section("Hidden media", "")];
 
 /// The IDs as saved: each as eight little-endian bytes.
 fn encode(ids: &HashSet<u64>) -> Vec<u8> {
@@ -153,7 +153,7 @@ impl Plugin for HideAttachments {
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
         shared.load();
-        shared.options.publish("HideAttachments", "Hide a message's attachments and embeds.")?;
+        shared.options.publish("HideAttachments", "Right-click a message to hide its attachments and embeds.")?;
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.

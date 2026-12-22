@@ -33,8 +33,8 @@ const DEVICES: &[(&str, &str, &str)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::switch("words", "Words", "Desktop, Mobile, Web or Console in place of 🖥️ 📱 🌐 🎮", false),
-    Opt::switch("bots", "Bots", "Show bots' devices too", false),
+    Opt::switch("words", "Words, not icons", "", false),
+    Opt::switch("bots", "Bots", "", false),
 ];
 
 /// The tag for `member`, if Discord says they are on any device.
@@ -153,7 +153,8 @@ mod tests {
         let items = manifest["settings"]["items"].as_array().unwrap();
         for (item, option) in items.iter().zip(OPTIONS) {
             let Opt::Switch { id, title, subtitle, default } = *option else { panic!() };
-            assert_eq!((&item["id"], &item["title"], &item["subtitle"], &item["checked"]), (&id.into(), &title.into(), &subtitle.into(), &default.into()));
+            assert_eq!((&item["id"], &item["title"], &item["checked"]), (&id.into(), &title.into(), &default.into()));
+            assert_eq!(item["subtitle"].as_str().unwrap_or(""), subtitle);
         }
         assert_eq!(items.len(), OPTIONS.len());
         assert_eq!(manifest["capabilities"], serde_json::json!(["member_list", "settings", "storage"]));

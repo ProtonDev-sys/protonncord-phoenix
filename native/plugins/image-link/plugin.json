@@ -14,8 +14,6 @@
   "settings": {
     "title": "ImageLink",
     "description": "A message that is only a link to an image shows the link as well as the image.",
-    "items": [
-      {"kind": "text", "title": "Image links", "subtitle": "Shown above the image, in messages that are only the link"}
-    ]
+    "items": []
   }
 }

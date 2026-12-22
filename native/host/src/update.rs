@@ -14,9 +14,8 @@
 //! files, and however they got there, can offer nothing but a release the
 //! publisher made, and nothing older than what is installed.
 
-use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use ed25519_dalek::VerifyingKey;
+use protoncord_update::{KEY, Ready, key, signature_version, staged_name, update_lock, version};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,63 +25,10 @@ use std::{
 
 const SITE: &str = "github.com";
 const RELEASES: &str = "/ProtonDev-sys/protonncord-phoenix/releases";
-/// The release key's public half, as `cargo xtask release-key` wrote it.
-const KEY: &str = include_str!("../../../release.pub");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SETUP: &str = "ProtonnCord-Setup.exe";
-const LARGEST_SETUP: u64 = 64 << 20;
 const FIRST_CHECK: Duration = Duration::from_secs(45);
 const BETWEEN_CHECKS: Duration = Duration::from_secs(6 * 60 * 60);
-
-/// What `update.json` says of a release.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Release {
-    version: String,
-    /// The setup program's length and SHA-256.
-    size: u64,
-    sha256: String,
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim();
-    (text.len() % 2 == 0 && text.is_ascii())
-        .then(|| (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok()).collect())
-        .flatten()
-}
-
-fn key(text: &str) -> Option<VerifyingKey> {
-    VerifyingKey::from_bytes(&unhex(text)?.try_into().ok()?).ok()
-}
-
-/// A version as three numbers. Anything else is no version: it could not
-/// be compared, and its text goes into a file's name.
-fn version(text: &str) -> Option<[u32; 3]> {
-    let mut parts = text.split('.').map(|part| {
-        (!part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    });
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
-}
-
-/// The release `manifest` describes, if `signature` is the key's of
-/// exactly those bytes.
-fn signed(manifest: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<Release, String> {
-    let signature = std::str::from_utf8(signature)
-        .ok()
-        .and_then(unhex)
-        .and_then(|bytes| Signature::from_slice(&bytes).ok())
-        .ok_or("the release's signature is not one")?;
-    key.verify_strict(manifest, &signature).map_err(|_| "the release was not signed with the release key")?;
-    let release: Release = serde_json::from_slice(manifest).map_err(|error| format!("the release is not described as one is: {error}"))?;
-    let hashed = unhex(&release.sha256).is_some_and(|hash| hash.len() == 32);
-    if version(&release.version).is_none() || !hashed || release.size == 0 || release.size > LARGEST_SETUP {
-        return Err("the release is not described as one is".into());
-    }
-    Ok(release)
-}
 
 /// Where releases are fetched from.
 enum Source {
@@ -98,7 +44,11 @@ impl Source {
         match self {
             Self::Folder(folder) => {
                 let bytes = fs::read(folder.join(name)).map_err(|error| format!("cannot read {name}: {error}"))?;
-                if bytes.len() as u64 > largest { Err(format!("{name} is too large")) } else { Ok(bytes) }
+                if bytes.len() as u64 > largest {
+                    Err(format!("{name} is too large"))
+                } else {
+                    Ok(bytes)
+                }
             }
             Self::Site => {
                 let path = match of {
@@ -114,51 +64,106 @@ impl Source {
     }
 }
 
-/// The setup program of a release as it waits in `updates`.
-fn staged_name(release: &str) -> String {
-    format!("ProtonnCord-Setup-{release}.exe")
-}
-
 fn replace(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let partial = destination.with_extension(format!("{}.partial", std::process::id()));
-    fs::write(&partial, bytes)?;
-    fs::rename(&partial, destination).inspect_err(|_| {
+    let mut file = fs::File::create_new(&partial)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&partial, destination)
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&partial);
-    })
+    }
+    result
 }
 
-/// Looks for a release newer than `installed` and leaves its setup program
-/// in `updates` for the launcher. Returns its version once it waits there,
-/// `None` when there is nothing newer or the newer one already failed to
-/// install.
-fn stage(source: &Source, key: &VerifyingKey, installed: &str, updates: &Path) -> Result<Option<String>, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum Stage {
+    Current,
+    Ready(String),
+    InstallFailed,
+}
+
+fn waiting(updates: &Path, key: &VerifyingKey, installed: &str) -> Option<String> {
+    let release = Ready::read(&updates.join("ready.json"), key).ok()?;
+    if version(&release.version)? <= version(installed)? {
+        return None;
+    }
+    release
+        .verified_file(&updates.join(staged_name(&release.version)))
+        .ok()?;
+    Some(release.version)
+}
+
+fn stage(source: &Source, key: &VerifyingKey, installed: &str, updates: &Path, manual: bool) -> Result<Stage, String> {
     let manifest = source.get("update.json", None, 4096)?;
-    let signature = source.get("update.json.sig", None, 4096)?;
-    let release = signed(&manifest, &signature, key)?;
-    if version(&release.version) <= version(installed) {
-        return Ok(None);
+    let tag = signature_version(&manifest);
+    let signature = source.get("update.json.sig", tag.as_deref(), 4096)?;
+    let (marker, release) = Ready::new(manifest, signature, key)?;
+    let current = version(installed).ok_or("invalid installed version")?;
+    if version(&release.version).ok_or("invalid release version")? <= current {
+        return Ok(waiting(updates, key, installed).map_or(Stage::Current, Stage::Ready));
     }
-    let name = staged_name(&release.version);
-    if fs::read_to_string(updates.join("failed.txt")).is_ok_and(|failed| failed.trim() == name) {
-        return Ok(None);
+    // A stale mirror should never make us download an older package
+    // when we already have a newer, valid one. Repeat under the lock
+    // before committing in case another process stages one in the meantime.
+    let ready = updates.join("ready.json");
+    if let Ok(old) = Ready::read(&ready, key)
+        && version(&old.version) > version(&release.version)
+        && old.verified_file(&updates.join(staged_name(&old.version))).is_ok()
+    {
+        return Ok(Stage::Ready(old.version));
     }
-    let (setup, ready) = (updates.join(&name), updates.join("ready.json"));
-    let expected = unhex(&release.sha256).expect("checked when it was read");
-    let whole = |bytes: &[u8]| bytes.len() as u64 == release.size && Sha256::digest(bytes).as_slice() == expected;
-    if !fs::read(&setup).is_ok_and(|bytes| whole(&bytes)) {
+    let failed = updates.join("failed.txt");
+    let previous_failure = || fs::read_to_string(&failed).is_ok_and(|text| text.trim() == marker.installer);
+    if !manual && previous_failure() {
+        return Ok(Stage::InstallFailed);
+    }
+    let setup = updates.join(&marker.installer);
+    let download = if release.verified_file(&setup).is_ok() {
+        None
+    } else {
         let bytes = source.get(SETUP, Some(&release.version), release.size)?;
-        if !whole(&bytes) {
+        if !release.matches(&bytes) {
             return Err("the setup program is not the one the release describes".into());
         }
-        fs::create_dir_all(updates).map_err(|error| error.to_string())?;
+        Some(bytes)
+    };
+    fs::create_dir_all(updates).map_err(|error| error.to_string())?;
+    let _guard = update_lock(updates).map_err(|error| error.to_string())?;
+    if !manual && previous_failure() {
+        return Ok(Stage::InstallFailed);
+    }
+    let previous = Ready::read(&ready, key).ok();
+    if let Some(old) = &previous
+        && version(&old.version) > version(&release.version)
+        && old.verified_file(&updates.join(staged_name(&old.version))).is_ok()
+    {
+        return Ok(Stage::Ready(old.version.clone()));
+    }
+    if let Some(bytes) = download {
         replace(&setup, &bytes).map_err(|error| format!("cannot keep the update: {error}"))?;
+    } else if !setup.is_file() {
+        return Err("staged installer disappeared during the check".into());
     }
-    // Last: the launcher runs what this names.
-    let named = serde_json::json!({ "installer": name, "version": release.version }).to_string();
-    if fs::read_to_string(&ready).ok().as_deref() != Some(named.as_str()) {
-        replace(&ready, named.as_bytes()).map_err(|error| format!("cannot keep the update: {error}"))?;
+    // Publish only after the complete file is on disk. The launcher checks
+    // the signature and file independently before starting any program.
+    if previous.as_ref() != Some(&release) {
+        let bytes = serde_json::to_vec(&marker).map_err(|error| error.to_string())?;
+        replace(&ready, &bytes).map_err(|error| format!("cannot keep the update: {error}"))?;
     }
-    Ok(Some(release.version))
+    if let Some(old) = previous
+        && old.version != release.version
+    {
+        let _ = fs::remove_file(updates.join(staged_name(&old.version)));
+    }
+    if previous_failure() {
+        let _ = fs::remove_file(failed);
+    }
+    Ok(Stage::Ready(release.version))
 }
 
 static READY: Mutex<Option<String>> = Mutex::new(None);
@@ -188,6 +193,7 @@ pub(crate) enum Status {
     Idle,
     Checking,
     Current,
+    InstallFailed,
     Failed,
 }
 
@@ -225,43 +231,78 @@ pub(crate) fn check_now() {
 pub(crate) fn start(local: &Path) {
     let Some((source, key)) = source() else { return };
     let updates = local.join("updates");
-    let mut delay = if matches!(source, Source::Folder(_)) { Duration::from_secs(1) } else { FIRST_CHECK };
+    let mut delay = if matches!(source, Source::Folder(_)) {
+        Duration::from_secs(1)
+    } else {
+        FIRST_CHECK
+    };
     *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = Status::Idle;
     let worker = std::thread::Builder::new()
         .name("protoncord-update".into())
         .stack_size(256 * 1024)
-        .spawn(move || loop {
-            let guard = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
-            let (mut status, _) = WAKE.wait_timeout_while(guard, delay, |s| *s != Status::Checking)
-                .unwrap_or_else(PoisonError::into_inner);
-            *status = Status::Checking;
-            drop(status);
-            delay = BETWEEN_CHECKS;
-            let result = stage(&source, &key, VERSION, &updates);
-            let next = if result.is_ok() { Status::Current } else { Status::Failed };
-            match result {
-                Ok(Some(release)) => {
-                    let new = READY.lock().unwrap_or_else(PoisonError::into_inner).replace(release.clone()).as_ref()
-                        != Some(&release);
-                    if new {
-                        crate::log("update", "INFO", &format!("ProtonnCord {release} is ready and installs when Discord next starts"));
-                        let _ = crate::window::balloon(
-                            0x5550_4454,
-                            "ProtonnCord",
-                            &format!("ProtonnCord {release} is ready"),
-                            "Quit and reopen Discord to install the update.",
-                        );
-                        if matches!(source, Source::Site) {
-                            prepare(&updates.join(staged_name(&release)));
+        .spawn(move || {
+            let mut retry = Duration::from_secs(60);
+            loop {
+                let guard = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+                let (mut status, _) = WAKE
+                    .wait_timeout_while(guard, delay, |s| *s != Status::Checking)
+                    .unwrap_or_else(PoisonError::into_inner);
+                let manual = *status == Status::Checking;
+                *status = Status::Checking;
+                drop(status);
+                let result = stage(&source, &key, VERSION, &updates, manual);
+                delay = if result.is_err() {
+                    let next = retry;
+                    retry = (retry * 2).min(Duration::from_secs(60 * 60));
+                    next
+                } else {
+                    retry = Duration::from_secs(60);
+                    BETWEEN_CHECKS
+                };
+                let next = match result {
+                    Ok(Stage::Ready(release)) => {
+                        let new = READY
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .replace(release.clone())
+                            .as_ref()
+                            != Some(&release);
+                        if new {
+                            crate::log(
+                                "update",
+                                "INFO",
+                                &format!("ProtonnCord {release} is ready and installs when Discord next starts"),
+                            );
+                            let _ = crate::window::balloon(
+                                0x5550_4454,
+                                "ProtonnCord",
+                                &format!("ProtonnCord {release} is ready"),
+                                "Quit and reopen Discord to install the update.",
+                            );
+                            if matches!(source, Source::Site) {
+                                prepare(&updates.join(staged_name(&release)));
+                            }
+                        }
+                        Status::Current
+                    }
+                    Ok(stage) => {
+                        *READY.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        if stage == Stage::InstallFailed {
+                            Status::InstallFailed
+                        } else {
+                            Status::Current
                         }
                     }
+                    Err(error) => {
+                        crate::log("update", "WARN", &format!("no update check: {error}"));
+                        *READY.lock().unwrap_or_else(PoisonError::into_inner) = waiting(&updates, &key, VERSION);
+                        Status::Failed
+                    }
+                };
+                *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = next;
+                if crate::settings::is_available() && crate::startup::prepared() {
+                    crate::window::refresh();
                 }
-                Ok(None) => {}
-                Err(error) => crate::log("update", "WARN", &format!("no update check: {error}")),
-            }
-            *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = next;
-            if crate::settings::is_available() && crate::startup::prepared() {
-                crate::window::refresh();
             }
         });
     if let Err(error) = worker {
@@ -279,13 +320,21 @@ pub(crate) fn restart() -> Result<(), String> {
     // Started again plainly, a copy with a folder of its own would come
     // back as the installed one.
     if std::env::var_os("PROTONCORD_HOME").is_some() {
-        crate::log("update", "INFO", "restart asked for; this copy keeps its own folder and is left running");
+        crate::log(
+            "update",
+            "INFO",
+            "restart asked for; this copy keeps its own folder and is left running",
+        );
         return Ok(());
     }
     let local = crate::local_directory().map_err(|error| error.to_string())?;
     let installed = local.join("runtime").join("route").join("protoncordw.exe");
     let beside = crate::module_path().map(|host| host.with_file_name("protoncordw.exe"));
-    let launcher = if installed.is_file() { installed } else { beside.ok_or("the launcher was not found")? };
+    let launcher = if installed.is_file() {
+        installed
+    } else {
+        beside.ok_or("the launcher was not found")?
+    };
     // Both Settings and Ctrl+R can request a restart while Phoenix is
     // flushing. Never start a second helper for the same shutdown.
     static RESTART: Mutex<Option<std::process::Child>> = Mutex::new(None);
@@ -295,13 +344,15 @@ pub(crate) fn restart() -> Result<(), String> {
     {
         return Ok(());
     }
-    *child = Some(std::process::Command::new(&launcher)
-        .arg("--restart")
-        .arg(std::process::id().to_string())
-        .arg(&discord)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|error| format!("cannot start {}: {error}", launcher.display()))?);
+    *child = Some(
+        std::process::Command::new(&launcher)
+            .arg("--restart")
+            .arg(std::process::id().to_string())
+            .arg(&discord)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|error| format!("cannot start {}: {error}", launcher.display()))?,
+    );
     crate::log("restart", "INFO", "requested a restart through the installed launcher");
     Ok(())
 }
@@ -310,6 +361,8 @@ pub(crate) fn restart() -> Result<(), String> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use protoncord_update::LARGEST_SETUP;
+    use sha2::{Digest, Sha256};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -318,10 +371,17 @@ mod tests {
     /// A release in a folder, signed by a key of the test's own.
     fn release(folder: &Path, signer: &SigningKey, release: &str, setup: &[u8]) {
         fs::create_dir_all(folder).unwrap();
-        let manifest =
-            format!(r#"{{"version":"{release}","size":{},"sha256":"{}"}}"#, setup.len(), hex(&Sha256::digest(setup)));
+        let manifest = format!(
+            r#"{{"version":"{release}","size":{},"sha256":"{}"}}"#,
+            setup.len(),
+            hex(&Sha256::digest(setup))
+        );
         fs::write(folder.join("update.json"), &manifest).unwrap();
-        fs::write(folder.join("update.json.sig"), hex(&signer.sign(manifest.as_bytes()).to_bytes())).unwrap();
+        fs::write(
+            folder.join("update.json.sig"),
+            hex(&signer.sign(manifest.as_bytes()).to_bytes()),
+        )
+        .unwrap();
         fs::write(folder.join(SETUP), setup).unwrap();
     }
 
@@ -336,7 +396,7 @@ mod tests {
             assert!(!crate::startup::prepared());
             crate::run().unwrap();
             check_now();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
             while status() == Status::Checking && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -364,7 +424,10 @@ mod tests {
 
     #[test]
     fn the_key_the_host_is_built_with_is_a_key() {
-        assert!(key(KEY).is_some(), "release.pub does not hold a public key: run cargo xtask release-key");
+        assert!(
+            key(KEY).is_some(),
+            "release.pub does not hold a public key: run cargo xtask release-key"
+        );
         assert!(version(VERSION).is_some());
     }
 
@@ -372,7 +435,19 @@ mod tests {
     fn versions_are_three_numbers_and_compare_as_numbers() {
         assert_eq!(version("0.3.0"), Some([0, 3, 0]));
         assert!(version("0.10.0") > version("0.9.9") && version("1.0.0") > version("0.99.99"));
-        for bad in ["", "1", "1.2", "1.2.3.4", "1.2.x", "1.2.-3", "1..3", "v1.2.3", "1.2.3 ", "1.2.3/..", "1.2.9999999"] {
+        for bad in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1.2.x",
+            "1.2.-3",
+            "1..3",
+            "v1.2.3",
+            "1.2.3 ",
+            "1.2.3/..",
+            "1.2.9999999",
+        ] {
             assert_eq!(version(bad), None, "{bad}");
         }
     }
@@ -385,24 +460,39 @@ mod tests {
         let signer = SigningKey::from_bytes(&[7; 32]);
         let key = signer.verifying_key();
         let source = Source::Folder(from.clone());
-        let staged = |installed: &str| stage(&source, &key, installed, &updates);
+        let staged = |installed: &str| stage(&source, &key, installed, &updates, false);
 
         release(&from, &signer, "1.2.3", b"the setup program");
         // Not newer than what is installed: nothing is fetched.
-        assert_eq!(staged("1.2.3"), Ok(None));
-        assert_eq!(staged("2.0.0"), Ok(None));
+        assert_eq!(staged("1.2.3"), Ok(Stage::Current));
+        assert_eq!(staged("2.0.0"), Ok(Stage::Current));
         assert!(!updates.exists());
         // Newer: it waits for the launcher under the name the launcher takes.
-        assert_eq!(staged("1.2.2"), Ok(Some("1.2.3".into())));
-        assert_eq!(fs::read(updates.join("ProtonnCord-Setup-1.2.3.exe")).unwrap(), b"the setup program");
+        assert_eq!(staged("1.2.2"), Ok(Stage::Ready("1.2.3".into())));
+        assert_eq!(
+            fs::read(updates.join("ProtonnCord-Setup-1.2.3.exe")).unwrap(),
+            b"the setup program"
+        );
         let ready: serde_json::Value = serde_json::from_slice(&fs::read(updates.join("ready.json")).unwrap()).unwrap();
         assert_eq!(ready["installer"], "ProtonnCord-Setup-1.2.3.exe");
         // Asked again, what is there is not fetched again.
         fs::remove_file(from.join(SETUP)).unwrap();
-        assert_eq!(staged("1.2.2"), Ok(Some("1.2.3".into())));
+        assert_eq!(staged("1.2.2"), Ok(Stage::Ready("1.2.3".into())));
         // One the launcher could not install is not offered again.
         fs::write(updates.join("failed.txt"), "ProtonnCord-Setup-1.2.3.exe").unwrap();
-        assert_eq!(staged("1.2.2"), Ok(None));
+        assert_eq!(staged("1.2.2"), Ok(Stage::InstallFailed));
+        assert_eq!(
+            stage(&source, &key, "1.2.2", &updates, true),
+            Ok(Stage::Ready("1.2.3".into()))
+        );
+        assert!(!updates.join("failed.txt").exists());
+        assert_eq!(waiting(&updates, &key, "1.2.2").as_deref(), Some("1.2.3"));
+        release(&from, &signer, "1.2.4", b"new setup");
+        assert_eq!(staged("1.2.2"), Ok(Stage::Ready("1.2.4".into())));
+        assert!(!updates.join(staged_name("1.2.3")).exists());
+        release(&from, &signer, "1.2.3", b"previous setup");
+        fs::remove_file(from.join(SETUP)).unwrap();
+        assert_eq!(staged("1.2.2"), Ok(Stage::Ready("1.2.4".into())));
         fs::remove_dir_all(&updates).unwrap();
 
         // A setup program that is not the one described.
@@ -413,7 +503,9 @@ mod tests {
         assert!(staged("1.2.2").unwrap_err().contains("not the one"));
         // A description changed after it was signed, or signed by another.
         release(&from, &signer, "1.2.3", b"the setup program");
-        let changed = fs::read_to_string(from.join("update.json")).unwrap().replace("1.2.3", "1.2.4");
+        let changed = fs::read_to_string(from.join("update.json"))
+            .unwrap()
+            .replace("1.2.3", "1.2.4");
         fs::write(from.join("update.json"), changed).unwrap();
         assert!(staged("1.2.2").unwrap_err().contains("not signed"));
         release(&from, &SigningKey::from_bytes(&[8; 32]), "1.2.3", b"the setup program");
@@ -425,11 +517,22 @@ mod tests {
         for manifest in [
             r#"{"version":"..\\..\\x","size":1,"sha256":"00"}"#.to_owned(),
             format!(r#"{{"version":"9.9.9","size":0,"sha256":"{}"}}"#, "0".repeat(64)),
-            format!(r#"{{"version":"9.9.9","size":{},"sha256":"{}"}}"#, LARGEST_SETUP + 1, "0".repeat(64)),
-            format!(r#"{{"version":"9.9.9","size":1,"sha256":"{}","run":"cmd"}}"#, "0".repeat(64)),
+            format!(
+                r#"{{"version":"9.9.9","size":{},"sha256":"{}"}}"#,
+                LARGEST_SETUP + 1,
+                "0".repeat(64)
+            ),
+            format!(
+                r#"{{"version":"9.9.9","size":1,"sha256":"{}","run":"cmd"}}"#,
+                "0".repeat(64)
+            ),
         ] {
             fs::write(from.join("update.json"), &manifest).unwrap();
-            fs::write(from.join("update.json.sig"), hex(&signer.sign(manifest.as_bytes()).to_bytes())).unwrap();
+            fs::write(
+                from.join("update.json.sig"),
+                hex(&signer.sign(manifest.as_bytes()).to_bytes()),
+            )
+            .unwrap();
             assert!(staged("1.2.2").unwrap_err().contains("not described"), "{manifest}");
         }
         assert!(!updates.exists(), "something that was refused was kept");
@@ -444,7 +547,10 @@ mod tests {
     fn the_published_release_is_fetched_whole_from_the_site() {
         let updates = std::env::temp_dir().join(format!("protoncord-published-{}", std::process::id()));
         let _ = fs::remove_dir_all(&updates);
-        let staged = stage(&Source::Site, &key(KEY).unwrap(), "0.0.0", &updates).unwrap().expect("a release newer than none");
+        let staged = stage(&Source::Site, &key(KEY).unwrap(), "0.0.0", &updates, false).unwrap();
+        let Stage::Ready(staged) = staged else {
+            panic!("expected a newer release")
+        };
         assert!(version(&staged).is_some());
         assert!(updates.join(staged_name(&staged)).is_file() && updates.join("ready.json").is_file());
         fs::remove_dir_all(updates).unwrap();

@@ -1,7 +1,7 @@
 //! KeepCurrentChannel: Vencord's plugin of the same name for Phoenix.
 //! Phoenix opens the channel you last had open when it starts again.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, export_plugin};
 
 const DESCRIPTION: &str = "Open the channel you were in when Discord starts.";
 
@@ -17,10 +17,6 @@ impl Plugin for KeepCurrentChannel {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("KeepCurrentChannel", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "On start",
-            subtitle: "Opens the last channel or DM you had open",
-        }])?;
         let navigation = self.host.navigation()?;
         // Each channel the user opens is the one to come back to. It stays
         // when the plugin stops, and is used only while it is switched on.
@@ -46,7 +42,6 @@ mod tests {
         assert_eq!(manifest["id"], "protonncord.keep-current-channel");
         assert_eq!(manifest["description"], super::DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], super::DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][0]["subtitle"], "Opens the last channel or DM you had open");
         assert_eq!(manifest["capabilities"], serde_json::json!(["navigation", "settings"]));
         assert_eq!(
             manifest["permissions"],

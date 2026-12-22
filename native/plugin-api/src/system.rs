@@ -246,6 +246,41 @@ pub type DesktopRunFn = unsafe extern "C" fn(
     *const BytesSinkV1,
 ) -> Status;
 
+/// The most programs a plugin may keep running at once with `start`.
+pub const MAX_PROCESSES: usize = 4;
+/// The most a program started with `start` may be given in one `write`.
+pub const MAX_PROCESS_WRITE: usize = 4 << 20;
+/// The most `read` gives at once.
+pub const MAX_PROCESS_READ: usize = 4 << 20;
+/// The longest `read` waits.
+pub const MAX_PROCESS_WAIT_MS: u32 = 60_000;
+
+/// Starts a program named under `permissions.run`, as `run` does, and
+/// leaves it running: the request's input is written to it first, and its
+/// timeout, maximum output and output file are not used. Writes the
+/// program's handle. `PC_CONFLICT` past `MAX_PROCESSES`. Appended to the
+/// 1.9 table after `run`: check `struct_size`.
+pub type DesktopStartFn = unsafe extern "C" fn(*mut c_void, *const RunRequestV1, *mut u64) -> Status;
+/// `(context, handle, bytes)`: writes to the program's standard input.
+/// `PC_NOT_FOUND` once it has ended or for a handle that is not one.
+pub type DesktopWriteFn = unsafe extern "C" fn(*mut c_void, u64, PcBytes) -> Status;
+/// `(context, handle, timeout_ms, sink)`: what the program printed since
+/// the last read, waiting up to `timeout_ms` (at most
+/// `MAX_PROCESS_WAIT_MS`) for something. `PC_TIMEOUT` when nothing came,
+/// `PC_NOT_FOUND` once it has ended and everything it printed was read.
+pub type DesktopReadFn = unsafe extern "C" fn(*mut c_void, u64, u32, *const BytesSinkV1) -> Status;
+/// `(context, handle)`: ends the program and what it started.
+pub type DesktopEndFn = unsafe extern "C" fn(*mut c_void, u64) -> Status;
+/// `(context, entries, reason)`: asks the user for more while the plugin
+/// runs. See [`Desktop::ask_permission`].
+pub type DesktopAskPermissionFn = unsafe extern "C" fn(*mut c_void, PcStr, PcStr) -> Status;
+/// `(context, entries)`: gives back what was asked for while it ran.
+pub type DesktopGiveBackFn = unsafe extern "C" fn(*mut c_void, PcStr) -> Status;
+/// The most entries one [`Desktop::ask_permission`] asks for.
+pub const MAX_ASKED: usize = 8;
+/// The longest reason it gives, in bytes.
+pub const MAX_ASK_REASON: usize = 200;
+
 #[repr(C)]
 pub struct DesktopApiV1 {
     pub struct_size: u32,
@@ -265,6 +300,14 @@ pub struct DesktopApiV1 {
     pub open_link: DesktopOpenLinkFn,
     /// Appended to the 1.9 table after `open_link`: check `struct_size`.
     pub run: DesktopRunFn,
+    /// Appended after `run`: check `struct_size`.
+    pub start: DesktopStartFn,
+    pub write: DesktopWriteFn,
+    pub read: DesktopReadFn,
+    pub end: DesktopEndFn,
+    /// Appended after `end`: check `struct_size`.
+    pub ask_permission: DesktopAskPermissionFn,
+    pub give_back: DesktopGiveBackFn,
 }
 
 /// A program to run, for [`Desktop::run`].
@@ -299,6 +342,49 @@ impl<'a> Run<'a> {
             environment: &[],
             output_file: "",
         }
+    }
+}
+
+/// A program started with [`Desktop::start`], which keeps running until it
+/// ends, [`Process::end`] ends it, it is dropped, or the plugin unloads.
+pub struct Process {
+    table: *const DesktopApiV1,
+    handle: u64,
+}
+
+// SAFETY: the host's table is immutable, and the handle is a number.
+unsafe impl Send for Process {}
+unsafe impl Sync for Process {}
+
+impl Process {
+    /// Writes to the program's standard input.
+    pub fn write(&self, bytes: &[u8]) -> Result<(), Status> {
+        // SAFETY: the table holds `write` (checked by `start`), and the
+        // bytes are lent for the call.
+        status_result(unsafe { ((*self.table).write)((*self.table).context, self.handle, PcBytes::from_borrowed(bytes)) })
+    }
+
+    /// What it printed since the last read, waiting up to `wait` for some.
+    /// `TIMEOUT` when nothing came; `NOT_FOUND` once it has ended and all
+    /// it printed was read.
+    pub fn read(&self, wait: Duration) -> Result<Vec<u8>, Status> {
+        let mut output = Vec::new();
+        let sink = bytes_sink(&mut output);
+        let wait = wait.as_millis().min(u128::from(MAX_PROCESS_WAIT_MS)) as u32;
+        // SAFETY: as in `write`; the sink writes to `output` during the call.
+        status_result(unsafe { ((*self.table).read)((*self.table).context, self.handle, wait, &raw const sink) }).map(|()| output)
+    }
+
+    /// Ends the program.
+    pub fn end(&self) {
+        // SAFETY: as in `write`.
+        let _ = unsafe { ((*self.table).end)((*self.table).context, self.handle) };
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -693,6 +779,87 @@ impl Desktop {
             (table.run)(table.context, &raw const raw, &raw mut exit_code, &raw const output_sink, &raw const errors_sink)
         };
         status_result(status).map(|()| Ran { exit_code, output, errors })
+    }
+
+    /// Asks the user, in a dialog of the host's, to allow the plugin more
+    /// while it runs: as when they install a tool with it, the program to
+    /// run it by. Each entry is `run:<program>` (as under `permissions.run`,
+    /// with the `desktop` capability) or `net:<host>` (with `net`);
+    /// `reason` says why. Works only within a few seconds of the user
+    /// clicking something of the plugin's, and waits for their answer:
+    /// `Ok` at once when the plugin has them all already, `DENIED` when the
+    /// user said no, `CONFLICT` while another window of the plugin's is
+    /// open, `UNSUPPORTED` on hosts without it. What they allow is kept,
+    /// and listed on the plugin's Permissions page with the manifest's.
+    pub fn ask_permission(self, entries: &[&str], reason: &str) -> Result<(), Status> {
+        if entries.is_empty() || entries.len() > MAX_ASKED || entries.iter().any(|entry| entry.contains(['\n', '\r'])) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let lines = entries.join("\n");
+        // SAFETY: as in `start`; `give_back` is the last field read.
+        let status = unsafe {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, give_back) + 8 {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            (table.ask_permission)(table.context, PcStr::from_borrowed(&lines), PcStr::from_borrowed(reason))
+        };
+        status_result(status)
+    }
+
+    /// Gives back what [`Desktop::ask_permission`] got and the plugin needs
+    /// no longer, such as a program it removed. The manifest's are kept.
+    pub fn give_back(self, entries: &[&str]) -> Result<(), Status> {
+        if entries.is_empty() || entries.len() > MAX_ASKED || entries.iter().any(|entry| entry.contains(['\n', '\r'])) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let lines = entries.join("\n");
+        // SAFETY: as in `ask_permission`.
+        let status = unsafe {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, give_back) + 8 {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            (table.give_back)(table.context, PcStr::from_borrowed(&lines))
+        };
+        status_result(status)
+    }
+
+    /// Starts a program named under `run` in the manifest's `permissions`
+    /// and leaves it running, to talk to over its standard input and
+    /// output, as a language server is. `run.input` is written to it
+    /// first; its timeout, maximum output and output file are not used.
+    /// `UNSUPPORTED` on hosts without it, `NOT_FOUND` when it is not
+    /// installed, `CONFLICT` with `MAX_PROCESSES` already running.
+    pub fn start(self, run: &Run<'_>) -> Result<Process, Status> {
+        let line_end = |text: &str| text.contains(['\n', '\r']);
+        if run.arguments.iter().any(|argument| line_end(argument))
+            || run.environment.iter().any(|(name, value)| name.is_empty() || name.contains('=') || line_end(name) || line_end(value))
+        {
+            return Err(INVALID_ARGUMENT);
+        }
+        let arguments: String = run.arguments.iter().flat_map(|argument| [*argument, "\n"]).collect();
+        let environment: String = run.environment.iter().flat_map(|(name, value)| [*name, "=", *value, "\n"]).collect();
+        let raw = RunRequestV1 {
+            struct_size: size_of::<RunRequestV1>() as u32,
+            timeout_ms: 0,
+            program: PcStr::from_borrowed(run.program),
+            arguments: PcStr::from_borrowed(&arguments),
+            input: PcBytes::from_borrowed(run.input),
+            max_output: 0,
+            environment: PcStr::from_borrowed(&environment),
+            output_file: PcStr::from_borrowed(""),
+        };
+        let mut handle = 0u64;
+        // SAFETY: as in `run`; `end` is the last field read.
+        let status = unsafe {
+            if ((*self.table).struct_size as usize) < std::mem::offset_of!(DesktopApiV1, end) + 8 {
+                return Err(UNSUPPORTED);
+            }
+            let table = &*self.table;
+            (table.start)(table.context, &raw const raw, &raw mut handle)
+        };
+        status_result(status).map(|()| Process { table: self.table, handle })
     }
 
     /// Opens a file from the plugin's data folder in Notepad.

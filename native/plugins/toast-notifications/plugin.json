@@ -22,16 +22,16 @@
     "items": [
       {"kind": "section", "title": "Notify for"},
       {"kind": "switch", "id": "mentions", "title": "Mentions of you", "checked": true},
-      {"kind": "switch", "id": "dms", "title": "Direct messages", "subtitle": "And group DMs", "checked": true},
-      {"kind": "switch", "id": "friends", "title": "Friends in servers", "subtitle": "Anything they send", "checked": false},
+      {"kind": "switch", "id": "dms", "title": "Direct messages", "checked": true},
+      {"kind": "switch", "id": "friends", "title": "Friends in servers", "checked": false},
       {"kind": "section", "title": "Leave out"},
       {"kind": "switch", "id": "blocked", "title": "Blocked users", "checked": true},
-      {"kind": "switch", "id": "open", "title": "The conversation you have open", "subtitle": "While Phoenix is in front", "checked": true},
+      {"kind": "switch", "id": "open", "title": "The conversation you have open", "checked": true},
       {"kind": "section", "title": "Cards"},
-      {"kind": "switch", "id": "top", "title": "At the top", "subtitle": "Of Phoenix's window, not the bottom", "checked": false},
-      {"kind": "switch", "id": "left", "title": "On the left", "subtitle": "Not the right", "checked": false},
-      {"kind": "input", "id": "seconds", "title": "Seconds shown", "subtitle": "From 1 to 30", "value": "5"},
-      {"kind": "button", "id": "example", "title": "Show an example", "subtitle": "A card as a message shows it", "label": "Show"}
+      {"kind": "switch", "id": "top", "title": "At the top", "checked": false},
+      {"kind": "switch", "id": "left", "title": "On the left", "checked": false},
+      {"kind": "input", "id": "seconds", "title": "Seconds shown", "value": "5"},
+      {"kind": "button", "id": "example", "title": "Show an example", "label": "Show"}
     ]
   }
 }

@@ -4,6 +4,7 @@ mod drag;
 mod backdrop;
 mod catalogue;
 mod clipboard;
+mod code;
 mod e2e;
 mod files;
 mod headless;
@@ -18,6 +19,7 @@ mod setup;
 mod smoke;
 mod theme_editor;
 mod themes;
+mod uia;
 
 use std::process::ExitCode;
 
@@ -78,7 +80,8 @@ Usage: cargo xtask <command>
   memory [plugin...]   Compare Phoenix's memory with and without ProtonnCord and
                        those bundled plugins
   plugin-check <name>  Run native/plugins/<name> alone, approved and on, in a
-                       separate Phoenix and check its log
+                       separate Phoenix and check its log (<name>:<check> for
+                       a further check of it)
   run <seconds> [plugin=<name> ...] [NAME=value ...]
                        Start a separate Phoenix with those bundled plugins on and
                        that environment for a while

@@ -17,8 +17,6 @@
   "settings": {
     "title": "FriendshipRanks",
     "description": "Shows how long you have been friends on friends' profiles.",
-    "items": [
-      {"kind": "text", "title": "Where", "subtitle": "Under a friend's bio: Sprout, then Blooming at a month, up to Besties at five years"}
-    ]
+    "items": []
   }
 }

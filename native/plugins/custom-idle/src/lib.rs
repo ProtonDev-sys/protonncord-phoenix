@@ -9,9 +9,8 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Idle", ""),
-    Opt::switch("never", "Never go idle", "Discord never shows you as idle on its own", false),
-    Opt::text("minutes", "Minutes", "Without input before you show as idle, from 10 to 1440", "10"),
+    Opt::switch("never", "Never go idle", "", false),
+    Opt::number("minutes", "Idle after (minutes)", 10.0, 1440.0, "10"),
 ];
 
 struct CustomIdle {

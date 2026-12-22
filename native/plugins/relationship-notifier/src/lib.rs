@@ -22,11 +22,11 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Notify when", ""),
-    Opt::switch("friends", "A friend is gone", "Removed you, or you them", true),
-    Opt::switch("requests", "A friend request is gone", "One sent to you", true),
+    Opt::switch("friends", "A friend is gone", "", true),
+    Opt::switch("requests", "A friend request is gone", "", true),
     Opt::switch("servers", "You are no longer in a server", "", true),
     Opt::switch("groups", "You are no longer in a group DM", "", true),
-    Opt::switch("offline", "While Discord was closed", "Checked when it connects", true),
+    Opt::switch("offline", "While Discord was closed", "", true),
 ];
 
 const NAMESPACE: &str = "known";

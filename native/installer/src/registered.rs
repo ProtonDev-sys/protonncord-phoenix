@@ -61,7 +61,19 @@ pub fn add(entry: &str, places: &Places, version: &str, setup: &Path) -> Result<
     let same = |left: &Path, right: &Path| left.canonicalize().ok().zip(right.canonicalize().ok()).is_some_and(|(l, r)| l == r);
     if !same(setup, &kept) {
         fs::create_dir_all(&places.local).map_err(|error| error.to_string())?;
-        fs::copy(setup, &kept).map_err(|error| format!("cannot keep the setup program: {error}"))?;
+        // Never truncate the working uninstaller on a failed copy.
+        let stage = kept.with_extension(format!("{}.partial", std::process::id()));
+        let mut output = fs::File::create_new(&stage).map_err(|error| error.to_string())?;
+        let result = (|| {
+            io::copy(&mut fs::File::open(setup)?, &mut output)?;
+            output.sync_all()?;
+            drop(output);
+            fs::rename(&stage, &kept)
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(stage);
+            return Err(format!("cannot keep the setup program: {error}"));
+        }
     }
     let mut key = null_mut();
     // SAFETY: the path is NUL-terminated and the key written on success.
@@ -133,6 +145,8 @@ mod tests {
         let (found, values) = query(&entry);
         assert!(found && values.contains("1.2.3") && values.contains("--uninstall"), "{values}");
         assert!(values.contains(&places.local.join(SETUP).display().to_string()), "{values}");
+        assert!(add(&entry, &places, "1.2.4", &root.join("missing.exe")).is_err());
+        assert_eq!(fs::read(places.local.join(SETUP)).unwrap(), b"the setup program");
         // Run again from where it is kept, it is not copied over itself.
         add(&entry, &places, "1.2.4", &places.local.join(SETUP)).unwrap();
         assert!(query(&entry).1.contains("1.2.4"));

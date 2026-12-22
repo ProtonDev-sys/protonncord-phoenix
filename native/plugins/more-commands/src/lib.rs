@@ -5,7 +5,7 @@
 
 use protoncord_phoenix_api::{
     Command, CommandOption, CommandReply, Host, Invocation, Plugin, Status, export_plugin,
-    options::{Options, Row},
+    options::Options,
 };
 use std::{
     collections::hash_map::RandomState,
@@ -121,14 +121,7 @@ impl Plugin for MoreCommands {
     }
 
     fn start(&mut self) -> Result<(), Status> {
-        // The page lists the commands, as the manifest does.
         self.options.publish(TITLE, DESCRIPTION)?;
-        let mut rows = vec![Row::Section { title: "Commands".into(), subtitle: String::new() }];
-        rows.extend(COMMANDS.iter().map(|command| Row::Text {
-            title: format!("/{}", command.name),
-            subtitle: command.description.to_owned(),
-        }));
-        self.options.set_extra(rows)?;
         self.host.commands()?.set(COMMANDS, run)
     }
 }

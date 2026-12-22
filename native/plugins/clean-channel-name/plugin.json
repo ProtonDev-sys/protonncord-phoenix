@@ -15,8 +15,7 @@
     "title": "CleanChannelName",
     "description": "Shows channel names in the channel list without emoji and decoration.",
     "items": [
-      {"kind": "section", "title": "Channel names"},
-      {"kind": "input", "id": "kept", "title": "Left as they are", "subtitle": "Channel IDs, separated by commas"}
+      {"kind": "input", "id": "kept", "title": "Leave as they are", "hint": "Channel IDs"}
     ]
   }
 }

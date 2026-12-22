@@ -67,7 +67,7 @@ struct ReverseImageSearch {
 
 impl ReverseImageSearch {
     fn publish(&self, enabled: &[bool; ENGINES.len()]) -> Result<(), Status> {
-        let mut rows = vec![SettingsItem::Section { title: "Search engines", subtitle: "Each one on has an item on an image's menu" }];
+        let mut rows = vec![SettingsItem::Section { title: "Search engines", subtitle: "" }];
         rows.extend(ENGINES.iter().zip(enabled).map(|((id, name, _), on)| SettingsItem::Switch {
             id,
             title: name,

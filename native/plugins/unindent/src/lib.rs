@@ -10,9 +10,8 @@ use protonncord_plugin_kit::{edit_content, render::change_content};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Code blocks", ""),
-    Opt::switch("shown", "In messages shown", "Code blocks in chat are drawn without their shared indentation", true),
-    Opt::switch("sent", "In messages you send", "And in messages you edit", true),
+    Opt::switch("shown", "In messages shown", "", true),
+    Opt::switch("sent", "In messages you send", "", true),
 ];
 
 /// `code` without the indentation all its lines share. Tabs count as four

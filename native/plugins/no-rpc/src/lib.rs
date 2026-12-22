@@ -2,7 +2,7 @@
 //! this computer cannot talk to Discord through its local RPC, neither its
 //! WebSocket port nor its `discord-ipc` pipe.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, TWEAK_NO_RPC, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, TWEAK_NO_RPC, export_plugin};
 
 struct NoRpc {
     host: Host,
@@ -16,10 +16,6 @@ impl Plugin for NoRpc {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("NoRPC", "Other programs on this computer cannot talk to Discord through its local RPC.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Local RPC",
-            subtitle: "Games and apps that show what you do will not find Discord",
-        }])?;
         // The host turns it off again when the plugin unloads.
         self.host.client()?.on(TWEAK_NO_RPC)
     }

@@ -23,8 +23,7 @@ const LINE: usize = 300;
 const LINES: usize = 8;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Passwords", "Each opens hidden messages; the first hides yours"),
-    Opt::text("passwords", "Passwords", "Separated by commas", "password, Password"),
+    Opt::text("passwords", "Passwords", "The first hides your messages", "password, Password"),
 ];
 
 /// The saved passwords, in order.

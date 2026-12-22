@@ -18,11 +18,11 @@ const STYLES: &[(&str, &str, char)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Menu items", "On each message's menu"),
-    Opt::switch("full", "Date and time", "Copy Timestamp: 4 December 2026 21:30", true),
-    Opt::switch("relative", "Relative", "Copy Relative Timestamp: 2 hours ago", true),
-    Opt::switch("date", "Date", "Copy Date: 04/12/2026", false),
-    Opt::switch("time", "Time", "Copy Time: 21:30", false),
+    Opt::section("Menu items", ""),
+    Opt::switch("full", "Date and time", "4 December 2026 21:30", true),
+    Opt::switch("relative", "Relative", "2 hours ago", true),
+    Opt::switch("date", "Date", "04/12/2026", false),
+    Opt::switch("time", "Time", "21:30", false),
 ];
 
 /// The markdown for a message sent at `millis`, in `style`.

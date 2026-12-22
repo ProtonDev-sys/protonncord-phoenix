@@ -45,18 +45,18 @@ const TAGS: &[(&str, Earned)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Tags", "The text of each tag. Empty hides it"),
-    Opt::text("webhook", "Webhook", "Messages sent by webhooks", "Webhook"),
-    Opt::text("owner", "Owner", "Owns the server", "Owner"),
-    Opt::text("admin", "Admin", "Has the Administrator permission", "Admin"),
-    Opt::text("staff", "Staff", "Can manage the server, channels or roles", "Staff"),
-    Opt::text("mod", "Mod", "Can manage messages, or kick or ban people", "Mod"),
-    Opt::text("voice_mod", "VC Mod", "Can move, mute or deafen people in voice", "VC Mod"),
-    Opt::text("chat_mod", "Chat Mod", "Can time people out", "Chat Mod"),
+    Opt::section("Tags", ""),
+    Opt::field("webhook", "Webhook", "No tag", "Webhook"),
+    Opt::field("owner", "Owner", "No tag", "Owner"),
+    Opt::field("admin", "Admin", "No tag", "Admin"),
+    Opt::Field { id: "staff", title: "Staff", subtitle: "Manages the server, channels or roles", hint: "No tag", default: "Staff" },
+    Opt::Field { id: "mod", title: "Mod", subtitle: "Manages messages, kicks or bans", hint: "No tag", default: "Mod" },
+    Opt::Field { id: "voice_mod", title: "VC Mod", subtitle: "Moves, mutes or deafens in voice", hint: "No tag", default: "VC Mod" },
+    Opt::Field { id: "chat_mod", title: "Chat Mod", subtitle: "Times people out", hint: "No tag", default: "Chat Mod" },
     Opt::section("Who", ""),
-    Opt::switch("skip_bots", "Not on bots", "Tag no bots, other than webhooks", false),
-    Opt::switch("followed", "Followed channels", "Tag webhook messages from followed channels too", false),
-    Opt::switch("member_list", "Member list", "Tag people in the member list too", true),
+    Opt::switch("skip_bots", "Not on bots", "", false),
+    Opt::switch("followed", "Followed channels", "", false),
+    Opt::switch("member_list", "Member list", "", true),
 ];
 
 /// A message crossposted from a followed channel.
@@ -205,7 +205,7 @@ mod tests {
             OPTIONS
                 .iter()
                 .find_map(|opt| match *opt {
-                    Opt::Text { id: option, default, .. } if option == id => Some(default.to_owned()),
+                    Opt::Field { id: option, default, .. } if option == id => Some(default.to_owned()),
                     _ => None,
                 })
                 .unwrap_or_default()

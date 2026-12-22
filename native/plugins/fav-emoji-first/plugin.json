@@ -14,8 +14,6 @@
   "settings": {
     "title": "FavEmojiFirst",
     "description": "Your favourite emojis come first when you type :name in the message box.",
-    "items": [
-      {"kind": "text", "title": "Autocomplete", "subtitle": "Favourites that match go to the top, in Phoenix's order"}
-    ]
+    "items": []
   }
 }

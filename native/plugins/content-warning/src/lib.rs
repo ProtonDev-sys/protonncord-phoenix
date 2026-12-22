@@ -14,9 +14,8 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Warnings", ""),
-    Opt::text("words", "Trigger words", "Separated by commas", ""),
-    Opt::switch("name", "Name the words", "Say under the message which words it holds", true),
+    Opt::field("words", "Trigger words", "spider, blood", ""),
+    Opt::switch("name", "Say which words it holds", "", true),
 ];
 
 /// One trigger word, matched whole and in any case.

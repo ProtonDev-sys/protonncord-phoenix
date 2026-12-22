@@ -10,7 +10,7 @@
 
 use protoncord_phoenix_api::{
     Dialog, DialogOutcome, Events, Host, LogLevel, MENU_GUILD, MENU_ICON_OPEN, MENU_USER, MenuClick, MenuItem, Menus,
-    NAMED_GUILD, NAMED_USER, Plugin, Profiles, Request, SettingsItem, Status, export_plugin,
+    NAMED_GUILD, NAMED_USER, Plugin, Profiles, Request, Status, export_plugin,
 };
 use protonncord_plugin_kit::{cdn, clicked_id, user_name};
 use serde_json::Value;
@@ -204,10 +204,6 @@ impl Plugin for ViewIcons {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.shared.host.settings()?;
         settings.publish_page(TITLE, DESCRIPTION)?;
-        settings.set_items(&[
-            SettingsItem::Text { title: "View Avatar and View Banner", subtitle: "On a user's menu" },
-            SettingsItem::Text { title: "View Icon and View Banner", subtitle: "On a server's menu" },
-        ])?;
         let shared = self.shared;
         self.menus.set_handler(move |click| shared.clicked(click))?;
         self.menus.set_items(&[
@@ -260,7 +256,6 @@ mod tests {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][1]["subtitle"], "On a server's menu");
         assert_eq!(manifest["capabilities"], json!(["menus", "events", "profiles", "net", "desktop", "settings"]));
     }
 }

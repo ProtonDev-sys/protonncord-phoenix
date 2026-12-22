@@ -15,7 +15,7 @@
     "title": "ReverseImageSearch",
     "description": "Search for an image from its menu.",
     "items": [
-      {"kind": "section", "title": "Search engines", "subtitle": "Each one on has an item on an image's menu"},
+      {"kind": "section", "title": "Search engines"},
       {"kind": "switch", "id": "google", "title": "Google", "checked": true},
       {"kind": "switch", "id": "yandex", "title": "Yandex", "checked": false},
       {"kind": "switch", "id": "saucenao", "title": "SauceNAO", "checked": false},

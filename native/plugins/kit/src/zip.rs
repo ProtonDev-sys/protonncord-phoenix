@@ -1,16 +1,56 @@
 //! ZIP archives: writing files into one without compressing them, and
 //! listing what one holds from its central directory.
 
-/// The CRC-32 ZIP uses (IEEE, reflected).
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+/// What each byte does to a CRC-32.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 1 == 0 { crc >> 1 } else { (crc >> 1) ^ 0xedb8_8320 };
+            bit += 1;
+        }
+        table[byte] = crc;
+        byte += 1;
+    }
+    table
+};
+
+/// The CRC-32 ZIP and gzip use (IEEE, reflected), of bytes that come a few
+/// at a time.
+#[derive(Clone, Copy, Debug)]
+pub struct Crc32(u32);
+
+impl Crc32 {
+    pub fn new() -> Self {
+        Self(!0)
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 >> 8) ^ CRC_TABLE[usize::from(self.0 as u8 ^ byte)];
         }
     }
-    !crc
+
+    /// The sum of the bytes so far.
+    pub fn sum(self) -> u32 {
+        !self.0
+    }
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The CRC-32 of `bytes`.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.add(bytes);
+    crc.sum()
 }
 
 /// The files, by name, stored uncompressed in one ZIP archive. `None` if
@@ -121,6 +161,10 @@ mod tests {
     fn the_crc_is_zips() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b""), 0);
+        let mut parts = Crc32::new();
+        parts.add(b"1234");
+        parts.add(b"56789");
+        assert_eq!(parts.sum(), 0xcbf4_3926);
     }
 
     #[test]

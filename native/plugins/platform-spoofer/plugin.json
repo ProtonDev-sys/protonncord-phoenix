@@ -15,8 +15,7 @@
     "title": "PlatformSpoofer",
     "description": "Others see you on the platform you choose.",
     "items": [
-      {"kind": "section", "title": "Platform", "subtitle": "Shows from Discord's next connection"},
-      {"kind": "choice", "id": "platform", "title": "Show me on", "options": ["Android", "iOS", "Web", "Xbox", "PlayStation", "VR"], "chosen": 0}
+      {"kind": "choice", "id": "platform", "title": "Show me on", "subtitle": "From Discord's next connection", "options": ["Android", "iOS", "Web", "Xbox", "PlayStation", "VR"], "chosen": 0}
     ]
   }
 }

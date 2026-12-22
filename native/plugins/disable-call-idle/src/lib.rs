@@ -2,7 +2,7 @@
 //! Discord no longer ends a DM call after you have been alone in it for a
 //! few minutes.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, TWEAK_DISABLE_CALL_IDLE, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, TWEAK_DISABLE_CALL_IDLE, export_plugin};
 
 struct DisableCallIdle {
     host: Host,
@@ -19,7 +19,6 @@ impl Plugin for DisableCallIdle {
             "DisableCallIdle",
             "Discord no longer ends a DM call after you have been alone in it for a few minutes.",
         )?;
-        settings.set_items(&[SettingsItem::Text { title: "Calls", subtitle: "Leave a call yourself when you are done" }])?;
         // The host turns it off again when the plugin unloads.
         self.host.client()?.on(TWEAK_DISABLE_CALL_IDLE)
     }

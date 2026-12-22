@@ -3,7 +3,7 @@
 //! Open in Server Settings, and Copy Role ID with Developer Mode on.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_ICON_COPY, MENU_ROLE, MenuClick, MenuItem, Menus, Plugin, SettingsItem, Status, export_plugin,
+    Host, LogLevel, MENU_ICON_COPY, MENU_ROLE, MenuClick, MenuItem, Menus, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::{ClickedRole, clicked_role};
 
@@ -49,10 +49,6 @@ impl Plugin for BetterRoleContext {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("BetterRoleContext", "Adds Copy Role Color to a role's menu.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Copy Role Color",
-            subtitle: "On a role's menu: its colour, as #rrggbb",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem { menu: MENU_ROLE, id: COLOR, label: "Copy Role Color", flags: 0, icon: MENU_ICON_COPY }])

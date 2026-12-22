@@ -11,6 +11,12 @@
 //! on with its permissions in front of them, and with the ones they left
 //! on: each can be switched off, then and later. A plugin that later asks
 //! for more waits until they have looked again.
+//!
+//! A plugin may also ask while it runs for one more program to run or site
+//! to reach ([`ASKED_LATER`]), as when the user installs a tool with it.
+//! The host asks the user then and there; what they allow is kept with the
+//! rest ([`add`]), listed with the manifest's on the plugin's page, and can
+//! be switched off there like the rest.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,9 +85,37 @@ pub struct Scopes {
     pub run: Vec<String>,
 }
 
+/// `first` and then what of `more` it does not have.
+fn joined(first: &[String], more: &[String]) -> Vec<String> {
+    let mut out = first.to_vec();
+    for entry in more {
+        if !out.contains(entry) {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
 impl Scopes {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// These scopes and `more`'s, each entry once.
+    pub fn with(&self, more: &Scopes) -> Scopes {
+        Scopes {
+            messages: joined(&self.messages, &more.messages),
+            account: joined(&self.account, &more.account),
+            api: joined(&self.api, &more.api),
+            discord: joined(&self.discord, &more.discord),
+            net: joined(&self.net, &more.net),
+            desktop: joined(&self.desktop, &more.desktop),
+            read: joined(&self.read, &more.read),
+            environment: joined(&self.environment, &more.environment),
+            security_key: joined(&self.security_key, &more.security_key),
+            usb: joined(&self.usb, &more.usb),
+            run: joined(&self.run, &more.run),
+        }
     }
 
     /// Whether what is listed can be granted at all, given the plugin's
@@ -319,6 +353,38 @@ fn usb_device(text: &str) -> Option<(u16, u16)> {
     Some((part(vendor)?, part(product)?))
 }
 
+/// The scopes a plugin may ask for more of while it runs: the programs it
+/// runs and the sites it reaches. The host checks both each time they are
+/// used, so what the user allows counts at once, without the plugin
+/// starting again.
+pub const ASKED_LATER: [&str; 2] = ["run", "net"];
+
+/// Whether a plugin with `capabilities` may ask for `entry`, written
+/// `scope:what` as [`requested`] writes it, while it runs.
+pub fn askable(entry: &str, capabilities: &[String]) -> Result<(), String> {
+    let (scope, _) = entry.split_once(':').ok_or_else(|| format!("{entry:?} is not written scope:what"))?;
+    if !ASKED_LATER.contains(&scope) {
+        return Err(format!("{scope} cannot be asked for while a plugin runs"));
+    }
+    scopes_of([entry]).validate(capabilities)
+}
+
+/// Entries written `scope:what`, of [`ASKED_LATER`]'s scopes, as scopes.
+pub fn scopes_of<'a>(entries: impl IntoIterator<Item = &'a str>) -> Scopes {
+    let mut scopes = Scopes::default();
+    for (scope, what) in entries.into_iter().filter_map(|entry| entry.split_once(':')) {
+        let list = match scope {
+            "run" => &mut scopes.run,
+            "net" => &mut scopes.net,
+            _ => continue,
+        };
+        if !list.iter().any(|held| held == what) {
+            list.push(what.to_owned());
+        }
+    }
+    scopes
+}
+
 /// The scopes of a manifest by name, in the order they are written.
 fn lists(scopes: &Scopes) -> [(&'static str, &Vec<String>); 11] {
     [
@@ -392,7 +458,7 @@ pub const KINDS: [Kind; 31] = [
     kind("read", "This PC", "Files", "Read these files"),
     kind("desktop:protected", "This PC", "Windows encryption", "Lock and unlock data with your Windows sign-in"),
     kind("environment", "This PC", "Environment", "Read these environment variables"),
-    kind("run", "This PC", "Programs", "Run these programs as you, outside the sandbox, and read what they print"),
+    kind("run", "This PC", "Programs", "Run these programs outside the sandbox, yours or copies it installs"),
     kind("security_key", "Devices", "Security key", "Sign in to these sites with your security key"),
     kind("usb", "Devices", "USB", "Use these USB devices"),
 ];
@@ -446,6 +512,33 @@ pub fn describe(scopes: &Scopes) -> Vec<Permission> {
         .collect()
 }
 
+/// `permissions`, as [`describe`] gives a manifest's, with `added`: what
+/// the plugin asked for while it ran, in the permission of its kind.
+pub fn listed_with(mut permissions: Vec<Permission>, added: &BTreeSet<String>) -> Vec<Permission> {
+    for entry in added {
+        let (Some(kind), Some((_, what))) = (kind_of(entry), entry.split_once(':')) else { continue };
+        match permissions.iter_mut().find(|permission| permission.key == kind.key) {
+            Some(permission) => {
+                if !permission.entries.contains(entry) {
+                    permission.entries.push(entry.clone());
+                    permission.items.push(what.to_owned());
+                }
+            }
+            None => permissions.push(Permission {
+                key: kind.key,
+                group: kind.group,
+                title: kind.title,
+                detail: kind.detail,
+                items: vec![what.to_owned()],
+                entries: vec![entry.clone()],
+                allowed: true,
+            }),
+        }
+    }
+    permissions.sort_by_key(|permission| KINDS.iter().position(|kind| kind.key == permission.key));
+    permissions
+}
+
 /// What the user has said about one plugin's permissions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decided {
@@ -455,6 +548,9 @@ pub struct Decided {
     pub denied: BTreeSet<String>,
     /// The entries that were in front of them when they turned it on.
     pub seen: BTreeSet<String>,
+    /// The entries it asked for while it ran that they allowed then, which
+    /// its manifest does not list.
+    pub added: BTreeSet<String>,
     /// Whether they have ever turned it on.
     known: bool,
     everything: bool,
@@ -473,6 +569,12 @@ impl Decided {
         self.everything
             || (self.known
                 && permissions.iter().flat_map(|permission| &permission.entries).all(|entry| self.seen.contains(entry)))
+    }
+
+    /// What it asked for while it ran and is still allowed: what it holds
+    /// besides what its manifest lists.
+    pub fn extra(&self) -> Scopes {
+        scopes_of(self.added.iter().filter(|entry| self.granted.contains(*entry)).map(String::as_str))
     }
 
     /// Whether the plugin has the permission: every part of it was allowed.
@@ -538,6 +640,9 @@ struct Store {
     /// What was in front of them when they turned it on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     seen: BTreeMap<String, BTreeSet<String>>,
+    /// What each asked for while it ran and they allowed then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    added: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Store {
@@ -548,14 +653,16 @@ impl Store {
         // one holds only what was allowed, all of which was seen.
         let seen = self.seen.get(id).cloned().unwrap_or_else(|| granted.union(&denied).cloned().collect());
         let known = self.plugins.contains_key(id) || self.seen.contains_key(id);
-        Decided { granted, denied, seen, known, everything: false }
+        Decided { granted, denied, seen, added: set(&self.added), known, everything: false }
     }
 
     fn set(&mut self, id: &str, decided: Decided) {
         self.plugins.insert(id.to_owned(), decided.granted);
         self.denied.insert(id.to_owned(), decided.denied);
         self.seen.insert(id.to_owned(), decided.seen);
+        self.added.insert(id.to_owned(), decided.added);
         self.denied.retain(|_, entries| !entries.is_empty());
+        self.added.retain(|_, entries| !entries.is_empty());
     }
 }
 
@@ -565,11 +672,33 @@ fn store(data: &Path) -> PathBuf {
     data.join(HOST_FOLDER).join("permissions.json")
 }
 
-fn load(data: &Path) -> Store {
-    fs::read(store(data))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// The store; empty when there is none. A damaged one is `InvalidData`.
+fn load(data: &Path) -> io::Result<Store> {
+    match fs::read(store(data)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("permissions.json is damaged: {error}"))
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// What was decided for every plugin, read once for one scan of them. Never
+/// kept for the next.
+#[derive(Default)]
+pub struct Snapshot(Store);
+
+/// Reads what was decided for every plugin. A damaged store is an error of
+/// kind `InvalidData`; any other may pass.
+pub fn snapshot(data: &Path) -> io::Result<Snapshot> {
+    let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
+    load(data).map(Snapshot)
+}
+
+impl Snapshot {
+    pub fn decided(&self, id: &str) -> Decided {
+        self.0.of(id)
+    }
 }
 
 /// What the user has said about the plugin's permissions. `data` is the
@@ -577,30 +706,52 @@ fn load(data: &Path) -> Store {
 /// own folder there, which no plugin can reach. A store that cannot be read
 /// allows nothing.
 pub fn decided(data: &Path, id: &str) -> Decided {
-    let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
-    load(data).of(id)
+    snapshot(data).unwrap_or_default().decided(id)
 }
 
 fn change(data: &Path, change: impl FnOnce(&mut Store)) -> io::Result<()> {
     let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut all = load(data);
-    change(&mut all);
     let path = store(data);
-    fs::create_dir_all(path.parent().expect("a folder"))?;
+    let directory = path.parent().expect("a folder");
+    fs::create_dir_all(directory)?;
+    // The launcher, setup and every Phoenix running share the store.
+    let lock = fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(directory.join("permissions.lock"))?;
+    lock.lock()?;
+    // One that cannot be read now is not replaced by one with only this
+    // change. A damaged one would stay so: it is kept beside a new one.
+    let mut all = match load(data) {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            fs::copy(&path, path.with_file_name("permissions.damaged.json"))?;
+            Store::default()
+        }
+        all => all?,
+    };
+    change(&mut all);
     let mut bytes = serde_json::to_vec_pretty(&all).map_err(io::Error::other)?;
     bytes.push(b'\n');
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, &path).inspect_err(|_| {
+    let write = || {
+        use std::io::Write;
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)
+    };
+    write().inspect_err(|_| {
         let _ = fs::remove_file(&temporary);
     })
 }
 
 /// Records that the user allowed exactly `requested` for the plugin, with
-/// all of it in front of them.
+/// all of it in front of them, and what they allowed it while it ran.
 pub fn approve(data: &Path, id: &str, requested: &BTreeSet<String>) -> io::Result<()> {
     change(data, |all| {
-        all.set(id, Decided { granted: requested.clone(), seen: requested.clone(), ..Decided::default() });
+        let before = all.of(id);
+        let added: BTreeSet<String> = before.added.intersection(&before.granted).cloned().collect();
+        let granted: BTreeSet<String> = requested.union(&added).cloned().collect();
+        all.set(id, Decided { seen: granted.clone(), granted, added, ..Decided::default() });
     })
 }
 
@@ -647,12 +798,44 @@ pub fn decide(data: &Path, id: &str, permission: &Permission, allow: bool) -> io
     })
 }
 
+/// Records that the user allowed the plugin `entries` it asked for while
+/// it ran: [`ASKED_LATER`]'s, checked with [`askable`].
+pub fn add(data: &Path, id: &str, entries: &[String]) -> io::Result<()> {
+    change(data, |all| {
+        let mut decided = all.of(id);
+        for entry in entries {
+            decided.added.insert(entry.clone());
+            decided.granted.insert(entry.clone());
+            decided.seen.insert(entry.clone());
+            decided.denied.remove(entry);
+        }
+        all.set(id, decided);
+    })
+}
+
+/// Takes back what the plugin asked for while it ran and needs no longer,
+/// as a program it installed and removed. What its manifest lists stays.
+pub fn give_back(data: &Path, id: &str, entries: &[String]) -> io::Result<()> {
+    change(data, |all| {
+        let mut decided = all.of(id);
+        for entry in entries {
+            if decided.added.remove(entry) {
+                decided.granted.remove(entry);
+                decided.seen.remove(entry);
+                decided.denied.remove(entry);
+            }
+        }
+        all.set(id, decided);
+    })
+}
+
 /// Forgets what was decided for the plugin.
 pub fn forget(data: &Path, id: &str) -> io::Result<()> {
     change(data, |all| {
         all.plugins.remove(id);
         all.denied.remove(id);
         all.seen.remove(id);
+        all.added.remove(id);
     })
 }
 
@@ -679,8 +862,10 @@ pub fn adopt(data: &Path, old: &str, new: &str) -> io::Result<bool> {
     let due = |all: &Store| all.of(old).known && !all.of(new).known;
     {
         let _store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
-        if !due(&load(data)) {
-            return Ok(false);
+        match load(data) {
+            Ok(all) if due(&all) => {}
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
+            _ => return Ok(false),
         }
     }
     let mut adopted = false;
@@ -691,6 +876,7 @@ pub fn adopt(data: &Path, old: &str, new: &str) -> io::Result<bool> {
             all.plugins.remove(old);
             all.denied.remove(old);
             all.seen.remove(old);
+            all.added.remove(old);
             adopted = true;
         }
     })?;
@@ -841,8 +1027,10 @@ mod tests {
         settle(&data, "renamed.plugin", &nothing).unwrap();
         assert!(!adopt(&data, "a.plugin", "renamed.plugin").unwrap(), "what it has of its own stays");
         assert!(!decided(&data, "renamed.plugin").reviewed(&asks));
+        let first_scan = snapshot(&data).unwrap();
         forget(&data, "a.plugin").unwrap();
-        assert!(!decided(&data, "a.plugin").reviewed(&asks));
+        assert!(first_scan.decided("a.plugin").reviewed(&asks));
+        assert!(!snapshot(&data).unwrap().decided("a.plugin").reviewed(&asks));
         // What an earlier version stored as approved was all seen. The
         // interfaces it allowed then are no permissions now: a plugin
         // approved for "messaging" is asked again about messages.
@@ -853,6 +1041,12 @@ mod tests {
         // A store that cannot be read allows nothing.
         fs::write(store(&data), b"{ not json").unwrap();
         assert!(!decided(&data, "a.plugin").reviewed(&asks));
+        assert_eq!(snapshot(&data).err().map(|error| error.kind()), Some(io::ErrorKind::InvalidData));
+        assert!(!adopt(&data, "a.plugin", "renamed.plugin").unwrap());
+        // It is kept beside the new one that the next decision starts.
+        settle(&data, "other", &asks).unwrap();
+        assert!(decided(&data, "other").reviewed(&asks));
+        assert_eq!(fs::read(store(&data).with_file_name("permissions.damaged.json")).unwrap(), b"{ not json");
         fs::remove_dir_all(&data).unwrap();
     }
 
@@ -968,5 +1162,49 @@ mod tests {
         let other = format!("{}y", "x".repeat(59));
         assert!(container_name(&long).len() <= 64);
         assert_ne!(container_name(&long), container_name(&other));
+    }
+
+    #[test]
+    fn what_a_plugin_asks_for_while_it_runs_is_kept_with_the_rest() {
+        let held = held(&["desktop", "net"]);
+        assert!(askable("run:gopls", &held).is_ok());
+        assert!(askable("net:download.example.com", &held).is_ok());
+        for bad in ["run:Gopls", "run:gopls.exe", "run:../x", "net:10.0.0.1", "messages:send", "read:C:\\x", "gopls"] {
+            assert!(askable(bad, &held).is_err(), "{bad}");
+        }
+        assert!(askable("net:example.com", &self::held(&["desktop"])).is_err(), "net needs its capability");
+
+        let data = std::env::temp_dir().join(format!("protoncord-grants-added-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let manifest = scopes(r#"{"run":["luau-lsp"],"net":["github.com"]}"#);
+        settle(&data, "x.plugin", &describe(&manifest)).unwrap();
+        add(&data, "x.plugin", &["run:gopls".to_owned(), "net:dl.example.com".to_owned()]).unwrap();
+        let decided = decided(&data, "x.plugin");
+        assert!(decided.reviewed(&describe(&manifest)), "asking at run time needs no second look");
+        assert_eq!(decided.extra().run, ["gopls"]);
+        assert_eq!(decided.extra().net, ["dl.example.com"]);
+        assert_eq!(decided.limit(&manifest), manifest, "the manifest's own are as they were");
+        // The page lists them with the manifest's, as one permission each.
+        let listed = decided.mark(listed_with(describe(&manifest), &decided.added));
+        assert_eq!(listed_with(describe(&Scopes::default()), &decided.added).len(), 2, "a kind of its own when the manifest has none");
+        let run = listed.iter().find(|permission| permission.key == "run").unwrap();
+        assert_eq!((run.items.clone(), run.allowed), (vec!["luau-lsp".to_owned(), "gopls".to_owned()], true));
+        // Switched off there, the added go with the rest.
+        decide(&data, "x.plugin", run, false).unwrap();
+        assert!(decided_after(&data).extra().run.is_empty());
+        decide(&data, "x.plugin", run, true).unwrap();
+        assert_eq!(decided_after(&data).extra().run, ["gopls"]);
+        // Given back, they are gone; the manifest's stay.
+        give_back(&data, "x.plugin", &["run:gopls".to_owned(), "run:luau-lsp".to_owned()]).unwrap();
+        let after = decided_after(&data);
+        assert!(after.extra().run.is_empty() && after.granted.contains("run:luau-lsp"));
+        assert_eq!(after.extra().net, ["dl.example.com"]);
+        forget(&data, "x.plugin").unwrap();
+        assert!(decided_after(&data).added.is_empty());
+        let _ = fs::remove_dir_all(&data);
+
+        fn decided_after(data: &Path) -> Decided {
+            super::decided(data, "x.plugin")
+        }
     }
 }

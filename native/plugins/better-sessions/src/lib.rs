@@ -7,7 +7,7 @@
 //! Which devices it has seen is kept in its storage, by Discord's hash of
 //! each session; their places are never logged.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, SettingsItem, Status, TimerAction, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, TimerAction, export_plugin};
 use protonncord_plugin_kit::serde_json::{self, Value};
 use std::{
     collections::BTreeSet,
@@ -15,7 +15,7 @@ use std::{
 };
 
 const NAME: &str = "BetterSessions";
-const DESCRIPTION: &str = "Notifies you when a new device signs in to your account.";
+const DESCRIPTION: &str = "Notifies you when a new device signs in to your account. Those already signed in at the first check are not reported.";
 /// Where the hashes of the sessions seen are kept.
 const NAMESPACE: &str = "sessions";
 /// How often the devices are read once a read worked.
@@ -129,10 +129,6 @@ impl Plugin for BetterSessions {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page(NAME, DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Checks",
-            subtitle: "Every ten minutes while Discord is open. The first check learns the devices signed in now",
-        }])?;
         let host = self.host;
         let mut next = Instant::now();
         let mut first = true;

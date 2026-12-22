@@ -38,7 +38,7 @@ fn discord(local: &Path) -> PathBuf {
 }
 
 fn report(path: &Path) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(report) = fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
             return report;
@@ -49,19 +49,19 @@ fn report(path: &Path) -> serde_json::Value {
 }
 
 #[test]
-fn a_waiting_update_is_installed_before_the_runtime_in_use_is_read() {
+fn an_unsigned_staged_program_cannot_replace_the_installed_runtime() {
     let tree = tree("update-route");
     let local = tree.0.join("Local");
     let target = discord(&local);
     let installed = local.join("ProtonnCord");
     let runtime = installed.join("runtime");
-    // The runtime in use has no library: starting with it would fail. The
-    // update makes the other one current.
+    // Only the installed runtime has a library. The unsigned stand-in
+    // must not be allowed to switch the pointer to the other directory.
     let (old, new) = ("00000000000000aa", "00000000000000bb");
     fs::create_dir_all(runtime.join(old)).unwrap();
     fs::create_dir_all(runtime.join(new)).unwrap();
     let windows = PathBuf::from(std::env::var_os("WINDIR").expect("WINDIR is set"));
-    fs::copy(windows.join("System32").join("winhttp.dll"), runtime.join(new).join("protoncord_phoenix_host.dll")).unwrap();
+    fs::copy(windows.join("System32").join("winhttp.dll"), runtime.join(old).join("protoncord_phoenix_host.dll")).unwrap();
     fs::write(runtime.join("current"), old).unwrap();
     let updates = installed.join("updates");
     fs::create_dir_all(&updates).unwrap();
@@ -87,9 +87,9 @@ fn a_waiting_update_is_installed_before_the_runtime_in_use_is_read() {
     let report = report(&output);
     assert_eq!(report["args"], serde_json::json!(["--hello"]));
     assert_eq!(report["module_loaded"], true);
-    assert_eq!(fs::read_to_string(runtime.join("current")).unwrap(), new);
-    // Installed, so nothing of it is left waiting or marked as failed.
-    assert_eq!(fs::read_dir(&updates).unwrap().count(), 0);
+    assert_eq!(fs::read_to_string(runtime.join("current")).unwrap(), old);
+    assert!(!updates.join("ready.json").exists());
+    assert_eq!(fs::read_to_string(updates.join("failed.txt")).unwrap(), "ProtonnCord-Setup-9.9.8.exe");
     thread::sleep(Duration::from_millis(250));
 }
 

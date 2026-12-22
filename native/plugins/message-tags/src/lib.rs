@@ -205,7 +205,7 @@ impl Shared {
     }
 
     fn show(&self, tags: &Tags) {
-        let mut rows = vec![Row::Section { title: "Tags".into(), subtitle: String::new() }];
+        let mut rows = Vec::new();
         if let Some(problem) = &*self.problem.lock().unwrap_or_else(PoisonError::into_inner) {
             rows.push(Row::Text { title: "Not in the list".into(), subtitle: problem.clone() });
         }
@@ -213,11 +213,6 @@ impl Shared {
             rows.push(Row::Text { title: "No tags yet".into(), subtitle: format!("Create one with /{CREATE}") });
         }
         rows.extend(tags.0.iter().map(|tag| Row::Text { title: format!("/{}", tag.name), subtitle: one_line(&tag.message, 80) }));
-        rows.push(Row::Section { title: "Commands".into(), subtitle: String::new() });
-        rows.extend(MANAGE.iter().map(|(name, description, _)| Row::Text {
-            title: format!("/{name}"),
-            subtitle: (*description).to_owned(),
-        }));
         let _ = self.options.set_extra(rows);
     }
 }

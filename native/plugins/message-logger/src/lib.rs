@@ -26,14 +26,14 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Keep", ""),
-    Opt::switch("deletes", "Deleted messages", "What they said", true),
-    Opt::switch("edits", "Edited messages", "What they said before", true),
+    Opt::switch("deletes", "Deleted messages", "", true),
+    Opt::switch("edits", "Edited messages", "", true),
     Opt::section("Leave out", ""),
-    Opt::switch("bots", "Bots", "Messages from bots", true),
+    Opt::switch("bots", "Bots", "", true),
     Opt::switch("self", "Your own messages", "", false),
-    Opt::text("users", "Users", "User IDs, separated by commas", ""),
-    Opt::text("channels", "Channels", "Channel IDs, separated by commas", ""),
-    Opt::text("guilds", "Servers", "Server IDs, separated by commas", ""),
+    Opt::field("users", "Users", "User IDs", ""),
+    Opt::field("channels", "Channels", "Channel IDs", ""),
+    Opt::field("guilds", "Servers", "Server IDs", ""),
 ];
 
 const NAMESPACE: &str = "log";

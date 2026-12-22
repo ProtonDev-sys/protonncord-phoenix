@@ -26,9 +26,9 @@ const COUNT: &str = "count";
 const DESCRIPTIONS: &str = "descriptions";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Under the bio", "For profiles with a GitHub account connected"),
-    Opt::switch(DESCRIPTIONS, "Descriptions", "Each repository's description after its name", true),
-    Opt::switch(COUNT, "Repository count", "How many public repositories the account has", true),
+    Opt::section("Under the bio", ""),
+    Opt::switch(DESCRIPTIONS, "Descriptions", "", true),
+    Opt::switch(COUNT, "Repository count", "", true),
 ];
 
 /// How many repositories are shown, at most.

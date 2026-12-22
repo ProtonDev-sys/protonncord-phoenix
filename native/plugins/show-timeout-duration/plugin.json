@@ -14,8 +14,6 @@
   "settings": {
     "title": "ShowTimeoutDuration",
     "description": "Shows how long a timeout has left in the member list.",
-    "items": [
-      {"kind": "text", "title": "Member list", "subtitle": "The time left goes after a timed-out member's name"}
-    ]
+    "items": []
   }
 }

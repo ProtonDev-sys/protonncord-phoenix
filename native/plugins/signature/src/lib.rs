@@ -10,11 +10,10 @@ use protonncord_plugin_kit::edit_content;
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Signature", ""),
-    Opt::switch("on", "Add a signature", "At the end of each message you send", true),
-    Opt::text("name", "Signature", "The line added", "a chronic discord user"),
-    Opt::text("header", "Header", "Before the signature: > quotes it", ">"),
-    Opt::switch("button", "Composer button", "A button beside the message box turns the signature on and off", true),
+    Opt::switch("on", "Add a signature", "", true),
+    Opt::text("name", "Signature", "", "a chronic discord user"),
+    Opt::text("header", "Before it", "", ">"),
+    Opt::switch("button", "Button beside the message box", "", true),
 ];
 
 struct Signature {

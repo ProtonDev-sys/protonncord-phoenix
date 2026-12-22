@@ -14,8 +14,6 @@
   "settings": {
     "title": "CopyUserURLs",
     "description": "Adds Copy User URL to a user's menu.",
-    "items": [
-      {"kind": "text", "title": "Copy User URL", "subtitle": "On a user's menu: their profile's link"}
-    ]
+    "items": []
   }
 }

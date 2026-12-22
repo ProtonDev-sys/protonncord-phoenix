@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+protoncord-update.workspace = true
 ed25519-dalek = "2.2"
 sha2 = "0.10"
 protoncord-installer = { path = "../native/installer" }
@@ -37,7 +38,9 @@ windows = { version = "0.62", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

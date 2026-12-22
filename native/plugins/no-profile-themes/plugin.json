@@ -14,8 +14,6 @@
   "settings": {
     "title": "NoProfileThemes",
     "description": "Show other people's profiles without their Nitro theme colours.",
-    "items": [
-      {"kind": "text", "title": "Profiles", "subtitle": "Your own profile keeps its colours"}
-    ]
+    "items": []
   }
 }

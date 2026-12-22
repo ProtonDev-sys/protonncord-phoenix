@@ -327,31 +327,31 @@ impl State {
             SettingsItem::Switch {
                 id: "alsoHideIgnoredUsers",
                 title: "Hide ignored users",
-                subtitle: "Not only blocked ones",
+                subtitle: "",
                 checked: config.also_hide_ignored_users,
             },
             SettingsItem::Switch {
                 id: "disableNotifications",
                 title: "Disable notifications",
-                subtitle: "No unread badges or pings from hidden users",
+                subtitle: "",
                 checked: config.disable_notifications,
             },
             SettingsItem::Switch {
                 id: "allowAutoModMessages",
                 title: "Allow AutoMod messages",
-                subtitle: "Even about hidden users",
+                subtitle: "",
                 checked: config.allow_automod_messages,
             },
             SettingsItem::Switch {
                 id: "hideBlockedUserReplies",
                 title: "Hide replies to blocked users",
-                subtitle: "Off: they show as ordinary messages",
+                subtitle: "",
                 checked: config.hide_blocked_user_replies,
             },
             SettingsItem::Switch {
                 id: "defaultHideUsers",
                 title: "Hide users by default",
-                subtitle: "Off: hide only the override users",
+                subtitle: "",
                 checked: config.default_hide_users,
             },
             SettingsItem::Section {
@@ -366,8 +366,8 @@ impl State {
             },
             SettingsItem::Button {
                 id: "clipboard",
-                title: "Import override users",
-                subtitle: "User IDs, separated by commas or lines",
+                title: "Import user IDs",
+                subtitle: "",
                 label: "Paste from clipboard",
             },
         ];

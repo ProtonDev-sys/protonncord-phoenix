@@ -28,7 +28,7 @@ Start a message with a keyword and a request: reply to someone's message with `@
 
 Each keyword is also a slash command: `@claude` is `/claude`. A request made with it is not sent, and nobody else sees it. It shows in the conversation as Discord shows an app's private answer, marked **Only you can see this**. While the agent works it shows the steps it takes as it takes them (the commands it runs, what it searches for, the files and pages it reads and the MCP tools it uses, for the tools on this PC) and the time it has taken. Then it shows the answer, how long it took, what answered and how many steps it took. Dismiss takes it away. Discord never has it. When you asked for something to be said in the conversation, the agent posts that, and the private answer says so. An agent may also write you a note beside its message, or answer somewhere else when you ask it to: `@claude dm me when it's done` shows its answer in the conversation to you alone. Where this Phoenix build cannot show such a message, the answer opens in a window instead. Up to four requests are worked on at once, one per keyword in a conversation.
 
-Pick a keyword under **Keyword** to see its settings. Each has its own **Answer with** and **Model**: `@claude` is Claude Code, `@grok` the Grok CLI, `@gemini` the Antigravity CLI and `@codex` Codex until you change them, and **Add** makes another keyword. An update that brings a new keyword adds it once to the ones you have, unless you already use it; remove it and it stays gone. **Claude Code**, **Codex**, **Grok CLI** and **Antigravity CLI** (Google's `agy`, for Gemini) run that tool on this PC, signed in with your own subscription: install it and run it once to sign in. The plugin gives it the question on its input or in a file it deletes afterwards, never on its command line, and unless you switch on **Let it act** it gets no tools but a web search, and none of your files, MCP servers or settings. That holds for the Grok CLI too, which otherwise takes what you set up for Claude Code and Cursor (their instructions, skills, hooks and MCP servers) as its own: it is run with those switched off. Every agent ends its answer with a tagged message and note, and only those are delivered, never what it says it is about to do. The Antigravity CLI is run as an agent the plugin writes for each question, beside it in its folder and deleted afterwards, which names its only tool (a web search, when **Search the web** is on) and leaves out its own skills, rules and MCP servers. It takes only text when it is run this way, so it is told how many pictures the message has but not shown them: letting it read them as files would let it read the plugin's other files too. Claude Code and Codex are run so that they keep no record of a question, and the Antigravity CLI's record of one is deleted once it has answered; the Grok CLI has no such switch, and keeps each one in its own history, in `.grok\sessions` in your user folder, as it does everything it is asked. An `@` in the conversation reaches a tool as a full-width `＠`, because Claude Code and the Grok CLI attach the file that an `@path` in what they are asked names. The **Anthropic**, **OpenAI**, **xAI**, **OpenRouter** and **Gemini** APIs use your key: paste it into the keyword's key field, where it is sealed for your Windows account, or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`. **Model** is a dropdown of what the backend offers: Claude's current models for Claude Code, and the lists Codex, the Grok CLI and each API give, found again whenever the plugin starts. **Thinking** sets how hard it thinks, from the levels that backend and model take: **Low** to **Max** for Claude Code and Claude's API models, the ones Codex lists for each of its models (some go on to **Ultra**), the ones the Antigravity CLI lists for each of its models, and the levels each other API takes. Deeper answers take longer. A level the model does not take, after you change the model, becomes the nearest it does. Keywords kept from before **Medium** was the first are set to it once; set one back to Low and it stays. The Grok CLI and xAI have no such setting, since Grok's models think as they do.
+Pick a keyword under **Keyword** to see its settings. Each has its own **Answer with** and **Model**: `@claude` is Claude Code, `@grok` the Grok CLI, `@gemini` the Antigravity CLI and `@codex` Codex until you change them, and **Add** makes another keyword. An update that brings a new keyword adds it once to the ones you have, unless you already use it; remove it and it stays gone. **Claude Code**, **Codex**, **Grok CLI** and **Antigravity CLI** (Google's `agy`, for Gemini) run that tool on this PC, signed in with your own subscription: install it and run it once to sign in. The plugin gives it the question on its input or in a file it deletes afterwards, never on its command line, and unless you switch on **Let it act** it gets no tools but a web search, and none of your files, MCP servers or settings. That holds for the Grok CLI too, which otherwise takes what you set up for Claude Code and Cursor (their instructions, skills, hooks and MCP servers) as its own: it is run with those switched off. Every agent ends its answer with a tagged message and note, and only those are delivered, never what it says it is about to do. The Antigravity CLI is run as an agent the plugin writes for each question, beside it in its folder and deleted afterwards, which names its only tool (a web search, when **Search the web** is on) and leaves out its own skills, rules and MCP servers. It takes only text when it is run this way, so it is told how many pictures the message has but not shown them: letting it read them as files would let it read the plugin's other files too. Claude Code and Codex are run so that they keep no record of a question, and the Antigravity CLI's record of one is deleted once it has answered; the Grok CLI has no such switch, and keeps each one in its own history, in `.grok\sessions` in your user folder, as it does everything it is asked. An `@` in the conversation reaches a tool as a full-width `＠`, because Claude Code and the Grok CLI attach the file that an `@path` in what they are asked names. The **Anthropic**, **OpenAI**, **xAI**, **OpenRouter** and **Gemini** APIs use your key: paste it into the keyword's key field, where it is sealed for your Windows account, or set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` or `GEMINI_API_KEY`. **Model** is a dropdown of what the backend offers: the lists Claude Code, Codex, the Grok CLI, the Antigravity CLI and each API give, found again whenever the plugin starts. Claude Code lists a new model only from the version released with it but runs it before that, so Claude's newest models known to the plugin are listed with an older Claude Code too. **Thinking** sets how hard it thinks, from the levels that backend and model take: **Low** to **Max** for Claude's API models, the ones Claude Code and Codex list for each of their models (some go on to **Ultra**), the ones the Antigravity CLI lists for each of its models, and the levels each other API takes. Deeper answers take longer. A level the model does not take, after you change the model, becomes the nearest it does. Keywords kept from before **Medium** was the first are set to it once; set one back to Low and it stays. The Grok CLI and xAI have no such setting, since Grok's models think as they do.
 
 **Let it act**, for a tool on this PC, lets it do what you ask, not only answer: it runs commands and reads files, looking on this PC first for anything of your own, and with its Discord tools and the MCP servers you switch on it can send messages, DMs and files wherever you told it to. It is given the conversation's ID and yours for that. Besides those it has a web search when **Search the web** is on, and nothing more unless you add it. The tool's MCP servers are under the keyword, in the **MCP server** dropdown: pick one and switch **Use** on for it, and the dropdown says which are on. Each keyword has its own; one from before keywords had their own follows what was switched on for its tool. They are all off until you switch one on, and listed again before every answer that acts, so one you add later stays off too. With none on, Claude Code runs with none of your settings, skills or plugins; with one on, it has your settings but still no skills, and no tools but a shell, a file reader and that server's. Codex runs without its own plugins and apps. The Grok CLI lists the servers it would use, its own and those it takes from Claude Code and Cursor; with none on it has no way to any of them, and with one on, the others are refused by name. The Antigravity CLI's agent has a shell, a file reader and, with a search, a page reader; with none on it has none of your MCP servers, and with one on, a rule refuses each of the others. With the keyword's **T3 Code** on, as it is unless you switch it off, it is told how to start, message and read your T3 Code threads, so `@claude get a T3 thread on this bug in D:\Projects\app` works as soon as T3 Code is installed, with nothing to set up. Each step is approved by the tool's own automatic review (Claude Code's, the Grok CLI's and the Antigravity CLI's auto mode, Codex's approve-for-me), which is told what you asked; it is given up to half an hour. Only your question is a request: the model is told that nothing in the conversation is, but people in the chat can still try to steer it, so switch it on only for keywords you need it for.
 
@@ -62,7 +62,7 @@ Nobody sees you typing: Phoenix's typing requests never reach Discord. A button 
 
 ## Signature
 
-Ends each message you send with a line of your own: **Signature** sets it, and **Header** what comes before it (`>` quotes it). A button beside the message box turns it on and off. Edits keep the signature the message was sent with.
+Ends each message you send with a line of your own: **Signature** sets it, and **Before it** what comes before it (`>` quotes it). A button beside the message box turns it on and off. Edits keep the signature the message was sent with.
 
 ## SilentMessageToggle
 
@@ -70,11 +70,11 @@ A button beside the message box sends your messages without notifying anyone, as
 
 ## WriteUpperCase
 
-Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Left as they are** (`http, https, ok` to begin with) are not changed, and neither is code.
+Starts each sentence you send with a capital letter. Sentences starting with one of the words under **Leave sentences starting with** (`http, https, ok` to begin with) are not changed, and neither is code.
 
 ## TalkInReverse
 
-Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. **Edited messages** reverses a message when you edit it too; it is off to begin with.
+Sends your messages backwards, character by character: `hello there` is sent as `ereht olleh`. **Edited messages too** reverses a message when you edit it too; it is off to begin with.
 
 ## PolishWording
 
@@ -114,7 +114,7 @@ The plugin's page lists them too.
 
 ## GoogleThat
 
-Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Link text** on, the message shows what you searched for, linked to the search.
+Adds `/googlethat`, which sends a link to a web search for what you type. **Search engine** picks Google, Bing, DuckDuckGo, Brave, Ecosia or Startpage. With **Show the search, not the address** on, the message shows what you searched for, linked to the search.
 
 ## CustomCommands
 
@@ -156,7 +156,7 @@ Links into Discord Canary and PTB (`canary.discord.com`, `ptb.discord.com`) beco
 
 ## BlockKeywords
 
-Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Patterns** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
+Hides messages that hold a word you block. **Blocked words** takes a list separated by commas; each word matches whole, and upper and lower case are the same unless **Match case** is on. With **Regular expressions** on, each entry is a regular expression instead, and commas inside `[...]` or `{...}` belong to it. An entry that is not a valid pattern is named on the settings page. Only the text of a message is looked at, not its embeds. Changing the list asks again about the messages on screen.
 
 ## ToneIndicators
 
@@ -168,11 +168,11 @@ Amounts in the other system's units are converted into yours in a small line und
 
 ## ContentWarning
 
-A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Name the words** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
+A message holding one of your trigger words is drawn as a spoiler, so you see it only when you click it, and a small line under it names the words it holds (**Say which words it holds** turns that off). **Trigger words** takes a list separated by commas; each matches whole, in any case.
 
 ## HideMessages
 
-**Hide Message** on a message's menu takes it out of chat. It comes back when Phoenix restarts, or with **Show again** on the settings page; with **Keep hidden** on, it stays hidden after a restart too. Hiding a DM from the list is not done yet.
+**Hide Message** on a message's menu takes it out of chat. It comes back when Phoenix restarts, or with **Show again** on the settings page; with **Keep hidden after a restart** on, it stays hidden after a restart too. Hiding a DM from the list is not done yet.
 
 ## HideAttachments
 
@@ -189,6 +189,24 @@ A message that is only a link to an image shows the link above the image, where 
 ## AutoCodeblockLanguage
 
 A code block sent without a language, such as ```` ```let x = 1;``` ````, is drawn highlighted as the language it looks like: Rust, Python, JavaScript, TypeScript, JSON, HTML, CSS, C, C++, C#, Java, Go, shell, SQL, Lua, YAML, PHP or Ruby. A block it is not sure of is left plain. Only how chat shows it changes; the message stays as it was sent.
+
+## TabComplete
+
+Typing a code block in the message box works as it does in an editor. Inside a block opened with a language, such as ```` ```lua ````:
+
+- **Tab** indents to the next level, or every line of a selection, and **Shift+Tab** takes a level back out.
+- **Enter** keeps the line's indentation and goes a level deeper after `then`, `do`, `function(...)`, `{`, `:` in Python and the like; a closing `end`, `else` or `}` moves back out. In Luau it writes the `end` of an `if`, `for` or `function` for you. Outside a code block Enter sends as always.
+- A list of suggestions opens over the message box as you type: keywords, Roblox's globals, services (`game:GetService("`), members after `.` and `:`, C and C++ headers after `#include <`, and words already in the message. **Tab** or **Enter** picks one, **Up** and **Down** move through it, **Escape** closes it, **Ctrl+Space** opens it, and a click picks a row. It opens under the word being typed, in the colours, corners and shadow of the theme in use, and each suggestion is coloured as code blocks colour that kind of code.
+- Each suggestion shows its type or signature, such as `(x: number, min: number, max: number): number` for `math.clamp`, coloured as code: parameter names, types and keywords each in their own colour. Functions and variables the message's own code declares are suggested with theirs (`local part = Instance.new("Part")` is a `Part`).
+- Picking a function writes its call with the arguments it needs: `math.clamp(x, min, max)` with `x` selected, to type over. **Tab** goes on to the next argument, **Shift+Tab** back to the one before, and Tab after the last puts the caret after the brackets. A function that needs no arguments leaves the caret after `()`, and one that only takes optional ones leaves it between them. When the brackets are already there, only the name is written.
+
+**Code blocks**, in its settings, has each language's: whether TabComplete works in its blocks, the words after the fence that name it (`lua luau rbx roblox` for Luau), and how many spaces a level is.
+
+A language server suggests what fits the code itself, so a Roblox script gets the types of `Instance.new("Part")`, the members of a service and the like; without one, or while it starts, the built-in lists are used. **Add a language server** offers one for each language TabComplete knows: luau-lsp (with Roblox's types and API documentation), clangd, pyright, typescript-language-server and rust-analyzer. Searching it, by a name or a language, finds the nearly 300 more of [Mason's registry](https://github.com/mason-org/mason-registry) that run on Windows, the list Neovim's users install theirs from. **Install** asks you to let TabComplete run what it needs (the server, and Node.js, Python, Rust, Go, Java, .NET or Ruby when it is made with that, which it needs you to have), then puts it in the plugin's folder, or Go's own for a Go module. **Use a server you already have** adds a program on `PATH` by the command that starts it, as `gopls serve`, and the names of the blocks it is for.
+
+**Language servers** lists the ones there are, those TabComplete found on the PC too, with a switch for each and how it stands: running, not found, or that there is an update. A click on a server's name opens what can be changed about it: the block names it is for and the arguments it is started with, which come from [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig) at first, **Update**, and **Remove**, which deletes it and gives back what it was allowed. For a block more than one server is for, the one added last is used, and one for many languages, such as a spelling checker, only where no other is.
+
+Phoenix's message box is read through Windows UI Automation and edited by typing keys into it, so a large edit far from the caret takes a moment. Conversations Secure Messaging protects are left alone.
 
 ## ExportMessages
 
@@ -300,7 +318,7 @@ Other people's profiles are shown without their Nitro theme colours, in the plai
 
 ## FakeProfileThemes
 
-Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. **Nitro colours first** keeps a profile's real colours when it has both. To set yours, change **Colours** to your primary and accent colour (such as `#5865f2,#eb459e`), press **Copy 3y3** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
+Theme colours hidden in a bio as invisible "3y3" text are shown as the profile's theme, as Vencord's plugin does, so people without Nitro can have one. **Nitro colours first** keeps a profile's real colours when it has both. To set yours, change **Primary and accent** (such as `#5865f2, #eb459e`), press **Copy** at **Colours for your bio** and paste it anywhere in your bio. People see it only if they use this plugin or Vencord's; you do not see it on your own profile, which ProtonnCord never changes.
 
 ## VoiceJoinMessages
 
@@ -324,7 +342,7 @@ Draws the names of the users you list in colours you pick. **Users and colours**
 
 ## IrcColors
 
-Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness** (10 to 90 percent) makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
+Every user's name gets a colour of its own, worked out from their user ID, so the same person always has the same colour. **Lightness (%)** (10 to 90) makes all of them lighter or darker. Names with a role colour keep it unless **Over role colours** is on.
 
 ## CustomTimestamps
 
@@ -412,7 +430,7 @@ Changes the type and text of the activities your profile shows: a game shown as 
 
 ## RpcStats
 
-Adds an activity, RPCStats by default, whose line counts the messages you have sent today, or with **All time** every message since the plugin started counting. Messages sent from any device count. Today's count starts again at local midnight. The original's Last.fm album and its picture are left out: the first needs a Last.fm API key, the second an application of your own.
+Adds an activity, RPCStats by default, whose line counts the messages you have sent today, or with **Count all time, not today** every message since the plugin started counting. Messages sent from any device count. Today's count starts again at local midnight. The original's Last.fm album and its picture are left out: the first needs a Last.fm API key, the second an application of your own.
 
 ## GameActivityToggle
 
@@ -450,7 +468,7 @@ The same tag goes after people's names in a server's member list, unless **Membe
 
 ## PlatformIndicators
 
-A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🎮 a console. **Words** writes Desktop, Mobile, Web or Console instead. Bots are left out unless **Bots** is on. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
+A server's member list shows which devices each person is on after their name: 🖥️ desktop, 📱 mobile, 🌐 web and 🎮 a console. **Words, not icons** writes Desktop, Mobile, Web or Console instead. Bots are left out unless **Bots** is on. The devices come from the presences Discord sends while the plugin is on, so a row shows them once one has come. Vencord colours each icon by the status on that device; these are not coloured, and the DM list and profiles do not show them.
 
 ## ShowTimeoutDuration
 
@@ -560,11 +578,11 @@ Pasting a link over selected text in the message box pastes the link in place of
 
 ## SplitLargeMessages
 
-A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **Nitro's limit** on), a second apart by default (**Seconds between parts**, 0.5 to 10). A part ends after a line end, else after a space, and mid-word only when there is neither. The first part replaces the message as you sent it, with its reply and attachments; the rest follow as new messages. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
+A message longer than Discord allows is sent in parts, each at most 2000 characters (4000 with **I have Nitro** on), a second apart by default (**Seconds between parts**, 0.5 to 10). A part ends after a line end, else after a space, and mid-word only when there is neither. The first part replaces the message as you sent it, with its reply and attachments; the rest follow as new messages. If one cannot be sent, for example in slow mode, a window says how many were and offers to copy the rest. Edits are not split. The original's slow-mode options are left out: plugins are not told a channel's slow mode.
 
 ## MessageCompression
 
-A message longer than Discord allows is sent compressed, so it fits, and messages sent that way are shown expanded. Text that repeats itself compresses well; text that does not may still be too long, and then Discord refuses it as before. The compressed text is the 🗜 mark and a run of CJK ideographs, which is what people without the plugin see. With **Nitro's limit** on, only messages over 4000 characters are compressed.
+A message longer than Discord allows is sent compressed, so it fits, and messages sent that way are shown expanded. Text that repeats itself compresses well; text that does not may still be too long, and then Discord refuses it as before. The compressed text is the 🗜 mark and a run of CJK ideographs, which is what people without the plugin see. With **I have Nitro** on, only messages over 4000 characters are compressed.
 
 ## InvisibleChat
 
@@ -592,7 +610,7 @@ Reads each short message sent to the conversation you have open out loud in an A
 
 ## KeyboardSounds
 
-Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu! sounds** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
+Plays a click as you type in Phoenix's window: Opera GX's sounds, or with **osu!, not Opera GX** osu!'s, which also have their own for Enter, Caps Lock and the arrows. Each key plays once however long it is held; Shift, Ctrl, Alt and the media keys play nothing. The plugin hands the sounds to ProtonnCord, which plays them as keys are pressed: the plugin is never told which keys you press. The sounds are Equicord's, fetched from its Equibored repository on GitHub.
 
 ## ServerInfo
 
@@ -642,7 +660,7 @@ Incoming calls always ring with Discord's secret ringtone (`call_ringing_beat`),
 
 ## AnonymiseFileNames
 
-The files you send get random names of letters and digits, seven by default, and keep their extension (`.tar.gz` and the like whole). **Same name** gives every file one name of your choosing, such as `image`, and **Name by the time** names it by the time it is sent, in milliseconds. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
+The files you send get random names of letters and digits, seven by default, and keep their extension (`.tar.gz` and the like whole). **One name for every file** gives them all one name of your choosing, such as `image`, and **The time instead of letters** names it by the time it is sent, in milliseconds. Discord never sees the old name: while the plugin is on, files upload when you send the message rather than when you attach them. Not in conversations Secure Messaging protects, and not for files over 32 MB.
 
 ## FixFileExtensions
 
@@ -662,7 +680,7 @@ In a server's member list, the line under the name of someone listening to Spoti
 
 ## BetterActivities
 
-In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Special first** is off, and **No games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
+In a server's member list, each row gets a symbol after the name for each kind of thing the person is doing: 🎮 playing, 🎧 listening, 📺 watching, 🏆 competing and 📡 streaming. When they are doing more than one, the line under the name lists them all, such as **Playing Chess · Watching Jazz**, where Phoenix shows only the first. Spotify and Twitch come first unless **Spotify and Twitch first** is off, and **Leave out games** leaves out what people are playing. Phoenix's member list takes no pictures from plugins, so the symbols stand for Equicord's icons of each game or app, and their size cannot be set. Phoenix's profile popout is not changed: Equicord also lists all activities there.
 
 ## ShowAllMessageButtons
 
@@ -674,7 +692,7 @@ A message's hover bar offers more quick reactions than Phoenix's three: up to **
 
 ## MessageColors
 
-A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it. **Colour the code** colours the code itself instead. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
+A colour code in a message, such as `#ff8800`, `#f80`, `rgb(255 136 0)` or `hsl(32 100% 50%)`, gets a small square of that colour before it. **Colour the code itself** colours the code itself instead. Codes in code blocks are left alone, as are `#` channel names and links. At most 32 codes in a message are shown.
 
 ## UrlHighlighter
 

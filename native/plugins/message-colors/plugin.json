@@ -15,8 +15,7 @@
     "title": "MessageColors",
     "description": "Shows the colour of colour codes in messages.",
     "items": [
-      {"kind": "section", "title": "Colour codes", "subtitle": "#rgb, #rrggbb, rgb() and hsl(), outside code blocks"},
-      {"kind": "switch", "id": "tint", "title": "Colour the code", "subtitle": "Draw the code itself in its colour; off, a swatch goes before it", "checked": false}
+      {"kind": "switch", "id": "tint", "title": "Colour the code itself", "checked": false}
     ]
   }
 }

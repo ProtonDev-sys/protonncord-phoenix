@@ -14,8 +14,6 @@
   "settings": {
     "title": "CopyUserMention",
     "description": "Adds Copy User Mention to a user's menu.",
-    "items": [
-      {"kind": "text", "title": "Copy User Mention", "subtitle": "On a user's menu: <@id>, which mentions them"}
-    ]
+    "items": []
   }
 }

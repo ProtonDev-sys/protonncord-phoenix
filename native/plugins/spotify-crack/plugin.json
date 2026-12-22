@@ -15,8 +15,8 @@
     "title": "SpotifyCrack",
     "description": "For your linked Spotify account.",
     "items": [
-      {"kind": "switch", "id": "premium", "title": "Listen along without Premium", "subtitle": "Applies when Spotify next updates, such as when you play something.", "checked": true},
-      {"kind": "switch", "id": "no-auto-pause", "title": "Keep Spotify playing while you talk", "subtitle": "In voice channels.", "checked": true}
+      {"kind": "switch", "id": "premium", "title": "Listen along without Premium", "subtitle": "Once you next play something", "checked": true},
+      {"kind": "switch", "id": "no-auto-pause", "title": "Keep Spotify playing while you talk", "checked": true}
     ]
   }
 }

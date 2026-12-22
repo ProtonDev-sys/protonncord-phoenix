@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+protoncord-update.workspace = true
 aho-corasick = "1"
 ed25519-dalek = "2.2"
 iced-x86.workspace = true
@@ -38,7 +39,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_Marshal",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
 ] }
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",

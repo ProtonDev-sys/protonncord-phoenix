@@ -16,8 +16,8 @@
     "description": "Notifies you of messages that match your keywords.",
     "items": [
       {"kind": "section", "title": "Keywords"},
-      {"kind": "switch", "id": "notify", "title": "Notifications", "subtitle": "One for each message that matches", "checked": true},
-      {"kind": "switch", "id": "sound", "title": "Sound", "subtitle": "With each notification", "checked": true},
+      {"kind": "switch", "id": "notify", "title": "Notifications", "checked": true},
+      {"kind": "switch", "id": "sound", "title": "Sound", "checked": true},
       {"kind": "button", "id": "edit", "title": "keywords.json", "label": "Edit keywords"}
     ]
   }

@@ -9,14 +9,13 @@ use protonncord_plugin_kit::header::{Decoration, Headed, assigned, assignments, 
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Colours", ""),
-    Opt::text(
+    Opt::field(
         "colors",
         "Users and colours",
-        "User ID, username or display name, then = and a colour, e.g. 123456789012345678=#ff8800. Separate them with commas",
+        "name = #ff8800, …",
         "",
     ),
-    Opt::switch("over_roles", "Over role colours", "Also recolour names that have a role colour", true),
+    Opt::switch("over_roles", "Over role colours", "", true),
 ];
 
 /// The colour to draw `line`'s name in, if its author is listed.

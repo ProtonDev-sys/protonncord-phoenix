@@ -14,8 +14,6 @@
   "settings": {
     "title": "ZipPreview",
     "description": "See what a ZIP archive sent in a message holds.",
-    "items": [
-      {"kind": "text", "title": "Show ZIP Contents", "subtitle": "On a message with a ZIP archive up to 64 MB: lists its files and their sizes"}
-    ]
+    "items": []
   }
 }

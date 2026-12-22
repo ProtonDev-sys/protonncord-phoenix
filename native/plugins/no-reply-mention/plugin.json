@@ -14,9 +14,6 @@
   "settings": {
     "title": "NoReplyMention",
     "description": "Replies you send do not ping the person you reply to.",
-    "items": [
-      {"kind": "section", "title": "Replies"},
-      {"kind": "text", "title": "Replies do not ping", "subtitle": "Mentions you write in the text still ping"}
-    ]
+    "items": []
   }
 }

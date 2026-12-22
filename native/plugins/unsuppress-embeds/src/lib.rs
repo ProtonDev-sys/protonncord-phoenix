@@ -6,7 +6,7 @@
 
 use protoncord_phoenix_api::{
     Host, LogLevel, MENU_ICON_NONE, MENU_ITEM_NEEDS_EMBEDS, MENU_ITEM_NEEDS_MANAGE, MENU_ITEM_NEEDS_SUPPRESSED_EMBEDS,
-    MENU_MESSAGE, MESSAGE_FLAG_SUPPRESS_EMBEDS, MenuClick, MenuItem, Plugin, SettingsItem, Status, export_plugin,
+    MENU_MESSAGE, MESSAGE_FLAG_SUPPRESS_EMBEDS, MenuClick, MenuItem, Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_message, id_field, serde_json::Value};
 
@@ -71,10 +71,6 @@ impl Plugin for UnsuppressEmbeds {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("UnsuppressEmbeds", "Show or hide a message's link embeds from its menu.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Menu items",
-            subtitle: "On messages you may manage: Unsuppress Embeds when they were taken off, Suppress Embeds when shown",
-        }])?;
         let menus = self.host.menus()?;
         let host = self.host;
         menus.set_handler(move |click| clicked(host, click))?;

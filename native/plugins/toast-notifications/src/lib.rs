@@ -22,15 +22,15 @@ use std::{
 const OPTIONS: &[Opt] = &[
     Opt::section("Notify for", ""),
     Opt::switch("mentions", "Mentions of you", "", true),
-    Opt::switch("dms", "Direct messages", "And group DMs", true),
-    Opt::switch("friends", "Friends in servers", "Anything they send", false),
+    Opt::switch("dms", "Direct messages", "", true),
+    Opt::switch("friends", "Friends in servers", "", false),
     Opt::section("Leave out", ""),
     Opt::switch("blocked", "Blocked users", "", true),
-    Opt::switch("open", "The conversation you have open", "While Phoenix is in front", true),
+    Opt::switch("open", "The conversation you have open", "", true),
     Opt::section("Cards", ""),
-    Opt::switch("top", "At the top", "Of Phoenix's window, not the bottom", false),
-    Opt::switch("left", "On the left", "Not the right", false),
-    Opt::text("seconds", "Seconds shown", "From 1 to 30", "5"),
+    Opt::switch("top", "At the top", "", false),
+    Opt::switch("left", "On the left", "", false),
+    Opt::number("seconds", "Seconds shown", 1.0, 30.0, "5"),
 ];
 
 /// A card's size, in Phoenix's logical pixels, and the gap around cards.
@@ -456,7 +456,7 @@ impl Plugin for ToastNotifications {
         shared.options.set_extra(vec![Row::Button {
             id: "example".into(),
             title: "Show an example".into(),
-            subtitle: "A card as a message shows it".into(),
+            subtitle: String::new(),
             label: "Show".into(),
         }])?;
         let user = (&raw const self.shared).cast_mut().cast();

@@ -20,12 +20,12 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Voice", ""),
-    Opt::text("volume", "Volume", "From 0 to 100", "50"),
-    Opt::text("speed", "Speed", "From 0.5 to 1.5", "1"),
-    Opt::text("pitch", "Pitch", "From 0.75 to 1.5", "1"),
+    Opt::number("volume", "Volume (%)", 0.0, 100.0, "50"),
+    Opt::number("speed", "Speed", 0.5, 1.5, "1"),
+    Opt::number("pitch", "Pitch", 0.75, 1.5, "1"),
     Opt::choice("voice", "Voice", "", &["High", "Medium", "Low", "Lowest"], "High"),
     Opt::section("Messages", ""),
-    Opt::text("length", "Longest message", "In characters", "50"),
+    Opt::number("length", "Longest message (characters)", 1.0, 2000.0, "50"),
     Opt::switch("own", "Your own messages", "", true),
 ];
 

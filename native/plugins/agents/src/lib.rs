@@ -52,16 +52,16 @@ const DESCRIPTION: &str = "Start a message with a keyword and a request, as a re
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Answers", ""),
-    Opt::text("limit", "Longest message", "Characters, 50 to 2000", "280"),
-    Opt::text("history", "Messages read", "Recent messages it reads first, 5 to 50", "30"),
-    Opt::switch("web", "Search the web", "To look up people and claims it does not know", true),
-    Opt::switch("ping", "Ping who you reply to", "Off: the answer replies without a ping", false),
-    Opt::text("about", "About you", "Anything it should know when it writes as you", ""),
+    Opt::number("limit", "Longest message (characters)", 50.0, 2000.0, "280"),
+    Opt::number("history", "Recent messages it reads", 5.0, 50.0, "30"),
+    Opt::switch("web", "Search the web", "", true),
+    Opt::switch("ping", "Ping who you reply to", "", false),
+    Opt::field("about", "About you", "What it should know", ""),
 ];
 
 /// This plugin's ID, which names its folders.
 const ID: &str = "protonncord.agents";
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.5.1";
 /// Where the page is, for a refusal to name the setting.
 const PLACE: &str = "ProtonnCord > Plugins > Agents";
 /// The folder in the plugin's own the Discord tools ask through.
@@ -515,16 +515,19 @@ impl State {
             .iter()
             .map(|name| Backend::named(name))
             .filter_map(|backend| {
-                let kept = read.as_ref()?.get(backend.name()).ok()??;
-                let models: Vec<String> = serde_json::from_slice(&kept).ok()?;
-                Some((backend, models.into_iter().filter(|model| models::plain(model)).collect()))
+                let kept = read.as_ref().and_then(|read| read.get(backend.name()).ok()?);
+                let kept = kept.and_then(|kept| serde_json::from_slice::<Vec<String>>(&kept).ok());
+                let kept = kept.map(|models| models.into_iter().filter(|model| models::plain(model)).collect());
+                // Claude Code's are known before it has listed them.
+                let kept = if backend == Backend::ClaudeCode { Some(models::with_newest(kept.unwrap_or_default())) } else { kept };
+                Some((backend, kept?))
             })
             .collect()
     }
 
     fn load_levels(host: Host) -> HashMap<Backend, models::Levels> {
         let read = host.storage().and_then(|storage| storage.begin_read(MODELS)).ok();
-        [Backend::Codex, Backend::AntigravityCli]
+        [Backend::ClaudeCode, Backend::Codex, Backend::AntigravityCli]
             .into_iter()
             .filter_map(|backend| {
                 let kept = read.as_ref()?.get(levels_key(backend)).ok()??;
@@ -543,7 +546,7 @@ impl State {
     fn levels_of(&self, backend: Backend, model: &str) -> Vec<&'static str> {
         let all = self.levels.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = match backend {
-            Backend::Codex | Backend::AntigravityCli => all.get(&backend).and_then(|levels| {
+            Backend::ClaudeCode | Backend::Codex | Backend::AntigravityCli => all.get(&backend).and_then(|levels| {
                 if model.is_empty() { models::usual_levels(levels) } else { levels.get(model).cloned() }
             }),
             // Codex knows the levels of OpenAI's models it has.
@@ -843,7 +846,7 @@ impl State {
             rows.push(Row::Switch {
                 id: format!("a{at}.pings"),
                 title: "Ping people".into(),
-                subtitle: "Off: what it sends notifies nobody it names".into(),
+                subtitle: String::new(),
                 checked: asker.pings,
             });
         }
@@ -868,8 +871,8 @@ impl State {
         } else if found.len() == 1 {
             rows.push(Row::Switch {
                 id: format!("a{at}.use"),
-                title: format!("Use {}", found[0]),
-                subtitle: format!("The one MCP server {} has. Off until you switch it on", backend.name()),
+                title: format!("MCP server: {}", found[0]),
+                subtitle: String::new(),
                 checked: chosen.contains(&found[0]),
             });
         } else {
@@ -879,7 +882,7 @@ impl State {
                 id: format!("a{at}.server"),
                 title: "MCP server".into(),
                 subtitle: if on.is_empty() {
-                    format!("{} has {}, all off. Pick one to switch it on", backend.name(), found.len())
+                    format!("None of {} on", found.len())
                 } else {
                     format!("{} of {} on: {}", on.len(), found.len(), on.join(", "))
                 },
@@ -904,7 +907,7 @@ impl State {
         let models = self.models.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut lead = vec![Row::Section {
             title: "Keywords".into(),
-            subtitle: "Start a message with one and your request, or use its slash command. Each answers with its own model".into(),
+            subtitle: String::new(),
         }];
         let name = |asker: &Asker| if asker.keyword.is_empty() { "New keyword".to_owned() } else { asker.keyword.clone() };
         // One keyword's settings at a time, picked from a dropdown.
@@ -913,7 +916,7 @@ impl State {
             lead.push(Row::Choice {
                 id: "pick".into(),
                 title: "Keyword".into(),
-                subtitle: "Its settings are below".into(),
+                subtitle: String::new(),
                 options: askers.iter().map(name).collect(),
                 chosen: picked,
             });
@@ -977,7 +980,7 @@ impl State {
                 lead.push(Row::Choice {
                     id: format!("a{at}.effort"),
                     title: "Thinking".into(),
-                    subtitle: "Deeper answers take longer".into(),
+                    subtitle: String::new(),
                     options: levels.iter().map(|level| backends::level_name(level).to_owned()).collect(),
                     chosen: levels.iter().position(|level| *level == effort).unwrap_or(0),
                 });
@@ -990,7 +993,7 @@ impl State {
                 lead.push(Row::Switch {
                     id: format!("a{at}.act"),
                     title: "Let it act".into(),
-                    subtitle: "It may run commands and use the MCP servers you switch on, for up to half an hour, its auto mode approving each step. People in the chat can try to steer it".into(),
+                    subtitle: "Runs commands and the MCP servers you switch on, unattended, for up to half an hour. People in the chat can try to steer it".into(),
                     checked: asker.act,
                 });
                 self.discord_rows(at, asker, &mut lead);
@@ -999,8 +1002,8 @@ impl State {
                 self.server_rows(at, asker, &mut lead);
                 lead.push(Row::Switch {
                     id: format!("a{at}.t3"),
-                    title: "T3 Code".into(),
-                    subtitle: "Tell it how to start and message T3 Code's threads, when you ask for something to be done there".into(),
+                    title: "Let it use T3 Code".into(),
+                    subtitle: String::new(),
                     checked: asker.t3.unwrap_or(self.old_t3),
                 });
             }
@@ -1017,7 +1020,7 @@ impl State {
             lead.push(Row::Button {
                 id: "add".into(),
                 title: "Add a keyword".into(),
-                subtitle: "Another keyword, with its own model".into(),
+                subtitle: String::new(),
                 label: "Add".into(),
             });
         }
@@ -1029,7 +1032,7 @@ impl State {
         if !automations.is_empty() {
             extra.push(Row::Section {
                 title: "Automations".into(),
-                subtitle: "Set up by an agent when you ask for something to happen from now on. Ask it to change or stop one".into(),
+                subtitle: "Ask an agent to make, change or stop one".into(),
             });
         }
         for automation in &automations {
@@ -1050,14 +1053,15 @@ impl State {
         extra.extend([
             Row::Section {
                 title: "Try it".into(),
-                subtitle: "Asks about the conversation you have open. What it would post shows here instead".into(),
+                subtitle: "About the open conversation; the answer shows here".into(),
             },
-            Row::Input {
+            Row::Field {
                 id: "try".into(),
                 title: "Question".into(),
-                subtitle: "As you would type it, such as @grok is this true".into(),
+                subtitle: String::new(),
                 value: trial.typed.clone(),
-                secret: false,
+                hint: "@grok is this true".into(),
+                search: false,
             },
             Row::Button {
                 id: "ask".into(),
@@ -1256,17 +1260,16 @@ impl State {
     fn find_models(&self, backend: Backend) -> Result<(Vec<String>, models::Levels), String> {
         let mut levels = BTreeMap::new();
         let models = match models::listing(backend, self.key(backend).as_deref()) {
-            Listing::Known(models) => models.iter().map(|model| (*model).to_owned()).collect(),
             // Until there is a key, the models found before stay.
             Listing::NeedsKey => {
                 let kept = self.models.lock().unwrap_or_else(PoisonError::into_inner).get(&backend).cloned().unwrap_or_default();
                 return Ok((kept, levels));
             }
-            Listing::Printed(arguments) => {
+            Listing::Printed { arguments, input } => {
                 let program = backend.program().unwrap_or_default();
                 let desktop = self.host.desktop().map_err(|_| format!("Allow Programs ({program}) first"))?;
                 let ran = desktop
-                    .run(&Run { timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
+                    .run(&Run { input, timeout: LIST_TIME, max_output: 4 << 20, ..Run::new(program, arguments) })
                     .map_err(|status| run_failed(backend, program, status))?;
                 if ran.exit_code != 0 {
                     return Err(backends::failed(backend, ran.exit_code, &ran.errors));
@@ -2300,7 +2303,7 @@ export_plugin! {
     type: Agents,
     id: "protonncord.agents",
     name: "Agents",
-    version: "0.5.0",
+    version: "0.5.1",
     capabilities: ["send", "settings", "storage", "secrets", "tasks", "net", "desktop", "chat", "actions", "events", "features", "channels", "profiles", "messaging", "navigation", "expressions", "commands"]
 }
 

@@ -15,8 +15,7 @@
     "title": "NotificationVolume",
     "description": "Notification sounds play quieter.",
     "items": [
-      {"kind": "section", "title": "Volume"},
-      {"kind": "input", "id": "volume", "title": "Volume", "subtitle": "Of notification sounds, from 0 to 100 percent", "value": "100"}
+      {"kind": "input", "id": "volume", "title": "Volume (%)", "value": "100"}
     ]
   }
 }

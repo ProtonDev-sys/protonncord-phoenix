@@ -42,6 +42,7 @@ pub(super) fn revoke(owner: u64) {
     crate::lists::revoke(owner);
     crate::overlay::revoke(owner);
     crate::shortcuts::revoke(owner);
+    crate::fields::revoke(owner);
     crate::uploads::revoke(owner);
 }
 
@@ -1779,6 +1780,79 @@ pub(super) unsafe extern "C" fn shortcuts_set_handler(
             crate::shortcuts::revoke(owner);
             return INVALID_STATE;
         }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn composer_set_handler(
+    context: *mut c_void,
+    handler: Option<protoncord_phoenix_api::ComposerEventFn>,
+    user: *mut c_void,
+) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "composer", &["messages:rewrite"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let owner = context.generation.id();
+        let Some(handler) = handler else {
+            crate::fields::set_handler(owner, None);
+            return OK;
+        };
+        // A key the plugin took lets it edit the field for a few seconds.
+        let acts = |kind| kind == protoncord_phoenix_api::COMPOSER_KEY;
+        crate::fields::set_handler(owner, Some(event_handler(context, handler, user, acts)));
+        if !context.generation.is_active() {
+            crate::fields::revoke(owner);
+            return INVALID_STATE;
+        }
+        OK
+    })
+}
+
+pub(super) unsafe extern "C" fn composer_set_keys(context: *mut c_void, json: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "composer", &["discord:interface"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(json) = long_text(json, protoncord_phoenix_api::MAX_COMPOSER_KEYS_JSON) else { return INVALID_ARGUMENT };
+        let owner = context.generation.id();
+        let status = crate::fields::set_keys(owner, &context.id, json);
+        if !context.generation.is_active() {
+            crate::fields::revoke(owner);
+            return INVALID_STATE;
+        }
+        status
+    })
+}
+
+pub(super) unsafe extern "C" fn composer_edit(context: *mut c_void, json: PcStr) -> Status {
+    catch_host_status(|| {
+        let (context, _guard) = match permitted(context, "composer", &["messages:rewrite"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        let Ok(json) = long_text(json, protoncord_phoenix_api::MAX_COMPOSER_EDIT) else { return INVALID_ARGUMENT };
+        if !super::system::clicked(context) {
+            return DENIED;
+        }
+        crate::fields::edit(json)
+    })
+}
+
+pub(super) unsafe extern "C" fn composer_read(context: *mut c_void, sink: *const TextSinkV1) -> Status {
+    catch_host_status(|| {
+        let (_context, _guard) = match permitted(context, "composer", &["messages:rewrite"]) {
+            Ok(values) => values,
+            Err(status) => return status,
+        };
+        if sink.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let json = crate::fields::state();
+        // SAFETY: the plugin lends a live sink for this call.
+        unsafe { ((*sink).write)((*sink).context, PcStr::from_borrowed(&json)) };
         OK
     })
 }

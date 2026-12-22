@@ -17,10 +17,10 @@ use std::{ffi::c_void, sync::Arc};
 const TITLE: &str = "ReplyPingControl";
 const DESCRIPTION: &str = "Notifies you of replies to your messages that were sent without a ping.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Replies to you", "Replies that ping you notify as before"),
-    Opt::switch("always", "Every reply", "Notify for replies from everyone", true),
-    Opt::text("users", "Always from", "User IDs, separated by commas, notified when Every reply is off", ""),
-    Opt::switch("sound", "Sound", "With each notification", true),
+    Opt::section("Replies to you", ""),
+    Opt::switch("always", "Every reply", "", true),
+    Opt::field("users", "Always from", "User IDs", ""),
+    Opt::switch("sound", "Sound", "", true),
 ];
 const SOUND: &str = "Windows Notify Messaging.wav";
 

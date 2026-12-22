@@ -15,9 +15,9 @@
     "title": "RevealAllSpoilers",
     "description": "Reveal every spoiler in a message, or in the whole chat.",
     "items": [
-      {"kind": "section", "title": "Menu items", "subtitle": "On each message's menu"},
-      {"kind": "switch", "id": "message", "title": "In the message", "subtitle": "Reveal Spoilers", "checked": true},
-      {"kind": "switch", "id": "chat", "title": "In the whole chat", "subtitle": "Reveal Spoilers in Chat: every message sent until then", "checked": true}
+      {"kind": "section", "title": "Menu items"},
+      {"kind": "switch", "id": "message", "title": "Reveal Spoilers", "checked": true},
+      {"kind": "switch", "id": "chat", "title": "Reveal Spoilers in Chat", "checked": true}
     ]
   }
 }

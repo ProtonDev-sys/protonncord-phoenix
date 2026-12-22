@@ -10,13 +10,13 @@
 use protoncord_phoenix_api::{
     Actions, Command, CommandReply, DENIED, Desktop, Dialog, Host, INVALID_STATE, Invocation, LogLevel, NOT_FOUND, PcStr, Plugin,
     Status, export_plugin,
-    options::{Options, Row},
+    options::Options,
 };
 use protonncord_plugin_kit::serde_json::{self, Value};
 use std::{ffi::c_void, sync::Arc};
 
 const TITLE: &str = "SpotifyShareCommands";
-const DESCRIPTION: &str = "Sends links to what you are listening to on Spotify.";
+const DESCRIPTION: &str = "Sends links to what you are listening to on Spotify, with /track, /album and /artist.";
 
 const COMMANDS: &[Command<'static>] = &[
     Command { name: "track", description: "Sends the Spotify link of the song you are listening to", options: &[] },
@@ -91,9 +91,6 @@ impl Plugin for SpotifyShareCommands {
     fn start(&mut self) -> Result<(), Status> {
         let shared = &self.shared;
         shared.options.publish(TITLE, DESCRIPTION)?;
-        let mut rows = vec![Row::Section { title: "Commands".into(), subtitle: String::new() }];
-        rows.extend(COMMANDS.iter().map(|command| Row::Text { title: format!("/{}", command.name), subtitle: command.description.to_owned() }));
-        shared.options.set_extra(rows)?;
         let user = (&raw const self.shared).cast_mut().cast();
         // SAFETY: the plugin instance, and the Arc in it, outlive the
         // registration; the host drains events before dropping it.

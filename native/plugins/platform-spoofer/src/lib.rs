@@ -8,8 +8,7 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Platform", "Shows from Discord's next connection"),
-    Opt::choice("platform", "Show me on", "", &["Android", "iOS", "Web", "Xbox", "PlayStation", "VR"], "Android"),
+    Opt::choice("platform", "Show me on", "From Discord's next connection", &["Android", "iOS", "Web", "Xbox", "PlayStation", "VR"], "Android"),
 ];
 
 struct PlatformSpoofer {

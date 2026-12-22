@@ -14,11 +14,6 @@
   "settings": {
     "title": "FriendInvites",
     "description": "Makes, lists and revokes friend invite links with slash commands.",
-    "items": [
-      {"kind": "section", "title": "Commands"},
-      {"kind": "text", "title": "/create-friend-invite", "subtitle": "Makes a friend invite link"},
-      {"kind": "text", "title": "/view-friend-invites", "subtitle": "Lists your friend invite links"},
-      {"kind": "text", "title": "/revoke-friend-invites", "subtitle": "Revokes your friend invite links"}
-    ]
+    "items": []
   }
 }

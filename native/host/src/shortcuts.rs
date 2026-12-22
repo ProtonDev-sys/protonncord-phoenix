@@ -102,7 +102,7 @@ pub(crate) fn key_name(key: u16) -> Option<&'static str> {
     }
 }
 
-fn key_code(name: &str) -> Option<u16> {
+pub(crate) fn key_code(name: &str) -> Option<u16> {
     let upper = name.to_ascii_uppercase();
     if let Some(at) = LETTERS.iter().position(|letter| *letter == upper) {
         return Some(0x41 + at as u16);
@@ -486,7 +486,12 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         // SAFETY: for WH_GETMESSAGE, `lparam` is the message taken, which
         // the hook may change.
         let message = unsafe { &mut *(lparam as *mut MSG) };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| take(message))).unwrap_or(false) {
+        // An edit's own keys go to Phoenix as they are (`fields.rs`); then
+        // plugins' chords, then the keys plugins take in a text field.
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::fields::edit_message(message).unwrap_or_else(|| take(message) || crate::fields::take(message))
+        }));
+        if taken.unwrap_or(false) {
             message.message = WM_NULL;
         }
     }

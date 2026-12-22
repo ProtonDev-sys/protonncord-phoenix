@@ -3,7 +3,7 @@
 //! sending it.
 //! The host types the link; the plugin only asks for it.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, export_plugin};
 
 const DESCRIPTION: &str = "Picking a sticker puts its link in the message box instead of sending it.";
 /// The rule the host applies to Phoenix's sticker picks.
@@ -21,10 +21,6 @@ impl Plugin for StickerPaste {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("StickerPaste", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Sticker picker",
-            subtitle: "Add text around the link, then send it yourself",
-        }])?;
         // The host drops the rule again when the plugin unloads.
         self.host.expressions()?.set_rules(RULES)
     }
@@ -51,7 +47,6 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!(manifest["description"], super::DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], super::DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][0]["subtitle"], "Add text around the link, then send it yourself");
         assert_eq!(manifest["capabilities"], serde_json::json!(["expressions", "settings"]));
     }
 }

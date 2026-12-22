@@ -25,7 +25,7 @@ const OPTIONS: &[Opt] = &[
     Opt::switch("groups", "Group DMs", "", false),
     Opt::switch("bots", "DMs from bots", "", false),
     Opt::section("Never count", ""),
-    Opt::text("exempt", "These users", "User IDs, separated by commas", ""),
+    Opt::field("exempt", "These users", "User IDs", ""),
 ];
 
 const NAMESPACE: &str = "waiting";
