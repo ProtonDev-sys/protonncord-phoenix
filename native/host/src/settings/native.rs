@@ -125,7 +125,7 @@ pub(crate) const SLIDER_STATE: &[u8] = b"leyline::slider::value::SliderState";
 /// How far into a function `App::new`'s first instruction is.
 const PROLOGUE: usize = 0x40;
 
-fn body_of(image: &Image, function: usize, what: &str) -> Result<Vec<Instruction>, String> {
+fn body_of(image: &Image, function: usize, what: &str) -> Result<code::Body, String> {
     code::function(image, function).ok_or_else(|| format!("{what} is unmapped"))
 }
 
@@ -262,7 +262,7 @@ fn state_types(image: &Image, type_name: &[u8]) -> Vec<[u8; 16]> {
 /// `type_name`. A build may keep the type's ID before one copy of its name
 /// only, among other things that stand before a name: the ID is the one
 /// an `App::new` makes an entity of.
-fn state_makers(image: &Image, type_name: &[u8]) -> Result<Vec<(usize, Vec<Instruction>)>, String> {
+fn state_makers(image: &Image, type_name: &[u8]) -> Result<Vec<(usize, code::Body)>, String> {
     /// How many of what stands before the name are tried.
     const TRIED: usize = 8;
     state_types(image, type_name)
@@ -283,8 +283,8 @@ fn loads_id(image: &Image, body: &[Instruction], id: &[u8; 16]) -> bool {
 }
 
 /// Every `App::new` of Phoenix's that makes an entity of the type `id`.
-fn makers(image: &Image, id: &[u8; 16]) -> Vec<(usize, Vec<Instruction>)> {
-    let mut makers: Vec<(usize, Vec<Instruction>)> = Vec::new();
+fn makers(image: &Image, id: &[u8; 16]) -> Vec<(usize, code::Body)> {
+    let mut makers: Vec<(usize, code::Body)> = Vec::new();
     for hit in image.scan(NEW_ENTITY) {
         let Some((start, _)) = image.function(hit) else { continue };
         if hit - start > PROLOGUE || makers.iter().any(|&(known, _)| known == start) {

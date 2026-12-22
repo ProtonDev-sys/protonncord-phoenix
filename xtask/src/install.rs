@@ -50,6 +50,10 @@ pub fn package() -> Result<PathBuf> {
     let payload = payload()?;
     let mut setup = fs::read(files::release().join("protonncord-setup.exe"))
         .map_err(|error| format!("cannot read the setup program: {error}"))?;
+    needs_only_windows("protonncord-setup.exe", &setup)?;
+    for (name, bytes) in &payload.files {
+        needs_only_windows(name, bytes)?;
+    }
     setup.extend(payload.pack()?);
     // What a user downloads must come back out as what went in.
     if !payload.matches_image(&setup)? {
@@ -67,6 +71,21 @@ pub fn package() -> Result<PathBuf> {
         payload.folders("plugins").len()
     );
     Ok(destination)
+}
+
+/// Refuses a program that needs the Visual C++ redistributable, which is not
+/// part of Windows: where it is missing nothing would start, the setup
+/// program included. The runtime is linked in (`.cargo/config.toml`), which
+/// a build with its own `RUSTFLAGS` would undo.
+fn needs_only_windows(name: &str, bytes: &[u8]) -> Result {
+    let holds = |library: &str| {
+        let library = library.as_bytes();
+        bytes.windows(library.len()).any(|part| part.eq_ignore_ascii_case(library))
+    };
+    match ["vcruntime140", "msvcp140"].into_iter().find(|library| holds(library)) {
+        Some(library) => Err(format!("{name} needs {library}.dll, which Windows does not have")),
+        None => Ok(()),
+    }
 }
 
 /// The version of this build.

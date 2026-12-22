@@ -41,7 +41,7 @@
 //! shows that the build makes another account hang up.
 
 use super::ClientTweak;
-use crate::{sites::Site, tweaks::Tweak};
+use crate::{code::Body, sites::Site, tweaks::Tweak};
 use iced_x86::{Code, Instruction, OpKind, Register};
 use protoncord_hook::{Image, Pattern};
 use std::{
@@ -174,7 +174,7 @@ fn locks_slot(body: &[Instruction]) -> Option<Reach> {
 /// The function at `function`, decoded, if it starts by locking its
 /// client's slot. Only a function's first instructions are decoded until
 /// they match.
-fn slot_function(image: &Image, function: usize) -> Option<(Vec<Instruction>, Reach)> {
+fn slot_function(image: &Image, function: usize) -> Option<(Body, Reach)> {
     let (start, end) = image.function(function)?;
     if start != function {
         return None;
@@ -200,14 +200,14 @@ fn stores_client(body: &[Instruction], reach: Reach) -> bool {
 
 /// The function at `function` and how it reaches the slot, when it takes
 /// the slot.
-fn takes_slot(image: &Image, function: usize) -> Option<(Vec<Instruction>, Reach)> {
+fn takes_slot(image: &Image, function: usize) -> Option<(Body, Reach)> {
     let (body, reach) = slot_function(image, function)?;
     stores_client(&body, reach).then_some((body, reach))
 }
 
 /// A function locking a slot of its client: its address, code and how it
 /// reaches the slot.
-type Locker = (usize, Vec<Instruction>, Reach);
+type Locker = (usize, Body, Reach);
 
 /// Every function locking a slot of its client, found from where slots are
 /// locked: the takes, and the checks and releases of each slot.
@@ -489,8 +489,8 @@ mod tests {
         code
     }
 
-    fn decode(code: &[u8]) -> Vec<Instruction> {
-        crate::code::instructions(code, 0x1000).collect()
+    fn decode(code: &[u8]) -> Body {
+        Body::new(crate::code::instructions(code, 0x1000).collect())
     }
 
     /// `mov [r12 + 0x18], rdi`: the client itself.

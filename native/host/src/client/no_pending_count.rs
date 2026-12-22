@@ -150,28 +150,42 @@ fn find(image: &Image) -> Vec<Site> {
     vec![friends, requests]
 }
 
-/// That each cached site is a function's start. The cache is of this very
-/// build, so a search again would only find the same functions.
-fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
-    if !sites.iter().all(|&site| image.function(site).map(|(start, _)| start) == Some(site)) {
+/// What the functions at the sites take.
+enum Drawn {
+    /// 2.0.101321's Friends item: only the count.
+    Item,
+    /// A badge's ID and its count: the friends' ID, and the requests'.
+    Badges(usize, usize),
+}
+
+fn drawn(image: &Image, sites: &[usize]) -> Result<Drawn, String> {
+    if friends_item(image).ok() == Some(sites[0]) {
+        return Ok(Drawn::Item);
+    }
+    let (friends, requests) = (badges(image, FRIENDS_ID)?, badges(image, REQUESTS_ID)?);
+    if [friends.1, requests.1] != sites[..] {
         return Err("the DM list's badges changed".into());
     }
-    Ok(())
+    // Each ID is found once in the builds seen; the first is the one used.
+    Ok(Drawn::Badges(friends.0[0], requests.0[0]))
+}
+
+/// What installing will ask of the image is asked here, so that a start
+/// prepared ahead has every answer.
+fn check(image: &Image, sites: &[usize]) -> Result<(), String> {
+    drawn(image, sites).map(drop)
 }
 
 unsafe fn install(image: &Image, sites: &[usize]) -> Result<(), String> {
-    if friends_item(image).ok() == Some(sites[0]) {
+    let Drawn::Badges(friends, requests) = drawn(image, sites)? else {
         ITEM.store(true, Ordering::Release);
         // SAFETY: as below; the stub keeps every argument but the count.
         let original = unsafe { protoncord_hook::hook(image, sites[0], item_stub as *const () as usize)? };
         FIRST_ORIGINAL.store(original, Ordering::Release);
         return Ok(());
-    }
-    let (friends, _) = badges(image, FRIENDS_ID)?;
-    let (requests, _) = badges(image, REQUESTS_ID)?;
-    // Each ID is found once in the builds seen; the first is the one used.
-    FRIENDS_AT.store(friends[0], Ordering::Release);
-    REQUESTS_AT.store(requests[0], Ordering::Release);
+    };
+    FRIENDS_AT.store(friends, Ordering::Release);
+    REQUESTS_AT.store(requests, Ordering::Release);
     // SAFETY: the caller guarantees no thread runs the functions; each stub
     // keeps every register and stack argument for the original but the
     // count.

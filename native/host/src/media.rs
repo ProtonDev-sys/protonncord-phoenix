@@ -430,6 +430,8 @@ fn is_benign_disconnect(err: &std::io::Error) -> bool {
 struct Place(&'static AtomicUsize);
 
 impl Place {
+    // Newer Rust calls it `try_update`; the workspace builds from 1.89 on.
+    #[allow(deprecated)]
     fn take(taken: &'static AtomicUsize) -> Option<Self> {
         taken
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_CONNECTIONS).then_some(n + 1))

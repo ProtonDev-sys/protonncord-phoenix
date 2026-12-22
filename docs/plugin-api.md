@@ -21,6 +21,7 @@ A plugin is a DLL, loaded by `protoncord-plugin.exe`, one process a plugin. That
 - **Network**: none. No sockets, not even to this PC, and no named pipes or shares.
 - **Processes**: none. It cannot start a program, or see or open another process, Discord included.
 - **Desktop**: none. `user32`, `gdiplus`, `shell32`, `ole32` and `comdlg32` do not load, so there are no windows, no clipboard, no keyboard or screen to read. A plugin DLL that links against them fails to load.
+- **Code**: only what its DLLs were built with. It cannot make memory executable or change its own code, so a just-in-time compiler or a library that patches functions does not work in a plugin, and it cannot load a DLL it wrote into its data folder.
 - **Registry**: none, the user's part of it included.
 - **Windows' data protection**: none. `CryptProtectData` and `CryptUnprotectData` fail in the sandbox; `protoncord.secrets` and `protoncord.desktop` do it in the host.
 - **Environment**: `SystemRoot` and its own `LOCALAPPDATA`, plus the variables it was approved for.
