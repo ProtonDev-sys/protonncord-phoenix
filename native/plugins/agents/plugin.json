@@ -1,7 +1,7 @@
 {
   "id": "protonncord.agents",
   "name": "Agents",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "library": "protonncord_agents_plugin.dll",
   "programs": ["protonncord-discord-mcp.exe"],
   "abi_major": 1,
@@ -29,7 +29,7 @@
       {"kind": "choice", "id": "pick", "title": "Keyword", "subtitle": "Its settings are below", "options": ["@claude", "@grok", "@gemini", "@codex"], "chosen": 0},
       {"kind": "input", "id": "a0.keyword", "title": "Typed as", "subtitle": "Start a message with it, or use /claude to ask privately", "value": "@claude"},
       {"kind": "choice", "id": "a0.backend", "title": "Answer with", "subtitle": "Runs claude on this PC with your subscription. Run it once to sign in", "options": ["Claude Code", "Codex", "Grok CLI", "Antigravity CLI", "Anthropic API", "OpenAI API", "xAI API", "OpenRouter API", "Gemini API"], "chosen": 0},
-      {"kind": "choice", "id": "a0.model", "title": "Model", "subtitle": "", "options": ["Its usual one", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"], "chosen": 0},
+      {"kind": "choice", "id": "a0.model", "title": "Model", "subtitle": "", "options": ["Its usual one", "claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"], "chosen": 0},
       {"kind": "choice", "id": "a0.effort", "title": "Thinking", "subtitle": "Deeper answers take longer", "options": ["Low", "Medium", "High", "Extra high", "Max"], "chosen": 1},
       {"kind": "switch", "id": "a0.act", "title": "Let it act", "subtitle": "It may run commands and use the MCP servers you switch on, for up to half an hour, its auto mode approving each step. People in the chat can try to steer it", "checked": false},
       {"kind": "choice", "id": "a0.discord", "title": "In Discord", "subtitle": "Your servers, channels, DMs, messages, members and profiles, anywhere you are. Done as you, wherever you are", "options": ["Nothing", "Read", "Read and write", "Read, write and organise", "All of it"], "chosen": 1},

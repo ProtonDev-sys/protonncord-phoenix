@@ -10,15 +10,40 @@ use std::collections::BTreeMap;
 /// one chosen before that is no longer listed.
 const MOST: usize = 240;
 
-/// Claude Code's models: it cannot list them.
-pub const CLAUDE_CODE: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
+/// Claude's models, as the newest Claude Code listed them on 2026-12-22:
+/// shown until the one on this PC has listed its own, and [`with_newest`]
+/// adds the ones it does not know yet.
+const CLAUDE_CODE: &[&str] =
+    &["claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"];
+
+/// What Claude Code is run with to list its models: a session with nothing
+/// of the user's in it, asked only what it offers. No model is asked
+/// anything, so it costs nothing.
+const CLAUDE_ARGUMENTS: &[&str] = &[
+    "-p",
+    "--restricted",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--permission-prompts",
+    "none",
+    "--tools",
+    "",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+const CLAUDE_INPUT: &[u8] = b"{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n";
+
+/// The levels kept under this name are those of a tool's usual model.
+/// Claude Code lists its usual one by it.
+const USUAL: &str = "default";
 
 /// How a backend's models are found.
 pub enum Listing {
-    /// Known here.
-    Known(&'static [&'static str]),
-    /// Printed by its tool, run with these arguments.
-    Printed(&'static [&'static str]),
+    /// Printed by its tool, run with these arguments and given this input.
+    Printed { arguments: &'static [&'static str], input: &'static [u8] },
     /// Asked of the API: the address and the headers, with the key.
     Asked { url: &'static str, headers: Vec<(&'static str, String)> },
     /// Not without a key.
@@ -28,10 +53,9 @@ pub enum Listing {
 pub fn listing(backend: Backend, key: Option<&str>) -> Listing {
     let bearer = |key: &str| vec![("Authorization", format!("Bearer {key}"))];
     match (backend, key) {
-        (Backend::ClaudeCode, _) => Listing::Known(CLAUDE_CODE),
-        (Backend::Codex, _) => Listing::Printed(&["debug", "models"]),
-        (Backend::GrokCli, _) => Listing::Printed(&["models"]),
-        (Backend::AntigravityCli, _) => Listing::Printed(&["models"]),
+        (Backend::ClaudeCode, _) => Listing::Printed { arguments: CLAUDE_ARGUMENTS, input: CLAUDE_INPUT },
+        (Backend::Codex, _) => Listing::Printed { arguments: &["debug", "models"], input: &[] },
+        (Backend::GrokCli | Backend::AntigravityCli, _) => Listing::Printed { arguments: &["models"], input: &[] },
         // OpenRouter lists its models to anyone.
         (Backend::OpenRouter, key) => Listing::Asked {
             url: "https://openrouter.ai/api/v1/models",
@@ -59,9 +83,65 @@ pub fn plain(model: &str) -> bool {
         && model.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'/' | b':'))
 }
 
+/// The models in Claude Code's answer to [`CLAUDE_INPUT`], one of the events
+/// it prints, one a line.
+fn claude_listed(output: &[u8]) -> Vec<Value> {
+    output
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|event| event["type"] == "control_response")
+        .and_then(|event| event["response"]["response"]["models"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// The name of a model Claude Code listed: the one its short name stands
+/// for today, so that a keyword keeps the model that was picked for it.
+fn claude_name(model: &Value) -> Option<&str> {
+    // `[1m]` at the end asks for a longer context, not another model.
+    model["resolvedModel"].as_str().or_else(|| model["value"].as_str())?.split('[').next()
+}
+
+/// A Claude model's line and version: `opus`, 5 and 6 for
+/// `claude-opus-5-6`, without the date some names end in.
+fn claude_version(model: &str) -> Option<(&str, Vec<u32>)> {
+    let (line, version) = model.strip_prefix("claude-")?.split_once('-')?;
+    Some((line, version.split('-').map_while(|part| part.parse().ok().filter(|number| *number < 1000)).collect()))
+}
+
+/// Claude Code's `listed` models, with the ones known here that are newer
+/// than any it lists of their line, each before those: Claude Code lists a
+/// model only from the version released with it, but earlier ones run it
+/// too. All those known here when it has listed none.
+pub fn with_newest(mut listed: Vec<String>) -> Vec<String> {
+    if listed.is_empty() {
+        return CLAUDE_CODE.iter().map(|model| (*model).to_owned()).collect();
+    }
+    for newest in CLAUDE_CODE {
+        let Some((line, version)) = claude_version(newest) else { continue };
+        let same: Vec<(usize, Vec<u32>)> = listed
+            .iter()
+            .enumerate()
+            .filter_map(|(at, model)| claude_version(model).filter(|(other, _)| *other == line).map(|(_, version)| (at, version)))
+            .collect();
+        if let Some((first, _)) = same.first()
+            && same.iter().all(|(_, other)| *other < version)
+        {
+            listed.insert(*first, (*newest).to_owned());
+        }
+    }
+    listed
+}
+
 /// The models in what a tool printed.
 pub fn read_printed(backend: Backend, output: &[u8]) -> Vec<String> {
     let mut models: Vec<String> = match backend {
+        // The ones its own picker shows first, not the older ones it keeps
+        // under them.
+        Backend::ClaudeCode => {
+            let listed = claude_listed(output);
+            let shown = listed.iter().filter(|model| model["overflow"] != true);
+            shown.filter_map(claude_name).filter(|name| *name != USUAL).map(str::to_owned).collect()
+        }
         // A JSON catalogue; the ones its own picker lists.
         Backend::Codex => serde_json::from_slice::<Value>(output)
             .ok()
@@ -93,6 +173,9 @@ pub fn read_printed(backend: Backend, output: &[u8]) -> Vec<String> {
         _ => Vec::new(),
     };
     tidy(&mut models);
+    if backend == Backend::ClaudeCode && !models.is_empty() {
+        models = with_newest(models);
+    }
     models
 }
 
@@ -100,11 +183,23 @@ pub fn read_printed(backend: Backend, output: &[u8]) -> Vec<String> {
 pub type Levels = BTreeMap<String, Vec<&'static str>>;
 
 /// The levels of thinking each model in what a tool printed takes, for the
-/// tools that say: Codex lists them with each model, and the Antigravity
-/// CLI lists a model for each.
+/// tools that say: Claude Code and Codex list them with each model, and the
+/// Antigravity CLI lists a model for each.
 pub fn read_levels(backend: Backend, output: &[u8]) -> Levels {
     let mut levels: Levels = BTreeMap::new();
     match backend {
+        Backend::ClaudeCode => {
+            for model in claude_listed(output) {
+                let taken = model["supportedEffortLevels"].as_array().into_iter().flatten();
+                let taken: Vec<&'static str> = taken.filter_map(|level| backends::level(level.as_str()?)).collect();
+                if model["value"] == USUAL {
+                    levels.insert(USUAL.to_owned(), taken.clone());
+                }
+                if let Some(name) = claude_name(&model) {
+                    levels.insert(name.to_owned(), taken);
+                }
+            }
+        }
         Backend::Codex => {
             let catalogue = serde_json::from_slice::<Value>(output).unwrap_or_default();
             for model in catalogue["models"].as_array().into_iter().flatten() {
@@ -136,9 +231,12 @@ pub fn read_levels(backend: Backend, output: &[u8]) -> Levels {
     levels
 }
 
-/// The levels a tool's usual model takes, not knowing which it is: those
-/// every model it listed with levels takes.
+/// The levels a tool's usual model takes: those it listed for it, or not
+/// knowing which it is, those every model it listed with levels takes.
 pub fn usual_levels(levels: &Levels) -> Option<Vec<&'static str>> {
+    if let Some(usual) = levels.get(USUAL) {
+        return Some(usual.clone());
+    }
     let mut with = levels.values().filter(|taken| !taken.is_empty());
     let first = with.next()?.clone();
     Some(with.fold(first, |common, taken| common.into_iter().filter(|level| taken.contains(level)).collect()))
@@ -236,6 +334,53 @@ mod tests {
 gemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
         assert_eq!(read_printed(Backend::AntigravityCli, agy), ["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"]);
         assert!(read_printed(Backend::Codex, b"not json").is_empty());
+    }
+
+    /// What Claude Code 2.1.351 prints, cut to what is read, with another
+    /// event first and a `[1m]`, which it may print too: it knows nothing
+    /// after Opus 5.5 and Sonnet 5.5.
+    const CLAUDE: &[u8] = br#"{"type":"system","subtype":"hook_started"}
+{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"commands":[],"models":[
+{"value":"default","resolvedModel":"claude-opus-5-5","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+{"value":"opus","resolvedModel":"claude-opus-5-5[1m]","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+{"value":"claude-fable-5-2","resolvedModel":"claude-fable-5-2","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+{"value":"haiku","resolvedModel":"claude-haiku-5-5","supportedEffortLevels":["low","medium","high","xhigh","max"]},
+{"value":"claude-haiku-4-5-20251001","resolvedModel":"claude-haiku-4-5-20251001","overflow":true},
+{"value":"claude-opus-4-6","resolvedModel":"claude-opus-4-6","overflow":true,"supportedEffortLevels":["low","medium","high","max"]}]}}}
+"#;
+
+    /// It prints each event on one line.
+    fn claude() -> Vec<u8> {
+        String::from_utf8_lossy(CLAUDE).replace(",\n", ",").replace("[\n", "[").into_bytes()
+    }
+
+    #[test]
+    fn claude_code_lists_its_models_and_the_newest_are_added() {
+        let listed = read_printed(Backend::ClaudeCode, &claude());
+        assert_eq!(
+            listed,
+            ["claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        );
+        assert!(read_printed(Backend::ClaudeCode, b"not json\n").is_empty(), "a run that listed none is no list");
+        // Once it lists as new a model or a newer one, nothing is added.
+        let newer = ["claude-opus-6", "claude-sonnet-5-6", "claude-haiku-5-5-20261007", "claude-fable-6-1"].map(str::to_owned).to_vec();
+        assert_eq!(with_newest(newer.clone()), newer);
+        // A line it does not list is not offered, as where an organisation
+        // leaves it out.
+        assert_eq!(with_newest(vec!["claude-haiku-5-5".into()]), ["claude-haiku-5-5"]);
+        assert_eq!(with_newest(vec!["claude-opus-4-20250514".into()]), ["claude-opus-5-6", "claude-opus-4-20250514"]);
+        // Until it has listed any, the ones known here.
+        assert_eq!(with_newest(Vec::new()), CLAUDE_CODE);
+    }
+
+    #[test]
+    fn claude_code_says_each_models_levels() {
+        let levels = read_levels(Backend::ClaudeCode, &claude());
+        assert_eq!(levels["claude-opus-4-6"], ["low", "medium", "high", "max"]);
+        assert!(levels["claude-haiku-4-5-20251001"].is_empty(), "a model with no levels takes none");
+        assert_eq!(usual_levels(&levels).unwrap(), ["low", "medium", "high", "xhigh", "max"], "its usual one's, not what all share");
+        assert!(!levels.contains_key("claude-opus-5-6"), "one it does not know takes what Claude Code does");
     }
 
     #[test]

@@ -4154,11 +4154,13 @@ fn send_without_apostrophes(phoenix: &Phoenix, captures: &Path) -> Result {
 /// `/claude`, whose answer shows in a window and is not sent.
 fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "grok")?;
+    // Claude Code has been run once already, to list its models.
+    let before = phoenix.log().matches("ran claude:").count();
     // The answer is a word the question does not have, so only an answer shows it.
     let (line, _) = send_another(window, captures, "grok", "@claude which yellow fruit do monkeys love, one word")?;
     let deadline = Instant::now() + Duration::from_secs(150);
     let mut eyes_seen = false;
-    while !phoenix.log().contains("ran claude:") {
+    while phoenix.log().matches("ran claude:").count() == before {
         if Instant::now() > deadline {
             return Err("Claude Code was never run".into());
         }
@@ -4260,6 +4262,9 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     if !model.text.to_lowercase().contains("usual") {
         return Err(format!("@claude's model reads \"{}\", not its usual one; see grok-model.bmp", model.text));
     }
+    // The newest is listed whichever Claude Code is on this PC, and it
+    // answers below, once @claude may act.
+    ui.choose("Model", "", "claude-opus-5-6", "grok-newest")?;
     ask_on_the_page(&ui, "grok", "grok-tried")?;
     if !phoenix.log().contains("ran grok:") {
         return Err("the page's question was not asked of the Grok CLI".into());
@@ -4313,7 +4318,10 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
         screen::scroll(window, x, y, -3);
         thread::sleep(Duration::from_secs(2));
     }
-    ask_on_the_page(&ui, "claude", "grok-acted")?;
+    let heading = ask_on_the_page(&ui, "claude", "grok-acted")?;
+    if !heading.replace(['-', ' ', '.'], "").contains("opus56") {
+        return Err(format!("the page says \"{heading}\", not that Claude Opus 5.6 answered; see grok-acted.bmp"));
+    }
     ui.back("grok-back")?;
     // Asked privately to act, its steps show in the message as it takes
     // them, read from what Claude Code prints, and the answer counts them.
@@ -4377,9 +4385,13 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
 
 /// Asked privately to look past the conversation, the keyword's agent uses
 /// the Discord tools Agents serves it, which the plugin logs a count of.
+/// One whose subscription is out of usage says so in chat, and is passed
+/// over: nothing here can check it until it has some again.
 fn use_the_discord_tools(phoenix: &Phoenix, window: HWND, captures: &Path, keyword: &str) -> Result {
     let used = format!("@{keyword}'s run used its Discord tools");
     let before = phoenix.log().matches(&used).count();
+    let ran = format!("ran {keyword}: exit code");
+    let runs = phoenix.log().matches(&ran).count();
     // Typed into the message box, wherever a click before left the focus.
     let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
     let message_box = screen::read_text(&screen::capture(window)?)?
@@ -4401,6 +4413,12 @@ fn use_the_discord_tools(phoenix: &Phoenix, window: HWND, captures: &Path, keywo
         if Instant::now() > deadline {
             shown(window, captures, &format!("{keyword}-discord-tools"))?;
             return Err(format!("@{keyword} never used its Discord tools; see {keyword}-discord-tools.bmp and the log"));
+        }
+        if phoenix.log().matches(&ran).count() > runs
+            && shown(window, captures, &format!("{keyword}-discord-tools"))?.iter().any(|line| line.text.contains("usage limit"))
+        {
+            println!("Agents: @{keyword}'s Discord tools were NOT checked: its subscription is out of usage");
+            return Ok(());
         }
         thread::sleep(Duration::from_secs(2));
     }
@@ -4475,9 +4493,9 @@ fn set_up_an_automation(phoenix: &Phoenix, window: HWND, captures: &Path) -> Res
 }
 
 /// Asks the page's question with `keyword` and checks the answer, shown
-/// under its heading on the page: the conversation behind the page has a
-/// banana of its own.
-fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
+/// under its heading on the page, which it gives back: the conversation
+/// behind the page has a banana of its own.
+fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result<String> {
     ui.scroll_to("Question", true, &format!("{name}-question"))?;
     ui.type_beside("Question", &format!("@{keyword} which yellow fruit do monkeys love, one word"), &format!("{name}-typed"))?;
     thread::sleep(Duration::from_secs(1));
@@ -4500,7 +4518,7 @@ fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
             });
             if under {
                 println!("Agents' page: {}", heading.text);
-                return Ok(());
+                return Ok(heading.text.clone());
             }
             return Err(ui.failure(&format!("@{keyword}'s answer on the page is not banana"), name, &lines));
         }
