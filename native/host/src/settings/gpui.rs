@@ -1593,6 +1593,18 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_stays_where_it_opened_while_it_fits_there() {
+        let opened = menu_top(None, 200.0, 1000.0, 48.0);
+        assert_eq!(opened, 400.0);
+        // Rows that come in are added below.
+        assert_eq!(menu_top(Some((opened, 1000.0)), 500.0, 1000.0, 48.0), 400.0);
+        // Too many for that, or a window made larger: in the middle again.
+        assert_eq!(menu_top(Some((opened, 1000.0)), 700.0, 1000.0, 48.0), 150.0);
+        assert_eq!(menu_top(Some((opened, 1000.0)), 200.0, 1400.0, 48.0), 600.0);
+        assert_eq!(menu_top(None, 2000.0, 1000.0, 48.0), 48.0);
+    }
+
+    #[test]
     fn a_plugins_rows_are_grouped_under_its_headings() {
         use super::super::{Look, PageItem};
         let text = |title: &str| PageItem::Text { title: title.into(), subtitle: String::new(), look: Look::default() };
@@ -1600,21 +1612,23 @@ mod tests {
         let section = |title: &str| PageItem::Section { title: title.into(), subtitle: String::new() };
         // Without headings, controls and information each get a group.
         let items = [switch("a"), switch("b"), text("c")];
-        let grouped = groups(&items);
+        let grouped = groups(&items, true);
         assert_eq!(grouped.iter().map(|(heading, rows)| (heading.is_some(), rows.len())).collect::<Vec<_>>(), [(false, 2), (false, 1)]);
+        // A menu keeps them together.
+        assert_eq!(groups(&items, false).len(), 1);
         // A heading holds everything up to the next one.
         let items = [text("first"), section("One"), switch("a"), text("b"), section("Two"), section("Three"), switch("c")];
-        let grouped = groups(&items);
+        let grouped = groups(&items, true);
         assert_eq!(
             grouped.iter().map(|(heading, rows)| (heading.map(|(title, _)| title), rows.len())).collect::<Vec<_>>(),
             [(None, 1), (Some("One"), 2), (Some("Two"), 0), (Some("Three"), 1)]
         );
-        assert!(groups(&[]).is_empty());
+        assert!(groups(&[], true).is_empty());
         // What folds away stays with the row it is under, in its group and
         // out of sight until it is opened.
         let under = |title: &str| PageItem::Text { title: title.into(), subtitle: String::new(), look: Look { under: true, ..Look::default() } };
         let items = [switch("fold-a"), under("one"), under("two"), switch("b"), text("c"), under("three")];
-        assert_eq!(groups(&items).iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [4, 2]);
+        assert_eq!(groups(&items, true).iter().map(|(_, rows)| rows.len()).collect::<Vec<_>>(), [4, 2]);
         assert_eq!(folds(&items[..4]).iter().map(|(_, under)| under.len()).collect::<Vec<_>>(), [2, 0]);
         // With nothing above it, it is a row like any other.
         assert_eq!(folds(&items[1..3]).iter().map(|(_, under)| under.len()).collect::<Vec<_>>(), [1]);
@@ -2278,7 +2292,6 @@ impl Builders {
     /// a button as wide as the dropdown. `None` where Phoenix's buttons
     /// cannot be made that wide; the options are then laid out as buttons.
     fn select_button(&self, select: &Select) -> Option<Div> {
-        const POSITION_ABSOLUTE: u8 = 1;
         let full_width = self.full_width?;
         let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
         let open = select_open(select.key);
@@ -2382,7 +2395,6 @@ impl Builders {
     /// it is returned to be laid under the button. `action` is what each
     /// option does. `None` where there are no dropdowns.
     fn select(&self, select: &Select, action: impl Fn(usize) -> Action) -> Option<(Div, Option<Div>)> {
-        const POSITION_ABSOLUTE: u8 = 1;
         if let Some(dropdown) = self.discord_select(select, &action) {
             return Some((dropdown, None));
         }
@@ -2531,7 +2543,6 @@ impl Builders {
     fn option_row(&self, id: &str, label: &str, chosen: bool, lit: bool, action: Action) -> Div {
         // Mana's ButtonSize::Small.
         const SMALL: u8 = 1;
-        const POSITION_ABSOLUTE: u8 = 1;
         let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
         let mut button = self.button(id, " ", action);
         if let Some(offset) = self.full_width {
@@ -2614,7 +2625,6 @@ impl Builders {
         // Taffy's JustifyContent::FlexStart and AlignItems::Center.
         const START: u8 = 2;
         const CENTER: u8 = 4;
-        const POSITION_ABSOLUTE: u8 = 1;
         // Some(Overflow::Hidden), for each axis.
         const HIDDEN: u8 = 2;
         /// What the field keeps clear at each side of its text.
@@ -3769,10 +3779,10 @@ fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
 
 /// A plugin's rows in groups, each with the heading that starts it. Before
 /// the first heading, controls and information each get a group of their
-/// own.
+/// own on a page (`apart`); a menu's few rows stay together.
 type Group<'a> = (Option<(&'a str, &'a str)>, &'a [super::PageItem]);
 
-fn groups(items: &[super::PageItem]) -> Vec<Group<'_>> {
+fn groups(items: &[super::PageItem], apart: bool) -> Vec<Group<'_>> {
     use super::PageItem;
     let is_section = |item: &PageItem| matches!(item, PageItem::Section { .. });
     let is_text = |item: &PageItem| matches!(item, PageItem::Text { .. });
@@ -3787,7 +3797,7 @@ fn groups(items: &[super::PageItem]) -> Vec<Group<'_>> {
             Some(_) => rows.iter().take_while(|item| !is_section(item)).count(),
             None => {
                 let text = is_text(first);
-                rows.iter().take_while(|item| !is_section(item) && (item.is_under() || is_text(item) == text)).count()
+                rows.iter().take_while(|item| !is_section(item) && (item.is_under() || !apart || is_text(item) == text)).count()
             }
         };
         let (group, after) = rows.split_at(length);
@@ -4014,7 +4024,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         }
         return root.with(info);
     }
-    for (heading, rows) in groups(&items) {
+    for (heading, rows) in groups(&items, true) {
         root = root.with(plugin_section(ui, heading, page_rows(ui, id, 0, rows, running)));
     }
     // The keys it has, while it runs: what each does beside its chord.
@@ -4237,13 +4247,15 @@ const MENU_WIDTH: f32 = 480.0;
 /// `channel`: where it cannot scroll, this decides where the dialog goes.
 fn menu_height(plugin: &'static str, channel: u64, items: &[super::PageItem]) -> f32 {
     use super::PageItem;
-    /// A row, and a second line under it where its words run past one.
+    /// A row, one that is a title alone, and a second line under either
+    /// where its words run past one.
     const ROW: f32 = 44.0;
+    const TITLE: f32 = 22.0;
     const WRAPPED: f32 = 18.0;
     const LINE: usize = 56;
     // The dialog's padding and its heading row.
     let mut height = 40.0 + 44.0;
-    for (heading, rows) in groups(items) {
+    for (heading, rows) in groups(items, false) {
         height += 16.0 + if heading.is_some() { 32.0 } else { 0.0 };
         let rows: Vec<&PageItem> = folds(rows)
             .into_iter()
@@ -4260,6 +4272,9 @@ fn menu_height(plugin: &'static str, channel: u64, items: &[super::PageItem]) ->
         height += rows
             .iter()
             .map(|row| match row {
+                PageItem::Text { title, subtitle, .. } if subtitle.is_empty() => {
+                    TITLE + if title.chars().count() > LINE { TITLE } else { 0.0 }
+                }
                 PageItem::Text { subtitle, .. }
                 | PageItem::Section { subtitle, .. }
                 | PageItem::Button { subtitle, .. }
@@ -4277,10 +4292,14 @@ fn menu_height(plugin: &'static str, channel: u64, items: &[super::PageItem]) ->
     height
 }
 
-/// Phoenix's composer with `plugin`'s menu for `channel` as a dialog: over
-/// the middle of the conversation, the window dimmed behind it and the
-/// mouse kept from what is under it. Taller than the window, it scrolls.
-/// `false` when there is nothing to draw.
+/// Where a dialog `tall` pixels tall starts in a window of `height`, `margin`
+/// kept clear above and below: where it was, `held` in a window as tall as
+/// that, while it fits there, and else in the middle.
+fn menu_top(held: Option<(f32, f32)>, tall: f32, height: f32, margin: f32) -> f32 {
+    held.filter(|&(top, was)| was == height && top + tall + margin <= height)
+        .map_or_else(|| ((height - tall) / 2.0).max(margin), |(top, _)| top)
+}
+
 /// What goes in the composer's toolbar where Phoenix drew `first` (an
 /// element, if it drew one): a row of it and what `fill` adds to the row
 /// (given the row's `Div`), as an element in `output`. False, with nothing
@@ -4324,6 +4343,20 @@ fn composer_moved(what: What<'static>) {
     }
 }
 
+/// Whether the dialog waits for Phoenix to say where the composer is.
+static MENU_WAITS: AtomicBool = AtomicBool::new(false);
+/// How far down the window the open dialog starts, and how tall the window
+/// was then.
+static MENU_TOP: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+/// `plugin`'s composer menu opens. Where its composer was when one last did
+/// says nothing of where it is now: the window or the draft may have grown.
+pub(super) fn menu_opens(plugin: &str) {
+    MENU_WAITS.store(false, AtomicOrdering::Release);
+    *MENU_TOP.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    super::placed::forget(What::Composer(plugin));
+}
+
 /// The open composer menu, if `(x, y)` is beside its dialog: on what is
 /// dimmed around it, below Phoenix's title bar, with no dropdown of the
 /// dialog open (a click outside a list closes only the list).
@@ -4356,6 +4389,10 @@ pub(super) fn menu_released(x: f32, y: f32) {
     crate::window::refresh();
 }
 
+/// Phoenix's composer with `plugin`'s menu for `channel` as a dialog: in
+/// the middle of the window, dimmed behind it, and the mouse kept from what
+/// is under it. Taller than the window, it scrolls. `false` when there is
+/// nothing to draw.
 pub(crate) fn wrap_composer_panel(
     plugin: &str,
     channel: u64,
@@ -4365,8 +4402,74 @@ pub(crate) fn wrap_composer_panel(
     output: *mut RawAnyElement,
 ) -> bool {
     const POSITION_RELATIVE: u8 = 0;
-    const POSITION_ABSOLUTE: u8 = 1;
-    // Taffy's AlignItems::Center, and JustifyContent's Center and FlexStart.
+    let Some(ui) = BUILDERS.get() else {
+        return false;
+    };
+    let plugin_id = intern(plugin);
+    // Nothing to show until the plugin has said what its menu holds.
+    let Some(page) = menu else {
+        return false;
+    };
+    let window = crate::window::client_size();
+    // Where Phoenix last laid the composer out, which the dialog is placed
+    // from. Until Phoenix has said, the dialog waits a frame instead of
+    // jumping from there to its place.
+    let composer_at = ui.deferred.and_then(|_| super::placed::place(What::Composer(plugin_id)));
+    let waits = ui.deferred.is_some()
+        && ui.places()
+        && window.is_some()
+        && composer_at.is_none()
+        && !MENU_WAITS.swap(true, AtomicOrdering::AcqRel);
+
+    // It stands on the composer and takes no room in it. Phoenix says
+    // where this is, the composer's place, for the dialog to start from.
+    let mut dialog = ui.div();
+    ui.set_style(&dialog, ui.found.position, POSITION_ABSOLUTE);
+    ui.set_style(&dialog, ui.found.inset, [length(0.0); 4]);
+    if ui.place(&dialog, What::Composer(plugin_id)) {
+        super::placed::watch(composer_moved);
+    }
+    if !waits {
+        let (shade, holder) = composer_dialog(ui, plugin_id, channel, page, window, composer_at);
+        dialog = ui.child(ui.child(dialog, shade), holder);
+    }
+
+    // The wrapper keeps Phoenix's composer where it was. The dialog is
+    // drawn after the rest of the window; where Phoenix cannot be asked
+    // for that, after the composer, clipped to the conversation.
+    let wrapper = ui.column(0.0);
+    ui.set_style(&wrapper, ui.found.position, POSITION_RELATIVE);
+    let wrapper = ui.child_any(div_child_any, wrapper, composer);
+    let wrapper = match ui.deferred {
+        Some(deferred_any) => ui.child_any(div_child_any, wrapper, &mut ui.defer(deferred_any, dialog).0),
+        None => ui.child(wrapper, dialog),
+    };
+    ui.finish(wrapper, output);
+    true
+}
+
+/// GPUI's `Position::Absolute`.
+const POSITION_ABSOLUTE: u8 = 1;
+
+/// `Some(Definite(Absolute(Pixels)))`: the tags are zero, then the value.
+fn length(pixels: f32) -> u64 {
+    u64::from(pixels.to_bits()) << 32
+}
+
+/// The dimmed window and the dialog in its middle, for a `window` this
+/// large whose composer is at `composer_at`. Where that is not known, the
+/// dialog is over the conversation: as tall as the window, standing on the
+/// composer's foot, and as wide as the composer. So is one that cannot be
+/// drawn after the rest of the window, and is cut to the conversation.
+fn composer_dialog(
+    ui: &'static Builders,
+    plugin_id: &'static str,
+    channel: u64,
+    page: &super::ExtensionPage,
+    window: Option<(f32, f32)>,
+    composer_at: Option<super::placed::Place>,
+) -> (Div, Div) {
+    // Taffy's AlignItems::Center, and JustifyContent's FlexStart.
     const CENTER: u8 = 4;
     const START: u8 = 2;
     /// Further than any window reaches from its composer.
@@ -4376,32 +4479,27 @@ pub(crate) fn wrap_composer_panel(
     const MARGIN: f32 = 48.0;
     /// The least a dialog is given, in a window hardly taller than that.
     const SHORTEST: f32 = 160.0;
-    let Some(ui) = BUILDERS.get() else {
-        return false;
-    };
-    let plugin_id = intern(plugin);
-    // Nothing to show until the plugin has said what its menu holds.
-    let Some(page) = menu else {
-        return false;
-    };
     let (title, subtitle, items) = (page.title.as_str(), page.description.as_str(), page.items.as_slice());
-    // `Some(Definite(Absolute(Pixels)))`: the tags are zero, then the value.
-    let px = |pixels: f32| u64::from(pixels.to_bits()) << 32;
+    let px = length;
     // An `Edges` is top, right, bottom, left.
     let (right, bottom, left) = (ui.found.inset + 8, ui.found.inset + 16, ui.found.inset + 24);
-
-    let window = crate::window::client_size();
     let height = window.map_or(720.0, |(_, height)| height);
-    // Where the dialog starts: with its rows as they are while no dropdown
-    // is open, it is in the window's middle. An open dropdown's list makes
-    // it longer downwards, so the dropdown stays under the mouse.
-    let top = ((height - menu_height(plugin_id, channel, items)) / 2.0).max(MARGIN);
+    // Where the dialog starts: with the rows it opens with, it is in the
+    // window's middle. An open dropdown's list, and rows that come in later,
+    // make it longer downwards while there is room, so what is under the
+    // mouse stays there.
+    let top = {
+        let mut held = MENU_TOP.lock().unwrap_or_else(PoisonError::into_inner);
+        let top = menu_top(*held, menu_height(plugin_id, channel, items), height, MARGIN);
+        *held = Some((top, height));
+        top
+    };
     let panel = ui.column(16.0);
     ui.size(&panel, Some(MENU_WIDTH), None);
     // The heading and Close stay; the rows under them scroll in what the
     // window leaves the dialog.
     let mut rows = ui.column(16.0);
-    let scrolls = ui.scroll(&rows, &format!("protonncord-composer-menu-{plugin}"));
+    let scrolls = ui.scroll(&rows, &format!("protonncord-composer-menu-{plugin_id}"));
     if scrolls {
         // A `SizeRefinement` is width, then height.
         ui.set_style(&panel, ui.found.max_size + 8, px((height - top - MARGIN).max(SHORTEST)));
@@ -4414,12 +4512,12 @@ pub(crate) fn wrap_composer_panel(
     ui.paint(&panel, rgba_to_hsla(surface));
     ui.outline(&panel, 1.0, hsla(0.0, 0.0, 0.5, 0.3));
     let close = ui.button(
-        &format!("protonncord-composer-close-{plugin}"),
+        &format!("protonncord-composer-close-{plugin_id}"),
         "Close",
         Action::CloseMenu { plugin: plugin_id, channel },
     );
     let panel = ui.child(panel, ui.header(title, subtitle, close));
-    for (heading, group) in groups(items) {
+    for (heading, group) in groups(items, false) {
         let group = page_rows(ui, plugin_id, channel, group, true);
         rows = ui.child(rows, section(ui, heading, group));
     }
@@ -4434,14 +4532,6 @@ pub(crate) fn wrap_composer_panel(
     ui.set_style(&shade, ui.found.inset, [px(-FAR); 4]);
     ui.paint(&shade, hsla(0.0, 0.0, 0.0, 0.6));
 
-    // Over all of the window, from where Phoenix last laid the composer
-    // out, so the dialog is in the window's middle. Until Phoenix has
-    // said, it is as tall as the window and stands on the composer's
-    // foot, so its middle is the window's, and is as wide as the
-    // composer: the dialog is over the conversation for that one frame.
-    // A dialog that cannot be drawn after the rest of the window is cut
-    // to the conversation, and stays over it.
-    let composer_at = ui.deferred.and_then(|_| super::placed::place(What::Composer(plugin_id)));
     let holder = ui.column(0.0);
     ui.set_style(&holder, ui.found.position, POSITION_ABSOLUTE);
     match (composer_at, window) {
@@ -4466,28 +4556,5 @@ pub(crate) fn wrap_composer_panel(
     ui.set_style(&guard, ui.found.position, POSITION_ABSOLUTE);
     ui.set_style(&guard, ui.found.inset, [px(TITLE_BAR), px(-FAR), px(-FAR), px(-FAR)]);
     ui.occlude(&guard);
-    let holder = ui.child(ui.child(holder, guard), panel);
-
-    // Both stand on the composer and take no room in it. Phoenix says
-    // where this is, the composer's place, for the holder to start from.
-    let dialog = ui.div();
-    ui.set_style(&dialog, ui.found.position, POSITION_ABSOLUTE);
-    ui.set_style(&dialog, ui.found.inset, [px(0.0); 4]);
-    if ui.place(&dialog, What::Composer(plugin_id)) {
-        super::placed::watch(composer_moved);
-    }
-    let dialog = ui.child(ui.child(dialog, shade), holder);
-
-    // The wrapper keeps Phoenix's composer where it was. The dialog is
-    // drawn after the rest of the window; where Phoenix cannot be asked
-    // for that, after the composer, clipped to the conversation.
-    let wrapper = ui.column(0.0);
-    ui.set_style(&wrapper, ui.found.position, POSITION_RELATIVE);
-    let wrapper = ui.child_any(div_child_any, wrapper, composer);
-    let wrapper = match ui.deferred {
-        Some(deferred_any) => ui.child_any(div_child_any, wrapper, &mut ui.defer(deferred_any, dialog).0),
-        None => ui.child(wrapper, dialog),
-    };
-    ui.finish(wrapper, output);
-    true
+    (shade, ui.child(ui.child(holder, guard), panel))
 }

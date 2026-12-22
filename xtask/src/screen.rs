@@ -128,39 +128,6 @@ pub fn find_window_of(pid: u32, smallest: i32) -> Option<HWND> {
     search.found
 }
 
-/// A visible top-level window of process `pid` whose title starts with
-/// `title`, such as a dialog the host opened.
-pub fn find_window_titled(pid: u32, title: &str) -> Option<HWND> {
-    struct Search<'a> {
-        pid: u32,
-        title: &'a str,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn visit(window: HWND, state: LPARAM) -> BOOL {
-        // SAFETY: state points at the Search below for this call.
-        let search = unsafe { &mut *(state.0 as *mut Search<'_>) };
-        let mut owner = 0;
-        let mut text = [0u16; 256];
-        // SAFETY: read-only queries of a window EnumWindows supplied.
-        let length = unsafe {
-            GetWindowThreadProcessId(window, Some(&mut owner));
-            if owner != search.pid || !IsWindowVisible(window).as_bool() {
-                return BOOL(1);
-            }
-            GetWindowTextW(window, &mut text)
-        };
-        if String::from_utf16_lossy(&text[..length.max(0) as usize]).starts_with(search.title) {
-            search.found = Some(window);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    let mut search = Search { pid, title, found: None };
-    // SAFETY: the callback only uses `search` during this call.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
-    search.found
-}
-
 /// Asks a window to close, as its close button does.
 pub fn close(window: HWND) {
     // SAFETY: a posted message to a live window.
@@ -222,6 +189,12 @@ impl Capture {
         let at = ((y * self.width + x) * 4) as usize;
         let bgra = &self.pixels[at..at + 4];
         [bgra[2], bgra[1], bgra[0]]
+    }
+
+    /// Where the DM or channel list ends: 440 pixels in, however wide the
+    /// window is, and sooner in a narrow one. The conversation is past it.
+    pub fn list_end(&self) -> i32 {
+        (self.width / 3).min(440)
     }
 
     /// Saves the capture as a BMP, for looking at a failed check.
@@ -695,9 +668,28 @@ pub fn press_button(dialog: HWND, label: &str) -> bool {
     true
 }
 
-/// Posts `text` as WM_CHAR messages to the text box of a dialog a plugin
+/// Whether `window` is one of the host's surfaces over Phoenix's window, as
+/// a plugin's window is, and not one of Windows' own.
+pub fn is_surface(window: HWND) -> bool {
+    let mut class = [0u16; 64];
+    // SAFETY: a read-only query into a buffer of this size.
+    let length = unsafe { GetClassNameW(window, &mut class) };
+    String::from_utf16_lossy(&class[..length.max(0) as usize]) == "ProtonnCordOverlay"
+}
+
+/// The window `surface` is over: Phoenix's.
+pub fn owner(surface: HWND) -> Option<HWND> {
+    // SAFETY: a read-only query of a live window.
+    unsafe { GetWindow(surface, GW_OWNER) }.ok().filter(|owner| !owner.is_invalid())
+}
+
+/// Posts `text` as WM_CHAR messages to the text box of a window a plugin
 /// asked with; the real keyboard is never used. False if it has none.
 pub fn type_in_dialog(dialog: HWND, text: &str) -> bool {
+    if is_surface(dialog) {
+        type_text(dialog, text);
+        return true;
+    }
     // SAFETY: a read-only query for a child of a live window.
     let Ok(entry) = (unsafe { FindWindowExW(Some(dialog), None, w!("Edit"), None) }) else { return false };
     type_text(entry, text);
@@ -1101,16 +1093,10 @@ pub fn overlays(window: HWND) -> Vec<HWND> {
     unsafe extern "system" fn visit(candidate: HWND, state: LPARAM) -> BOOL {
         // SAFETY: state points at the Search below for this call.
         let search = unsafe { &mut *(state.0 as *mut Search) };
-        let mut class = [0u16; 64];
-        // SAFETY: read-only queries of a window EnumWindows supplied.
-        unsafe {
-            if GetWindow(candidate, GW_OWNER).ok() != Some(search.owner) || !IsWindowVisible(candidate).as_bool() {
-                return BOOL(1);
-            }
-            let length = GetClassNameW(candidate, &mut class);
-            if String::from_utf16_lossy(&class[..length.max(0) as usize]) == "ProtonnCordOverlay" {
-                search.found.push(candidate);
-            }
+        // SAFETY: a read-only query of a window EnumWindows supplied.
+        let visible = unsafe { IsWindowVisible(candidate) }.as_bool();
+        if visible && owner(candidate) == Some(search.owner) && is_surface(candidate) {
+            search.found.push(candidate);
         }
         BOOL(1)
     }

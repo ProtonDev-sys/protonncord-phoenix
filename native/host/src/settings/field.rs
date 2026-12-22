@@ -32,6 +32,9 @@
 //! A dropdown's list borrows the keyboard the same way: its search field
 //! is focused with a [`List`], which gets the keys that move through a
 //! list instead of through the text.
+//!
+//! A window a plugin asks for a line of text in is the host's own drawing,
+//! not a page: its field is an [`Entry`], edited the same way.
 
 use std::{
     collections::HashMap,
@@ -183,6 +186,42 @@ fn class(character: char) -> u8 {
     }
 }
 
+/// The word the character at `at` is in: the run of its kind around it.
+pub(crate) fn word_at(chars: &[char], at: usize) -> Range<usize> {
+    let Some(last) = chars.len().checked_sub(1) else { return 0..0 };
+    let at = at.min(last);
+    let kind = class(chars[at]);
+    let start = (0..at).rev().find(|&before| class(chars[before]) != kind).map_or(0, |before| before + 1);
+    let end = (at..chars.len()).find(|&after| class(chars[after]) != kind).unwrap_or(chars.len());
+    start..end
+}
+
+/// Presses of the left button, for telling a double and a triple click: when
+/// and where the last was, and which of a run of quick ones.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Presses(Option<(Instant, f32, f32, u8)>);
+
+impl Presses {
+    /// A press at a point: 1, or 2 and 3 for the second and third of a run.
+    pub(crate) fn count(&mut self, x: f32, y: f32) -> u8 {
+        let count = match self.0 {
+            Some((at, before_x, before_y, count))
+                if at.elapsed() < DOUBLE_CLICK && (before_x - x).abs() < NEAR && (before_y - y).abs() < NEAR =>
+            {
+                count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.0 = Some((Instant::now(), x, y, count));
+        count
+    }
+
+    /// A press at a point that is the first of its run.
+    fn first(point: Option<(f32, f32)>) -> Self {
+        Self(point.map(|(x, y)| (Instant::now(), x, y, 1)))
+    }
+}
+
 impl Line {
     /// `text` with the caret at its end.
     fn new(text: &str) -> Self {
@@ -259,16 +298,6 @@ impl Line {
     fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.chars.len();
-    }
-
-    /// The word the character at `at` is in: the run of its kind around it.
-    fn word_at(&self, at: usize) -> Range<usize> {
-        let Some(last) = self.chars.len().checked_sub(1) else { return 0..0 };
-        let at = at.min(last);
-        let kind = class(self.chars[at]);
-        let start = (0..at).rev().find(|&before| class(self.chars[before]) != kind).map_or(0, |before| before + 1);
-        let end = (at..self.chars.len()).find(|&after| class(self.chars[after]) != kind).unwrap_or(self.chars.len());
-        start..end
     }
 
     /// Removes what is selected. Whether anything was.
@@ -525,6 +554,155 @@ impl Focused {
     }
 }
 
+/// A line of text typed in a window the host draws itself
+/// (`overlay/plugin_window.rs`), not on a page: edited as a focused field
+/// is, and measured as that window draws it.
+pub(crate) struct Entry {
+    focused: Focused,
+    /// Where each character is drawn from, and the last to.
+    edges: Vec<f32>,
+    measure: fn(&str) -> Vec<f32>,
+    /// How much of the text there is room for.
+    room: f32,
+    presses: Presses,
+    /// The button is still down from a press in the text.
+    dragging: bool,
+}
+
+/// An [`Entry`] as it is drawn, in pixels from where its text starts.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) text: String,
+    pub(crate) caret: f32,
+    /// Where what is selected starts and ends, if anything is.
+    pub(crate) selected: Option<(f32, f32)>,
+}
+
+impl Entry {
+    /// An empty one; `measure` gives where each character of a text is drawn
+    /// from, and the last to.
+    pub(crate) fn new(measure: fn(&str) -> Vec<f32>) -> Self {
+        let focused = Focused::new("", Kind::default(), "");
+        Self { focused, edges: measure(""), measure, room: 0.0, presses: Presses::default(), dragging: false }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.focused.line.text()
+    }
+
+    /// Has the text shown in `room` pixels.
+    pub(crate) fn fit(&mut self, room: f32) {
+        self.room = room;
+        self.follow();
+    }
+
+    /// Keeps the caret in view.
+    fn follow(&mut self) {
+        let line = &self.focused.line;
+        let edges = &self.edges;
+        self.focused.first =
+            scrolled(line.chars.len(), line.caret, self.focused.first, self.room, |range| edges[range.end] - edges[range.start]);
+    }
+
+    /// A key, by its name in a surface's events. `None` for one that does
+    /// not edit, else whether anything changed.
+    pub(crate) fn key(&mut self, key: &str, control: bool, shift: bool) -> Option<bool> {
+        self.key_with(key, control, shift, &mut Desktop)
+    }
+
+    fn key_with(&mut self, key: &str, control: bool, shift: bool, clipboard: &mut dyn Clipboard) -> Option<bool> {
+        let code = crate::shortcuts::key_code(key)?;
+        match key_edit(code.into(), Held { control, shift }, false)? {
+            Edit::Escape | Edit::Leave | Edit::Nothing => None,
+            edit => Some(self.apply(&edit, clipboard)),
+        }
+    }
+
+    /// Characters typed. Whether anything changed.
+    pub(crate) fn typed(&mut self, text: &str) -> bool {
+        let mut changed = false;
+        for character in text.chars().filter(|character| !character.is_control()) {
+            changed |= self.apply(&Edit::Insert(character), &mut Desktop);
+        }
+        changed
+    }
+
+    fn apply(&mut self, edit: &Edit, clipboard: &mut dyn Clipboard) -> bool {
+        let changed = self.focused.apply(edit, clipboard).shown;
+        if changed {
+            self.edges = (self.measure)(&self.focused.line.text());
+            self.follow();
+        }
+        changed
+    }
+
+    /// The place between two characters nearest to `x`, and the character
+    /// `x` is on.
+    fn pointed(&self, x: f32) -> (usize, usize) {
+        let count = self.focused.line.chars.len();
+        let x = x + self.edges[self.focused.first];
+        let on = (0..count).rev().find(|&at| self.edges[at] <= x).unwrap_or(0);
+        let nearest = if count > 0 && x > (self.edges[on] + self.edges[on + 1]) / 2.0 { on + 1 } else { on };
+        (nearest, on)
+    }
+
+    /// The button pressed `x` pixels into the text, `y` down the window:
+    /// the caret goes there, and with Shift what is between is selected; a
+    /// second quick press selects the word, a third all.
+    pub(crate) fn press(&mut self, x: f32, y: f32, shift: bool) {
+        let count = self.presses.count(x, y);
+        let (nearest, on) = self.pointed(x);
+        let line = &mut self.focused.line;
+        match count {
+            1 => {
+                line.caret = nearest;
+                if !shift {
+                    line.anchor = nearest;
+                }
+            }
+            2 => {
+                let word = word_at(&line.chars, on);
+                (line.anchor, line.caret) = (word.start, word.end);
+            }
+            _ => line.select_all(),
+        }
+        self.focused.typing = false;
+        self.dragging = count == 1;
+        self.follow();
+    }
+
+    /// The mouse moved with the button still down: what is selected reaches
+    /// to there. `None` when the press was not in the text.
+    pub(crate) fn drag(&mut self, x: f32) -> Option<bool> {
+        if !self.dragging {
+            return None;
+        }
+        // Past the start of what is shown is the character before it.
+        let first = self.focused.first;
+        let to = if x < 0.0 && first > 0 { first - 1 } else { self.pointed(x).0 };
+        let moved = std::mem::replace(&mut self.focused.line.caret, to) != to;
+        self.follow();
+        Some(moved)
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.dragging = false;
+    }
+
+    pub(crate) fn seen(&self) -> Seen {
+        let (line, first) = (&self.focused.line, self.focused.first);
+        let from = self.edges[first];
+        let last = (first..line.chars.len()).take_while(|&at| self.edges[at + 1] - from <= self.room).last().map_or(first, |at| at + 1);
+        let place = |at: usize| (self.edges[at] - from).clamp(0.0, self.room);
+        let selection = line.selection();
+        Seen {
+            text: line.chars[first..last].iter().collect(),
+            caret: place(line.caret),
+            selected: (!selection.is_empty()).then(|| (place(selection.start), place(selection.end))),
+        }
+    }
+}
+
 /// What was last drawn of a field's text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Drawn {
@@ -553,7 +731,7 @@ struct State {
     pressed: Option<(f32, f32)>,
     released: Option<(f32, f32)>,
     /// The press before, and which of a run of quick ones it was.
-    clicks: Option<(Instant, f32, f32, u8)>,
+    clicks: Presses,
     /// The focused field took the last press: its click, when the button
     /// is let go, is not a new focus.
     took: bool,
@@ -637,19 +815,22 @@ fn advance(character: char) -> f32 {
     }
 }
 
-/// The first character to show of `chars` so that the caret is in a field
+/// About how wide Phoenix draws `chars`, as dots for a `secret`.
+fn guessed(chars: &[char], secret: bool) -> f32 {
+    if secret { chars.len() as f32 * advance('•') } else { chars.iter().map(|&character| advance(character)).sum() }
+}
+
+/// The first character to show of `count` so that the caret is in a field
 /// with `room` pixels for text, having shown from `first` before: the
-/// text stays where it is while the caret is in view.
-fn scrolled(chars: &[char], caret: usize, first: usize, room: f32, secret: bool) -> usize {
-    let width = |range: Range<usize>| -> f32 {
-        if secret { range.len() as f32 * advance('•') } else { chars[range].iter().map(|&character| advance(character)).sum() }
-    };
+/// text stays where it is while the caret is in view. `width` says how wide
+/// some of the characters are.
+fn scrolled(count: usize, caret: usize, first: usize, room: f32, width: impl Fn(Range<usize>) -> f32) -> usize {
     let mut first = first.min(caret);
     while first < caret && width(first..caret) > room {
         first += 1;
     }
     // Room left after the text's end is given back to its start.
-    while first > 0 && width(first - 1..chars.len()) <= room {
+    while first > 0 && width(first - 1..count) <= room {
         first -= 1;
     }
     first
@@ -682,7 +863,8 @@ pub(crate) fn view(key: &str, room: f32, secret: bool) -> View {
         let (view, first, bar) = match state.focused.as_mut().filter(|focused| focused.key == key) {
             Some(focused) => {
                 let line = &focused.line;
-                focused.first = scrolled(&line.chars, line.caret, focused.first, room, secret);
+                focused.first =
+                    scrolled(line.chars.len(), line.caret, focused.first, room, |range| guessed(&line.chars[range], secret));
                 let selection = line.selection();
                 // A selection that began before what is shown is shown from there.
                 let from = selection.start.max(focused.first);
@@ -803,7 +985,7 @@ fn focus_as(key: &str, kind: Kind, clicked: bool) {
                     _ => focused.line.anchor,
                 };
                 // The first of a run of quick clicks.
-                state.clicks = pressed.map(|(x, y)| (Instant::now(), x, y, 1));
+                state.clicks = Presses::first(pressed);
                 state.clicked = None;
             }
             // Its text cannot be placed: a second click selects all of it.
@@ -835,15 +1017,7 @@ fn press(x: f32, y: f32, shift: bool) -> bool {
         let key = state.focused.as_ref()?.key.clone();
         placed::place(What::Field(&key)).filter(|field| field.holds(x, y))?;
         let (nearest, on) = pointed_in(state, &key, x, false)?;
-        let count = match state.clicks {
-            Some((at, before_x, before_y, count))
-                if at.elapsed() < DOUBLE_CLICK && (before_x - x).abs() < NEAR && (before_y - y).abs() < NEAR =>
-            {
-                count % 3 + 1
-            }
-            _ => 1,
-        };
-        state.clicks = Some((Instant::now(), x, y, count));
+        let count = state.clicks.count(x, y);
         let focused = state.focused.as_mut()?;
         let line = &mut focused.line;
         match count {
@@ -855,7 +1029,7 @@ fn press(x: f32, y: f32, shift: bool) -> bool {
             }
             // A secret has no words to tell apart.
             2 if !focused.kind.secret => {
-                let word = line.word_at(on);
+                let word = word_at(&line.chars, on);
                 (line.anchor, line.caret) = (word.start, word.end);
             }
             _ => line.select_all(),
@@ -1507,6 +1681,9 @@ mod tests {
     fn a_long_text_is_shown_around_its_caret() {
         let chars: Vec<char> = "0123456789".repeat(10).chars().collect();
         let room = 20.0 * advance('0');
+        let scrolled = |chars: &[char], caret: usize, first: usize, room: f32, secret: bool| {
+            scrolled(chars.len(), caret, first, room, |range| guessed(&chars[range], secret))
+        };
         // The end is shown while it is typed at.
         let first = scrolled(&chars, 100, 0, room, false);
         assert_eq!(first, 80);
@@ -1524,16 +1701,16 @@ mod tests {
 
     #[test]
     fn a_double_click_takes_the_word_under_it() {
-        let line = Line::new("copy that,  over");
-        assert_eq!(line.word_at(0), 0..4);
-        assert_eq!(line.word_at(3), 0..4);
+        let chars: Vec<char> = "copy that,  over".chars().collect();
+        assert_eq!(word_at(&chars, 0), 0..4);
+        assert_eq!(word_at(&chars, 3), 0..4);
         // The space between two words, the mark after one, a run of spaces.
-        assert_eq!(line.word_at(4), 4..5);
-        assert_eq!(line.word_at(9), 9..10);
-        assert_eq!(line.word_at(10), 10..12);
+        assert_eq!(word_at(&chars, 4), 4..5);
+        assert_eq!(word_at(&chars, 9), 9..10);
+        assert_eq!(word_at(&chars, 10), 10..12);
         // Past the end it is the last word.
-        assert_eq!(line.word_at(99), 12..16);
-        assert_eq!(Line::new("").word_at(3), 0..0);
+        assert_eq!(word_at(&chars, 99), 12..16);
+        assert_eq!(word_at(&[], 3), 0..0);
     }
 
     #[test]
@@ -1566,5 +1743,69 @@ mod tests {
         let edges = edges("two words");
         assert_eq!(edges.len(), 10);
         assert!(edges.windows(2).all(|pair| pair[1] > pair[0]), "{edges:?}");
+    }
+    /// An entry with `text` in it, each character ten pixels wide.
+    fn entry(text: &str, room: f32) -> Entry {
+        let mut entry = Entry::new(|text| (0..=text.chars().count()).map(|at| at as f32 * 10.0).collect());
+        entry.fit(room);
+        assert!(text.is_empty() || entry.typed(text));
+        entry
+    }
+
+    #[test]
+    fn a_line_asked_for_is_typed_and_edited() {
+        let mut line = entry("one two", 200.0);
+        assert_eq!(line.seen(), Seen { text: "one two".into(), caret: 70.0, selected: None });
+        let mut kept = Kept(None, true);
+        // Keys that do not edit are the window's.
+        for key in ["Enter", "Tab", "Escape", "Space", "K", "F1", "no such key"] {
+            assert_eq!(line.key_with(key, false, false, &mut kept), None, "{key}");
+        }
+        assert_eq!(line.key_with("Left", true, true, &mut kept), Some(true));
+        assert_eq!(line.seen().selected, Some((40.0, 70.0)));
+        assert_eq!(line.key_with("X", true, false, &mut kept), Some(true));
+        assert_eq!((line.text().as_str(), kept.0.as_deref()), ("one ", Some("two")));
+        line.key_with("Home", false, false, &mut kept);
+        line.key_with("V", true, false, &mut kept);
+        assert_eq!((line.text().as_str(), line.seen().caret), ("twoone ", 30.0));
+        line.key_with("Z", true, false, &mut kept);
+        assert_eq!(line.text(), "one ");
+        assert!(line.typed("\u{1f600}\u{8}"));
+        assert_eq!(line.text(), "\u{1f600}one ");
+    }
+
+    #[test]
+    fn the_mouse_works_in_a_line_asked_for() {
+        let mut line = entry("one two three", 1000.0);
+        line.press(34.0, 5.0, false);
+        assert_eq!((line.seen().caret, line.seen().selected), (30.0, None));
+        assert_eq!(line.drag(76.0), Some(true));
+        assert_eq!(line.seen().selected, Some((30.0, 80.0)));
+        line.release();
+        assert_eq!(line.drag(90.0), None);
+        // Again at once: the word, then all of it.
+        line.press(45.0, 5.0, false);
+        line.press(45.0, 5.0, false);
+        assert_eq!(line.seen().selected, Some((40.0, 70.0)));
+        line.press(45.0, 5.0, false);
+        assert_eq!(line.seen().selected, Some((0.0, 130.0)));
+        line.press(500.0, 5.0, false);
+        assert_eq!(line.seen().caret, 130.0);
+        line.press(2.0, 5.0, true);
+        assert_eq!(line.seen().selected, Some((0.0, 130.0)));
+    }
+
+    #[test]
+    fn a_line_asked_for_scrolls_with_its_caret() {
+        let mut line = entry("0123456789", 45.0);
+        // Four characters fit, and the last typed is among them.
+        assert_eq!(line.seen(), Seen { text: "6789".into(), caret: 40.0, selected: None });
+        line.press(5.1, 5.0, false);
+        assert_eq!(line.drag(-20.0), Some(true));
+        // What is selected goes on past what is shown.
+        assert_eq!(line.seen(), Seen { text: "5678".into(), caret: 0.0, selected: Some((0.0, 20.0)) });
+        line.fit(1000.0);
+        assert_eq!(line.seen().text, "0123456789");
+        assert_eq!(entry("", 45.0).seen(), Seen { text: String::new(), caret: 0.0, selected: None });
     }
 }

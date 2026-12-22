@@ -1056,7 +1056,16 @@ pub(super) unsafe extern "C" fn open_sealed(
             return INVALID_ARGUMENT;
         }
         let started = std::time::Instant::now();
-        match crate::sealed::open(context.generation.id(), channel, attachment, url, size, key, nonce, aad, prefix) {
+        let owner = context.generation.id();
+        let going = || context.generation.is_active();
+        let opened = crate::sealed::open(owner, channel, attachment, url, size, key, nonce, aad, prefix, &going);
+        if !going() {
+            // What a plugin leaves is dropped as it unloads, which this
+            // file came after.
+            crate::sealed::revoke(owner);
+            return INVALID_STATE;
+        }
+        match opened {
             Ok(answer) => {
                 context.logger.line(
                     "messaging",
@@ -1108,7 +1117,13 @@ pub(super) unsafe extern "C" fn serve_opened(
             crate::sealed::discard(owner, handle);
             return INVALID_ARGUMENT;
         };
-        match crate::sealed::serve(owner, handle, message, index, offset, name, mime) {
+        let served = crate::sealed::serve(owner, handle, message, index, offset, name, mime);
+        if !context.generation.is_active() {
+            // As for a file opened too late: see `open_sealed`.
+            crate::media::revoke_generation(owner);
+            return INVALID_STATE;
+        }
+        match served {
             Ok(json) => {
                 write_text(sink, &json);
                 OK

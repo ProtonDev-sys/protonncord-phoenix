@@ -51,20 +51,20 @@ pub struct NetApiV1 {
 
 /// The body is Discord-style markdown: bold, italic, strikethrough and code.
 pub const DIALOG_MARKDOWN: u32 = 1;
-/// The dialog was closed with Close, Escape or its title bar.
+/// The dialog was closed with Close, its cross, Escape or a click beside it.
 pub const DIALOG_CLOSED: u32 = 0;
 /// The dialog closed itself because `active` said it should.
 pub const DIALOG_INVALIDATED: u32 = 1;
 /// The first of the dialog's own buttons; the second is one more, and so on.
 pub const DIALOG_BUTTON: u32 = 2;
-/// The most buttons a dialog may have besides Close.
+/// The most buttons a dialog may have. One without any has Close.
 pub const DIALOG_MAX_BUTTONS: usize = 5;
 
 /// Asked about twice a second while a dialog is open, on the thread that
 /// opened it: 0 closes the dialog.
 pub type DesktopActiveFn = unsafe extern "C" fn(*mut c_void) -> u8;
 
-/// A read-only window of text with buttons under it.
+/// Text to read over Phoenix's window, with buttons under it.
 #[repr(C)]
 pub struct DesktopDialogV1 {
     pub struct_size: u32,
@@ -666,14 +666,14 @@ impl Net {
     }
 }
 
-/// A read-only window of text with buttons under it.
+/// Text to read over Phoenix's window, with buttons under it.
 #[derive(Clone, Copy)]
 pub struct Dialog<'a> {
     pub title: &'a str,
     pub body: &'a str,
     /// Show the body's markdown as formatting.
     pub markdown: bool,
-    /// Up to `DIALOG_MAX_BUTTONS` buttons, besides Close.
+    /// Up to `DIALOG_MAX_BUTTONS` buttons; without any it has Close.
     pub buttons: &'a [&'a str],
     /// A PNG or JPEG to show under the text.
     pub image: Option<&'a [u8]>,

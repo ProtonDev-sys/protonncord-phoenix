@@ -1440,12 +1440,12 @@ fn show_quest_home(phoenix: &Phoenix, captures: &Path) -> Result {
         let lines = screen::read_text(&home)?;
         found = lines
             .iter()
-            .find(|line| crate::e2e::loose(&line.text) == "quests" && line.x < home.width / 3 && line.y > 60)
+            .find(|line| crate::e2e::loose(&line.text) == "quests" && line.x < home.list_end() && line.y > 60)
             .map(screen::Line::center);
         if found.is_some() {
             break;
         }
-        read = lines.iter().filter(|line| line.x < home.width / 3).map(|line| line.text.clone()).take(20).collect();
+        read = lines.iter().filter(|line| line.x < home.list_end()).map(|line| line.text.clone()).take(20).collect();
     }
     let (x, y) = found.ok_or_else(|| format!("no Quests row in the DM list, which reads {read:?}"))?;
     screen::click(window, x, y);
@@ -1479,7 +1479,7 @@ fn show_quest_home(phoenix: &Phoenix, captures: &Path) -> Result {
         }
         if started.elapsed() > Duration::from_secs(60) {
             shown.save(&captures.join("questify-quest-home.bmp"));
-            let read: Vec<&str> = lines.iter().filter(|line| line.x > shown.width / 3).map(|line| line.text.as_str()).take(40).collect();
+            let read: Vec<&str> = lines.iter().filter(|line| line.x > shown.list_end()).map(|line| line.text.as_str()).take(40).collect();
             return Err(format!("no tile shows Questify's button; Quest Home reads {read:?}").into());
         }
         // Questify fetches the quests first; then, if the tiles are under
@@ -1969,11 +1969,14 @@ fn send_a_hidden_message(phoenix: &Phoenix, captures: &Path) -> Result {
         ("Message everyone sees, two words or more", cover.as_str(), "Hide", "hidden-cover"),
     ] {
         let (dialog, _) = plugin_window(phoenix, captures, title, name)?;
-        if !screen::type_in_dialog(dialog, text) {
-            return Err(format!("the \"{title}\" window has no text box"));
+        edit_in_plugin_window(phoenix, dialog, text)?;
+        window_and_all(dialog)?.save(&captures.join(format!("{name}-typed.bmp")));
+        if button == "Next" {
+            press(phoenix, dialog, title, button)?;
+        } else {
+            // Enter accepts a line of text, as its button does.
+            ended(phoenix, dialog, title, "Enter", || screen::press_enter(dialog))?;
         }
-        thread::sleep(Duration::from_secs(1));
-        press(phoenix, dialog, title, button)?;
     }
     thread::sleep(Duration::from_secs(3));
     let capture = screen::capture(window)?;
@@ -3314,22 +3317,7 @@ fn send_more_commands(phoenix: &Phoenix, captures: &Path) -> Result {
     screen::type_text(window, "one two three");
     thread::sleep(Duration::from_secs(1));
     screen::press_enter(window);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let notice = loop {
-        if let Some(notice) = screen::find_window_titled(phoenix.pid, "/wordcount") {
-            break notice;
-        }
-        if Instant::now() > deadline {
-            return Err("no window shows /wordcount's notice".into());
-        }
-        thread::sleep(Duration::from_millis(250));
-    };
-    thread::sleep(Duration::from_secs(1));
-    let capture = screen::capture(notice)?;
-    capture.save(&captures.join("notice.bmp"));
-    let text: Vec<String> = screen::read_text(&capture)?.into_iter().map(|line| line.text).collect();
-    screen::close(notice);
-    // The text is selected when the window opens, which OCR reads less well.
+    let text = read_notice(phoenix, captures, "/wordcount", "notice")?;
     if !text.iter().any(|line| line.contains("words, 13")) {
         return Err(format!("the notice reads {text:?}, not the count"));
     }
@@ -3486,8 +3474,7 @@ fn command_window(phoenix: &Phoenix, window: HWND, captures: &Path, typed: &str,
     thread::sleep(Duration::from_secs(1));
     screen::press_enter(window);
     let (opened, lines) = plugin_window(phoenix, captures, title, name)?;
-    screen::close(opened);
-    thread::sleep(Duration::from_secs(1));
+    shut(phoenix, opened, title)?;
     Ok(lines.iter().map(|shown| shown.text.as_str()).collect::<Vec<_>>().join(" "))
 }
 
@@ -3539,7 +3526,7 @@ fn share_a_track(phoenix: &Phoenix, captures: &Path) -> Result {
         }
         if log.contains("nothing is playing on Spotify") || log.contains("no Spotify account is linked") {
             let (opened, lines) = plugin_window(phoenix, captures, "Spotify", "track-window")?;
-            screen::close(opened);
+            shut(phoenix, opened, "Spotify")?;
             let read: Vec<&str> = lines.iter().map(|shown| shown.text.as_str()).collect();
             println!("Nothing to share; the window read {read:?}.");
             return Ok(());
@@ -3573,22 +3560,9 @@ fn send_a_custom_command(phoenix: &Phoenix, captures: &Path) -> Result {
 /// The text of the notice window titled `title`, which it closes, once it
 /// opens.
 fn read_notice(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<Vec<String>> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let notice = loop {
-        if let Some(notice) = screen::find_window_titled(phoenix.pid, title) {
-            break notice;
-        }
-        if Instant::now() > deadline {
-            return Err(format!("no window shows {title}'s notice"));
-        }
-        thread::sleep(Duration::from_millis(250));
-    };
-    thread::sleep(Duration::from_secs(1));
-    let capture = screen::capture(notice)?;
-    capture.save(&captures.join(format!("{name}.bmp")));
-    let text = screen::read_text(&capture)?.into_iter().map(|line| line.text).collect();
-    screen::close(notice);
-    Ok(text)
+    let (notice, lines) = plugin_window(phoenix, captures, title, name)?;
+    shut(phoenix, notice, title)?;
+    Ok(lines.into_iter().map(|line| line.text).collect())
 }
 
 /// Creates a tag with `/tags-create`, both options typed in turn, checks
@@ -5109,7 +5083,10 @@ pub(crate) fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str
         capture.save(&captures.join(format!("{name}.bmp")));
         let lines = screen::read_text(&capture)?;
         if let Some(title) = lines.iter().find(|line| line.text == row) {
-            let in_row = |line: &&screen::Line| line.text == label && (line.center().1 - title.center().1).abs() < 30;
+            // Right of the title, which may read as the button does ("Remove").
+            let in_row = |line: &&screen::Line| {
+                line.text == label && line.x > title.right && (line.center().1 - title.center().1).abs() < 30
+            };
             // OCR may miss a short label alone on a button ("Reset"), which
             // it reads at twice the size.
             let mut button = lines.iter().filter(in_row).max_by_key(|line| line.x).cloned();
@@ -5177,7 +5154,7 @@ fn no_counts_beside_friends(phoenix: &Phoenix, captures: &Path) -> Result {
     let path = captures.join("dm-list.bmp");
     capture.save(&path);
     let lines = screen::read_text(&capture)?;
-    let side = capture.width / 3;
+    let side = capture.list_end();
     let friends = lines
         .iter()
         .find(|line| line.text == "Friends" && line.x < side)
@@ -5251,6 +5228,7 @@ fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
         let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         return Err(format!("the window reads {read:?}"));
     }
+    in_other_sizes(window, dialog, captures, "timestamp-window", &["Time", "Date", "Date and time", "Relative"])?;
     press(phoenix, dialog, TITLE, "Relative")?;
     phoenix.wait_for_log("put a timestamp in the message box", 1, Duration::from_secs(5))?;
     thread::sleep(Duration::from_secs(1));
@@ -5285,23 +5263,32 @@ fn insert_a_timestamp(phoenix: &Phoenix, captures: &Path) -> Result {
             return Err("the message box was not empty again; see timestamp-cleared.bmp".into());
         }
     }
-    // Again with the message box holding the focus and some text, typed
-    // while the window is open: the timestamp follows the text, and none of
-    // it is lost.
+    // A click beside the window closes it, as it does one of Discord's own
+    // dialogs, and nothing is put in the message box.
     screen::click(window, x, y);
     let (dialog, _) = plugin_window(phoenix, captures, TITLE, "timestamp-window-2")?;
+    ended(phoenix, dialog, TITLE, "a click beside it", || {
+        screen::click_surface(window, field.x + 10, y);
+    })?;
+    if phoenix.log().matches("put a timestamp in the message box").count() != 1 {
+        return Err("a timestamp was put in the message box by a window that was only closed".into());
+    }
+    // Again with the message box holding the focus and some text: the
+    // timestamp follows the text, and none of it is lost.
     screen::click(window, field.x + 10, y);
     thread::sleep(Duration::from_secs(1));
     screen::type_text(window, "abc ");
     thread::sleep(Duration::from_secs(1));
+    screen::click(window, x, y);
+    let (dialog, _) = plugin_window(phoenix, captures, TITLE, "timestamp-window-3")?;
     press(phoenix, dialog, TITLE, "Time")?;
     phoenix.wait_for_log("put a timestamp in the message box", 2, Duration::from_secs(5))?;
     thread::sleep(Duration::from_secs(1));
     let typed = screen::capture(window)?;
     typed.save(&captures.join("timestamp-typed-2.bmp"));
-    let in_the_box: String = screen::read_text(&typed)?
+    // Enlarged: the line under a misspelt word has OCR drop the word.
+    let in_the_box: String = screen::read_text_in(&typed, (field.x - 10, y - 20, x - 40, y + 20), 3)?
         .into_iter()
-        .filter(|line| (line.y - y).abs() < 30 && line.x >= field.x - 10 && line.x < x - 40)
         .map(|line| line.text)
         .collect();
     let in_the_box = squeezed(&in_the_box);
@@ -5543,6 +5530,10 @@ fn open_menu(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32), want
         if wanted.iter().flatten().any(|text| menu_entry(&shown, text).is_none()) {
             shown.extend(read_enlarged(&menu, area)?);
         }
+    }
+    // Without what the menu is drawn over, left of it, and larger still.
+    if wanted.iter().flatten().any(|text| menu_entry(&shown, text).is_none()) {
+        shown.extend(screen::read_text_in(&menu, (x, y - 220, x + 360, y + 220), 3)?);
     }
     Ok(shown)
 }
@@ -6204,7 +6195,7 @@ fn send_an_image_link(phoenix: &Phoenix, captures: &Path) -> Result {
 /// lists move, and text only that row's menu reads.
 struct MenuOn<'a> {
     window: HWND,
-    /// The row's text, in the left third of the window.
+    /// The row's text, in the DM or channel list.
     row: &'a str,
     confirm: Option<&'a str>,
 }
@@ -6223,7 +6214,7 @@ impl MenuOn<'_> {
             // for it.
             .filter(|line| {
                 let text = squeezed(&line.text);
-                line.x < shown.width / 3 && line.y < shown.height * 7 / 8 && text.ends_with(&wanted) && text.len() <= wanted.len() + 2
+                line.x < shown.list_end() && line.y < shown.height * 7 / 8 && text.ends_with(&wanted) && text.len() <= wanted.len() + 2
             })
             // Below any tooltip that is left.
             .max_by_key(|line| line.y)
@@ -6289,7 +6280,7 @@ pub(crate) fn switch_to_the_test_server(window: HWND, opened: &screen::Capture, 
     let server = squeezed(TEST_SERVER);
     let find = screen::read_text(opened)?
         .into_iter()
-        .find(|line| line.x < opened.width / 3 && squeezed(&line.text).contains("findorstart"))
+        .find(|line| line.x < opened.list_end() && squeezed(&line.text).contains("findorstart"))
         .ok_or("no \"Find or start a conversation\" button")?;
     let (x, y) = find.center();
     screen::click(window, x, y);
@@ -6337,7 +6328,7 @@ pub(crate) fn switch_to_the_test_server(window: HWND, opened: &screen::Capture, 
     shown.save(&captures.join(format!("{name}-server.bmp")));
     let header = screen::read_text(&shown)?
         .into_iter()
-        .find(|line| line.x < shown.width / 3 && line.y < shown.height / 6 && squeezed(&line.text).contains(&server))
+        .find(|line| line.x < shown.list_end() && line.y < shown.height / 6 && squeezed(&line.text).contains(&server))
         .ok_or_else(|| format!("\"{TEST_SERVER}\" did not open; see {name}-server.bmp"))?;
     Ok(header.center())
 }
@@ -6354,10 +6345,18 @@ fn copy_a_channel_mention(phoenix: &Phoenix, captures: &Path) -> Result {
     Ok(())
 }
 
-/// Whether text read off the screen holds a message's time: "Today at",
-/// "Yesterday at" or a date.
+/// Whether text read off the screen holds a message's time: one alone at
+/// its end, as today's have ("13:56"), "Today at", "Yesterday at" or a date.
 fn holds_time(text: &str) -> bool {
     let text = text.to_lowercase();
+    let alone = |word: &str| {
+        word.split_once(':').is_some_and(|(hour, minute)| {
+            (1..=2).contains(&hour.len()) && minute.len() == 2 && [hour, minute].iter().all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    if text.split_whitespace().next_back().is_some_and(alone) {
+        return true;
+    }
     text.contains("today at")
         || text.contains("yesterday at")
         // A date, read with its time as one word at times: "21/08/202617:28".
@@ -6367,13 +6366,15 @@ fn holds_time(text: &str) -> bool {
         })
 }
 
-/// The author lines' names in a server channel's chat, as read: where to
-/// click each, top to bottom, at most one per name. The OCR reads a name
-/// and its time as one piece or as two.
+/// The author lines' names in a server channel's chat, as read, top to
+/// bottom, at most one per name, and where each one's picture is: a click
+/// on it opens their profile, whatever of the name was read (a server's tag
+/// beside it, at times). The OCR reads a name and its time as one piece or
+/// as two.
 fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(String, (i32, i32))> {
     let mut names: Vec<(String, (i32, i32))> = Vec::new();
     let mut times: Vec<&screen::Line> =
-        lines.iter().filter(|line| line.x > capture.width / 5 && line.x < capture.width * 3 / 4 && holds_time(&line.text)).collect();
+        lines.iter().filter(|line| line.x > capture.list_end() && line.x < capture.width * 3 / 4 && holds_time(&line.text)).collect();
     times.sort_by_key(|line| line.y);
     for time in times {
         let words: Vec<&str> = time.text.split_whitespace().collect();
@@ -6382,8 +6383,8 @@ fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(Strin
             .position(|word| word.eq_ignore_ascii_case("today") || word.eq_ignore_ascii_case("yesterday") || word.starts_with(|c: char| c.is_ascii_digit()))
             .unwrap_or(0);
         let (_, y) = time.center();
-        let (name, x) = if at > 0 {
-            (words[..at].join(" "), time.x + 8)
+        let name = if at > 0 {
+            words[..at].join(" ")
         } else {
             // The name is the piece just left of the time, on its row; tags
             // and emoji drawn between them are not read.
@@ -6391,10 +6392,10 @@ fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(Strin
             else {
                 continue;
             };
-            (left.text.clone(), left.x + 8)
+            left.text.clone()
         };
         if !name.is_empty() && !names.iter().any(|(known, _)| *known == name) {
-            names.push((name, (x, y)));
+            names.push((name, (capture.list_end() + 36, y + 9)));
         }
     }
     names
@@ -6407,7 +6408,7 @@ fn author_names(capture: &screen::Capture, lines: &[screen::Line]) -> Vec<(Strin
 fn first_role(capture: &screen::Capture, lines: &[screen::Line]) -> Option<((i32, i32), i32, String)> {
     let message_box = lines
         .iter()
-        .filter(|line| line.x > capture.width / 3 && squeezed(&line.text).starts_with("message@"))
+        .filter(|line| line.x > capture.list_end() && squeezed(&line.text).starts_with("message@"))
         .max_by_key(|line| line.y)?;
     let dot = |line: &screen::Line| {
         let (_, y) = line.center();
@@ -6440,9 +6441,9 @@ fn first_role(capture: &screen::Capture, lines: &[screen::Line]) -> Option<((i32
     Some(((pill.x + 16, y), pill.x, pill.text.clone()))
 }
 
-/// Opens a server channel (read only, see `crate::live::open_server_channel`)
-/// and finds an author there with a role: their profile, opened from their
-/// name, shows one. Returns the window, where the name is and the role as
+/// Opens server channels (read only, see `crate::live::open_server_channel`)
+/// until one has an author with a role: their profile, opened from their
+/// picture, shows one. Returns the window, where the picture is and the role as
 /// `first_role` gives it, with the profile left open. Nothing but names is
 /// clicked, and Escape closes each profile that shows no role.
 fn open_a_role(phoenix: &Phoenix, captures: &Path, name: &str) -> Result<(HWND, (i32, i32), ((i32, i32), i32, String))> {
@@ -6461,7 +6462,25 @@ fn open_an_authors_role(
     name: &str,
     wanted: impl Fn(&screen::Capture, &ShownRole) -> bool,
 ) -> Result<(HWND, (i32, i32), ShownRole, String)> {
-    let (window, _) = crate::live::open_server_channel(phoenix, captures, name)?;
+    let mut found = None;
+    crate::live::visit_server_channels(phoenix, captures, name, ROLE_SERVERS, |window, _| {
+        found = an_authors_role(window, captures, name, &wanted)?;
+        Ok(found.is_some())
+    })?;
+    found.ok_or_else(|| format!("no author's profile showed a role; see {name}-chat.bmp"))
+}
+
+/// The most servers opened to find an author with a role.
+const ROLE_SERVERS: usize = 6;
+
+/// The first author in the channel shown whose profile has a role `wanted`
+/// holds for, as `open_an_authors_role` returns them.
+fn an_authors_role(
+    window: HWND,
+    captures: &Path,
+    name: &str,
+    wanted: &impl Fn(&screen::Capture, &ShownRole) -> bool,
+) -> Result<Option<(HWND, (i32, i32), ShownRole, String)>> {
     thread::sleep(Duration::from_secs(5));
     let chat = screen::capture(window)?;
     chat.save(&captures.join(format!("{name}-chat.bmp")));
@@ -6481,31 +6500,29 @@ fn open_an_authors_role(
             thread::sleep(Duration::from_secs(1));
             continue;
         }
-        return Ok((window, *at, role, author.clone()));
+        return Ok(Some((window, *at, role, author.clone())));
     }
-    let read: Vec<&str> = authors.iter().map(|(author, _)| author.as_str()).collect();
-    Err(format!("no author's profile showed a role; the author lines read {read:?}; see {name}-chat.bmp"))
+    Ok(None)
 }
 
-/// Opens the profile of the name at `at` and returns its first role and
+/// What the profile opened from the picture `x` across reads: it opens right
+/// of the picture, 300 pixels wide. It is read by itself: OCR of the whole
+/// window reads the chat beside it into it, and can leave out one drawn over
+/// a picture of its own.
+fn read_profile(shown: &screen::Capture, x: i32) -> Result<Vec<screen::Line>> {
+    screen::read_text_in(shown, (x + 24, 0, x + 332, shown.height), 2)
+}
+
+/// Opens the profile of the picture at `at` and returns its first role and
 /// the capture, or closes it again and returns `None` when it shows none.
 fn role_in_profile(window: HWND, captures: &Path, name: &str, (x, y): (i32, i32)) -> Result<Option<(ShownRole, screen::Capture)>> {
     screen::click(window, x, y);
-    thread::sleep(Duration::from_secs(3));
+    // A profile's effect plays over it for its first seconds.
+    thread::sleep(Duration::from_secs(8));
     let profile = screen::capture(window)?;
     profile.save(&captures.join(format!("{name}.bmp")));
-    let mut lines = screen::read_text(&profile)?;
-    let mut role = first_role(&profile, &lines);
-    if role.is_none() {
-        // OCR of the whole window can leave out a profile drawn over a
-        // picture of its own (a festive one read nothing at all); the
-        // profile opens right of the name, and is read again from there.
-        let column = screen::read_text_in(&profile, (x + 40, 0, x + 400, profile.height), 2)?;
-        role = first_role(&profile, &column);
-        if role.is_none() {
-            lines.extend(column);
-        }
-    }
+    let lines = read_profile(&profile, x)?;
+    let role = first_role(&profile, &lines);
     if role.is_none() {
         let near: Vec<(&str, i32, i32)> = lines
             .iter()
@@ -6533,17 +6550,17 @@ fn copy_a_role_mention(phoenix: &Phoenix, captures: &Path) -> Result {
     if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("Copy Role ID copied something that is not an ID".into());
     }
-    // The profile is opened again, if the click closed it.
+    // The same role again; the profile is opened again, if the click closed it.
     let after = screen::capture(window)?;
-    let pill = match first_role(&after, &screen::read_text(&after)?) {
-        Some((pill, _, _)) => pill,
+    let pill = match first_role(&after, &read_profile(&after, author.0)?) {
+        Some(_) => pill,
         None => role_in_profile(window, captures, "role-mention-again", author)?.ok_or("the profile shows no role the second time")?.0.0,
     };
     click_in_menu(window, captures, "role-mention", pill, Some(ROLE_MENU), "Copy Role Mention")?;
     let mention = copied(&Some(id.clone()))?;
     screen::press_escape(window);
     if mention != format!("<@&{id}>") {
-        return Err("Copy Role Mention did not copy <@&id> for the role Copy Role ID gives".into());
+        return Err(format!("Copy Role Mention copied {mention:?}, not <@&id> of the role {id} Copy Role ID gives"));
     }
     println!("Copy Role Mention copied <@&id> for the role Copy Role ID gives.");
     Ok(())
@@ -6556,7 +6573,7 @@ fn list_a_roles_members(phoenix: &Phoenix, captures: &Path) -> Result {
     let (window, _, (pill, _, role), author) = open_an_authors_role(phoenix, captures, "in-role", |_, _| true)?;
     click_in_menu(window, captures, "in-role", pill, Some(ROLE_MENU), "View Members in Role")?;
     let (dialog, shown) = plugin_window(phoenix, captures, TITLE, "in-role-dialog")?;
-    let read = match screen::dialog_text(dialog) {
+    let read = match text_of_plugin_window(phoenix, dialog) {
         Some(text) if !text.is_empty() => text,
         _ => shown.iter().map(|shown| shown.text.as_str()).collect::<Vec<_>>().join("\n"),
     };
@@ -6678,7 +6695,7 @@ fn show_a_servers_info(phoenix: &Phoenix, captures: &Path) -> Result {
 /// message; the test channel's authors are an app's webhook, no member.
 const JOIN_CHANNEL: &str = "landing";
 /// The account's join message there reads "<name> just landed."; the name
-/// is in a display font the OCR does not read.
+/// is in a display font the OCR reads only at times.
 const JOINED: &str = "justlanded";
 
 /// PermissionsViewer: Server Permissions on the test server's menu lists
@@ -6696,12 +6713,11 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
             return Err(format!("the window does not show \"{wanted}\" (it reads {lines:?}); see permissions-server-window.bmp"));
         }
     }
-    screen::close(dialog);
-    thread::sleep(Duration::from_secs(1));
+    shut(phoenix, dialog, "Server permissions")?;
     let list = screen::capture(window)?;
     let channel = screen::read_text(&list)?
         .into_iter()
-        .find(|line| line.x < list.width / 3 && line.text.contains('#') && squeezed(&line.text).ends_with(JOIN_CHANNEL))
+        .find(|line| line.x < list.list_end() && line.text.contains('#') && squeezed(&line.text).ends_with(JOIN_CHANNEL))
         .ok_or("no #landing in the channel list")?;
     let (x, y) = channel.center();
     screen::click(window, x, y);
@@ -6709,16 +6725,17 @@ fn view_permissions(phoenix: &Phoenix, captures: &Path) -> Result {
     let capture = screen::capture(window)?;
     capture.save(&captures.join("permissions-landing.bmp"));
     let lines = screen::read_text(&capture)?;
-    let member = lines.iter().find(|line| line.x > capture.width / 3 && squeezed(&line.text).contains(JOINED)).ok_or_else(|| {
+    let member = lines.iter().find(|line| line.x > capture.list_end() && squeezed(&line.text).contains(JOINED)).ok_or_else(|| {
         let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         format!("no join message of the account in #{JOIN_CHANNEL} (it reads {read:?})")
     })?;
-    // The name is just left of the text.
-    click_in_menu(window, captures, "permissions-user", (member.x - 25, member.center().1), None, "Permissions")?;
+    // The name starts the text, or where it was not read is just left of it.
+    let name = member.x + if squeezed(&member.text).starts_with(JOINED) { -25 } else { 25 };
+    click_in_menu(window, captures, "permissions-user", (name, member.center().1), None, "Permissions")?;
     let (dialog, lines) = plugin_window(phoenix, captures, "Permissions", "permissions-user-window")?;
     let read: Vec<String> = lines.iter().map(|shown| shown.text.clone()).collect();
     let squeezed_read: String = read.iter().map(|text| squeezed(text)).collect();
-    screen::close(dialog);
+    shut(phoenix, dialog, "Permissions")?;
     if !squeezed_read.contains(&squeezed(&format!("In {TEST_SERVER}"))) || !squeezed_read.contains("roles:") {
         return Err(format!("the member's window does not say their roles in {TEST_SERVER}; it reads {read:?}"));
     }
@@ -6874,7 +6891,10 @@ pub(crate) fn send_a_file(phoenix: &Phoenix, captures: &Path, name: &str, file: 
     for attempt in 0.. {
         let attached = screen::capture(window)?;
         attached.save(&captures.join(format!("{name}-attached.bmp")));
-        let read = screen::read_text(&attached)?;
+        let mut read = screen::read_text(&attached)?;
+        // Enlarged too, from the foot of the window, where it is.
+        let foot = (0, attached.height * 2 / 3, attached.width, attached.height);
+        read.extend(screen::read_text_in(&attached, foot, 2)?);
         if read.iter().any(|line| shows_file(&line.text, file)) {
             break;
         }
@@ -6934,9 +6954,13 @@ pub(crate) fn forward_a_shown_line(phoenix: &Phoenix, captures: &Path, name: &st
     if row.is_none() {
         // Not among the recent conversations it lists: found by name, in
         // the dialog's own search field and not the conversation's.
+        // The field's icon can read as a letter before its word.
         let field = listed
             .iter()
-            .find(|line| line.y > title.y && squeezed(&line.text) == "search")
+            .find(|line| {
+                let near = line.y > title.y && line.x > title.x - 20 && line.x < title.x + 200;
+                near && squeezed(&line.text).ends_with("search") && line.text.len() < 10
+            })
             .ok_or("the forward dialog has no search field")?;
         let (x, y) = field.center();
         let under = field.y + 20;
@@ -7149,8 +7173,8 @@ fn show_zip_contents(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix's window is gone")?;
     click_in_menu(window, captures, "zip", file_under(&lines, &line, &file)?, None, "Show ZIP Contents")?;
     let (dialog, shown) = plugin_window(phoenix, captures, &file, "zip-dialog")?;
-    // The list's own text box, as OCR misreads its selected text.
-    let read = match screen::dialog_text(dialog) {
+    // As the window copies it, which is not misread.
+    let read = match text_of_plugin_window(phoenix, dialog) {
         Some(text) if !text.is_empty() => squeezed(&text),
         _ => shown.iter().map(|shown| squeezed(&shown.text)).collect(),
     };
@@ -7240,6 +7264,134 @@ fn copied(before: &Option<String>) -> Result<String> {
     }
 }
 
+/// A capture of a plugin's window: with Phoenix's own under it, where it is
+/// drawn over that, and by itself where it is one of Windows' own.
+fn window_and_all(window: HWND) -> Result<screen::Capture> {
+    screen::capture(screen::owner(window).filter(|_| screen::is_surface(window)).unwrap_or(window))
+}
+
+/// What a plugin's window reads, in its own pixels.
+fn read_plugin_window(window: HWND) -> Result<Vec<screen::Line>> {
+    let capture = screen::capture(window)?;
+    if !screen::is_surface(window) {
+        return screen::read_text(&capture);
+    }
+    // Enlarged: its text is small, and OCR of the whole drops some of it.
+    screen::read_text_in(&capture, (0, 0, capture.width, capture.height), 2)
+}
+
+/// The text a plugin's window shows, as it copies it with Ctrl+C.
+fn text_of_plugin_window(phoenix: &Phoenix, window: HWND) -> Option<String> {
+    const VK_C: usize = 0x43;
+    const SCAN_C: isize = 0x2E;
+    if !screen::is_surface(window) {
+        return screen::dialog_text(window);
+    }
+    let _saved = crate::clipboard::Saved::take();
+    crate::clipboard::empty();
+    screen::press_with_control(phoenix.pid, window, VK_C, SCAN_C).ok()?;
+    crate::clipboard::text()
+}
+
+/// Types in the line a plugin's window asks for, and checks that it is
+/// edited as Discord's own fields are: what is selected is typed over, and
+/// an emoji, as Windows' panel gives one, is one character. It holds `text`
+/// after.
+fn edit_in_plugin_window(phoenix: &Phoenix, window: HWND, text: &str) -> Result {
+    const VK_A: usize = 0x41;
+    const SCAN_A: isize = 0x1E;
+    const EMOJI: &str = "\u{1f600}";
+    let holds = |wanted: &str| -> Result {
+        screen::press_with_control(phoenix.pid, window, VK_A, SCAN_A)?;
+        let held = text_of_plugin_window(phoenix, window);
+        if held.as_deref() != Some(wanted) {
+            return Err(format!("the line holds {held:?}, not {wanted:?}"));
+        }
+        Ok(())
+    };
+    screen::type_in_dialog(window, "to be typed over");
+    holds("to be typed over")?;
+    screen::type_in_dialog(window, text);
+    screen::compose(window, EMOJI)?;
+    thread::sleep(Duration::from_millis(500));
+    holds(&format!("{text}{EMOJI}"))?;
+    // Typed over again: a Backspace takes the emoji whole.
+    screen::type_in_dialog(window, text);
+    screen::compose(window, EMOJI)?;
+    thread::sleep(Duration::from_millis(500));
+    screen::press_backspace(window, 1);
+    thread::sleep(Duration::from_millis(500));
+    holds(text)
+}
+
+/// Makes Phoenix wide, then as small as it goes, with the plugin's window
+/// `opened` in it, and checks that all of that is in it each time, with its
+/// `buttons`; then as large as it was again.
+fn in_other_sizes(window: HWND, opened: HWND, captures: &Path, name: &str, buttons: &[&str]) -> Result {
+    let before = screen::capture(window)?;
+    let mut seen = Ok(());
+    for (size, width, height) in [("wide", 1600, 900), ("small", 300, 300)] {
+        let (width, height) = screen::resize(window, width, height);
+        thread::sleep(Duration::from_secs(3));
+        let file = format!("{name}-{size}.bmp");
+        let shown = screen::capture(window)?;
+        shown.save(&captures.join(&file));
+        let place = screen::surface_rect(window, opened).ok_or("the plugin's window is gone")?;
+        println!("In a window {width} by {height}, the plugin's is at {place:?}.");
+        let read: Vec<String> = read_plugin_window(opened)?.iter().map(|line| crate::e2e::loose(&line.text)).collect();
+        if place.0 < 0 || place.1 < 0 || place.2 > shown.width || place.3 > shown.height {
+            seen = Err(format!("the plugin's window is not all in Phoenix's; see {file}"));
+        } else if let Some(button) = buttons.iter().find(|button| !read.contains(&crate::e2e::loose(button))) {
+            seen = Err(format!("the plugin's window has no \"{button}\"; see {file}"));
+        }
+        if seen.is_err() {
+            break;
+        }
+    }
+    screen::resize(window, before.width, before.height);
+    thread::sleep(Duration::from_secs(3));
+    seen
+}
+
+/// Does what should end the plugin's window, `by` name, and checks that it
+/// closed. Phoenix can take input meanwhile, as it can for a person, and so
+/// has the keyboard again after it.
+fn ended(phoenix: &Phoenix, window: HWND, title: &str, by: &str, act: impl FnOnce()) -> Result {
+    let under = screen::owner(window).filter(|_| screen::is_surface(window));
+    if let Some(under) = under {
+        screen::enable(under, true);
+    }
+    act();
+    // Phoenix takes the keyboard back in its own time, on a busy PC.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut open = true;
+    while open && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+        open = screen::find_titled(phoenix.pid, title).is_some();
+    }
+    thread::sleep(Duration::from_secs(1));
+    if let Some(under) = under {
+        screen::enable(under, false);
+    }
+    if open { Err(format!("the window stayed open after {by}")) } else { Ok(()) }
+}
+
+/// Closes the plugin's window as its corner does: by the cross in it, or
+/// one of Windows' own by a request to.
+fn shut(phoenix: &Phoenix, window: HWND, title: &str) -> Result {
+    if !screen::is_surface(window) {
+        screen::close(window);
+        thread::sleep(Duration::from_secs(1));
+        return Ok(());
+    }
+    // The cross is level with the title, a little nearer the card's right
+    // edge than the title is to its left.
+    let lines = read_plugin_window(window)?;
+    let heading = lines.iter().min_by_key(|line| line.y).ok_or("the plugin's window reads nothing")?;
+    let (x, y) = (screen::capture(window)?.width - heading.x * 7 / 6, heading.center().1);
+    ended(phoenix, window, title, "its cross was clicked", || screen::click(window, x, y))
+}
+
 /// Waits for the plugin's window titled `title`, saves a capture of it and
 /// returns it with what it reads.
 pub(crate) fn plugin_window(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<(HWND, Vec<screen::Line>)> {
@@ -7254,21 +7406,40 @@ pub(crate) fn plugin_window(phoenix: &Phoenix, captures: &Path, title: &str, nam
         thread::sleep(Duration::from_millis(250));
     };
     thread::sleep(Duration::from_secs(1));
-    let capture = screen::capture(window)?;
-    capture.save(&captures.join(format!("{name}.bmp")));
-    Ok((window, screen::read_text(&capture)?))
+    window_and_all(window)?.save(&captures.join(format!("{name}.bmp")));
+    let lines = read_plugin_window(window)?;
+    // It says whose it is, whatever the plugin calls it.
+    if screen::is_surface(window) && !lines.iter().any(|line| squeezed(&line.text).ends_with("plugin")) {
+        let read: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        return Err(format!("the \"{title}\" window does not say whose it is; it reads {read:?}"));
+    }
+    Ok((window, lines))
 }
 
 /// Presses `button` in the plugin's window and checks that it closed.
 fn press(phoenix: &Phoenix, window: HWND, title: &str, button: &str) -> Result {
-    if !screen::press_button(window, button) {
-        return Err(format!("the window has no \"{button}\" button"));
+    let missing = || format!("the window has no \"{button}\" button");
+    if !screen::is_surface(window) {
+        if !screen::press_button(window, button) {
+            return Err(missing());
+        }
+        return ended(phoenix, window, title, button, || ());
     }
-    thread::sleep(Duration::from_secs(2));
-    if screen::find_titled(phoenix.pid, title).is_some() {
-        return Err(format!("the window stayed open after \"{button}\""));
+    // The buttons are at the card's foot, under everything else on it. OCR
+    // leaves out a short label at one size that it reads at another.
+    let card = screen::capture(window)?;
+    let mut found = None;
+    for zoom in [3, 2, 4] {
+        let foot = (0, card.height / 2, card.width, card.height);
+        let lines = screen::read_text_in(&card, foot, zoom)?;
+        let labels = lines.iter().filter(|line| crate::e2e::loose(&line.text) == crate::e2e::loose(button));
+        found = labels.max_by_key(|line| line.y).map(screen::Line::center);
+        if found.is_some() {
+            break;
+        }
     }
-    Ok(())
+    let (x, y) = found.ok_or_else(missing)?;
+    ended(phoenix, window, title, button, || screen::click(window, x, y))
 }
 
 /// Copies a sent line's timestamp from its menu and checks the clipboard
@@ -7452,6 +7623,28 @@ fn view_a_raw_message(phoenix: &Phoenix, captures: &Path) -> Result {
     for wanted in ["content:", "\"global_name\":"] {
         if !read.contains(wanted) {
             return Err(format!("the window does not show {wanted}; see raw-window.bmp"));
+        }
+    }
+    // In the smallest window there is no room for all of it: the rest comes
+    // with the wheel, under the title.
+    if let Some(under) = screen::owner(window).filter(|_| screen::is_surface(window)) {
+        let before = screen::capture(under)?;
+        screen::resize(under, 300, 300);
+        thread::sleep(Duration::from_secs(3));
+        window_and_all(window)?.save(&captures.join("raw-window-small.bmp"));
+        let top: String = read_plugin_window(window)?.iter().map(|shown| squeezed(&shown.text)).collect();
+        let card = screen::capture(window)?;
+        screen::scroll(window, card.width / 2, card.height / 2, -10);
+        thread::sleep(Duration::from_secs(1));
+        window_and_all(window)?.save(&captures.join("raw-window-scrolled.bmp"));
+        let foot: String = read_plugin_window(window)?.iter().map(|shown| squeezed(&shown.text)).collect();
+        screen::resize(under, before.width, before.height);
+        thread::sleep(Duration::from_secs(3));
+        if !top.contains("content:") || top.contains("\"timestamp\"") {
+            return Err("the smallest window does not show the start of the text alone; see raw-window-small.bmp".into());
+        }
+        if foot.contains("content:") || !foot.contains("\"timestamp\"") || !foot.contains(&squeezed(TITLE)) {
+            return Err("the text did not scroll to its end under the title; see raw-window-scrolled.bmp".into());
         }
     }
     press(phoenix, window, TITLE, "Copy Content")?;
@@ -8443,13 +8636,13 @@ fn view_an_avatar_and_an_icon(phoenix: &Phoenix, captures: &Path) -> Result {
         let log = phoenix.log();
         if log.contains("showing an image: server icon") {
             let (shown, _) = plugin_window(phoenix, captures, "Server icon", "view-icons-icon-window")?;
-            screen::close(shown);
+            shut(phoenix, shown, "Server icon")?;
             println!("ViewIcons: View Icon showed {TEST_SERVER}'s icon.");
             break;
         }
         if log.contains("had no image to show") {
             let (shown, lines) = plugin_window(phoenix, captures, "Server icon", "view-icons-icon-window")?;
-            screen::close(shown);
+            shut(phoenix, shown, "Server icon")?;
             let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
             println!("ViewIcons: {TEST_SERVER} has no icon; the window reads {text:?}");
             break;

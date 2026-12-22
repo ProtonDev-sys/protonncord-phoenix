@@ -507,6 +507,14 @@ impl Envelope {
     pub fn timestamp(&self) -> u64 {
         self.body.fields.d
     }
+    /// The signed recipient list, excluding the sender's own copy. As
+    /// with all envelope fields, authenticate before relying on this.
+    pub fn recipient_ids(&self) -> impl Iterator<Item = &str> {
+        self.body.r.iter()
+            .map(|recipient| recipient.u.as_str())
+            .filter(|id| *id != self.body.fields.s)
+    }
+
     pub fn mentions(&self) -> &[String] {
         self.body.m.as_deref().unwrap_or_default()
     }

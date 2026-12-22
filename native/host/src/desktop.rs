@@ -249,40 +249,26 @@ fn literal(out: &mut String, text: &str) {
     }
 }
 
-fn rtf(mut text: &str, markdown: bool) -> Zeroizing<Vec<u8>> {
+fn rtf(text: &str, markdown: bool) -> Zeroizing<Vec<u8>> {
+    use crate::overlay::{Mark, marked_runs};
     let mut out = String::from(r"{\rtf1\ansi\uc1{\fonttbl{\f0 Segoe UI;}{\f1 Consolas;}}\f0\fs20 ");
     // Paired formatting only. Everything else goes through `literal`.
-    while markdown && !text.is_empty() {
-        let Some(pos) = text.find(['\x60', '*', '_', '~']) else {
-            break;
-        };
-        literal(&mut out, &text[..pos]);
-        text = &text[pos..];
-        let marker = text.chars().next().unwrap();
-        let n = text.bytes().take_while(|&b| b == marker as u8).count();
-        let delim = &text[..n];
-        let style = match delim {
-            "*" | "_" => Some("\\i "),
-            "**" | "__" => Some("\\b "),
-            "***" | "___" => Some("\\b\\i "),
-            "~~" => Some("\\strike "),
-            _ if marker == '\x60' => Some("\\f1 "),
-            _ => None,
-        };
-        text = &text[n..];
-        if let Some(style) = style
-            && let Some((inner, tail)) = text.split_once(delim)
-        {
-            out.push('{');
-            out.push_str(style);
-            literal(&mut out, inner);
-            out.push('}');
-            text = tail;
-        } else {
-            literal(&mut out, delim);
+    let runs = if markdown { marked_runs(text) } else { vec![(Mark::default(), text)] };
+    for (mark, run) in runs {
+        if mark == Mark::default() {
+            literal(&mut out, run);
+            continue;
         }
+        out.push('{');
+        for (set, word) in [(mark.bold, "\\b"), (mark.italic, "\\i"), (mark.struck, "\\strike"), (mark.code, "\\f1")] {
+            if set {
+                out.push_str(word);
+            }
+        }
+        out.push(' ');
+        literal(&mut out, run);
+        out.push('}');
     }
-    literal(&mut out, text);
     out.push_str("}\0");
     Zeroizing::new(out.into_bytes())
 }
@@ -468,14 +454,17 @@ impl Drop for Bitmap {
 /// that was checked chunk by chunk and stripped to a single plain image of
 /// bounded size, and what it decodes is validated whole before it is used.
 fn decode(bytes: &[u8]) -> Option<Image> {
-    let mut image = decode_premultiplied(bytes)?;
-    // Premultiplied colour over white, for the opaque DIB.
+    decode_premultiplied(bytes).map(on_white)
+}
+
+/// Premultiplied colour over white, for the opaque DIB.
+fn on_white(mut image: Image) -> Image {
     for pixel in image.pixels.iter_mut() {
         let [b, g, r, a] = pixel.to_le_bytes();
         let white = 255 - a;
         *pixel = u32::from_le_bytes([b.saturating_add(white), g.saturating_add(white), r.saturating_add(white), 0]);
     }
-    Some(image)
+    image
 }
 
 /// A PNG or JPEG of at most `MAX_IMAGE_BYTES`, as [`decode`] reads it, with
@@ -741,7 +730,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: usize, lp: isi
                         return 1;
                     }
                     if button && (*view).entry.is_some() {
-                        let mut input = Zeroizing::new(vec![0u16; 1024]);
+                        let mut input = Zeroizing::new(vec![0u16; MAX_LINE + 2]);
                         let n = GetDlgItemTextW(hwnd, 100, input.as_mut_ptr(), input.len() as i32);
                         if n as usize >= input.len() - 1 {
                             EndDialog(hwnd, TOO_LONG);
@@ -803,10 +792,73 @@ pub(crate) enum Refused {
     Failed(&'static str),
 }
 
-/// Shows a read-only window of text with buttons under it, and waits for it
-/// to close. `active` is asked about twice a second and before anything the
-/// user does counts; once it says no, the window closes.
+/// A plugin's window by its title, and whose it is.
+pub(crate) struct Titled<'a> {
+    /// What the plugin calls it, which may be nothing.
+    pub(crate) title: &'a str,
+    pub(crate) plugin: &'a str,
+}
+
+impl Titled<'_> {
+    /// Both on one line, as a window of Windows' own is headed.
+    pub(crate) fn whole(&self) -> String {
+        let Self { title, plugin } = self;
+        if title.is_empty() { format!("{plugin} (plugin)") } else { format!("{title} - {plugin} (plugin)") }
+    }
+}
+
+/// `image` at half its size until halving it again would leave it less than
+/// `side` on its longer side: drawn much smaller than it is, most of its
+/// pixels would be passed over.
+fn halved(mut image: Image, side: u32) -> Image {
+    while image.width.max(image.height) / 2 >= side && image.width.min(image.height) >= 2 {
+        let (width, height) = (image.width / 2, image.height / 2);
+        let at = |x: u32, y: u32| image.pixels[(y * image.width + x) as usize].to_le_bytes();
+        let mut pixels = Zeroizing::new(Vec::with_capacity((width * height) as usize));
+        for y in 0..height {
+            for x in 0..width {
+                let four = [at(2 * x, 2 * y), at(2 * x + 1, 2 * y), at(2 * x, 2 * y + 1), at(2 * x + 1, 2 * y + 1)];
+                let mean = |channel: usize| (four.iter().map(|pixel| u32::from(pixel[channel])).sum::<u32>() / 4) as u8;
+                pixels.push(u32::from_le_bytes([mean(0), mean(1), mean(2), mean(3)]));
+            }
+        }
+        image = Image { width, height, pixels };
+    }
+    image
+}
+
+/// Shows a plugin's window: read-only text with buttons under it, over
+/// Phoenix's window, and waits for it to close. `active` is asked about
+/// twice a second and before a button counts; once it says no, the window
+/// closes. Where Phoenix's window cannot show it, it is a dialog of Windows'
+/// own ([`dialog`]).
 pub(crate) fn show(
+    whose: &Titled<'_>,
+    body: &str,
+    markdown: bool,
+    buttons: &[&str],
+    image: Option<&[u8]>,
+    active: &dyn Fn() -> bool,
+) -> Result<Outcome, Refused> {
+    let picture = match image {
+        Some(bytes) => {
+            // As many pixels as the widest window has for it, at any scale.
+            let image = halved(decode_premultiplied(bytes).ok_or(Refused::Image)?, 1024);
+            Some(crate::overlay::Picture { width: image.width, height: image.height, pixels: image.pixels.to_vec() })
+        }
+        None => None,
+    };
+    if !active() {
+        return Ok(Outcome::Invalidated);
+    }
+    match crate::overlay::show_text(whose, body, markdown, buttons, picture, active) {
+        Some(outcome) => Ok(outcome),
+        None => dialog(&whose.whole(), body, markdown, buttons, image, active),
+    }
+}
+
+/// [`show`] as a dialog of Windows' own, in a window by itself.
+pub(crate) fn dialog(
     title: &str,
     body: &str,
     markdown: bool,
@@ -843,13 +895,30 @@ pub(crate) fn show(
     .map_err(Refused::Failed)
 }
 
-/// Asks for one line of text, with a button labelled `accept`. `None` when
-/// the user closed the window instead, or it was no longer wanted.
+/// The most a line of text asked for may be, in UTF-16 units.
+const MAX_LINE: usize = 1022;
+
+/// Asks for one line of text in a plugin's window, with a button labelled
+/// `accept`. `None` when the user closed the window instead, or it was no
+/// longer wanted. As [`show`], it is a dialog of Windows' own where it has
+/// to be.
 pub(crate) fn ask(
-    title: &str,
+    whose: &Titled<'_>,
     accept: &str,
     active: &dyn Fn() -> bool,
 ) -> Result<Option<Zeroizing<String>>, &'static str> {
+    if !active() {
+        return Ok(None);
+    }
+    match crate::overlay::ask_for_text(whose, accept, active) {
+        Some(Some(text)) if text.encode_utf16().count() > MAX_LINE => Err("the text is too long"),
+        Some(text) => Ok(text.map(Zeroizing::new)),
+        None => ask_dialog(&whose.whole(), accept, active),
+    }
+}
+
+/// [`ask`] as a dialog of Windows' own.
+fn ask_dialog(title: &str, accept: &str, active: &dyn Fn() -> bool) -> Result<Option<Zeroizing<String>>, &'static str> {
     let mut view = View { content: &[], image: None, active, buttons: 1, entry: Some(Zeroizing::new(Vec::new())) };
     if run(title, &[accept], &mut view)? != Outcome::Button(0) || !active() {
         return Ok(None);
@@ -1121,6 +1190,23 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_headed_by_its_title_and_whose_it_is() {
+        assert_eq!(Titled { title: "History", plugin: "MessageLogger" }.whole(), "History - MessageLogger (plugin)");
+        assert_eq!(Titled { title: "", plugin: "MessageLogger" }.whole(), "MessageLogger (plugin)");
+    }
+
+    #[test]
+    fn a_large_picture_is_halved_until_it_is_near_the_size_it_is_drawn() {
+        let image = Image { width: 5, height: 4, pixels: Zeroizing::new((0..20).map(|at| 0x0101_0101 * at).collect()) };
+        let half = halved(image, 2);
+        // The first four are 0, 1, 5 and 6; the odd column is left out.
+        assert_eq!((half.width, half.height, half.pixels[0]), (2, 2, 0x0303_0303));
+        assert_eq!(half.pixels.len(), 4);
+        let image = Image { width: 3, height: 3, pixels: Zeroizing::new(vec![7; 9]) };
+        assert_eq!(halved(image, 2).width, 3);
+    }
+
+    #[test]
     fn pictures_are_decoded_within_bounds_or_not_at_all() {
         let image = decode(PNG).unwrap();
         assert_eq!((image.width, image.height), (2, 1));
@@ -1213,7 +1299,7 @@ mod tests {
     }
 
     /// This thread's dialog, once it is open.
-    fn dialog() -> HWND {
+    fn open_dialog() -> HWND {
         unsafe extern "system" fn first(window: HWND, found: LPARAM) -> i32 {
             // SAFETY: `found` is the slot the caller below lends.
             unsafe { *(found as *mut HWND) = window };
@@ -1236,27 +1322,30 @@ mod tests {
                     asked.set(asked.get() + 1);
                     if asked.get() == 2 {
                         // SAFETY: posts to this thread's own dialog.
-                        unsafe { PostMessageW(dialog(), WM_COMMAND, command, 0) };
+                        unsafe { PostMessageW(open_dialog(), WM_COMMAND, command, 0) };
                     }
                     true
                 }
             };
             let buttons = ["Older", "Newer"];
-            assert_eq!(show("History", "**Hello** there", true, &buttons, None, &press(11)), Ok(Outcome::Button(1)));
-            assert_eq!(show("History", "Hello", false, &buttons, Some(PNG), &press(10)), Ok(Outcome::Button(0)));
-            assert_eq!(show("History", "Hello", false, &buttons, None, &press(2)), Ok(Outcome::Closed));
+            assert_eq!(dialog("History", "**Hello** there", true, &buttons, None, &press(11)), Ok(Outcome::Button(1)));
+            assert_eq!(dialog("History", "Hello", false, &buttons, Some(PNG), &press(10)), Ok(Outcome::Button(0)));
+            // Where Phoenix has no window, a plugin's is one of Windows'.
+            let whose = Titled { title: "History", plugin: "MessageLogger" };
+            assert_eq!(show(&whose, "Hello", false, &buttons, None, &press(2)), Ok(Outcome::Closed));
             // A command that is none of its buttons presses nothing.
             let asked = std::cell::Cell::new(0);
             let stray = || {
                 asked.set(asked.get() + 1);
                 if asked.get() == 2 {
                     // SAFETY: posts to this thread's own dialog.
-                    unsafe { PostMessageW(dialog(), WM_COMMAND, 12, 0) };
+                    unsafe { PostMessageW(open_dialog(), WM_COMMAND, 12, 0) };
                 }
                 asked.get() < 3
             };
-            assert_eq!(show("History", "Hello", false, &buttons, None, &stray), Ok(Outcome::Invalidated));
-            assert_eq!(show("History", "Hello", false, &[], Some(b"<svg/>"), &|| true), Err(Refused::Image));
+            assert_eq!(dialog("History", "Hello", false, &buttons, None, &stray), Ok(Outcome::Invalidated));
+            assert_eq!(show(&whose, "Hello", false, &[], Some(b"<svg/>"), &|| true), Err(Refused::Image));
+            assert_eq!(show(&whose, "Hello", false, &[], None, &|| false), Ok(Outcome::Invalidated));
 
             let asked = std::cell::Cell::new(0);
             let types = || {
@@ -1265,15 +1354,15 @@ mod tests {
                     let typed = wide("a passphrase");
                     // SAFETY: this thread's own dialog and its text box.
                     unsafe {
-                        SetDlgItemTextW(dialog(), 100, typed.as_ptr());
-                        PostMessageW(dialog(), WM_COMMAND, 10, 0);
+                        SetDlgItemTextW(open_dialog(), 100, typed.as_ptr());
+                        PostMessageW(open_dialog(), WM_COMMAND, 10, 0);
                     }
                 }
                 true
             };
-            assert_eq!(ask("Unlock", "Unlock", &types).unwrap().as_deref().map(String::as_str), Some("a passphrase"));
-            assert_eq!(ask("Unlock", "Unlock", &press(2)), Ok(None));
-            assert_eq!(ask("Unlock", "Unlock", &|| false), Ok(None));
+            assert_eq!(ask_dialog("Unlock", "Unlock", &types).unwrap().as_deref().map(String::as_str), Some("a passphrase"));
+            assert_eq!(ask_dialog("Unlock", "Unlock", &press(2)), Ok(None));
+            assert_eq!(ask(&whose, "Unlock", &|| false), Ok(None));
         });
     }
 

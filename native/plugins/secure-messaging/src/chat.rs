@@ -1,24 +1,24 @@
-//! Conversation review in the composer. Protection stays on while sending is blocked.
+//! What a conversation's encryption does as its members, their keys and the
+//! account's own change. Whatever can go on safely goes on by itself; what
+//! cannot stays protected, and nothing is sent.
 use super::*;
 use sha2::{Digest, Sha256};
 
-impl ChannelMeta {
-    pub(super) fn matches(&self, snapshot: &Snapshot) -> bool {
-        self.group == (snapshot.kind == Kind::GroupDm)
-            && self
-                .participants
-                .iter()
-                .map(|p| &p.id)
-                .eq(&snapshot.participant_user_ids)
-    }
-}
-
 impl state::Conversation {
-    fn review_group(&mut self, snapshot: Snapshot) {
-        self.selected_recipients.retain(|r| snapshot.participant_user_ids.contains(&r.user_id));
+    /// The group's members are now `snapshot`'s: who left is no recipient any
+    /// more, and who joined is none until chosen.
+    fn follow(&mut self, snapshot: Snapshot) {
+        self.selected_recipients.retain(|to| snapshot.participant_user_ids.contains(&to.user_id));
         self.snapshot = snapshot;
-        self.review_required = Some(Review::ParticipantChanged);
+        if self.review_required == Some(Review::ParticipantChanged) {
+            self.enabled = true;
+            self.review_required = None;
+        }
         self.updated_at = pcem::now();
+    }
+
+    fn recipients(&self) -> Vec<String> {
+        self.selected_recipients.iter().map(|to| to.user_id.clone()).collect()
     }
 }
 
@@ -35,24 +35,19 @@ impl State {
         chat.map(|c| c.snapshot.participant_user_ids.clone())
     }
 
-    /// Only a group's first setup chooses defaults. Re-enabling a group
-    /// after a roster change follows the same review as an active chat.
+    /// Only a group's first setup chooses defaults. Turned on again, it keeps
+    /// the recipients who are still in it, even if that is nobody: then one
+    /// is chosen before anything is sent.
     pub(super) fn enable_chat(&mut self, channel: &str, snapshot: Snapshot) -> Result<()> {
         if let Some(chat) = self.conversations.get_mut(channel) {
             if chat.protected() {
-                return Err("Encryption is already requested. Review the lock menu to resume sending");
-            }
-            if chat.snapshot.kind == Kind::GroupDm
-                && snapshot.kind == Kind::GroupDm
-                && (chat.snapshot != snapshot || chat.selected_recipients.is_empty())
-            {
-                chat.enabled = true;
-                chat.review_group(snapshot);
                 return Ok(());
             }
-            if chat.snapshot == snapshot && !chat.selected_recipients.is_empty() {
-                let selected: Vec<_> = chat.selected_recipients.iter().map(|r| r.user_id.clone()).collect();
-                return self.configure(channel, snapshot, &selected);
+            if chat.snapshot.kind == Kind::GroupDm && snapshot.kind == Kind::GroupDm {
+                chat.follow(snapshot.clone());
+                chat.enabled = true;
+                let selected = chat.recipients();
+                return if selected.is_empty() { Ok(()) } else { self.configure(channel, snapshot, &selected) };
             }
         }
         let mut selected = snapshot.participant_user_ids.clone();
@@ -69,8 +64,10 @@ impl State {
         self.configure(channel, snapshot, &selected)
     }
 
-    /// Blocks sends until Resume and keeps protection. The review it also
-    /// sets blocks them in Phoenix builds that do not know `paused`.
+    /// A chat as **Pause** left it in versions before 0.4.12: no sends until
+    /// Resume, and still protected. The review it also sets blocks them in
+    /// Phoenix builds that do not know `paused`.
+    #[cfg(test)]
     pub(super) fn pause(&mut self, channel: &str) -> Result<()> {
         if self.channel_status(channel) != ChannelStatus::On {
             return Err("Only an active encrypted chat can be paused");
@@ -82,22 +79,22 @@ impl State {
         Ok(())
     }
 
-    /// A protected group's members changed: those who left are dropped from
-    /// the selection, newcomers are never added, and sending waits for review.
-    pub(super) fn review_membership(&mut self, channel: &str, snapshot: Snapshot) -> bool {
+    /// Takes note that a protected group's members changed. Sending goes on
+    /// to the recipients who are still in it.
+    pub(super) fn follow_members(&mut self, channel: &str, snapshot: Snapshot) -> bool {
         let Some(chat) = self.conversations.get_mut(channel) else {
             return false;
         };
         if !chat.protected() || chat.snapshot.kind != Kind::GroupDm || chat.snapshot == snapshot {
             return false;
         }
-        chat.review_group(snapshot);
+        chat.follow(snapshot);
         true
     }
 
     /// Includes or leaves out `peer` in a group, against its live members
-    /// `snapshot`: chosen recipients still there stay chosen. Only Resume
-    /// lets a blocked chat send again, whoever is left out.
+    /// `snapshot`. Chosen recipients still there stay chosen, and once every
+    /// one of them has a verified key, sending goes on.
     pub(super) fn change_recipient(
         &mut self,
         channel: &str,
@@ -106,37 +103,24 @@ impl State {
         include: bool,
     ) -> Result<()> {
         if snapshot.kind != Kind::GroupDm {
-            return Err("Recipients are chosen in group DMs only");
+            return Err("Recipients are chosen in groups only");
         }
         if include && !self.trusted_peers.get(peer).is_some_and(|p| !p.key_changed) {
-            return Err("Verify this participant before selecting them");
+            return Err("Verify their key first");
         }
-        // A protected chat whose members changed is reviewed as a send would.
-        self.review_membership(channel, snapshot.clone());
-        let status = self.channel_status(channel);
-        let chat = self
-            .conversations
-            .get(channel)
-            .ok_or("Open the lock to set up this group")?;
-        let mut selected: BTreeSet<_> = chat
-            .selected_recipients
-            .iter()
-            .filter(|r| snapshot.participant_user_ids.contains(&r.user_id))
-            .map(|r| r.user_id.clone())
-            .collect();
+        let chat = self.conversations.get_mut(channel).ok_or("Turn on Encrypt first")?;
+        chat.follow(snapshot.clone());
+        let mut selected: BTreeSet<_> = chat.recipients().into_iter().collect();
         if include {
             selected.insert(peer.to_owned());
         } else {
             selected.remove(peer);
         }
         if selected.is_empty() {
-            return Err("Select another recipient before removing the last one");
+            return Err("Someone has to be able to read your messages");
         }
         let (enabled, paused) = (chat.enabled, chat.paused);
-        let review = chat.review_required.or_else(|| {
-            matches!(status, ChannelStatus::NeedsReview | ChannelStatus::Unverified)
-                .then_some(Review::UnverifiedRecipients)
-        });
+        let review = chat.review_required.filter(|&review| review == Review::LocalIdentityChanged);
         let selected: Vec<_> = selected.into_iter().collect();
         self.configure(channel, snapshot, &selected)?;
         let chat = self.conversations.get_mut(channel).expect("configured above");
@@ -146,54 +130,88 @@ impl State {
         Ok(())
     }
 
+    /// Whether nothing can be sent in `channel` until `peer` shares a key,
+    /// as far as this account has seen.
+    pub(super) fn waits_for_key(&self, channel: &str, peer: &str) -> bool {
+        self.conversations
+            .get(channel)
+            .is_some_and(|chat| chat.protected() && chat.selected_recipients.iter().any(|to| to.user_id == peer))
+            && !self.trusted_peers.contains_key(peer)
+            && self.candidate(peer).is_none()
+    }
+
+    /// What sending in a protected chat waits for: the lock says it, and the
+    /// menu has the row that ends it.
     pub(super) fn blocked_reason(&self, channel: &str) -> &'static str {
         let Some(chat) = self.conversations.get(channel).filter(|c| c.protected()) else {
-            return "Protection is still active. Set up encryption for this chat";
+            return "Encryption is not set up here";
         };
         if chat.selected_recipients.is_empty() {
-            return "Select at least one current recipient";
+            return "No recipients";
         }
         for recipient in &chat.selected_recipients {
-            let id = &recipient.user_id;
-            match self.trusted_peers.get(id) {
-                Some(peer) if peer.key_changed => {
-                    return "A selected key changed. Compare fingerprints before verifying";
-                }
-                None if self.candidate(id).is_some() => return "Compare fingerprints, then verify the selected keys",
-                None => return "Ask recipients without a key to share it in this chat",
-                _ => {}
+            if self.trusted_peers.get(&recipient.user_id).is_some_and(|peer| !peer.key_changed) {
+                continue;
             }
+            return match (chat.snapshot.kind == Kind::Dm, self.candidate(&recipient.user_id).is_some()) {
+                (true, true) => "Verify their key",
+                (true, false) => "Waiting for their key",
+                (false, true) => "Verify a member's key",
+                (false, false) => "Waiting for a member's key",
+            };
         }
-        match chat.review_required {
-            Some(Review::ParticipantChanged) => "Group members changed. Check who will receive your messages",
-            Some(Review::LocalIdentityChanged) => "Your key changed. Share it and review the recipients",
-            _ if chat.paused => "Sending is paused. Resume it from the lock",
-            _ => "Review the selected recipients and their verified keys",
-        }
+        if chat.review_required == Some(Review::LocalIdentityChanged) { "Share your new key" } else { "Paused" }
     }
 
-    /// Why sending waits for Resume, in a few words.
-    pub(super) fn resume_tag(&self, channel: &str) -> &'static str {
-        let replaced = |chat: &crate::state::Conversation| {
-            chat.selected_recipients.iter().any(|entry| {
-                self.trusted_peers
-                    .get(&entry.user_id)
-                    .is_some_and(|peer| peer.identity.fingerprint != entry.fingerprint)
+    /// `peer`'s key was verified: every chat that waited for no more than
+    /// that goes on, with this key.
+    pub(super) fn key_verified(&mut self, peer: &str) {
+        let waited: Vec<_> = self
+            .conversations
+            .iter()
+            .filter(|(_, chat)| {
+                chat.review_required != Some(Review::LocalIdentityChanged)
+                    && chat.selected_recipients.iter().any(|to| to.user_id == peer)
             })
-        };
-        match self.conversations.get(channel) {
-            Some(chat) if matches!(chat.review_required, Some(Review::ParticipantChanged)) => "Members changed",
-            Some(chat) if matches!(chat.review_required, Some(Review::LocalIdentityChanged)) => "Your key changed",
-            Some(chat) if replaced(chat) => "Keys changed",
-            Some(chat) if chat.paused => "Paused",
-            _ => "Recipients changed",
+            .map(|(id, _)| id.clone())
+            .collect();
+        for channel in waited {
+            self.go_on(&channel);
         }
     }
 
-    /// Bind Resume to the displayed account, membership, selection and verified keys.
+    /// The account's key was posted in `channel`: a chat that waited for its
+    /// members to be given a new one goes on.
+    pub(super) fn own_key_shared(&mut self, channel: &str) -> bool {
+        let Some(chat) = self.conversations.get_mut(channel) else { return false };
+        if chat.review_required != Some(Review::LocalIdentityChanged) {
+            return false;
+        }
+        chat.review_required = None;
+        chat.enabled = true;
+        self.go_on(channel);
+        true
+    }
+
+    /// Sends to the same recipients again if every one of them has a
+    /// verified key now. A paused chat stays paused.
+    fn go_on(&mut self, channel: &str) {
+        let Some(chat) = self.conversations.get(channel).filter(|chat| chat.protected() && !chat.paused) else { return };
+        let selected = chat.recipients();
+        if selected.iter().all(|to| self.trusted_peers.get(to).is_some_and(|peer| !peer.key_changed)) {
+            let _ = self.configure(channel, chat.snapshot.clone(), &selected);
+        }
+    }
+
+    /// The Resume button of a chat that only that holds back: one that an
+    /// earlier version paused, or left for the user to look at. It is bound
+    /// to the account, members, recipients and keys it is shown with.
     pub(super) fn resume_id(&self, user: u64, channel: &str) -> Option<String> {
         let chat = self.conversations.get(channel)?;
-        if !chat.protected() || chat.selected_recipients.is_empty() || self.channel_status(channel) == ChannelStatus::On
+        if !chat.protected()
+            || chat.selected_recipients.is_empty()
+            || chat.review_required == Some(Review::LocalIdentityChanged)
+            || self.channel_status(channel) == ChannelStatus::On
         {
             return None;
         }
@@ -208,30 +226,24 @@ impl State {
     }
 
     pub(super) fn resume(&mut self, user: u64, id: &str, snapshot: Snapshot, action: &str) -> Result<()> {
+        if self.channel_status(id) == ChannelStatus::On {
+            // The first of two clicks did it.
+            return Ok(());
+        }
         if self.resume_id(user, id).as_deref() != Some(action) {
-            return Err("This chat changed. Review the recipients again");
+            return Err("This conversation changed. Try again");
         }
-        let chat = &self.conversations[id];
-        if chat.snapshot != snapshot {
-            return Err("Group members changed. Review the recipients again");
+        self.follow_members(id, snapshot.clone());
+        let selected = self.conversations[id].recipients();
+        if selected.is_empty() {
+            return Err(self.blocked_reason(id));
         }
-        let selected: Vec<_> = chat.selected_recipients.iter().map(|r| r.user_id.clone()).collect();
         self.configure(id, snapshot, &selected)
     }
 }
 
 impl Shared {
-    pub(super) fn pause_chat(&self, channel: u64) -> Result<String> {
-        let user = self.user()?;
-        let mut slot = self.lock();
-        let account = self.open(&mut slot, user)?;
-        let mut next = account.state.clone();
-        next.pause(&channel.to_string())?;
-        account.save(next)?;
-        Ok(String::new())
-    }
-
-    pub(super) fn resume_chat(&self, channel: u64, action: &str) -> Result<String> {
+    pub(super) fn resume_chat(&self, channel: u64, action: &str) -> Result<()> {
         let user = self.user()?;
         let snapshot = self.snapshot(user, channel)?;
         if self.user()? != user {
@@ -241,39 +253,24 @@ impl Shared {
         let mut slot = self.lock();
         let account = self.open(&mut slot, user)?;
         let mut next = account.state.clone();
-        // Members that changed since the menu was drawn are reviewed as a
-        // send would review them, not resumed.
-        if next.review_membership(&id, snapshot.clone()) {
-            account.save(next)?;
-            drop(slot);
-            return self.members_checked(user, channel, Err(MEMBERS_CHANGED));
-        }
         next.resume(user, &id, snapshot, action)?;
         self.messaging
             .set_protected(user, channel, true)
-            .map_err(|_| "Cannot protect this conversation")?;
-        account.save(next)?;
-        Ok(String::new())
-    }
-
-    /// A send or Resume that found the group's members changed has saved
-    /// the review; the open menu then lists the members as they are now.
-    pub(super) fn members_checked<T>(&self, user: u64, channel: u64, result: Result<T>) -> Result<T> {
-        if matches!(result, Err(MEMBERS_CHANGED)) {
-            let _ = self.refresh_channel_meta(user, channel);
-        }
-        result
+            .map_err(|_| "ProtonnCord could not protect this conversation")?;
+        account.save(next)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use menu::{Item, View};
     const USER: u64 = 1250000000000000001;
     const BOB: &str = "1250000000000000002";
     const CAROL: &str = "1250000000000000003";
     const DAN: &str = "1250000000000000004";
     const CHAT: &str = "1250000000000000005";
+    const EVE: &str = "1250000000000000006";
 
     fn group(ids: &[&str]) -> Snapshot {
         Snapshot {
@@ -291,195 +288,204 @@ mod tests {
         state.verify(id, &key.fingerprint).unwrap();
     }
 
-    fn menu(state: &State, ids: &[&str], page: usize) -> Vec<OwnedItem> {
-        let meta = ChannelMeta {
+    fn members(ids: &[&str]) -> ChannelMeta {
+        ChannelMeta {
             name: None,
             group: true,
             participants: ids.iter().map(|&id| Participant { id: id.into(), name: id.into() }).collect(),
-        };
-        Shared::composer_rows(Some((USER, state)), CHAT, Some(&meta), state.channel_status(CHAT), String::new(), page)
+        }
+    }
+
+    /// The group's menu, each row as its title and control.
+    fn menu(state: &State, ids: &[&str]) -> Vec<String> {
+        View { user: USER, state, channel: CHAT, members: Some(&members(ids)), lacking: false, shared: false }
+            .rows()
+            .iter()
+            .map(|row| match row {
+                Item::Text { title } => title.clone(),
+                Item::Section { title } => format!("# {title}"),
+                Item::Button { title, label, .. } => format!("{title} [{label}]"),
+                Item::Switch { title, checked, .. } => format!("{title} ({})", if *checked { "on" } else { "off" }),
+            })
+            .collect()
+    }
+
+    fn selected(state: &State) -> Vec<&str> {
+        state.conversations[CHAT].selected_recipients.iter().map(|to| to.user_id.as_str()).collect()
+    }
+
+    /// A new key of `id`'s is posted.
+    fn replace_key(state: &mut State, id: &str) -> String {
+        let now = pcem::now();
+        let key = identity().public(id).unwrap();
+        state.observe_announcement(key.clone(), now, now + 100, now);
+        key.fingerprint
     }
 
     #[test]
-    fn leave_out_stays_with_each_selected_members_verify_button_across_pages() {
-        const EVE: &str = "1250000000000000006";
-        const FRAN: &str = "1250000000000000007";
-        let ids = [BOB, CAROL, DAN, EVE, FRAN];
+    fn the_lock_is_green_while_messages_are_encrypted_and_says_for_how_many() {
         let mut state = State::new(identity());
-        for id in ids {
+        trust(&mut state, BOB);
+        state.enable_chat(CHAT, group(&[BOB, CAROL])).unwrap();
+        let face = |state: &State| menu::lock_face(state, CHAT, state.channel_status(CHAT));
+        assert_eq!(face(&state), (COMPOSER_ACTIVE, "Encrypted for 1 of 2".into()));
+        trust(&mut state, CAROL);
+        state.change_recipient(CHAT, group(&[BOB, CAROL]), CAROL, true).unwrap();
+        assert_eq!(face(&state), (COMPOSER_ACTIVE, "Encrypted".into()));
+        state.pause(CHAT).unwrap();
+        assert_eq!(face(&state), (COMPOSER_WARNING, "Paused".into()));
+        assert_eq!(menu::lock_face(&state, "", ChannelStatus::Off).0, COMPOSER_NEUTRAL);
+    }
+
+    #[test]
+    fn a_groups_menu_has_a_switch_for_each_member_and_keys_to_verify_first() {
+        let ids = [BOB, CAROL, DAN, EVE];
+        let mut state = State::new(identity());
+        for id in [BOB, CAROL, DAN] {
             trust(&mut state, id);
         }
-        state.configure(CHAT, group(&ids), &[BOB.into(), CAROL.into(), FRAN.into()]).unwrap();
-        let now = pcem::now();
-        for id in ids {
-            state.observe_announcement(identity().public(id).unwrap(), now, now + 100, now);
+        // Off, there is nothing to do but turn it on, or verify a new key.
+        assert_eq!(menu(&state, &ids), ["Encrypt (off)"]);
+        let fresh = replace_key(&mut state, EVE);
+        assert_eq!(menu(&state, &ids), ["Encrypt (off)".to_owned(), "# Recipients".into(), format!("{EVE} [Verify]")]);
+        state.verify(EVE, &fresh).unwrap();
+        state.configure(CHAT, group(&ids), &[BOB.into(), CAROL.into()]).unwrap();
+        replace_key(&mut state, CAROL);
+        state.trusted_peers.remove(EVE);
+        assert_eq!(menu(&state, &ids), [
+            "Encrypt (on)".to_owned(),
+            "# Recipients".into(),
+            format!("{CAROL} · new key [Verify]"),
+            format!("{CAROL} [Leave out]"),
+            format!("{BOB} (on)"),
+            format!("{DAN} (off)"),
+            format!("{EVE} · no key"),
+        ]);
+        // Every group fits in one menu, whatever is asked about its members.
+        let many: Vec<String> = (0..pcem::MAX_RECIPIENTS).map(|n| (1250000000000000100 + n as u64).to_string()).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for id in &many {
+            trust(&mut state, id);
         }
-        for (page, expected) in [(0, vec![BOB, CAROL]), (1, vec![FRAN])] {
-            let rows = menu(&state, &ids, page);
-            let mut offered = Vec::new();
-            for (index, row) in rows.iter().enumerate() {
-                if let OwnedItem::Button { id, .. } = row && let Some(peer) = id.strip_prefix("leave:") {
-                    assert!(matches!(&rows[index - 1], OwnedItem::Button { id, .. }
-                        if verify_target(id).is_some_and(|(user, _)| user == peer)));
-                    offered.push(peer);
-                }
-            }
-            assert_eq!(offered, expected);
-            assert!(rows.iter().any(|r| matches!(r, OwnedItem::Section { title }
-                if title == "Recipients · 3 of 5 selected")));
+        state.configure(CHAT, group(&many), &group(&many).participant_user_ids).unwrap();
+        for id in &many {
+            replace_key(&mut state, id);
         }
+        assert!(menu(&state, &many).len() <= 60);
     }
 
     #[test]
-    fn the_only_recipient_cannot_be_left_out_until_someone_else_is_chosen() {
-        let mut state = State::new(identity());
+    fn someone_always_stays_able_to_read() {
         let ids = [BOB, CAROL];
+        let mut state = State::new(identity());
         trust(&mut state, BOB);
         trust(&mut state, CAROL);
         state.configure(CHAT, group(&ids), &[BOB.into()]).unwrap();
-        // One row for Bob: tagged while verified, Verify alone with a new key.
-        let only = |state: &State, verified: bool| {
-            let rows = menu(state, &ids, 0);
-            assert_eq!(
-                rows.iter().any(|r| matches!(r, OwnedItem::Text { title, subtitle }
-                    if *title == format!("{BOB} · only recipient") && !subtitle.is_empty())),
-                verified
-            );
-            assert_eq!(
-                rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. }
-                    if verify_target(id).is_some_and(|(user, _)| user == BOB))),
-                !verified
-            );
-            assert_eq!(rows.iter().filter(|r| match r {
-                OwnedItem::Text { title, .. } | OwnedItem::Button { title, .. } | OwnedItem::Switch { title, .. } => {
-                    title.starts_with(BOB)
-                }
-                OwnedItem::Section { .. } => false,
-            }).count(), 1);
-            assert!(!rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("leave:"))));
-            assert!(!rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, .. } if id == &format!("recipient:{BOB}"))));
-            assert!(rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, checked: false, .. }
-                if id == &format!("recipient:{CAROL}"))));
-        };
-        only(&state, true);
-        let now = pcem::now();
-        state.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
-        only(&state, false);
+        assert!(state.change_recipient(CHAT, group(&ids), BOB, false).is_err());
+        assert_eq!(selected(&state), [BOB]);
+        // Nor is the last one offered to be left out for a new key.
+        replace_key(&mut state, BOB);
+        assert!(!menu(&state, &ids).iter().any(|row| row.contains("Leave out")));
         state.change_recipient(CHAT, group(&ids), CAROL, true).unwrap();
-        assert!(menu(&state, &ids, 0).iter().any(|r| matches!(r, OwnedItem::Button { id, .. }
-            if id == &format!("leave:{BOB}"))));
-        state.change_recipient(CHAT, group(&ids), BOB, false).unwrap();
-        assert_ne!(state.channel_status(CHAT), ChannelStatus::On);
-        let rows = menu(&state, &ids, 0);
-        assert!(rows.iter().any(|r| matches!(r, OwnedItem::Switch { id, subtitle, checked: true, .. }
-            if id == "encrypt" && subtitle == "Review recipients, then resume")));
-        assert!(rows.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("resume:"))));
+        assert!(menu(&state, &ids).contains(&format!("{BOB} [Leave out]")));
     }
 
     #[test]
-    fn a_paused_group_needs_the_current_members_before_offering_resume() {
+    fn verifying_a_new_key_is_all_it_takes_to_send_again_wherever_it_was_waited_for() {
+        const OTHER: &str = "1250000000000000009";
         let mut state = State::new(identity());
-        trust(&mut state, BOB);
-        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into()]).unwrap();
-        state.pause(CHAT).unwrap();
-        let stale = menu(&state, &[BOB, DAN], 0);
-        assert!(stale.iter().any(|r| matches!(r, OwnedItem::Text { title, .. } if title == "Checking members…")));
-        assert!(!stale.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("resume:"))));
-        let current = menu(&state, &[BOB, CAROL], 0);
-        assert!(current.iter().any(|r| matches!(r, OwnedItem::Switch { id, subtitle, checked: true, .. }
-            if id == "encrypt" && subtitle == "Paused")));
-        assert!(current.iter().any(|r| matches!(r, OwnedItem::Button { id, .. } if id.starts_with("resume:"))));
+        for id in [BOB, CAROL] {
+            trust(&mut state, id);
+        }
+        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into(), CAROL.into()]).unwrap();
+        let dm = Snapshot { kind: Kind::Dm, participant_user_ids: vec![BOB.into()] };
+        state.configure(OTHER, dm.clone(), &dm.participant_user_ids).unwrap();
+        let verify = |state: &mut State, id: &str, key: &str| {
+            state.verify(id, key).unwrap();
+            state.key_verified(id);
+        };
+        let key = replace_key(&mut state, BOB);
+        assert_eq!(state.blocked_reason(OTHER), "Verify their key");
+        assert_eq!(state.blocked_reason(CHAT), "Verify a member's key");
+        // In a chat with two new keys, both.
+        let mut both = state.clone();
+        let carols = replace_key(&mut both, CAROL);
+        verify(&mut both, BOB, &key);
+        assert_eq!((both.channel_status(OTHER), both.channel_status(CHAT) == ChannelStatus::On), (ChannelStatus::On, false));
+        verify(&mut both, CAROL, &carols);
+        assert_eq!(both.channel_status(CHAT), ChannelStatus::On);
+        // What else holds a chat back still does.
+        let mut paused = state.clone();
+        paused.conversations.get_mut(CHAT).unwrap().paused = true;
+        verify(&mut paused, BOB, &key);
+        assert_ne!(paused.channel_status(CHAT), ChannelStatus::On);
+        assert_eq!(paused.blocked_reason(CHAT), "Paused");
+        let mut own = state.clone();
+        own.replace_identity(identity(), &USER.to_string(), pcem::now()).unwrap();
+        verify(&mut own, BOB, &key);
+        assert_eq!((own.channel_status(CHAT), own.blocked_reason(CHAT)), (ChannelStatus::NeedsReview, "Share your new key"));
+        assert!(own.resume_id(USER, CHAT).is_none());
+        assert!(own.own_key_shared(CHAT));
+        assert_eq!((own.channel_status(CHAT), own.channel_status(OTHER)), (ChannelStatus::On, ChannelStatus::NeedsReview));
+        own.validate(&USER.to_string()).unwrap();
     }
 
     #[test]
-    fn changes_keep_exclusions_and_require_review_even_after_toggling() {
+    fn a_group_goes_on_when_its_members_change_without_a_newcomer_reading_it() {
         let mut state = State::new(identity());
         for peer in [BOB, CAROL, DAN] {
             trust(&mut state, peer);
         }
-        let original = group(&[BOB, CAROL]);
-        let current = group(&[BOB, CAROL, DAN]);
-        state.configure(CHAT, original.clone(), &[BOB.into()]).unwrap();
-        assert!(state.review_membership(CHAT, current.clone()));
-        assert!(!state.review_membership(CHAT, current.clone()));
-        assert_eq!(state.selected(CHAT).unwrap().len(), 1);
-        assert_eq!(state.selected(CHAT).unwrap()[0].user_id, BOB);
-        let stale = state.resume_id(USER, CHAT).unwrap();
-        assert!(stale.len() <= 64 && stale.bytes().all(|b| b.is_ascii_graphic()));
-        assert!(state.resume(USER, CHAT, original, &stale).is_err());
-        state.change_recipient(CHAT, current.clone(), DAN, true).unwrap();
-        assert!(state.resume(USER, CHAT, current.clone(), &stale).is_err());
-        let action = state.resume_id(USER, CHAT).unwrap();
-        assert!(state.resume(USER + 1, CHAT, current.clone(), &action).is_err());
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::NeedsReview);
-        state.resume(USER, CHAT, current.clone(), &action).unwrap();
+        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into(), CAROL.into()]).unwrap();
+        assert!(!state.follow_members(CHAT, group(&[BOB, CAROL])));
+        assert!(state.follow_members(CHAT, group(&[BOB, DAN])));
+        assert_eq!(selected(&state), [BOB]);
         assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
-        assert!(state.resume(USER, CHAT, current, &action).is_err());
-        state.validate(&USER.to_string()).unwrap();
-    }
-
-    #[test]
-    fn last_selected_member_leaving_never_substitutes_another_recipient() {
-        let mut state = State::new(identity());
-        trust(&mut state, BOB);
-        trust(&mut state, CAROL);
-        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into()]).unwrap();
-        let current = group(&[CAROL]);
-        assert!(state.review_membership(CHAT, current.clone()));
-        assert!(state.conversations[CHAT].protected());
-        assert!(state.selected(CHAT).is_none());
+        // The last recipient left: nobody takes their place.
+        assert!(state.follow_members(CHAT, group(&[DAN])));
+        assert!(selected(&state).is_empty() && state.conversations[CHAT].protected());
+        assert_eq!((state.channel_status(CHAT), state.blocked_reason(CHAT)), (ChannelStatus::Unverified, "No recipients"));
         assert!(state.resume_id(USER, CHAT).is_none());
         state.validate(&USER.to_string()).unwrap();
-        state.change_recipient(CHAT, current.clone(), CAROL, true).unwrap();
-        assert!(state.change_recipient(CHAT, current.clone(), CAROL, false).is_err());
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::NeedsReview);
-        let action = state.resume_id(USER, CHAT).unwrap();
-        state.resume(USER, CHAT, current, &action).unwrap();
+        state.change_recipient(CHAT, group(&[DAN]), DAN, true).unwrap();
         assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
     }
 
     #[test]
-    fn members_without_keys_are_left_out_by_switch_and_only_resume_sends() {
+    fn a_review_of_members_an_earlier_version_asked_for_is_over() {
+        let mut state = State::new(identity());
+        trust(&mut state, BOB);
+        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into()]).unwrap();
+        let mut saved = serde_json::to_value(&state).unwrap();
+        saved["conversations"][CHAT]["reviewRequired"] = "participant_changed".into();
+        saved["conversations"][CHAT]["previousMembers"] = serde_json::json!([BOB, DAN]);
+        let mut state: State = serde_json::from_value(saved).unwrap();
+        state.validate(&USER.to_string()).unwrap();
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+        // One that was off is protected as it was, and on.
+        state.conversations.get_mut(CHAT).unwrap().enabled = false;
+        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+        assert!(state.follow_members(CHAT, group(&[BOB])));
+        assert!(state.conversations[CHAT].enabled && state.conversations[CHAT].review_required.is_none());
+    }
+
+    #[test]
+    fn leaving_out_who_has_no_key_is_all_it_takes_to_send() {
         let mut state = State::new(identity());
         let current = group(&[BOB, CAROL]);
-        state
-            .configure(CHAT, current.clone(), &[BOB.into(), CAROL.into()])
-            .unwrap();
+        state.configure(CHAT, current.clone(), &[BOB.into(), CAROL.into()]).unwrap();
         trust(&mut state, BOB);
         assert_eq!(state.channel_status(CHAT), ChannelStatus::Unverified);
+        assert_eq!(state.blocked_reason(CHAT), "Waiting for a member's key");
         assert!(state.resume_id(USER, CHAT).is_none());
         state.change_recipient(CHAT, current.clone(), CAROL, false).unwrap();
-        // Leaving Carol out does not resume sending by itself.
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::Unverified);
-        assert_eq!(state.resume_tag(CHAT), "Recipients changed");
-        let action = state.resume_id(USER, CHAT).unwrap();
-        state.resume(USER, CHAT, current.clone(), &action).unwrap();
         assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
         assert!(state.change_recipient(CHAT, current.clone(), CAROL, true).is_err());
+        // A choice made while it is off does not turn it on.
         state.conversations.get_mut(CHAT).unwrap().enabled = false;
         trust(&mut state, CAROL);
         state.change_recipient(CHAT, current, CAROL, true).unwrap();
         assert_eq!(state.channel_status(CHAT), ChannelStatus::Off);
-    }
-
-    #[test]
-    fn a_replacement_key_requires_a_new_review_even_after_verification() {
-        let mut state = State::new(identity());
-        trust(&mut state, BOB);
-        let current = group(&[BOB]);
-        state.configure(CHAT, current.clone(), &[BOB.into()]).unwrap();
-        state.conversations.get_mut(CHAT).unwrap().review_required = Some(Review::LocalIdentityChanged);
-        let stale = state.resume_id(USER, CHAT).unwrap();
-        let now = pcem::now();
-        let key = identity().public(BOB).unwrap();
-        state.observe_announcement(key.clone(), now, now + 100, now);
-        assert!(state.resume_id(USER, CHAT).is_none());
-        state.verify(BOB, &key.fingerprint).unwrap();
-        assert!(state.resume(USER, CHAT, current.clone(), &stale).is_err());
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::Unverified);
-        let fresh = state.resume_id(USER, CHAT).unwrap();
-        state.resume(USER, CHAT, current, &fresh).unwrap();
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
     }
 
     #[test]
@@ -492,6 +498,15 @@ mod tests {
             state.enable_chat(CHAT, snapshot.clone()).unwrap();
             assert_eq!(state.channel_status(CHAT), ChannelStatus::Unverified);
             assert!(state.resume_id(USER, CHAT).is_none());
+            // Its key on a card is noted once, and the lock then asks for it
+            // to be verified.
+            let mut seen = state.clone();
+            assert!(seen.waits_for_key(CHAT, BOB) && !seen.waits_for_key(CHAT, DAN) && !seen.waits_for_key("1", BOB));
+            let now = pcem::now();
+            seen.observe_announcement(identity().public(BOB).unwrap(), now, now, now);
+            assert!(!seen.waits_for_key(CHAT, BOB));
+            assert!(seen.blocked_reason(CHAT).starts_with("Verify "));
+            assert!(state.blocked_reason(CHAT).starts_with("Waiting for "));
             let chat = &state.conversations[CHAT];
             assert!(chat.protected());
             let selected: Vec<_> = chat.selected_recipients.iter().map(|r| r.user_id.clone()).collect();
@@ -500,47 +515,25 @@ mod tests {
     }
 
     #[test]
-    fn re_enabling_keeps_exclusions_and_waits_for_review_after_a_join() {
+    fn turned_on_again_a_group_keeps_who_was_left_out_and_never_adds_anyone() {
         let mut state = State::new(identity());
         for id in [BOB, CAROL, DAN] {
             trust(&mut state, id);
         }
-        let old = group(&[BOB, CAROL]);
-        state.configure(CHAT, old.clone(), &[BOB.into()]).unwrap();
-        state.conversations.get_mut(CHAT).unwrap().enabled = false;
-        state.enable_chat(CHAT, old).unwrap();
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
-        assert_eq!(state.selected(CHAT).unwrap().len(), 1);
-        state.conversations.get_mut(CHAT).unwrap().enabled = false;
-        let now = group(&[BOB, CAROL, DAN]);
-        state.enable_chat(CHAT, now.clone()).unwrap();
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::NeedsReview);
-        assert!(state.enable_chat(CHAT, now.clone()).is_err());
-        assert_eq!(state.resume_tag(CHAT), "Members changed");
-        let action = state.resume_id(USER, CHAT).unwrap();
-        state.resume(USER, CHAT, now, &action).unwrap();
-        let selected: Vec<_> = state.selected(CHAT).unwrap().into_iter().map(|r| r.user_id).collect();
-        assert_eq!(selected, [BOB]);
-        state.validate(&USER.to_string()).unwrap();
-    }
-
-    #[test]
-    fn re_enabling_never_replaces_the_last_recipient_who_left() {
-        let mut state = State::new(identity());
-        trust(&mut state, BOB);
-        state.enable_chat(CHAT, group(&[BOB, CAROL])).unwrap();
-        assert_eq!(state.selected(CHAT).unwrap().len(), 1);
-        trust(&mut state, CAROL);
-        for _ in 0..2 {
-            let chat = state.conversations.get_mut(CHAT).unwrap();
-            chat.enabled = false;
-            chat.review_required = None;
+        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into()]).unwrap();
+        let mut again = |now: &[&str]| {
+            state.conversations.get_mut(CHAT).unwrap().enabled = false;
+            state.enable_chat(CHAT, group(now)).unwrap();
+            // On already: nothing changes.
             state.enable_chat(CHAT, group(&[CAROL])).unwrap();
-            assert!(state.conversations[CHAT].protected());
-            assert_eq!(state.channel_status(CHAT), ChannelStatus::NeedsReview);
-            assert!(state.resume_id(USER, CHAT).is_none());
-            assert!(state.conversations[CHAT].selected_recipients.is_empty());
             state.validate(&USER.to_string()).unwrap();
+            (state.channel_status(CHAT), selected(&state).join(" "))
+        };
+        assert_eq!(again(&[BOB, CAROL]), (ChannelStatus::On, BOB.into()));
+        assert_eq!(again(&[BOB, CAROL, DAN]), (ChannelStatus::On, BOB.into()));
+        // The one recipient left: someone has to be chosen.
+        for _ in 0..2 {
+            assert_eq!(again(&[CAROL]), (ChannelStatus::Unverified, String::new()));
         }
     }
 
@@ -578,49 +571,16 @@ mod tests {
     }
 
     #[test]
-    fn switches_keep_working_when_an_off_groups_members_changed() {
-        let mut state = State::new(identity());
-        for peer in [BOB, CAROL, DAN] {
-            trust(&mut state, peer);
-        }
-        state.configure(CHAT, group(&[BOB, CAROL]), &[BOB.into()]).unwrap();
-        // As turning encryption off leaves it: the selection kept, unprotected.
-        state.conversations.get_mut(CHAT).unwrap().enabled = false;
-        let selected = |state: &State| -> Vec<String> {
-            state.conversations[CHAT].selected_recipients.iter().map(|r| r.user_id.clone()).collect()
-        };
-        let current = group(&[BOB, CAROL, DAN]);
-        assert!(!state.review_membership(CHAT, current.clone()));
-        state.change_recipient(CHAT, current.clone(), CAROL, true).unwrap();
-        assert!(state.conversations[CHAT].snapshot == current);
-        assert_eq!(selected(&state), [BOB, CAROL]);
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::Off);
-        // That explicit choice was made against the current roster. Turning
-        // encryption back on keeps it, without adding Dan by default.
-        let mut enabled = state.clone();
-        enabled.enable_chat(CHAT, current).unwrap();
-        assert_eq!(enabled.channel_status(CHAT), ChannelStatus::On);
-        assert_eq!(selected(&enabled), [BOB, CAROL]);
-        // Bob left: he drops out, and Dan, never chosen, stays out.
-        state.change_recipient(CHAT, group(&[CAROL, DAN]), CAROL, true).unwrap();
-        assert_eq!(selected(&state), [CAROL]);
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::Off);
-        state.validate(&USER.to_string()).unwrap();
-    }
-
-    #[test]
-    fn a_pause_keeps_protection_is_no_key_problem_and_only_resume_ends_it() {
+    fn a_paused_chat_stays_protected_until_resume() {
         let mut state = State::new(identity());
         trust(&mut state, BOB);
         trust(&mut state, CAROL);
         let current = group(&[BOB, CAROL]);
         state.configure(CHAT, current.clone(), &[BOB.into(), CAROL.into()]).unwrap();
         state.pause(CHAT).unwrap();
-        assert!(state.pause(CHAT).is_err());
         assert!(state.conversations[CHAT].protected());
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::Paused);
-        assert_eq!(state.blocked_reason(CHAT), "Sending is paused. Resume it from the lock");
-        assert_eq!(state.resume_tag(CHAT), "Paused");
+        assert_eq!((state.channel_status(CHAT), state.blocked_reason(CHAT)), (ChannelStatus::Paused, "Paused"));
+        assert!(menu(&state, &[BOB, CAROL]).contains(&"Paused [Resume]".to_owned()));
         // Leaving someone out keeps it paused.
         state.change_recipient(CHAT, current.clone(), CAROL, false).unwrap();
         assert_eq!(state.channel_status(CHAT), ChannelStatus::Paused);
@@ -628,50 +588,26 @@ mod tests {
         // sends, as a review.
         let saved = serde_json::to_value(&state).unwrap();
         assert_eq!(saved["conversations"][CHAT]["paused"], true);
-        let restored: State = serde_json::from_value(saved.clone()).unwrap();
+        let restored: State = serde_json::from_value(saved).unwrap();
         assert_eq!(restored.channel_status(CHAT), ChannelStatus::Paused);
-        let mut older = saved;
-        older["conversations"][CHAT].as_object_mut().unwrap().remove("paused");
-        let older: State = serde_json::from_value(older).unwrap();
-        assert_eq!(older.channel_status(CHAT), ChannelStatus::Unverified);
-        // A key that changes during a pause shows as a key problem.
-        let mut changed = state.clone();
-        let now = pcem::now();
-        let key = identity().public(BOB).unwrap();
-        changed.observe_announcement(key.clone(), now, now + 100, now);
-        assert_eq!(changed.channel_status(CHAT), ChannelStatus::Unverified);
-        assert_eq!(changed.blocked_reason(CHAT), "A selected key changed. Compare fingerprints before verifying");
-        assert!(changed.resume_id(USER, CHAT).is_none());
-        changed.verify(BOB, &key.fingerprint).unwrap();
-        assert_eq!(changed.channel_status(CHAT), ChannelStatus::Unverified);
-        assert_eq!(changed.resume_tag(CHAT), "Keys changed");
+        // Resume is bound to who asked and what was shown.
         let action = state.resume_id(USER, CHAT).unwrap();
+        assert!(action.len() <= 64 && action.bytes().all(|b| b.is_ascii_graphic()));
+        assert!(state.resume(USER + 1, CHAT, current.clone(), &action).is_err());
+        let mut changed = state.clone();
+        let key = replace_key(&mut changed, BOB);
+        assert!(changed.resume_id(USER, CHAT).is_none());
+        changed.verify(BOB, &key).unwrap();
+        changed.key_verified(BOB);
+        assert!(changed.resume(USER, CHAT, current.clone(), &action).is_err());
+        assert_ne!(changed.channel_status(CHAT), ChannelStatus::On);
+        // Who left meanwhile is no recipient any more.
+        state.resume(USER, CHAT, group(&[BOB, DAN]), &action).unwrap();
+        assert_eq!((state.channel_status(CHAT), selected(&state)), (ChannelStatus::On, vec![BOB]));
+        // A second click changes nothing.
         state.resume(USER, CHAT, current, &action).unwrap();
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
+        assert_eq!(selected(&state), [BOB]);
         // A chat that is not paused is written as before.
         assert!(serde_json::to_value(&state).unwrap()["conversations"][CHAT].get("paused").is_none());
-    }
-
-    #[test]
-    fn a_chosen_member_with_a_new_key_can_be_left_out_instead_of_verified() {
-        let mut state = State::new(identity());
-        trust(&mut state, BOB);
-        trust(&mut state, CAROL);
-        let current = group(&[BOB, CAROL]);
-        state.configure(CHAT, current.clone(), &[BOB.into(), CAROL.into()]).unwrap();
-        let now = pcem::now();
-        state.observe_announcement(identity().public(BOB).unwrap(), now, now + 100, now);
-        // Bob's new key waits for verification, which the menu offers on his
-        // row, and Leave out on the row under it.
-        assert!(state.candidate(BOB).is_some());
-        assert!(state.resume_id(USER, CHAT).is_none());
-        state.change_recipient(CHAT, current.clone(), BOB, false).unwrap();
-        // Leaving him out does not resume by itself; Resume sends to Carol alone.
-        assert_ne!(state.channel_status(CHAT), ChannelStatus::On);
-        let action = state.resume_id(USER, CHAT).unwrap();
-        state.resume(USER, CHAT, current, &action).unwrap();
-        assert_eq!(state.channel_status(CHAT), ChannelStatus::On);
-        let selected: Vec<_> = state.selected(CHAT).unwrap().iter().map(|r| r.user_id.clone()).collect();
-        assert_eq!(selected, [CAROL]);
     }
 }

@@ -16,8 +16,10 @@
 //! of its own (`Lane`), in order, and never hold up Phoenix or the host.
 //! Unloading a plugin removes its surfaces and images.
 //!
-//! The host's own questions (`ask.rs`) are drawn the same way, over every
-//! plugin's surfaces, which are gone while one shows.
+//! The host's own dialogs (`dialog.rs`) are drawn the same way: its
+//! questions (`ask.rs`) and the windows it shows for plugins
+//! (`plugin_window.rs`). One shows at a time, and plugins' surfaces are gone
+//! meanwhile.
 
 use crate::log;
 use protoncord_phoenix_api::{
@@ -47,18 +49,25 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Input::KeyboardAndMouse::{
+            GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        },
         WindowsAndMessaging::*,
     },
 };
 
 mod ask;
+mod dialog;
 mod faces;
 mod measure;
 mod paint;
+mod plugin_window;
+mod text;
 
 pub(crate) use ask::{Answer, Question, ask};
 pub(crate) use measure::edges as text_edges;
+pub(crate) use plugin_window::{ask_for_text, show as show_text};
+pub(crate) use text::{Mark, runs as marked_runs};
 
 /// What a plugin's handler is given: the event's kind, the surface's name
 /// (a shortcut's ID for `protoncord.shortcuts`) and its JSON.
@@ -68,6 +77,27 @@ pub(crate) type Handler = Arc<dyn Fn(u32, &str, &str) + Send + Sync>;
 const MOST_WAITING: usize = 256;
 /// Not in `WindowsAndMessaging`.
 const WM_MOUSELEAVE: u32 = 0x02a3;
+const WM_IME_STARTCOMPOSITION: u32 = 0x010d;
+/// The left button, among the buttons a mouse message says are down.
+const MK_LBUTTON: usize = 0x0001;
+
+/// The first of the host's own owners of surfaces, above any plugin's: a
+/// plugin's window has one of them, each more than the last, and the host's
+/// question the last of all.
+const WINDOWS: u64 = u64::MAX - (1 << 32);
+/// The left button was let go. Only the host's own surfaces are told, which
+/// also hear of the mouse outside them while it is down.
+const EVENT_RELEASED: u32 = u32::MAX;
+
+/// The mouse's pointer over a surface of the host's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pointer {
+    #[default]
+    Arrow,
+    Hand,
+    /// Over text that can be typed in or selected.
+    Text,
+}
 
 /// A plugin's events, told on a thread of its own, in order. Dropping it
 /// ends the thread once what is waiting has been told.
@@ -246,7 +276,7 @@ pub(crate) enum Shape {
     Rect { area: [f32; 4], radius: f32 },
     Ellipse { centre: [f32; 2], radii: [f32; 2] },
     Line { from: [f32; 2], to: [f32; 2] },
-    Text { text: String, area: [f32; 4], size: f32, weight: u32, align: u8, valign: u8, wrap: bool, font: Font },
+    Text { text: String, area: [f32; 4], size: f32, weight: u32, italic: bool, align: u8, valign: u8, wrap: bool, font: Font },
     Image { id: u32, area: [f32; 4], source: Option<[f32; 4]>, radius: f32 },
 }
 
@@ -359,6 +389,7 @@ fn parse_command(value: &Value) -> Result<Command, String> {
             area: numbers(object, "box", 2)?,
             size,
             weight: weight as u32,
+            italic: false,
             align: alignment(object, "align")?,
             valign: alignment(object, "valign")?,
             wrap,
@@ -433,6 +464,17 @@ struct Surface {
     placement: Placement,
     drawing: Arc<Vec<Command>>,
     version: u64,
+    pointer: Pointer,
+    /// The foot of the caret, where text is typed: an input method composes
+    /// there.
+    caret: Option<(f32, f32)>,
+}
+
+impl Surface {
+    fn new(owner: u64, name: &str, placement: Placement, version: u64) -> Self {
+        let name = name.to_owned();
+        Self { owner, name, placement, drawing: Arc::default(), version, pointer: Pointer::Arrow, caret: None }
+    }
 }
 
 #[derive(Default)]
@@ -486,7 +528,7 @@ pub(crate) fn show(owner: u64, name: &str, placement: &str) -> Status {
             return CONFLICT;
         }
         state.next_version = version;
-        state.surfaces.push(Surface { owner, name: name.to_owned(), placement, drawing: Arc::default(), version });
+        state.surfaces.push(Surface::new(owner, name, placement, version));
         log("overlay", "INFO", &format!("a plugin showed the surface \"{name}\""));
         OK
     });
@@ -531,7 +573,7 @@ fn put(owner: u64, name: &str, placement: Placement) {
         None => {
             state.next_version += 1;
             let version = state.next_version;
-            state.surfaces.push(Surface { owner, name: name.to_owned(), placement, drawing: Arc::default(), version });
+            state.surfaces.push(Surface::new(owner, name, placement, version));
         }
     });
     wake();
@@ -548,6 +590,45 @@ fn put_drawing(owner: u64, name: &str, drawing: Vec<Command>) {
         }
     });
     wake();
+}
+
+/// Sets the pointer and the caret's place on a surface of the host's own.
+fn put_hints(owner: u64, name: &str, pointer: Pointer, caret: Option<(f32, f32)>) {
+    with_state(|state| {
+        if let Some(surface) = state.surfaces.iter_mut().find(|surface| surface.owner == owner && surface.name == name) {
+            (surface.pointer, surface.caret) = (pointer, caret);
+        }
+    });
+}
+
+/// Gives a surface of the host's own a picture to draw.
+fn put_picture(owner: u64, id: u32, picture: Picture) {
+    with_state(|state| {
+        state.images.insert((owner, id), Arc::new(picture));
+        state.images_version += 1;
+    });
+}
+
+/// Whose surfaces are shown alone, while the host shows a dialog: its
+/// question's, else those of the plugin's window opened last.
+fn front(state: &State) -> Option<u64> {
+    state.surfaces.iter().map(|surface| surface.owner).filter(|&owner| owner >= WINDOWS).max()
+}
+
+/// Whether another of the host's dialogs is over the one of `owner`.
+fn covered(owner: u64) -> bool {
+    with_state(|state| front(state) > Some(owner))
+}
+
+/// Whether any dialog of the host's is there.
+fn showing() -> bool {
+    with_state(|state| front(state).is_some())
+}
+
+/// What a surface is called in the log: a plugin's window can have what the
+/// user reads in its title.
+fn called(owner: u64, name: &str) -> &str {
+    if (WINDOWS..ask::HOST).contains(&owner) { "a plugin's window" } else { name }
 }
 
 pub(crate) fn hide(owner: u64, name: &str) -> Status {
@@ -633,7 +714,7 @@ pub(crate) fn revoke(owner: u64) {
     });
     drop(lane);
     if removed {
-        if owner != ask::HOST {
+        if owner < WINDOWS {
             log("overlay", "INFO", "a plugin's surfaces were removed as it unloaded");
         }
         wake();
@@ -729,6 +810,10 @@ struct Live {
     shown: bool,
     tracking: bool,
     last_move: Option<Instant>,
+    pointer: Pointer,
+    caret: Option<(f32, f32)>,
+    /// The first half of a character typed that has two.
+    high: Option<u16>,
 }
 
 /// A surface's pixels: a top-down 32-bit DIB in a memory DC.
@@ -842,9 +927,14 @@ fn run() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reconcile(&mut painter)));
             continue;
         }
+        // A key pressed with Ctrl types nothing. Windows knows only of a real
+        // Ctrl, not of one a test holds.
+        let types = !crate::test_input::modifier(crate::shortcuts::VK_CONTROL).unwrap_or(false);
         // SAFETY: a message of this thread's windows.
         unsafe {
-            TranslateMessage(&message);
+            if types {
+                TranslateMessage(&message);
+            }
             DispatchMessageW(&message);
         }
     }
@@ -857,25 +947,29 @@ struct Wanted {
     placement: Placement,
     drawing: Arc<Vec<Command>>,
     version: u64,
+    pointer: Pointer,
+    caret: Option<(f32, f32)>,
 }
 
 /// Makes the windows match the surfaces: new windows for new surfaces,
 /// none for removed ones, each placed and drawn as it is now wanted.
 fn reconcile(painter: &mut Option<paint::Painter>) {
     let (wanted, images, images_version) = with_state(|state| {
-        // While the host asks something, nothing of a plugin's is shown
-        // that could cover it or stand beside it.
-        let asking = state.surfaces.iter().any(|surface| surface.owner == ask::HOST);
+        // While the host shows a dialog, nothing else is shown that could
+        // cover it or stand beside it.
+        let front = front(state);
         let wanted: Vec<Wanted> = state
             .surfaces
             .iter()
-            .filter(|surface| !asking || surface.owner == ask::HOST)
+            .filter(|surface| front.is_none_or(|front| surface.owner == front))
             .map(|surface| Wanted {
                 owner: surface.owner,
                 name: surface.name.clone(),
                 placement: surface.placement,
                 drawing: Arc::clone(&surface.drawing),
                 version: surface.version,
+                pointer: surface.pointer,
+                caret: surface.caret,
             })
             .collect();
         (wanted, state.images.clone(), state.images_version)
@@ -932,6 +1026,7 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
             let Some(live) = lives.iter_mut().find(|live| live.owner == wanted.owner && live.name == wanted.name) else {
                 return;
             };
+            (live.pointer, live.caret) = (wanted.pointer, wanted.caret);
             let rect = if showable { place(&wanted.placement, client, scale, pointer) } else { None };
             let Some(rect) = rect else {
                 if live.shown {
@@ -997,7 +1092,7 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
                     log("overlay", "WARN", "Windows did not take a surface's pixels");
                 }
                 if live.drawn == 0 {
-                    log("overlay", "INFO", &format!("drew the surface \"{}\" at {width}x{height}", live.name));
+                    log("overlay", "INFO", &format!("drew the surface \"{}\" at {width}x{height}", called(live.owner, &live.name)));
                 }
                 live.drawn = wanted.version.max(1);
                 live.images_drawn = images_version;
@@ -1031,7 +1126,7 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
                 }
                 live.shown = true;
                 let shown = SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
-                log("overlay", "INFO", &format!("showed the surface \"{}\" ({shown} shown)", live.name));
+                log("overlay", "INFO", &format!("showed the surface \"{}\" ({shown} shown)", called(live.owner, &live.name)));
             }
         });
     }
@@ -1041,10 +1136,15 @@ fn reconcile(painter: &mut Option<paint::Painter>) {
 /// Closes a surface's window. One that has the keyboard gives it back to
 /// Phoenix's first, so that what is typed next goes where it did before:
 /// Windows does not always do so itself, with an owner of another thread.
+/// That waits for Phoenix's thread, however busy it is, so the window is out
+/// of sight by then.
 fn close(live: &Live) {
+    const AWAY: i32 = -32_000;
     // SAFETY: a window of this thread, whose input queue its owner shares.
     unsafe {
         if live.input == Input::Keyboard && GetFocus() == live.window {
+            let only_moved = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            SetWindowPos(live.window, std::ptr::null_mut(), AWAY, AWAY, 0, 0, only_moved);
             SetFocus(live.phoenix);
         }
         DestroyWindow(live.window);
@@ -1098,7 +1198,43 @@ fn create(phoenix: HWND, wanted: &Wanted) -> Option<Live> {
         shown: false,
         tracking: false,
         last_move: None,
+        pointer: wanted.pointer,
+        caret: wanted.caret,
+        high: None,
     })
+}
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(window: HWND) -> *mut core::ffi::c_void;
+    fn ImmReleaseContext(window: HWND, context: *mut core::ffi::c_void) -> i32;
+    fn ImmSetCompositionWindow(context: *mut core::ffi::c_void, form: *const CompositionForm) -> i32;
+}
+
+/// Windows' `COMPOSITIONFORM`.
+#[repr(C)]
+struct CompositionForm {
+    style: u32,
+    at: POINT,
+    area: RECT,
+}
+
+/// Has an input method show what it composes where the caret is, not in the
+/// surface's corner. Its finished text comes as characters typed.
+fn compose_at_caret(live: &Live) {
+    /// `CFS_POINT`.
+    const POINT_GIVEN: u32 = 0x0002;
+    let Some((x, y)) = live.caret else { return };
+    let at = POINT { x: (x * live.scale) as i32, y: (y * live.scale) as i32 };
+    let form = CompositionForm { style: POINT_GIVEN, at, area: RECT { left: 0, top: 0, right: 0, bottom: 0 } };
+    // SAFETY: the window's own input context, on its thread, given back.
+    unsafe {
+        let context = ImmGetContext(live.window);
+        if !context.is_null() {
+            ImmSetCompositionWindow(context, &form);
+            ImmReleaseContext(live.window, context);
+        }
+    }
 }
 
 /// A point in a surface's own pixels as the plugin's logical ones.
@@ -1131,6 +1267,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 /// What a surface's window does with a message: `None` leaves it to
 /// Windows.
 fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    // A test has the host stand in for an input method.
+    if crate::test_input::composes(message) {
+        crate::test_input::compose(window, wparam, lparam);
+        return Some(0);
+    }
     let x = i32::from(lparam as u16 as i16);
     let y = i32::from((lparam >> 16) as u16 as i16);
     LIVES.with(|lives| {
@@ -1140,6 +1281,7 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         let mut lives = lives.try_borrow_mut().ok()?;
         let live = lives.iter_mut().find(|live| live.window == window)?;
         let (owner, name) = (live.owner, live.name.clone());
+        let own = owner >= WINDOWS;
         match message {
             WM_MOUSEACTIVATE => {
                 let answer = if live.input == Input::Keyboard { MA_ACTIVATE } else { MA_NOACTIVATE };
@@ -1151,8 +1293,22 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                     WM_RBUTTONDOWN => "right",
                     _ => "middle",
                 };
-                let json = format!(r#"{{{},"button":"{button}"}}"#, point_json(live, x, y));
+                let mut json = format!(r#"{{{},"button":"{button}""#, point_json(live, x, y));
+                if own {
+                    json.push_str(&format!(",{}", modifier_json()));
+                    if message == WM_LBUTTONDOWN {
+                        // SAFETY: a window of this thread.
+                        unsafe { SetCapture(window) };
+                    }
+                }
+                json.push('}');
                 tell(owner, OVERLAY_EVENT_CLICK, &name, json);
+                Some(0)
+            }
+            WM_LBUTTONUP if own => {
+                // SAFETY: gives back what this thread's window took.
+                unsafe { ReleaseCapture() };
+                tell(owner, EVENT_RELEASED, &name, "{}".to_owned());
                 Some(0)
             }
             WM_MOUSEMOVE if live.input != Input::None => {
@@ -1169,7 +1325,8 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 // At most 30 a second.
                 if live.last_move.is_none_or(|last| last.elapsed() >= Duration::from_millis(33)) {
                     live.last_move = Some(Instant::now());
-                    tell(owner, OVERLAY_EVENT_MOVE, &name, format!("{{{}}}", point_json(live, x, y)));
+                    let held = if own && wparam & MK_LBUTTON != 0 { r#","held":true"# } else { "" };
+                    tell(owner, OVERLAY_EVENT_MOVE, &name, format!("{{{}{held}}}", point_json(live, x, y)));
                 }
                 Some(0)
             }
@@ -1195,13 +1352,31 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 Some(0)
             }
             WM_CHAR if live.input == Input::Keyboard => {
-                let unit = wparam as u16;
-                if unit < 0x20 || unit == 0x7f {
-                    return Some(0);
+                if let Some(character) = typed(&mut live.high, wparam as u16) {
+                    let text = json_text(character.encode_utf8(&mut [0; 4]));
+                    tell(owner, OVERLAY_EVENT_TEXT, &name, format!(r#"{{"text":{text}}}"#));
                 }
-                let text = String::from_utf16_lossy(&[unit]);
-                if text != "\u{fffd}" {
-                    tell(owner, OVERLAY_EVENT_TEXT, &name, format!(r#"{{"text":{}}}"#, json_text(&text)));
+                Some(0)
+            }
+            WM_IME_STARTCOMPOSITION if own => {
+                compose_at_caret(live);
+                None
+            }
+            WM_SETCURSOR if own && lparam as u32 & 0xffff == HTCLIENT => {
+                let shape = match live.pointer {
+                    Pointer::Arrow => IDC_ARROW,
+                    Pointer::Hand => IDC_HAND,
+                    Pointer::Text => IDC_IBEAM,
+                };
+                // SAFETY: one of Windows' own pointers, set for this thread.
+                unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), shape)) };
+                Some(1)
+            }
+            // Asked to close, as Alt+F4 does a window: as Escape, for the
+            // host to end what it shows. Windows would only take the window.
+            WM_CLOSE if own => {
+                if live.input == Input::Keyboard {
+                    tell(owner, OVERLAY_EVENT_KEY, &name, r#"{"key":"Escape"}"#.to_owned());
                 }
                 Some(0)
             }
@@ -1214,9 +1389,52 @@ fn handle(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
     })
 }
 
+/// The character a UTF-16 unit typed finishes, `high` holding the first half
+/// of one that has two. Control characters come from keys told of as keys.
+fn typed(high: &mut Option<u16>, unit: u16) -> Option<char> {
+    match (high.take(), unit) {
+        (_, 0xd800..=0xdbff) => {
+            *high = Some(unit);
+            None
+        }
+        (Some(first), 0xdc00..=0xdfff) => char::decode_utf16([first, unit]).next().and_then(Result::ok),
+        (_, unit) => char::from_u32(u32::from(unit)),
+    }
+    .filter(|character| !character.is_ascii_control())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_of_two_halves_are_typed_whole() {
+        let mut high = None;
+        let mut text = String::new();
+        for unit in "a\u{1f600}\u{8}\u{7f}\u{e9}".encode_utf16() {
+            text.extend(typed(&mut high, unit));
+        }
+        assert_eq!(text, "a\u{1f600}\u{e9}");
+        // Half of one by itself is nothing.
+        assert_eq!((typed(&mut high, 0xdc00), typed(&mut high, 0xd83d), typed(&mut high, 0x62)), (None, None, Some('b')));
+    }
+
+    #[test]
+    fn the_question_is_over_every_window_and_a_window_over_the_ones_before() {
+        let mut state = State::default();
+        let mut put = |owner: u64| {
+            state.surfaces.push(Surface::new(owner, "surface", parse_placement("{}").unwrap(), 1));
+            front(&state)
+        };
+        assert_eq!(put(7), None);
+        assert_eq!(put(WINDOWS + 1), Some(WINDOWS + 1));
+        assert_eq!(put(WINDOWS + 2), Some(WINDOWS + 2));
+        assert_eq!(put(ask::HOST), Some(ask::HOST));
+        assert_eq!(put(WINDOWS + 3), Some(ask::HOST));
+        // The plugin's title of a window stays out of the log.
+        assert_eq!(called(WINDOWS + 3, "Password - InvisibleChat (plugin)"), "a plugin's window");
+        assert_eq!((called(7, "palette"), called(ask::HOST, "Let it?")), ("palette", "Let it?"));
+    }
 
     #[test]
     fn placements_are_read_strictly() {
@@ -1358,7 +1576,7 @@ mod tests {
             if state.surfaces.iter().filter(|surface| surface.owner == owner).count() >= MAX_OVERLAY_SURFACES {
                 return CONFLICT;
             }
-            state.surfaces.push(Surface { owner, name: name.to_owned(), placement, drawing: Arc::default(), version: 1 });
+            state.surfaces.push(Surface::new(owner, name, placement, 1));
             OK
         })
     }

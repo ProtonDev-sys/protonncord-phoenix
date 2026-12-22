@@ -4161,7 +4161,11 @@ unsafe extern "C" fn host_settings_set_handler(
             let (generation, id) = (generation.clone(), id.to_owned());
             // What the user just did is what lets the plugin read the
             // clipboard or open Notepad for the next few seconds.
-            clicked.store(now_ms(), Ordering::Relaxed);
+            // A menu can close automatically on navigation. That must
+            // never extend the grant for a user-initiated action.
+            if id != protoncord_phoenix_api::COMPOSER_CLOSED_EVENT_ID {
+                clicked.store(now_ms(), Ordering::Relaxed);
+            }
             // Off Phoenix's UI thread, so the plugin may block. A draining or
             // faulted plugin receives nothing.
             let _ = std::thread::Builder::new()
@@ -4206,7 +4210,8 @@ unsafe extern "C" fn host_settings_set_composer(
             return INVALID_STATE;
         };
         let dms_only = state & COMPOSER_DMS_ONLY != 0;
-        let state = state & !COMPOSER_DMS_ONLY;
+        let notify_close = state & protoncord_phoenix_api::COMPOSER_NOTIFY_CLOSE != 0;
+        let state = state & !(COMPOSER_DMS_ONLY | protoncord_phoenix_api::COMPOSER_NOTIFY_CLOSE);
         if state > COMPOSER_DANGER {
             return UNSUPPORTED;
         }
@@ -4217,6 +4222,7 @@ unsafe extern "C" fn host_settings_set_composer(
             state,
             tooltip,
             dms_only,
+            notify_close,
         });
         settings::set_composer(&context.id, channel, state);
         OK

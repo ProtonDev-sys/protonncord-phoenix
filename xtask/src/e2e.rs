@@ -225,8 +225,10 @@ impl Ui<'_> {
     /// window, so no hover, focus or later input can produce the frame.
     fn expect(&self, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result {
         thread::sleep(Duration::from_millis(700));
-        let (_, lines) = self.read(name)?;
-        if lines.iter().any(|line| test(&line.text)) {
+        let (capture, lines) = self.read(name)?;
+        // The same frame enlarged, where small type reads wrong in it whole.
+        let shown = |lines: &[Line]| lines.iter().any(|line| test(&line.text));
+        if shown(&lines) || shown(&self.read_closely(&capture)?) {
             Ok(())
         } else {
             Err(self.failure(&format!("one click did not render {what}"), name, &lines))
@@ -1780,6 +1782,16 @@ pub fn shots() -> Result {
     ui.wait_for(|text| loose(text) == "turnon", "what Secure Messaging asks for", "plugin-review")?;
     ui.press("Not now", "plugin-review")?;
     ui.wait_for(|text| on_of(text).is_some(), "the Plugins page after declining", "plugins-declined")?;
+    // Approved, it makes this test a key of its own and shows it. What it
+    // was allowed stays open until then.
+    ui.toggle("Secure Messaging", "plugins-declined")?;
+    ui.wait_for(|text| loose(text) == "turnon", "what Secure Messaging asks for again", "plugin-review")?;
+    ui.press("Turn on", "plugin-review")?;
+    ui.phoenix.wait_for_log("[protonncord.secure-messaging] active", 1, Duration::from_secs(20))?;
+    ui.press("Settings", "plugins-secure-on")?;
+    ui.wait_for(|text| loose(text) == loose("Link previews"), "Secure Messaging's settings", "secure-messaging")?;
+    ui.back("secure-messaging")?;
+    ui.wait_for(|text| on_of(text).is_some(), "the Plugins page again", "plugins-back")?;
     // The theme last: a switch is found by Phoenix's own colour for one.
     ui.open("Themes")?;
     ui.wait_for(|text| text == "Christmas Cat", "the Themes page", "themes")?;
