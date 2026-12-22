@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 mod actions;
+mod ahead;
 mod backdrop;
 mod blocked_messages;
 mod channels;
@@ -75,6 +76,7 @@ mod test_account;
 mod test_input;
 mod text_size;
 mod theme;
+mod timeline;
 mod translation;
 mod tweaks;
 mod ui_thread;
@@ -191,9 +193,10 @@ extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_voi
 
 fn initialize(module: HINSTANCE) {
     MODULE.store(module as usize, Ordering::Release);
-    if INITIALIZED.swap(true, Ordering::AcqRel) {
+    if INITIALIZED.swap(true, Ordering::AcqRel) || ahead::in_launcher() {
         return;
     }
+    timeline::step("loaded");
     // Defer pre-entry patching out of DllMain via a user APC on this same
     // thread. Because the launcher loads this DLL via `QueueUserAPC(LoadLibraryW)`
     // during `LdrInitializeThunk`'s `NtTestAlert`, `KiUserApcDispatcher` calls
@@ -254,6 +257,7 @@ fn initialize_pre_entry() {
     if is_phoenix_subprocess() {
         return;
     }
+    timeline::step("started");
     // A panic in this DLL is caught and reported. The default hook would
     // print it and may symbolize a backtrace, which loads dbghelp.dll, so
     // record the message only.
@@ -266,6 +270,7 @@ fn initialize_pre_entry() {
         test_input::install();
         test_account::install();
     }
+    timeline::step("ready");
     // SAFETY: starts the background worker thread; runs after pre-entry hooks
     // are in place and without holding the Windows loader lock.
     unsafe {
@@ -386,6 +391,7 @@ fn run() -> io::Result<()> {
     let window = window::wait_for_main_window();
     logger.line("host", "INFO", "Phoenix main window is ready");
     drop_watch::watch();
+    ahead::watch();
     startup::notify();
     shortcuts::watch_restart();
     settings::watch_themes();
@@ -424,19 +430,22 @@ fn run() -> io::Result<()> {
 }
 
 /// The Windows Phoenix builds on this machine the search is tested
-/// against: the reference builds, the last 2.0.100863 Discord kept, and the
-/// installed Discord.
+/// against: the reference builds, the last 2.0.100863 Discord kept, the
+/// installed Discord, and the one `PROTONCORD_PHOENIX` names.
 #[cfg(test)]
 pub(crate) fn windows_builds() -> Vec<std::path::PathBuf> {
     let backup = std::env::var_os("USERPROFILE").map(|home| {
         std::path::PathBuf::from(home)
             .join(".protonncord/phoenix-backup/2.0.100863-development/DiscordDevelopment.exe")
     });
-    protoncord_hook::builds::all()
+    let named = std::env::var_os("PROTONCORD_PHOENIX").map(std::path::PathBuf::from);
+    let mut builds: Vec<_> = protoncord_hook::builds::all()
         .into_iter()
         .filter(|(target, _)| target == "win-x64")
         .map(|(_, path)| path)
         .chain(backup.filter(|path| path.is_file()))
         .chain(protoncord_hook::builds::installed())
-        .collect()
+        .collect();
+    builds.extend(named.filter(|path| !builds.contains(path)));
+    builds
 }

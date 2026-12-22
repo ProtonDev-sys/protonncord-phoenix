@@ -648,12 +648,21 @@ impl Builders {
     /// empty, which leaves a short title sitting high beside a button and
     /// a gap under a heading. The title is held in a box one line tall
     /// and the empty line hangs out below, where it shows nothing. A
-    /// title long enough to wrap keeps the block as it is.
+    /// title long enough to wrap gives the empty line's room back instead.
     fn words(&self, title: &str, subtitle: &str) -> Div {
         const LINE: f32 = 22.0;
+        const EMPTY: f32 = 20.0;
         const FITS: usize = 60;
-        if !subtitle.is_empty() || title.chars().count() > FITS {
+        if !subtitle.is_empty() {
             return self.text(title, subtitle);
+        }
+        if title.chars().count() > FITS {
+            let text = self.text(title, "");
+            if let Some(margin) = self.found.margin {
+                // An `Edges` is top, right, bottom, left.
+                self.set_style(&text, margin + 16, u64::from((-EMPTY).to_bits()) << 32);
+            }
+            return text;
         }
         let holder = self.column(0.0);
         self.size(&holder, None, Some(LINE));
@@ -671,6 +680,34 @@ impl Builders {
             (self.child_heading)(&raw mut output, &raw mut parent, &raw mut heading);
         }
         output
+    }
+
+    /// A page's title, level with what stands beside it: Phoenix's heading
+    /// keeps room under itself for a section, which hangs out below here.
+    fn title(&self, title: &str) -> Div {
+        const LINE: f32 = 32.0;
+        let holder = self.heading(self.column(0.0), title);
+        self.size(&holder, None, Some(LINE));
+        holder
+    }
+
+    /// A page's first row, its title and what stands beside it: as tall on
+    /// every page, so the title stays where it is from one to the next.
+    fn top_row(&self, gap: f32) -> Div {
+        let row = self.row(gap);
+        self.size(&row, None, Some(40.0));
+        row
+    }
+
+    /// What a card ends with, at its foot however short what is over it:
+    /// cards side by side then end alike.
+    fn foot(&self, what: Div) -> Div {
+        // Taffy's JustifyContent::FlexEnd.
+        const END: u8 = 3;
+        let foot = self.column(0.0);
+        self.grow(&foot);
+        self.set_style(&foot, self.found.justify_content, END);
+        self.child(foot, what)
     }
 
     /// A settings row: a title and description beside a switch. Phoenix
@@ -1469,6 +1506,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_is_cut_only_where_it_is_wider_than_its_room() {
+        // Ten pixels a letter, and a mark that takes fourteen.
+        let edges: Vec<f32> = (0..=6).map(|at| at as f32 * 10.0).collect();
+        assert_eq!(cut_to("abcdef", &edges, 60.0), "abcdef");
+        assert_eq!(cut_to("abcdef", &edges, 59.0), "abcd…");
+        assert_eq!(cut_to("abcdef", &edges, 10.0), "…");
+        assert_eq!(cut_to("", &[], 10.0), "");
+    }
+
+    #[test]
     fn tile_summaries_keep_whole_words_and_unicode() {
         assert_eq!(summary("One sentence. More details.", 20), "One sentence.");
         assert_eq!(summary("Café chat messages", 10), "Café chat…");
@@ -1785,6 +1832,26 @@ mod tone {
     /// A menu floating over the page.
     pub(super) fn floating() -> [u32; 4] {
         token("background-surface-high", 0x2c2d_32ff)
+    }
+    /// What a page's rows are on.
+    pub(super) fn panel() -> [u32; 4] {
+        rgba_to_hsla(panel_rgba())
+    }
+    fn panel_rgba() -> u32 {
+        let solid = |name: &str, fallback: u32| crate::settings::colour(name).unwrap_or(fallback) | 0xff;
+        super::laid(solid("background-surface-high", 0x2c2d_32ff), solid("text-default", 0xdfe0_e2ff), 0.025)
+    }
+    /// A text field in a panel, and its edge, as Discord's own look there.
+    pub(super) fn field() -> [u32; 4] {
+        rgba_to_hsla(on_panel("input-background-default", 0x0000_001f))
+    }
+    pub(super) fn field_edge() -> [u32; 4] {
+        rgba_to_hsla(on_panel("input-border-default", 0xffff_ff0d))
+    }
+    /// The token `over` as it is seen on a panel: one solid colour.
+    fn on_panel(over: &str, fallback: u32) -> u32 {
+        let over = crate::settings::colour(over).unwrap_or(fallback);
+        super::laid(panel_rgba(), over, (over & 0xff) as f32 / 255.0)
     }
     /// `colour`, `alpha` of it seen: what is under it shows through.
     pub(super) fn seen_through(colour: [u32; 4], alpha: f32) -> [u32; 4] {
@@ -2564,13 +2631,20 @@ impl Builders {
         self.outline(
             &holder,
             if view.focused { 1.5 } else { 1.0 },
-            if view.focused { tone::chosen() } else { hsla(0.0, 0.0, 0.5, 0.28) },
+            if view.focused { tone::chosen() } else { tone::field_edge() },
         );
         let mut button = self.button(&format!("protonncord-field-{key}"), " ", action);
         if let Some(offset) = self.full_width {
             button.write(offset, 1u8);
         }
         let holder = self.child_button(holder, button);
+        // Discord's own fields are darker than what they are in, where its
+        // buttons are lighter.
+        let ground = self.div();
+        self.over(&ground);
+        self.set_edges(&ground, self.found.corner_radii, 7.0);
+        self.paint(&ground, tone::field());
+        let holder = self.child(holder, ground);
         // Over the button and as big as it; it has no hitbox, so the
         // button under it takes the mouse. What does not fit is cut off
         // at the field's edge.
@@ -2893,8 +2967,47 @@ static PLUGIN_COLUMNS: LazyLock<AtomicUsize> = LazyLock::new(|| {
     AtomicUsize::new(saved.unwrap_or(2))
 });
 
-/// The label and its arrow share one native button. Keep the adjacent
-/// switch outside this hit target so inspecting access never changes it.
+/// How wide a settings page is, and what is between two plugins on it.
+const PAGE_WIDTH: f32 = 696.0;
+const TILE_GAP: f32 = 10.0;
+
+/// `text` on one line `room` pixels wide, ending in a mark where it had to
+/// be cut. A name is measured once in each font it is drawn in.
+fn fitted(text: &str, room: f32) -> String {
+    /// More than every plugin at each number of columns.
+    const MOST: usize = 2048;
+    type Known = HashMap<(Option<&'static str>, u32, String), String>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = (crate::fonts::chosen_text(), room.to_bits(), text.to_owned());
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(fitted) = known.get(&key) {
+        return fitted.clone();
+    }
+    let cut = match crate::overlay::text_edges(text) {
+        Some(edges) => cut_to(text, &edges, room),
+        None => shortened(text, (room / 8.0) as usize),
+    };
+    if known.len() >= MOST {
+        known.clear();
+    }
+    known.insert(key, cut.clone());
+    cut
+}
+
+/// `text`, whose characters start at `edges`, cut to `room` pixels.
+fn cut_to(text: &str, edges: &[f32], room: f32) -> String {
+    /// About how wide the mark is.
+    const MARK: f32 = 14.0;
+    if edges.last().is_none_or(|&end| end <= room) {
+        return text.to_owned();
+    }
+    let kept = edges.iter().skip(1).take_while(|&&end| end + MARK <= room).count();
+    shortened(text, kept + 1)
+}
+
+/// The label and what a click on it does share one native button. Keep the
+/// adjacent switch outside this hit target so inspecting access never
+/// changes it.
 fn disclosure(ui: &Builders, id: &str, title: &str, expanded: bool, action: Action) -> Div {
     title_button(ui, id, title, 0.0, action.clone(), |layer| with_arrow(ui, layer, id, expanded, action))
 }
@@ -2925,10 +3038,9 @@ fn title_button(ui: &Builders, id: &str, title: &str, lower: f32, action: Action
     if let Some(size) = ui.size { button.write(size, 1u8); }
     let holder = ui.child_button(ui.column(0.0), button);
     let layer = ui.row(4.0);
-    ui.set_style(&layer, ui.found.position, 1u8);
-    ui.set_style(&layer, ui.found.inset, [0u64; 4]);
+    ui.over(&layer);
     ui.set_style(&layer, ui.found.padding, u64::from((2.0 * lower).to_bits()) << 32);
-    ui.paint(&layer, tone::floating());
+    ui.paint(&layer, tone::panel());
     // Taffy's Overflow::Hidden, for each axis: a title longer than the row
     // is cut off at its end, not drawn on under what is beside the row.
     const HIDDEN: u8 = 2;
@@ -2989,11 +3101,10 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
     // Three columns leave a name no room beside the Settings button, so
     // there the button goes under the description.
     let below = columns == 3;
-    let title = shortened(name, match columns {
-        3 => 14,
-        2 => 18,
-        _ => 52,
-    });
+    // What the tile's padding and edge, its switch and its button leave of
+    // its share of the page.
+    let tile_width = (PAGE_WIDTH - TILE_GAP * (columns - 1) as f32) / columns as f32;
+    let title = fitted(name, tile_width - 22.0 - 62.0 - if below { 0.0 } else { 80.0 });
     // One line: a name that would still wrap is cut off, not drawn over
     // the description.
     let heading = ui.words(&title, "");
@@ -3012,10 +3123,10 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         plugin.enabled,
         Action::TogglePlugin { id: plugin.id.clone() },
     );
-    // Phoenix includes a 24 px lead on switches, most of which a narrow
-    // tile doesn't need.
+    // Phoenix includes a 24 px lead on switches, most of which a tile
+    // doesn't need.
     let switch = ui.level(toggle, 32.0);
-    if below && let Some(margin) = ui.found.margin {
+    if let Some(margin) = ui.found.margin {
         let left = u64::from((-18.0f32).to_bits()) << 32;
         ui.set_style(&switch, margin, [0u64, 0, 0, left]);
     }
@@ -3041,7 +3152,7 @@ fn plugin_tile(ui: &Builders, plugin: &PluginReport, columns: usize) -> Div {
         // The tag at the start, the button under the switch.
         (tag, Some(open)) => {
             let start = tag.unwrap_or_else(|| ui.div());
-            tile = ui.child(tile, ui.child(ui.child(ui.row(8.0), start), open));
+            tile = ui.child(tile, ui.foot(ui.child(ui.child(ui.row(8.0), start), open)));
         }
         (None, None) => {}
     }
@@ -3347,7 +3458,7 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
     let on = readable.clone().filter(|plugin| plugin.enabled).count();
     let count = readable.count();
 
-    let heading_row = ui.heading(ui.row(12.0), "Plugins");
+    let heading_row = ui.child(ui.row(12.0), ui.title("Plugins"));
     let heading_row = if plugins.is_empty() {
         heading_row
     } else {
@@ -3364,7 +3475,7 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
         width: 138.0,
         floats: true,
     };
-    let mut heading = ui.child(ui.row(12.0), heading_row);
+    let mut heading = ui.child(ui.top_row(12.0), heading_row);
     if let Some((button, list)) = ui.select(&layout, |index| Action::PluginColumns(index + 1)) {
         let mut picker = ui.child(ui.column(8.0), button);
         if let Some(list) = list {
@@ -3481,7 +3592,7 @@ fn plugins_page(ui: &Builders, root: Rows, plugins: &[PluginReport]) -> Rows {
     }
     let columns = columns.min(matches.len());
     let tiles = matches.into_iter().map(|plugin| plugin_tile(ui, plugin, columns)).collect();
-    root.with(ui.grid(columns, 10.0, tiles))
+    root.with(ui.grid(columns, TILE_GAP, tiles))
 }
 
 /// What a theme's card shows.
@@ -3531,7 +3642,7 @@ fn theme_card(ui: &Builders, theme: ThemeCard) -> Div {
         None => card,
     };
     match below {
-        Some(below) => ui.child(card, below),
+        Some(below) => ui.child(card, ui.foot(below)),
         None => card,
     }
 }
@@ -3572,7 +3683,7 @@ fn themes_page(ui: &Builders, root: Rows, catalog: &super::Catalog) -> Rows {
             Err(reason) => format!("{} selected. {reason}", theme.name),
         },
     };
-    let heading_row = ui.heading(ui.row(12.0), "Themes");
+    let heading_row = ui.child(ui.top_row(12.0), ui.title("Themes"));
     let root = root.with(ui.child(heading_row, ui.words(&title, "")));
     let search = ui.field(THEME_SEARCH, "Search themes", false, false, SEARCH_WIDTH);
     ui.fill(&search);
@@ -3758,11 +3869,25 @@ fn permission_list(ui: &Builders, mut root: Rows, plugin: &PluginReport, review:
         }
         ui.child(ui.child(ui.column(4.0), row), detail)
     }).collect();
+    root.with(lined(ui, panel(ui), rows))
+}
+
+/// The first row of a page opened from the page `from`: the way back there,
+/// then its title.
+fn page_top(ui: &Builders, id: &str, from: Page, title: &str) -> Div {
+    let back = ui.chip(id, "Back", false, Action::Show(from));
+    let title = ui.title(title);
+    ui.fill(&title);
+    ui.child(ui.child(ui.top_row(14.0), back), title)
+}
+
+/// What a plugin's rows are on.
+fn panel(ui: &Builders) -> Div {
     let panel = ui.column(8.0);
     ui.set_edges(&panel, ui.found.corner_radii, 10.0);
     ui.set_edges(&panel, ui.found.padding, 12.0);
-    ui.paint(&panel, tone::floating());
-    root.with(lined(ui, panel, rows))
+    ui.paint(&panel, tone::panel());
+    panel
 }
 
 /// What turns on a plugin that is waiting for the user, above what it
@@ -3797,11 +3922,6 @@ fn problem_card(ui: &Builders, (title, line, colour): (&str, String, [u32; 4])) 
 /// Plugin controls stay in the same place whether the plugin is running
 /// or disabled. Permissions and metadata follow the settings.
 fn plugin_section(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>) -> Div {
-    plugin_section_on(ui, heading, rows, hsla(0.0, 0.0, 0.5, 0.075))
-}
-
-/// [`plugin_section`] with its rows on `ground`.
-fn plugin_section_on(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div>, ground: [u32; 4]) -> Div {
     let mut block = ui.column(10.0);
     if let Some((title, detail)) = heading {
         block = ui.child(block, ui.words(title, detail));
@@ -3809,11 +3929,7 @@ fn plugin_section_on(ui: &Builders, heading: Option<(&str, &str)>, rows: Vec<Div
     if rows.is_empty() {
         return block;
     }
-    let panel = ui.column(8.0);
-    ui.set_edges(&panel, ui.found.corner_radii, 10.0);
-    ui.set_edges(&panel, ui.found.padding, 12.0);
-    ui.paint(&panel, ground);
-    ui.child(block, lined(ui, panel, rows))
+    ui.child(block, lined(ui, panel(ui), rows))
 }
 
 fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::Catalog, selected: Page) -> Rows {
@@ -3840,10 +3956,7 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         (None, Some(plugin)) => (name, plugin.description.clone()),
         (None, None) => (name, "Not installed".to_owned()),
     };
-    let back = ui.chip("protonncord-plugin-settings-back", "Back", false, Action::Show(Page::Plugins));
-    let heading = ui.heading(ui.row(8.0), &title);
-    ui.fill(&heading);
-    let mut top = ui.child(ui.child(ui.row(14.0), back), heading);
+    let mut top = page_top(ui, "protonncord-plugin-settings-back", Page::Plugins, &title);
     if let Some(plugin) = plugin {
         let toggle = ui.toggle(
             &format!("protonncord-plugin-page-{}", plugin.id),
@@ -3898,11 +4011,8 @@ fn extension_page(ui: &Builders, root: Rows, id: &'static str, catalog: &super::
         }
         return root.with(info);
     }
-    // What opens the rows under it is a button with a cover over its face,
-    // which takes a solid ground; every card of the page then has the same.
-    let ground = if items.iter().any(super::PageItem::is_under) { tone::floating() } else { hsla(0.0, 0.0, 0.5, 0.075) };
     for (heading, rows) in groups(&items) {
-        root = root.with(plugin_section_on(ui, heading, page_rows(ui, id, 0, rows, running), ground));
+        root = root.with(plugin_section(ui, heading, page_rows(ui, id, 0, rows, running)));
     }
     // The keys it has, while it runs: what each does beside its chord.
     if !shortcuts.is_empty() {
@@ -3947,7 +4057,7 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
     use protoncord_phoenix_api::{ABI_MAJOR, ABI_MINOR};
 
     let logs = ui.chip("protonncord-developer-logs", "Open logs", false, Action::OpenFolder(Folder::Logs));
-    let mut root = root.with(ui.child(ui.heading(ui.row(12.0), "Diagnostics"), logs));
+    let mut root = root.with(ui.child(ui.child(ui.top_row(12.0), ui.title("Diagnostics")), logs));
     let version = format!("ProtonnCord {}", env!("CARGO_PKG_VERSION"));
     let status = update::status();
     let detail = match status {
@@ -3980,16 +4090,14 @@ fn developer_page(ui: &Builders, root: Rows) -> Rows {
         Err(error) => return root.with(problem_card(ui, ("Phoenix was not prepared", error, tone::problem()))),
     };
     let show = SHOW_HOOKS.load(AtomicOrdering::Relaxed);
-    let issues: Vec<_> = found.hooks.iter().filter_map(|(name, state)| match state {
+    let issues = found.hooks.iter().filter_map(|(name, state)| match state {
         Some(Err(error)) => Some(outcome_row(ui, name, error, "Unavailable", true)),
         _ => None,
-    }).collect();
+    });
     let summary = format!("{} · {}", crate::startup::build_label(), found.summary());
     let toggle = ui.button("protonncord-developer-toggle-hooks", if show { "Hide details" } else { "Show details" }, Action::ToggleHooks);
-    root = root.with(ui.header("Phoenix compatibility", &summary, toggle));
-    if !issues.is_empty() {
-        root = root.with(plugin_section(ui, None, issues));
-    }
+    let rows = std::iter::once(ui.header("Phoenix compatibility", &summary, toggle)).chain(issues).collect();
+    root = root.with(plugin_section(ui, None, rows));
     if show {
         let detail = format!("Plugin API {ABI_MAJOR}.{ABI_MINOR} · Startup {:.1} ms · {}",
             found.elapsed.as_secs_f64() * 1000.0, found.cache);

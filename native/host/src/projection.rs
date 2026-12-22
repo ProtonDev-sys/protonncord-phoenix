@@ -471,12 +471,12 @@ pub(crate) fn find_row(anchors: &settings::Anchors) -> Site {
 pub(crate) fn row_with_layout(
     image: &Image,
     row: usize,
-) -> Result<(Vec<Instruction>, usize, &'static MessageLayout), String> {
+) -> Result<(code::Body, usize, &'static MessageLayout), String> {
     row_parts(image, row).map(|(body, frame, layout, _)| (body, frame, layout))
 }
 
 /// [`row_with_layout`], and the field of the row its message is in.
-fn row_parts(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize, &'static MessageLayout, usize), String> {
+fn row_parts(image: &Image, row: usize) -> Result<(code::Body, usize, &'static MessageLayout, usize), String> {
     if !at(image, row, ROW_ENTRY) {
         return Err("message row ABI changed".into());
     }
@@ -486,7 +486,7 @@ fn row_parts(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize, &'st
     Ok((body, frame, layout, field))
 }
 
-pub(crate) fn row(image: &Image, row: usize) -> Result<(Vec<Instruction>, usize), String> {
+pub(crate) fn row(image: &Image, row: usize) -> Result<(code::Body, usize), String> {
     row_with_layout(image, row).map(|(body, frame, _)| (body, frame))
 }
 

@@ -1121,7 +1121,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -1431,7 +1430,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -1469,7 +1467,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -1486,7 +1483,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -2037,7 +2033,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -2215,7 +2210,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]

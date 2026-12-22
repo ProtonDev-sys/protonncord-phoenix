@@ -198,6 +198,20 @@ pub(crate) fn status() -> Status {
     *STATUS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Has the setup program of an update do what it can while Discord is still
+/// open, so that the start that installs it is not a slow one. That start
+/// does whatever was not done here.
+fn prepare(setup: &Path) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    let status = std::process::Command::new(setup).arg("--prepare").creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS).status();
+    match status {
+        Ok(status) if status.success() => crate::log("update", "INFO", "the update was prepared for Discord's next start"),
+        Ok(status) => crate::log("update", "WARN", &format!("the update prepares when Discord starts: setup ended with {status}")),
+        Err(error) => crate::log("update", "WARN", &format!("the update prepares when Discord starts: {error}")),
+    }
+}
+
 /// Wake the same worker that checks at startup. A second click during
 /// verification cannot start another download or overwrite a staged file.
 pub(crate) fn check_now() {
@@ -237,6 +251,9 @@ pub(crate) fn start(local: &Path) {
                             &format!("ProtonnCord {release} is ready"),
                             "Quit and reopen Discord to install the update.",
                         );
+                        if matches!(source, Source::Site) {
+                            prepare(&updates.join(staged_name(&release)));
+                        }
                     }
                 }
                 Ok(None) => {}

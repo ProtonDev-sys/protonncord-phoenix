@@ -198,7 +198,7 @@ pub(crate) fn plan(image: &Image, sites: &[Site]) -> Vec<Result<Vec<usize>, Stri
         if addresses.len() != tweak.sites.len() {
             return Err("its sites are missing from the cache".into());
         }
-        crate::compatibility::check(|| (tweak.check)(image, &addresses))?;
+        crate::timeline::part("check", tweak.title, || crate::compatibility::check(|| (tweak.check)(image, &addresses)))?;
         Ok(addresses)
     })
 }

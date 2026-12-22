@@ -296,37 +296,54 @@ unsafe fn place_trampoline(bytes: &[u8]) -> Result<usize, String> {
 /// within a `rel32` of the code that jumps to them.
 static RELAYS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// What Windows says of the memory at `at`: where that stretch of it
+/// starts, how long it is, and whether it is free. `None` past the end of
+/// the address space.
+fn region(at: usize) -> Option<(usize, usize, bool)> {
+    // SAFETY: plain data, for which all zeroes is a value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: only describes the address space.
+    let known = unsafe { VirtualQuery(at as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+    known.then(|| (info.BaseAddress as usize, info.RegionSize, info.State == MEM_FREE))
+}
+
+/// `size` bytes of fresh read-write memory exactly at `at`, if it is free.
+fn allocate_at(at: usize, size: usize) -> Option<usize> {
+    // SAFETY: asks for fresh pages at a free address; fails otherwise.
+    let memory = unsafe { VirtualAlloc(at as *const c_void, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    (!memory.is_null()).then_some(memory as usize)
+}
+
+/// `size` bytes of fresh read-write memory, the first free from `from` up
+/// that end by `limit`. It walks from one stretch of memory to the next,
+/// where trying each address in turn is thousands of calls.
+pub fn allocate_above(from: usize, size: usize, limit: usize) -> Option<usize> {
+    let mut at = from.next_multiple_of(GRANULARITY);
+    while at.checked_add(size)? <= limit {
+        let (base, length, free) = region(at)?;
+        let end = base + length;
+        if free && at + size <= end && let Some(memory) = allocate_at(at, size) {
+            return Some(memory);
+        }
+        at = end.max(at + 1).next_multiple_of(GRANULARITY);
+    }
+    None
+}
+
 /// A free page within [`REACH`] of `near`, reserved and committed
 /// read-write: the first free region above it, else below.
 fn allocate_near(near: usize) -> Result<usize, String> {
-    let try_at = |at: usize| -> Option<usize> {
-        // SAFETY: asks for a fresh page at a free address; fails otherwise.
-        let page = unsafe { VirtualAlloc(at as *const c_void, PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-        (!page.is_null()).then_some(page as usize)
-    };
-    let mut at = near.next_multiple_of(GRANULARITY);
-    while at < near.saturating_add(REACH) {
-        // SAFETY: plain data, for which all zeroes is a value.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: only describes the address space.
-        if unsafe { VirtualQuery(at as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
-        }
-        let (base, size) = (info.BaseAddress as usize, info.RegionSize);
-        if info.State == MEM_FREE {
-            let start = base.max(at).next_multiple_of(GRANULARITY);
-            if start + PAGE <= base + size && start.abs_diff(near) < REACH && let Some(page) = try_at(start) {
-                return Ok(page);
-            }
-        }
-        at = (base + size).max(at + GRANULARITY).next_multiple_of(GRANULARITY);
+    if let Some(page) = allocate_above(near, PAGE, near.saturating_add(REACH)) {
+        return Ok(page);
     }
     let mut at = near & !(GRANULARITY - 1);
     while let Some(below) = at.checked_sub(GRANULARITY).filter(|&below| near - below < REACH) {
-        if let Some(page) = try_at(below) {
+        let Some((base, _, free)) = region(below) else { break };
+        if free && let Some(page) = allocate_at(below, PAGE) {
             return Ok(page);
         }
-        at = below;
+        // Whatever holds this address holds all of it down to its start.
+        at = if free { below } else { base.next_multiple_of(GRANULARITY).min(below) };
     }
     Err(format!("no memory is free within reach of {near:#x}"))
 }
@@ -408,8 +425,10 @@ impl Detour {
     /// Refuses a detour that passes on fewer arguments than `function`
     /// reads.
     fn passes_on_all(self, image: &Image, function: usize) -> Result<(), String> {
-        match (self.arguments, crate::arguments::arguments(image, function)) {
-            (Some(passes), Some(takes)) if takes > passes => Err(format!(
+        // Without a declared count there is nothing to hold it to.
+        let Some(passes) = self.arguments else { return Ok(()) };
+        match crate::arguments::arguments(image, function) {
+            Some(takes) if takes > passes => Err(format!(
                 "the function at {:#x} takes {takes} arguments and its hook passes on {passes}",
                 function.wrapping_sub(image.base())
             )),
@@ -967,6 +986,16 @@ unsafe fn hook_entry(image: &Image, function: usize, jump: &[u8]) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_found_past_what_is_taken_and_not_past_the_limit() {
+        let first = allocate_above(0x1_0000_0000, 3 * PAGE, usize::MAX / 2).unwrap();
+        assert!(first.is_multiple_of(GRANULARITY));
+        let next = allocate_above(first, PAGE, usize::MAX / 2).unwrap();
+        assert!(next >= first + 3 * PAGE);
+        assert_eq!(allocate_above(first, PAGE, first + 3 * PAGE), None);
+        assert!(allocate_near(first).unwrap().abs_diff(first) < REACH);
+    }
 
     #[test]
     fn relays_are_placed_within_reach() {

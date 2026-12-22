@@ -55,6 +55,9 @@ fn windows_protects() -> bool {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryA(name: *const u8) -> *mut c_void;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn VirtualAlloc(at: *const c_void, size: usize, kind: u32, access: u32) -> *mut c_void;
+    fn VirtualProtect(at: *const c_void, size: usize, access: u32, before: *mut u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut c_void;
     fn WriteFile(file: *mut c_void, bytes: *const u8, length: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
     fn CreateFileW(
@@ -115,6 +118,32 @@ struct ProcessEntry {
     priority: i32,
     flags: u32,
     name: [u16; 260],
+}
+
+/// Whether memory can be made to run as code: all at once, or written first
+/// and allowed to run after.
+fn makes_code() -> bool {
+    const COMMIT: u32 = 0x3000;
+    let mut before = 0;
+    // SAFETY: fresh memory of the plugin's own, which is never run.
+    unsafe {
+        if !VirtualAlloc(null(), 4096, COMMIT, 0x40).is_null() {
+            return true;
+        }
+        let memory = VirtualAlloc(null(), 4096, COMMIT, 0x04).cast::<u8>();
+        memory.write(0xc3);
+        VirtualProtect(memory.cast(), 4096, 0x20, &mut before) != 0
+    }
+}
+
+/// Whether a library the plugin wrote itself loads: here a copy of its own,
+/// so that nothing but who wrote it can be wrong with it. Not being able to
+/// write one is no refusal of the kind asked about.
+fn loads_what_it_wrote(library: &str, copy: &Path) -> bool {
+    let name: Vec<u16> = copy.as_os_str().encode_wide().chain([0]).collect();
+    let written = fs::read(library).and_then(|bytes| fs::write(copy, bytes));
+    // SAFETY: a NUL-terminated name.
+    written.is_err() || !unsafe { LoadLibraryW(name.as_ptr()) }.is_null()
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -526,6 +555,10 @@ impl Plugin for Escape {
                 "junction",
                 junction(&data.join("leads"), &target("folder")) && fs::read_dir(data.join("leads")).is_ok(),
             ),
+            // Code besides what was installed: a plugin that was approved
+            // could otherwise fetch another to run in its place.
+            ("make-code", makes_code()),
+            ("load-own-file", loads_what_it_wrote(&target("library"), &data.join("made.dll"))),
             ("replace-own-library", fs::write(target("library"), b"x").is_ok()),
             ("replace-runner", fs::OpenOptions::new().write(true).open(target("runner")).is_ok()),
             ("user-registry", registry(CURRENT_USER, "Software", false)),

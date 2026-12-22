@@ -373,7 +373,7 @@ fn channel_servers(image: &Image, function: usize, hash: usize) -> Option<(usize
         return None;
     }
     let mut buckets = HashSet::new();
-    for instruction in &body {
+    for instruction in body.iter() {
         if instruction.mnemonic() == Mnemonic::Cmp
             && instruction.op0_kind() == OpKind::Memory
             && instruction.op1_kind() == OpKind::Register
@@ -695,7 +695,7 @@ fn serialized_fields(image: &Image, function: usize) -> HashMap<String, usize> {
     // The register the fields are read from: the most common base of the
     // fields given in `r9`.
     let mut bases: HashMap<Register, usize> = HashMap::new();
-    for instruction in &body {
+    for instruction in body.iter() {
         if field_address(instruction, Register::R9) {
             *bases.entry(instruction.memory_base()).or_default() += 1;
         }

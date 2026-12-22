@@ -820,12 +820,6 @@ pub fn encrypt(
     }
 }
 
-pub fn is_message(text: &str) -> bool {
-    [MESSAGE, PREVIOUS, LEGACY]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-}
-
 /// Syntactic validation for the host boundary. The plugin verifies signatures
 /// with the trusted identity before decrypting any message.
 pub fn is_wire(text: &str) -> bool {

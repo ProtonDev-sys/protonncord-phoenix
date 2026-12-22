@@ -32,14 +32,12 @@ use protoncord_hook::Image;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    ffi::c_void,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
 pub(crate) const TWEAK: Tweak = Tweak {
     title: "Slash commands",
@@ -922,19 +920,8 @@ static ACTIVE: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 /// Memory within reach of a 32-bit displacement from all of the image's
 /// code: just after the image.
 fn allocate_near(image: &Image, size: usize) -> Option<usize> {
-    const GRANULE: usize = 0x10000;
     let end = image.sections().iter().map(|section| section.address + section.len).max()?;
-    let mut at = (end + GRANULE - 1) & !(GRANULE - 1);
-    let limit = image.base() + 0x7000_0000;
-    while at + size < limit {
-        // SAFETY: asks for fresh memory at an address nothing else holds.
-        let memory = unsafe { VirtualAlloc(at as *const c_void, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-        if !memory.is_null() {
-            return Some(memory as usize);
-        }
-        at += GRANULE;
-    }
-    None
+    protoncord_hook::hook::allocate_above(end, size, image.base() + 0x7000_0000)
 }
 
 fn write_word(at: usize, value: usize) {

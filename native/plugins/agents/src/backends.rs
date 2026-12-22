@@ -49,8 +49,9 @@ pub fn levels(backend: Backend, model: &str, listed: Option<&[&'static str]>) ->
     let model = if model.is_empty() { backend.default_model() } else { model };
     let listed = listed.map(<[&str]>::to_vec);
     let mut levels = match backend {
-        // Claude Code's own `--effort`.
-        Backend::ClaudeCode => vec!["low", "medium", "high", "xhigh", "max"],
+        // Claude Code lists each model's; its own `--effort` for one it
+        // does not know yet.
+        Backend::ClaudeCode => listed.unwrap_or_else(|| vec!["low", "medium", "high", "xhigh", "max"]),
         // Codex lists each model's, and the Antigravity CLI a model for
         // each of its levels.
         Backend::Codex | Backend::AntigravityCli => listed.unwrap_or_else(|| vec!["low", "medium", "high"]),
@@ -184,7 +185,7 @@ impl Backend {
     /// one it is set to.
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Anthropic => "claude-opus-5-5",
+            Self::Anthropic => "claude-opus-5-6",
             Self::OpenAi => "gpt-5-mini",
             Self::Xai => "grok-4",
             Self::OpenRouter => "openrouter/auto",
@@ -1161,6 +1162,7 @@ mod tests {
     #[test]
     fn each_backend_offers_the_levels_it_takes() {
         assert_eq!(levels(Backend::ClaudeCode, "", None), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(levels(Backend::ClaudeCode, "claude-opus-4-6", Some(&["low", "max"])), ["low", "max"]);
         assert_eq!(levels(Backend::Codex, "gpt-6-luna", Some(&["xhigh", "low"])), ["low", "xhigh"]);
         assert_eq!(levels(Backend::Codex, "", None), ["low", "medium", "high"]);
         assert!(levels(Backend::AntigravityCli, "gemini-pro-orchestrator", Some(&[])).is_empty());
@@ -1198,7 +1200,7 @@ mod tests {
         let body: Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(request.url, "https://api.anthropic.com/v1/messages");
         assert!(request.headers.contains(&("anthropic-version", "2026-10-21".into())));
-        assert_eq!(body["model"], "claude-opus-5-5");
+        assert_eq!(body["model"], "claude-opus-5-6");
         assert_eq!(body["output_config"]["effort"], "low");
         assert_eq!(body["tools"][0]["type"], "web_search_20260209");
         let content = &body["messages"][0]["content"];
