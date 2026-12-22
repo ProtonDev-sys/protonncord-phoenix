@@ -54,7 +54,8 @@ fn pairs<'a>(environment: &[&'a str]) -> Result<Vec<(&'a str, &'a str)>> {
 
 /// What a plugin's check waits for in the log once the plugin is active.
 struct Check {
-    /// The folder under `native/plugins`.
+    /// The folder under `native/plugins`, or `<folder>:<name>` for a
+    /// further check of that plugin.
     folder: &'static str,
     /// Lines the log must show, each at least once, in any order.
     lines: &'static [&'static str],
@@ -414,6 +415,45 @@ const CHECKS: &[Check] = &[Check {
     within: Duration::from_secs(240),
     action: Some(run_from_the_command_palette),
 }, Check {
+    // A Luau block typed in the test DM's message box comes out indented,
+    // with a suggestion picked from the list; nothing is sent.
+    folder: "tab-complete",
+    lines: &[
+        "[protonncord.tab-complete] active",
+        "text fields are read for plugins",
+        "showed the surface \"suggestions\"",
+    ],
+    environment: &[],
+    within: Duration::from_secs(240),
+    action: Some(crate::code::tab_complete),
+}, Check {
+    // lua-language-server, found in Mason's registry from TabComplete's
+    // page and installed once the host's question is allowed, completes a lua
+    // block, and is removed, giving back what it was allowed.
+    folder: "tab-complete:servers",
+    lines: &[
+        "[protonncord.tab-complete] active",
+        "[protonncord.tab-complete] allowed while it ran: run:lua-language-server",
+        "[protonncord.tab-complete] installed lua-language-server",
+        "[protonncord.tab-complete] lua-language-server is ready",
+        "showed the surface \"suggestions\"",
+        "[protonncord.tab-complete] removed lua-language-server",
+        "[protonncord.tab-complete] gave back: run:lua-language-server",
+    ],
+    environment: &[],
+    within: Duration::from_secs(420),
+    action: Some(crate::code::tab_complete_servers),
+}, Check {
+    // One server of each kind that is installed another way, each running
+    // in a block of its own: from Open VSX, with npm and pip, by a batch
+    // file, and one TabComplete knows itself. Needs Node.js, Python and
+    // Java, and downloads some 300 MB.
+    folder: "tab-complete:installs",
+    lines: &["[protonncord.tab-complete] active"],
+    environment: &[],
+    within: Duration::from_secs(60),
+    action: Some(crate::code::tab_complete_installs),
+}, Check {
     // Its page's Try it shows the scare, at 5% volume.
     folder: "jumpscare",
     lines: &[
@@ -557,7 +597,7 @@ const CHECKS: &[Check] = &[Check {
     ],
     environment: &[],
     within: Duration::from_secs(90),
-    action: None,
+    action: Some(hold_a_number),
 }, Check {
     // No call is made: the check reads that the idle call end was changed
     // and changed back.
@@ -1374,12 +1414,12 @@ const PROBE_SONG: &str = r#"[{"type": 2, "name": "Spotify", "details": "Probe So
 /// something.
 const PROBE_ACTIVITIES: &str = r#"[{"type": 0, "name": "Chess"}, {"type": 3, "name": "Jazz"}]"#;
 
-/// Opens BetterSessions' page once it has notified; the page says when it
-/// checks, and nothing about the devices.
+/// Opens BetterSessions' page once it has notified; the page says what it
+/// may do, and nothing about the devices.
 fn show_the_sessions_page(phoenix: &Phoenix, captures: &Path) -> Result {
     phoenix.wait_for_log("[protonncord.better-sessions] notified of", 1, Duration::from_secs(120))?;
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
-    crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Checks", "sessions-page")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "BetterSessions", |text| text == "Permissions", "sessions-page")?;
     Ok(())
 }
 
@@ -1759,7 +1799,7 @@ fn edit_the_game(phoenix: &Phoenix, captures: &Path) -> Result {
     // The page lists the activity as Phoenix gives it, before the edits.
     let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
     let lines = crate::e2e::plugin_page(phoenix, window, captures, "RpcEditor", |shown| shown == "Probe Game", "rpc-editor-page")?;
-    if !lines.iter().any(|line| line.text.contains("Playing, no application ID")) {
+    if !lines.iter().any(|line| line.text.contains("Playing, no app")) {
         return Err("the page does not list the game as Playing; see rpc-editor-page.bmp".into());
     }
     screen::press_escape(window);
@@ -4154,11 +4194,13 @@ fn send_without_apostrophes(phoenix: &Phoenix, captures: &Path) -> Result {
 /// `/claude`, whose answer shows in a window and is not sent.
 fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     let window = open_the_test_dm(phoenix, captures, "grok")?;
+    // Claude Code has been run once already, to list its models.
+    let before = phoenix.log().matches("ran claude:").count();
     // The answer is a word the question does not have, so only an answer shows it.
     let (line, _) = send_another(window, captures, "grok", "@claude which yellow fruit do monkeys love, one word")?;
     let deadline = Instant::now() + Duration::from_secs(150);
     let mut eyes_seen = false;
-    while !phoenix.log().contains("ran claude:") {
+    while phoenix.log().matches("ran claude:").count() == before {
         if Instant::now() > deadline {
             return Err("Claude Code was never run".into());
         }
@@ -4260,6 +4302,9 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
     if !model.text.to_lowercase().contains("usual") {
         return Err(format!("@claude's model reads \"{}\", not its usual one; see grok-model.bmp", model.text));
     }
+    // The newest is listed whichever Claude Code is on this PC, and it
+    // answers below, once @claude may act.
+    ui.choose("Model", "", "claude-opus-5-6", "grok-newest")?;
     ask_on_the_page(&ui, "grok", "grok-tried")?;
     if !phoenix.log().contains("ran grok:") {
         return Err("the page's question was not asked of the Grok CLI".into());
@@ -4293,10 +4338,10 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
         let (capture, lines) = ui.read("grok-servers")?;
         // The keyword's MCP server row: a dropdown, a switch for its one
         // server, or why there are none. The act switch's description
-        // names MCP servers too, but none of these.
+        // names MCP servers too, but does not start with them.
         let row = lines.iter().find(|line| {
             let text = line.text.trim().to_lowercase();
-            text.starts_with("mcp server") || text.starts_with("the one mcp server") || text.starts_with("claude code has")
+            text.starts_with("mcp server") || text.starts_with("claude code has")
         });
         let finding = lines.iter().any(|line| line.text.to_lowercase().contains("finding them"));
         if let Some(row) = row
@@ -4313,7 +4358,10 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
         screen::scroll(window, x, y, -3);
         thread::sleep(Duration::from_secs(2));
     }
-    ask_on_the_page(&ui, "claude", "grok-acted")?;
+    let heading = ask_on_the_page(&ui, "claude", "grok-acted")?;
+    if !heading.replace(['-', ' ', '.'], "").contains("opus56") {
+        return Err(format!("the page says \"{heading}\", not that Claude Opus 5.6 answered; see grok-acted.bmp"));
+    }
     ui.back("grok-back")?;
     // Asked privately to act, its steps show in the message as it takes
     // them, read from what Claude Code prints, and the answer counts them.
@@ -4377,9 +4425,13 @@ fn ask_for_an_answer(phoenix: &Phoenix, captures: &Path) -> Result {
 
 /// Asked privately to look past the conversation, the keyword's agent uses
 /// the Discord tools Agents serves it, which the plugin logs a count of.
+/// One whose subscription is out of usage says so in chat, and is passed
+/// over: nothing here can check it until it has some again.
 fn use_the_discord_tools(phoenix: &Phoenix, window: HWND, captures: &Path, keyword: &str) -> Result {
     let used = format!("@{keyword}'s run used its Discord tools");
     let before = phoenix.log().matches(&used).count();
+    let ran = format!("ran {keyword}: exit code");
+    let runs = phoenix.log().matches(&ran).count();
     // Typed into the message box, wherever a click before left the focus.
     let placeholder = format!("message@{}", crate::live::CONVERSATION.to_lowercase());
     let message_box = screen::read_text(&screen::capture(window)?)?
@@ -4401,6 +4453,12 @@ fn use_the_discord_tools(phoenix: &Phoenix, window: HWND, captures: &Path, keywo
         if Instant::now() > deadline {
             shown(window, captures, &format!("{keyword}-discord-tools"))?;
             return Err(format!("@{keyword} never used its Discord tools; see {keyword}-discord-tools.bmp and the log"));
+        }
+        if phoenix.log().matches(&ran).count() > runs
+            && shown(window, captures, &format!("{keyword}-discord-tools"))?.iter().any(|line| line.text.contains("usage limit"))
+        {
+            println!("Agents: @{keyword}'s Discord tools were NOT checked: its subscription is out of usage");
+            return Ok(());
         }
         thread::sleep(Duration::from_secs(2));
     }
@@ -4475,9 +4533,9 @@ fn set_up_an_automation(phoenix: &Phoenix, window: HWND, captures: &Path) -> Res
 }
 
 /// Asks the page's question with `keyword` and checks the answer, shown
-/// under its heading on the page: the conversation behind the page has a
-/// banana of its own.
-fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
+/// under its heading on the page, which it gives back: the conversation
+/// behind the page has a banana of its own.
+fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result<String> {
     ui.scroll_to("Question", true, &format!("{name}-question"))?;
     ui.type_beside("Question", &format!("@{keyword} which yellow fruit do monkeys love, one word"), &format!("{name}-typed"))?;
     thread::sleep(Duration::from_secs(1));
@@ -4500,7 +4558,7 @@ fn ask_on_the_page(ui: &crate::e2e::Ui, keyword: &str, name: &str) -> Result {
             });
             if under {
                 println!("Agents' page: {}", heading.text);
-                return Ok(());
+                return Ok(heading.text.clone());
             }
             return Err(ui.failure(&format!("@{keyword}'s answer on the page is not banana"), name, &lines));
         }
@@ -4596,12 +4654,38 @@ fn set_text_option(phoenix: &Phoenix, captures: &Path, plugin: &str, row: &str, 
     // holds that, where it showed its placeholder.
     thread::sleep(Duration::from_secs(2));
     let shown = crate::e2e::shown_in_row(phoenix, window, captures, row, &format!("{name}-saved"))?;
-    if shown == "Type here" {
+    if ["Type here", "User ", "Names "].iter().any(|hint| shown.starts_with(hint)) {
         return Err(format!("the \"{row}\" field is empty after typing; see {name}-saved.bmp"));
     }
     // Back to the conversations.
     screen::press_escape(window);
     thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
+/// Types a number past its range in CustomIdle's option, which the field
+/// then shows the end of, and a word, which leaves it; then a number whose
+/// first digit alone is under the range, stopping after that digit.
+fn hold_a_number(phoenix: &Phoenix, captures: &Path) -> Result {
+    const ROW: &str = "Idle after (minutes)";
+    phoenix.wait_for_log("idle after 10 minutes", 1, Duration::from_secs(90))?;
+    let window = screen::find_window(phoenix.pid).ok_or("Phoenix has no window")?;
+    crate::e2e::plugin_page(phoenix, window, captures, "CustomIdle", |shown| shown.starts_with("Idle after"), "idle-page")?;
+    for (typed, wanted, name) in [("5000", "1440", "idle-most"), ("soon", "1440", "idle-word"), ("3", "10", "idle-least")] {
+        crate::e2e::type_in_row(phoenix, window, captures, ROW, typed, name)?;
+        thread::sleep(Duration::from_secs(2));
+        let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, name)?;
+        if shown != wanted {
+            return Err(format!("the field shows {shown:?} after \"{typed}\" was typed, not {wanted}; see {name}.bmp"));
+        }
+    }
+    crate::e2e::type_slowly_in_row(phoenix, window, captures, ROW, &["1", "20"], "idle-slow")?;
+    thread::sleep(Duration::from_secs(2));
+    let shown = crate::e2e::shown_in_row(phoenix, window, captures, ROW, "idle-slow")?;
+    if shown != "120" {
+        return Err(format!("the field shows {shown:?} after \"1\", a pause and \"20\", not 120; see idle-slow.bmp"));
+    }
+    println!("CustomIdle: a number past its range becomes the end of it, a word leaves it, and one typed slowly is whole.");
     Ok(())
 }
 
@@ -5019,7 +5103,7 @@ fn card_under(phoenix: &Phoenix, captures: &Path, name: &str, line: &str) -> Res
 
 /// Clicks the button labelled `label` beside the row titled `row` on the
 /// open page, scrolling down to it if need be.
-fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str, name: &str) -> Result {
+pub(crate) fn press_in_row(window: HWND, captures: &Path, row: &str, label: &str, name: &str) -> Result {
     for attempt in 0..8 {
         let capture = screen::capture(window)?;
         capture.save(&captures.join(format!("{name}.bmp")));
@@ -7158,7 +7242,7 @@ fn copied(before: &Option<String>) -> Result<String> {
 
 /// Waits for the plugin's window titled `title`, saves a capture of it and
 /// returns it with what it reads.
-fn plugin_window(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<(HWND, Vec<screen::Line>)> {
+pub(crate) fn plugin_window(phoenix: &Phoenix, captures: &Path, title: &str, name: &str) -> Result<(HWND, Vec<screen::Line>)> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let window = loop {
         if let Some(window) = screen::find_titled(phoenix.pid, title) {
@@ -7979,16 +8063,17 @@ pub fn plugin_check(folder: &str) -> Result {
         .find(|check| check.folder == folder)
         .ok_or_else(|| format!("no check for {folder}; known: {}", names()))?;
     files::build()?;
-    let home = files::test_home(&format!("plugin-{folder}"))?;
+    let home = files::test_home(&format!("plugin-{}", folder.replace(':', "-")))?;
+    let plugin_folder = folder.split(':').next().unwrap_or(folder);
     // A bundled plugin, or else one of the tests' fixtures.
-    let mut source = files::root().join("native").join("plugins").join(folder);
+    let mut source = files::root().join("native").join("plugins").join(plugin_folder);
     if !source.is_dir() {
-        source = files::root().join("xtask").join("fixtures").join(folder);
+        source = files::root().join("xtask").join("fixtures").join(plugin_folder);
     }
     let plugin = crate::install::install_plugin(&source, &home.join("plugins"))?;
     protoncord_sandbox::grants::approve_manifest(&home.join("data"), &plugin)?;
     set_enabled(&plugin, true)?;
-    seed_options(folder, &home)?;
+    seed_options(plugin_folder, &home)?;
     if let Some((_, prepare)) = PREPARE.iter().find(|(known, _)| *known == folder) {
         prepare(&home)?;
     }
@@ -8021,7 +8106,7 @@ pub fn plugin_check(folder: &str) -> Result {
     let log = phoenix.log();
     let errors: Vec<&str> = log
         .lines()
-        .filter(|line| line.contains("ERROR") && (line.contains(folder) || line.contains("panicked")))
+        .filter(|line| line.contains("ERROR") && (line.contains(plugin_folder) || line.contains("panicked")))
         .collect();
     if !errors.is_empty() {
         return Err(format!("{folder}: errors in the log:\n{}", errors.join("\n")));
@@ -8069,7 +8154,11 @@ fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen
         thread::sleep(Duration::from_secs(1));
         let capture = screen::capture(window)?;
         capture.save(&captures.join(format!("{name}.bmp")));
-        let lines = screen::read_text(&capture)?;
+        // Its small headings on a theme's colours are missed now and then in
+        // the whole window: the profile, in its middle, is read enlarged too.
+        let (width, height) = (capture.width, capture.height);
+        let mut lines = screen::read_text(&capture)?;
+        lines.extend(screen::read_text_in(&capture, (width / 4, 0, width * 3 / 4, height), 2)?);
         screen::press_escape(window);
         thread::sleep(Duration::from_secs(1));
         // The heading alone, which OCR may misread on a theme's colours
@@ -8081,14 +8170,17 @@ fn show_the_profile(window: HWND, captures: &Path, name: &str) -> Result<(screen
             let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
             !text.starts_with("fr") && text.ends_with("since") && (6..=12).contains(&text.len())
         };
-        if let Some(since) = lines.iter().filter(heading).min_by_key(|line| line.y) {
+        // The conversation's own profile panel, at the window's right edge,
+        // has the heading too when it is open, dimmed behind the profile.
+        let in_front = |line: &&screen::Line| line.x < capture.width * 3 / 4;
+        if let Some(since) = lines.iter().filter(in_front).filter(heading).min_by_key(|line| line.y) {
             return Ok((capture, since.clone()));
         }
         // On a red theme OCR can miss "Member Since" altogether. "Friends
         // Since", the next heading down, then places the card: a row of
         // text lower, the band above it is still the card.
         let friends = |line: &&screen::Line| squeezed(&line.text).trim_start_matches(|c: char| !c.is_alphanumeric()) == "friendssince";
-        if let Some(since) = lines.iter().filter(friends).min_by_key(|line| line.y) {
+        if let Some(since) = lines.iter().filter(in_front).filter(friends).min_by_key(|line| line.y) {
             return Ok((capture, since.clone()));
         }
         read = lines.into_iter().map(|line| line.text).collect();
@@ -8149,16 +8241,15 @@ fn open_a_hidden_theme(phoenix: &Phoenix, captures: &Path) -> Result {
     if red < 0.05 {
         return Err("the profile is not drawn with the hidden colours".into());
     }
-    // Copy 3y3 on the plugin's page copies the default colours, hidden.
-    // OCR may read the row's title as "Copy 3Y3".
-    let row = |text: &str| squeezed(text) == "copy3y3";
+    // Copy on the plugin's page copies the default colours, hidden.
+    let row = |text: &str| text == "Colours for your bio";
     let lines = crate::e2e::plugin_page(phoenix, window, captures, "FakeProfileThemes", row, "fake-profile-themes-page")?;
-    let title = lines.iter().find(|line| row(&line.text)).ok_or("the page has no Copy 3y3 row")?;
+    let title = lines.iter().find(|line| row(&line.text)).ok_or("the page has no row for your bio")?;
     let copy = lines
         .iter()
         .filter(|line| line.text == "Copy" && (line.center().1 - title.center().1).abs() < 30)
         .max_by_key(|line| line.x)
-        .ok_or("the Copy 3y3 row has no Copy button; see fake-profile-themes-page.bmp")?;
+        .ok_or("the row for your bio has no Copy button; see fake-profile-themes-page.bmp")?;
     // The user's clipboard is put back after; emptied, a copy of the same
     // text as before still shows.
     let _saved = crate::clipboard::Saved::take();
@@ -8172,9 +8263,9 @@ fn open_a_hidden_theme(phoenix: &Phoenix, captures: &Path) -> Result {
         .chain("[#5865f2,#eb459e]".chars().filter_map(|c| char::from_u32(0xe0000 + c as u32)))
         .collect();
     if text != hidden {
-        return Err(format!("Copy 3y3 copied {} characters that are not the default colours", text.chars().count()));
+        return Err(format!("Copy copied {} characters that are not the default colours", text.chars().count()));
     }
-    println!("FakeProfileThemes: Copy 3y3 copied the default colours as {} characters, all but the first invisible.", text.chars().count());
+    println!("FakeProfileThemes: Copy copied the default colours as {} characters, all but the first invisible.", text.chars().count());
     Ok(())
 }
 
@@ -8286,7 +8377,7 @@ fn make_copy_and_revoke_a_friend_code(phoenix: &Phoenix, captures: &Path) -> Res
         println!("The account has friend codes of its own, so none was made or revoked.");
         return Ok(());
     }
-    if !lines.iter().any(|line| line.text == "You have no friend codes") {
+    if !lines.iter().any(|line| line.text == "No friend codes") {
         return Err("the page does not say there are no codes; see friend-codes-page.bmp".into());
     }
     press_on_page(window, captures, "friend-codes-before", make, "Make")?;

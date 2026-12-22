@@ -14,8 +14,6 @@
   "settings": {
     "title": "NoF1",
     "description": "F1 no longer opens Discord's help centre.",
-    "items": [
-      {"kind": "text", "title": "Help", "subtitle": "Ctrl+Shift+H still opens the help centre"}
-    ]
+    "items": []
   }
 }

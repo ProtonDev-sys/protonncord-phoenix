@@ -2,7 +2,7 @@
 //! that is only a link to an image is drawn with the link as well as the
 //! image, where Phoenix would show the image alone.
 
-use protoncord_phoenix_api::{Host, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::render::{Change, Message, message};
 
 /// What is added after the link: drawn as nothing, it keeps the text from
@@ -31,10 +31,6 @@ impl Plugin for ImageLink {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("ImageLink", "A message that is only a link to an image shows the link as well as the image.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Image links",
-            subtitle: "Shown above the image, in messages that are only the link",
-        }])?;
         self.host.render()?.set(|shown| keep_the_link(&message(shown.json)?)?.answer())
     }
 }

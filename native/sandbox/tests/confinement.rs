@@ -188,6 +188,39 @@ unsafe extern "C" fn open_link(_: *mut c_void, value: PcStr) -> Status {
     OK
 }
 
+unsafe extern "C" fn start_program(_: *mut c_void, request: *const RunRequestV1, handle: *mut u64) -> Status {
+    let request = unsafe { &*request };
+    asked(format!("start {} {:?} {:?}", text(request.program), text(request.arguments), bytes(request.input)));
+    unsafe { handle.write(9) };
+    OK
+}
+
+unsafe extern "C" fn write_program(_: *mut c_void, handle: u64, data: PcBytes) -> Status {
+    asked(format!("write {handle} {:?}", bytes(data)));
+    OK
+}
+
+unsafe extern "C" fn read_program(_: *mut c_void, handle: u64, timeout_ms: u32, sink: *const BytesSinkV1) -> Status {
+    asked(format!("read {handle} {timeout_ms}"));
+    unsafe { give(sink, b"pong") };
+    OK
+}
+
+unsafe extern "C" fn end_program(_: *mut c_void, handle: u64) -> Status {
+    asked(format!("end {handle}"));
+    OK
+}
+
+unsafe extern "C" fn ask_permission(_: *mut c_void, entries: PcStr, reason: PcStr) -> Status {
+    asked(format!("ask-permission {:?} {}", text(entries), text(reason)));
+    OK
+}
+
+unsafe extern "C" fn give_back(_: *mut c_void, entries: PcStr) -> Status {
+    asked(format!("give-back {:?}", text(entries)));
+    OK
+}
+
 unsafe extern "C" fn run_program(
     _: *mut c_void,
     request: *const RunRequestV1,
@@ -337,6 +370,12 @@ static WAYS_OUT: WaysOut = WaysOut {
         set_clipboard_text,
         open_link,
         run: run_program,
+        start: start_program,
+        write: write_program,
+        read: read_program,
+        end: end_program,
+        ask_permission,
+        give_back,
     },
     devices: DevicesApiV1 {
         struct_size: size_of::<DevicesApiV1>() as u32,
@@ -661,6 +700,10 @@ fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
             "copy=Ok(())",
             "link=Ok(())",
             r#"run=Ok(Ran { exit_code: 3, output: [112, 114, 105, 110, 116, 101, 100], errors: [102, 97, 105, 108, 101, 100] })"#,
+            "start-write=Ok(())",
+            "start-read=Ok([112, 111, 110, 103])",
+            "ask-permission=Ok(())",
+            "give-back=Ok(())",
             "key=Ok(([1], [2, 2], [3, 3, 3], 32))",
             r#"usb=Ok("class 255 endpoints [(129, 3, 64), (1, 3, 64)] wrote 4 read [9, 8, 7]")"#,
             "usb-missing=Some(UsbError { status: -6, os_error: 2 })",
@@ -683,6 +726,12 @@ fn what_a_plugin_asks_of_the_pc_reaches_the_host_whole_and_comes_back_whole() {
             "copy to copy",
             "open https://example.com/a?b=1",
             r#"run tool "-p\ntwo words\n" [105, 110] 1500 64 "TOOL_MODE=quiet\nTOOL_HOME=a b\n""#,
+            r#"start server "--stdio\n" [103, 111]"#,
+            "write 9 [112, 105, 110, 103]",
+            "read 9 250",
+            "end 9",
+            r#"ask-permission "run:node\nnet:example.org" to run it"#,
+            r#"give-back "run:node""#,
             "key localhost {} [5, 5] 32 2 9000 2 1",
             "usb-open 1209:53c1 12b56302cb88364196135c8e109d8ef5 0",
             "usb-write 77 1 250 [1, 2, 3, 4]",

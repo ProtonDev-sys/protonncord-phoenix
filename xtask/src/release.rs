@@ -9,7 +9,7 @@ use crate::{
     files::{self, Result},
     install,
 };
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use protoncord_installer::install as installer;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
@@ -100,14 +100,17 @@ pub fn release() -> Result {
     let version = install::version();
     let manifest =
         format!("{{\"version\":\"{version}\",\"size\":{},\"sha256\":\"{}\"}}\n", bytes.len(), hex(&Sha256::digest(&bytes)));
-    let signature = key.sign(manifest.as_bytes());
-    VerifyingKey::from_bytes(key.verifying_key().as_bytes())
-        .map_err(|error| error.to_string())?
-        .verify(manifest.as_bytes(), &signature)
-        .map_err(|error| format!("the signature does not verify: {error}"))?;
+    let signature = format!("{}\n", hex(&key.sign(manifest.as_bytes()).to_bytes()));
+    // Use the consumer's exact validation rules, including the setup size
+    // limit, before a build can be published by the scheduled task.
+    let verifying = protoncord_update::key(protoncord_update::KEY).ok_or("invalid built-in release key")?;
+    let release = protoncord_update::signed(manifest.as_bytes(), signature.as_bytes(), &verifying)?;
+    if !release.matches(&bytes) {
+        return Err("packaged installer disagrees with the signed manifest".into());
+    }
     let dist = setup.parent().expect("a folder");
     fs::write(dist.join("update.json"), &manifest).map_err(|error| error.to_string())?;
-    fs::write(dist.join("update.json.sig"), format!("{}\n", hex(&signature.to_bytes()))).map_err(|error| error.to_string())?;
+    fs::write(dist.join("update.json.sig"), &signature).map_err(|error| error.to_string())?;
     println!("Signed update.json for {version}. Publish all three files as release v{version}:");
     println!(
         "  gh release create v{version} \"{}\" \"{}\" \"{}\" --title \"ProtonnCord {version}\" --notes \"\"",

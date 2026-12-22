@@ -64,7 +64,11 @@ The integration test in `native/launcher/tests/update_route.rs` uses a stand-in 
 
 ## Releases
 
-An update is `update.json`, naming a version, a size and a SHA-256, signed with the release key; the host carries the public half ([release.pub](../release.pub)) and installs nothing whose signature, size or digest is off, or that is not newer than what is installed. A setup program that fails to install is not fetched again.
+An update is `update.json`, naming a version, a size and a SHA-256, signed with the release key; the host carries the public half ([release.pub](../release.pub)) and takes nothing whose signature, size or digest is off, or that is not newer than what is installed. The checks are in `native/update`, which the host, the launcher, the setup program and `cargo xtask release` share. The host keeps the signed text in `updates/ready.json`; before the launcher runs the setup program it checks that text and the file again, and holds the file open so that what runs is what was checked.
+
+Setup writes every changed file beside its place first and then puts them all there; if one cannot be, or the route cannot be set, everything is as it was. The runtime it replaces stays, for the launcher to use if the new one's files or `runtime/current` are damaged later. An update that failed to install is not tried again until the user chooses **Retry update** in Diagnostics; a check that failed is made again after a minute, then at twice the wait each time up to an hour.
+
+To install one published release over another offline, put each one's three files in a folder of its own, name the folders in `PROTONCORD_TEST_PREVIOUS` and `PROTONCORD_TEST_NEXT`, and run `cargo test --release -p protoncord-installer --lib upgrade_signed_packages_offline -- --ignored --nocapture`: it installs into a temporary folder and says how long it took.
 
 To publish one, with the release key in `%USERPROFILE%\.protonncord\release.key` (`cargo xtask release-key` makes a new pair; the key never belongs in the repository):
 

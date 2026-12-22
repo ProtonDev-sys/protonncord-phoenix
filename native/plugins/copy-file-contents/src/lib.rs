@@ -3,7 +3,7 @@
 
 use protoncord_phoenix_api::{
     Host, LogLevel, MENU_ICON_COPY, MENU_ITEM_NEEDS_ATTACHMENT, MENU_MESSAGE, MenuClick, MenuItem, Menus, Plugin,
-    SettingsItem, Status, export_plugin,
+    Status, export_plugin,
 };
 use protonncord_plugin_kit::{Attachment, clicked_attachments, clicked_message, id_field};
 
@@ -64,10 +64,6 @@ impl Plugin for CopyFileContents {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("CopyFileContents", "Copy the text of a file sent in a message.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Copy File Contents",
-            subtitle: "On a message with a text file up to 1 MB: copies its text",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         self.menus.set_items(&[MenuItem {

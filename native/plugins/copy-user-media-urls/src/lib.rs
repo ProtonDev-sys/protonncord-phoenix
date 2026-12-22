@@ -9,7 +9,7 @@
 
 use protoncord_phoenix_api::{
     Desktop, Dialog, Events, Host, LogLevel, MENU_ICON_LINK, MENU_USER, MenuClick, MenuItem, Menus, NAMED_USER, Plugin,
-    Profiles, SettingsItem, Status, export_plugin,
+    Profiles, Status, export_plugin,
 };
 use protonncord_plugin_kit::{cdn, clicked_id};
 use serde_json::Value;
@@ -111,10 +111,6 @@ impl Plugin for CopyUserMediaUrls {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.shared.host.settings()?;
         settings.publish_page(TITLE, DESCRIPTION)?;
-        settings.set_items(&[
-            SettingsItem::Text { title: "Copy Avatar URL", subtitle: "On a user's menu: their avatar at full size" },
-            SettingsItem::Text { title: "Copy Banner URL", subtitle: "Their profile banner, once their profile was opened" },
-        ])?;
         let shared = self.shared;
         self.menus.set_handler(move |click| shared.clicked(click))?;
         self.menus.set_items(&[
@@ -169,8 +165,6 @@ mod tests {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][0]["title"], "Copy Avatar URL");
-        assert_eq!(manifest["settings"]["items"][1]["subtitle"], "Their profile banner, once their profile was opened");
         assert_eq!(manifest["capabilities"], serde_json::json!(["menus", "events", "profiles", "desktop", "settings"]));
     }
 }

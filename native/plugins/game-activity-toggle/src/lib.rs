@@ -8,9 +8,8 @@ use protonncord_plugin_kit::presence::{PLAYING, Toggle, ToggleSpec, kind};
 use serde_json::Value;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Game activity", ""),
-    Opt::switch("share", "Share your game", "Others see the game you are playing", true),
-    Opt::switch("button", "Composer button", "A button beside the message box turns sharing on and off", true),
+    Opt::switch("share", "Share your game", "", true),
+    Opt::switch("button", "Button beside the message box", "", true),
 ];
 
 /// A game: what Discord shows as Playing.

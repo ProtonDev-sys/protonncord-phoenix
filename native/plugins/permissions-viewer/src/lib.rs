@@ -4,7 +4,7 @@
 //! Phoenix's client state; channel overwrites are not counted.
 
 use protoncord_phoenix_api::{
-    Dialog, Host, LogLevel, MENU_GUILD, MENU_ICON_DETAILS, MENU_USER, MenuItem, NOT_FOUND, Plugin, SettingsItem, Status,
+    Dialog, Host, LogLevel, MENU_GUILD, MENU_ICON_DETAILS, MENU_USER, MenuItem, NOT_FOUND, Plugin, Status,
     export_plugin,
 };
 use protonncord_plugin_kit::{
@@ -108,11 +108,7 @@ impl Plugin for PermissionsViewer {
 
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
-        settings.publish_page("PermissionsViewer", "Shows what roles allow, and which roles give someone each permission.")?;
-        settings.set_items(&[
-            SettingsItem::Text { title: "Server Permissions", subtitle: "On a server's menu: every role and what it allows" },
-            SettingsItem::Text { title: "Permissions", subtitle: "On someone's menu: what they may do in the server open now" },
-        ])?;
+        settings.publish_page("PermissionsViewer", "Shows what roles allow, and which roles give someone each permission, from a server's or a person's menu.")?;
         let host = self.host;
         let menus = host.menus()?;
         menus.set_handler(move |click| {

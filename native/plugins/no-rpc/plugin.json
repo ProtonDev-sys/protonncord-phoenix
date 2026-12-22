@@ -14,8 +14,6 @@
   "settings": {
     "title": "NoRPC",
     "description": "Other programs on this computer cannot talk to Discord through its local RPC.",
-    "items": [
-      {"kind": "text", "title": "Local RPC", "subtitle": "Games and apps that show what you do will not find Discord"}
-    ]
+    "items": []
   }
 }

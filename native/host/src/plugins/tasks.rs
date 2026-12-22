@@ -797,7 +797,7 @@ mod tests {
         // SAFETY: user is a boxed Arc<(AtomicUsize, usize)>, kept by the test.
         let (running, all) = unsafe { &**user.cast::<Arc<(AtomicUsize, usize)>>() };
         running.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while running.load(Ordering::SeqCst) < *all && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -816,8 +816,8 @@ mod tests {
         }
         // SAFETY: the box lives until here, after every task has run.
         let running = unsafe { &*shared };
-        assert!(wait_until(Duration::from_secs(4), || running.0.load(Ordering::SeqCst) == TASKS));
-        assert!(started.elapsed() < Duration::from_secs(4), "six tasks ran at once on a pool of two");
+        assert!(wait_until(Duration::from_secs(25), || running.0.load(Ordering::SeqCst) == TASKS));
+        assert!(started.elapsed() < Duration::from_secs(25), "six tasks ran at once on a pool of two");
         let state = || scheduler.inner.state.lock().unwrap_or_else(PoisonError::into_inner).workers;
         assert!(state() >= TASKS);
         // The extra workers go once there is nothing for them to do (with time

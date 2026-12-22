@@ -1061,6 +1061,10 @@ unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if message.message == WM_KEYDOWN && matches!(message.wParam, VK_TAB | VK_ESCAPE) {
             let _ = std::panic::catch_unwind(super::native::left_by_key);
         }
+        // Enter is the end of what was typed in a field.
+        if message.message == WM_KEYDOWN && message.wParam == VK_RETURN {
+            let _ = std::panic::catch_unwind(|| super::native::leave_fields(None));
+        }
         if message.message == WM_KEYDOWN && std::panic::catch_unwind(|| key_down(message.wParam)).unwrap_or(false) {
             message.message = WM_NULL;
         }
@@ -1196,13 +1200,24 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     let pressed = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN);
     // So may the mouse: dragged, let go, or its wheel turned.
     match message {
-        WM_LBUTTONDOWN => super::native::pressed(point(window, lparam).and_then(|(x, y)| placed::dropdown_at(x, y))),
+        WM_LBUTTONDOWN => {
+            let at = point(window, lparam);
+            super::native::pressed(
+                at.and_then(|(x, y)| placed::dropdown_at(x, y)),
+                at.and_then(|(x, y)| placed::field_at(x, y)),
+            );
+        }
         WM_LBUTTONUP => super::native::let_go(),
         WM_MOUSEMOVE if wparam & MK_LBUTTON != 0 => super::native::input(false),
         WM_MOUSEMOVE => super::native::hovered(point(window, lparam).and_then(|(x, y)| placed::dropdown_at(x, y))),
         WM_MOUSELEAVE => super::native::mouse_over(None),
-        // Another window has the keyboard: the user is in no dropdown.
-        WM_KILLFOCUS => super::native::shut(),
+        // Another window has the keyboard: the user is in no dropdown, and
+        // in no field.
+        WM_KILLFOCUS => {
+            super::native::shut();
+            super::native::leave_fields(None);
+            super::native::input(false);
+        }
         WM_MOUSEWHEEL | WM_CHAR => super::native::input(false),
         _ => {}
     }

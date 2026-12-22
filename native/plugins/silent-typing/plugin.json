@@ -15,9 +15,8 @@
     "title": "SilentTyping",
     "description": "Hides that you are typing.",
     "items": [
-      {"kind": "section", "title": "Typing"},
-      {"kind": "switch", "id": "hide", "title": "Hide that you are typing", "subtitle": "Nobody sees you typing", "checked": true},
-      {"kind": "switch", "id": "button", "title": "Composer button", "subtitle": "A button beside the message box turns hiding on and off", "checked": true}
+      {"kind": "switch", "id": "hide", "title": "Hide that you are typing", "checked": true},
+      {"kind": "switch", "id": "button", "title": "Button beside the message box", "checked": true}
     ]
   }
 }

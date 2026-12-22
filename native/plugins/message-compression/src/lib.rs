@@ -27,8 +27,7 @@ const BITS: u32 = 14;
 const MOST_SHOWN: usize = 16 << 10;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Compressing", ""),
-    Opt::switch("nitro", "Nitro's limit", "Compress only past 4000 characters, which Discord allows with Nitro", false),
+    Opt::switch("nitro", "I have Nitro", "", false),
 ];
 
 /// `text`, compressed and written as characters after the mark.

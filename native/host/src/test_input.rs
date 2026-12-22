@@ -171,8 +171,9 @@ pub(crate) fn testing() -> bool {
 
 /// Whether the test holds the modifier `key` down: Ctrl or Shift, with the
 /// left one of each. `None` when the test does not say, and Windows is to
-/// be asked: for a key that is no modifier, for a while of a test of
-/// Windows' own key state, and when nothing is tested.
+/// be asked: for a key that is no modifier, for the keys of a plugin's edit
+/// of a text field, whose Shift the host set there, for a while of a test
+/// of Windows' own key state, and when nothing is tested.
 pub(crate) fn modifier(key: u16) -> Option<bool> {
     const VK_SHIFT: u16 = 0x10;
     const VK_CONTROL: u16 = 0x11;
@@ -184,7 +185,7 @@ pub(crate) fn modifier(key: u16) -> Option<bool> {
     const VK_LCONTROL: u16 = 0xa2;
     const VK_RMENU: u16 = 0xa5;
     // Made only under a test.
-    if WINDOWS_KEYS.get().is_none() || held(&WINDOWS_KEYS) {
+    if WINDOWS_KEYS.get().is_none() || held(&WINDOWS_KEYS) || crate::fields::holds_keys() {
         return None;
     }
     match key {

@@ -4,7 +4,7 @@
 
 use protoncord_phoenix_api::{
     Host, LogLevel, MENU_ICON_COPY, MENU_ICON_LINK, MENU_ITEM_NEEDS_ATTACHMENT, MENU_MESSAGE, MenuClick, MenuItem, Menus,
-    Plugin, SettingsItem, Status, export_plugin,
+    Plugin, Status, export_plugin,
 };
 use protonncord_plugin_kit::{Attachment, clicked_attachments};
 
@@ -60,10 +60,6 @@ impl Plugin for CopyAttachmentLinks {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("CopyAttachmentLinks", "Copy the links of a message's attachments.")?;
-        settings.set_items(&[
-            SettingsItem::Text { title: "Copy Attachment Links", subtitle: "On a message with attachments: their links, one per line" },
-            SettingsItem::Text { title: "Copy as Markdown Links", subtitle: "Each as [name](link), one per line" },
-        ])?;
         let host = self.host;
         self.menus.set_handler(move |click| clicked(host, click))?;
         let item = |id, label, icon| MenuItem { menu: MENU_MESSAGE, id, label, flags: MENU_ITEM_NEEDS_ATTACHMENT, icon };

@@ -3,7 +3,7 @@
 //! profile Phoenix received for them, as Vencord reads Discord's profile
 //! store: Phoenix loads a profile when it is opened.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, SettingsItem, Status, TimerAction, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, TimerAction, export_plugin};
 use protonncord_plugin_kit::{
     authors::{Profiled, pronouns},
     header::{Decoration, headed},
@@ -15,7 +15,7 @@ use std::{
 };
 
 const NAME: &str = "UserMessagesPronouns";
-const DESCRIPTION: &str = "Shows people's pronouns on their messages.";
+const DESCRIPTION: &str = "Shows people's pronouns on their messages once you have opened their profile.";
 /// How often authors without pronouns yet are asked about again.
 const RECHECK: Duration = Duration::from_secs(3);
 
@@ -37,10 +37,6 @@ impl Plugin for UserMessagesPronouns {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page(NAME, DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Pronouns",
-            subtitle: "From the person's profile, once Phoenix has loaded it: it does when you open the profile",
-        }])?;
         let host = self.host;
         let profiles = host.profiles()?;
         let seen = Arc::new(Profiled::new(pronouns));

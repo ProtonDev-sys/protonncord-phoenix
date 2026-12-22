@@ -1389,14 +1389,13 @@ fn visual_for(state: u32) -> (&'static str, [f32; 4]) {
     }
 }
 
-fn build_button(
-    state: &State,
-    plugin: &str,
-    channel: u64,
-    button_state: u32,
-    tooltip: &str,
-) -> Option<Clickable> {
-    let handler_mem = phoenix_alloc(size_of::<RcHandler>())?.cast::<RcHandler>();
+/// A square button `side` pixels wide holding one of Phoenix's icons,
+/// `size` pixels wide, called `name` to a screen reader. What a click on it
+/// does is still to be written at `state.clickable_on_click`.
+///
+/// # Safety
+/// To be called where Phoenix draws, and `icon` one of its paths.
+unsafe fn icon_button(state: &State, id: &'static str, name: &str, icon: &'static str, (side, size): (f32, f32), hsla: [f32; 4]) -> Clickable {
     let scale = state
         .ui_scale
         .map(|(scale, key)| {
@@ -1409,34 +1408,25 @@ fn build_button(
             }
         })
         .unwrap_or(1.0);
-    let (icon_path, hsla) = visual_for(button_state);
-    let icon_path = settings::composer_icon(plugin).unwrap_or(icon_path);
-    let id = intern(&format!("protonncord-composer-{plugin}"));
-    let aria = if tooltip.is_empty() {
-        plugin
-    } else {
-        tooltip
-    };
-    let mut aria_ss = SharedString::from_str(aria);
-
+    let mut name = SharedString::from_str(name);
     // SAFETY: all buffers are validated to fit Phoenix's located sizes and every
     // builder moves its input value into its `out` buffer.
     unsafe {
         let mut svg0 = Svg::new();
         (state.svg_new)(&raw mut svg0, state.svg_location as *const c_void);
         let mut svg1 = Svg::new();
-        (state.svg_path)(&raw mut svg1, &raw mut svg0, icon_path.as_ptr(), icon_path.len());
+        (state.svg_path)(&raw mut svg1, &raw mut svg0, icon.as_ptr(), icon.len());
         let mut svg2 = Svg::new();
-        (state.svg_size)(&raw mut svg2, &raw mut svg1, 20.0 * scale);
+        (state.svg_size)(&raw mut svg2, &raw mut svg1, size * scale);
         let mut svg3 = Svg::new();
         (state.svg_color)(&raw mut svg3, &raw mut svg2, &hsla);
 
         let mut c0 = Clickable::new();
-        (state.clickable_new)(&raw mut c0, id.as_ptr(), id.len(), &raw mut aria_ss);
+        (state.clickable_new)(&raw mut c0, id.as_ptr(), id.len(), &raw mut name);
         let mut c1 = Clickable::new();
         (state.clickable_relative)(&raw mut c1, &raw mut c0);
         let mut c2 = Clickable::new();
-        (state.clickable_size)(&raw mut c2, &raw mut c1, 32.0 * scale);
+        (state.clickable_size)(&raw mut c2, &raw mut c1, side * scale);
         let mut c3 = Clickable::new();
         (state.clickable_flex)(&raw mut c3, &raw mut c2);
         let mut c4 = Clickable::new();
@@ -1447,7 +1437,62 @@ fn build_button(
         (state.clickable_rounded)(&raw mut c6, &raw mut c5, 8.0 * scale);
         let mut c7 = Clickable::new();
         (state.clickable_child_svg)(&raw mut c7, &raw mut c6, &raw mut svg3);
+        c7
+    }
+}
 
+/// Adds one of Phoenix's icons, `size` pixels wide, to the `Div` at `row`:
+/// an arrow of a settings row, say. `on_click` is the `Rc<dyn Fn>` a click
+/// on it calls. `false`, with the row as it was, when the composer's
+/// builders were not found or Phoenix has no such icon.
+///
+/// # Safety
+/// `row` holds one of Phoenix's `Div`s, in a buffer of the settings', and
+/// this is called where Phoenix draws. `on_click` is the box and vtable of
+/// an `Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>`, moved into it.
+pub(crate) unsafe fn add_icon(
+    row: *mut u8,
+    (id, name): (&'static str, &str),
+    icon: &str,
+    size: f32,
+    hsla: [f32; 4],
+    on_click: impl FnOnce() -> (*mut c_void, *const c_void),
+) -> bool {
+    let (Some(state), Some(path)) = (STATE.get(), icon_path(icon)) else { return false };
+    let mut next = Div::new();
+    // SAFETY: as the caller promises; the row and the icon are moved into
+    // `next`, which then goes back where the row was.
+    unsafe {
+        let mut button = icon_button(state, id, name, path, (size, size), hsla);
+        let (handler, vtable) = on_click();
+        button.write(state.clickable_on_click, handler);
+        button.write(state.clickable_on_click + 8, vtable);
+        (state.div_child_clickable)(&raw mut next, row.cast::<Div>(), &raw mut button);
+        std::ptr::copy_nonoverlapping(next.0.as_ptr(), row, state.div_size);
+    }
+    true
+}
+
+fn build_button(
+    state: &State,
+    plugin: &str,
+    channel: u64,
+    button_state: u32,
+    tooltip: &str,
+) -> Option<Clickable> {
+    let handler_mem = phoenix_alloc(size_of::<RcHandler>())?.cast::<RcHandler>();
+    let (icon_path, hsla) = visual_for(button_state);
+    let icon_path = settings::composer_icon(plugin).unwrap_or(icon_path);
+    let id = intern(&format!("protonncord-composer-{plugin}"));
+    let aria = if tooltip.is_empty() {
+        plugin
+    } else {
+        tooltip
+    };
+    // SAFETY: called as Phoenix draws the composer; each builder moves its
+    // input value into its `out` buffer.
+    unsafe {
+        let mut c7 = icon_button(state, id, aria, icon_path, (32.0, 20.0), hsla);
         let mut final_btn = if !tooltip.is_empty()
             && let Some(set_tooltip) = state.clickable_tooltip
         {

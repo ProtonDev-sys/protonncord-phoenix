@@ -9,15 +9,15 @@
 //! Pages are kept in `data\.pages\<plugin id>.json`, beside the plugins'
 //! own folders and out of every plugin's reach. Only what is a setting is
 //! written there: headings, switches and what each button is. A row of
-//! text, and the line under a button, say how things stand just now (a
-//! conversation's name, a key's fingerprint), and are kept only until
-//! Discord closes.
+//! text, the line under a button and a switch's tag say how things stand
+//! just now (a conversation's name, a key's fingerprint), and are kept only
+//! until Discord closes.
 //!
 //! A plugin that has never run has no page here. Its manifest may declare
 //! one, which is shown instead and becomes the remembered page the first
 //! time one of its switches is changed.
 
-use super::{ExtensionPage, PageItem};
+use super::{ExtensionPage, Look, PageItem};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -47,11 +47,24 @@ impl Remembered {
             .page
             .items
             .iter()
-            .filter_map(|item| match item {
-                PageItem::Text { .. } => None,
-                PageItem::Button { id, title, label, .. } => {
-                    Some(PageItem::Button { id: id.clone(), title: title.clone(), subtitle: String::new(), label: label.clone() })
+            .enumerate()
+            .filter_map(|(at, item)| match item {
+                // The rows folded under a line of text need it to open them.
+                PageItem::Text { title, look, .. } if self.page.items.get(at + 1).is_some_and(PageItem::is_under) && !look.under => {
+                    Some(PageItem::Text { title: title.clone(), subtitle: String::new(), look: Look::default() })
                 }
+                PageItem::Text { .. } => None,
+                PageItem::Button { id, title, label, look, .. } => {
+                    Some(PageItem::Button { id: id.clone(), title: title.clone(), subtitle: String::new(), label: label.clone(), look: look.clone() })
+                }
+                PageItem::Switch { id, title, subtitle, checked, look } => Some(PageItem::Switch {
+                    id: id.clone(),
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    checked: *checked,
+                    // Its tag says how things stand just now.
+                    look: Look { tag: String::new(), ..look.clone() },
+                }),
                 other => Some(other.clone()),
             })
             .collect();
@@ -274,7 +287,7 @@ mod tests {
     use super::*;
 
     fn switch(id: &str, checked: bool) -> PageItem {
-        PageItem::Switch { id: id.into(), title: id.to_uppercase(), subtitle: String::new(), checked }
+        PageItem::Switch { id: id.into(), title: id.to_uppercase(), subtitle: String::new(), checked, look: Look::default() }
     }
 
     fn page(items: Vec<PageItem>) -> ExtensionPage {
@@ -287,7 +300,7 @@ mod tests {
             PageItem::Section { title: "Options".into(), subtitle: String::new() },
             switch("a", false),
             switch("b", true),
-            PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: String::new(), label: "Go".into() },
+            PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: String::new(), label: "Go".into(), look: Look::default() },
         ]);
         let mut remembered = Remembered { page: published.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
         // A switch can be changed; a button, or a row that is not there, cannot.
@@ -314,6 +327,7 @@ mod tests {
             subtitle: String::new(),
             options: vec!["Low".into(), "Middle".into(), "High".into()],
             chosen,
+            look: Look::default(),
         };
         let published = page(vec![switch("a", false), choice(0)]);
         let mut remembered = Remembered { page: published.clone(), pending: BTreeMap::new(), chosen: BTreeMap::new() };
@@ -331,7 +345,7 @@ mod tests {
         let text = serde_json::to_string(&remembered).unwrap();
         assert_eq!(serde_json::from_str::<Remembered>(&text).unwrap(), remembered);
         // A plugin that comes back with fewer options is not told of one it does not have.
-        let fewer = page(vec![PageItem::Choice { id: "tone".into(), title: "Tone".into(), subtitle: String::new(), options: vec!["Low".into()], chosen: 0 }]);
+        let fewer = page(vec![PageItem::Choice { id: "tone".into(), title: "Tone".into(), subtitle: String::new(), options: vec!["Low".into()], chosen: 0, look: Look::default() }]);
         assert!(remembered.due(&fewer).is_empty());
         let mut shown = Remembered { page: fewer, pending: BTreeMap::new(), chosen: remembered.chosen.clone() }.shown();
         assert!(matches!(shown.items.remove(0), PageItem::Choice { chosen: 0, .. }));
@@ -342,34 +356,50 @@ mod tests {
 
     #[test]
     fn a_page_survives_being_written_and_read() {
+        let under = Look { under: true, ..Look::default() };
         let remembered = Remembered {
             page: page(vec![
                 PageItem::Section { title: "Options".into(), subtitle: "What it does".into() },
-                PageItem::Text { title: "A line".into(), subtitle: String::new() },
-                switch("a", true),
-                PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: "Does it".into(), label: "Go".into() },
+                PageItem::Text { title: "A line".into(), subtitle: String::new(), look: Look::default() },
+                PageItem::Switch {
+                    id: "a".into(),
+                    title: "A".into(),
+                    subtitle: String::new(),
+                    checked: true,
+                    look: Look { tag: "Running".into(), ..Look::default() },
+                },
+                PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: "Does it".into(), label: "Go".into(), look: under.clone() },
+                PageItem::Text { title: "More".into(), subtitle: "2 of them".into(), look: Look::default() },
+                PageItem::Text { title: "How it stands".into(), subtitle: String::new(), look: under.clone() },
+                PageItem::Button { id: "add".into(), title: "Add".into(), subtitle: String::new(), label: "Add".into(), look: under.clone() },
             ]),
             pending: BTreeMap::from([("a".to_owned(), false)]),
             chosen: BTreeMap::new(),
         };
         let text = serde_json::to_string(&remembered).unwrap();
         assert_eq!(serde_json::from_str::<Remembered>(&text).unwrap(), remembered);
-        // What is written is the settings alone: no row of text, and no
-        // line under a button, which say how things stood.
+        // What is written is the settings alone: no tag, no line under a
+        // button and no row of text, which say how things stood, but for
+        // the title of one that opens rows.
         let kept = remembered.kept();
         assert_eq!(
             kept.page.items,
             [
                 PageItem::Section { title: "Options".into(), subtitle: "What it does".into() },
                 switch("a", true),
-                PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: String::new(), label: "Go".into() },
+                PageItem::Button { id: "go".into(), title: "Go".into(), subtitle: String::new(), label: "Go".into(), look: under.clone() },
+                PageItem::Text { title: "More".into(), subtitle: String::new(), look: Look::default() },
+                PageItem::Button { id: "add".into(), title: "Add".into(), subtitle: String::new(), label: "Add".into(), look: under },
             ]
         );
         assert_eq!(kept.pending, remembered.pending);
         // A manifest may leave out what has a usual value.
         let declared: ExtensionPage =
             serde_json::from_str(r#"{ "title": "Example", "items": [{ "kind": "switch", "id": "a", "title": "A" }] }"#).unwrap();
-        assert_eq!(declared.items, [PageItem::Switch { id: "a".into(), title: "A".into(), subtitle: String::new(), checked: false }]);
+        assert_eq!(
+            declared.items,
+            [PageItem::Switch { id: "a".into(), title: "A".into(), subtitle: String::new(), checked: false, look: Look::default() }]
+        );
         // Only a plain ID names a file.
         for id in ["", ".hidden", "a/b", "a\\b", "..", "a b"] {
             assert!(file(id).is_none(), "{id:?}");

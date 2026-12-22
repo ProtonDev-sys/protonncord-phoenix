@@ -30,8 +30,7 @@ const KEY_JSON: &str = "json";
 const KEY_FETCHED: &str = "fetched";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Cleaning", ""),
-    Opt::switch("edits", "Clean edits", "As well as new messages", true),
+    Opt::switch("edits", "Edited messages too", "", true),
 ];
 
 /// The rules in use and where they came from.

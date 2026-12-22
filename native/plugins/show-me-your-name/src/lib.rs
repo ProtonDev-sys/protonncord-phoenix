@@ -10,9 +10,8 @@ use protonncord_plugin_kit::header::{Decoration, Headed, headed};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Names", ""),
-    Opt::switch("username_first", "Username first", "Show the username, then the display name in brackets", false),
-    Opt::switch("username_only", "Username only", "Show only the username", false),
+    Opt::switch("username_first", "Username first", "username (Display Name)", false),
+    Opt::switch("username_only", "Username only", "", false),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

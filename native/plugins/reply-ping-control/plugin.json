@@ -15,10 +15,10 @@
     "title": "ReplyPingControl",
     "description": "Notifies you of replies to your messages that were sent without a ping.",
     "items": [
-      {"kind": "section", "title": "Replies to you", "subtitle": "Replies that ping you notify as before"},
-      {"kind": "switch", "id": "always", "title": "Every reply", "subtitle": "Notify for replies from everyone", "checked": true},
-      {"kind": "input", "id": "users", "title": "Always from", "subtitle": "User IDs, separated by commas, notified when Every reply is off"},
-      {"kind": "switch", "id": "sound", "title": "Sound", "subtitle": "With each notification", "checked": true}
+      {"kind": "section", "title": "Replies to you"},
+      {"kind": "switch", "id": "always", "title": "Every reply", "checked": true},
+      {"kind": "input", "id": "users", "title": "Always from", "hint": "User IDs"},
+      {"kind": "switch", "id": "sound", "title": "Sound", "checked": true}
     ]
   }
 }

@@ -71,6 +71,8 @@ mod overlay;
 pub use overlay::*;
 mod shortcuts;
 pub use shortcuts::*;
+mod composer;
+pub use composer::*;
 
 pub const ABI_MINOR: u16 = 9;
 pub const ABI_VERSION: u32 = ((ABI_MAJOR as u32) << 16) | ABI_MINOR as u32;
@@ -282,7 +284,9 @@ pub const SETTINGS_ITEM_SECTION: u32 = 3;
 /// starts with, and `checked` 1 makes it a secret, shown as dots and never
 /// shown back (its `label` is ignored). When the user leaves it having
 /// changed the text, it sends the item's ID with value 0; read the text
-/// with [`Settings::input_text`]. Since ABI 1.9.
+/// with [`Settings::input_text`]. A second line of `label` is what an empty
+/// one says is typed in it. One without a title and a subtitle is as wide
+/// as the page. Since ABI 1.9.
 pub const SETTINGS_ITEM_INPUT: u32 = 4;
 /// A row with options, one of them chosen: `label` is their names, one per
 /// line ([`MAX_CHOICES`] at most), and `checked` the index of the chosen
@@ -290,6 +294,13 @@ pub const SETTINGS_ITEM_INPUT: u32 = 4;
 /// options are buttons; more are a dropdown, searched by typing when it is
 /// long. Since ABI 1.9.
 pub const SETTINGS_ITEM_CHOICE: u32 = 5;
+/// OR'd into a row's kind, but a heading's: it folds away under the row
+/// above it, whose title opens and closes it. An earlier host of ABI 1.9
+/// refuses the page.
+pub const SETTINGS_ITEM_UNDER: u32 = 0x100;
+/// OR'd into [`SETTINGS_ITEM_INPUT`]: Discord's search bar, whose text is
+/// sent as it is typed. An earlier host of ABI 1.9 refuses the page.
+pub const SETTINGS_ITEM_SEARCH: u32 = 0x200;
 /// The most options a choice row has. The first hosts of ABI 1.9 took 16:
 /// they refuse a page with more.
 pub const MAX_CHOICES: usize = 250;
@@ -303,7 +314,8 @@ pub struct SettingsItemV1 {
     pub id: PcStr,
     pub title: PcStr,
     pub subtitle: PcStr,
-    /// A button's label; unused otherwise.
+    /// A button's label, an input's text, a choice's options, and for a
+    /// line of text or a switch a tag at its end; unused for a heading.
     pub label: PcStr,
     /// A switch's state; unused otherwise.
     pub checked: u8,
@@ -1121,9 +1133,16 @@ impl Settings {
 
     /// Replaces the rows below the page's description.
     pub fn set_items(self, items: &[SettingsItem<'_>]) -> Result<(), Status> {
-        // The rows point into the names, which stay where they are on the
+        self.set_rows(&items.iter().map(|item| SettingsRow { item: *item, tag: "", under: false }).collect::<Vec<_>>())
+    }
+
+    /// Replaces the rows below the page's description, some of them with a
+    /// tag or folded away under the row above. A host that knows neither
+    /// refuses a page with a row that folds, and leaves tags out.
+    pub fn set_rows(self, rows: &[SettingsRow<'_>]) -> Result<(), Status> {
+        // The rows point into the labels, which stay where they are on the
         // heap while the vector holding them lives.
-        let (raw, _names) = encode_settings_items(items);
+        let (raw, _labels) = encode_settings_rows(rows);
         // SAFETY: the validated interface outlives the plugin; the rows and
         // their strings are readable until the call returns.
         unsafe {
@@ -1177,9 +1196,10 @@ impl Settings {
         subtitle: &str,
         items: &[SettingsItem<'_>],
     ) -> Result<(), Status> {
-        // The rows point into the names, which stay where they are on the
+        // The rows point into the labels, which stay where they are on the
         // heap while the vector holding them lives.
-        let (raw, _names) = encode_settings_items(items);
+        let rows: Vec<_> = items.iter().map(|item| SettingsRow { item: *item, tag: "", under: false }).collect();
+        let (raw, _labels) = encode_settings_rows(&rows);
         // SAFETY: the validated interface outlives the plugin; the strings and
         // items remain readable until the call returns.
         unsafe {
@@ -1231,27 +1251,34 @@ impl Settings {
     }
 }
 
-fn encode_settings_items(items: &[SettingsItem<'_>]) -> (Vec<SettingsItemV1>, Vec<String>) {
-    // A choice's names joined into one label, kept alive with the rows.
-    let joined: Vec<String> = items
+fn encode_settings_rows(rows: &[SettingsRow<'_>]) -> (Vec<SettingsItemV1>, Vec<String>) {
+    // A choice's names, or a field's text and hint, joined into one label,
+    // kept alive with the rows.
+    let joined: Vec<String> = rows
         .iter()
-        .map(|item| match item {
+        .map(|row| match row.item {
             SettingsItem::Choice { options, .. } => options.join("\n"),
+            SettingsItem::Field { value, hint, .. } if !hint.is_empty() => format!("{value}\n{hint}"),
+            SettingsItem::Field { value, .. } => value.to_owned(),
             _ => String::new(),
         })
         .collect();
     let empty = PcStr::from_borrowed("");
     let text = |value: &str| if value.is_empty() { empty } else { PcStr::from_borrowed(value) };
-    let rows = items
+    let rows = rows
         .iter()
         .zip(&joined)
-        .map(|(item, joined)| {
-            let (kind, id, title, subtitle, label, checked) = match *item {
-                SettingsItem::Text { title, subtitle } => (SETTINGS_ITEM_TEXT, "", title, subtitle, "", 0),
+        .map(|(row, joined)| {
+            let tag = row.tag;
+            let (kind, id, title, subtitle, label, checked) = match row.item {
+                SettingsItem::Text { title, subtitle } => (SETTINGS_ITEM_TEXT, "", title, subtitle, tag, 0),
                 SettingsItem::Section { title, subtitle } => (SETTINGS_ITEM_SECTION, "", title, subtitle, "", 0),
                 SettingsItem::Button { id, title, subtitle, label } => (SETTINGS_ITEM_BUTTON, id, title, subtitle, label, 0),
                 SettingsItem::Switch { id, title, subtitle, checked } => {
-                    (SETTINGS_ITEM_SWITCH, id, title, subtitle, "", u8::from(checked))
+                    (SETTINGS_ITEM_SWITCH, id, title, subtitle, tag, u8::from(checked))
+                }
+                SettingsItem::Field { id, title, subtitle, search, .. } => {
+                    (SETTINGS_ITEM_INPUT | if search { SETTINGS_ITEM_SEARCH } else { 0 }, id, title, subtitle, joined.as_str(), 0)
                 }
                 SettingsItem::Input { id, title, subtitle, value, secret } => {
                     (SETTINGS_ITEM_INPUT, id, title, subtitle, if secret { "" } else { value }, u8::from(secret))
@@ -1262,7 +1289,7 @@ fn encode_settings_items(items: &[SettingsItem<'_>]) -> (Vec<SettingsItemV1>, Ve
             };
             SettingsItemV1 {
                 struct_size: size_of::<SettingsItemV1>() as u32,
-                kind,
+                kind: kind | if row.under { SETTINGS_ITEM_UNDER } else { 0 },
                 id: text(id),
                 title: text(title),
                 subtitle: text(subtitle),
@@ -1273,6 +1300,18 @@ fn encode_settings_items(items: &[SettingsItem<'_>]) -> (Vec<SettingsItemV1>, Ve
         })
         .collect();
     (rows, joined)
+}
+
+/// A row of a plugin's settings page as [`Settings::set_rows`] takes it.
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsRow<'a> {
+    pub item: SettingsItem<'a>,
+    /// A few words at the end of a line of text or a switch, in a tag:
+    /// how what it is about stands. Nothing on other rows.
+    pub tag: &'a str,
+    /// Whether it folds away under the row above it; see
+    /// [`SETTINGS_ITEM_UNDER`].
+    pub under: bool,
 }
 
 /// A row of a plugin's settings page; see [`Settings::set_items`].
@@ -1308,6 +1347,17 @@ pub enum SettingsItem<'a> {
         subtitle: &'a str,
         value: &'a str,
         secret: bool,
+    },
+    /// An input that says what is typed in it while it is empty, and may
+    /// be Discord's search bar, whose text is sent as it is typed. Without
+    /// a title and a subtitle it is as wide as the page.
+    Field {
+        id: &'a str,
+        title: &'a str,
+        subtitle: &'a str,
+        value: &'a str,
+        hint: &'a str,
+        search: bool,
     },
     /// Options, one chosen; see [`SETTINGS_ITEM_CHOICE`]. Hosts before ABI
     /// 1.9 refuse a page with one.
@@ -3144,7 +3194,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(DesktopApiV1, set_clipboard_text), 80);
         assert_eq!(std::mem::offset_of!(DesktopApiV1, open_link), 88);
         assert_eq!(std::mem::offset_of!(DesktopApiV1, run), 96);
-        assert_eq!(size_of::<DesktopApiV1>(), 104);
+        assert_eq!(std::mem::offset_of!(DesktopApiV1, end), 128);
+        assert_eq!(std::mem::offset_of!(DesktopApiV1, ask_permission), 136);
+        assert_eq!(std::mem::offset_of!(DesktopApiV1, give_back), 144);
+        assert_eq!(size_of::<DesktopApiV1>(), 152);
         assert_eq!(size_of::<RunRequestV1>(), 96);
         assert_eq!(RUN_REQUEST_FIRST_SIZE, 64);
         assert_eq!(RUN_REQUEST_SECOND_SIZE, 80);

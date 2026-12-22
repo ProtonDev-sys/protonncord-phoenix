@@ -34,8 +34,8 @@ const SERVICES: &[(&str, &str, &str)] = &[
 ];
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Under song links", "Found with song.link"),
-    Opt::switch("title", "Title", "The song's title and artist", true),
+    Opt::section("Under song links", ""),
+    Opt::switch("title", "Title and artist", "", true),
     Opt::section("Services", ""),
     Opt::switch("spotify", "Spotify", "", true),
     Opt::switch("apple-music", "Apple Music", "", true),

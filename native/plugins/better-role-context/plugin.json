@@ -14,8 +14,6 @@
   "settings": {
     "title": "BetterRoleContext",
     "description": "Adds Copy Role Color to a role's menu.",
-    "items": [
-      {"kind": "text", "title": "Copy Role Color", "subtitle": "On a role's menu: its colour, as #rrggbb"}
-    ]
+    "items": []
   }
 }

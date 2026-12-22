@@ -9,7 +9,7 @@
 
 use protoncord_phoenix_api::{
     Desktop, Dialog, Host, LogLevel, MENU_ICON_COPY, MENU_USER, MenuClick, MenuItem, Menus, NOT_FOUND, Plugin, Profiles,
-    SettingsItem, Status, export_plugin,
+    Status, export_plugin,
 };
 use protonncord_plugin_kit::{clicked_id, user_name};
 use serde_json::Value;
@@ -17,7 +17,6 @@ use serde_json::Value;
 const TITLE: &str = "CopyProfileColors";
 const DESCRIPTION: &str = "Adds Copy Profile Colors to a user's menu.";
 const ITEM: &str = "copy-profile-colors";
-const ROW_SUBTITLE: &str = "On a user's menu: their profile's two theme colours, as #rrggbb,#rrggbb";
 
 /// The colours of a theme as copied: primary, then accent.
 fn shown(colours: &[u64]) -> Option<String> {
@@ -93,7 +92,6 @@ impl Plugin for CopyProfileColors {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page(TITLE, DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text { title: "Copy Profile Colors", subtitle: ROW_SUBTITLE }])?;
         let (host, profiles) = (self.host, self.host.profiles()?);
         self.menus.set_handler(move |click| clicked(host, profiles, click))?;
         self.menus.set_items(&[MenuItem { menu: MENU_USER, id: ITEM, label: "Copy Profile Colors", flags: 0, icon: MENU_ICON_COPY }])?;
@@ -136,7 +134,6 @@ mod tests {
         assert_eq!(manifest["description"], DESCRIPTION);
         assert_eq!(manifest["settings"]["title"], TITLE);
         assert_eq!(manifest["settings"]["description"], DESCRIPTION);
-        assert_eq!(manifest["settings"]["items"][0]["subtitle"], ROW_SUBTITLE);
         assert_eq!(manifest["capabilities"], serde_json::json!(["menus", "profiles", "desktop", "settings"]));
     }
 }

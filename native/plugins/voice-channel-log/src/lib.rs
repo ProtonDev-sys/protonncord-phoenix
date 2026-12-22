@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-const OPTIONS: &[Opt] = &[Opt::section("Log", ""), Opt::switch("own", "Your own changes", "", true)];
+const OPTIONS: &[Opt] = &[Opt::switch("own", "Your own changes", "", true)];
 
 /// Changes kept for each channel.
 const PER_CHANNEL: usize = 1000;

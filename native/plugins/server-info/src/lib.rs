@@ -3,7 +3,7 @@
 //! roles, boosts and more, with a button that copies it.
 
 use protoncord_phoenix_api::{
-    Dialog, DialogOutcome, Host, LogLevel, MENU_GUILD, MENU_ICON_DETAILS, MenuItem, Plugin, SettingsItem, Status,
+    Dialog, DialogOutcome, Host, LogLevel, MENU_GUILD, MENU_ICON_DETAILS, MenuItem, Plugin, Status,
     export_plugin,
 };
 use protonncord_plugin_kit::{clicked_id, header::Moment, servers, snowflake_millis};
@@ -91,10 +91,6 @@ impl Plugin for ServerInfo {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("ServerInfo", "Adds Server Info to a server's menu.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Server Info",
-            subtitle: "On a server's menu: when it was made, its owner, members, roles and boosts",
-        }])?;
         let host = self.host;
         let menus = host.menus()?;
         menus.set_handler(move |click| {

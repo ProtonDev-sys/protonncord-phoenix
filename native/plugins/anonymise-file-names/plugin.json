@@ -15,10 +15,9 @@
     "title": "AnonymiseFileNames",
     "description": "Gives the files you send random names.",
     "items": [
-      {"kind": "section", "title": "Names"},
-      {"kind": "input", "id": "length", "title": "Length", "subtitle": "How many random letters and digits a name has", "value": "7"},
-      {"kind": "input", "id": "fixed", "title": "Same name", "subtitle": "Every file gets this name instead, such as image"},
-      {"kind": "switch", "id": "time", "title": "Name by the time", "subtitle": "The time it is sent, in milliseconds, instead of random letters", "checked": false}
+      {"kind": "input", "id": "length", "title": "Random letters", "value": "7"},
+      {"kind": "input", "id": "fixed", "title": "One name for every file", "hint": "image"},
+      {"kind": "switch", "id": "time", "title": "The time instead of letters", "checked": false}
     ]
   }
 }

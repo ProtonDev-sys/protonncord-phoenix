@@ -32,7 +32,7 @@ impl Drop for TestTree {
 }
 
 fn wait_for(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !path.is_file() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }

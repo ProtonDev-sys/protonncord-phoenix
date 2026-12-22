@@ -14,8 +14,6 @@
   "settings": {
     "title": "NoSystemBadge",
     "description": "No unread badge on Discord's taskbar button.",
-    "items": [
-      {"kind": "text", "title": "Badge", "subtitle": "Switched off, it comes back with the next unread change"}
-    ]
+    "items": []
   }
 }

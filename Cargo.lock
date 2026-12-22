@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -142,15 +148,15 @@ dependencies = [
 
 [[package]]
 name = "const-oid"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
-
-[[package]]
-name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "cpufeatures"
@@ -631,6 +637,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -750,7 +765,7 @@ dependencies = [
  "ed25519-dalek",
  "protoncord-hook",
  "protoncord-sandbox",
- "serde",
+ "protoncord-update",
  "serde_json",
  "sha2 0.11.2",
  "windows-sys 0.61.2",
@@ -760,8 +775,11 @@ dependencies = [
 name = "protoncord-launcher"
 version = "0.4.26"
 dependencies = [
+ "ed25519-dalek",
  "protoncord-hook",
+ "protoncord-update",
  "serde_json",
+ "sha2 0.11.2",
  "windows-sys 0.61.2",
 ]
 
@@ -804,6 +822,7 @@ dependencies = [
  "protoncord-hook",
  "protoncord-phoenix-api",
  "protoncord-sandbox",
+ "protoncord-update",
  "protonncord-pcem",
  "serde",
  "serde_json",
@@ -856,11 +875,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "protoncord-update"
+version = "0.4.26"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+]
+
+[[package]]
 name = "protonncord-agents-plugin"
 version = "0.4.26"
 dependencies = [
  "base64",
  "protoncord-phoenix-api",
+ "protonncord-discord-mcp-service",
  "serde_json",
 ]
 
@@ -1105,7 +1135,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -1175,6 +1204,15 @@ dependencies = [
 
 [[package]]
 name = "protonncord-discord-mcp-plugin"
+version = "0.4.26"
+dependencies = [
+ "protoncord-phoenix-api",
+ "protonncord-discord-mcp-service",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-discord-mcp-service"
 version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
@@ -1406,7 +1444,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -1444,7 +1481,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -1461,7 +1497,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -2012,7 +2047,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -2044,6 +2078,16 @@ name = "protonncord-sticker-paste-plugin"
 version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
+ "serde_json",
+]
+
+[[package]]
+name = "protonncord-tab-complete-plugin"
+version = "0.4.26"
+dependencies = [
+ "miniz_oxide",
+ "protoncord-phoenix-api",
+ "protonncord-plugin-kit",
  "serde_json",
 ]
 
@@ -2180,7 +2224,6 @@ version = "0.4.26"
 dependencies = [
  "protoncord-phoenix-api",
  "protonncord-plugin-kit",
- "serde_json",
 ]
 
 [[package]]
@@ -2892,12 +2935,15 @@ name = "xtask"
 version = "0.4.26"
 dependencies = [
  "ed25519-dalek",
+ "protoncord-hook",
  "protoncord-installer",
  "protoncord-sandbox",
+ "protoncord-update",
  "protonncord-plugin-kit",
  "serde_json",
  "sha2 0.10.9",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

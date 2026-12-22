@@ -50,6 +50,19 @@ pub(crate) fn type_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path:
     Ui { window, captures: captures.to_path_buf(), phoenix }.type_beside(row, text, name)
 }
 
+/// As [`type_in_row`], stopping between the `parts` for longer than a field
+/// waits before it tells its plugin what is typed.
+pub(crate) fn type_slowly_in_row(
+    phoenix: &Phoenix,
+    window: HWND,
+    captures: &std::path::Path,
+    row: &str,
+    parts: &[&str],
+    name: &str,
+) -> Result {
+    Ui { window, captures: captures.to_path_buf(), phoenix }.type_parts_beside(row, parts, name)
+}
+
 /// What the text field or dropdown of the row titled `row` shows, on the
 /// plugin page that is open.
 pub(crate) fn shown_in_row(phoenix: &Phoenix, window: HWND, captures: &std::path::Path, row: &str, name: &str) -> Result<String> {
@@ -183,9 +196,12 @@ impl Ui<'_> {
     /// whole window drops a word now and then, a card's title or the label
     /// of its button, that is read once the page is cut out and drawn
     /// twice the size.
-    fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
-        // Right of the settings sidebar, as far as the page's rows reach.
-        screen::read_text_in(capture, (capture.width * 2 / 5, 0, capture.width * 3 / 4, capture.height), 2)
+    pub(crate) fn read_closely(&self, capture: &Capture) -> Result<Vec<Line>> {
+        // Right of the settings sidebar, as far as the page's rows reach: in
+        // a window no wider than settings, to its edge.
+        let (left, right) =
+            if capture.width > capture.height { (capture.width * 2 / 5, capture.width * 3 / 4) } else { (capture.width / 4, capture.width) };
+        screen::read_text_in(capture, (left, 0, right, capture.height), 2)
     }
 
     pub(crate) fn wait_for(&self, test: impl Fn(&str) -> bool, what: &str, name: &str) -> Result<Line> {
@@ -343,10 +359,10 @@ impl Ui<'_> {
         }
         let (capture, lines) = self.read(name)?;
         // OCR reads a capital as its small letter where the two differ
-        // only in size, as in P and C.
+        // only in size, as in P and C, and a wide gap in a word as a space.
         let line = lines
             .iter()
-            .find(|line| line.text.eq_ignore_ascii_case(title))
+            .find(|line| loose(&line.text) == loose(title))
             .ok_or_else(|| self.failure(&format!("no {title} row"), name, &lines))?;
         // Posted clicks on the knob itself do not reach the switch, so aim
         // at the track: its middle when on (blurple, or the active theme's
@@ -649,17 +665,29 @@ impl Ui<'_> {
     /// that title down the page: the words in its text field or on its
     /// dropdown, right of the title and level with the row.
     pub(crate) fn beside(&self, title: &str, name: &str) -> Result<Line> {
+        /// As wide as a page's rows are.
+        const ROW: i32 = 700;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let (_, lines) = self.read(name)?;
-            let row = lines.iter().filter(|line| loose(&line.text) == loose(title)).min_by_key(|line| line.y);
-            let control = row.and_then(|row| {
+            let (capture, lines) = self.read(name)?;
+            let titled = |lines: &[Line]| lines.iter().filter(|line| loose(&line.text) == loose(title)).min_by_key(|line| line.y).cloned();
+            let read = titled(&lines);
+            let level = |line: &&Line, row: &Line| {
+                let middle = line.center().1;
+                line.x > row.right + 40 && line.x < row.x + ROW && middle > row.y - 12 && middle < row.bottom + 36
+            };
+            // Read again enlarged where the title or what is beside it is
+            // missing: a short word is lost now and then.
+            let closely = match &read {
+                Some(row) if lines.iter().any(|line| level(&line, row)) => Vec::new(),
+                _ => self.read_closely(&capture)?,
+            };
+            let row = read.or_else(|| titled(&closely));
+            let control = row.as_ref().and_then(|row| {
                 lines
                     .iter()
-                    .filter(|line| {
-                        let middle = line.center().1;
-                        line.x > row.right + 40 && middle > row.y - 12 && middle < row.bottom + 36
-                    })
+                    .chain(&closely)
+                    .filter(|line| level(line, row))
                     // The nearest: a menu has the conversation behind it,
                     // further right on the same line.
                     .min_by_key(|line| line.x)
@@ -678,6 +706,11 @@ impl Ui<'_> {
     /// of what it holds, and leaves the field with Enter, which sends it
     /// to the plugin.
     pub(crate) fn type_beside(&self, title: &str, text: &str, name: &str) -> Result {
+        self.type_parts_beside(title, &[text], name)
+    }
+
+    /// As [`Ui::type_beside`], with a second and a half between the `parts`.
+    fn type_parts_beside(&self, title: &str, parts: &[&str], name: &str) -> Result {
         let field = self.beside(title, name)?;
         let (x, y) = field.center();
         screen::click(self.window, x, y);
@@ -689,7 +722,12 @@ impl Ui<'_> {
             screen::press_key(self.window, VK_END, 0x4f);
             screen::press_backspace(self.window, field.text.chars().count() + 80);
         }
-        screen::type_text(self.window, text);
+        for (at, part) in parts.iter().enumerate() {
+            if at > 0 {
+                thread::sleep(Duration::from_millis(1500));
+            }
+            screen::type_text(self.window, part);
+        }
         thread::sleep(Duration::from_millis(300));
         screen::press_enter(self.window);
         Ok(())
@@ -715,9 +753,12 @@ impl Ui<'_> {
         };
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            let (_, lines) = self.read(name)?;
-            let found = lines.iter().find(|line| shows(line) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12);
-            if let Some(found) = found {
+            let (capture, lines) = self.read(name)?;
+            let there = |line: &&Line| shows(line) && (line.y - was.y).abs() < 12 && (line.x - was.x).abs() < 12;
+            if let Some(found) = lines.iter().find(there) {
+                return Ok(found.clone());
+            }
+            if let Some(found) = self.read_closely(&capture)?.iter().find(there) {
                 return Ok(found.clone());
             }
             if Instant::now() > deadline {
@@ -773,17 +814,29 @@ impl Ui<'_> {
     /// Opens the page of the plugin titled `title` by the Settings button
     /// on its tile: the first one right of the title, level with it.
     fn plugin_settings(&self, title: &str, name: &str) -> Result {
-        let found = self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
-        let (_, level) = found.center();
-        let (_, lines) = self.read(name)?;
-        let button = lines
-            .iter()
-            .filter(|line| loose(&line.text) == loose("Settings") && line.x > found.right && (line.center().1 - level).abs() < 16)
-            .min_by_key(|line| line.x)
-            .ok_or_else(|| self.failure(&format!("{title}'s tile has no Settings button"), name, &lines))?;
-        let (x, y) = button.center();
-        screen::click(self.window, x, y);
-        Ok(())
+        self.wait_for(|text| loose(text) == loose(title), &format!("{title} on the Plugins page"), name)?;
+        // Both in one reading: the tiles may still move as the page opens.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (capture, mut lines) = self.read(name)?;
+            lines.extend(self.read_closely(&capture)?);
+            let button = lines.iter().filter(|line| loose(&line.text) == loose(title)).find_map(|found| {
+                let level = found.center().1;
+                lines
+                    .iter()
+                    .filter(|line| loose(&line.text) == loose("Settings") && line.x > found.right && (line.center().1 - level).abs() < 16)
+                    .min_by_key(|line| line.x)
+            });
+            if let Some(button) = button {
+                let (x, y) = button.center();
+                screen::click(self.window, x, y);
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(&format!("{title}'s tile has no Settings button"), name, &lines));
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
     }
 
     /// Opens User Settings by clicking the gear in the user panel, at the
@@ -1266,7 +1319,9 @@ fn on_of(text: &str) -> Option<usize> {
     number(on)?;
     // OCR sometimes joins the layout selector to the count.
     let (count, suffix) = rest.split_once("on")?;
-    if !matches!(suffix, "" | "1column" | "2columns" | "3columns") { return None; }
+    // The arrow of the dropdown beside it is read as a letter or two.
+    let layout = ["1column", "2columns", "3columns"].iter().find_map(|layout| suffix.strip_prefix(layout));
+    if !suffix.is_empty() && layout.is_none_or(|arrow| arrow.chars().count() > 2) { return None; }
     number(count)
 }
 
@@ -1534,7 +1589,7 @@ pub fn shots() -> Result {
             // Look for text ink between each label and the next row instead.
             // The unthemed test window uses light text on dark surfaces.
             let expanded = |title: &str| -> Option<bool> {
-                let row = lines.iter().find(|line| line.text == title)?;
+                let row = lines.iter().find(|line| loose(&line.text) == loose(title))?;
                 let y = row.center().1;
                 let width = (row.right - row.x).min(180);
                 let ink = (y + 21..(y + 46).min(capture.height))
@@ -1569,7 +1624,7 @@ pub fn shots() -> Result {
         let name = format!("translate-restarting-{frame}");
         let (_, lines) = ui.read(&name)?;
         for row in watched {
-            if !lines.iter().any(|line| line.text == row) {
+            if !lines.iter().any(|line| loose(&line.text) == loose(row)) {
                 return Err(ui.failure(&format!("{row} left Translate's page while the plugin restarted"), &name, &lines));
             }
         }

@@ -15,8 +15,7 @@
     "title": "ViewRaw",
     "description": "Shows a message's text as it was written, and its data.",
     "items": [
-      {"kind": "section", "title": "Window", "subtitle": "What View Raw shows"},
-      {"kind": "switch", "id": "data", "title": "The message's data", "subtitle": "As JSON, below its text", "checked": true}
+      {"kind": "switch", "id": "data", "title": "The message's data, as JSON", "checked": true}
     ]
   }
 }

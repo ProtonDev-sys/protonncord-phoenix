@@ -44,8 +44,8 @@ use std::{
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Keywords", ""),
-    Opt::switch("notify", "Notifications", "One for each message that matches", true),
-    Opt::switch("sound", "Sound", "With each notification", true),
+    Opt::switch("notify", "Notifications", "", true),
+    Opt::switch("sound", "Sound", "", true),
 ];
 
 const NAMESPACE: &str = "inbox";

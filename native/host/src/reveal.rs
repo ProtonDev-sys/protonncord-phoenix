@@ -1057,6 +1057,20 @@ mod tests {
 
     #[test]
     fn scans_replace_canonical_envelopes_and_preserve_escaped_json() {
+        // Keep unrelated tests' allocations and generation teardown out of
+        // this process-wide test. Derive the exact name from the test thread.
+        const CHILD: &str = "PROTONCORD_ISOLATED_REVEAL_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().expect("named test thread")])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && report.contains("1 passed"), "{report}\n{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
         let user = "100000000000000001";
         let envelope = protonncord_pcem::announce(
             &protonncord_pcem::Identity::generate(protonncord_pcem::now()).unwrap(),
@@ -1067,7 +1081,9 @@ mod tests {
         whole.extend_from_slice(b"\0tail");
         let json = serde_json::json!({"content": &envelope}).to_string();
         let expected = json.clone();
-        add(43, || true, &envelope, "hey");
+        // add() also schedules a worker, which could consume the match
+        // before the synchronous assertion ran on a busy build machine.
+        assert!(cache_reveal(43, || true, &envelope, "hey"));
         assert!(scan() >= 1);
         assert!(
             whole.starts_with("hey\u{2060}".as_bytes()),

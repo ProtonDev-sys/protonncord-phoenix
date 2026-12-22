@@ -12,8 +12,7 @@ const TITLE: &str = "TalkInReverse";
 const DESCRIPTION: &str = "Sends your messages backwards.";
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Reversing", ""),
-    Opt::switch("edits", "Edited messages", "Reverse a message when you edit it too", false),
+    Opt::switch("edits", "Edited messages too", "", false),
 ];
 
 /// `text` backwards. Characters stay whole, so accents and emoji made of

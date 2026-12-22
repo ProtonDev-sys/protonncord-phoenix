@@ -15,7 +15,6 @@
     "title": "CustomCommands",
     "description": "Your own slash commands that send saved text.",
     "items": [
-      {"kind": "section", "title": "Commands"},
       {"kind": "button", "id": "edit", "title": "commands.json", "label": "Edit commands"}
     ]
   }

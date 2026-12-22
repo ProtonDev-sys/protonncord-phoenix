@@ -24,12 +24,12 @@ const OPTIONS: [Toggle; 2] = [
     Toggle {
         id: "analytics",
         title: "Analytics",
-        subtitle: "What you click, open and use",
+        subtitle: "",
     },
     Toggle {
         id: "metrics",
         title: "Performance metrics",
-        subtitle: "Timings and error counts",
+        subtitle: "",
     },
 ];
 

@@ -14,8 +14,6 @@
   "settings": {
     "title": "CopyRoleMention",
     "description": "Adds Copy Role Mention to a role's menu.",
-    "items": [
-      {"kind": "text", "title": "Copy Role Mention", "subtitle": "On a role's menu: <@&id>, which mentions the role"}
-    ]
+    "items": []
   }
 }

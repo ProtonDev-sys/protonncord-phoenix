@@ -15,7 +15,6 @@
     "title": "VoiceChannelLog",
     "description": "Logs who joins and leaves voice channels.",
     "items": [
-      {"kind": "section", "title": "Log"},
       {"kind": "switch", "id": "own", "title": "Your own changes", "checked": true}
     ]
   }

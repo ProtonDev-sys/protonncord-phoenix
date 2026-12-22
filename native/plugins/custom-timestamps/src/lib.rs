@@ -9,11 +9,10 @@ use protonncord_plugin_kit::header::{Decoration, Moment, headed};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Format", ""),
     Opt::text(
         "format",
         "Author line time",
-        "YYYY year, MM month, DD day, ddd weekday, HH or hh hour, mm minute, ss second, A AM or PM; [text] is kept as it is",
+        "YYYY MM DD ddd HH hh mm ss A [as is]",
         "YYYY-MM-DD HH:mm:ss",
     ),
 ];

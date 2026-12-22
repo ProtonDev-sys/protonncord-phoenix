@@ -14,8 +14,6 @@
   "settings": {
     "title": "AlwaysExpandRoles",
     "description": "A profile lists all of a member's roles.",
-    "items": [
-      {"kind": "text", "title": "Roles", "subtitle": "Every role shows, with no View All Roles pill"}
-    ]
+    "items": []
   }
 }

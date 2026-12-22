@@ -14,7 +14,7 @@ use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
     Opt::section("Ignore", ""),
-    Opt::text("ids", "Calls from", "User IDs, or DM and group DM channel IDs, separated by commas", ""),
+    Opt::field("ids", "Calls from", "User or DM IDs", ""),
 ];
 
 /// The rules for the IDs written in `text`.

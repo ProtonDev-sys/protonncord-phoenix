@@ -13,8 +13,7 @@ use std::{ffi::c_void, sync::Arc};
 const TITLE: &str = "AutoZipper";
 const DESCRIPTION: &str = "Sends files of the types you list inside a ZIP archive.";
 const OPTIONS: &[Opt] = &[
-    Opt::section("Files", ""),
-    Opt::text("extensions", "Extensions", "Files of these types are sent zipped, separated by commas", ".psd,.blend,.exe,.dmg,.app,.apk,.iso"),
+    Opt::field("extensions", "Zip files ending in", ".psd, .blend", ".psd,.blend,.exe,.dmg,.app,.apk,.iso"),
 ];
 
 /// The extensions listed, lowercase and without dots.

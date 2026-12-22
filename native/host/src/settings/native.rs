@@ -1748,6 +1748,13 @@ struct Live {
     commit: Option<Commit>,
     /// When text was last typed that `commit` has not been told of.
     typed: Option<Instant>,
+    /// The user has typed in it and not left it: it keeps its text and the
+    /// keyboard, whatever the page has made of the text so far. A number
+    /// held to its range is not held at the "1" of "120".
+    editing: bool,
+    /// The user did what leaves it: they are out of it once Phoenix has
+    /// dealt with that, and the page's text shows.
+    leaving: bool,
 }
 
 /// What is told of a colour picker or a slider the user moved: its name,
@@ -2082,6 +2089,7 @@ fn typed(app: *mut c_void) -> bool {
                 any = true;
                 if field.commit.is_some() {
                     field.typed = Some(Instant::now());
+                    field.editing = true;
                     arm = true;
                 }
             }
@@ -2174,8 +2182,10 @@ pub(crate) fn input(let_go: bool) {
 
 /// The mouse's button went down in Phoenix's window. Called on Phoenix's
 /// UI thread.
-/// `over` is the dropdown with a search it went down on, if any.
-pub(crate) fn pressed(over: Option<&'static str>) {
+/// `over` is the dropdown with a search it went down on, if any, and
+/// `field` the text field.
+pub(crate) fn pressed(over: Option<&'static str>, field: Option<&'static str>) {
+    leave_fields(field);
     let entered = {
         let mut searched = searched();
         match over {
@@ -2267,11 +2277,39 @@ pub(crate) fn shut() {
 /// The keyboard was taken out of whatever had it with Tab, or what was
 /// open was shut with Escape.
 pub(crate) fn left_by_key() {
+    leave_fields(None);
     {
         let mut searched = searched();
         searched.leaving = searched.key.is_some();
     }
     leave();
+}
+
+/// The user leaves the fields they typed in, all but `still`: with a press
+/// elsewhere, a key, or for another window. Called with [`input`], whose
+/// last read has them out of those.
+pub(crate) fn leave_fields(still: Option<&'static str>) {
+    if !ANY.load(Ordering::Relaxed) {
+        return;
+    }
+    live(|all| {
+        for (key, field) in all.fields.iter_mut() {
+            field.leaving = field.editing && still != Some(*key);
+        }
+    });
+}
+
+/// Has the user out of the fields they were leaving. Whether they were in
+/// any.
+fn left_fields() -> bool {
+    live(|all| {
+        let mut any = false;
+        for field in all.fields.values_mut().filter(|field| field.leaving) {
+            (field.editing, field.leaving) = (false, false);
+            any = true;
+        }
+        any
+    })
 }
 
 /// Has the user out of the dropdown they are leaving, [`DEALT_WITH`] from
@@ -2319,9 +2357,9 @@ pub(crate) fn mouse_over(over: Option<&'static str>) {
 fn read(last: bool) {
     let let_go = if last { LET_GO.swap(false, Ordering::AcqRel) } else { LET_GO.load(Ordering::Acquire) };
     let Some(app) = crate::palette::app() else { return };
-    // Both are read, whichever changed.
-    let (typed, moved) = (typed(app), moved(app, let_go));
-    if typed || moved {
+    // All are read, whichever changed.
+    let (typed, moved, left) = (typed(app), moved(app, let_go), last && left_fields());
+    if typed || moved || left {
         crate::palette::refresh_windows_ui();
         crate::window::refresh();
     }
@@ -2427,6 +2465,8 @@ fn settled() {
         return;
     }
     for (key, commit, text) in texts {
+        // The page may have shown the value before it since.
+        super::field::set_text(key, &text);
         commit(key, &text);
     }
     for (told, key, colour) in colours {
@@ -2452,6 +2492,7 @@ pub(super) fn commit_typed() {
             .collect()
     });
     for (key, commit, text) in due {
+        super::field::set_text(key, &text);
         commit(key, &text);
     }
 }
@@ -2698,6 +2739,9 @@ impl Controls {
                     super::field::set_text(key, &field.seen);
                     return Some(field.entity);
                 }
+                if field.editing {
+                    return Some(field.entity);
+                }
             }
             None
         });
@@ -2716,7 +2760,7 @@ impl Controls {
                 if seen != wanted {
                     super::field::set_text(key, &seen);
                 }
-                live(|all| all.fields.insert(key, Live { entity, seen, commit, typed: None }));
+                live(|all| all.fields.insert(key, Live { entity, seen, commit, typed: None, editing: false, leaving: false }));
                 entity
             }
         };

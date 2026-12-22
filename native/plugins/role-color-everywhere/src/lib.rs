@@ -6,7 +6,7 @@
 //! reactors, poll voters and message text; none of those can be coloured
 //! from a plugin yet.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::header::{Decoration, Headed, headed};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -36,10 +36,6 @@ impl Plugin for RoleColorEverywhere {
         const DESCRIPTION: &str = "Draws author names in their top role's colour wherever Phoenix draws them plain.";
         let settings = self.host.settings()?;
         settings.publish_page("RoleColorEverywhere", DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Where",
-            subtitle: "Author lines only. Mentions, the member list, voice, reactions and polls are not coloured yet",
-        }])?;
         let host = self.host;
         // What has been logged: 1 a name coloured, 2 a name whose own
         // colour is its top role's, 4 one whose colour is not.

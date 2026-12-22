@@ -18,6 +18,7 @@ use protoncord_installer::{
 };
 use std::{
     env, fs,
+    io::Write,
     process::{Command, ExitCode},
     ptr::{null, null_mut},
 };
@@ -93,7 +94,7 @@ fn payload() -> Result<Payload, String> {
 /// runs it with `--no-self-update` so the user always installs the latest version.
 fn handoff_to_latest(arguments: &[String]) -> Option<Result<ExitCode, String>> {
     let embedded = own_image().and_then(|image| Payload::embedded_version(&image)).ok().flatten();
-    let downloaded = match latest::fetch(embedded.as_deref()) {
+    let latest::Downloaded { release, bytes } = match latest::fetch(embedded.as_deref()) {
         Ok(Some(downloaded)) => downloaded,
         Ok(None) => return None,
         // Offline or unreachable: fall back to the embedded payload when we have one.
@@ -109,17 +110,25 @@ fn handoff_to_latest(arguments: &[String]) -> Option<Result<ExitCode, String>> {
     };
     let copy = env::temp_dir().join(format!(
         "ProtonnCord-Setup-{}-{}.exe",
-        downloaded.version,
+        release.version,
         std::process::id()
     ));
     Some((|| {
-        fs::write(&copy, downloaded.bytes)
-            .map_err(|error| format!("cannot stage ProtonnCord {}: {error}", downloaded.version))?;
-        let status = Command::new(&copy)
-            .arg("--no-self-update")
-            .args(arguments)
-            .status()
-            .map_err(|error| format!("cannot start ProtonnCord {}: {error}", downloaded.version));
+        let mut file = fs::File::create_new(&copy)
+            .map_err(|error| format!("cannot stage ProtonnCord {}: {error}", release.version))?;
+        let status = (|| {
+            let staged = file.write_all(&bytes).and_then(|()| file.sync_all());
+            drop((file, bytes));
+            // Held open, so what runs is what was checked.
+            let _checked = staged
+                .and_then(|()| release.verified_file(&copy))
+                .map_err(|error| format!("cannot stage ProtonnCord {}: {error}", release.version))?;
+            Command::new(&copy)
+                .arg("--no-self-update")
+                .args(arguments)
+                .status()
+                .map_err(|error| format!("cannot start ProtonnCord {}: {error}", release.version))
+        })();
         let _ = fs::remove_file(&copy);
         let code = status?.code().unwrap_or(1);
         Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
@@ -134,7 +143,7 @@ fn list(places: &Places, version: &str) -> Result<(), String> {
 /// Installs without asking the user anything.
 fn install_quietly(route: Route) -> Result<(), String> {
     let (payload, places) = (payload()?, Places::standard()?);
-    install::apply(&payload, &places, Options { route, approve: false })?;
+    install::unattended(&payload, &places, route)?;
     list(&places, &payload.version)
 }
 
@@ -154,6 +163,11 @@ fn install_asking() -> Result<(), String> {
         }
         Some(installed) if installed == *version => {
             ask(false, &format!("ProtonnCord {version} is installed"), "", &["Reinstall", "Uninstall", "Close"], None).0
+        }
+        Some(installed) if latest::version(&installed) > latest::version(version) => {
+            ask(false, &format!("Install older ProtonnCord {version}?"),
+                &format!("You have {installed}. Older builds may not understand newer settings."),
+                &["Downgrade", "Uninstall", "Cancel"], None).0
         }
         Some(installed) => {
             ask(false, &format!("Update ProtonnCord {installed} to {version}?"), "", &["Update", "Uninstall", "Cancel"], None).0
@@ -186,6 +200,7 @@ fn uninstall(places: &Places, route: Route, everything: bool, close: bool) -> Re
     registered::remove(registered::ENTRY).map_err(|error| error.to_string())?;
     let _ = fs::remove_file(places.local.join(SETUP));
     let _ = fs::remove_file(places.local.join("router-error.txt"));
+    let _ = fs::remove_file(places.local.join("install.lock"));
     // Only if nothing else is in it: another ProtonnCord client may be.
     let _ = fs::remove_dir(&places.local);
     Ok(())

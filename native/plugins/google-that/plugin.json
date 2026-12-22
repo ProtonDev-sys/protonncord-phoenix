@@ -15,9 +15,8 @@
     "title": "GoogleThat",
     "description": "Adds /googlethat, which sends a search link for what you type.",
     "items": [
-      {"kind": "section", "title": "Search"},
       {"kind": "choice", "id": "engine", "title": "Search engine", "options": ["Google", "Bing", "DuckDuckGo", "Brave", "Ecosia", "Startpage"], "chosen": 0},
-      {"kind": "switch", "id": "hyperlink", "title": "Link text", "subtitle": "Show what you searched for instead of the address", "checked": true}
+      {"kind": "switch", "id": "hyperlink", "title": "Show the search, not the address", "checked": true}
     ]
   }
 }

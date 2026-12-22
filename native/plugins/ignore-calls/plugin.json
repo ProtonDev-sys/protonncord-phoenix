@@ -16,7 +16,7 @@
     "description": "Calls from these people or conversations never ring.",
     "items": [
       {"kind": "section", "title": "Ignore"},
-      {"kind": "input", "id": "ids", "title": "Calls from", "subtitle": "User IDs, or DM and group DM channel IDs, separated by commas"}
+      {"kind": "input", "id": "ids", "title": "Calls from", "hint": "User or DM IDs"}
     ]
   }
 }

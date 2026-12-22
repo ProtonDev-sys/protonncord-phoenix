@@ -14,8 +14,6 @@
   "settings": {
     "title": "DownloadAllAttachments",
     "description": "Save all of a message's attachments at once.",
-    "items": [
-      {"kind": "text", "title": "Download All Attachments", "subtitle": "On a message with attachments: one file is saved as itself, several in a ZIP archive"}
-    ]
+    "items": []
   }
 }

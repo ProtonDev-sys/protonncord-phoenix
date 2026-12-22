@@ -3,7 +3,7 @@
 //! which move the chat to the start or the end of that conversation.
 
 use protoncord_phoenix_api::{
-    Host, LogLevel, MENU_CHANNEL, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, Plugin, SettingsItem, Status,
+    Host, LogLevel, MENU_CHANNEL, MENU_ICON_NONE, MENU_MESSAGE, MenuClick, MenuItem, Plugin, Status,
     export_plugin,
 };
 use protonncord_plugin_kit::{clicked_id, clicked_message, id_field, serde_json::Value};
@@ -68,10 +68,6 @@ impl Plugin for JumpTo {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("JumpTo", "Jump to the start or the end of a conversation from its menu.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "Menu items",
-            subtitle: "Jump to First Message and Jump to Last Message, on a channel's or a message's menu",
-        }])?;
         let menus = self.host.menus()?;
         let host = self.host;
         menus.set_handler(move |click| clicked(host, click))?;

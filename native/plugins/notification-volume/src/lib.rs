@@ -9,8 +9,7 @@ use protoncord_phoenix_api::{
 use std::ffi::c_void;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Volume", ""),
-    Opt::text("volume", "Volume", "Of notification sounds, from 0 to 100 percent", "100"),
+    Opt::number("volume", "Volume (%)", 0.0, 100.0, "100"),
 ];
 
 struct NotificationVolume {

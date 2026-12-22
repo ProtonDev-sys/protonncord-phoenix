@@ -95,7 +95,7 @@ impl State {
         let mut items = vec![SettingsItem::Button {
             id: "save",
             title: "Favourite GIFs",
-            subtitle: "Downloads them and asks where to save the archive",
+            subtitle: "",
             label: "Save All",
         }];
         if !status.is_empty() {

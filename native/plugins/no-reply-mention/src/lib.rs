@@ -3,7 +3,7 @@
 //! message as it leaves: Discord's `allowed_mentions.replied_user` is set to
 //! false, so mentions written in the text still ping.
 
-use protoncord_phoenix_api::{Host, LogLevel, PcStr, Plugin, Status, export_plugin, options::{Options, Row}};
+use protoncord_phoenix_api::{Host, LogLevel, PcStr, Plugin, Status, export_plugin, options::Options};
 use protonncord_plugin_kit::{
     edit_body,
     serde_json::{Map, Value, json},
@@ -57,10 +57,6 @@ impl Plugin for NoReplyMention {
 
     fn start(&mut self) -> Result<(), Status> {
         self.options.publish(TITLE, DESCRIPTION)?;
-        self.options.set_extra(vec![
-            Row::Section { title: "Replies".into(), subtitle: String::new() },
-            Row::Text { title: "Replies do not ping".into(), subtitle: "Mentions you write in the text still ping".into() },
-        ])?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };

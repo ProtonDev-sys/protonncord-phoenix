@@ -14,8 +14,6 @@
   "settings": {
     "title": "ShowSongName",
     "description": "Shows the song someone listens to in the member list, not just Spotify.",
-    "items": [
-      {"kind": "text", "title": "Member list", "subtitle": "Listening to the song's name, under the person's name"}
-    ]
+    "items": []
   }
 }

@@ -14,9 +14,8 @@ use std::{
 };
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Roles", ""),
-    Opt::switch("bots", "Bots", "Show the highest role of bots too", false),
-    Opt::text("hidden", "Hidden roles", "Role names or IDs never to show, separated by commas", ""),
+    Opt::switch("bots", "Bots", "", false),
+    Opt::field("hidden", "Hidden roles", "Role names or IDs", ""),
 ];
 
 /// Whether `role` is one of the `hidden` names or IDs.

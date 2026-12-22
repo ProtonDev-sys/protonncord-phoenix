@@ -21,15 +21,14 @@ impl Plugin for MultiVoice {
         settings.publish_page("MultiVoice", "Each of your signed-in accounts can be in a voice call at once.")?;
         // The host turns it off again when the plugin unloads.
         let result = self.host.client()?.on(TWEAK_MULTI_VOICE);
-        let joining = match result {
-            Ok(()) => "A call on one account no longer hangs up another's",
-            Err(UNSUPPORTED) => "This Phoenix build cannot keep a call on each account",
-            Err(_) => "Could not change how calls are joined",
+        let why = match result {
+            Ok(()) => None,
+            Err(UNSUPPORTED) => Some("This Phoenix build cannot keep a call on each account"),
+            Err(_) => Some("Could not change how calls are joined"),
         };
-        settings.set_items(&[
-            SettingsItem::Text { title: "Joining", subtitle: joining },
-            SettingsItem::Text { title: "Switching off", subtitle: "Calls going on stay until you leave them" },
-        ])?;
+        if let Some(why) = why {
+            settings.set_items(&[SettingsItem::Text { title: "Not working", subtitle: why }])?;
+        }
         match result {
             // Said on the page; the plugin stays on.
             Err(UNSUPPORTED) => Ok(()),

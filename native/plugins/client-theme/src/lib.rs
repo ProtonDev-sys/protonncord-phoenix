@@ -12,7 +12,7 @@ use protonncord_plugin_kit::serde_json::{Map, Value, json};
 use std::{ffi::c_void, sync::Arc};
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Colour", "Hex, such as #313338."),
+    Opt::section("Colour", ""),
     Opt::text("colour", "Colour", "", "#313338"),
 ];
 

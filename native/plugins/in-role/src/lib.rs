@@ -3,7 +3,7 @@
 //! of the channels you open, and people who wrote or typed.
 
 use protoncord_phoenix_api::{
-    Dialog, Host, LogLevel, MENU_ICON_DETAILS, MENU_ROLE, MenuClick, MenuItem, Menus, Plugin, SettingsItem, Status,
+    Dialog, Host, LogLevel, MENU_ICON_DETAILS, MENU_ROLE, MenuClick, MenuItem, Menus, Plugin, Status,
     export_plugin,
 };
 use protonncord_plugin_kit::{ClickedRole, clicked_role, serde_json::Value, snowflake};
@@ -74,10 +74,6 @@ impl Plugin for InRole {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page("InRole", "See who has a role from its menu.")?;
-        settings.set_items(&[SettingsItem::Text {
-            title: "View Members in Role",
-            subtitle: "On a role's menu: the members Phoenix knows of who have it",
-        }])?;
         let host = self.host;
         self.menus.set_handler(move |click| {
             if let Err(status) = view(host, click) {

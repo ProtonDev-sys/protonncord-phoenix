@@ -7,7 +7,7 @@
 //! The original also lists `@someone` among the mentions Discord suggests
 //! as you type; Phoenix's suggestions are not open to plugins.
 
-use protoncord_phoenix_api::{Actions, Host, LogLevel, PcStr, Plugin, Status, export_plugin, options::{Options, Row}};
+use protoncord_phoenix_api::{Actions, Host, LogLevel, PcStr, Plugin, Status, export_plugin, options::Options};
 use protonncord_plugin_kit::{edit_content, outside_code, serde_json::{self, Value}};
 use std::{
     collections::hash_map::RandomState,
@@ -18,7 +18,7 @@ use std::{
 };
 
 const TITLE: &str = "AtSomeone";
-const DESCRIPTION: &str = "Mentions someone in the conversation at random.";
+const DESCRIPTION: &str = "Write @someone to mention someone in the conversation at random.";
 const WORD: &str = "@someone";
 /// How long a send waits for the conversation's members; Phoenix waits on
 /// the send hook.
@@ -94,10 +94,6 @@ impl Plugin for AtSomeone {
 
     fn start(&mut self) -> Result<(), Status> {
         self.options.publish(TITLE, DESCRIPTION)?;
-        self.options.set_extra(vec![
-            Row::Section { title: "Mentions".into(), subtitle: String::new() },
-            Row::Text { title: "@someone".into(), subtitle: "Mentions someone in the conversation, picked at random".into() },
-        ])?;
         // SAFETY: the plugin instance outlives the registration; the host
         // drains events before dropping it.
         unsafe { self.options.settings().set_handler(Some(on_event), (self as *mut Self).cast())? };

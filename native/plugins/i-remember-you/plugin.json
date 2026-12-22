@@ -17,7 +17,7 @@
     "items": [
       {"kind": "section", "title": "Remember"},
       {"kind": "switch", "id": "friends", "title": "Friends", "checked": true},
-      {"kind": "switch", "id": "dms", "title": "People in your DMs", "subtitle": "And group DMs", "checked": true},
+      {"kind": "switch", "id": "dms", "title": "People in your DMs", "checked": true},
       {"kind": "switch", "id": "bots", "title": "Bots", "checked": false}
     ]
   }

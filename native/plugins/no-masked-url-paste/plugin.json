@@ -14,8 +14,6 @@
   "settings": {
     "title": "NoMaskedUrlPaste",
     "description": "Pasting a link over selected text pastes the link, not a masked link.",
-    "items": [
-      {"kind": "text", "title": "Masked links", "subtitle": "You can still write [text](link) yourself"}
-    ]
+    "items": []
   }
 }

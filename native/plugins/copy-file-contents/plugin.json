@@ -14,8 +14,6 @@
   "settings": {
     "title": "CopyFileContents",
     "description": "Copy the text of a file sent in a message.",
-    "items": [
-      {"kind": "text", "title": "Copy File Contents", "subtitle": "On a message with a text file up to 1 MB: copies its text"}
-    ]
+    "items": []
   }
 }

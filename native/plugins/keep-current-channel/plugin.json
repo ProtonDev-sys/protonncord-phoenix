@@ -14,8 +14,6 @@
   "settings": {
     "title": "KeepCurrentChannel",
     "description": "Open the channel you were in when Discord starts.",
-    "items": [
-      {"kind": "text", "title": "On start", "subtitle": "Opens the last channel or DM you had open"}
-    ]
+    "items": []
   }
 }

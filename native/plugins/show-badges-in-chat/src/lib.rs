@@ -28,10 +28,10 @@ const RECHECK: Duration = Duration::from_secs(3);
 const MOST: usize = 3;
 
 const OPTIONS: &[Opt] = &[
-    Opt::section("Badges", "From the person's profile, once Phoenix has loaded it: it does when you open the profile"),
-    Opt::switch("nitro", "Nitro", "Nitro subscriptions", true),
-    Opt::switch("boosting", "Server boosting", "Boosting a server", true),
-    Opt::switch("other", "Other badges", "HypeSquad, Active Developer, Early Supporter and the rest", true),
+    Opt::section("Badges", "Shown once you have opened the person's profile"),
+    Opt::switch("nitro", "Nitro", "", true),
+    Opt::switch("boosting", "Server boosting", "", true),
+    Opt::switch("other", "Other badges", "", true),
 ];
 
 /// Which option shows a badge.

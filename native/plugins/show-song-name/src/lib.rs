@@ -2,7 +2,7 @@
 //! line under someone's name in the member list shows what they listen to,
 //! it names the song, from the activity's details, not the app.
 
-use protoncord_phoenix_api::{Host, LogLevel, Plugin, SettingsItem, Status, export_plugin};
+use protoncord_phoenix_api::{Host, LogLevel, Plugin, Status, export_plugin};
 use protonncord_plugin_kit::{
     header::Decoration,
     member_list::{Listed, listed},
@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TITLE: &str = "ShowSongName";
 const DESCRIPTION: &str = "Shows the song someone listens to in the member list, not just Spotify.";
-const ITEM: (&str, &str) = ("Member list", "Listening to the song's name, under the person's name");
 
 /// Discord's activity types: a custom status, and listening.
 const CUSTOM: u64 = 4;
@@ -49,7 +48,6 @@ impl Plugin for ShowSongName {
     fn start(&mut self) -> Result<(), Status> {
         let settings = self.host.settings()?;
         settings.publish_page(TITLE, DESCRIPTION)?;
-        settings.set_items(&[SettingsItem::Text { title: ITEM.0, subtitle: ITEM.1 }])?;
         let host = self.host;
         let shown = AtomicUsize::new(0);
         self.host.member_list()?.set(move |row| {
@@ -106,8 +104,5 @@ mod tests {
     fn the_manifest_matches_the_published_page() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
         assert_eq!((&manifest["description"], &manifest["settings"]["description"]), (&DESCRIPTION.into(), &DESCRIPTION.into()));
-        let item = &manifest["settings"]["items"][0];
-        assert_eq!((&item["title"], &item["subtitle"]), (&ITEM.0.into(), &ITEM.1.into()));
-        assert_eq!(manifest["settings"]["items"].as_array().map(Vec::len), Some(1));
     }
 }

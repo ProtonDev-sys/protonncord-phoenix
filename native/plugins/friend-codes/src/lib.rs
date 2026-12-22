@@ -88,12 +88,12 @@ fn rows(codes: Option<&[Code]>) -> Vec<Row> {
     let mut rows = vec![Row::Button {
         id: MAKE.into(),
         title: "Make a friend code".into(),
-        subtitle: "A link anyone can add you with".into(),
+        subtitle: String::new(),
         label: "Make".into(),
     }];
     match codes {
         None => rows.push(Row::Text { title: "Your codes are not read yet".into(), subtitle: String::new() }),
-        Some([]) => rows.push(Row::Text { title: "None".into(), subtitle: "You have no friend codes".into() }),
+        Some([]) => rows.push(Row::Text { title: "No friend codes".into(), subtitle: String::new() }),
         Some(codes) => {
             for code in codes {
                 rows.push(Row::Button {
@@ -106,7 +106,7 @@ fn rows(codes: Option<&[Code]>) -> Vec<Row> {
             rows.push(Row::Button {
                 id: REVOKE.into(),
                 title: "Revoke all".into(),
-                subtitle: "No one can use them any more".into(),
+                subtitle: String::new(),
                 label: "Revoke".into(),
             });
         }
@@ -284,7 +284,7 @@ mod tests {
         let items = manifest["settings"]["items"].as_array().unwrap();
         let Row::Button { id, title, subtitle, label } = &rows(None)[0] else { panic!() };
         assert_eq!((items[0]["id"].as_str(), items[0]["title"].as_str()), (Some(id.as_str()), Some(title.as_str())));
-        assert_eq!((items[0]["subtitle"].as_str(), items[0]["label"].as_str()), (Some(subtitle.as_str()), Some(label.as_str())));
+        assert_eq!((items[0]["subtitle"].as_str().unwrap_or(""), items[0]["label"].as_str()), (subtitle.as_str(), Some(label.as_str())));
         assert_eq!(manifest["capabilities"], serde_json::json!(["actions", "settings", "storage", "desktop", "tasks"]));
     }
 }

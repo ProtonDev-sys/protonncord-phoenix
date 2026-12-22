@@ -15,8 +15,7 @@
     "title": "TalkInReverse",
     "description": "Sends your messages backwards.",
     "items": [
-      {"kind": "section", "title": "Reversing"},
-      {"kind": "switch", "id": "edits", "title": "Edited messages", "subtitle": "Reverse a message when you edit it too", "checked": false}
+      {"kind": "switch", "id": "edits", "title": "Edited messages too", "checked": false}
     ]
   }
 }

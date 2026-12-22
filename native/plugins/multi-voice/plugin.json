@@ -14,9 +14,6 @@
   "settings": {
     "title": "MultiVoice",
     "description": "Each of your signed-in accounts can be in a voice call at once.",
-    "items": [
-      {"kind": "text", "title": "Joining", "subtitle": "A call on one account no longer hangs up another's"},
-      {"kind": "text", "title": "Switching off", "subtitle": "Calls going on stay until you leave them"}
-    ]
+    "items": []
   }
 }

@@ -7,9 +7,8 @@
 //! over `update.json`.
 
 use crate::payload::Payload;
-use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use protoncord_update::{KEY, VerifyingKey, key, signed};
+pub use protoncord_update::version;
 use std::{
     fs,
     path::PathBuf,
@@ -26,74 +25,15 @@ use windows_sys::Win32::Networking::WinHttp::{
 
 const SITE: &str = "github.com";
 const RELEASES: &str = "/ProtonDev-sys/protonncord-phoenix/releases";
-const KEY: &str = include_str!("../../../release.pub");
 const SETUP: &str = "ProtonnCord-Setup.exe";
 const AGENT: &str = "ProtonnCord-Setup";
-const LARGEST_SETUP: u64 = 64 << 20;
 const MANIFEST_TIMEOUT_MS: i32 = 5_000;
 const DOWNLOAD_TIMEOUT_MS: i32 = 30_000;
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Release {
-    version: String,
-    size: u64,
-    sha256: String,
-}
-
 /// A verified newer setup executable downloaded from the latest release.
 pub struct Downloaded {
-    pub version: String,
+    pub release: protoncord_update::Release,
     pub bytes: Vec<u8>,
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim();
-    (text.len() % 2 == 0 && text.is_ascii())
-        .then(|| {
-            (0..text.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
-                .collect()
-        })
-        .flatten()
-}
-
-fn key(text: &str) -> Option<VerifyingKey> {
-    VerifyingKey::from_bytes(&unhex(text)?.try_into().ok()?).ok()
-}
-
-/// Parses a `major.minor.patch` version triple for numeric comparison.
-pub fn version(text: &str) -> Option<[u32; 3]> {
-    let mut parts = text.split('.').map(|part| {
-        (!part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    });
-    let triple = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(triple)
-}
-
-fn signed(manifest: &[u8], signature: &[u8], verifying: &VerifyingKey) -> Result<Release, String> {
-    let signature = std::str::from_utf8(signature)
-        .ok()
-        .and_then(unhex)
-        .and_then(|bytes| Signature::from_slice(&bytes).ok())
-        .ok_or("the release signature is invalid")?;
-    verifying
-        .verify_strict(manifest, &signature)
-        .map_err(|_| "the release was not signed with the release key")?;
-    let release: Release = serde_json::from_slice(manifest)
-        .map_err(|error| format!("the release manifest is invalid: {error}"))?;
-    let hashed = unhex(&release.sha256).is_some_and(|hash| hash.len() == 32);
-    if version(&release.version).is_none()
-        || !hashed
-        || release.size == 0
-        || release.size > LARGEST_SETUP
-    {
-        return Err("the release manifest has invalid fields".into());
-    }
-    Ok(release)
 }
 
 enum Source {
@@ -139,16 +79,16 @@ fn fetch_from(
     embedded_version: Option<&str>,
 ) -> Result<Option<Downloaded>, String> {
     let manifest = source.get("update.json", None, 4096, MANIFEST_TIMEOUT_MS)?;
-    let signature = source.get("update.json.sig", None, 4096, MANIFEST_TIMEOUT_MS)?;
+    let tag = protoncord_update::signature_version(&manifest);
+    let signature = source.get("update.json.sig", tag.as_deref(), 4096, MANIFEST_TIMEOUT_MS)?;
     let release = signed(&manifest, &signature, verifying)?;
     if let Some(current) = embedded_version
         && version(&release.version) <= version(current)
     {
         return Ok(None);
     }
-    let expected = unhex(&release.sha256).expect("checked in signed()");
     let bytes = source.get(SETUP, Some(&release.version), release.size, DOWNLOAD_TIMEOUT_MS)?;
-    if bytes.len() as u64 != release.size || Sha256::digest(&bytes).as_slice() != expected {
+    if !release.matches(&bytes) {
         return Err("the downloaded setup program did not match its signed hash".into());
     }
     let unpacked = Payload::unpack(&bytes)?
@@ -157,7 +97,7 @@ fn fetch_from(
         return Err("the downloaded setup program's payload version mismatched its manifest".into());
     }
     Ok(Some(Downloaded {
-        version: release.version,
+        release,
         bytes,
     }))
 }
@@ -291,7 +231,9 @@ fn https_get(
         {
             return Err(last_error("cannot read HTTP status"));
         }
-        let mut body = Vec::new();
+        // The caller has bounded the signed installer size. Avoid
+        // reallocating and copying the download as it grows.
+        let mut body = Vec::with_capacity(if status == 200 { max_response } else { 0 });
         loop {
             let mut available = 0u32;
             if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
@@ -330,6 +272,7 @@ fn https_get(
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -373,12 +316,12 @@ mod tests {
 
         // Older embedded version -> downloads newer 0.4.0.
         let newer = fetch_from(&source, &verifying, Some("0.3.0")).unwrap().unwrap();
-        assert_eq!(newer.version, "0.4.0");
+        assert_eq!(newer.release.version, "0.4.0");
         assert_eq!(newer.bytes, expected);
 
         // Thin bootstrapper (no embedded payload) -> downloads latest 0.4.0.
         let thin = fetch_from(&source, &verifying, None).unwrap().unwrap();
-        assert_eq!(thin.version, "0.4.0");
+        assert_eq!(thin.release.version, "0.4.0");
 
         // Same or newer embedded version -> skips download.
         assert!(fetch_from(&source, &verifying, Some("0.4.0")).unwrap().is_none());

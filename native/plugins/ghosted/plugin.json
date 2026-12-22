@@ -19,7 +19,7 @@
       {"kind": "switch", "id": "groups", "title": "Group DMs", "checked": false},
       {"kind": "switch", "id": "bots", "title": "DMs from bots", "checked": false},
       {"kind": "section", "title": "Never count"},
-      {"kind": "input", "id": "exempt", "title": "These users", "subtitle": "User IDs, separated by commas"}
+      {"kind": "input", "id": "exempt", "title": "These users", "hint": "User IDs"}
     ]
   }
 }
