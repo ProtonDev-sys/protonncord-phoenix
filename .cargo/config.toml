@@ -8,5 +8,15 @@ package-fast = "run --quiet --locked --profile xtask-package --package xtask -- 
 [build]
 jobs = 4
 
+# What Windows does not come with is linked in: the Visual C++ runtime,
+# which only its own installer puts on a PC. The rest of the C runtime is
+# part of Windows, and stays there.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+    "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+]
+
 [env]
 RUST_TEST_THREADS = "2"

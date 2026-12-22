@@ -523,6 +523,8 @@ fn a_plugin_reaches_its_own_data_and_the_api_and_nothing_else() {
         "hard-link",
         "symbolic-link",
         "junction",
+        "make-code",
+        "load-own-file",
         "replace-own-library",
         "replace-runner",
         "user-registry",

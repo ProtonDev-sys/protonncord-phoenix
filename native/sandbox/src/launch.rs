@@ -14,6 +14,10 @@
 //!   that needs `user32` does not load at all.
 //! - A **job** that allows one process, caps its memory, and ends it when
 //!   the host goes away.
+//!
+//! And the only code it runs is what was installed: it can neither make
+//! memory executable nor load a library it wrote itself, so a plugin cannot
+//! fetch another to run in its place.
 
 use std::{
     ffi::{OsStr, c_void},
@@ -74,9 +78,12 @@ const HIGH_ENTROPY_ASLR: u64 = 1 << 20;
 const STRICT_HANDLE_CHECKS: u64 = 1 << 24;
 const WIN32K_DISABLE: u64 = 1 << 28;
 const EXTENSION_POINT_DISABLE: u64 = 1 << 32;
+const PROHIBIT_DYNAMIC_CODE: u64 = 1 << 36;
 const FONT_DISABLE: u64 = 1 << 48;
 const IMAGE_LOAD_NO_REMOTE: u64 = 1 << 52;
+/// What the process writes carries a low label, wherever it is.
 const IMAGE_LOAD_NO_LOW_LABEL: u64 = 1 << 56;
+const IMAGE_LOAD_PREFER_SYSTEM32: u64 = 1 << 60;
 /// `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`: it may start no process,
 /// whatever becomes of the job.
 const NO_CHILDREN: u32 = 1;
@@ -557,9 +564,11 @@ pub fn launch(
         | STRICT_HANDLE_CHECKS
         | WIN32K_DISABLE
         | EXTENSION_POINT_DISABLE
+        | PROHIBIT_DYNAMIC_CODE
         | FONT_DISABLE
         | IMAGE_LOAD_NO_REMOTE
-        | IMAGE_LOAD_NO_LOW_LABEL;
+        | IMAGE_LOAD_NO_LOW_LABEL
+        | IMAGE_LOAD_PREFER_SYSTEM32;
     let mut attributes = Attributes::new(5)?;
     // SAFETY: all five values outlive `CreateProcessW` below.
     unsafe {

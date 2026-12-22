@@ -19,6 +19,7 @@ use std::{
     sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
 
 /// UI hooks are frozen before Phoenix starts. The folder watcher only changes plugin state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -719,6 +720,10 @@ fn run(image: Image, build: &Build) -> Result<Report, String> {
         *PENDING_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, text));
     }
     drop((index, decoded));
+    // The heap keeps what was freed for later, and nothing later needs as
+    // much again. Before Phoenix starts, no one waits for the heap.
+    // SAFETY: compacting moves nothing that is allocated.
+    unsafe { HeapCompact(GetProcessHeap(), 0) };
     crate::timeline::step("installed");
     Ok(Report {
         elapsed: start.elapsed(),

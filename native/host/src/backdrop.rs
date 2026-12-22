@@ -12,7 +12,8 @@
 //! container instead, holding GPUI's visual over one of its own. That visual
 //! shows a swap chain the host renders on its own thread and device, so
 //! Windows composites the image under whatever GPUI draws, and an animation
-//! never makes GPUI redraw.
+//! never makes GPUI redraw. The device and swap chains are made with the
+//! first background shown: until then the visual is empty and costs nothing.
 //!
 //! The image shows wherever GPUI's frame lets it, and GPUI paints an opaque
 //! window: it clears the back buffer to white, then draws a full-window quad
@@ -329,7 +330,7 @@ static UNDERLAID: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Phoenix's topmost composition targets, one per window.
 static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
 /// Layers added under a window, waiting for the render thread.
-static NEW_LAYERS: Mutex<Vec<(usize, Chain)>> = Mutex::new(Vec::new());
+static NEW_LAYERS: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 static WAKE: Condvar = Condvar::new();
 static PENDING: Mutex<bool> = Mutex::new(false);
 static RENDERER: OnceLock<()> = OnceLock::new();
@@ -2797,6 +2798,7 @@ fn surface_window(surface: usize) -> Option<usize> {
 }
 
 /// A composition device, of whichever kind Phoenix made.
+#[derive(Clone)]
 enum Device {
     Classic(IDCompositionDevice),
     Desktop(IDCompositionDesktopDevice),
@@ -2809,6 +2811,17 @@ impl Device {
             match self {
                 Self::Classic(device) => device.CreateVisual(),
                 Self::Desktop(device) => device.CreateVisual()?.cast(),
+            }
+        }
+    }
+
+    /// Has what was changed on the device's visuals shown.
+    unsafe fn commit(&self) -> windows::core::Result<()> {
+        // SAFETY: a call any thread may make.
+        unsafe {
+            match self {
+                Self::Classic(device) => device.Commit(),
+                Self::Desktop(device) => device.Commit(),
             }
         }
     }
@@ -3174,27 +3187,20 @@ unsafe fn adopt(target: *mut c_void, root: *mut c_void) -> Result<Option<IDCompo
             }
             return Ok(Some(container.clone()));
         }
-        let shared = shared().ok_or("no Direct3D device")?;
-        let chain = shared.chain().map_err(fail("swap chain"))?;
         let container = window.device.visual().map_err(fail("visual"))?;
         let layer = window.device.visual().map_err(fail("visual"))?;
-        // Around the content hook, which would wait for the windows locked
-        // here: this content is the host's own.
-        let shown = match original_slot(&CONTENT_SETTERS, layer.as_raw()) {
-            Some(original) => {
-                HRESULT(std::mem::transmute::<usize, SetContentFn>(original)(layer.as_raw(), chain.as_raw())).ok()
-            }
-            None => layer.SetContent(&chain),
-        };
-        shown.map_err(fail("layer content"))?;
         container.AddVisual(&layer, false, None).map_err(fail("layer"))?;
         container.AddVisual(&root, true, &layer).map_err(fail("root"))?;
-        window.tree = Some((container.clone(), layer, root));
+        window.tree = Some((container.clone(), layer.clone(), root));
         window.chain = shows.unwrap_or(0);
-        NEW_LAYERS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((window.hwnd, Chain(chain)));
+        NEW_LAYERS.lock().unwrap_or_else(PoisonError::into_inner).push(Layer {
+            hwnd: window.hwnd,
+            device: window.device.clone(),
+            visual: layer,
+            chain: None,
+            size: (1, 1),
+            shown: None,
+        });
         start_renderer();
         wake();
         Ok(Some(container))
@@ -3297,21 +3303,22 @@ fn shared() -> Option<&'static Shared> {
         .as_ref()
 }
 
-/// A layer's swap chain, handed to the render thread.
-struct Chain(IDXGISwapChain1);
-
-// SAFETY: a swap chain of the host's free-threaded device, used by one
-// thread at a time.
-unsafe impl Send for Chain {}
-
 /// A window's background layer, as the render thread last drew it.
 struct Layer {
     hwnd: usize,
-    chain: IDXGISwapChain1,
+    /// Phoenix's device for the window, and the host's visual made on it.
+    device: Device,
+    visual: IDCompositionVisual,
+    /// What the visual shows, once a background was shown in the window.
+    chain: Option<IDXGISwapChain1>,
     size: (u32, u32),
     /// The size and image frame (or none) last presented.
     shown: Option<((u32, u32), Option<(u64, usize)>)>,
 }
+
+// SAFETY: DirectComposition objects may be used from any thread, and a swap
+// chain of the host's free-threaded device by one at a time.
+unsafe impl Send for Layer {}
 
 fn wake() {
     *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -3337,8 +3344,11 @@ fn render_loop() {
         {
             let timeout = if SHOWING.load(Ordering::Acquire) || STALE_COUNT.load(Ordering::Acquire) != 0 {
                 Duration::from_millis(33)
-            } else {
+            } else if layers.iter().any(|layer| layer.chain.is_some()) {
                 Duration::from_secs(1)
+            } else {
+                // Only to let go of windows that closed.
+                Duration::from_secs(30)
             };
             let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
             let (mut pending, _) = WAKE
@@ -3346,24 +3356,16 @@ fn render_loop() {
                 .unwrap_or_else(PoisonError::into_inner);
             *pending = false;
         }
-        layers.extend(
-            NEW_LAYERS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .drain(..)
-                .map(|(hwnd, Chain(chain))| Layer {
-                    hwnd,
-                    chain,
-                    size: (1, 1),
-                    shown: None,
-                }),
-        );
+        layers.append(&mut NEW_LAYERS.lock().unwrap_or_else(PoisonError::into_inner));
         layers.retain(|layer| is_window(layer.hwnd));
         redraw_stale();
+        let active = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).clone();
+        if active.is_none() && layers.iter().all(|layer| layer.chain.is_none()) {
+            continue;
+        }
         let Some(shared) = shared() else {
             continue;
         };
-        let active = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).clone();
         if active.is_none() && let Some(gpu) = gpu.as_mut() {
             gpu.image = None;
         }
@@ -3409,9 +3411,25 @@ fn client_size(hwnd: usize) -> Option<(u32, u32)> {
 }
 
 impl Layer {
+    /// Has the layer's visual show `chain`, which has been presented.
+    unsafe fn attach(&self, chain: &IDXGISwapChain1) -> windows::core::Result<()> {
+        // SAFETY: the host's live visual, and the content hook's signature.
+        unsafe {
+            // Around the content hook: this content is the host's own.
+            match original_slot(&CONTENT_SETTERS, self.visual.as_raw()) {
+                Some(original) => {
+                    HRESULT(std::mem::transmute::<usize, SetContentFn>(original)(self.visual.as_raw(), chain.as_raw())).ok()?
+                }
+                None => self.visual.SetContent(chain)?,
+            }
+            self.device.commit()
+        }
+    }
+
     /// Presents the background (or, with none or in a window that shows
     /// none, one transparent pixel) at the window's size, unless that is
-    /// what it shows already.
+    /// what it shows already. Nothing is made for a window that has shown
+    /// none yet.
     unsafe fn update(&mut self, shared: &Shared, gpu: &mut Option<Gpu>, active: Option<&Active>) -> Result<(), String> {
         let fail = |what: &'static str| move |error: windows::core::Error| format!("{what}: {error}");
         let active = active.filter(|_| underlaid(self.hwnd));
@@ -3420,19 +3438,23 @@ impl Layer {
             None => (1, 1),
         };
         let content = active.map(|active| (active.id, FRAME.load(Ordering::Acquire) % active.frames.pixels.len()));
-        if self.shown == Some((size, content)) {
+        if self.shown == Some((size, content)) || (active.is_none() && self.chain.is_none()) {
             return Ok(());
         }
         // SAFETY: the host's own swap chain, device and context; nothing
         // holds a buffer across the resize.
         unsafe {
-            if size != self.size {
-                self.chain
+            let (chain, new) = match &self.chain {
+                Some(chain) => (chain.clone(), false),
+                None => (shared.chain().map_err(fail("swap chain"))?, true),
+            };
+            if size != self.size || new {
+                chain
                     .ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
                     .map_err(fail("resize"))?;
                 self.size = size;
             }
-            let buffer: ID3D11Texture2D = self.chain.GetBuffer(0).map_err(fail("back buffer"))?;
+            let buffer: ID3D11Texture2D = chain.GetBuffer(0).map_err(fail("back buffer"))?;
             let mut view = None;
             shared
                 .device
@@ -3450,7 +3472,11 @@ impl Layer {
                 None => shared.context.ClearRenderTargetView(&view, &[0.0; 4]),
             }
             shared.context.ClearState();
-            self.chain.Present(0, DXGI_PRESENT(0)).ok().map_err(fail("present"))?;
+            chain.Present(0, DXGI_PRESENT(0)).ok().map_err(fail("present"))?;
+            if new {
+                self.attach(&chain).map_err(fail("layer content"))?;
+                self.chain = Some(chain);
+            }
         }
         self.shown = Some((size, content));
         Ok(())
