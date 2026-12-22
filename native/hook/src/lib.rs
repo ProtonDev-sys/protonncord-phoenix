@@ -1,5 +1,6 @@
 //! Reads, patches and hooks the mapped Discord Phoenix image.
 
+pub mod answers;
 pub mod arguments;
 pub mod builds;
 pub mod location;
@@ -11,6 +12,7 @@ pub mod image;
 pub mod memory;
 pub mod pattern;
 
+pub use answers::Answers;
 pub use formats::{Arch, Format};
 #[cfg(windows)]
 pub use hook::{Detour, hook};

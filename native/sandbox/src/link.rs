@@ -37,6 +37,9 @@ const PIPE_BUFFER: u32 = 16 << 10;
 /// How much of a frame is made room for at a time: what the other side
 /// has sent, not what it says it will.
 const STEP: usize = 1 << 20;
+/// How much of a frame is asked for before its length is known. Nearly
+/// every one is shorter, and arrives whole in one read.
+const FIRST: usize = 1 << 10;
 /// How deep calls may be answered inside one another on one thread. A
 /// plugin that answers every call with another call would otherwise walk
 /// the host's thread off the end of its stack.
@@ -60,6 +63,8 @@ impl Budget {
     }
 
     /// Room for `bytes` more, given back when the result is dropped.
+    // Newer Rust calls it `try_update`; the workspace builds from 1.89 on.
+    #[allow(deprecated)]
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Reserved, Gone> {
         self.held
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
@@ -257,26 +262,29 @@ impl Link {
         Ok(())
     }
 
-    fn fill(&self, mut buffer: &mut [u8]) -> Result<(), Gone> {
-        while !buffer.is_empty() {
-            let mut read = 0;
-            let chunk = buffer.len().min(1 << 30) as u32;
-            // SAFETY: the buffer is writable for `chunk` bytes.
-            if unsafe { ReadFile(self.read, buffer.as_mut_ptr(), chunk, &mut read, null_mut()) } == 0
-                || read == 0
-            {
-                return Err(Gone);
-            }
-            buffer = &mut buffer[read as usize..];
+    /// Reads what there is into `buffer`, waiting for the first of it, and
+    /// says how much that was.
+    fn some(&self, buffer: &mut [u8]) -> Result<usize, Gone> {
+        let mut read = 0;
+        let chunk = buffer.len().min(1 << 30) as u32;
+        // SAFETY: the buffer is writable for `chunk` bytes.
+        if unsafe { ReadFile(self.read, buffer.as_mut_ptr(), chunk, &mut read, null_mut()) } == 0 || read == 0 {
+            return Err(Gone);
         }
-        Ok(())
+        Ok(read as usize)
     }
 
     fn receive(&self) -> Result<(u8, Vec<u8>, Reserved), Gone> {
-        let mut header = [0u8; HEADER];
-        self.fill(&mut header)?;
+        let mut first = [0u8; FIRST];
+        let mut arrived = 0;
+        while arrived < HEADER {
+            arrived += self.some(&mut first[arrived..])?;
+        }
+        let (header, start) = first[..arrived].split_at(HEADER);
         let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        if length > LARGEST_FRAME {
+        // Each side sends one frame and waits for the other's: there is
+        // never a second behind the first.
+        if length > LARGEST_FRAME || start.len() > length {
             return Err(Gone);
         }
         let reserved = match &self.budget {
@@ -285,11 +293,14 @@ impl Link {
         };
         // Room is made as the bytes arrive: a header that promises more
         // than is ever sent costs nothing.
-        let mut payload = Vec::new();
+        let mut payload = start.to_vec();
         while payload.len() < length {
             let from = payload.len();
             payload.resize(from + (length - from).min(STEP), 0);
-            self.fill(&mut payload[from..])?;
+            let mut at = from;
+            while at < payload.len() {
+                at += self.some(&mut payload[at..])?;
+            }
         }
         Ok((header[4], payload, reserved))
     }

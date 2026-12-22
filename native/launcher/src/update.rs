@@ -182,6 +182,39 @@ pub(crate) fn restart(mut args: impl Iterator<Item = std::ffi::OsString>) -> Opt
     })())
 }
 
+/// `--prepare <host> <Discord.exe>`: has the host library look at that
+/// Phoenix without starting it, so that its first start need not (see the
+/// host's `ahead`). `<host>` is named as the route names it.
+pub(crate) fn prepare(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Result<u32, String>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    if args.next()? != "--prepare" {
+        return None;
+    }
+    Some((|| {
+        let (Some(named), Some(phoenix)) = (args.next(), args.next()) else {
+            return Err("--prepare needs the host and a program".into());
+        };
+        let host = host(Path::new(&named))?;
+        let path: Vec<u16> = host.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the path ends with a zero. The host changes nothing in a
+        // launcher it is loaded into.
+        let library = unsafe { LoadLibraryW(path.as_ptr()) };
+        if library.is_null() {
+            return Err(format!("cannot load {}: {}", host.display(), std::io::Error::last_os_error()));
+        }
+        // SAFETY: the library is loaded and the name ends with a zero.
+        let Some(look) = (unsafe { GetProcAddress(library, c"protoncord_prepare_build".as_ptr().cast()) }) else {
+            return Err(format!("{} cannot look at a build", host.display()));
+        };
+        // SAFETY: the export has this signature.
+        let look: unsafe extern "C" fn(*const u16, usize) -> u32 = unsafe { std::mem::transmute(look) };
+        let phoenix: Vec<u16> = phoenix.encode_wide().collect();
+        // SAFETY: the path is as long as is said.
+        Ok(unsafe { look(phoenix.as_ptr(), phoenix.len()) })
+    })())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

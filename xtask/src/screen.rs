@@ -311,6 +311,33 @@ pub fn read_text(capture: &Capture) -> Result<Vec<Line>> {
     Ok(read_words(capture)?.into_iter().map(|(line, _)| line).collect())
 }
 
+/// What [`read_text`] reads, then again the parts of each line that stand
+/// apart, such as a label and the dropdown beside it, which are read as
+/// one line when they are level: what to look for a control by.
+pub fn read_parts(capture: &Capture) -> Result<Vec<Line>> {
+    let read = read_words(capture)?;
+    let parts: Vec<Line> = read.iter().flat_map(|(_, words)| parts(words)).collect();
+    Ok(read.into_iter().map(|(line, _)| line).chain(parts).collect())
+}
+
+/// `words` in runs that follow one another, if there is more than one.
+fn parts(words: &[Line]) -> Vec<Line> {
+    let mut parts: Vec<Line> = Vec::new();
+    for word in words {
+        match parts.last_mut() {
+            // A space is about a quarter of the line's height.
+            Some(part) if word.x - part.right < (word.bottom - word.y).max(part.bottom - part.y) => {
+                part.text = format!("{} {}", part.text, word.text);
+                part.right = word.right;
+                part.y = part.y.min(word.y);
+                part.bottom = part.bottom.max(word.bottom);
+            }
+            _ => parts.push(word.clone()),
+        }
+    }
+    if parts.len() > 1 { parts } else { Vec::new() }
+}
+
 /// What [`read_text`] reads, each line with its words and where each is:
 /// buttons side by side are read as one line, and a word says where one of
 /// them is.
@@ -363,8 +390,11 @@ pub fn read_words(capture: &Capture) -> Result<Vec<(Line, Vec<Line>)>> {
             last.BoundingRect().map_err(ocr)?,
         );
         // The last word places the line: a row's icon is sometimes read
-        // as a first word, with a box that reaches into the next row.
-        let (x, y) = place(first.X, last.Y);
+        // as a first word, with a box that reaches into the next row. Each
+        // is turned back from its own corner: across a line, a picture
+        // taken for tilted by some degrees puts them rows apart.
+        let (x, _) = place(first.X, first.Y);
+        let (_, y) = place(last.X, last.Y);
         let (right, bottom) = place(last.X + last.Width, last.Y + last.Height);
         let mut placed = Vec::with_capacity(words.len());
         for word in &words {
@@ -391,11 +421,12 @@ pub fn read_words(capture: &Capture) -> Result<Vec<(Line, Vec<Line>)>> {
 /// drawn `zoom` times larger first, with the lines placed back in the
 /// capture's pixels. OCR of the whole window drops small text and text
 /// over a busy picture, such as a role list in a profile drawn over a
-/// conversation, that it reads once the part is cut out and enlarged.
+/// conversation, that it reads once the part is cut out and enlarged. As
+/// [`read_parts`] does, it gives what stands apart in a line on its own too.
 pub fn read_text_in(capture: &Capture, (left, top, right, bottom): (i32, i32, i32, i32), zoom: i32) -> Result<Vec<Line>> {
     let zoomed = zoomed(capture, (left, top, right, bottom), zoom).ok_or("the part to read is outside the capture")?;
     let (left, top) = (left.clamp(0, capture.width), top.clamp(0, capture.height));
-    Ok(read_text(&zoomed)?
+    Ok(read_parts(&zoomed)?
         .into_iter()
         .map(|line| Line {
             x: left + line.x / zoom,
@@ -909,38 +940,52 @@ pub fn press_with_shift(pid: u32, window: HWND, vk: usize, scan: isize) -> Resul
 /// Posts a press of the key `vk` while the test Phoenix reads `held`
 /// (`Control` or `Shift`) as down.
 fn press_holding(held: &str, pid: u32, window: HWND, vk: usize, scan: isize) -> Result {
-    use windows::{
-        Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SetEvent},
-        },
-        core::HSTRING,
-    };
-    let name = HSTRING::from(format!("Local\\ProtonCordTest{held}-{pid}"));
-    // SAFETY: opens a named event of the test Phoenix for setting.
-    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) }
-        .map_err(|error| format!("the test Phoenix cannot be told {held} is held: {error}"))?;
-    // SAFETY: the event was opened above and is closed below.
-    unsafe {
-        let _ = SetEvent(event);
-    }
+    let _held = Told::new(held, pid)?;
     thread::sleep(Duration::from_millis(100));
     press_key(window, vk, scan);
     thread::sleep(Duration::from_millis(500));
-    // SAFETY: as above.
-    unsafe {
-        let _ = ResetEvent(event);
-        let _ = CloseHandle(event);
-    }
     Ok(())
+}
+
+/// One of the events the test Phoenix's host goes by for its keys (see
+/// native/host/src/test_input.rs), set until dropped.
+struct Told(windows::Win32::Foundation::HANDLE);
+
+impl Told {
+    fn new(event: &str, pid: u32) -> Result<Self> {
+        use windows::{
+            Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
+            core::HSTRING,
+        };
+        let name = HSTRING::from(format!("Local\\ProtonCordTest{event}-{pid}"));
+        // SAFETY: opens a named event of the test Phoenix, to set it.
+        unsafe {
+            let told = OpenEventW(EVENT_MODIFY_STATE, false, &name)
+                .map(Self)
+                .map_err(|error| format!("the test Phoenix cannot be told {event}: {error}"))?;
+            let _ = SetEvent(told.0);
+            Ok(told)
+        }
+    }
+}
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        // SAFETY: the event was opened for this and is used by nothing else.
+        unsafe {
+            let _ = windows::Win32::System::Threading::ResetEvent(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 /// Posts a press of the key `vk` while the window's own thread reads each
 /// key of `held` as down from Windows: its key state, which `GetKeyState`
 /// answers from, set through this thread's input attached to it. Nothing
 /// of the test's tells the host a key is held, as [`press_with_control`]
-/// does: what reads the key is what reads a keyboard's. The state is that
-/// of the test desktop's threads; the real keyboard is not used or changed.
+/// does, only that Windows is to be asked: what reads the key is what reads
+/// a keyboard's. The state is that of the test desktop's threads; the real
+/// keyboard is not used or changed.
 pub fn press_with_key_state(window: HWND, held: &[usize], vk: usize, scan: isize) -> Result {
     use windows::Win32::{
         System::Threading::{AttachThreadInput, GetCurrentThreadId},
@@ -949,7 +994,9 @@ pub fn press_with_key_state(window: HWND, held: &[usize], vk: usize, scan: isize
     // SAFETY: queries and settings of this thread's and the window's
     // thread's shared key state, and posted messages to a live window.
     unsafe {
-        let (ui, me) = (GetWindowThreadProcessId(window, None), GetCurrentThreadId());
+        let mut pid = 0;
+        let (ui, me) = (GetWindowThreadProcessId(window, Some(&mut pid)), GetCurrentThreadId());
+        let _asked = Told::new("WindowsKeys", pid)?;
         if !AttachThreadInput(me, ui, true).as_bool() {
             return Err("the test's input could not be attached to the window's thread".into());
         }
@@ -1180,6 +1227,15 @@ pub fn click_surface(window: HWND, x: i32, y: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_with_a_wide_gap_has_parts() {
+        let word = |text: &str, x: i32, right: i32| Line { text: text.to_owned(), x, y: 10, right, bottom: 26 };
+        let read = parts(&[word("1", 0, 6), word("on", 11, 28), word("2", 53, 60), word("columns", 65, 120)]);
+        let seen: Vec<_> = read.iter().map(|part| (part.text.as_str(), part.x, part.right)).collect();
+        assert_eq!(seen, [("1 on", 0, 28), ("2 columns", 53, 120)]);
+        assert!(parts(&[word("one", 0, 20), word("line", 25, 50)]).is_empty());
+    }
 
     #[test]
     fn zooms_a_part_blending_its_pixels() {

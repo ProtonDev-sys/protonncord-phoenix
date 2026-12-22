@@ -108,9 +108,11 @@ pub fn run() -> Result {
     }
     println!("Clearing each theme gave Phoenix's own look back, live.");
     // Fonts change the text, not the surfaces: much of the window's text
-    // moves, and clearing the theme puts every glyph back.
+    // moves, and clearing the theme puts every glyph back. How much of the
+    // window that is depends on its size and on how many friends are online:
+    // more than the 1% another frame of the same look may differ by.
     activate(&themes, Some("fonts"))?;
-    let seen = wait(&captures, "fonts", &read, &|capture| changed(&plain, capture) >= 0.02)?;
+    let seen = wait(&captures, "fonts", &read, &|capture| changed(&plain, capture) > 0.01)?;
     println!("A theme's fonts redraw Phoenix's text in them ({:.1}% of the window changed).", changed(&plain, &seen) * 100.0);
     activate(&themes, None)?;
     wait(&captures, "fonts-off", &read, &|capture| changed(&plain, capture) <= 0.01)?;
@@ -169,6 +171,8 @@ fn activate(themes: &Path, id: Option<&str>) -> Result {
 
 /// Of the pixels that are flat in `plain` (a surface without the theme,
 /// not text, an avatar or an edge), the share `test` accepts in `capture`.
+/// A vivid one is a notice or a button, drawn in a colour of its own: the
+/// purple notice that Streamer Mode is on is there whenever OBS runs.
 fn share(plain: &Capture, capture: &Capture, test: fn([u8; 3]) -> bool) -> f32 {
     if (plain.width, plain.height) != (capture.width, capture.height) {
         return 0.0;
@@ -179,7 +183,7 @@ fn share(plain: &Capture, capture: &Capture, test: fn([u8; 3]) -> bool) -> f32 {
         for x in 0..plain.width - 1 {
             let own = plain.pixel(x, y);
             // Black is the window's frame, which is not Phoenix's to paint.
-            if own == [0; 3] || !near(own, plain.pixel(x + 1, y)) || !near(own, plain.pixel(x, y + 1)) {
+            if own == [0; 3] || vivid(own) || !near(own, plain.pixel(x + 1, y)) || !near(own, plain.pixel(x, y + 1)) {
                 continue;
             }
             flat += 1;
@@ -187,6 +191,10 @@ fn share(plain: &Capture, capture: &Capture, test: fn([u8; 3]) -> bool) -> f32 {
         }
     }
     hits as f32 / flat.max(1) as f32
+}
+
+fn vivid([red, green, blue]: [u8; 3]) -> bool {
+    red.max(green).max(blue) - red.min(green).min(blue) >= 0x60
 }
 
 /// The share of pixels that differ visibly between two captures.

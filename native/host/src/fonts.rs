@@ -9,18 +9,23 @@
 //! effect on the next frame and switching back finds Phoenix's fonts still
 //! cached.
 //!
+//! Since 2.0.101989 each window, and Discord's own layouts, keep the fonts
+//! they were given and ask only for one they have not drawn before. They
+//! start again when the text system's count of font changes moves on, as it
+//! does when Phoenix loads a font, so a choice moves it on too.
+//!
 //! Only fonts installed in Windows are used: a family DirectWrite does not
 //! know would have GPUI fall back to a font of its own choosing.
 
 use crate::{code, settings::Anchors, sites::Site};
-use iced_x86::{Code, OpKind};
+use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register};
 use protoncord_hook::Image;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ffi::c_void,
     sync::{
         Mutex, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
     },
 };
 
@@ -195,6 +200,9 @@ impl Font {
 type ResolveFn = unsafe extern "C" fn(*mut c_void, *const Font) -> usize;
 
 static ORIGINAL: OnceLock<ResolveFn> = OnceLock::new();
+/// Phoenix's one `TextSystem`, once it has resolved a font.
+static SYSTEM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static CHANGES: OnceLock<Changes> = OnceLock::new();
 /// The chosen family for each slot, as `'static` text a `SharedString` can
 /// point at.
 static CHOSEN: RwLock<[Option<&'static str>; 3]> = RwLock::new([None; 3]);
@@ -222,7 +230,24 @@ pub(crate) fn set(fonts: &Fonts) -> bool {
     }
     *current = chosen;
     ANY.store(chosen.iter().any(Option::is_some), Ordering::Release);
+    drop(current);
+    ask_again();
     true
+}
+
+/// Has Phoenix ask for the fonts it has already drawn with again.
+fn ask_again() {
+    let (Some(changes), system) = (CHANGES.get(), SYSTEM.load(Ordering::Acquire)) else { return };
+    // Nothing is drawn yet, so nothing is kept.
+    if system.is_null() {
+        return;
+    }
+    // SAFETY: Phoenix keeps its text system for as long as it runs, and the
+    // plan checked how its own code reaches the count, which is an atomic.
+    unsafe {
+        let shared = system.wrapping_byte_add(changes.pointer).cast::<*mut c_void>().read();
+        (*shared.wrapping_byte_add(changes.count).cast::<AtomicUsize>()).fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// The family chosen in place of Phoenix's for text, if one is.
@@ -241,6 +266,7 @@ fn replacement(font: &Font) -> Option<&'static str> {
 unsafe extern "C" fn resolve_detour(system: *mut c_void, font: *const Font) -> usize {
     // SAFETY: the hook is installed only after ORIGINAL is set.
     let original = unsafe { *ORIGINAL.get().unwrap_unchecked() };
+    SYSTEM.store(system, Ordering::Release);
     if ANY.load(Ordering::Acquire) && !font.is_null() {
         // SAFETY: GPUI passes a live font.
         let found = std::panic::catch_unwind(|| replacement(unsafe { &*font })).ok().flatten();
@@ -279,10 +305,29 @@ pub(crate) fn find(anchors: &Anchors) -> Site {
     }
 }
 
+/// What to hook, and how to have Phoenix ask it again.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    resolve: usize,
+    /// On a build whose windows keep the fonts they were given.
+    changes: Option<Changes>,
+}
+
+/// Where a `TextSystem` counts how often its fonts changed: the offset of
+/// its pointer to what it shares with the platform, and the count's there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Changes {
+    pointer: usize,
+    count: usize,
+}
+
+/// `ArcInner`'s two counts, before what it holds.
+const ARC_HEADER: usize = 16;
+
 /// Checks a found or cached `resolve_font` before hooking it: it calls the
 /// function raising the panic, and its font cache holds 48-byte fonts (the
 /// entry is 64 bytes, its value at -16 from the entry's end).
-pub(crate) fn plan(image: &Image, site: &Site) -> Result<usize, String> {
+pub(crate) fn plan(image: &Image, site: &Site) -> Result<Plan, String> {
     let function = site.clone()?;
     let body = code::function(image, function).ok_or("resolve_font is not a function")?;
     let raises = code::calls(&body)
@@ -305,18 +350,90 @@ pub(crate) fn plan(image: &Image, site: &Site) -> Result<usize, String> {
     if !(entry && value) {
         return Err("GPUI's Font is no longer 48 bytes".into());
     }
-    Ok(function)
+    let changes = match find_window(image, function, &body)? {
+        None => None,
+        Some(window) => {
+            let body = code::function(image, window).ok_or("WindowTextSystem::resolve_font is not a function")?;
+            Some(find_changes(&body).ok_or("WindowTextSystem::resolve_font no longer compares the font changes")?)
+        }
+    };
+    Ok(Plan { resolve: function, changes })
+}
+
+/// Reads how `WindowTextSystem::resolve_font(&self, ..)` tells that the
+/// fonts changed: before it calls anything, it compares the count behind its
+/// `Arc<TextSystem>` with the one it keeps itself.
+fn find_changes(body: &[Instruction]) -> Option<Changes> {
+    let mut info = InstructionInfoFactory::new();
+    // The fields each register was loaded through, from the window's own.
+    let mut paths = HashMap::from([(Register::RCX, Vec::new())]);
+    for instruction in body {
+        if instruction.mnemonic() == Mnemonic::Call {
+            return None;
+        }
+        let read = |operand: u32| match instruction.op_kind(operand) {
+            OpKind::Register => paths.get(&instruction.op_register(operand)).cloned(),
+            OpKind::Memory => {
+                let mut path = paths.get(&instruction.memory_base())?.clone();
+                path.push(code::displacement(instruction, instruction.memory_base())?);
+                Some(path)
+            }
+            _ => None,
+        };
+        if instruction.mnemonic() == Mnemonic::Cmp
+            && let (Some(one), Some(other)) = (read(0), read(1))
+            && let ([_, pointer, count], [_]) | ([_], [_, pointer, count]) = (one.as_slice(), other.as_slice())
+        {
+            return Some(Changes { pointer: pointer.checked_sub(ARC_HEADER)?, count: *count });
+        }
+        let loaded = (instruction.mnemonic() == Mnemonic::Mov && instruction.op0_kind() == OpKind::Register)
+            .then(|| read(1))
+            .flatten();
+        code::each_written(&mut info, instruction, |written| {
+            paths.remove(&written);
+        });
+        if let Some(path) = loaded {
+            paths.insert(instruction.op0_register(), path);
+        }
+    }
+    None
+}
+
+/// Finds `WindowTextSystem::resolve_font`: the caller of `resolve_font` that
+/// starts as it does, hashing the font and comparing it with those in a map.
+fn find_window(image: &Image, resolve: usize, body: &[Instruction]) -> Result<Option<usize>, String> {
+    let lookup = |body: &[Instruction]| match code::calls(body).as_slice() {
+        [hash, equal, ..] => Some((hash.target, equal.target)),
+        _ => None,
+    };
+    let own = lookup(body).ok_or("resolve_font no longer looks the font up")?;
+    let mut callers: Vec<usize> = image
+        .call_references(&[resolve])
+        .into_iter()
+        .filter_map(|(_, site)| image.function(site).map(|(start, _)| start))
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    callers.retain(|&caller| code::function(image, caller).is_some_and(|body| lookup(&body) == Some(own)));
+    match callers.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        many => Err(format!("WindowTextSystem::resolve_font: {} candidates", many.len())),
+    }
 }
 
 /// Hooks `resolve_font`.
 ///
 /// # Safety
 /// Must be called before Phoenix's entry point while no thread runs it.
-pub(crate) unsafe fn install(image: &Image, function: usize) -> Result<(), String> {
+pub(crate) unsafe fn install(image: &Image, plan: &Plan) -> Result<(), String> {
     // SAFETY: forwarded from the caller; the detour has resolve_font's ABI.
-    let original = unsafe { protoncord_hook::hook(image, function, protoncord_hook::detour!(resolve_detour, 2))? };
+    let original = unsafe { protoncord_hook::hook(image, plan.resolve, protoncord_hook::detour!(resolve_detour, 2))? };
     // SAFETY: the trampoline calls the original with the same ABI.
     let original = unsafe { std::mem::transmute::<usize, ResolveFn>(original) };
+    if let Some(changes) = plan.changes {
+        let _ = CHANGES.set(changes);
+    }
     ORIGINAL.set(original).map_err(|_| "the font hook was installed twice".to_owned())
 }
 
@@ -352,6 +469,24 @@ mod tests {
         assert_eq!(replacement(&font("gg sans mono")), None);
     }
 
+    /// `WindowTextSystem::resolve_font`'s first instructions in 2.0.101989,
+    /// up to the comparison.
+    #[test]
+    fn reads_where_the_font_changes_are_counted() {
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x81, 0x48, 0x01, 0x00, 0x00, // mov rax, [rcx+148h]
+            0x48, 0x8b, 0x40, 0x20, // mov rax, [rax+20h]
+            0x48, 0x8b, 0x78, 0x10, // mov rdi, [rax+10h]
+            0x48, 0x83, 0xb9, 0x68, 0x01, 0x00, 0x00, 0x00, // cmp qword [rcx+168h], 0
+            0x49, 0x89, 0xcc, // mov r12, rcx
+            0x48, 0x3b, 0xb9, 0xa8, 0x01, 0x00, 0x00, // cmp rdi, [rcx+1a8h]
+        ];
+        let body: Vec<Instruction> = code::instructions(code, 0x1000).collect();
+        assert_eq!(find_changes(&body), Some(Changes { pointer: 0x10, count: 0x10 }));
+        assert_eq!(find_changes(&body[..4]), None);
+        assert_eq!(find_changes(&body[1..]), None);
+    }
+
     #[test]
     fn checks_family_names() {
         assert_eq!(family("  Inter "), Ok(Some("Inter".into())));
@@ -375,14 +510,13 @@ mod tests {
     #[test]
     fn plans_on_every_x64_build() {
         let ui = crate::startup::UiFeatures { messaging: false, translation: false, theme: true };
-        for (target, path) in protoncord_hook::builds::all() {
-            if !target.ends_with("x64") {
-                continue;
-            }
+        let others = protoncord_hook::builds::all().into_iter().filter(|(target, _)| target.ends_with("x64") && target != "win-x64");
+        let windows = crate::windows_builds().into_iter().map(|path| ("win-x64".to_owned(), path));
+        for (target, path) in others.chain(windows) {
             let image = Image::open(&path, None).unwrap_or_else(|error| panic!("{target}: {error}"));
             let anchors = Anchors::new(&image, ui);
             let planned = plan(&image, &find(&anchors));
-            eprintln!("{target}: {planned:x?}");
+            eprintln!("{target} {}: {:x?}", path.display(), planned.as_ref().map(|plan| plan.changes));
             assert!(target != "win-x64" || planned.is_ok(), "{target}: {planned:?}");
         }
     }
