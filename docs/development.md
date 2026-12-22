@@ -94,7 +94,7 @@ cargo xtask startup-time
 cargo xtask memory
 ```
 
-`cargo test` includes a check that every locator still finds its code in the installed Phoenix, without running Phoenix, and the sandbox's own tests, in which a plugin tries every way out of it. The others start a separate Phoenix with a throwaway home under `target\protoncord-test`:
+`cargo test` includes a check that every locator still finds its code in the installed Phoenix, without running Phoenix, and the sandbox's own tests, in which a plugin tries every way out of it. After `cargo build --release --workspace`, `cargo test --release -p protoncord-sandbox -- --ignored` also loads every bundled plugin in the sandbox, which shows whether a rule added to it costs one of them anything. The others start a separate Phoenix with a throwaway home under `target\protoncord-test`:
 
 - `smoke` checks startup and hot swapping through the log.
 - `e2e` drives the settings UI: it clicks through the pages and switches and drops in plugin and theme folders, checking each result from captures. Theme files that cannot be used (JSON that ends too early, no name, a colour that is not one, a CSS theme, a damaged image) must each be listed with why, and go when taken out. It checks that a plugin's page keeps its settings while the plugin is off and that a switch changed then reaches the plugin when it starts, and that the Developer page lists every hook as installed and its runtime checks pass.

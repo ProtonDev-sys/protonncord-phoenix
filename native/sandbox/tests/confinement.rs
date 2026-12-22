@@ -400,7 +400,11 @@ struct Run {
 impl Run {
     /// Starts the fixture in a sandbox, with `targets` for it to go after.
     fn new(name: &str, targets: &dyn Fn(&Path) -> String) -> Self {
-        let dll = fixture();
+        Self::of(&fixture(), name, targets)
+    }
+
+    /// Starts the plugin `dll` as [`Run::new`] does the fixture.
+    fn of(dll: &Path, name: &str, targets: &dyn Fn(&Path) -> String) -> Self {
         let work = output().join(format!("sandbox-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&work);
         for folder in ["plugin", "data", "data/storage", "private"] {
@@ -437,7 +441,7 @@ impl Run {
             on_exit: Box::new(move || on_exit.store(true, Ordering::Release)),
         })
         .unwrap();
-        let descriptor = sandbox.describe(ABI_VERSION).unwrap();
+        let descriptor = sandbox.describe(ABI_VERSION).unwrap_or_else(|error| panic!("{name}: {error}"));
         let instance = sandbox.clone().into_raw();
         Self { host, api, sandbox, descriptor, instance, exited, work, container }
     }
@@ -707,4 +711,33 @@ fn a_call_across_the_sandbox_costs_microseconds() {
     // Far above what it takes, so that only a call that has started to
     // wait on something fails here, on however busy a machine.
     assert!(each < 2_000_000, "{each} ns a call");
+}
+
+/// What the sandbox forbids is nothing a bundled plugin needs: each one
+/// loads in it, says it is what its manifest says, and is still running
+/// once asked to start, by a host that offers it next to nothing.
+#[test]
+#[ignore = "needs every plugin built: cargo build --release --workspace, then this with --release"]
+fn every_bundled_plugin_loads_in_the_sandbox() {
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("plugins");
+    let (mut loaded, mut wrong) = (0, Vec::new());
+    for folder in fs::read_dir(plugins).unwrap().flatten() {
+        let Ok(text) = fs::read_to_string(folder.path().join("plugin.json")) else { continue };
+        let manifest: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+        let field = |name: &str| manifest[name].as_str().unwrap().to_owned();
+        let mut run = Run::of(&output().join(field("library")), &field("id"), &|_| String::new());
+        let descriptor = run.descriptor();
+        let told = unsafe { [descriptor.id, descriptor.version].map(|text| text.as_str().unwrap().to_owned()) };
+        if told != [field("id"), field("version")] {
+            wrong.push(format!("{} says it is {told:?}", field("id")));
+        }
+        let status = run.init();
+        if run.exited.load(Ordering::Acquire) {
+            wrong.push(format!("{} ended when started ({status:?}): {:?}", field("id"), run.log()));
+        }
+        loaded += 1;
+    }
+    println!("{loaded} plugins loaded");
+    assert!(loaded > 100, "only {loaded} plugins found");
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
