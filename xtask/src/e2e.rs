@@ -654,18 +654,20 @@ impl Ui<'_> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let (capture, lines) = self.read(name)?;
-            let row = lines.iter().filter(|line| loose(&line.text) == loose(title)).min_by_key(|line| line.y);
+            let titled = |lines: &[Line]| lines.iter().filter(|line| loose(&line.text) == loose(title)).min_by_key(|line| line.y).cloned();
+            let read = titled(&lines);
             let level = |line: &&Line, row: &Line| {
                 let middle = line.center().1;
                 line.x > row.right + 40 && line.x < row.x + ROW && middle > row.y - 12 && middle < row.bottom + 36
             };
-            // Read again enlarged where nothing is: a short word is lost
-            // now and then.
-            let closely = match row {
-                Some(row) if !lines.iter().any(|line| level(&line, row)) => self.read_closely(&capture)?,
-                _ => Vec::new(),
+            // Read again enlarged where the title or what is beside it is
+            // missing: a short word is lost now and then.
+            let closely = match &read {
+                Some(row) if lines.iter().any(|line| level(&line, row)) => Vec::new(),
+                _ => self.read_closely(&capture)?,
             };
-            let control = row.and_then(|row| {
+            let row = read.or_else(|| titled(&closely));
+            let control = row.as_ref().and_then(|row| {
                 lines
                     .iter()
                     .chain(&closely)
