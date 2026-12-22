@@ -233,6 +233,30 @@ pub fn find_running(exe: &Path) -> io::Result<Vec<u32>> {
     result
 }
 
+/// The running processes that process `parent` started.
+pub(crate) fn started_by(parent: u32) -> io::Result<Vec<u32>> {
+    // SAFETY: the snapshot is checked, read into an entry of the size it
+    // says and closed below.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut started = Vec::new();
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32ParentProcessID == parent {
+                started.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        Ok(started)
+    }
+}
+
 fn find_in_snapshot(snapshot: HANDLE, expected: &Path) -> io::Result<Vec<u32>> {
     let mut found = Vec::new();
     // SAFETY: PROCESSENTRY32W is a plain old data structure.
